@@ -913,24 +913,61 @@ pub(super) fn import_counts_with_stats(
             None => by_lang.push((f.1, vec![f])),
         }
     }
+    struct CountQueries {
+        language: tree_sitter::Language,
+        imp: Query,
+        require: Option<Query>,
+    }
+    fn count_queries(l: Lang) -> Option<(&'static CountQueries, bool)> {
+        use std::sync::OnceLock;
+        macro_rules! slot {
+            ($l:expr) => {{
+                static CELL: OnceLock<Option<CountQueries>> = OnceLock::new();
+                let mut compiled = false;
+                let entry = CELL.get_or_init(|| {
+                    compiled = true;
+                    let (language, _, imp_src) = grammar($l)?;
+                    let imp = Query::new(&language, imp_src).ok()?;
+                    let require = matches!($l, Lang::Js | Lang::Ts | Lang::Tsx)
+                        .then(|| Query::new(&language, REQUIRE_QUERY).ok())
+                        .flatten();
+                    Some(CountQueries {
+                        language,
+                        imp,
+                        require,
+                    })
+                });
+                entry.as_ref().map(|q| (q, compiled))
+            }};
+        }
+        match l {
+            Lang::Rust => slot!(Lang::Rust),
+            Lang::Python => slot!(Lang::Python),
+            Lang::Go => slot!(Lang::Go),
+            Lang::Js => slot!(Lang::Js),
+            Lang::Ts => slot!(Lang::Ts),
+            Lang::Tsx => slot!(Lang::Tsx),
+            Lang::Java => slot!(Lang::Java),
+            Lang::C => slot!(Lang::C),
+            Lang::Cpp | Lang::Cobol | Lang::Jcl | Lang::Hlasm => None,
+        }
+    }
     let mut parser = Parser::new();
     let mut cur = QueryCursor::new();
     for (l, group) in &by_lang {
         let l = *l;
-        let Some((lang, _, imp)) = grammar(l) else {
+        let Some((cached, compiled)) = count_queries(l) else {
             continue;
         };
-        stats.imp_queries_compiled += 1;
-        let Ok(q) = Query::new(&lang, imp) else {
-            continue;
-        };
-        let require = if matches!(l, Lang::Js | Lang::Ts | Lang::Tsx) {
-            stats.require_queries_compiled += 1;
-            Query::new(&lang, REQUIRE_QUERY).ok()
-        } else {
-            None
-        };
-        if parser.set_language(&lang).is_err() {
+        if compiled {
+            stats.imp_queries_compiled += 1;
+            if matches!(l, Lang::Js | Lang::Ts | Lang::Tsx) {
+                stats.require_queries_compiled += 1;
+            }
+        }
+        let q = &cached.imp;
+        let require = cached.require.as_ref();
+        if parser.set_language(&cached.language).is_err() {
             continue;
         }
         for (rel, _, src) in group {
@@ -942,7 +979,7 @@ pub(super) fn import_counts_with_stats(
                 continue;
             }
             let mut modules: Vec<String> = Vec::new();
-            let mut it = cur.matches(&q, tree.root_node(), src.as_slice());
+            let mut it = cur.matches(q, tree.root_node(), src.as_slice());
             while let Some(m) = it.next() {
                 for c in m.captures() {
                     match l {

@@ -4,9 +4,9 @@ use super::{
     LangQueries, MacroFn, Query, Worker, class_fields, class_supers, enclosing_classes,
     has_enclosing_ts_fn, head, impl_names_a_path, impl_owner, in_anonymous, java_fields,
     java_supers, py_callable_fields, py_value_defs, receiver, receiver_dyn, receiver_java,
-    rust_extra_extract, rust_is_test_def, rust_macro_closures, rust_trait_links,
-    rust_tuple_variants, rust_use_orig_name, ts_callable_fields, ts_const_defs, ts_decorated_span,
-    ts_generic_calls, ts_infer_new_return, ts_resolve_type_param,
+    rust_extra_and_trait_links, rust_is_test_def, rust_macro_closures, rust_tuple_variants,
+    rust_use_orig_name, ts_callable_and_generic, ts_const_defs, ts_decorated_span,
+    ts_infer_new_return, ts_resolve_type_param,
 };
 use crate::ts::{
     Base, Call, Def, FieldSpec, FileFacts, Lang, bindings, c, cpp, macro_calls, py_module_name,
@@ -40,6 +40,31 @@ pub(in crate::ts) fn ast_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
     }
 }
 
+/// Extract and truncate the first line of `bytes` without UTF-8 validating the entire body.
+pub(in crate::ts) fn first_line_sig(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(bytes.len());
+    let line = bytes[..end].strip_suffix(b"\r").unwrap_or(&bytes[..end]);
+    std::str::from_utf8(line)
+        .ok()
+        .map_or_else(String::new, |s| truncate_sig(s.trim()))
+}
+
+/// Check `has_word` on raw bytes without allocating on valid UTF-8.
+pub(in crate::ts) fn bytes_has_word(bytes: &[u8], name: &str) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => has_word(s, name),
+        Err(_) => has_word(&String::from_utf8_lossy(bytes), name),
+    }
+}
+
+fn contains_star_as(text: &str, bound: &str) -> bool {
+    text.match_indices("* as ")
+        .any(|(i, _)| text[i + 5..].starts_with(bound))
+}
+
 /// What the parser reads from one file alone, before any link across files is made. It depends only on the file's bytes
 /// (and, for Rust, on the project's closure-taking macros), so `sync` keeps it per file and content hash (#416).
 #[cfg(test)]
@@ -54,9 +79,22 @@ pub(in crate::ts) fn extract(
     extract_with_queries(l, src, w, compiled.get(l), rust_fields, closure_macros)
 }
 
+#[cfg(test)]
 pub(in crate::ts) fn extract_with_queries(
     l: &Lang,
     src: &[u8],
+    w: &mut Worker,
+    queries: Option<&LangQueries>,
+    rust_fields: Option<&Query>,
+    closure_macros: &FxHashMap<String, bool>,
+) -> FileFacts {
+    extract_with_tree(l, src, None, w, queries, rust_fields, closure_macros)
+}
+
+pub(in crate::ts) fn extract_with_tree(
+    l: &Lang,
+    src: &[u8],
+    pre_tree: Option<tree_sitter::Tree>,
     w: &mut Worker,
     queries: Option<&LangQueries>,
     rust_fields: Option<&Query>,
@@ -78,7 +116,7 @@ pub(in crate::ts) fn extract_with_queries(
     // C++: an export macro between `class` and its name hides the class from the grammar.
     let masked = (*l == Lang::Cpp).then(|| cpp::mask(src));
     let src = masked.as_deref().unwrap_or(src);
-    let Some(tree) = w.parser.parse(src, None) else {
+    let Some(tree) = pre_tree.or_else(|| w.parser.parse(src, None)) else {
         return out;
     };
     if ast_depth_exceeds(tree.root_node(), MAX_AST_DEPTH) {
@@ -165,13 +203,7 @@ pub(in crate::ts) fn extract_with_queries(
                 "definition.constant" => "value",
                 _ => "type",
             };
-            let signature = node
-                .utf8_text(src)
-                .unwrap_or("")
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim();
+            let signature = first_line_sig(&src[node.start_byte()..node.end_byte()]);
             let mut qualified_owner = false;
             let (owner, ret) = if kind == "function" && *l != Lang::Go {
                 // The `impl`, trait or class whose body holds this function (a Python decorator wraps it once).
@@ -252,7 +284,7 @@ pub(in crate::ts) fn extract_with_queries(
                 // A decorated Python or TS definition holds its decorators, as a compiler's index does: `@app.route("/")` /
                 // `@Get('cookies')` is a call the decorated function makes, not one of the code around it (#411).
                 span,
-                truncate_sig(signature),
+                signature,
             );
             def.owner = owner;
             def.ret = ret;
@@ -362,19 +394,20 @@ pub(in crate::ts) fn extract_with_queries(
     }
     if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
         ts_const_defs(tree.root_node(), src, &mut out.defs);
-        ts_callable_fields(tree.root_node(), src, &mut out.defs);
-        if matches!(l, Lang::Ts | Lang::Tsx) {
-            ts_generic_calls(tree.root_node(), src, &mut out.calls);
-        }
+        ts_callable_and_generic(
+            tree.root_node(),
+            src,
+            matches!(l, Lang::Ts | Lang::Tsx),
+            &mut out.defs,
+            &mut out.calls,
+        );
     }
     if *l == Lang::Python {
         py_callable_fields(tree.root_node(), src, &mut out.defs);
         py_value_defs(tree.root_node(), src, &mut out.defs);
     }
     if *l == Lang::Rust {
-        out.rust_links
-            .extend(rust_trait_links(tree.root_node(), src));
-        rust_extra_extract(tree.root_node(), src, &mut out);
+        rust_extra_and_trait_links(tree.root_node(), src, &mut out);
     }
     if *l == Lang::C {
         c::extract(tree.root_node(), src, &mut out);
@@ -435,6 +468,7 @@ pub(in crate::ts) fn extract_with_queries(
     if *l == Lang::Python {
         out.py_all = python_all(tree.root_node(), src);
     }
+    let mut rust_aliases: FxHashMap<String, (String, bool)> = FxHashMap::default();
     let mut it = w.cursor.matches(imp, tree.root_node(), src);
     while let Some(m) = it.next() {
         for c in m.captures() {
@@ -452,24 +486,32 @@ pub(in crate::ts) fn extract_with_queries(
                     if top {
                         out.top_imports.insert(bound.clone());
                     }
-                    if text.contains(&format!("* as {bound}")) {
+                    if contains_star_as(text, &bound) {
                         out.namespaces.insert(bound.clone());
                     }
                     // One name imported from two modules (in different scopes of a file) has no single identity.
                     // An alias (`use a::Other as Builder`) records the original name in `rust_links` for Rust.
                     if *l == Lang::Rust {
-                        let key = format!("\0alias\0{bound}");
-                        let has_alias = out.rust_links.iter().any(|(k, _)| *k == key);
                         let other_module = out.imports.get(&bound).is_some_and(|m| *m != module);
                         if let Some(orig) = rust_use_orig_name(text, &bound) {
                             let val = format!("{module}::{orig}");
-                            if out.rust_links.iter().any(|(k, v)| *k == key && *v != val)
-                                || (!has_alias && other_module)
-                            {
+                            let conflict = match rust_aliases.get_mut(&bound) {
+                                Some((first, multi)) => {
+                                    if *first != val {
+                                        *multi = true;
+                                    }
+                                    *multi
+                                }
+                                None => {
+                                    rust_aliases.insert(bound.clone(), (val.clone(), false));
+                                    other_module
+                                }
+                            };
+                            if conflict {
                                 out.conflicting.insert(bound.clone());
                             }
-                            out.rust_links.push((key, val));
-                        } else if other_module || has_alias {
+                            out.rust_links.push((format!("\0alias\0{bound}"), val));
+                        } else if other_module || rust_aliases.contains_key(&bound) {
                             out.conflicting.insert(bound.clone());
                         }
                     }
@@ -520,6 +562,137 @@ pub(in crate::ts) fn java_arity(node: Node, l: Lang) -> Option<usize> {
     let kinds: SmallVec<[&str; 8]> = params.named_children(&mut c).map(|p| p.kind()).collect();
     (!kinds.contains(&"spread_parameter"))
         .then(|| kinds.iter().filter(|k| **k == "formal_parameter").count())
+}
+
+/// Per-item pre-indexed local bindings for O(item_bytes + bare_calls) `binds_locally` queries.
+pub(in crate::ts) struct LocalBindings {
+    /// Earliest byte offset (`name_end + min_suf_len`) where each exact-delimited name is bound.
+    by_name: FxHashMap<String, usize>,
+    /// `(ident_start, end_after_suf)` pairs for ` := ` bindings, where the original rule allows suffix matches.
+    walrus: Vec<(usize, usize)>,
+}
+
+impl LocalBindings {
+    pub(in crate::ts) fn build(text: &str, from: usize, item_end: usize) -> Self {
+        let mut by_name: FxHashMap<String, usize> = FxHashMap::default();
+        let mut walrus: Vec<(usize, usize)> = Vec::new();
+        let slice = &text[from..item_end];
+        let mut record = |name: &str, end_pos: usize| {
+            if name.is_empty() {
+                return;
+            }
+            let abs_end = from + end_pos;
+            by_name
+                .entry(name.to_string())
+                .and_modify(|e| {
+                    if abs_end < *e {
+                        *e = abs_end;
+                    }
+                })
+                .or_insert(abs_end);
+        };
+        let bytes = slice.as_bytes();
+        // Record `walrus` (` := `) sites.
+        for (i, _) in slice.match_indices(" := ") {
+            let mut s = i;
+            while s > 0 && !matches!(bytes[s - 1], b' ' | b'\t' | b'\n' | b'\r' | b',' | b';') {
+                s -= 1;
+            }
+            while s < i && !slice.is_char_boundary(s) {
+                s += 1;
+            }
+            walrus.push((from + s, from + i + 4));
+        }
+        // Record `pre` keyword bindings: `let `, `let mut `, `const `, `var `.
+        for kw in ["let mut ", "let ", "const ", "var "] {
+            for (i, _) in slice.match_indices(kw) {
+                let start = i + kw.len();
+                let rest = &slice[start..];
+                let end_rel = if kw == "let mut " {
+                    rest.find(' ')
+                } else {
+                    rest.find([' ', '='])
+                };
+                if let Some(rel) = end_rel {
+                    record(&rest[..rel], start + rel + 1);
+                }
+            }
+        }
+        // Record ` = ` bindings preceded by `' '` (exact word).
+        for (i, _) in slice.match_indices(" = ") {
+            let pre = &slice[..i];
+            if let Some(ws) = pre.rfind(' ') {
+                let name = &pre[ws + 1..];
+                if !name.is_empty() {
+                    record(name, i + 3);
+                }
+            }
+        }
+        // Record `(` and `, ` parameter bindings followed by `:`, `,`, or `)`.
+        for (i, b) in bytes.iter().enumerate() {
+            let (start, allow_arrow) = if *b == b'(' {
+                (i + 1, true)
+            } else if *b == b',' && bytes.get(i + 1) == Some(&b' ') {
+                (i + 2, true)
+            } else {
+                continue;
+            };
+            let rest = &slice[start..];
+            if let Some(rel) = rest.find([':', ',', ')', ' ', '\n', '(', ';']) {
+                let ch = rest.as_bytes()[rel];
+                if matches!(ch, b':' | b',' | b')') {
+                    record(&rest[..rel], start + rel + 1);
+                } else if allow_arrow && rest[rel..].starts_with(" =>") {
+                    record(&rest[..rel], start + rel + 3);
+                }
+            }
+        }
+        // Record `async x =>` arrow bindings.
+        for (i, _) in slice.match_indices("async ") {
+            let start = i + 6;
+            let rest = &slice[start..];
+            let trimmed_start = rest.len() - rest.trim_start().len();
+            let ns = start + trimmed_start;
+            if let Some(rel) = slice[ns..].find(" =>") {
+                let candidate = &slice[ns..ns + rel];
+                if !candidate.contains([' ', '\t', '\n', '\r', '(', ')', '{', '}', ';', ',']) {
+                    record(candidate, ns + rel + 3);
+                }
+            }
+        }
+        // Record `|x|` and `|x,` closure bindings.
+        for (i, _) in slice.match_indices('|') {
+            let start = i + 1;
+            if let Some(rel) = slice[start..].find(['|', ',', ' ', '\n']) {
+                let ch = slice.as_bytes()[start + rel];
+                if matches!(ch, b'|' | b',') {
+                    record(&slice[start..start + rel], start + rel + 1);
+                }
+            }
+        }
+        Self { by_name, walrus }
+    }
+
+    pub(in crate::ts) fn is_bound(&self, text: &str, name: &str, call_end: usize) -> bool {
+        if self
+            .by_name
+            .get(name)
+            .is_some_and(|&min_end| min_end <= call_end)
+        {
+            return true;
+        }
+        if !self.walrus.is_empty() {
+            for &(ws, we) in &self.walrus {
+                if we > call_end {
+                    break;
+                }
+                if text[ws..we - 4].ends_with(name) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 pub(in crate::ts) fn binds_locally(
@@ -637,7 +810,12 @@ pub(in crate::ts) fn swap_self_base(b: Base, owner: Option<&str>) -> Option<Base
 }
 
 pub(in crate::ts) fn assigns(t: &str, name: &str) -> bool {
-    word_at(t, name).into_iter().any(|i| {
+    t.match_indices(name).any(|(i, _)| {
+        if t[..i].chars().next_back().is_some_and(is_ident)
+            || t[i + name.len()..].chars().next().is_some_and(is_ident)
+        {
+            return false;
+        }
         let after = t[i + name.len()..].trim_start();
         (after.starts_with('=') && !after.starts_with("=="))
             || after
@@ -705,7 +883,12 @@ pub(in crate::ts) fn param_type(params: Node, name: &str, src: &[u8]) -> Option<
 
 /// Whether `t` may assign `name`: `name =` (not `==`), `name +=`, `name:`, `for name`, `as name`, `let/const/var name`.
 pub(in crate::ts) fn rebinds(t: &str, name: &str) -> bool {
-    word_at(t, name).into_iter().any(|i| {
+    t.match_indices(name).any(|(i, _)| {
+        if t[..i].chars().next_back().is_some_and(is_ident)
+            || t[i + name.len()..].chars().next().is_some_and(is_ident)
+        {
+            return false;
+        }
         let after = t[i + name.len()..].trim_start();
         let before = t[..i].trim_end();
         (!before.ends_with('.')

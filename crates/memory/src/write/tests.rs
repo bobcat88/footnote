@@ -2648,4 +2648,361 @@ mod async_embed_tests {
             "drain_async_embed_queue allocs_per_job={allocs_per_job} (total={total_allocs}) exceeded ceiling 350"
         );
     }
+
+    #[test]
+    fn pending_count_and_requeue_failed_explain_query_plans() {
+        let (_dir, c) = test_db();
+        ensure_async_embed_queue(&c).unwrap();
+
+        let explain = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(args, |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        let pending_plan = explain(super::super::async_embed::PENDING_COUNT_SQL, &[&"[\"m1\"]"]);
+        assert!(
+            pending_plan
+                .iter()
+                .any(|d| d.contains("async_embed_queue_model_status"))
+                && !pending_plan.iter().any(|d| d.contains("source_status")),
+            "pending_count must drive from async_embed_queue_model_status without source_status, got: {pending_plan:?}"
+        );
+
+        let requeue_plan = explain(
+            super::super::async_embed::REQUEUE_FAILED_SQL,
+            &[&100i64, &"[\"m1\"]"],
+        );
+        assert!(
+            requeue_plan
+                .iter()
+                .any(|d| d.contains("CORRELATED SCALAR SUBQUERY"))
+                && requeue_plan
+                    .iter()
+                    .any(|d| d.contains("SEARCH ch USING INTEGER PRIMARY KEY"))
+                && !requeue_plan.iter().any(|d| d.contains("source_status")),
+            "requeue_failed_for_models must use correlated EXISTS PK lookup without source_status scan, got: {requeue_plan:?}"
+        );
+    }
+
+    #[test]
+    fn has_files_explain_query_plan_uses_range_index_seek() {
+        let (_dir, c) = test_db();
+        let mut stmt = c
+            .prepare("EXPLAIN QUERY PLAN SELECT EXISTS(SELECT 1 FROM sources WHERE path < 'memory:' OR path >= 'memory;')")
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|d| d.contains("MULTI-INDEX OR"))
+                && !plan.iter().any(|d| d.contains("SCAN sources")),
+            "has_files must use MULTI-INDEX OR range seek instead of SCAN sources, got: {plan:?}"
+        );
+        assert!(!has_files(&c).unwrap());
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('r','src/lib.rs','h',1,'indexed','text')",
+            [],
+        )
+        .unwrap();
+        assert!(has_files(&c).unwrap());
+    }
+
+    #[test]
+    fn write_memory_tx_revision_1_and_revival_clears_stale_side_tables() {
+        let (_dir, mut c) = test_db();
+        // Revision 1: fresh insert populates chunk, tags, anchors, and handoff context.
+        let saved = remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "Revival target memory for stale side-table cleanup.",
+                "observed_at": "2026-12-20",
+                "tags": ["old-tag"],
+                "code": ["src/old.rs"]
+            }]),
+            &[],
+            "cli",
+            Some("alpha"),
+            None,
+        )
+        .unwrap();
+        let chunk_v1 = saved["stored"][0]["id"].as_i64().unwrap();
+        let src_id = source_of(&c, chunk_v1);
+        let rev1: i64 = c
+            .query_row("SELECT revision FROM sources WHERE id=?1", [src_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rev1, 1);
+
+        // Attach a synthetic stale handoff context row and retire the source so next write revives it (revision > 1).
+        c.execute(
+            "INSERT OR REPLACE INTO memory_handoff_context(source_id, context) VALUES(?1, 'stale-ctx')",
+            [src_id],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE sources SET status='forgotten', revision=revision+1 WHERE id=?1",
+            [src_id],
+        )
+        .unwrap();
+
+        // Revision > 1 revival with new tags and anchors must clear all 4 side tables.
+        let revived = remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "Revival target memory for stale side-table cleanup.",
+                "observed_at": "2026-12-22",
+                "tags": ["new-tag"],
+                "code": ["src/new.rs"]
+            }]),
+            &[],
+            "cli",
+            Some("alpha"),
+            None,
+        )
+        .unwrap();
+        let chunk_v2 = revived["stored"][0]["id"].as_i64().unwrap();
+        assert_eq!(source_of(&c, chunk_v2), src_id);
+        let rev2: i64 = c
+            .query_row("SELECT revision FROM sources WHERE id=?1", [src_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(rev2 > 1, "expected revision > 1 on revival, got {rev2}");
+
+        let chunk_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE source_id=?1",
+                [src_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunk_count, 1, "revival must delete old chunk row");
+
+        let tags: Vec<String> = c
+            .prepare("SELECT tag FROM memory_tags WHERE source_id=?1 ORDER BY tag")
+            .unwrap()
+            .query_map([src_id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tags, vec!["new-tag"]);
+
+        let anchors: Vec<String> = c
+            .prepare("SELECT anchor FROM memory_anchors WHERE source_id=?1 ORDER BY anchor")
+            .unwrap()
+            .query_map([src_id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(anchors, vec!["src/new.rs"]);
+
+        let ctx_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM memory_handoff_context WHERE source_id=?1",
+                [src_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ctx_count, 0, "revival must clear stale handoff context");
+    }
+
+    #[test]
+    fn batched_drain_savepoint_isolates_failing_chunk_while_committing_peers() {
+        let (_dir, mut c) = test_db();
+        let model = "m-sp".to_string();
+        let cfg = AsyncEmbedConfig {
+            max_attempts: 3,
+            base_backoff_secs: 2,
+            max_backoff_secs: 60,
+            batch_limit: 16,
+            ..AsyncEmbedConfig::default()
+        };
+
+        let existing_fix = save_one(
+            &mut c,
+            "Baseline fix for batched savepoint isolation test.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("seed-sp"),
+        );
+        seed_chunk_vector(&c, &model, existing_fix, &unit_with_cosine(1.0));
+
+        let fix_1 = save_one(
+            &mut c,
+            "Incoming fix 1 for savepoint isolation.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("sess-ok-1"),
+        );
+        let fix_2 = save_one(
+            &mut c,
+            "Incoming fix 2 that fails recurrence trigger.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("sess-fail-2"),
+        );
+        let fix_3 = save_one(
+            &mut c,
+            "Incoming fix 3 for savepoint isolation.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("sess-ok-3"),
+        );
+
+        let batch_exclude = HashSet::from([fix_1, fix_2, fix_3]);
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_1, fix_2, fix_3],
+            std::slice::from_ref(&model),
+            "sp-batch",
+            &batch_exclude,
+            cfg,
+            1_000,
+        )
+        .unwrap();
+
+        // Ensure memory_recurrences exists so we can attach a selective trigger for fix_2 only.
+        crate::recurrence::record_recurrence(&mut c, existing_fix, "seed-sp", "seed").unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fail_only_fix_2_recurrence
+             BEFORE INSERT ON memory_recurrences
+             WHEN NEW.session_id = 'sess-fail-2'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated fix_2 recurrence failure');
+             END;",
+        )
+        .unwrap();
+
+        let d1 = drain_async_embed_queue(&mut c, cfg, 1_000, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d1.claimed, 3);
+        assert_eq!(d1.completed, 2);
+        assert_eq!(d1.retried, 1);
+        assert_eq!(d1.failed, 0);
+        assert!(d1.hints_by_chunk.contains_key(&fix_1));
+        assert!(!d1.hints_by_chunk.contains_key(&fix_2));
+        assert!(d1.hints_by_chunk.contains_key(&fix_3));
+        assert!(persisted_async_hints(&c, fix_1).unwrap().is_some());
+        assert!(persisted_async_hints(&c, fix_2).unwrap().is_none());
+        assert!(persisted_async_hints(&c, fix_3).unwrap().is_some());
+
+        let (st2, err2): (String, Option<String>) = c
+            .query_row(
+                "SELECT status, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st2, "pending");
+        assert!(
+            err2.as_deref()
+                .unwrap_or("")
+                .contains("simulated fix_2 recurrence failure")
+        );
+
+        let recs = recurrence_rows(&c);
+        let existing_src = source_of(&c, existing_fix);
+        assert!(recs.contains(&(
+            existing_src,
+            "sess-ok-1".to_string(),
+            "possible_supersedes".to_string()
+        )));
+        assert!(recs.contains(&(
+            existing_src,
+            "sess-ok-3".to_string(),
+            "possible_supersedes".to_string()
+        )));
+        assert!(!recs.iter().any(|(_, s, _)| s == "sess-fail-2"));
+
+        // Drop trigger and retry fix_2 after backoff.
+        c.execute_batch("DROP TRIGGER fail_only_fix_2_recurrence;")
+            .unwrap();
+        let d2 = drain_async_embed_queue(&mut c, cfg, 1_002, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d2.claimed, 1);
+        assert_eq!(d2.completed, 1);
+        assert_eq!(d2.retried, 0);
+        assert!(persisted_async_hints(&c, fix_2).unwrap().is_some());
+        assert!(recurrence_rows(&c).contains(&(
+            existing_src,
+            "sess-fail-2".to_string(),
+            "possible_supersedes".to_string()
+        )));
+    }
+
+    #[test]
+    fn reconcile_batch_preserves_per_chunk_self_exclude_so_recovered_peers_hint_each_other() {
+        let (_dir, mut c) = test_db();
+        let model = "m-rec".to_string();
+        let cfg = AsyncEmbedConfig::default();
+
+        let peer_a = save_one(
+            &mut c,
+            "Recovered peer memory A in scope alpha.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        let peer_b = save_one(
+            &mut c,
+            "Recovered peer memory B in scope alpha.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+
+        assert_eq!(
+            reconcile_missing_async_embeds(&mut c, std::slice::from_ref(&model), cfg, 500).unwrap(),
+            2
+        );
+        let excl_a: String = c
+            .query_row(
+                "SELECT exclude_ids_json FROM async_embed_queue WHERE chunk_id=?1",
+                [peer_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let excl_b: String = c
+            .query_row(
+                "SELECT exclude_ids_json FROM async_embed_queue WHERE chunk_id=?1",
+                [peer_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(excl_a, format!("[{peer_a}]"));
+        assert_eq!(excl_b, format!("[{peer_b}]"));
+
+        let drain = drain_async_embed_queue(&mut c, cfg, 501, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drain.completed, 2);
+        let hints_a = persisted_async_hints(&c, peer_a).unwrap().unwrap();
+        let hints_b = persisted_async_hints(&c, peer_b).unwrap().unwrap();
+        assert!(hints_a.iter().any(|h| h["id"].as_i64() == Some(peer_b)));
+        assert!(hints_b.iter().any(|h| h["id"].as_i64() == Some(peer_a)));
+    }
 }

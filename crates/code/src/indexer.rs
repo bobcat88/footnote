@@ -729,7 +729,8 @@ pub(crate) fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    let counts = write_known(&building, b.root, &b.docs, b.origin, &flags, &known)?;
+    let (counts, mut conn) =
+        write_known_open(&building, b.root, &b.docs, b.origin, &flags, &known)?;
     // Change tracking needs the parser's view of every file; a compiler graph whose parser pass failed stays untracked.
     if let Some(p) = &b.parsed {
         let canon_root = std::fs::canonicalize(b.root).ok();
@@ -764,12 +765,12 @@ pub(crate) fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
                 sha,
             });
         }
-        sync::record(
-            &building,
+        sync::record_on_conn(
+            &mut conn,
             &sync::Record {
                 snapshot: b.snap,
                 seen: &p.seen,
-                docs: rows,
+                docs: &rows,
                 precise_at: (b.origin == "compiler").then(footnote_core::now_secs_i64),
                 truncated,
             },
@@ -778,16 +779,16 @@ pub(crate) fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
         b.store.commit(&p.seen)?;
     } else if let Some(e) = &b.parser_failed {
         // Untracked: syncs back off for `sync::PARSER_RETRY_SECS` instead of rebuilding after every edit or query.
-        let c = rusqlite::Connection::open(&building)?;
-        c.execute(
+        conn.execute(
             "INSERT OR REPLACE INTO meta VALUES('parser_failed_at', ?1)",
             [footnote_core::now_secs_i64().to_string()],
         )?;
-        c.execute(
+        conn.execute(
             "INSERT OR REPLACE INTO meta VALUES('parser_failed', ?1)",
             [e.as_str()],
         )?;
     }
+    drop(conn);
     replace_db(&building, b.db)?;
     building_guard.disarm();
     sync::forget_check(b.db);
@@ -1180,8 +1181,25 @@ pub(crate) fn write(
     write_known(db, root, docs, origin, compiler, &HashMap::new())
 }
 
+/// Depth-2 block prefix matching `src/hook/workspace.rs::code_block_depth2`.
+pub(crate) fn code_block_depth2(path: &str) -> std::borrow::Cow<'_, str> {
+    let mut seps = path.match_indices(['/', '\\']);
+    let Some((first, _)) = seps.next() else {
+        return std::borrow::Cow::Borrowed(".");
+    };
+    let end = seps.next().map_or(first, |(second, _)| second);
+    let prefix = &path[..end];
+    if prefix.is_empty() {
+        std::borrow::Cow::Borrowed(".")
+    } else if prefix.contains('\\') {
+        std::borrow::Cow::Owned(prefix.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(prefix)
+    }
+}
+
 /// `write`, where `known` maps the files the parser has just read (through the same link and root checks) to their hash, so
-/// they are not opened again.
+/// they are not opened again. If `sync_locked` queued a pending sync record for `db`, writes it on the same open connection.
 pub(crate) fn write_known(
     db: &Path,
     root: &Path,
@@ -1190,6 +1208,21 @@ pub(crate) fn write_known(
     compiler: &[bool],
     known: &HashMap<String, String>,
 ) -> Result<(usize, usize, usize)> {
+    let (counts, mut conn) = write_known_open(db, root, docs, origin, compiler, known)?;
+    sync::record_pending_on_conn(db, &mut conn)?;
+    drop(conn);
+    Ok(counts)
+}
+
+/// `write_known`, returning the open write connection on `<building>` so `sync::record_on_conn` reuses its cache and locks.
+pub(crate) fn write_known_open(
+    db: &Path,
+    root: &Path,
+    docs: &[scip::Document],
+    origin: &str,
+    compiler: &[bool],
+    known: &HashMap<String, String>,
+) -> Result<((usize, usize, usize), Connection)> {
     let mut c = Connection::open(db)?;
     // `.building` is disposable and atomically renamed into `db` only after commit, so skip journal/fsync overhead.
     c.execute_batch(
@@ -1233,6 +1266,8 @@ pub(crate) fn write_known(
     // two test files with a `fn run` define the same symbol (#197). Each definition is kept, per file, and a reference goes to
     // the one in its own file first.
     let mut own = HashMap::<(usize, &str), i64>::new();
+    let mut summary_blocks: HashSet<String> = HashSet::new();
+    let mut summary_symbols: usize = 0;
     {
         let mut add_file = tx.prepare("INSERT INTO files(path, sha256) VALUES(?1, ?2)")?;
         let mut add_sym = tx.prepare(
@@ -1242,6 +1277,10 @@ pub(crate) fn write_known(
             add_file.execute(params![rel, sha])?;
             let file = tx.last_insert_rowid();
             file_ids.push(file);
+            let block = code_block_depth2(rel);
+            if !summary_blocks.contains(block.as_ref()) {
+                summary_blocks.insert(block.into_owned());
+            }
             let file_members = members(d);
             for o in d
                 .occurrences
@@ -1279,6 +1318,9 @@ pub(crate) fn write_known(
                     line_of(o.range[0]),
                     line_of(end)
                 ])?;
+                if sym_kind != "module" {
+                    summary_symbols += 1;
+                }
                 let id = tx.last_insert_rowid();
                 ids.entry(&o.symbol).or_insert(id);
                 own.insert((di, &o.symbol), id);
@@ -1380,8 +1422,17 @@ pub(crate) fn write_known(
     if !indexes_sql.is_empty() {
         tx.execute_batch(&indexes_sql.join(";"))?;
     }
+    let summary_files = valid_docs.len();
+    for (k, v) in [
+        ("summary_version", "1".to_string()),
+        ("summary_files", summary_files.to_string()),
+        ("summary_blocks", summary_blocks.len().to_string()),
+        ("summary_symbols", summary_symbols.to_string()),
+    ] {
+        tx.execute("INSERT OR REPLACE INTO meta VALUES(?1, ?2)", params![k, v])?;
+    }
     tx.commit()?;
-    Ok((valid_docs.len(), ids.len(), refs))
+    Ok(((valid_docs.len(), ids.len(), refs), c))
 }
 
 #[cfg(test)]

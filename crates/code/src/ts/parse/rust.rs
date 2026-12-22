@@ -181,53 +181,14 @@ pub(in crate::ts) fn rust_is_test_def(node: Node, src: &[u8]) -> bool {
     false
 }
 
-pub(in crate::ts) fn rust_trait_links(root: Node, src: &[u8]) -> Vec<(String, String)> {
-    let text = |n: Node| n.utf8_text(src).ok().map(|t| t.trim().to_string());
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        match n.kind() {
-            "impl_item" => {
-                if let (Some(t), Some(tr)) = (
-                    n.child_by_field_name("type").and_then(text),
-                    n.child_by_field_name("trait").and_then(text),
-                ) && !["Box<", "Arc<", "Rc<"]
-                    .iter()
-                    .any(|w| t.trim_start_matches(['&', ' ']).starts_with(w))
-                {
-                    out.push((t, tr));
-                }
-            }
-            "trait_item" => {
-                if let (Some(name), Some(bounds)) = (
-                    n.child_by_field_name("name").and_then(text),
-                    n.child_by_field_name("bounds"),
-                ) {
-                    let mut c = bounds.walk();
-                    out.extend(bounds.named_children(&mut c).filter_map(|b| {
-                        matches!(
-                            b.kind(),
-                            "type_identifier" | "generic_type" | "scoped_type_identifier"
-                        )
-                        .then(|| text(b))
-                        .flatten()
-                        .map(|b| (name.clone(), b))
-                    }));
-                }
-            }
-            _ => {}
-        }
-        let mut c = n.walk();
-        stack.extend(n.named_children(&mut c));
-    }
-    out
-}
-
 /// Given a `use` text and an alias `bound`, return the original item name if `...Orig as bound` appears.
 pub(in crate::ts) fn rust_use_orig_name<'a>(text: &'a str, bound: &str) -> Option<&'a str> {
-    let needle = format!(" as {bound}");
-    let idx = text.match_indices(&needle).find_map(|(i, _)| {
-        let after = text[i + needle.len()..].chars().next();
+    let idx = text.match_indices(" as ").find_map(|(i, _)| {
+        let rest = &text[i + 4..];
+        if !rest.starts_with(bound) {
+            return None;
+        }
+        let after = rest[bound.len()..].chars().next();
         (!after.is_some_and(|c| c.is_alphanumeric() || c == '_')).then_some(i)
     })?;
     let before = text[..idx].trim_end();
@@ -310,13 +271,12 @@ pub(in crate::ts) fn declared(e: Node, src: &[u8], depth: u8) -> Option<(Base, V
     while let Some(p) = child.parent() {
         match p.kind() {
             "block" => {
-                let mut c = p.walk();
-                let lets: Vec<Node> = p
-                    .named_children(&mut c)
-                    .take_while(|k| k.end_byte() <= child.start_byte())
-                    .filter(|k| k.kind() == "let_declaration")
-                    .collect();
-                for l in lets.iter().rev() {
+                let mut prev = child.prev_named_sibling();
+                while let Some(l) = prev {
+                    prev = l.prev_named_sibling();
+                    if l.kind() != "let_declaration" || l.end_byte() > child.start_byte() {
+                        continue;
+                    }
                     let pat = l.child_by_field_name("pattern")?.utf8_text(src).ok()?;
                     if strip_pat_binding(pat) == name {
                         if let Some(t) = l.child_by_field_name("type") {

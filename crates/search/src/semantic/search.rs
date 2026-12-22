@@ -5,7 +5,7 @@ use super::cache::{
 use super::fuse::{Cand, Dense, DenseMeta, OwnedMeta, fuse};
 use super::lang::model_z_weights;
 use super::pool::query_vectors;
-use super::quant::dot_i8;
+use super::quant::{dot_kernel, dot_query_vnni_kernel, sum_i8_simd_prefix};
 use super::{
     ALPHA, MAX_MODELS, POOL, SHORTLIST, chunk_signature_matches, chunk_text, helper_hash, identity,
     read_snapshot, record_signature, scan_limit, stored_helper,
@@ -1020,6 +1020,39 @@ fn build_answer(
     Ok((results, records))
 }
 
+#[inline]
+fn seek_sorted_key(keys: &[(u8, i64)], cur: &mut usize, key: (u8, i64)) -> Option<usize> {
+    let tail = keys.get(*cur..)?;
+    const LINEAR_LIMIT: usize = 8;
+    let probe_end = tail.len().min(LINEAR_LIMIT);
+    for (offset, &k) in tail[..probe_end].iter().enumerate() {
+        match k.cmp(&key) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Equal => {
+                let idx = *cur + offset;
+                *cur = idx + 1;
+                return Some(idx);
+            }
+            std::cmp::Ordering::Greater => {
+                *cur += offset;
+                return None;
+            }
+        }
+    }
+    *cur += probe_end;
+    match keys[*cur..].binary_search(&key) {
+        Ok(offset) => {
+            let idx = *cur + offset;
+            *cur = idx + 1;
+            Some(idx)
+        }
+        Err(offset) => {
+            *cur += offset;
+            None
+        }
+    }
+}
+
 /// Mean dense cosine similarity between each chunk in `targets` and each chunk in `candidates`,
 /// using the stored int8 vectors of `model_identities` (which must all be live and match in signature).
 ///
@@ -1037,70 +1070,210 @@ pub fn similar_chunks(
     if model_identities.is_empty() || targets.is_empty() || candidates.is_empty() || limit == 0 {
         return Ok(HashMap::new());
     }
+    let snapshot = read_snapshot(c)?;
+    let c = snapshot.as_deref().unwrap_or(c);
     if !scans_every_vector(c, model_identities.iter().map(String::as_str))? {
         return Ok(HashMap::new());
     }
-    let mats = model_identities
-        .iter()
-        .map(|id| matrix(c, id))
-        .collect::<Result<Vec<_>>>()?;
+    let mut mats = Vec::with_capacity(model_identities.len());
+    let mut fp0 = None;
+    for (idx, id) in model_identities.iter().enumerate() {
+        if idx == 0 {
+            let (m, fp) = matrix_with_fp(c, id)?;
+            fp0 = Some(fp);
+            mats.push(m);
+        } else {
+            mats.push(matrix(c, id)?);
+        }
+    }
     if mats.iter().any(|m| m.keys.is_empty() || m.dim == 0) {
         return Ok(HashMap::new());
     }
-    let v = verified(c, &model_identities[0], &mats[0])?;
-    let m0 = &mats[0];
-
-    let resolve = |chunk_id: i64| -> Option<Vec<usize>> {
-        let i0 = m0.keys.binary_search(&(0, chunk_id)).ok()?;
-        if !v.current[i0] {
-            return None;
-        }
-        let sig0 = &m0.sigs[i0];
-        let mut indices = Vec::with_capacity(mats.len());
-        indices.push(i0);
-        for m in &mats[1..] {
-            let j = m.keys.binary_search(&(0, chunk_id)).ok()?;
-            if m.sigs[j] != *sig0 {
-                return None;
-            }
-            indices.push(j);
-        }
-        Some(indices)
+    let v = match fp0 {
+        Some(fp) => verified_with_fp(c, &model_identities[0], &mats[0], Some(fp))?,
+        None => verified(c, &model_identities[0], &mats[0])?,
     };
+    let m0 = &mats[0];
+    let n_models = mats.len();
 
     let mut cand_ids: Vec<i64> = candidates.iter().copied().collect();
     cand_ids.sort_unstable();
-    let cand_rows: Vec<(i64, Vec<usize>)> = cand_ids
-        .into_iter()
-        .filter_map(|cid| resolve(cid).map(|idx| (cid, idx)))
-        .collect();
-    if cand_rows.is_empty() {
+
+    let inv_models = 1.0 / (n_models as f64);
+    let vnni = dot_query_vnni_kernel();
+    let dot = dot_kernel();
+    let mut out: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
+
+    if n_models <= MAX_MODELS {
+        let mut cursors = [0usize; MAX_MODELS];
+        let mut cand_rows: Vec<(i64, [usize; MAX_MODELS])> = Vec::with_capacity(cand_ids.len());
+        'cand_inline: for cid in cand_ids {
+            let key = (0u8, cid);
+            let Some(i0) = seek_sorted_key(&m0.keys, &mut cursors[0], key) else {
+                continue;
+            };
+            if !v.current[i0] {
+                continue;
+            }
+            let sig0 = &m0.sigs[i0];
+            let mut indices = [0usize; MAX_MODELS];
+            indices[0] = i0;
+            for (mi, m) in mats.iter().enumerate().skip(1) {
+                let Some(j) = seek_sorted_key(&m.keys, &mut cursors[mi], key) else {
+                    continue 'cand_inline;
+                };
+                if m.sigs[j] != *sig0 {
+                    continue 'cand_inline;
+                }
+                indices[mi] = j;
+            }
+            cand_rows.push((cid, indices));
+        }
+        if cand_rows.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut t_sums = [0i32; MAX_MODELS];
+        'target_inline: for &tid in targets {
+            let key = (0u8, tid);
+            let Ok(i0) = m0.keys.binary_search(&key) else {
+                continue;
+            };
+            if !v.current[i0] {
+                continue;
+            }
+            let sig0 = &m0.sigs[i0];
+            let mut t_idx = [0usize; MAX_MODELS];
+            t_idx[0] = i0;
+            for (mi, m) in mats.iter().enumerate().skip(1) {
+                let Ok(j) = m.keys.binary_search(&key) else {
+                    continue 'target_inline;
+                };
+                if m.sigs[j] != *sig0 {
+                    continue 'target_inline;
+                }
+                t_idx[mi] = j;
+            }
+            if vnni.is_some() {
+                for (mi, m) in mats.iter().enumerate() {
+                    let ti = t_idx[mi];
+                    t_sums[mi] = sum_i8_simd_prefix(&m.q[ti * m.dim..(ti + 1) * m.dim]);
+                }
+            }
+            let mut hits: Vec<(i64, f64)> = Vec::new();
+            for &(cid, c_idx) in &cand_rows {
+                if cid == tid {
+                    continue;
+                }
+                let mut sum = 0.0f64;
+                for (mi, m) in mats.iter().enumerate() {
+                    let ti = t_idx[mi];
+                    let ci = c_idx[mi];
+                    let t_row = &m.q[ti * m.dim..(ti + 1) * m.dim];
+                    let c_row = &m.q[ci * m.dim..(ci + 1) * m.dim];
+                    let raw = match vnni {
+                        Some(f) => f(c_row, t_row, t_sums[mi]),
+                        None => dot(c_row, t_row),
+                    };
+                    let cos =
+                        ((raw as f64) * (m.scale[ti] as f64 * m.scale[ci] as f64)).clamp(-1.0, 1.0);
+                    sum += cos;
+                }
+                let mean = sum * inv_models;
+                if mean > min_cosine {
+                    hits.push((cid, mean));
+                }
+            }
+            if !hits.is_empty() {
+                super::fuse::top_sorted(&mut hits, limit, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0))
+                });
+                out.insert(tid, hits);
+            }
+        }
+        return Ok(out);
+    }
+
+    // Fallback for callers passing more than `MAX_MODELS` identities: flat index slab (no per-candidate Vec).
+    let mut cursors = vec![0usize; n_models];
+    let mut cand_kept: Vec<i64> = Vec::with_capacity(cand_ids.len());
+    let mut cand_indices: Vec<usize> = Vec::with_capacity(cand_ids.len() * n_models);
+    let mut row_buf = vec![0usize; n_models];
+    'cand_flat: for cid in cand_ids {
+        let key = (0u8, cid);
+        let Some(i0) = seek_sorted_key(&m0.keys, &mut cursors[0], key) else {
+            continue;
+        };
+        if !v.current[i0] {
+            continue;
+        }
+        let sig0 = &m0.sigs[i0];
+        row_buf[0] = i0;
+        for (mi, m) in mats.iter().enumerate().skip(1) {
+            let Some(j) = seek_sorted_key(&m.keys, &mut cursors[mi], key) else {
+                continue 'cand_flat;
+            };
+            if m.sigs[j] != *sig0 {
+                continue 'cand_flat;
+            }
+            row_buf[mi] = j;
+        }
+        cand_kept.push(cid);
+        cand_indices.extend_from_slice(&row_buf);
+    }
+    if cand_kept.is_empty() {
         return Ok(HashMap::new());
     }
 
-    let inv_models = 1.0 / (mats.len() as f64);
-    let mut out: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
-    for &tid in targets {
-        let Some(t_idx) = resolve(tid) else {
+    let mut t_sums = vec![0i32; n_models];
+    'target_flat: for &tid in targets {
+        let key = (0u8, tid);
+        let Ok(i0) = m0.keys.binary_search(&key) else {
             continue;
         };
+        if !v.current[i0] {
+            continue;
+        }
+        let sig0 = &m0.sigs[i0];
+        row_buf[0] = i0;
+        for (mi, m) in mats.iter().enumerate().skip(1) {
+            let Ok(j) = m.keys.binary_search(&key) else {
+                continue 'target_flat;
+            };
+            if m.sigs[j] != *sig0 {
+                continue 'target_flat;
+            }
+            row_buf[mi] = j;
+        }
+        if vnni.is_some() {
+            for (mi, m) in mats.iter().enumerate() {
+                let ti = row_buf[mi];
+                t_sums[mi] = sum_i8_simd_prefix(&m.q[ti * m.dim..(ti + 1) * m.dim]);
+            }
+        }
         let mut hits: Vec<(i64, f64)> = Vec::new();
-        for (cid, c_idx) in &cand_rows {
-            if *cid == tid {
+        for (row_i, &cid) in cand_kept.iter().enumerate() {
+            if cid == tid {
                 continue;
             }
+            let c_idx = &cand_indices[row_i * n_models..(row_i + 1) * n_models];
             let mut sum = 0.0f64;
-            for (m, (&ti, &ci)) in mats.iter().zip(t_idx.iter().zip(c_idx.iter())) {
+            for (mi, m) in mats.iter().enumerate() {
+                let ti = row_buf[mi];
+                let ci = c_idx[mi];
                 let t_row = &m.q[ti * m.dim..(ti + 1) * m.dim];
                 let c_row = &m.q[ci * m.dim..(ci + 1) * m.dim];
-                let cos = ((dot_i8(t_row, c_row) as f64)
-                    * (m.scale[ti] as f64 * m.scale[ci] as f64))
-                    .clamp(-1.0, 1.0);
+                let raw = match vnni {
+                    Some(f) => f(c_row, t_row, t_sums[mi]),
+                    None => dot(c_row, t_row),
+                };
+                let cos =
+                    ((raw as f64) * (m.scale[ti] as f64 * m.scale[ci] as f64)).clamp(-1.0, 1.0);
                 sum += cos;
             }
             let mean = sum * inv_models;
             if mean > min_cosine {
-                hits.push((*cid, mean));
+                hits.push((cid, mean));
             }
         }
         if !hits.is_empty() {

@@ -341,12 +341,13 @@ fn drain_conn_bounded_with_config(
     models: &[PathBuf],
     config: crate::memory::AsyncEmbedConfig,
 ) -> anyhow::Result<DrainOutcome> {
-    drain_conn_bounded_with_runner(
-        conn,
-        models,
-        config,
-        crate::memory::drain_async_embed_queue_with_models,
-    )
+    if models.is_empty() || !crate::memory::has_pending_async_embeds(conn)? {
+        return Ok(DrainOutcome::default());
+    }
+    let resolved = crate::memory::resolve_drain_models(models);
+    drain_conn_bounded_with_runner(conn, models, config, |c, _models, cfg, now| {
+        crate::memory::drain_async_embed_queue_with_resolved_models(c, &resolved, cfg, now)
+    })
 }
 
 fn drain_conn_bounded_with_runner<F>(

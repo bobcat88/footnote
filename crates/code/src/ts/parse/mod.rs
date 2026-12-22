@@ -72,6 +72,14 @@ pub(super) struct Loaded {
     pub(super) truncated: Option<&'static str>,
 }
 
+struct LoadState {
+    loaded: Loaded,
+    root: std::path::PathBuf,
+    canon_root: Option<std::path::PathBuf>,
+    /// True when `loaded.files[i].2` was intentionally left empty because its stamp was pre-verified unchanged.
+    lazy: Vec<bool>,
+}
+
 /// What the extract stage read from the files, merged in file order: definitions and calls with file indexes, and the
 /// per-file tables (imports, re-exports, fields, supertypes) indexed by file.
 pub(super) struct Extracted {
@@ -119,9 +127,13 @@ pub(super) fn parse(
     record_rules: bool,
 ) -> anyhow::Result<Built> {
     let guesses = std::env::var_os("FOOTNOTE_CODE_GUESSES").is_some_and(|v| v == "1");
-    let loaded = load(root, all, max_files, max_bytes);
-    let facts = extract_all(&loaded.files, &loaded.seen, cache);
-    let tables = resolve::Tables::new(&loaded, &facts);
+    let mut state = load_state(root, all, max_files, max_bytes);
+    let facts = extract_all(&mut state, cache);
+    let tables = resolve::Tables::new(&state.loaded, &facts).with_lazy(
+        state.root.as_path(),
+        state.canon_root.as_deref(),
+        &state.lazy,
+    );
     let resolver = resolve::Resolver::new(&tables, &facts.rust_links);
     let linked = link::link_calls(
         project,
@@ -135,14 +147,17 @@ pub(super) fn parse(
         docs: linked.docs,
         resolved: linked.resolved,
         rules: linked.rules,
-        seen: loaded.seen,
-        truncated: loaded.truncated,
+        seen: state.loaded.seen,
+        truncated: state.loaded.truncated,
     })
 }
 
+type FileReadResult = (usize, Vec<u8>, std::fs::Metadata, String);
+
 /// Read the source files among `all`, in order, until a cap ends the walk, and the project-wide facts beside them.
-pub(super) fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> Loaded {
+fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> LoadState {
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
+    let mut lazy: Vec<bool> = Vec::new();
     let mut seen: Vec<Seen> = Vec::new();
     let tsconfigs = load_tsconfigs(root, &all);
     let canon_root = std::fs::canonicalize(root).ok();
@@ -176,6 +191,12 @@ pub(super) fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u
             })
             .count()
             > all.iter().filter(|p| p.ends_with(".c")).count();
+    let verified = crate::sync::take_verified_stamps(root);
+    enum Candidate {
+        Verified(String, Lang, Seen),
+        NeedRead(String, Lang),
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
     for rel in all {
         let Some(l) = lang_of(&rel) else { continue };
         // A `.h` file beside C++ sources is C++, as are isolated headers in a mostly C++ project. In a folder that also
@@ -195,49 +216,177 @@ pub(super) fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u
         if l == Lang::Cpp && !cpp_enabled {
             continue;
         }
-        if files.len() >= max_files {
-            truncated = Some("file count cap");
-            break;
-        }
-        if let Some((b, meta)) = safe_read_repo_file(
-            root,
-            canon_root.as_deref(),
-            &rel,
-            MAX_FILE,
-            &mut clean_dirs,
-            &mut bad_dirs,
-        ) {
-            // `.asm`/`.s` files are HLASM only when they contain mainframe HLASM markers (never x86/ARM).
-            if l == Lang::Hlasm && hlasm::needs_marker_sniff(&rel) && !hlasm::looks_like_hlasm(&b) {
-                continue;
-            }
-            // Deterministic: the first file that would pass the budget ends the walk, so a later small file is not
-            // taken in its place and the same repository always yields the same set.
-            let len = b.len() as u64;
-            if held.saturating_add(len) > max_bytes {
-                truncated = Some("source byte budget");
-                break;
-            }
-            held += len;
-            if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
-                js_stems.insert(strip_js_ext(&rel).to_string());
-            }
-            seen.push(Seen {
-                path: rel.clone(),
-                size: meta.len(),
-                mtime: mtime_ns(&meta),
-                sha: footnote_core::hash(&b),
-            });
-            files.push((rel, l, b));
+        if let Some(v) = verified.as_ref().and_then(|map| map.get(&rel))
+            && let Some((_, meta)) =
+                crate::ts::walk::safe_repo_file_meta(root, &rel, &mut clean_dirs, &mut bad_dirs)
+            && meta.len() <= MAX_FILE
+            && meta.len() == v.size
+            && mtime_ns(&meta) == v.mtime
+        {
+            candidates.push(Candidate::Verified(rel, l, v.clone()));
+        } else {
+            candidates.push(Candidate::NeedRead(rel, l));
         }
     }
-    Loaded {
-        files,
-        seen,
-        tsconfigs,
-        crates,
-        js_stems,
-        truncated,
+    let mut read_slots: Vec<Option<(Vec<u8>, std::fs::Metadata, String)>> =
+        vec![None; candidates.len()];
+    let need_read_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| matches!(c, Candidate::NeedRead(..)).then_some(i))
+        .collect();
+    let threads = if need_read_indices.len() < 4 {
+        1
+    } else {
+        parse_threads().min(need_read_indices.len())
+    };
+    let batch_size = max_files.clamp(64, 1024);
+    let mut read_cursor = 0usize;
+    let mut cand_cursor = 0usize;
+    'outer: while cand_cursor < candidates.len() {
+        // Lazily read the next batch of uncached files so we never read far past `max_files` / `max_bytes`.
+        if read_cursor < need_read_indices.len() && need_read_indices[read_cursor] == cand_cursor {
+            let batch_end = (read_cursor + batch_size).min(need_read_indices.len());
+            let batch = &need_read_indices[read_cursor..batch_end];
+            if threads <= 1 || batch.len() < 4 {
+                for &idx in batch {
+                    if let Candidate::NeedRead(rel, _) = &candidates[idx]
+                        && let Some((b, meta)) = safe_read_repo_file(
+                            root,
+                            canon_root.as_deref(),
+                            rel,
+                            MAX_FILE,
+                            &mut clean_dirs,
+                            &mut bad_dirs,
+                        )
+                    {
+                        let sha = footnote_core::hash(&b);
+                        read_slots[idx] = Some((b, meta, sha));
+                    }
+                }
+            } else {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let batch_workers = threads.min(batch.len());
+                let canon = canon_root.as_deref();
+                let cands_ref = &candidates;
+                let results: Vec<Vec<FileReadResult>> = std::thread::scope(|s| {
+                    let run = || {
+                        let mut local_clean = FxHashSet::default();
+                        let mut local_bad = FxHashSet::default();
+                        let mut done = Vec::new();
+                        loop {
+                            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&idx) = batch.get(at) else { break };
+                            if let Candidate::NeedRead(rel, _) = &cands_ref[idx]
+                                && let Some((b, meta)) = safe_read_repo_file(
+                                    root,
+                                    canon,
+                                    rel,
+                                    MAX_FILE,
+                                    &mut local_clean,
+                                    &mut local_bad,
+                                )
+                            {
+                                let sha = footnote_core::hash(&b);
+                                done.push((idx, b, meta, sha));
+                            }
+                        }
+                        done
+                    };
+                    let handles: Vec<_> = (1..batch_workers).map(|_| s.spawn(run)).collect();
+                    let mut all_res = vec![run()];
+                    for h in handles {
+                        match h.join() {
+                            Ok(r) => all_res.push(r),
+                            Err(p) => std::panic::resume_unwind(p),
+                        }
+                    }
+                    all_res
+                });
+                for (idx, b, meta, sha) in results.into_iter().flatten() {
+                    read_slots[idx] = Some((b, meta, sha));
+                }
+            }
+            read_cursor = batch_end;
+        }
+        // Drain all ready candidates in deterministic sorted path order.
+        let ready_end = if read_cursor < need_read_indices.len() {
+            need_read_indices[read_cursor]
+        } else {
+            candidates.len()
+        };
+        while cand_cursor < ready_end {
+            let idx = cand_cursor;
+            cand_cursor += 1;
+            match &candidates[idx] {
+                Candidate::Verified(rel, l, v) => {
+                    if files.len() >= max_files {
+                        truncated = Some("file count cap");
+                        break 'outer;
+                    }
+                    let len = v.size;
+                    if held.saturating_add(len) > max_bytes {
+                        truncated = Some("source byte budget");
+                        break 'outer;
+                    }
+                    held += len;
+                    if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
+                        js_stems.insert(strip_js_ext(rel).to_string());
+                    }
+                    seen.push(v.clone());
+                    files.push((rel.clone(), *l, Vec::new()));
+                    lazy.push(true);
+                }
+                Candidate::NeedRead(rel, l) => {
+                    if files.len() >= max_files {
+                        truncated = Some("file count cap");
+                        break 'outer;
+                    }
+                    let Some((b, meta, sha)) = read_slots[idx].take() else {
+                        continue;
+                    };
+                    // `.asm`/`.s` files are HLASM only when they contain mainframe HLASM markers (never x86/ARM).
+                    if *l == Lang::Hlasm
+                        && hlasm::needs_marker_sniff(rel)
+                        && !hlasm::looks_like_hlasm(&b)
+                    {
+                        continue;
+                    }
+                    // Deterministic: the first file that would pass the budget ends the walk, so a later small file is not
+                    // taken in its place and the same repository always yields the same set.
+                    let len = b.len() as u64;
+                    if held.saturating_add(len) > max_bytes {
+                        truncated = Some("source byte budget");
+                        break 'outer;
+                    }
+                    held += len;
+                    if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
+                        js_stems.insert(strip_js_ext(rel).to_string());
+                    }
+                    seen.push(Seen {
+                        path: rel.clone(),
+                        size: meta.len(),
+                        mtime: mtime_ns(&meta),
+                        sha,
+                    });
+                    files.push((rel.clone(), *l, b));
+                    lazy.push(false);
+                }
+            }
+        }
+    }
+    LoadState {
+        loaded: Loaded {
+            files,
+            seen,
+            tsconfigs,
+            crates,
+            js_stems,
+            truncated,
+        },
+        root: root.to_path_buf(),
+        canon_root,
+        lazy,
     }
 }
 
@@ -262,17 +411,17 @@ pub(super) fn workspace_crates(
 
 /// The facts of every file: read from the cache where the file's content and the project's closure macros are unchanged,
 /// parsed otherwise.
-pub(super) fn extract_all(
-    files: &[(String, Lang, Vec<u8>)],
-    seen: &[Seen],
-    cache: &mut dyn FactsCache,
-) -> Extracted {
+fn extract_all(state: &mut LoadState, cache: &mut dyn FactsCache) -> Extracted {
+    let loaded = &mut state.loaded;
     let rust_fields = rust_fields_query();
     // Rust macros defined in the project that turn `m!(name, |..| body)` into a function (#413), name -> is a test wrapper.
-    let shas: Vec<&str> = seen.iter().map(|f| f.sha.as_str()).collect();
-    let closure_macros = project_closure_macros(files, &shas, &mut Parser::new(), cache);
+    let (closure_macros, pre_trees) = {
+        let shas: Vec<&str> = loaded.seen.iter().map(|f| f.sha.as_str()).collect();
+        project_closure_macros(&loaded.files, &shas, &state.lazy, cache)
+    };
     let macro_fp = macro_fingerprint(&closure_macros);
-    let fps: Vec<&str> = files
+    let fps: Vec<&str> = loaded
+        .files
         .iter()
         .map(|f| {
             if f.1 == Lang::Rust {
@@ -285,28 +434,66 @@ pub(super) fn extract_all(
             }
         })
         .collect();
-    // The cache is read here, one thread, and written in file order below; only the files it lacks are parsed, in parallel.
-    let mut cached: Vec<Option<FileFacts>> = files
+    let prefetch_keys: Vec<(String, String, String)> = loaded
+        .files
         .iter()
         .enumerate()
-        .map(|(i, f)| cache.facts(&f.0, shas[i], fps[i]))
+        .map(|(i, f)| (f.0.clone(), loaded.seen[i].sha.clone(), fps[i].to_string()))
         .collect();
-    let missing: Vec<usize> = (0..files.len()).filter(|&i| cached[i].is_none()).collect();
-    let extracted = extract_files(
-        files,
+    let _prefetch = crate::sync::PrefetchFactsGuard::install(prefetch_keys);
+    // The cache is read here, one thread, and written in file order below; only the files it lacks are parsed, in parallel.
+    let mut cached: Vec<Option<FileFacts>> = loaded
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| cache.facts(&f.0, &loaded.seen[i].sha, fps[i]))
+        .collect();
+    let missing: Vec<usize> = (0..loaded.files.len())
+        .filter(|&i| cached[i].is_none())
+        .collect();
+    // Materialize bytes lazily only for verified-unchanged files that missed the facts cache.
+    if missing.iter().any(|&i| state.lazy[i]) {
+        let mut clean_dirs = FxHashSet::default();
+        let mut bad_dirs = FxHashSet::default();
+        for &i in &missing {
+            if !state.lazy[i] {
+                continue;
+            }
+            if let Some((b, meta)) = safe_read_repo_file(
+                &state.root,
+                state.canon_root.as_deref(),
+                &loaded.files[i].0,
+                MAX_FILE,
+                &mut clean_dirs,
+                &mut bad_dirs,
+            ) {
+                let sha = footnote_core::hash(&b);
+                if sha != loaded.seen[i].sha {
+                    loaded.seen[i].size = meta.len();
+                    loaded.seen[i].mtime = mtime_ns(&meta);
+                    loaded.seen[i].sha = sha;
+                }
+                loaded.files[i].2 = b;
+            }
+            state.lazy[i] = false;
+        }
+    }
+    let extracted = extract_files_with_trees(
+        &loaded.files,
         &missing,
         rust_fields,
         &closure_macros,
         parse_threads(),
+        (!pre_trees.is_empty()).then_some(pre_trees),
     );
     for (&i, f) in missing.iter().zip(extracted) {
-        cache.put_facts(&files[i].0, shas[i], fps[i], &f);
+        cache.put_facts(&loaded.files[i].0, &loaded.seen[i].sha, fps[i], &f);
         cached[i] = Some(f);
     }
     let mut extracted = Extracted::merge(cached);
-    mark_test_mod_files(&mut extracted, files);
-    if files.iter().any(|f| f.1 == Lang::Cpp) {
-        cpp::finish(&mut extracted.defs, files);
+    mark_test_mod_files(&mut extracted, &loaded.files);
+    if loaded.files.iter().any(|f| f.1 == Lang::Cpp) {
+        cpp::finish(&mut extracted.defs, &loaded.files);
     }
     extracted
 }
@@ -504,6 +691,7 @@ pub(super) const PARSE_STACK: usize = 8 << 20;
 /// The facts of `files[i]` for each `i` in `work`, in that order, whatever the thread count: threads take files from one
 /// shared counter (largest first, so none ends the run alone with a big file) and each result goes back to its place.
 /// Only the tree being read is held per thread, and a result is the file's facts, which the build keeps anyway.
+#[cfg(test)]
 pub(super) fn extract_files(
     files: &[(String, Lang, Vec<u8>)],
     work: &[usize],
@@ -511,16 +699,29 @@ pub(super) fn extract_files(
     closure_macros: &FxHashMap<String, bool>,
     threads: usize,
 ) -> Vec<FileFacts> {
+    extract_files_with_trees(files, work, rust_fields, closure_macros, threads, None)
+}
+
+pub(super) fn extract_files_with_trees(
+    files: &[(String, Lang, Vec<u8>)],
+    work: &[usize],
+    rust_fields: Option<&Query>,
+    closure_macros: &FxHashMap<String, bool>,
+    threads: usize,
+    pre_trees: Option<FxHashMap<usize, tree_sitter::Tree>>,
+) -> Vec<FileFacts> {
     let mut order: Vec<usize> = (0..work.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(files[work[k]].2.len()));
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let pre_trees = pre_trees.map(std::sync::Mutex::new);
     let run = || {
         let mut w = Worker::new();
         let mut done: Vec<(usize, FileFacts)> = Vec::new();
         loop {
             let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(&k) = order.get(at) else { break };
-            let (path, l, src) = &files[work[k]];
+            let file_idx = work[k];
+            let (path, l, src) = &files[file_idx];
             let facts = if *l == Lang::Cobol {
                 // A line scanner, no grammar.
                 let mut f = FileFacts::default();
@@ -537,9 +738,13 @@ pub(super) fn extract_files(
                 hlasm::extract(src, path, &mut f);
                 f
             } else {
-                extract_with_queries(
+                let pre = pre_trees
+                    .as_ref()
+                    .and_then(|m| m.lock().ok().and_then(|mut map| map.remove(&file_idx)));
+                extract_with_tree(
                     l,
                     src,
+                    pre,
                     &mut w,
                     compiled_lang(*l),
                     rust_fields,
@@ -595,10 +800,11 @@ mod type_env;
 pub(super) use dyn_lang::{class_fields, class_supers, head_dyn, is_null_literal, receiver_dyn};
 #[cfg(test)]
 pub(super) use extract::extract;
-use extract::extract_with_queries;
+use extract::extract_with_tree;
 pub(super) use extract::{
-    MAX_AST_DEPTH, SmallIdx, assigns, ast_depth_exceeds, binding, binds_locally, has_word,
-    is_ident, narrow, owner_name, param_type, rebinds, swap_self, swap_self_base,
+    LocalBindings, MAX_AST_DEPTH, SmallIdx, assigns, ast_depth_exceeds, binding, binds_locally,
+    bytes_has_word, first_line_sig, has_word, is_ident, narrow, owner_name, param_type, rebinds,
+    swap_self, swap_self_base,
 };
 pub(super) use java::{enclosing_classes, in_anonymous, java_fields, java_supers, receiver_java};
 pub(super) use python::{
@@ -608,14 +814,15 @@ pub(super) use python::{
 pub(super) use rust::{MAX_CFG_DEPTH, cfg_expr_requires_test};
 pub(super) use rust::{
     declared, impl_names_a_path, impl_owner, receiver, rust_attr_is_cfg_test, rust_is_test_def,
-    rust_preceding_attr_matches, rust_trait_links, rust_use_orig_name,
+    rust_preceding_attr_matches, rust_use_orig_name,
 };
 pub(super) use rust_macros::{
-    MacroFn, project_closure_macros, rust_extra_extract, rust_macro_closures, rust_tuple_variants,
+    MacroFn, project_closure_macros, rust_extra_and_trait_links, rust_macro_closures,
+    rust_tuple_variants,
 };
 pub(super) use ts_js::{
-    has_enclosing_ts_fn, is_ts_direct_rebind, ts_array_binding, ts_callable_fields, ts_const_defs,
-    ts_decorated_span, ts_generic_calls, ts_getter_return_expr, ts_guard_instanceof,
+    has_enclosing_ts_fn, is_ts_direct_rebind, ts_array_binding, ts_callable_and_generic,
+    ts_const_defs, ts_decorated_span, ts_getter_return_expr, ts_guard_instanceof,
     ts_infer_new_return, ts_pos_instanceof, ts_resolve_type_param, ts_super_name,
 };
 #[cfg(test)]

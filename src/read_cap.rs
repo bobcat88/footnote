@@ -115,7 +115,21 @@ pub(crate) fn cap_instead(event: &Value) -> Option<String> {
     if EXEMPT_EXTENSIONS.contains(&ext.as_str()) {
         return None;
     }
-    // Check ignore rules before touching metadata or opening the file, so ignored/sensitive paths always pass to the host.
+    // Pure lexical `.git` check before touching metadata or ignore files.
+    if file.components().any(is_git_component) {
+        return None;
+    }
+    // Fast-path tiny non-symlink regular files before walking ancestor ignore rules:
+    // under `CAP_LINES` bytes (2,000) they cannot hit `CAP_LINES` or `CAP_BYTES`.
+    if let Ok(lm) = fs::symlink_metadata(file)
+        && !footnote_core::is_link_meta(&lm)
+        && lm.is_file()
+        && lm.len() < CAP_BYTES
+        && lm.len() < CAP_LINES as u64
+    {
+        return None;
+    }
+    // Check ignore rules before following symlinks or opening the file, so ignored/sensitive paths always pass to the host.
     if is_ignored_path(file, cwd) {
         return None;
     }
@@ -167,7 +181,7 @@ fn is_ignored_path(file: &Path, cwd: Option<&Path>) -> bool {
         return true;
     }
     if let Ok(canon) = fs::canonicalize(file)
-        && canon != abs
+        && !same_path(&abs, &canon)
     {
         let canon_cwd = cwd.and_then(|c| fs::canonicalize(c).ok());
         if is_ignored_abs(&canon, canon_cwd.as_deref()) {

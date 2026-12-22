@@ -1,8 +1,8 @@
 use super::{
-    binding, has_word, is_ident, is_ts_direct_rebind, owner_name, param_type, py_module_name,
-    py_named_expr, py_super_name, py_with_binding, rebinds, swap_self_base, ts_array_binding,
-    ts_getter_return_expr, ts_guard_instanceof, ts_pos_instanceof, ts_resolve_type_param,
-    ts_super_name,
+    binding, bytes_has_word, has_word, is_ident, is_ts_direct_rebind, owner_name, param_type,
+    py_module_name, py_named_expr, py_super_name, py_with_binding, rebinds, swap_self_base,
+    ts_array_binding, ts_getter_return_expr, ts_guard_instanceof, ts_pos_instanceof,
+    ts_resolve_type_param, ts_super_name,
 };
 use crate::ts::{Base, FieldSpec, Step};
 use tree_sitter::Node;
@@ -412,35 +412,34 @@ pub(in crate::ts) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Bas
     while let Some(p) = child.parent() {
         match p.kind() {
             "block" | "module" | "statement_block" | "program" => {
-                let mut c = p.walk();
-                let before: Vec<Node> = p
-                    .named_children(&mut c)
-                    .filter(|k| {
-                        k.kind() != "comment"
-                            && !(k.kind() == "expression_statement"
-                                && k.named_child(0).is_some_and(|x| x.kind() == "string"))
-                    })
-                    .take_while(|k| k.end_byte() <= child.start_byte())
-                    .collect();
                 let mut saw_rebind = false;
-                for s in before.iter().rev() {
+                let mut prev = child.prev_named_sibling();
+                while let Some(s) = prev {
+                    prev = s.prev_named_sibling();
+                    if s.kind() == "comment"
+                        || (s.kind() == "expression_statement"
+                            && s.named_child(0).is_some_and(|x| x.kind() == "string"))
+                        || s.end_byte() > child.start_byte()
+                    {
+                        continue;
+                    }
                     if p.kind() == "statement_block"
                         && !saw_rebind
-                        && let Some(ty) = ts_guard_instanceof(*s, name, src)
+                        && let Some(ty) = ts_guard_instanceof(s, name, src)
                     {
                         return Some((Base::Type(ty), vec![]));
                     }
                     if s.kind() == "with_statement" {
-                        if let Some(val) = py_with_binding(*s, name, src) {
+                        if let Some(val) = py_with_binding(s, name, src) {
                             return receiver_dyn(val, src, depth + 1);
                         }
                         continue;
                     }
-                    if let Some((ty, value)) = binding(*s, name, src) {
+                    if let Some((ty, value)) = binding(s, name, src) {
                         return match ty {
                             Some(t) => {
                                 let resolved = if p.kind() == "statement_block" {
-                                    ts_resolve_type_param(*s, &t, src).unwrap_or(t)
+                                    ts_resolve_type_param(s, &t, src).unwrap_or(t)
                                 } else {
                                     t
                                 };
@@ -452,14 +451,14 @@ pub(in crate::ts) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Bas
                     }
                     if p.kind() == "statement_block"
                         && !saw_rebind
-                        && let Some((idx, value)) = ts_array_binding(*s, name, src)
+                        && let Some((idx, value)) = ts_array_binding(s, name, src)
                         && let Some((b, mut steps)) = receiver_dyn(value, src, depth + 1)
                     {
                         steps.push(Step::Field(format!("#{idx}")));
                         return Some((b, steps));
                     }
-                    if is_ts_direct_rebind(*s, name, src)
-                        || (p.kind() != "statement_block" && rebinds(text(*s), name))
+                    if is_ts_direct_rebind(s, name, src)
+                        || (p.kind() != "statement_block" && rebinds(text(s), name))
                     {
                         if p.kind() != "statement_block" {
                             return None;
@@ -538,18 +537,12 @@ pub(in crate::ts) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Bas
                     steps.push(Step::Call("iter".into()));
                     return Some((b, steps));
                 }
-                if has_word(
-                    &String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]),
-                    name,
-                ) {
+                if bytes_has_word(&src[p.start_byte()..child.start_byte()], name) {
                     return None;
                 }
             }
             "for_in_statement" | "with_statement" | "except_clause" | "catch_clause"
-                if has_word(
-                    &String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]),
-                    name,
-                ) =>
+                if bytes_has_word(&src[p.start_byte()..child.start_byte()], name) =>
             {
                 return None;
             }

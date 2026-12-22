@@ -1072,4 +1072,75 @@ mod carry_overflow_tests {
         assert_eq!(unresolved_rows(&db), unresolved_rows(&db_clean));
         assert_eq!(stamp_paths(&db), stamp_paths(&db_clean));
     }
+
+    #[test]
+    fn summary_meta_matches_graph_after_cold_and_incremental_sync() {
+        let assert_summary = |db: &Path| {
+            let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let paths: Vec<String> = c
+                .prepare("SELECT path FROM files ORDER BY path")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let expected_blocks: HashSet<String> = paths
+                .iter()
+                .map(|p| crate::indexer::code_block_depth2(p).into_owned())
+                .collect();
+            let expected_symbols: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM symbols WHERE kind != 'module'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(meta(&c, "summary_version").as_deref(), Some("1"));
+            assert_eq!(
+                meta(&c, "summary_files").as_deref(),
+                Some(paths.len().to_string().as_str())
+            );
+            assert_eq!(
+                meta(&c, "summary_blocks").as_deref(),
+                Some(expected_blocks.len().to_string().as_str())
+            );
+            assert_eq!(
+                meta(&c, "summary_symbols").as_deref(),
+                Some(expected_symbols.to_string().as_str())
+            );
+        };
+
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        std::fs::write(root.join("top.py"), "def top_fn():\n    return 1\n").unwrap();
+        std::fs::write(root.join("src/a.rs"), "pub mod sub;\npub fn a() {}\n").unwrap();
+        std::fs::write(root.join("src/sub/b.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(
+            root.join("crates/core/src/lib.rs"),
+            "pub struct Item;\npub fn make() -> Item { Item }\n",
+        )
+        .unwrap();
+        let db = t.path().join("graph.db");
+        crate::index_parser(&root, &db).unwrap();
+        assert_summary(&db);
+
+        // Incremental sync adding a file in a new depth-2 block and extra symbols.
+        std::fs::create_dir_all(root.join("lib/util")).unwrap();
+        std::fs::write(
+            root.join("lib/util/helpers.py"),
+            "def h1():\n    return 1\n\ndef h2():\n    return h1()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/a.rs"),
+            "pub mod sub;\npub fn a() {}\npub fn a2() { a(); }\n",
+        )
+        .unwrap();
+        forget_check(&db);
+        let v = sync(&root, &db).unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+        assert_summary(&db);
+    }
 }

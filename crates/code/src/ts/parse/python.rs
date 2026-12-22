@@ -1,6 +1,6 @@
-use super::{Base, owner_name, receiver_dyn};
-use crate::ts::{Def, range, truncate_sig};
-use rustc_hash::FxHashSet;
+use super::{Base, first_line_sig, owner_name, receiver_dyn};
+use crate::ts::{Def, range};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
 pub(in crate::ts) fn py_super_name(node: Node, src: &[u8]) -> Option<String> {
@@ -81,8 +81,9 @@ pub(in crate::ts) fn py_with_binding<'a>(
 /// Extract Python class-body attribute assignments (`response_class = Response`, `jinja_environment = Environment`,
 /// etc.) as callable methods on the enclosing class so `self.response_class()` and `app.request_class()` link.
 pub(in crate::ts) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<Def>) {
-    let existing: FxHashSet<(String, [i32; 4])> =
-        defs.iter().map(|d| (d.name.clone(), d.range)).collect();
+    let mut added: Vec<Def> = Vec::new();
+    let existing: FxHashSet<(&str, [i32; 4])> =
+        defs.iter().map(|d| (d.name.as_str(), d.range)).collect();
     let mut stack: Vec<Node> = vec![root];
     while let Some(n) = stack.pop() {
         if n.kind() == "class_definition" {
@@ -111,16 +112,9 @@ pub(in crate::ts) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<D
                                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
                                 })
                         })
-                        && !existing.contains(&(name.to_string(), range(&left)))
+                        && !existing.contains(&(name, range(&left)))
                     {
-                        let sig = truncate_sig(
-                            stmt.utf8_text(src)
-                                .unwrap_or("")
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .trim(),
-                        );
+                        let sig = first_line_sig(&src[stmt.start_byte()..stmt.end_byte()]);
                         let mut def = Def::new(
                             name.to_string(),
                             "function",
@@ -129,7 +123,7 @@ pub(in crate::ts) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<D
                             sig,
                         );
                         def.owner = Some(cls.to_string());
-                        defs.push(def);
+                        added.push(def);
                     }
                 }
             }
@@ -144,13 +138,19 @@ pub(in crate::ts) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<D
             stack.push(k);
         }
     }
+    defs.extend(added);
 }
 
 /// Extract module-level Python annotated/call-initialized globals (`current_app: FlaskProxy = ...`,
 /// `g: _AppCtxGlobalsProxy = ...`, `app = Flask(...)`) as `value` definitions.
 pub(in crate::ts) fn py_value_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) {
-    let existing: FxHashSet<(String, [i32; 4])> =
-        defs.iter().map(|d| (d.name.clone(), d.range)).collect();
+    let mut added: Vec<Def> = Vec::new();
+    let mut updates: Vec<(usize, String)> = Vec::new();
+    let existing: FxHashMap<(&str, [i32; 4]), usize> = defs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| ((d.name.as_str(), d.range), i))
+        .collect();
     let mut c = root.walk();
     for stmt in root.named_children(&mut c) {
         if stmt.kind() != "expression_statement" {
@@ -184,29 +184,22 @@ pub(in crate::ts) fn py_value_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) 
                 }
             });
         if let Some(ret) = ret {
-            if let Some(d) = defs.iter_mut().find(|d| {
-                d.name == name
-                    && d.range == r
-                    && (d.kind == "type" || (d.kind == "value" && d.ret.is_none()))
-            }) {
-                d.kind = "value";
-                d.ret = Some(ret);
+            if let Some(&idx) = existing.get(&(name, r)) {
+                let d = &defs[idx];
+                if d.kind == "type" || (d.kind == "value" && d.ret.is_none()) {
+                    updates.push((idx, ret));
+                }
                 continue;
             }
-            if existing.contains(&(name.to_string(), r)) {
-                continue;
-            }
-            let sig = truncate_sig(
-                stmt.utf8_text(src)
-                    .unwrap_or("")
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim(),
-            );
+            let sig = first_line_sig(&src[stmt.start_byte()..stmt.end_byte()]);
             let mut def = Def::new(name.to_string(), "value", r, range(&stmt), sig);
             def.ret = Some(ret);
-            defs.push(def);
+            added.push(def);
         }
     }
+    for (idx, ret) in updates {
+        defs[idx].kind = "value";
+        defs[idx].ret = Some(ret);
+    }
+    defs.extend(added);
 }

@@ -183,13 +183,15 @@ pub(super) fn format_workspace_capabilities(
 #[cfg(feature = "code")]
 fn collect_orientation_parts(main_root: &Path, repo: Option<&super::git::Repo>) -> Vec<String> {
     let mut parts = Vec::with_capacity(5);
-    let tree = layout_depth2_entries(main_root);
-    // `top:` keeps only entries `tree:` does not already list (#613).
-    if let Some(top) = top_level_entries(main_root, tree.as_deref().unwrap_or_default()) {
-        parts.push(format!("top: {top}"));
-    }
-    if let Some(tree) = tree {
-        parts.push(format!("tree: {tree}"));
+    if let Some((ig, items)) = load_root_snapshot(main_root) {
+        let tree = layout_depth2_entries_from(&ig, &items);
+        // `top:` keeps only entries `tree:` does not already list (#613).
+        if let Some(top) = top_level_entries_from(&items, tree.as_deref().unwrap_or_default()) {
+            parts.push(format!("top: {top}"));
+        }
+        if let Some(tree) = tree {
+            parts.push(format!("tree: {tree}"));
+        }
     }
     if let Some(layout) = runtime_layout_cue(main_root) {
         parts.push(format!("layout: {layout}"));
@@ -393,32 +395,78 @@ pub(super) fn manifest_scripts(root: &Path) -> Option<String> {
 }
 
 #[cfg(feature = "code")]
-pub(super) fn top_level_entries(root: &Path, tree: &str) -> Option<String> {
+struct RootEntry {
+    name: String,
+    path: std::path::PathBuf,
+    is_dir: bool,
+}
+
+#[cfg(feature = "code")]
+fn is_safe_child(entry: &std::fs::DirEntry, ft: &std::fs::FileType) -> bool {
+    if ft.is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, `DirEntry::file_type` alone may not catch directory junctions/reparse points;
+        // check leaf symlink_metadata without re-walking verified ancestor directories.
+        std::fs::symlink_metadata(entry.path()).is_ok_and(|m| !footnote_core::is_link_meta(&m))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        true
+    }
+}
+
+#[cfg(feature = "code")]
+fn load_root_snapshot(root: &Path) -> Option<(ignore::gitignore::Gitignore, Vec<RootEntry>)> {
     footnote_core::no_links(root).ok()?;
+    let ig = load_root_footnote_ignore_verified(root);
     let entries = std::fs::read_dir(root).ok()?;
-    let ig = load_root_footnote_ignore(root);
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            if is_layout_skipped_name(&name) || !super::is_prompt_name(&name, b"") {
-                return None;
-            }
-            let ft = e.file_type().ok()?;
-            let is_dir = ft.is_dir();
-            if !(is_dir || ft.is_file())
-                || ig.matched_path_or_any_parents(&name, is_dir).is_ignore()
-                || footnote_core::no_links(&e.path()).is_err()
-            {
-                return None;
-            }
-            let covered = is_dir
-                && (tree.starts_with(&format!("{name}/("))
-                    || tree.contains(&format!(", {name}/(")));
+    let mut items = Vec::new();
+    for e in entries.flatten() {
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        if is_layout_skipped_name(&name) || !super::is_prompt_name(&name, b"") {
+            continue;
+        }
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        let is_dir = ft.is_dir();
+        if !(is_dir || ft.is_file()) || !is_safe_child(&e, &ft) {
+            continue;
+        }
+        if ig.matched_path_or_any_parents(&name, is_dir).is_ignore() {
+            continue;
+        }
+        items.push(RootEntry {
+            name,
+            path: e.path(),
+            is_dir,
+        });
+    }
+    Some((ig, items))
+}
+
+#[cfg(feature = "code")]
+fn top_level_entries_from(items: &[RootEntry], tree: &str) -> Option<String> {
+    let mut names: Vec<String> = items
+        .iter()
+        .filter_map(|item| {
+            let covered = item.is_dir
+                && (tree.starts_with(&format!("{}/(", item.name))
+                    || tree.contains(&format!(", {}/(", item.name)));
             if covered {
                 return None;
             }
-            Some(if is_dir { format!("{name}/") } else { name })
+            Some(if item.is_dir {
+                format!("{}/", item.name)
+            } else {
+                item.name.clone()
+            })
         })
         .collect();
     names.sort_by(|a, b| {
@@ -434,6 +482,12 @@ pub(super) fn top_level_entries(root: &Path, tree: &str) -> Option<String> {
     }
 }
 
+#[cfg(all(test, feature = "code"))]
+pub(super) fn top_level_entries(root: &Path, tree: &str) -> Option<String> {
+    let (_, items) = load_root_snapshot(root)?;
+    top_level_entries_from(&items, tree)
+}
+
 #[cfg(feature = "code")]
 const MAX_LAYOUT_TREE_BYTES: usize = 260;
 
@@ -447,11 +501,13 @@ fn is_layout_skipped_name(name: &str) -> bool {
 }
 
 #[cfg(feature = "code")]
-fn load_root_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
+fn load_root_footnote_ignore_verified(root: &Path) -> ignore::gitignore::Gitignore {
     let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
     let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
     let ig_file = root.join(".footnoteignore");
-    if ig_file.is_file() && footnote_core::no_links(&ig_file).is_ok() {
+    if std::fs::symlink_metadata(&ig_file)
+        .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_file())
+    {
         let _ = builder.add(ig_file);
     }
     builder
@@ -460,34 +516,17 @@ fn load_root_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
 }
 
 #[cfg(feature = "code")]
-pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
-    footnote_core::no_links(root).ok()?;
-    let entries = std::fs::read_dir(root).ok()?;
-    let ig = load_root_footnote_ignore(root);
-
-    let mut top_dirs: Vec<_> = entries
-        .flatten()
-        .filter_map(|e| {
-            let ft = e.file_type().ok()?;
-            if !ft.is_dir() || ft.is_symlink() {
-                return None;
-            }
-            let raw_name = e.file_name().to_str()?.to_string();
-            if is_layout_skipped_name(&raw_name) || !super::is_prompt_name(&raw_name, b"") {
-                return None;
-            }
-            let path = e.path();
-            if footnote_core::no_links(&path).is_err() {
-                return None;
-            }
-            if ig.matched_path_or_any_parents(&raw_name, true).is_ignore() {
-                return None;
-            }
-            Some((raw_name, path))
-        })
+fn layout_depth2_entries_from(
+    ig: &ignore::gitignore::Gitignore,
+    items: &[RootEntry],
+) -> Option<String> {
+    let mut top_dirs: Vec<(&str, &Path)> = items
+        .iter()
+        .filter(|item| item.is_dir)
+        .map(|item| (item.name.as_str(), item.path.as_path()))
         .collect();
 
-    top_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    top_dirs.sort_by(|a, b| a.0.cmp(b.0));
 
     let mut segments: Vec<String> = Vec::new();
     let mut used_bytes = 0usize;
@@ -495,21 +534,21 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
         if segments.len() >= 6 {
             break;
         }
-        let Ok(children_iter) = std::fs::read_dir(&dir_path) else {
+        let Ok(children_iter) = std::fs::read_dir(dir_path) else {
             continue;
         };
         let mut children: Vec<String> = children_iter
             .flatten()
             .filter_map(|e| {
-                let ft = e.file_type().ok()?;
-                if ft.is_symlink() || footnote_core::no_links(&e.path()).is_err() {
-                    return None;
-                }
-                let raw_child = e.file_name().to_str()?.to_string();
+                let raw_child = e.file_name().into_string().ok()?;
                 if is_layout_skipped_name(&raw_child) || !super::is_prompt_name(&raw_child, b"") {
                     return None;
                 }
+                let ft = e.file_type().ok()?;
                 let is_dir = ft.is_dir();
+                if !(is_dir || ft.is_file()) || !is_safe_child(&e, &ft) {
+                    return None;
+                }
                 let rel = format!("{raw_dir}/{raw_child}");
                 if ig.matched_path_or_any_parents(&rel, is_dir).is_ignore() {
                     return None;
@@ -547,6 +586,12 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
     }
 
     (!segments.is_empty()).then(|| segments.join(", "))
+}
+
+#[cfg(all(test, feature = "code"))]
+pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
+    let (ig, items) = load_root_snapshot(root)?;
+    layout_depth2_entries_from(&ig, &items)
 }
 
 #[cfg(all(test, any(feature = "code", feature = "library")))]

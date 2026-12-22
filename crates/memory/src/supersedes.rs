@@ -1,8 +1,9 @@
 //! Save-time `possible_supersedes` hints and small date helpers.
 
 use super::{
-    Connection, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS, Result,
-    ScopeFilter, Value, bail, hydrate_chunked, json, normalize_scope, semantic,
+    Connection, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS, MEMORY_SCOPE,
+    PUBLIC_MEMORY, Result, ScopeFilter, Value, bail, hydrate_chunked, json, normalize_scope,
+    semantic,
 };
 
 pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a str>> {
@@ -39,14 +40,21 @@ fn round_similarity(cos: f64) -> f64 {
 }
 
 /// A hint carries an excerpt, so a handoff, which may belong to another thread, is never one.
-fn same_scope_candidates_sql(tagged: bool) -> String {
+fn same_scope_candidates_sql(is_global: bool, tagged: bool) -> String {
+    let where_clause = if is_global {
+        format!(
+            "s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE} IN ('global','user'){}",
+            crate::scope::recall_guard(tagged)
+        )
+    } else {
+        crate::scope::recall_where(ScopeFilter::Exact("?1"), tagged)
+    };
     format!(
         "SELECT c.id
          FROM memories m
          CROSS JOIN sources s ON s.id=m.source_id
          CROSS JOIN chunks c ON c.source_id=s.id
-         WHERE {}",
-        crate::scope::recall_where(ScopeFilter::ExactWithLegacyUser("?1"), tagged)
+         WHERE {where_clause}"
     )
 }
 
@@ -61,9 +69,14 @@ fn same_scope_candidates(
     if scope.is_empty() || scope == "personal" {
         return Ok(HashSet::new());
     }
-    let mut stmt = c.prepare_cached(&same_scope_candidates_sql(crate::has_tags(c)?))?;
+    let is_global = scope == "global";
+    let mut stmt = c.prepare_cached(&same_scope_candidates_sql(is_global, crate::has_tags(c)?))?;
     let mut out = HashSet::new();
-    let mut rows = stmt.query([scope.as_str()])?;
+    let mut rows = if is_global {
+        stmt.query([])?
+    } else {
+        stmt.query([scope.as_str()])?
+    };
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
         if exclude_ids.contains(&id) {
@@ -107,6 +120,30 @@ pub fn possible_supersedes(
     model_identities: &[String],
     min_cosine: f64,
 ) -> Result<HashMap<i64, Vec<Value>>> {
+    possible_supersedes_inner(
+        c,
+        scope,
+        target_ids,
+        exclude_ids,
+        true,
+        model_identities,
+        min_cosine,
+    )
+}
+
+/// Like [`possible_supersedes`], with `exclude_targets_from_each_other` controlling whether
+/// `target_ids` are added to the shared exclusion set (`true` for a single save batch; `false`
+/// for independent chunks drained together that should still be able to hint against each other
+/// while `similar_chunks` skips each target's own self-match).
+pub(crate) fn possible_supersedes_inner(
+    c: &Connection,
+    scope: &str,
+    target_ids: &[i64],
+    exclude_ids: &HashSet<i64>,
+    exclude_targets_from_each_other: bool,
+    model_identities: &[String],
+    min_cosine: f64,
+) -> Result<HashMap<i64, Vec<Value>>> {
     let scope = normalize_scope(scope);
     if scope.is_empty()
         || scope == "personal"
@@ -115,9 +152,13 @@ pub fn possible_supersedes(
     {
         return Ok(HashMap::new());
     }
-    let mut excluded = exclude_ids.clone();
-    excluded.extend(target_ids.iter().copied());
-    let candidates = same_scope_candidates(c, &scope, &excluded)?;
+    let candidates = if exclude_targets_from_each_other {
+        let mut excluded = exclude_ids.clone();
+        excluded.extend(target_ids.iter().copied());
+        same_scope_candidates(c, &scope, &excluded)?
+    } else {
+        same_scope_candidates(c, &scope, exclude_ids)?
+    };
     if candidates.is_empty() {
         return Ok(HashMap::new());
     }
@@ -236,16 +277,27 @@ mod tests {
     fn supersedes_queries_pin_outer_tables() {
         let dir = tempfile::tempdir().unwrap();
         let c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
-        // The handoff guard (with the tag table) must not change the driving index.
+        // The handoff guard (with the tag table) must not change the driving index,
+        // and neither project nor global scope should fall back to MULTI-INDEX OR.
         for tagged in [false, true] {
             if tagged {
                 c.execute_batch(crate::TAGS).unwrap();
             }
-            let d1 = explain(&c, &same_scope_candidates_sql(tagged), &[&"proj"]);
+            let d1_proj = explain(&c, &same_scope_candidates_sql(false, tagged), &[&"proj"]);
             assert!(
-                d1.iter().any(|d| d.contains("memory_scope_norm"))
-                    && !d1.iter().any(|d| d.contains("source_status")),
-                "same_scope_candidates should drive from memory_scope_norm, got: {d1:?}"
+                d1_proj
+                    .first()
+                    .is_some_and(|d| d.contains("memory_scope_norm"))
+                    && !d1_proj.iter().any(|d| d.contains("MULTI-INDEX OR")),
+                "project same_scope_candidates should drive from memory_scope_norm without MULTI-INDEX OR, got: {d1_proj:?}"
+            );
+            let d1_global = explain(&c, &same_scope_candidates_sql(true, tagged), &[]);
+            assert!(
+                d1_global
+                    .first()
+                    .is_some_and(|d| d.contains("memory_scope_norm"))
+                    && !d1_global.iter().any(|d| d.contains("MULTI-INDEX OR")),
+                "global same_scope_candidates should drive from memory_scope_norm without MULTI-INDEX OR, got: {d1_global:?}"
             );
         }
 

@@ -1021,11 +1021,10 @@ fn retag_inner(
 }
 
 pub fn has_files(c: &Connection) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sources WHERE path NOT LIKE 'memory:%')",
-        [],
-        |r| r.get(0),
-    )?)
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE path < 'memory:' OR path >= 'memory;')",
+    )?
+    .query_row([], |r| r.get(0))?)
 }
 
 #[cfg(test)]

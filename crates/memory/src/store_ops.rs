@@ -34,8 +34,39 @@ pub(crate) fn memory_heading(kind: &str, scope: &str, observed: &str) -> String 
     format!("{kind} · {scope} · {observed}")
 }
 
+/// Total objects created by [`ensure_write_tables`] + [`crate::metadata::ensure_candidate_generation`]:
+/// 6 tables (`memory_tags`, `memory_anchors`, `memory_origin`, `memory_saved_at`,
+/// `memory_handoff_context`, `memory_candidate_generation`), 5 indexes (`memory_tags_by_tag`,
+/// `memory_anchors_by_anchor`, `memory_anchors_by_anchor_nocase`,
+/// `memory_handoff_context_by_ctx`, `memory_session`), and 12 candidate-generation triggers.
+const WRITE_SCHEMA_OBJECT_COUNT: i64 = 23;
+
 /// Create the side tables and indexes a memory write fills; they are created on first write, not by a schema version.
+/// Performs one cached `sqlite_master` check so steady-state writes execute zero DDL.
 pub(crate) fn ensure_write_tables(tx: &Connection) -> Result<()> {
+    let ready: i64 = tx
+        .prepare_cached(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE (type='table' AND name IN (\
+                 'memory_tags','memory_anchors','memory_origin','memory_saved_at',\
+                 'memory_handoff_context','memory_candidate_generation'\
+             )) \
+             OR (type='index' AND name IN (\
+                 'memory_tags_by_tag','memory_anchors_by_anchor',\
+                 'memory_anchors_by_anchor_nocase','memory_handoff_context_by_ctx',\
+                 'memory_session'\
+             )) \
+             OR (type='trigger' AND name IN (\
+                 'trg_cand_gen_mem_ins','trg_cand_gen_mem_upd','trg_cand_gen_mem_del',\
+                 'trg_cand_gen_src_ins','trg_cand_gen_src_upd','trg_cand_gen_src_del',\
+                 'trg_cand_gen_chk_ins','trg_cand_gen_chk_upd','trg_cand_gen_chk_del',\
+                 'trg_cand_gen_tag_ins','trg_cand_gen_tag_upd','trg_cand_gen_tag_del'\
+             ))",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if ready == WRITE_SCHEMA_OBJECT_COUNT {
+        return Ok(());
+    }
     tx.execute_batch(TAGS)?;
     tx.execute_batch(ANCHORS)?;
     tx.execute_batch(ORIGINS)?;
@@ -82,6 +113,14 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
     tx: &rusqlite::Transaction<'_>,
     m: &MemoryRecord<'_, T>,
 ) -> Result<Option<i64>> {
+    Ok(write_memory_tx_with_chunk(tx, m)?.map(|(source_id, _)| source_id))
+}
+
+/// Like [`write_memory_tx`], also returning the inserted chunk id directly from `last_insert_rowid()`.
+pub(crate) fn write_memory_tx_with_chunk<T: AsRef<str>>(
+    tx: &rusqlite::Transaction<'_>,
+    m: &MemoryRecord<'_, T>,
+) -> Result<Option<(i64, i64)>> {
     anyhow::ensure!(
         m.kind != "session" || m.scope != "global",
         "session memories require a project scope"
@@ -90,34 +129,51 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
         .handoff_context
         .filter(|_| m.kind == "session" && m.tags.iter().any(|t| t.as_ref() == "handoff"));
     let path = scoped_path(m.scope, m.kind, m.text, handoff);
-    let changed = tx.execute(
-        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status NOT IN ('indexed','pending') AND ?4",
-        params![memory_root(m.scope), path, hash(m.text.as_bytes()), m.revive],
-    )?;
-    if changed == 0 {
+    let Some((id, revision)) = tx
+        .prepare_cached(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) \
+             VALUES(?1,?2,?3,1,'indexed','memory-v1') \
+             ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 \
+             WHERE sources.status NOT IN ('indexed','pending') AND ?4 \
+             RETURNING id, revision",
+        )?
+        .query_row(
+            params![
+                memory_root(m.scope),
+                path,
+                hash(m.text.as_bytes()),
+                m.revive
+            ],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    else {
         return Ok(None);
+    };
+    let is_revival = revision > 1;
+    if is_revival {
+        tx.prepare_cached("DELETE FROM chunks WHERE source_id=?1")?
+            .execute([id])?;
     }
-    let id: i64 = tx.query_row("SELECT id FROM sources WHERE path=?1", [&path], |r| {
-        r.get(0)
-    })?;
-    tx.execute("DELETE FROM chunks WHERE source_id=?1", [id])?;
-    tx.execute(
-        "INSERT OR REPLACE INTO memories VALUES(?1,?2,?3,?4,?5,?6)",
-        params![
+    tx.prepare_cached("INSERT OR REPLACE INTO memories VALUES(?1,?2,?3,?4,?5,?6)")?
+        .execute(params![
             id,
             m.kind,
             m.scope,
             m.observed,
             m.session,
             m.supersedes.filter(|&old| old != id)
-        ],
-    )?;
-    tx.execute("DELETE FROM memory_tags WHERE source_id=?1", [id])?;
-    let mut insert_tag = tx.prepare_cached("INSERT INTO memory_tags VALUES(?1,?2)")?;
-    for t in m.tags {
-        insert_tag.execute(params![id, t.as_ref()])?;
+        ])?;
+    if is_revival {
+        tx.prepare_cached("DELETE FROM memory_tags WHERE source_id=?1")?
+            .execute([id])?;
     }
-    drop(insert_tag);
+    if !m.tags.is_empty() {
+        let mut insert_tag = tx.prepare_cached("INSERT INTO memory_tags VALUES(?1,?2)")?;
+        for t in m.tags {
+            insert_tag.execute(params![id, t.as_ref()])?;
+        }
+    }
     let guarded = m.tags.iter().any(|t| t.as_ref() == "guarded");
     match m.recurrence {
         RecurrenceState::Keep => {
@@ -127,37 +183,37 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
         }
         RecurrenceState::Reset => {
             if has_table(tx, "memory_recurrences")? {
-                tx.execute("DELETE FROM memory_recurrences WHERE source_id=?1", [id])?;
+                tx.prepare_cached("DELETE FROM memory_recurrences WHERE source_id=?1")?
+                    .execute([id])?;
             }
             if has_table(tx, "memory_guarded_at")? {
-                tx.execute("DELETE FROM memory_guarded_at WHERE source_id=?1", [id])?;
+                tx.prepare_cached("DELETE FROM memory_guarded_at WHERE source_id=?1")?
+                    .execute([id])?;
             }
             crate::recurrence::sync_guarded_marker(tx, id, guarded)?;
         }
     }
-    tx.execute("DELETE FROM memory_anchors WHERE source_id=?1", [id])?;
-    let mut insert_anchor = tx.prepare_cached("INSERT INTO memory_anchors VALUES(?1,?2)")?;
-    for a in m.anchors {
-        insert_anchor.execute(params![id, a])?;
+    if is_revival {
+        tx.prepare_cached("DELETE FROM memory_anchors WHERE source_id=?1")?
+            .execute([id])?;
     }
-    drop(insert_anchor);
-    tx.execute(
-        "INSERT OR REPLACE INTO memory_origin VALUES(?1,?2)",
-        params![id, m.origin],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO memory_saved_at VALUES(?1,?2)",
-        params![id, m.saved_at],
-    )?;
-    tx.execute(
-        "DELETE FROM memory_handoff_context WHERE source_id=?1",
-        [id],
-    )?;
+    if !m.anchors.is_empty() {
+        let mut insert_anchor = tx.prepare_cached("INSERT INTO memory_anchors VALUES(?1,?2)")?;
+        for a in m.anchors {
+            insert_anchor.execute(params![id, a])?;
+        }
+    }
+    tx.prepare_cached("INSERT OR REPLACE INTO memory_origin VALUES(?1,?2)")?
+        .execute(params![id, m.origin])?;
+    tx.prepare_cached("INSERT OR REPLACE INTO memory_saved_at VALUES(?1,?2)")?
+        .execute(params![id, m.saved_at])?;
+    if is_revival {
+        tx.prepare_cached("DELETE FROM memory_handoff_context WHERE source_id=?1")?
+            .execute([id])?;
+    }
     if let Some(ctx) = handoff {
-        tx.execute(
-            "INSERT OR REPLACE INTO memory_handoff_context VALUES(?1,?2)",
-            params![id, ctx],
-        )?;
+        tx.prepare_cached("INSERT OR REPLACE INTO memory_handoff_context VALUES(?1,?2)")?
+            .execute(params![id, ctx])?;
     }
     footnote_search::store::add_chunk(
         tx,
@@ -168,7 +224,8 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
         m.text,
         "",
     )?;
-    Ok(Some(id))
+    let chunk_id = tx.last_insert_rowid();
+    Ok(Some((id, chunk_id)))
 }
 
 /// Source id of a live memory, from the chunk id that search returned.

@@ -11,7 +11,8 @@ use super::{
     undo_merges,
 };
 use crate::store_ops::{
-    MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables, write_memory_tx,
+    MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables,
+    write_memory_tx_with_chunk,
 };
 
 mod async_embed;
@@ -19,10 +20,10 @@ pub use async_embed::{
     ASYNC_EMBED_QUEUE_TABLE, AsyncEmbedConfig, AsyncEmbedDrainReport, AsyncEmbedEnqueueReport,
     AsyncEmbedMode, AsyncEmbedQueueCounts, async_embed_backoff_secs, async_embed_queue_counts,
     cancel_for_chunks, drain_async_embed_queue, drain_async_embed_queue_with_models,
-    enqueue_async_embeds, ensure_async_embed_queue, has_failed_async_embeds,
-    has_pending_async_embeds, next_async_embed_wake_at, pending_embedding_chunks,
-    persisted_async_hints, reclaim_stale_inflight, reconcile_missing_async_embeds,
-    requeue_failed_for_models,
+    drain_async_embed_queue_with_resolved_models, enqueue_async_embeds, ensure_async_embed_queue,
+    has_failed_async_embeds, has_pending_async_embeds, next_async_embed_wake_at,
+    pending_embedding_chunks, persisted_async_hints, reclaim_stale_inflight,
+    reconcile_missing_async_embeds, requeue_failed_for_models, resolve_drain_models,
 };
 use async_embed::{
     cancel_for_chunks_in_tx, enqueue_async_embeds_in_tx, enqueue_error_to_json,
@@ -343,12 +344,25 @@ fn dedup_fts_query(probe: &DedupProbe<'_>) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn near_duplicate_existing(
     tx: &Connection,
     scope: &str,
     kind: &str,
     text: &str,
     cache: &mut HashMap<(String, String), Vec<DedupCandidate>>,
+) -> Result<Option<i64>> {
+    near_duplicate_existing_with_flags(tx, scope, kind, text, cache, None, None)
+}
+
+fn near_duplicate_existing_with_flags(
+    tx: &Connection,
+    scope: &str,
+    kind: &str,
+    text: &str,
+    cache: &mut HashMap<(String, String), Vec<DedupCandidate>>,
+    known_has_search_fts: Option<bool>,
+    known_has_tags: Option<bool>,
 ) -> Result<Option<i64>> {
     if scope == "personal" {
         return Ok(None);
@@ -361,11 +375,19 @@ fn near_duplicate_existing(
     let key = (scope.to_owned(), kind.to_owned());
     if !cache.contains_key(&key) {
         let guard = if kind == "session" {
-            crate::scope::recall_guard(has_tags(tx)?)
+            let tagged = match known_has_tags {
+                Some(v) => v,
+                None => has_tags(tx)?,
+            };
+            crate::scope::recall_guard(tagged)
         } else {
             String::new()
         };
-        if has_table(tx, "search_fts")? {
+        let use_fts = match known_has_search_fts {
+            Some(v) => v,
+            None => has_table(tx, "search_fts")?,
+        };
+        if use_fts {
             let Some(fts_query) = dedup_fts_query(&probe) else {
                 return Ok(None);
             };
@@ -440,10 +462,12 @@ fn retire_older_handoffs_in_tx(
     scope: &str,
     observed_at: &str,
     handoff_context: Option<&str>,
+    tagged: bool,
+    has_handoff_ctx: bool,
 ) -> Result<Vec<i64>> {
     let mut retired = Vec::new();
-    if has_tags(tx)? {
-        let ctx_sql = if has_handoff_context(tx)? {
+    if tagged {
+        let ctx_sql = if has_handoff_ctx {
             if handoff_context.is_some() {
                 " AND EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id AND hc.context=?4)"
             } else {
@@ -452,7 +476,7 @@ fn retire_older_handoffs_in_tx(
         } else {
             ""
         };
-        let mut stmt = tx.prepare(&format!(
+        let mut stmt = tx.prepare_cached(&format!(
             "SELECT m.source_id FROM memories m JOIN sources s ON s.id=m.source_id
              WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind='session'
                AND m.source_id<>?2 AND m.observed_at<=?3
@@ -585,10 +609,16 @@ pub fn remember_with_embed_mode(
         .then(|| resolve_model_identities(models));
     let mut tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure_write_tables(&tx)?;
-    let mut batch = SaveBatch::new(&tx, origin, handoff_context);
+    let mut batch = SaveBatch::after_ensure_write_tables(&tx, origin, handoff_context)?;
     // Each item is checked against the rows the items before it wrote, as if they were saved one by one.
     for m in items {
-        let item = parse_remember_item(&tx, m, origin, routing_project.as_deref())?;
+        let item = parse_remember_item_with_flags(
+            &tx,
+            m,
+            origin,
+            routing_project.as_deref(),
+            Some(batch.has_tags),
+        )?;
         batch.save(&tx, item)?;
     }
     let pre_enqueued = if mode == AsyncEmbedMode::OptInAsync
@@ -672,6 +702,16 @@ pub(crate) fn parse_remember_item<'a>(
     origin: &str,
     routing_project: Option<&str>,
 ) -> Result<RememberItem<'a>> {
+    parse_remember_item_with_flags(tx, m, origin, routing_project, None)
+}
+
+fn parse_remember_item_with_flags<'a>(
+    tx: &Connection,
+    m: &'a Value,
+    origin: &str,
+    routing_project: Option<&str>,
+    known_has_tags: Option<bool>,
+) -> Result<RememberItem<'a>> {
     let text = field(m, "text", MAX_TEXT)?
         .context("`text` is required")?
         .trim();
@@ -738,11 +778,11 @@ pub(crate) fn parse_remember_item<'a>(
                 "supersession crosses the personal scope boundary"
             );
             if origin == "mcp" {
-                let target_scope: String = tx.query_row(
-                    &format!("SELECT {MEMORY_SCOPE} FROM memories m WHERE m.source_id=?1"),
-                    [source],
-                    |r| r.get(0),
-                )?;
+                let target_scope: String = tx
+                    .prepare_cached(&format!(
+                        "SELECT {MEMORY_SCOPE} FROM memories m WHERE m.source_id=?1"
+                    ))?
+                    .query_row([source], |r| r.get(0))?;
                 let target_scope = normalize_scope(&target_scope);
                 let allowed = target_scope == "global"
                     || routing_project.is_some_and(|p| normalize_scope(p) == target_scope);
@@ -751,19 +791,26 @@ pub(crate) fn parse_remember_item<'a>(
                     target_scope == scope,
                     "memory {target_chunk} is in scope `{target_scope}`; a memory in scope `{scope}` cannot supersede it. Save with scope `{target_scope}`, or save without `supersedes`"
                 );
-                anyhow::ensure!(
-                    !has_tags(tx)? || !tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag='handoff')",
-                        [source], |r| r.get::<_, bool>(0),
-                    )?,
-                    "handoffs are replaced automatically in their own context"
-                );
-                supersedes_guarded = has_tags(tx)?
-                    && tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag IN ('binding','locked'))",
-                        [source],
-                        |r| r.get(0),
-                    )?;
+                let tagged = match known_has_tags {
+                    Some(v) => v,
+                    None => has_tags(tx)?,
+                };
+                if tagged {
+                    let is_handoff: bool = tx
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag='handoff')",
+                        )?
+                        .query_row([source], |r| r.get(0))?;
+                    anyhow::ensure!(
+                        !is_handoff,
+                        "handoffs are replaced automatically in their own context"
+                    );
+                    supersedes_guarded = tx
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag IN ('binding','locked'))",
+                        )?
+                        .query_row([source], |r| r.get(0))?;
+                }
             }
             Some((source, target_chunk))
         }
@@ -788,6 +835,9 @@ pub(crate) struct SaveBatch<'a> {
     handoff_context: Option<&'a str>,
     ttl: MemoryTtl,
     saved_now: i64,
+    has_search_fts: bool,
+    has_tags: bool,
+    has_handoff_context: bool,
     stored: Vec<Value>,
     duplicates: usize,
     routed: usize,
@@ -807,11 +857,49 @@ pub(crate) struct SaveBatch<'a> {
 
 impl<'a> SaveBatch<'a> {
     pub(crate) fn new(tx: &Connection, origin: &'a str, handoff_context: Option<&'a str>) -> Self {
+        Self::with_table_flags(
+            tx,
+            origin,
+            handoff_context,
+            has_table(tx, "search_fts").unwrap_or(false),
+            has_tags(tx).unwrap_or(false),
+            has_handoff_context(tx).unwrap_or(false),
+        )
+    }
+
+    /// Construct a batch right after [`ensure_write_tables`] has guaranteed `memory_tags` and
+    /// `memory_handoff_context` exist, probing only `search_fts` once for the entire batch.
+    fn after_ensure_write_tables(
+        tx: &Connection,
+        origin: &'a str,
+        handoff_context: Option<&'a str>,
+    ) -> Result<Self> {
+        Ok(Self::with_table_flags(
+            tx,
+            origin,
+            handoff_context,
+            has_table(tx, "search_fts")?,
+            true,
+            true,
+        ))
+    }
+
+    fn with_table_flags(
+        tx: &Connection,
+        origin: &'a str,
+        handoff_context: Option<&'a str>,
+        has_search_fts: bool,
+        has_tags: bool,
+        has_handoff_context: bool,
+    ) -> Self {
         Self {
             origin,
             handoff_context: handoff_context.map(str::trim).filter(|s| !s.is_empty()),
             ttl: ttl_for(tx),
             saved_now: now_secs(),
+            has_search_fts,
+            has_tags,
+            has_handoff_context,
             stored: Vec::new(),
             duplicates: 0,
             routed: 0,
@@ -861,8 +949,15 @@ impl<'a> SaveBatch<'a> {
             && origin == "mcp"
             && !tags.contains(&"handoff")
             && supersedes.is_none()
-            && let Some(existing_id) =
-                near_duplicate_existing(tx, &scope, kind, text, &mut self.dedup_candidates)?
+            && let Some(existing_id) = near_duplicate_existing_with_flags(
+                tx,
+                &scope,
+                kind,
+                text,
+                &mut self.dedup_candidates,
+                Some(self.has_search_fts),
+                Some(self.has_tags),
+            )?
         {
             self.duplicates += 1;
             self.deduplicated.push(json!({
@@ -874,7 +969,7 @@ impl<'a> SaveBatch<'a> {
             return Ok(());
         }
         // New, or revived after a forget; an identical live memory is a duplicate.
-        let Some(id) = write_memory_tx(
+        let Some((id, chunk)) = write_memory_tx_with_chunk(
             tx,
             &MemoryRecord {
                 scope: &scope,
@@ -923,9 +1018,6 @@ impl<'a> SaveBatch<'a> {
         if personal_proposal {
             return Ok(());
         }
-        let chunk: i64 = tx.query_row("SELECT id FROM chunks WHERE source_id=?1", [id], |r| {
-            r.get(0)
-        })?;
         self.exclude_ids.insert(chunk);
         if !pending
             && scope != "personal"
@@ -998,7 +1090,15 @@ impl<'a> SaveBatch<'a> {
         is_handoff: bool,
     ) -> Result<()> {
         let mut retired_sources = if is_handoff {
-            retire_older_handoffs_in_tx(tx, id, scope, observed, self.handoff_context)?
+            retire_older_handoffs_in_tx(
+                tx,
+                id,
+                scope,
+                observed,
+                self.handoff_context,
+                self.has_tags,
+                self.has_handoff_context,
+            )?
         } else {
             Vec::new()
         };

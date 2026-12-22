@@ -92,17 +92,16 @@ pub(in crate::ts) fn declared_java(e: Node, src: &[u8], depth: u8) -> Option<(Ba
     while let Some(p) = child.parent() {
         match p.kind() {
             "block" | "constructor_body" | "switch_block_statement_group" => {
-                let mut c = p.walk();
-                let before: Vec<Node> = p
-                    .named_children(&mut c)
-                    .filter(|k| {
-                        k.kind() != "comment"
-                            && !(k.kind() == "expression_statement"
-                                && k.named_child(0).is_some_and(|x| x.kind() == "string"))
-                    })
-                    .take_while(|k| k.end_byte() <= child.start_byte())
-                    .collect();
-                for s in before.iter().rev() {
+                let mut prev = child.prev_named_sibling();
+                while let Some(s) = prev {
+                    prev = s.prev_named_sibling();
+                    if s.kind() == "comment"
+                        || (s.kind() == "expression_statement"
+                            && s.named_child(0).is_some_and(|x| x.kind() == "string"))
+                        || s.end_byte() > child.start_byte()
+                    {
+                        continue;
+                    }
                     if s.kind() == "local_variable_declaration" {
                         let mut c = s.walk();
                         let d = s.named_children(&mut c).find(|d| {
@@ -116,7 +115,7 @@ pub(in crate::ts) fn declared_java(e: Node, src: &[u8], depth: u8) -> Option<(Ba
                             );
                         }
                     }
-                    let t = text(*s);
+                    let t = text(s);
                     if (t.contains("instanceof") && has_word(t, name)) || assigns(t, name) {
                         return None;
                     }
@@ -150,10 +149,7 @@ pub(in crate::ts) fn declared_java(e: Node, src: &[u8], depth: u8) -> Option<(Ba
                     .flatten();
             }
             "for_statement" | "catch_clause" | "try_with_resources_statement"
-                if has_word(
-                    &String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]),
-                    name,
-                ) =>
+                if super::bytes_has_word(&src[p.start_byte()..child.start_byte()], name) =>
             {
                 return None;
             }

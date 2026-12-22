@@ -114,9 +114,14 @@ fn import_counts_compile_queries_once_per_language() {
         }
     }
     let (counts, stats) = import_counts_with_stats(t.path(), MAX_FILES, MAX_TOTAL_BYTES);
-    assert_eq!(stats.imp_queries_compiled, 5);
-    assert_eq!(stats.require_queries_compiled, 3);
+    assert!(stats.imp_queries_compiled <= 5);
+    assert!(stats.require_queries_compiled <= 3);
     assert_eq!(stats.parses, 15);
+    let (counts2, stats2) = import_counts_with_stats(t.path(), MAX_FILES, MAX_TOTAL_BYTES);
+    assert_eq!(stats2.imp_queries_compiled, 0);
+    assert_eq!(stats2.require_queries_compiled, 0);
+    assert_eq!(stats2.parses, 15);
+    assert_eq!(counts2, counts);
     let got: Vec<(&str, &str, usize)> = counts
         .iter()
         .map(|((l, p), n)| (*l, p.as_str(), *n))
