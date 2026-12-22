@@ -5,6 +5,20 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.35.3 - 2026-12-22
+
+[Visual gains report](docs/releases/v0.35.3.html) (Wave 27, MR !699, 4 issues closed).
+
+### Security, Reliability & Windows
+
+- **Consistent Windows path hashing across daemon, hooks, and code graphs:** Added `footnote_core::path_hash_key` (no-op on Unix; normalizes `/`, `\\?\`, trailing separators, and casing on Windows) and applied it across daemon `endpoint_name`, hook stall-backoff keys, `code_db_in` (falling back to pre-`#898` exact-case files on read so existing graphs stay live), and `clean::anchors::find_code_db` (#898, !699).
+- **Complete `memory_handoff_context` isolation:** Wired `has_handoff_context` into all remaining `recall_where`/`recall_guard` callers (`write`, `supersedes`, `anchored`, `agent_memory_source`, `pack`) and `MemoryHotIndex::anchored_in_scope`, and made `agent_can_read_in_context` and `rescope` consult `memory_handoff_context` regardless of `kind`, keeping keyed handoffs isolated even if tags or kinds are altered while preserving legacy pre-#666 DB compatibility (#932, !699).
+- **Fail-closed `.xlsx` preflight and Pass 2 ZIP bounds:** Validated all `.xlsx` entries during Pass 2 decompression bounds checks (closing the `xl/media/*.bin` bypass) and added `ensure_xlsx_bounds` before `Xlsx::new()` to cap worksheet count (`MAX_PAGES`), `definedName` count (`4,096`), duplicate worksheet relationships/targets, and non-media `.rels` targets pointing into unread media (#887, !699).
+
+### Memory Hygiene
+
+- **Deduplicated `conn_checks` and bounded `async_embed_queue` retention:** Deduplicated `candidate_cache` `conn_checks` per connection before applying `MAX_CONN_CHECKS` so untracked writes on one connection never evict sibling fast paths, added bounded 7-day / 512-row TTL pruning for terminal `async_embed_queue` rows (`completed`, `failed`, `cancelled`, `dropped`) while preserving active jobs and recent `persisted_async_hints`, and added a daemon idle-eviction regression test (#909, !699).
+
 ## 0.35.2 - 2026-12-22
 
 [Visual gains report](docs/releases/v0.35.2.html) (Wave 26, MR !696, 5 issues closed).
