@@ -1115,3 +1115,89 @@ pub fn recall_with_relations(
         RelationMode::OneHopTyped => expand_recall_with_relations(c, baseline, project, config),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod guard_tests {
+    use super::*;
+    use crate::write::remember;
+
+    #[test]
+    fn expand_recall_with_relations_allocation_ceiling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let saved = remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-01", "text": "Seed policy alpha for cache TTL.", "tags": ["cache"]},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-02", "text": "Seed policy beta for retry backoff.", "tags": ["retry"]},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "Replacement policy alpha with 30s TTL.", "tags": ["cache"]},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-04", "text": "Exception for batch jobs on cache TTL.", "tags": ["cache"]},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-05", "text": "Rationale for bounded retry backoff.", "tags": ["retry"]},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-06", "text": "Unlinked project note.", "tags": ["misc"]},
+            ]),
+            &[],
+            "cli",
+        )?;
+        let chunk_ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        let src_of = |cid: i64| -> i64 {
+            c.query_row("SELECT source_id FROM chunks WHERE id=?1", [cid], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let s: Vec<i64> = chunk_ids.iter().copied().map(src_of).collect();
+
+        for (from, to, kind, obs) in [
+            (s[2], s[0], RelationKind::Replaces, "2026-12-03"),
+            (s[3], s[0], RelationKind::Exception, "2026-12-04"),
+            (s[4], s[1], RelationKind::Rationale, "2026-12-05"),
+        ] {
+            add_relation(
+                &c,
+                &NewRelation {
+                    from_source_id: from,
+                    to_source_id: to,
+                    relation: kind,
+                    observed_at: obs.to_string(),
+                    source_origin: "cli".to_string(),
+                    evidence_note: Some("synthetic fixture".to_string()),
+                },
+            )?;
+        }
+
+        let baseline = json!({
+            "kind": "memory_recall",
+            "mode": "lexical",
+            "memories": [
+                {"id": chunk_ids[0], "kind": "fact", "scope": "proj", "observed_at": "2026-12-01", "text": "Seed policy alpha for cache TTL."},
+                {"id": chunk_ids[1], "kind": "fact", "scope": "proj", "observed_at": "2026-12-02", "text": "Seed policy beta for retry backoff."},
+            ],
+        });
+        let cfg = RelationRecallConfig::default();
+
+        // Warm prepared statements before measuring per-call Rust allocations.
+        let warm = expand_recall_with_relations(&c, baseline.clone(), Some("proj"), &cfg)?;
+        assert_eq!(warm.added_memories.len(), 3);
+        assert_eq!(warm.replaced_source_ids, vec![s[0]]);
+
+        let baseline_run = baseline.clone();
+        let (res, allocs) = crate::test_alloc::count_allocs(|| {
+            expand_recall_with_relations(&c, baseline_run, Some("proj"), &cfg).unwrap()
+        });
+        assert_eq!(res.added_memories.len(), 3);
+        assert_eq!(res.replaced_source_ids, vec![s[0]]);
+        assert_eq!(res.memories.len(), 5);
+        // Calibrated on 043edd09: expand_recall_with_relations (3 edges) = 398 allocs.
+        assert!(
+            allocs <= 460,
+            "expand_recall_with_relations allocs={allocs} exceeded ceiling 460"
+        );
+        Ok(())
+    }
+}

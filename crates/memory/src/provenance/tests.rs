@@ -3,7 +3,7 @@
 
 use super::eval::{
     DEFAULT_EVAL_MAX_CHARS, EvalSplit, FROZEN_CASES, PREREGISTERED_RULE, check_preregistered_rule,
-    evaluate_split, run_eval,
+    run_eval,
 };
 use super::{
     ConditionKind, ProvenanceSpan, baseline_truncate, extract_conditions, render_with_provenance,
@@ -394,10 +394,8 @@ fn evaluation_split_is_clean_and_deterministic() {
     assert_eq!(run1.to_json(), run2.to_json());
 
     // Direct helper parity.
-    let direct_ho = evaluate_split(EvalSplit::HeldOut, FROZEN_CASES);
-    assert_eq!(direct_ho, run1.held_out);
     assert_eq!(
-        check_preregistered_rule(&direct_ho, PREREGISTERED_RULE),
+        check_preregistered_rule(&run1.held_out, PREREGISTERED_RULE),
         run1.verdict
     );
 

@@ -399,6 +399,15 @@ fn text_extraction_allocation_report() {
     assert!(anchors.iter().any(|a| a == "src/lib.rs"));
     // Far below one allocation per word or per line: the word loop no longer allocates.
     assert!(exit_allocs < 50, "{exit_allocs}");
+    // Calibrated on 043edd09: sig_allocs=59, anchor_allocs=3264.
+    assert!(
+        sig_allocs <= 80,
+        "sig_allocs={sig_allocs} exceeded ceiling 80"
+    );
+    assert!(
+        anchor_allocs <= 3_600,
+        "anchor_allocs={anchor_allocs} exceeded ceiling 3600"
+    );
 }
 
 // ---- Shell and text surfaces share one table ---------------------------------------------------

@@ -10,7 +10,7 @@ daemon-e2e = { max-threads = 2 }
 scip-heavy = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'binary(search_suite) | binary(docs_suite) | test(/onnx|reranker|model2vec|embed|bilingual/)'
+filter = 'binary(search_suite) | (binary(docs_suite) & test(/embed/)) | test(/onnx|reranker|model2vec|embed|bilingual/)'
 test-group = 'onnx-heavy'
 
 [[profile.default.overrides]]

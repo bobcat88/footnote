@@ -18,6 +18,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn copy_model_fixture(fixture: &Path, dst: &Path) {
+    std::fs::create_dir(dst).unwrap();
+    for name in ["manifest.json", "tokenizer.json"] {
+        std::fs::copy(fixture.join(name), dst.join(name)).unwrap();
+    }
+    let src_onnx = fixture.join("model.onnx");
+    let dst_onnx = dst.join("model.onnx");
+    if std::fs::hard_link(&src_onnx, &dst_onnx).is_err() {
+        std::fs::copy(&src_onnx, &dst_onnx).unwrap();
+    }
+}
+
 #[test]
 fn plan_refuses_unknown_kinds_instead_of_scheduling_chunk_deletion() {
     let t = tempfile::tempdir().unwrap();
@@ -93,7 +105,6 @@ fn a_pause_before_the_first_batch_verifies_the_model_and_reports_it() {
 ///    without allocating any ONNX session (`None`), and still rejects tampered model files.
 #[test]
 fn bulk_rebuild_allocates_only_passage_session_and_zero_work_still_verifies() {
-    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models/minilm");
     if !fixture.join("manifest.json").is_file() {
@@ -102,10 +113,13 @@ fn bulk_rebuild_allocates_only_passage_session_and_zero_work_still_verifies() {
     let t = tempfile::tempdir().unwrap();
     // Other ONNX tests use the fixture path in the same process-wide encoder cache.
     let model = t.path().join("model");
-    std::fs::create_dir(&model).unwrap();
-    for name in ["manifest.json", "tokenizer.json", "model.onnx"] {
-        std::fs::copy(fixture.join(name), model.join(name)).unwrap();
+    copy_model_fixture(&fixture, &model);
+    let tampered_model = t.path().join("tampered_model");
+    std::fs::create_dir(&tampered_model).unwrap();
+    for name in ["manifest.json", "tokenizer.json"] {
+        std::fs::copy(fixture.join(name), tampered_model.join(name)).unwrap();
     }
+    std::fs::write(tampered_model.join("model.onnx"), b"tampered").unwrap();
     let db_path = t.path().join("r.db");
     let mut c = crate::store::open(&db_path, true).unwrap();
     let tx = c.transaction().unwrap();
@@ -116,6 +130,8 @@ fn bulk_rebuild_allocates_only_passage_session_and_zero_work_still_verifies() {
     .unwrap();
     crate::store::add_chunk(&tx, 1, "H1", None, 1, "First chunk for bulk session.", "").unwrap();
     tx.commit().unwrap();
+
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
 
     // 1. Cold bulk rebuild with 1 pending chunk must allocate ONLY `bulk` (false, true), never `query`.
     let r1 = rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
@@ -139,10 +155,7 @@ fn bulk_rebuild_allocates_only_passage_session_and_zero_work_still_verifies() {
         "cold zero-work rebuild must not allocate any ONNX session"
     );
     // Tampered model.onnx must still fail verification even on zero-work rebuild.
-    let saved = std::fs::read(model.join("model.onnx")).unwrap();
-    std::fs::write(model.join("model.onnx"), b"tampered").unwrap();
-    assert!(rebuild(&mut c, std::slice::from_ref(&model)).is_err());
-    std::fs::write(model.join("model.onnx"), saved).unwrap();
+    assert!(rebuild(&mut c, std::slice::from_ref(&tampered_model)).is_err());
     pool.lock().unwrap().remove(&model);
 }
 
@@ -205,7 +218,6 @@ fn the_clean_state_cache_is_capped() {
 
 #[test]
 fn needs_rebuild_covers_clean_dirty_and_manifest_cases() {
-    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = std::env::var_os("FOOTNOTE_TEST_MODEL")
         .map(PathBuf::from)
         .filter(|p| p.join("manifest.json").is_file())
@@ -217,12 +229,39 @@ fn needs_rebuild_covers_clean_dirty_and_manifest_cases() {
     }
     let t = tempfile::tempdir().unwrap();
     let model = t.path().join("model");
-    std::fs::create_dir(&model).unwrap();
-    for name in ["manifest.json", "tokenizer.json", "model.onnx"] {
-        std::fs::copy(fixture.join(name), model.join(name)).unwrap();
-    }
+    copy_model_fixture(&fixture, &model);
     let db_path = t.path().join("nr.db");
     let mut c = crate::store::open(&db_path, true).unwrap();
+
+    // Pre-create edge-case fixture directories outside CACHES.lock().
+    let empty_model = t.path().join("empty_model");
+    std::fs::create_dir(&empty_model).unwrap();
+    std::fs::copy(
+        fixture.join("manifest.json"),
+        empty_model.join("manifest.json"),
+    )
+    .unwrap();
+    std::fs::copy(
+        fixture.join("tokenizer.json"),
+        empty_model.join("tokenizer.json"),
+    )
+    .unwrap();
+    std::fs::write(empty_model.join("model.onnx"), b"").unwrap();
+    let gguf_model = if cfg!(not(feature = "llama")) {
+        let dir = t.path().join("gguf_model");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"runtime":"llama.cpp","dimension":384,"pooling":"mean","query_prefix":"","passage_prefix":"","max_length":512,"files":{"model.gguf":{"sha256":"abc"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.gguf"), b"dummy").unwrap();
+        Some(dir)
+    } else {
+        None
+    };
+
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
 
     // Empty DB with no embedding_models row needs rebuild.
     assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
@@ -287,38 +326,16 @@ fn needs_rebuild_covers_clean_dirty_and_manifest_cases() {
     assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
 
     // Empty model artifact file -> returns true without hashing.
-    let empty_model = t.path().join("empty_model");
-    std::fs::create_dir(&empty_model).unwrap();
-    std::fs::copy(
-        fixture.join("manifest.json"),
-        empty_model.join("manifest.json"),
-    )
-    .unwrap();
-    std::fs::copy(
-        fixture.join("tokenizer.json"),
-        empty_model.join("tokenizer.json"),
-    )
-    .unwrap();
-    std::fs::write(empty_model.join("model.onnx"), b"").unwrap();
     assert!(needs_rebuild(&c, &[empty_model]).unwrap());
 
     // llama.cpp manifest when built without --features llama -> returns true.
-    if cfg!(not(feature = "llama")) {
-        let gguf_model = t.path().join("gguf_model");
-        std::fs::create_dir(&gguf_model).unwrap();
-        std::fs::write(
-            gguf_model.join("manifest.json"),
-            r#"{"runtime":"llama.cpp","dimension":384,"pooling":"mean","query_prefix":"","passage_prefix":"","max_length":512,"files":{"model.gguf":{"sha256":"abc"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(gguf_model.join("model.gguf"), b"dummy").unwrap();
+    if let Some(gguf_model) = gguf_model {
         assert!(needs_rebuild(&c, &[gguf_model]).unwrap());
     }
 }
 
 #[test]
 fn zero_work_rebuild_and_needs_rebuild_acquire_no_write_locks() {
-    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = std::env::var_os("FOOTNOTE_TEST_MODEL")
         .map(PathBuf::from)
         .filter(|p| p.join("manifest.json").is_file())
@@ -330,10 +347,7 @@ fn zero_work_rebuild_and_needs_rebuild_acquire_no_write_locks() {
     }
     let t = tempfile::tempdir().unwrap();
     let model = t.path().join("model");
-    std::fs::create_dir(&model).unwrap();
-    for name in ["manifest.json", "tokenizer.json", "model.onnx"] {
-        std::fs::copy(fixture.join(name), model.join(name)).unwrap();
-    }
+    copy_model_fixture(&fixture, &model);
     let db_path = t.path().join("zw.db");
     let mut c = crate::store::open(&db_path, true).unwrap();
     let tx = c.transaction().unwrap();
@@ -344,6 +358,8 @@ fn zero_work_rebuild_and_needs_rebuild_acquire_no_write_locks() {
     .unwrap();
     crate::store::add_chunk(&tx, 1, "H1", None, 1, "Clean chunk.", "").unwrap();
     tx.commit().unwrap();
+
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
 
     // Hold an active BEGIN IMMEDIATE write lock on a second connection.

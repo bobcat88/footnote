@@ -2429,4 +2429,223 @@ mod async_embed_tests {
         .unwrap();
         assert_eq!(next_async_embed_wake_at(&c, 100).unwrap(), Some(i64::MAX));
     }
+
+    #[test]
+    fn drain_async_embed_queue_50_jobs_deterministic_parity_and_alloc_ceiling() {
+        const N_JOBS: usize = 50;
+        let model_id = "mock-encoder-50".to_string();
+
+        // Build identical sync and async stores with 10 existing memories so supersession
+        // hints and fix-recurrence detection are exercised across all 50 incoming jobs.
+        let seed_existing = |c: &mut Connection| {
+            let items: Vec<Value> = (0..10usize)
+                .map(|i| {
+                    let scope = match i % 3 {
+                        0 => "alpha",
+                        1 => "beta",
+                        _ => "global",
+                    };
+                    let kind = if i % 2 == 0 { "fix" } else { "fact" };
+                    let mut item = json!({
+                        "text": format!("Existing baseline memory {i} for {scope} topic {i}."),
+                        "kind": kind,
+                        "scope": scope,
+                        "observed_at": "2026-12-01",
+                    });
+                    if kind == "fix" {
+                        item["session"] = json!("seed-sess");
+                    }
+                    item
+                })
+                .collect();
+            let saved = remember(c, &Value::Array(items), &[], "cli").unwrap();
+            for (i, row) in saved["stored"].as_array().unwrap().iter().enumerate() {
+                let cid = row["id"].as_i64().unwrap();
+                let vec = if i < 4 {
+                    unit_with_cosine(0.99)
+                } else {
+                    ortho_vec(10 + i)
+                };
+                seed_chunk_vector(c, &model_id, cid, &vec);
+            }
+        };
+
+        let (_dir_sync, mut c_sync) = test_db();
+        let (_dir_async, mut c_async) = test_db();
+        seed_existing(&mut c_sync);
+        seed_existing(&mut c_async);
+
+        let session_labels: Vec<String> = (0..N_JOBS).map(|i| format!("drain50-s{i:02}")).collect();
+        let incoming_items: Vec<Value> = session_labels
+            .iter()
+            .enumerate()
+            .map(|(i, sess)| {
+                let scope = match i % 3 {
+                    0 => "alpha",
+                    1 => "beta",
+                    _ => "global",
+                };
+                let kind = if i % 2 == 0 { "fix" } else { "fact" };
+                let mut item = json!({
+                    "text": format!("Incoming job {i:02} ({kind}) in {scope} for mock drain parity."),
+                    "kind": kind,
+                    "scope": scope,
+                    "observed_at": "2026-12-22",
+                });
+                if kind == "fix" {
+                    item["session"] = json!(sess);
+                }
+                item
+            })
+            .collect();
+
+        let sync_res = remember(
+            &mut c_sync,
+            &Value::Array(incoming_items.clone()),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let async_res = remember(&mut c_async, &Value::Array(incoming_items), &[], "cli").unwrap();
+
+        let mut sync_stored = Vec::with_capacity(N_JOBS);
+        let mut sync_active = Vec::with_capacity(N_JOBS);
+        let mut sync_fix_sessions: HashMap<i64, Option<&str>> = HashMap::new();
+        let mut sync_exclude = HashSet::with_capacity(N_JOBS);
+        let mut sync_vecs: HashMap<i64, Vec<f64>> = HashMap::with_capacity(N_JOBS);
+
+        let mut async_ids = Vec::with_capacity(N_JOBS);
+        let mut async_exclude = HashSet::with_capacity(N_JOBS);
+        let mut async_vecs: HashMap<i64, Vec<f64>> = HashMap::with_capacity(N_JOBS);
+
+        for (i, (srow, arow)) in sync_res["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(async_res["stored"].as_array().unwrap().iter())
+            .enumerate()
+        {
+            let scope = match i % 3 {
+                0 => "alpha",
+                1 => "beta",
+                _ => "global",
+            };
+            let kind = if i % 2 == 0 { "fix" } else { "fact" };
+            let vec = if i % 5 == 0 {
+                // High cosine against existing unit_with_cosine(0.99) memories -> triggers hints & recurrences.
+                unit_with_cosine(0.995)
+            } else {
+                // Orthogonal axis -> no supersession hit.
+                ortho_vec(30 + i)
+            };
+
+            let scid = srow["id"].as_i64().unwrap();
+            let acid = arow["id"].as_i64().unwrap();
+            assert_eq!(
+                acid, scid,
+                "chunk ids must align between sync and async DBs"
+            );
+
+            sync_exclude.insert(scid);
+            let idx = sync_stored.len();
+            sync_stored.push(json!({"id": scid, "kind": kind, "scope": scope}));
+            sync_active.push((idx, scid, scope.to_string()));
+            if kind == "fix" {
+                sync_fix_sessions.insert(scid, Some(session_labels[i].as_str()));
+            }
+            sync_vecs.insert(scid, vec.clone());
+
+            async_exclude.insert(acid);
+            async_ids.push(acid);
+            async_vecs.insert(acid, vec);
+        }
+
+        // Synchronous reference path (exact enrichment performed by `post_commit_enrich`).
+        for (&cid, vec) in &sync_vecs {
+            seed_chunk_vector(&c_sync, &model_id, cid, vec);
+        }
+        attach_possible_supersedes(
+            &c_sync,
+            &mut sync_stored,
+            &sync_active,
+            &sync_exclude,
+            std::slice::from_ref(&model_id),
+            SUPERSESSION_COSINE_THRESHOLD,
+        )
+        .unwrap();
+        record_fix_recurrences(&mut c_sync, &sync_stored, &sync_fix_sessions);
+        let mut sync_hints: HashMap<i64, Vec<Value>> = HashMap::new();
+        for row in &sync_stored {
+            if let Some(arr) = row["possible_supersedes"].as_array() {
+                sync_hints.insert(row["id"].as_i64().unwrap(), arr.clone());
+            }
+        }
+        let sync_recs = recurrence_rows(&c_sync);
+        assert!(
+            !sync_hints.is_empty(),
+            "fixture must exercise supersession hints"
+        );
+        assert!(
+            !sync_recs.is_empty(),
+            "fixture must exercise fix recurrences"
+        );
+
+        // Async queue path: enqueue 50 jobs and drain them in one zero-sleep pass under `count_allocs`.
+        let cfg = AsyncEmbedConfig {
+            batch_limit: N_JOBS,
+            ..AsyncEmbedConfig::default()
+        };
+        enqueue_async_embeds(
+            &mut c_async,
+            &async_ids,
+            std::slice::from_ref(&model_id),
+            "drain-50-batch",
+            &async_exclude,
+            cfg,
+            1_000,
+        )
+        .unwrap();
+
+        let mut embed_invocations = 0usize;
+        let (drain, total_allocs) = crate::test_alloc::count_allocs(|| {
+            drain_async_embed_queue(&mut c_async, cfg, 1_000, |conn, cid, mid| {
+                embed_invocations += 1;
+                seed_chunk_vector(conn, mid, cid, &async_vecs[&cid]);
+                Ok(())
+            })
+            .unwrap()
+        });
+
+        assert_eq!(embed_invocations, N_JOBS);
+        assert_eq!(drain.claimed, N_JOBS);
+        assert_eq!(drain.completed + drain.dropped, drain.claimed);
+        assert_eq!(drain.completed, N_JOBS);
+        assert_eq!(drain.dropped, 0);
+        assert_eq!(drain.retried, 0);
+        assert_eq!(drain.failed, 0);
+        assert!(
+            pending_embedding_chunks(&c_async, &model_id)
+                .unwrap()
+                .is_empty()
+        );
+        let pending_count: i64 = c_async
+            .query_row(
+                "SELECT count(*) FROM async_embed_queue WHERE status IN ('pending', 'in_progress')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_count, 0);
+
+        // Exact supersession & fix-recurrence parity vs synchronous enrichment.
+        assert_eq!(drain.hints_by_chunk, sync_hints);
+        assert_eq!(recurrence_rows(&c_async), sync_recs);
+
+        let allocs_per_job = total_allocs / (N_JOBS as u64);
+        // Calibrated on 043edd09: 50 jobs = 14,597 total allocs (291 allocs/job).
+        assert!(
+            allocs_per_job <= 350,
+            "drain_async_embed_queue allocs_per_job={allocs_per_job} (total={total_allocs}) exceeded ceiling 350"
+        );
+    }
 }

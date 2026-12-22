@@ -38,6 +38,150 @@ from pathlib import Path
 MB = 1024 * 1024
 PAIR = ("bekko-a8m", "gte-small")
 QUERY = "how are releases published"
+BASE_SEED_MEMORIES = (
+    ("The release pipeline runs on protected v tags and publishes the installer.", "fact"),
+    ("Prefer small commits with conventional messages.", "preference"),
+    ("Windows builds use a compiler cache; os error 206 means rerun without the wrapper.", "fix"),
+    ("The daemon leaves after an idle timeout so nothing stays resident.", "fact"),
+    ("Embedding models are read from the models folder in the state directory.", "fact"),
+)
+
+
+def build_bench_env(state_dir, base_env=None, embed_device=None):
+    """Strip inherited FOOTNOTE_* vars and pin FOOTNOTE_EMBED_DEVICE=cpu unless explicitly overridden."""
+    src = os.environ if base_env is None else base_env
+    inherited_device = src.get("FOOTNOTE_EMBED_DEVICE")
+    env = {k: v for k, v in src.items() if not k.startswith("FOOTNOTE_")}
+    env["FOOTNOTE_STATE_DIR"] = str(state_dir)
+    env["FOOTNOTE_NO_LIVE_FETCH"] = "1"
+    env["FOOTNOTE_EMBED_DEVICE"] = embed_device or inherited_device or "cpu"
+    return env
+
+
+def build_seed_memories(count):
+    """Build `count` deterministic seed memories (first 5 match the historical fixture)."""
+    out = []
+    kinds = ("fact", "preference", "fix")
+    for i in range(count):
+        if i < len(BASE_SEED_MEMORIES):
+            text, kind = BASE_SEED_MEMORIES[i]
+        else:
+            kind = kinds[i % len(kinds)]
+            text = f"Synthetic RAM benchmark memory #{i:04d} covering topic {i % 37} and release pipeline hygiene."
+        out.append({"text": text, "kind": kind, "scope": "demo", "observed_at": "2026-11-30"})
+    return out
+
+
+def flatten_ram_metrics(payload):
+    """Flatten `medians_mb` into `state[.substate] -> {'ws': float, 'priv': float}`."""
+    medians = payload.get("medians_mb")
+    if not isinstance(medians, dict):
+        raise ValueError("RAM bench payload missing `medians_mb` object")
+    out = {}
+    for state, val in medians.items():
+        if not isinstance(val, dict):
+            continue
+        if "ws" in val or "priv" in val:
+            out[str(state)] = {
+                "ws": float(val["ws"]) if isinstance(val.get("ws"), (int, float)) else None,
+                "priv": float(val["priv"]) if isinstance(val.get("priv"), (int, float)) else None,
+            }
+            continue
+        for sub, subval in val.items():
+            if isinstance(subval, dict) and ("ws" in subval or "priv" in subval):
+                out[f"{state}.{sub}"] = {
+                    "ws": float(subval["ws"]) if isinstance(subval.get("ws"), (int, float)) else None,
+                    "priv": float(subval["priv"]) if isinstance(subval.get("priv"), (int, float)) else None,
+                }
+    return out
+
+
+def compare_ram_payloads(before, after, *, max_ws_pct=10.0, max_priv_pct=10.0, min_delta_mb=0.0):
+    """Compare two RAM benchmark receipts and flag working-set / private-bytes regressions."""
+    a_map = flatten_ram_metrics(before)
+    b_map = flatten_ram_metrics(after)
+    shared = sorted(set(a_map) & set(b_map))
+    only_before = sorted(set(a_map) - set(b_map))
+    only_after = sorted(set(b_map) - set(a_map))
+    rows = []
+    regressions = []
+    limits = {"ws": max_ws_pct, "priv": max_priv_pct}
+    for key in shared:
+        row = {"metric": key}
+        for field in ("ws", "priv"):
+            bv = a_map[key].get(field)
+            av = b_map[key].get(field)
+            delta = round(av - bv, 2) if (bv is not None and av is not None) else None
+            pct = round((av - bv) / bv * 100.0, 2) if (bv is not None and av is not None and bv > 0) else None
+            row[field] = {"before": bv, "after": av, "delta_mb": delta, "pct": pct}
+            if bv is not None and av is not None and delta is not None and delta > min_delta_mb:
+                limit = limits[field]
+                if (pct is not None and pct > limit) or (bv == 0 and av > min_delta_mb):
+                    pct_str = f"{pct:+.1f}%" if pct is not None else "n/a"
+                    regressions.append({
+                        "metric": key,
+                        "field": field,
+                        "before_mb": bv,
+                        "after_mb": av,
+                        "delta_mb": delta,
+                        "pct": pct,
+                        "threshold_pct": limit,
+                        "message": f"{key} {field}: {bv:.1f} -> {av:.1f} MB ({delta:+.1f} MB, {pct_str} > +{limit:.1f}%)",
+                    })
+        rows.append(row)
+    return {
+        "thresholds": {
+            "max_ws_pct": max_ws_pct,
+            "max_priv_pct": max_priv_pct,
+            "min_delta_mb": min_delta_mb,
+        },
+        "rows": rows,
+        "only_in_before": only_before,
+        "only_in_after": only_after,
+        "regressions": regressions,
+        "passed": len(regressions) == 0,
+    }
+
+
+def format_ram_compare(report):
+    def fmt_mb(v):
+        return "n/a" if v is None else f"{v:.1f}"
+
+    def fmt_pct(v):
+        return "n/a" if v is None else f"{v:+.1f}%"
+
+    headers = ("state", "A ws MB", "B ws MB", "ws chg", "A priv MB", "B priv MB", "priv chg")
+    grid = [headers]
+    for r in report["rows"]:
+        ws, priv = r["ws"], r["priv"]
+        grid.append((
+            r["metric"],
+            fmt_mb(ws["before"]),
+            fmt_mb(ws["after"]),
+            fmt_pct(ws["pct"]),
+            fmt_mb(priv["before"]),
+            fmt_mb(priv["after"]),
+            fmt_pct(priv["pct"]),
+        ))
+    widths = [max(len(row[i]) for row in grid) for i in range(len(headers))]
+    lines = []
+    for idx, row in enumerate(grid):
+        lines.append("  ".join(c.ljust(widths[0]) if i == 0 else c.rjust(widths[i]) for i, c in enumerate(row)))
+        if idx == 0:
+            lines.append("  ".join("-" * w for w in widths))
+    if report["only_in_before"]:
+        lines.append("only in before: " + ", ".join(report["only_in_before"]))
+    if report["only_in_after"]:
+        lines.append("only in after: " + ", ".join(report["only_in_after"]))
+    if report["regressions"]:
+        lines.append("")
+        lines.append(f"REGRESSIONS ({len(report['regressions'])}):")
+        for reg in report["regressions"]:
+            lines.append(f"  - {reg['message']}")
+    else:
+        lines.append("")
+        lines.append("PASS: no working-set or private-bytes regressions above threshold.")
+    return "\n".join(lines)
 
 
 class _Counters(ctypes.Structure):
@@ -192,7 +336,7 @@ class Peak(threading.Thread):
 
 
 class Bench:
-    def __init__(self, engine, models, corpus, idle):
+    def __init__(self, engine, models, corpus, idle, memories=5, embed_device=None):
         self.engine, self.models, self.corpus, self.idle = Path(engine).resolve(), Path(models), Path(corpus), idle
         self.root = Path(tempfile.mkdtemp(prefix="fnram-"))
         self.state = self.root / "state"
@@ -202,13 +346,8 @@ class Bench:
         pair = [(self.models / n).as_posix() for n in PAIR]
         self.pair, self.auto = pair, []
         self.configure(True)
-        self.env = {**os.environ, "FOOTNOTE_STATE_DIR": str(self.state), "FOOTNOTE_NO_LIVE_FETCH": "1"}
-        mems = [{"text": t, "kind": k, "scope": "demo", "observed_at": "2026-11-30"} for t, k in (
-            ("The release pipeline runs on protected v tags and publishes the installer.", "fact"),
-            ("Prefer small commits with conventional messages.", "preference"),
-            ("Windows builds use a compiler cache; os error 206 means rerun without the wrapper.", "fix"),
-            ("The daemon leaves after an idle timeout so nothing stays resident.", "fact"),
-            ("Embedding models are read from the models folder in the state directory.", "fact"))]
+        self.env = build_bench_env(self.state, embed_device=embed_device)
+        mems = build_seed_memories(memories)
         self.run_cli("remember", *[a for n in PAIR for a in ("--model", str(self.models / n))], stdin=json.dumps(mems))
 
     def configure(self, resident):
@@ -478,17 +617,72 @@ def med(rows, *path):
     return round(statistics.median(get(r) for r in rows), 1)
 
 
+def cmd_compare(argv):
+    ap = argparse.ArgumentParser(
+        prog="ram_bench.py compare",
+        description="Compare two ram_bench.py JSON receipts and flag working-set/private-bytes regressions.",
+    )
+    ap.add_argument("before", help="baseline RAM receipt JSON")
+    ap.add_argument("after", help="candidate RAM receipt JSON")
+    ap.add_argument(
+        "--max-regression-pct",
+        type=float,
+        default=10.0,
+        help="default max allowed working-set and private-bytes increase in percent (default: 10.0)",
+    )
+    ap.add_argument("--max-ws-pct", type=float, default=None, help="override max working-set increase in percent")
+    ap.add_argument("--max-priv-pct", type=float, default=None, help="override max private-bytes increase in percent")
+    ap.add_argument(
+        "--min-delta-mb",
+        type=float,
+        default=0.0,
+        help="ignore increases at or below this MB floor (default: 0.0)",
+    )
+    ap.add_argument("--json", action="store_true", help="print machine-readable JSON report")
+    a = ap.parse_args(argv)
+    max_ws = a.max_regression_pct if a.max_ws_pct is None else a.max_ws_pct
+    max_priv = a.max_regression_pct if a.max_priv_pct is None else a.max_priv_pct
+    if max_ws < 0 or max_priv < 0 or a.min_delta_mb < 0:
+        print("thresholds must be non-negative", file=sys.stderr)
+        return 2
+    try:
+        before_data = json.loads(Path(a.before).read_text(encoding="utf-8"))
+        after_data = json.loads(Path(a.after).read_text(encoding="utf-8"))
+        report = compare_ram_payloads(
+            before_data,
+            after_data,
+            max_ws_pct=max_ws,
+            max_priv_pct=max_priv,
+            min_delta_mb=a.min_delta_mb,
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_ram_compare(report))
+    return 0 if report["passed"] else 1
+
+
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "compare":
+        return cmd_compare(raw_argv[1:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", default=_default_engine())
     ap.add_argument("--models", default=_default_models())
     ap.add_argument("--corpus", default=str(Path(__file__).resolve().parent.parent / "docs"), help="folder to index for state e")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--idle", type=int, default=10, help="daemon idle seconds used for the test (the default is 1800)")
+    ap.add_argument("--memories", type=int, default=5, help="number of seed memories to populate (default: 5)")
+    ap.add_argument("--embed-device", default=None, help="override FOOTNOTE_EMBED_DEVICE (default: cpu unless inherited)")
     ap.add_argument("--only", default="abcde", help="states to run, e.g. 'bc'")
     ap.add_argument("--json", help="write every run and the medians here")
     ap.add_argument("--assert-not-sha256", help="fail if the engine binary SHA-256 equals this digest")
-    a = ap.parse_args(argv)
+    a = ap.parse_args(raw_argv)
+    if a.memories < 1:
+        sys.exit("--memories must be >= 1")
     if os.name != "nt" and not sys.platform.startswith("linux"):
         sys.exit("Windows or Linux only")
     engine_sha256, engine_bytes = check_engine_binary(a.engine, a.assert_not_sha256)
@@ -504,7 +698,7 @@ def main(argv=None):
             runs["a"].append(t)
             time.sleep(1)
     for i in range(a.runs):
-        b = Bench(a.engine, a.models, a.corpus, a.idle)
+        b = Bench(a.engine, a.models, a.corpus, a.idle, memories=a.memories, embed_device=a.embed_device)
         try:
             for k, fn in (("b", b.state_b), ("c", b.state_c), ("c3", b.state_c3), ("c2", b.state_c2), ("d", b.state_d), ("e", b.state_e)):
                 if k[0] in a.only:
@@ -533,11 +727,13 @@ def main(argv=None):
         "medians_mb": s,
         "runs": a.runs,
         "idle_seconds": a.idle,
+        "memories": a.memories,
     }
     print(json.dumps(payload, indent=1))
     if a.json:
         Path(a.json).write_text(json.dumps({**payload, "runs": runs}, indent=1))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

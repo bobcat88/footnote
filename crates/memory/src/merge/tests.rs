@@ -20,6 +20,54 @@ fn test_db() -> (tempfile::TempDir, Connection) {
     (dir, c)
 }
 
+fn store_schema_ddl() -> &'static (i64, Vec<String>) {
+    static SCHEMA_DDL: std::sync::OnceLock<(i64, Vec<String>)> = std::sync::OnceLock::new();
+    SCHEMA_DDL.get_or_init(|| {
+        let (_dir, conn) = test_db();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT sql FROM sqlite_master
+                 WHERE sql IS NOT NULL
+                   AND name NOT LIKE 'sqlite_%'
+                   AND NOT (type = 'table' AND (
+                       name GLOB 'search_fts_*' OR name GLOB 'records_fts_*'
+                   ))
+                 ORDER BY CASE
+                     WHEN type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' THEN 2
+                     WHEN type = 'view' THEN 1
+                     WHEN type = 'table' THEN 0
+                     WHEN type = 'index' THEN 3
+                     WHEN type = 'trigger' THEN 4
+                     ELSE 5
+                 END, rowid",
+            )
+            .unwrap();
+        let stmts = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        (version, stmts)
+    })
+}
+
+fn eval_db() -> Connection {
+    let (version, stmts) = store_schema_ddl();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;")
+        .unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    for sql in stmts {
+        tx.execute_batch(sql).unwrap();
+    }
+    tx.pragma_update(None, "user_version", *version).unwrap();
+    tx.commit().unwrap();
+    conn
+}
+
 fn store_one(c: &mut Connection, scope: &str, kind: &str, text: &str, observed_at: &str) -> i64 {
     let saved = remember(
         c,
@@ -1720,7 +1768,7 @@ fn eval_split(split: EvalSplit, cases: &[EvalCase]) -> Value {
 
     for case in cases.iter().filter(|c| c.split == split) {
         case_count += 1;
-        let (_dir, mut c) = test_db();
+        let mut c = eval_db();
         let mem_text = format!("Synthetic memory statement for case {}.", case.id);
         let mem_id = store_one(&mut c, case.scope, case.kind, &mem_text, "2026-12-01");
         let partner_id = case.partner_kind.map(|pkind| {
@@ -1898,7 +1946,7 @@ fn eval_split(split: EvalSplit, cases: &[EvalCase]) -> Value {
 }
 
 fn verify_reversibility_in_eval() -> bool {
-    let (_dir, mut c) = test_db();
+    let mut c = eval_db();
     let m1 = store_one(
         &mut c,
         "eval_rev",
@@ -1947,7 +1995,7 @@ fn verify_reversibility_in_eval() -> bool {
 }
 
 fn run_eval_json() -> Value {
-    let (_dir, c_default) = test_db();
+    let c_default = eval_db();
     let default_tables_absent = !has_table(&c_default, USEFULNESS_FEEDBACK_TABLE).unwrap()
         && !has_table(&c_default, CONSOLIDATION_SUGGESTIONS_TABLE).unwrap();
     let dev = eval_split(EvalSplit::Dev, DEV_CASES);
@@ -2013,8 +2061,11 @@ fn run_eval_json() -> Value {
 
 #[test]
 fn frozen_held_out_eval_matches_committed_json() {
-    let run1 = run_eval_json();
-    let run2 = run_eval_json();
+    let (run1, run2) = std::thread::scope(|s| {
+        let h1 = s.spawn(run_eval_json);
+        let h2 = s.spawn(run_eval_json);
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
     assert_eq!(run1, run2, "evaluation must be strictly deterministic");
     assert_eq!(run1["verdict"]["meets_preregistered_rule"], json!(true));
     assert_eq!(run1["default_paths_changed"], json!(false));

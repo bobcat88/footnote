@@ -1096,4 +1096,59 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn startup_pack_compact_allocation_ceiling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = "2026-12-03";
+        remember(
+            &mut c,
+            &json!([
+                {"kind": "preference", "scope": "global", "text": "Prefer concise diffs and deterministic tests.", "observed_at": today, "tags": ["binding"]},
+                {"kind": "fact", "scope": "proj", "text": "SQLite WAL mode is enabled for local stores.", "observed_at": today, "tags": ["project-context", "sqlite"]},
+                {"kind": "fact", "scope": "proj", "text": "Keep public API responses compact.", "observed_at": today, "tags": ["locked"]},
+                {"kind": "fix", "scope": "proj", "text": "Warm caches before measuring allocation ceilings.", "observed_at": today, "tags": ["project-context"]},
+                {"kind": "session", "scope": "proj", "text": "Handoff: next step is verifying compact startup pack.", "observed_at": today, "tags": ["handoff"]},
+                {"kind": "fact", "scope": "other", "text": "Unrelated project note.", "observed_at": today, "tags": ["project-context"]},
+            ]),
+            &[],
+            "cli",
+        )?;
+
+        // Warm prepared statements before counting per-call Rust allocations.
+        let (warm_pack, warm_handoff) = startup_pack(
+            &c,
+            Some("proj"),
+            3000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Compact,
+        )?;
+        assert!(warm_handoff.is_some());
+        let expected_len = warm_pack["memories"].as_array().unwrap().len();
+        assert!(expected_len >= 4, "{warm_pack}");
+
+        let ((pack, handoff_id), allocs) = crate::test_alloc::count_allocs(|| {
+            startup_pack(
+                &c,
+                Some("proj"),
+                3000,
+                10,
+                "2026-12-01",
+                today,
+                PackMode::Compact,
+            )
+            .unwrap()
+        });
+        assert_eq!(handoff_id, warm_handoff);
+        assert_eq!(pack["memories"].as_array().unwrap().len(), expected_len);
+        // Calibrated on 043edd09: startup_pack(..., PackMode::Compact) = 265 allocs.
+        assert!(
+            allocs <= 320,
+            "startup_pack(Compact) allocs={allocs} exceeded ceiling 320"
+        );
+        Ok(())
+    }
 }

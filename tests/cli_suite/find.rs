@@ -290,38 +290,42 @@ fn the_library_answers_with_the_best_hits_of_all_its_corpora_at_most_limit() {
     assert!(library["results"][0]["source"].is_string(), "{v}");
 
     // In-process MCP: `resident: false` keeps `mcp` from starting a daemon in this temp state dir.
+    // Batch both `footnote_recall` calls over a single `footnote mcp` stdio stream.
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
-    let ask = |verbose: bool| -> String {
-        let input = format!(
-            "{}\n{}\n",
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
-            format_args!(
-                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"footnote_recall","arguments":{{"query":"checkpoint latency","all":true,"limit":2,"verbose":{verbose}}}}}}}"#
-            ),
-        );
-        let out = footnote()
-            .arg("--db")
-            .arg(state.join("memory.db"))
-            .arg("mcp")
-            .write_stdin(input)
-            .output()
-            .unwrap();
-        let reply = String::from_utf8_lossy(&out.stdout).to_string();
-        let last: Value = serde_json::from_str(reply.lines().last().unwrap()).unwrap();
-        assert_eq!(last["result"]["isError"], false, "{reply}");
-        last["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_string()
+    let input = format!(
+        "{}\n{}\n{}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"checkpoint latency","all":true,"limit":2,"verbose":false}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"checkpoint latency","all":true,"limit":2,"verbose":true}}}"#,
+    );
+    let out = footnote()
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("mcp")
+        .write_stdin(input)
+        .output()
+        .unwrap();
+    let reply = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut responses: Vec<Value> = reply
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 3, "{reply}");
+    let init = responses.remove(0);
+    assert_eq!(init["id"], 1, "{reply}");
+    assert!(init.get("error").is_none(), "{reply}");
+    let answer = |resp: &Value| -> Value {
+        assert_eq!(resp["result"]["isError"], false, "{reply}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
-    let answer = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
-    let lean = answer(&ask(false));
+    let lean = answer(&responses[0]);
     let hits = lean["products"][1]["results"].as_array().unwrap().clone();
     assert_eq!(hits.len(), 2, "{lean}");
     assert!(hits.iter().all(|h| h["source"].is_null()), "{lean}");
     assert!(hits.iter().all(|h| h["snippet"].is_string()), "{lean}");
-    let full = answer(&ask(true));
+    let full = answer(&responses[1]);
     assert!(full["products"][1]["results"][0]["source"].is_string());
 }
 

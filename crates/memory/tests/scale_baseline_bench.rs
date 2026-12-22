@@ -1070,7 +1070,7 @@ fn run_single_cell(
     } else {
         "release"
     };
-    let command = std::env::args().collect::<Vec<_>>().join(" ");
+    let command = sanitized_command_args(std::env::args());
 
     Ok(json!({
         "metadata": {
@@ -1191,12 +1191,56 @@ fn prereg_dataset_sha256_and_percentiles_are_exact() -> Result<()> {
     Ok(())
 }
 
+fn sanitized_command_args(args: impl IntoIterator<Item = String>) -> String {
+    let mut iter = args.into_iter();
+    let Some(first) = iter.next() else {
+        return String::new();
+    };
+    let bin = first
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(&first)
+        .to_owned();
+    std::iter::once(bin)
+        .chain(iter)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// Frozen deterministic lexical quality floors for the 200-memory smoke cell
+// (verified identical on 043edd09 across plaintext and encrypted SQLCipher modes).
+const SMOKE_MIN_MRR10: f64 = 0.5598;
+const SMOKE_MIN_RECALL5: f64 = 0.7470;
+const SMOKE_MIN_ANY5: f64 = 0.8072;
+
 fn assert_smoke_receipt(receipt: &Value, expected_mode: &str, profile: CellProfile) {
     assert_eq!(receipt["scale"], 200);
     assert_eq!(receipt["mode"], expected_mode);
     assert_eq!(receipt["chunks_before"], 200);
-    assert_eq!(receipt["heldout_quality"]["scope_leak_rate"], 0.0);
-    assert_eq!(receipt["heldout_quality"]["superseded_leak_rate"], 0.0);
+    let q = &receipt["heldout_quality"];
+    assert_eq!(q["scope_leak_rate"], 0.0);
+    assert_eq!(q["superseded_leak_rate"], 0.0);
+    let mrr10 = q["mrr@10"].as_f64().unwrap_or(-1.0);
+    let recall5 = q["recall@5"].as_f64().unwrap_or(-1.0);
+    let any5 = q["any@5"].as_f64().unwrap_or(-1.0);
+    assert!(
+        mrr10 >= SMOKE_MIN_MRR10,
+        "smoke({expected_mode}) mrr@10={mrr10} fell below frozen floor {SMOKE_MIN_MRR10}"
+    );
+    assert!(
+        recall5 >= SMOKE_MIN_RECALL5,
+        "smoke({expected_mode}) recall@5={recall5} fell below frozen floor {SMOKE_MIN_RECALL5}"
+    );
+    assert!(
+        any5 >= SMOKE_MIN_ANY5,
+        "smoke({expected_mode}) any@5={any5} fell below frozen floor {SMOKE_MIN_ANY5}"
+    );
+    let cmd = receipt["metadata"]["command"].as_str().unwrap_or("");
+    let first_tok = cmd.split_whitespace().next().unwrap_or("");
+    assert!(
+        !first_tok.is_empty() && !first_tok.contains('/') && !first_tok.contains('\\'),
+        "metadata.command binary must be sanitized to basename only, got: {cmd:?}"
+    );
     assert_eq!(
         receipt["single_write"]["searchable_found"],
         profile.single_write_iters as u64

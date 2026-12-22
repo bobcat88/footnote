@@ -1190,3 +1190,98 @@ pub fn reject_suggestion(
         decision_code,
     })
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod guard_tests {
+    use super::*;
+    use crate::write::remember;
+
+    #[test]
+    fn propose_consolidation_suggestions_allocation_ceiling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let saved = remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-01", "text": "Outdated deployment step to retire."},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-02", "text": "Duplicate WAL note copy A."},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "Duplicate WAL note copy B."},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-04", "text": "Confirmed useful architecture invariant."},
+            ]),
+            &[],
+            "cli",
+        )?;
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+
+        // Two NotUseful signals on ids[0] -> ReviewRetire.
+        for ev in ["ev-ret-1", "ev-ret-2"] {
+            record_usefulness_feedback(
+                &mut c,
+                &FeedbackInput {
+                    memory_id: ids[0],
+                    recall_event_id: ev,
+                    project_scope: "proj",
+                    signal: FeedbackSignal::NotUseful,
+                    origin: "cli",
+                    reviewer: Some("tester"),
+                    reason_code: Some("stale_info"),
+                    evidence_memory_id: None,
+                    evidence_sha256: None,
+                },
+            )?;
+        }
+        // Two Duplicate signals on ids[1] pointing to ids[2] -> ReviewMerge.
+        for ev in ["ev-dup-1", "ev-dup-2"] {
+            record_usefulness_feedback(
+                &mut c,
+                &FeedbackInput {
+                    memory_id: ids[1],
+                    recall_event_id: ev,
+                    project_scope: "proj",
+                    signal: FeedbackSignal::Duplicate,
+                    origin: "cli",
+                    reviewer: Some("tester"),
+                    reason_code: Some("exact_dup"),
+                    evidence_memory_id: Some(ids[2]),
+                    evidence_sha256: None,
+                },
+            )?;
+        }
+        // Two Useful signals on ids[3] -> Keep.
+        for ev in ["ev-keep-1", "ev-keep-2"] {
+            record_usefulness_feedback(
+                &mut c,
+                &FeedbackInput {
+                    memory_id: ids[3],
+                    recall_event_id: ev,
+                    project_scope: "proj",
+                    signal: FeedbackSignal::Useful,
+                    origin: "cli",
+                    reviewer: Some("tester"),
+                    reason_code: Some("helpful"),
+                    evidence_memory_id: None,
+                    evidence_sha256: None,
+                },
+            )?;
+        }
+
+        let (report, allocs) = crate::test_alloc::count_allocs(|| {
+            propose_consolidation_suggestions(&mut c, "proj").unwrap()
+        });
+        assert_eq!(report.proposed.len(), 2);
+        assert_eq!(report.kept.len(), 1);
+        assert!(report.suppressed.is_empty());
+        // Calibrated on 043edd09: propose_consolidation_suggestions = 78 allocs.
+        assert!(
+            allocs <= 110,
+            "propose_consolidation_suggestions allocs={allocs} exceeded ceiling 110"
+        );
+        Ok(())
+    }
+}

@@ -1106,4 +1106,18 @@ mod keyword_boundaries {
             Some("bank_account")
         );
     }
+
+    #[test]
+    fn sensitive_content_reason_clean_ascii_allocation_ceiling() {
+        let sample = "The daemon keeps SQLite FTS5 indexes warm in WAL mode and serves deterministic lexical recall for project workspaces.";
+        // Warm up the OnceLock Aho-Corasick automaton before measuring steady-state allocations.
+        assert_eq!(sensitive_content_reason("warmup clean ascii input"), None);
+        let (reason, allocs) = crate::test_alloc::count_allocs(|| sensitive_content_reason(sample));
+        assert_eq!(reason, None);
+        // Calibrated on 043edd09: clean ASCII input = 2 allocs.
+        assert!(
+            allocs <= 4,
+            "sensitive_content_reason clean ASCII allocs={allocs} exceeded ceiling 4"
+        );
+    }
 }

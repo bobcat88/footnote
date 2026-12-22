@@ -450,6 +450,20 @@ fn display_root_windows_and_unix_paths() {
     assert_eq!(display_root_str("./crates/code/", false), "crates/code");
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
 #[test]
 fn every_criterion_passes_and_fails_on_fixture() {
     let break_ids: BTreeSet<&str> = BREAKS.iter().map(|(id, _)| *id).collect();
@@ -479,22 +493,41 @@ fn every_criterion_passes_and_fails_on_fixture() {
         }
     }
 
-    for (id, mutate) in BREAKS {
-        if *id == "function_size_bounded" {
-            continue;
+    let mutations: Vec<_> = BREAKS
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id != "function_size_bounded")
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(4, 6)
+        .min(mutations.len());
+    let gold_root = dir.path();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((id, mutate)) = mutations.get(idx).copied() else {
+                        break;
+                    };
+                    let tmp = tempfile::tempdir().unwrap();
+                    copy_dir_recursive(gold_root, tmp.path());
+                    mutate(tmp.path());
+                    let broken = assess(tmp.path()).unwrap();
+                    let c = broken.criteria.iter().find(|c| c.id == id).unwrap();
+                    assert!(
+                        !c.passed,
+                        "expected criterion {id} to fail after mutation, got detail={:?}",
+                        c.detail
+                    );
+                    assert!(c.fix.as_ref().is_some_and(|f| !f.is_empty()));
+                }
+            });
         }
-        let tmp = tempfile::tempdir().unwrap();
-        gold(tmp.path());
-        mutate(tmp.path());
-        let broken = assess(tmp.path()).unwrap();
-        let c = broken.criteria.iter().find(|c| c.id == *id).unwrap();
-        assert!(
-            !c.passed,
-            "expected criterion {id} to fail after mutation, got detail={:?}",
-            c.detail
-        );
-        assert!(c.fix.as_ref().is_some_and(|f| !f.is_empty()));
-    }
+    });
 }
 
 #[test]

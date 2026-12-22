@@ -861,20 +861,30 @@ fn seed_eval_db(conn: &mut Connection) -> Result<SeedMaps> {
     let mut tag_to_source: HashMap<&'static str, i64> = HashMap::new();
     let mut chunk_to_tag: HashMap<i64, &'static str> = HashMap::new();
 
-    for spec in FROZEN_CORPUS {
-        let saved = crate::remember(
-            conn,
-            &json!([{
+    let batch: Vec<Value> = FROZEN_CORPUS
+        .iter()
+        .map(|spec| {
+            json!({
                 "kind": spec.kind,
                 "scope": spec.scope,
                 "observed_at": spec.observed_at,
                 "text": spec.text,
                 "tags": spec.tags,
-            }]),
-            &[],
-            "eval",
-        )?;
-        let chunk_id = saved["stored"][0]["id"]
+            })
+        })
+        .collect();
+    let saved = crate::remember(conn, &Value::Array(batch), &[], "eval")?;
+    let stored = saved["stored"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing stored array in remember output: {saved}"))?;
+    anyhow::ensure!(
+        stored.len() == FROZEN_CORPUS.len(),
+        "expected {} stored rows, got {}: {saved}",
+        FROZEN_CORPUS.len(),
+        stored.len()
+    );
+    for (spec, item) in FROZEN_CORPUS.iter().zip(stored) {
+        let chunk_id = item["id"]
             .as_i64()
             .ok_or_else(|| anyhow::anyhow!("missing chunk id for {}", spec.tag_id))?;
         let source_id: i64 = conn.query_row(

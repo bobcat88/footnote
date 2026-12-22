@@ -826,31 +826,39 @@ pub fn check_preregistered_rule(
 }
 
 fn seed_corpus(conn: &mut Connection, corpus: &[MemorySpec]) -> Result<Vec<(&'static str, i64)>> {
-    let mut ids = Vec::with_capacity(corpus.len());
-    for spec in corpus {
-        let out = crate::remember(
-            conn,
-            &json!([{
+    let batch: Vec<Value> = corpus
+        .iter()
+        .map(|spec| {
+            json!({
                 "kind": spec.kind,
                 "scope": spec.scope,
                 "text": spec.text,
                 "observed_at": spec.observed_at,
                 "session": spec.session,
                 "tags": spec.tags,
-            }]),
-            &[],
-            "eval-746",
-        )?;
-        let id = out["stored"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|item| item["id"].as_i64())
-            .ok_or_else(|| {
-                anyhow::anyhow!("failed to extract stored id for {}: {out}", spec.id_tag)
+            })
+        })
+        .collect();
+    let out = crate::remember(conn, &Value::Array(batch), &[], "eval-746")?;
+    let stored = out["stored"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing stored array in remember output: {out}"))?;
+    anyhow::ensure!(
+        stored.len() == corpus.len(),
+        "expected {} stored rows, got {}: {out}",
+        corpus.len(),
+        stored.len()
+    );
+    corpus
+        .iter()
+        .zip(stored)
+        .map(|(spec, item)| {
+            let id = item["id"].as_i64().ok_or_else(|| {
+                anyhow::anyhow!("failed to extract stored id for {}: {item}", spec.id_tag)
             })?;
-        ids.push((spec.id_tag, id));
-    }
-    Ok(ids)
+            Ok((spec.id_tag, id))
+        })
+        .collect()
 }
 
 fn lookup_id(map: &[(&'static str, i64)], tag: &str) -> Option<i64> {
