@@ -209,6 +209,27 @@ pub(crate) fn write_theme(
     Ok(db)
 }
 
+/// Reads and parses a theme's `<theme>.json` source map. Returns `Ok(None)` only when the file does not exist
+/// (`ErrorKind::NotFound`), and propagates I/O or JSON errors so callers never overwrite or clear a live index.
+fn read_theme_map(map_path: &Path) -> Result<Option<Map<String, Value>>> {
+    let bytes = match footnote_core::bounded_read(map_path) {
+        Ok(bytes) => bytes,
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", map_path.display()));
+        }
+    };
+    let found: Map<String, Value> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing {}", map_path.display()))?;
+    Ok(Some(found))
+}
+
 /// Incrementally updates a single skill entry in an existing theme index (`<theme>.db` and `<theme>.json`).
 /// Returns `Ok(false)` when the theme index or source map does not exist yet so the caller can fall back to a full rebuild.
 pub(crate) fn upsert_theme_doc(
@@ -228,10 +249,9 @@ pub(crate) fn upsert_theme_doc(
     footnote_core::no_links(docs)?;
     footnote_core::no_links(&db)?;
     footnote_core::no_links(&map_path)?;
-    let mut found: Map<String, Value> = footnote_core::bounded_read(&map_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let Some(mut found) = read_theme_map(&map_path)? else {
+        return Ok(false);
+    };
     if !found.contains_key(key) && found.len() >= MAX_SKILLS {
         anyhow::bail!("the agent layer holds at most {MAX_SKILLS} live skills: drop some first");
     }
@@ -280,10 +300,9 @@ pub(crate) fn remove_theme_doc(state: &Path, theme: &str, docs: &Path, key: &str
     footnote_core::no_links(docs)?;
     footnote_core::no_links(&db)?;
     footnote_core::no_links(&map_path)?;
-    let mut found: Map<String, Value> = footnote_core::bounded_read(&map_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let Some(mut found) = read_theme_map(&map_path)? else {
+        return Ok(false);
+    };
     found.remove(key);
     if found.is_empty() {
         clear_index(state, theme)?;
@@ -1195,5 +1214,95 @@ mod tests {
         fs::write(&log, &rows).unwrap();
         assert!(mute_unread(state, &skill).unwrap().is_empty());
         assert!(mutes(state)["muted"].get("css-transitions").is_none());
+    }
+
+    #[test]
+    fn upsert_and_remove_theme_doc_refuse_malformed_or_unreadable_map() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let curated = state.join("curated");
+        let skill_dir = curated.join("demo-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill description.\n---\nbody\n",
+        )
+        .unwrap();
+        index(state, "demo", &[curated]).unwrap();
+
+        let root = dir(state);
+        let docs = root.join("demo");
+        let db = root.join("demo.db");
+        let map_path = root.join("demo.json");
+        let doc_path = docs.join("demo-skill.md");
+        let entry = json!({
+            "name": "other-skill",
+            "path": skill_dir.join("SKILL.md"),
+            "description": "Other skill description."
+        });
+
+        for bad in [b"{not valid json".as_slice(), b"[]".as_slice()] {
+            fs::write(&map_path, bad).unwrap();
+            let upsert_err = upsert_theme_doc(state, "demo", &docs, "other-skill", &entry);
+            assert!(
+                upsert_err.is_err(),
+                "upsert must fail on malformed map {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert_eq!(fs::read(&map_path).unwrap(), bad);
+            assert!(db.is_file());
+            assert!(doc_path.is_file());
+
+            let remove_err = remove_theme_doc(state, "demo", &docs, "demo-skill");
+            assert!(
+                remove_err.is_err(),
+                "remove must fail on malformed map {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert_eq!(fs::read(&map_path).unwrap(), bad);
+            assert!(db.is_file());
+            assert!(doc_path.is_file());
+        }
+
+        // Unreadable (oversized) map fails bounded_read and must not be overwritten or cleared.
+        {
+            let f = fs::File::create(&map_path).unwrap();
+            f.set_len(footnote_core::MAX_FILE + 1).unwrap();
+        }
+        assert!(upsert_theme_doc(state, "demo", &docs, "other-skill", &entry).is_err());
+        assert!(remove_theme_doc(state, "demo", &docs, "demo-skill").is_err());
+        assert_eq!(
+            fs::metadata(&map_path).unwrap().len(),
+            footnote_core::MAX_FILE + 1
+        );
+        assert!(db.is_file());
+        assert!(doc_path.is_file());
+
+        // Windows sharing violation exercises a genuine OS read error (non-NotFound io::Error).
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::write(&map_path, br#"{"demo-skill":{"name":"demo-skill"}}"#).unwrap();
+            let _locked = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&map_path)
+                .unwrap();
+            assert!(upsert_theme_doc(state, "demo", &docs, "other-skill", &entry).is_err());
+            assert!(remove_theme_doc(state, "demo", &docs, "demo-skill").is_err());
+            drop(_locked);
+            assert_eq!(
+                fs::read(&map_path).unwrap(),
+                br#"{"demo-skill":{"name":"demo-skill"}}"#
+            );
+            assert!(db.is_file());
+            assert!(doc_path.is_file());
+        }
+
+        // Genuine NotFound still returns Ok(false) so callers can rebuild safely.
+        fs::remove_file(&map_path).unwrap();
+        assert!(!upsert_theme_doc(state, "demo", &docs, "other-skill", &entry).unwrap());
+        assert!(!remove_theme_doc(state, "demo", &docs, "demo-skill").unwrap());
     }
 }

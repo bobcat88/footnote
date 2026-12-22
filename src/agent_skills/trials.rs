@@ -288,6 +288,12 @@ pub fn serving(state: &Path, name: &str, project: &str) -> Option<(PathBuf, Stri
     })
 }
 
+/// Encodes `(scope_dir, stem)` unambiguously so hyphenated scopes and skill names cannot collide.
+pub(super) fn doc_key(scope: &str, stem: &str) -> String {
+    let scope_name = scope_dir(scope);
+    format!("{}--{}--{}", scope_name.len(), scope_name, stem)
+}
+
 /// Updates a single skill in the `agent` index incrementally when possible, falling back to a full rebuild
 /// when the index does not exist yet or the skill's front matter cannot be read.
 pub(super) fn reindex_skill(state: &Path, name: &str, scope: &str, is_live: bool) -> Result<()> {
@@ -305,7 +311,7 @@ pub(super) fn reindex_skill(state: &Path, name: &str, scope: &str, is_live: bool
     footnote_core::no_links(&lock_path)?;
     let built = (|| -> Result<()> {
         let stem = crate::skills::file_stem(name);
-        let key = format!("{}--{}", scope_dir(scope), stem);
+        let key = doc_key(scope, &stem);
         let docs = dir.join(".docs");
         let done = if is_live {
             let md = live(state, scope, &stem).join("SKILL.md");
@@ -340,7 +346,8 @@ pub(super) fn reindex_locked(state: &Path) -> Result<()> {
         let (Some(name), Some(scope)) = (m["name"].as_str(), m["scope"].as_str()) else {
             continue;
         };
-        let md = live(state, scope, &crate::skills::file_stem(name)).join("SKILL.md");
+        let stem = crate::skills::file_stem(name);
+        let md = live(state, scope, &stem).join("SKILL.md");
         let Some((_, desc)) = fs::read_to_string(&md)
             .ok()
             .as_deref()
@@ -349,7 +356,7 @@ pub(super) fn reindex_locked(state: &Path) -> Result<()> {
             continue;
         };
         found.insert(
-            format!("{}--{}", scope_dir(scope), crate::skills::file_stem(name)),
+            doc_key(scope, &stem),
             json!({"name": name, "path": md, "description": desc, "scope": scope}),
         );
     }

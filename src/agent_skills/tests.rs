@@ -1433,3 +1433,68 @@ fn w4b_skills_file_stem_crlf_query_and_dot_underscore_parity() {
         "inside() must reject leading dot to match copy_skill"
     );
 }
+
+#[test]
+fn hyphenated_scope_and_skill_names_do_not_collide_in_agent_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+
+    revise(
+        state,
+        "c",
+        "a--b",
+        &changes(&[("SKILL.md", &skill_md("c", "skill c in project a--b"))]),
+        "add c in a--b",
+    )
+    .unwrap();
+    revise(
+        state,
+        "b--c",
+        "a",
+        &changes(&[("SKILL.md", &skill_md("b--c", "skill b--c in project a"))]),
+        "add b--c in a",
+    )
+    .unwrap();
+
+    let map_path = crate::skills::dir(state).join(format!("{THEME}.json"));
+    let read_map =
+        || -> Map<String, Value> { serde_json::from_slice(&fs::read(&map_path).unwrap()).unwrap() };
+    let map = read_map();
+    assert_eq!(map.len(), 2, "agent.json keys collided: {map:?}");
+    assert!(
+        map.values()
+            .any(|v| v["scope"] == "a--b" && v["name"] == "c"),
+        "missing (a--b, c) in {map:?}"
+    );
+    assert!(
+        map.values()
+            .any(|v| v["scope"] == "a" && v["name"] == "b--c"),
+        "missing (a, b--c) in {map:?}"
+    );
+
+    // Full rebuild must also keep both entries distinct.
+    super::trials::reindex_locked(state).unwrap();
+    let rebuilt = read_map();
+    assert_eq!(
+        rebuilt.len(),
+        2,
+        "rebuilt agent.json keys collided: {rebuilt:?}"
+    );
+
+    // Dropping one colliding pair must leave the other indexed and on disk.
+    drop_version(state, "c", "a--b").unwrap();
+    let after_drop = read_map();
+    assert_eq!(
+        after_drop.len(),
+        1,
+        "expected only (a, b--c) left: {after_drop:?}"
+    );
+    let remaining = after_drop.values().next().unwrap();
+    assert_eq!(remaining["scope"], "a");
+    assert_eq!(remaining["name"], "b--c");
+    let docs_count = fs::read_dir(root(state).join(".docs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .count();
+    assert_eq!(docs_count, 1, "expected one markdown doc left in .docs");
+}

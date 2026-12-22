@@ -644,13 +644,13 @@ fn read_policy_doc(path: Option<PathBuf>) -> Result<std::sync::Arc<PolicyDoc>> {
         return Ok(std::sync::Arc::clone(cached_doc));
     }
     let parsed = (|| -> Result<PolicyDoc> {
+        crate::no_links(&path)?;
         if !stamp.exists {
             return Ok(PolicyDoc {
                 options: std::sync::Arc::new(Map::new()),
                 plugins: std::sync::Arc::new(HashMap::new()),
             });
         }
-        crate::no_links(&path)?;
         let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
             .with_context(|| format!("company policy {}", path.display()))?;
         let Some(root) = v.as_object() else {
@@ -930,6 +930,8 @@ fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<Strin
         file_stamp(&path).with_context(|| format!("inspect settings file {}", path.display()))?;
     if !stamp.exists {
         invalidate_user_cache(&path);
+        crate::no_links(&path)
+            .with_context(|| format!("check settings file {}", path.display()))?;
         return Ok(std::sync::Arc::clone(&EMPTY_USER));
     }
     // Same rule as `policy_at_arc`: the `no_links` walk runs on a cache miss only.
@@ -1506,6 +1508,52 @@ mod tests {
         let u2 = super::read_user_arc(state, "memory").unwrap();
         assert!(std::sync::Arc::ptr_eq(&u1, &u2));
         assert!(u1.is_empty());
+    }
+
+    #[test]
+    fn missing_policy_and_user_files_through_linked_parent_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target_empty");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = temp.path().join("link_empty");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        assert!(linked, "creating directory link failed");
+
+        let missing_policy = link.join("policy.json");
+        assert!(!missing_policy.exists());
+        let policy_err = super::policy_arc_at(Some(missing_policy.clone())).unwrap_err();
+        assert!(
+            format!("{policy_err:#}").contains("symlinks/reparse points"),
+            "unexpected policy error: {policy_err:#}"
+        );
+        let plugin_err = super::plugin_policy_at(Some(missing_policy), "gpu-vulkan").unwrap_err();
+        assert!(
+            format!("{plugin_err:#}").contains("symlinks/reparse points"),
+            "unexpected plugin policy error: {plugin_err:#}"
+        );
+
+        let missing_user = super::settings_file(&link, "memory");
+        assert!(!missing_user.exists());
+        let user_err = super::read_user_arc(&link, "memory").unwrap_err();
+        assert!(
+            format!("{user_err:#}").contains("symlinks/reparse points"),
+            "unexpected user settings error: {user_err:#}"
+        );
+        assert!(super::product_settings_arc(&link, "memory").is_err());
+
+        // Legitimate missing files in a real directory remain accepted.
+        let real_policy = target.join("policy.json");
+        assert!(super::policy_arc_at(Some(real_policy)).unwrap().is_empty());
+        assert!(super::read_user_arc(&target, "memory").unwrap().is_empty());
     }
 
     #[test]

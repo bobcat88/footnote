@@ -51,25 +51,11 @@ pub struct ReceiptFile {
     pub size_bytes: u64,
 }
 
-/// Write `bytes` to `path` through a private `<path>.part` renamed over it, so a reader sees the old file or the new one.
+/// Write `bytes` to `path` through a unique private sibling temp file renamed over it, so a reader sees the old file or the new one.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
     footnote_core::no_links(path)?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".part");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let res = (|| -> Result<()> {
-        let mut f = footnote_core::state::create_private_file_new(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path).with_context(|| format!("could not record {}", path.display()))
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    footnote_core::state::write_atomic_private(path, bytes)
+        .with_context(|| format!("could not record {}", path.display()))
 }
 
 /// Record a file's verified SHA-256 beside it (`<file>.sha256`, #482); the engine refuses a GPU module without it.

@@ -2330,3 +2330,278 @@ fn install_never_falls_back_on_oversize_streaming_body() {
     );
     assert!(nothing_placed(&state, &spec));
 }
+
+#[test]
+fn commit_install_rolls_back_when_companion_record_hash_fails() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = PluginSpec {
+        companions: &["companion.bin"],
+        ..test_spec("2.0.0")
+    };
+    let dir = plugin_dir(&state, spec.id);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let main_dest = spec.file_path(&state, spec.asset_name);
+    let comp_dest = spec.file_path(&state, "companion.bin");
+    let old_main = b"old main";
+    let old_comp = b"old comp";
+    let new_main = b"new main";
+    let new_comp = b"new comp";
+    let old_main_sha = footnote_core::hash(old_main);
+    let old_comp_sha = footnote_core::hash(old_comp);
+    let new_main_sha = footnote_core::hash(new_main);
+    let new_comp_sha = footnote_core::hash(new_comp);
+
+    std::fs::write(&main_dest, old_main).unwrap();
+    std::fs::write(&comp_dest, old_comp).unwrap();
+    footnote_core::plugin_verify::write_hash_sidecar(&main_dest, &old_main_sha).unwrap();
+    footnote_core::plugin_verify::write_hash_sidecar(&comp_dest, &old_comp_sha).unwrap();
+    let stray = dir.join(format!("stray{}", std::env::consts::DLL_SUFFIX));
+    std::fs::write(&stray, b"stray").unwrap();
+
+    let old_receipt = Receipt {
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
+        platform: spec.platform.to_string(),
+        version: "1.0.0".to_string(),
+        abi_version: spec.abi_version,
+        sha256: old_main_sha.clone(),
+        size_bytes: old_main.len() as u64,
+        source: "old".to_string(),
+        path: main_dest.clone(),
+        installed_at: 1,
+        verified_at: 1,
+        signature_key_id: None,
+        manifest_verified: false,
+        files: vec![receipt::ReceiptFile {
+            name: "companion.bin".to_string(),
+            sha256: old_comp_sha.clone(),
+            size_bytes: old_comp.len() as u64,
+        }],
+    };
+    write_receipt(&state, &old_receipt).unwrap();
+
+    let main_staged = dir.join("test-plugin.bin.staged");
+    let comp_staged = dir.join("companion.bin.staged");
+    std::fs::write(&main_staged, new_main).unwrap();
+    std::fs::write(&comp_staged, new_comp).unwrap();
+
+    let swaps = vec![
+        (main_staged, main_dest.clone()),
+        (comp_staged, comp_dest.clone()),
+    ];
+    let hash_files = vec![
+        (main_dest.clone(), new_main_sha.clone()),
+        (comp_dest.clone(), new_comp_sha),
+    ];
+    let calls = std::cell::Cell::new(0usize);
+    let err = install::commit_install(
+        &state,
+        &spec,
+        &swaps,
+        &hash_files,
+        || panic!("build_done must not run after record_hash fails"),
+        |dest, sha| {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 1 {
+                anyhow::bail!("injected companion sidecar failure for {}", dest.display());
+            }
+            receipt::record_hash(dest, sha)
+        },
+        receipt::record_install,
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("injected companion sidecar failure"),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read(&main_dest).unwrap(), old_main);
+    assert_eq!(std::fs::read(&comp_dest).unwrap(), old_comp);
+    assert_eq!(
+        footnote_core::plugin_verify::read_hash_sidecar(&main_dest).as_deref(),
+        Some(old_main_sha.as_str())
+    );
+    assert_eq!(
+        footnote_core::plugin_verify::read_hash_sidecar(&comp_dest).as_deref(),
+        Some(old_comp_sha.as_str())
+    );
+    assert_eq!(read_receipt(&state, spec.id).unwrap(), Some(old_receipt));
+    assert!(
+        stray.exists(),
+        "stray must not be deleted on failed install"
+    );
+    assert!(!dir.join("test-plugin.bin.bak").exists());
+    assert!(!dir.join("companion.bin.bak").exists());
+}
+
+#[test]
+fn commit_install_rolls_back_when_record_install_fails_and_keeps_strays() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = PluginSpec {
+        companions: &["companion.bin"],
+        ..test_spec("2.0.0")
+    };
+    let dir = plugin_dir(&state, spec.id);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let main_dest = spec.file_path(&state, spec.asset_name);
+    let comp_dest = spec.file_path(&state, "companion.bin");
+    let old_main = b"old main";
+    let old_comp = b"old comp";
+    let new_main = b"new main";
+    let new_comp = b"new comp";
+    let old_main_sha = footnote_core::hash(old_main);
+    let old_comp_sha = footnote_core::hash(old_comp);
+    let new_main_sha = footnote_core::hash(new_main);
+    let new_comp_sha = footnote_core::hash(new_comp);
+
+    std::fs::write(&main_dest, old_main).unwrap();
+    std::fs::write(&comp_dest, old_comp).unwrap();
+    footnote_core::plugin_verify::write_hash_sidecar(&main_dest, &old_main_sha).unwrap();
+    footnote_core::plugin_verify::write_hash_sidecar(&comp_dest, &old_comp_sha).unwrap();
+    let stray = dir.join(format!("stray{}", std::env::consts::DLL_SUFFIX));
+    std::fs::write(&stray, b"stray").unwrap();
+
+    let old_receipt = Receipt {
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
+        platform: spec.platform.to_string(),
+        version: "1.0.0".to_string(),
+        abi_version: spec.abi_version,
+        sha256: old_main_sha.clone(),
+        size_bytes: old_main.len() as u64,
+        source: "old".to_string(),
+        path: main_dest.clone(),
+        installed_at: 1,
+        verified_at: 1,
+        signature_key_id: None,
+        manifest_verified: false,
+        files: vec![receipt::ReceiptFile {
+            name: "companion.bin".to_string(),
+            sha256: old_comp_sha.clone(),
+            size_bytes: old_comp.len() as u64,
+        }],
+    };
+    write_receipt(&state, &old_receipt).unwrap();
+
+    let main_staged = dir.join("test-plugin.bin.staged");
+    let comp_staged = dir.join("companion.bin.staged");
+    std::fs::write(&main_staged, new_main).unwrap();
+    std::fs::write(&comp_staged, new_comp).unwrap();
+
+    let swaps = vec![
+        (main_staged, main_dest.clone()),
+        (comp_staged, comp_dest.clone()),
+    ];
+    let hash_files = vec![
+        (main_dest.clone(), new_main_sha.clone()),
+        (comp_dest.clone(), new_comp_sha.clone()),
+    ];
+    let err = install::commit_install(
+        &state,
+        &spec,
+        &swaps,
+        &hash_files,
+        || {
+            Ok(Installed {
+                path: main_dest.clone(),
+                sha256: new_main_sha.clone(),
+                cached: false,
+                signature_key_id: None,
+                source: "new".to_string(),
+                manifest_verified: false,
+                files: vec![receipt::ReceiptFile {
+                    name: "companion.bin".to_string(),
+                    sha256: new_comp_sha.clone(),
+                    size_bytes: new_comp.len() as u64,
+                }],
+            })
+        },
+        receipt::record_hash,
+        |_, _, _| anyhow::bail!("injected receipt write failure"),
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("injected receipt write failure"),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read(&main_dest).unwrap(), old_main);
+    assert_eq!(std::fs::read(&comp_dest).unwrap(), old_comp);
+    assert_eq!(
+        footnote_core::plugin_verify::read_hash_sidecar(&main_dest).as_deref(),
+        Some(old_main_sha.as_str())
+    );
+    assert_eq!(
+        footnote_core::plugin_verify::read_hash_sidecar(&comp_dest).as_deref(),
+        Some(old_comp_sha.as_str())
+    );
+    assert_eq!(read_receipt(&state, spec.id).unwrap(), Some(old_receipt));
+    assert!(
+        stray.exists(),
+        "stray must not be deleted on failed install"
+    );
+    assert!(!dir.join("test-plugin.bin.bak").exists());
+    assert!(!dir.join("companion.bin.bak").exists());
+}
+
+#[test]
+fn commit_install_surfaces_rollback_failures() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("2.0.0");
+    let dir = plugin_dir(&state, spec.id);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let main_dest = spec.file_path(&state, spec.asset_name);
+    let old_main = b"old main";
+    let new_main = b"new main";
+    let old_main_sha = footnote_core::hash(old_main);
+    let new_main_sha = footnote_core::hash(new_main);
+
+    std::fs::write(&main_dest, old_main).unwrap();
+    footnote_core::plugin_verify::write_hash_sidecar(&main_dest, &old_main_sha).unwrap();
+    let main_staged = dir.join("test-plugin.bin.staged");
+    std::fs::write(&main_staged, new_main).unwrap();
+
+    let swaps = vec![(main_staged, main_dest.clone())];
+    let hash_files = vec![(main_dest.clone(), new_main_sha.clone())];
+    let err = install::commit_install(
+        &state,
+        &spec,
+        &swaps,
+        &hash_files,
+        || {
+            Ok(Installed {
+                path: main_dest.clone(),
+                sha256: new_main_sha.clone(),
+                cached: false,
+                signature_key_id: None,
+                source: "new".to_string(),
+                manifest_verified: false,
+                files: vec![],
+            })
+        },
+        receipt::record_hash,
+        |_, _, _| {
+            // Remove the backup and replace the sidecar with a directory so both rollback steps fail.
+            std::fs::remove_file(dir.join("test-plugin.bin.bak")).unwrap();
+            let sidecar = footnote_core::plugin_verify::hash_sidecar_path(&main_dest);
+            std::fs::remove_file(&sidecar).unwrap();
+            std::fs::create_dir(&sidecar).unwrap();
+            anyhow::bail!("injected receipt failure");
+        },
+    )
+    .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("injected receipt failure"), "{msg}");
+    assert!(msg.contains("rollback failed"), "{msg}");
+    assert!(msg.contains("restore"), "{msg}");
+    assert!(msg.contains("test-plugin.bin.sha256"), "{msg}");
+    assert!(msg.contains("test-plugin.bin.bak"), "{msg}");
+}
