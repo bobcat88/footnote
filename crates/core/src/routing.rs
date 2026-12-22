@@ -91,8 +91,41 @@ pub fn provider_for_env(get: impl Fn(&str) -> Option<String>) -> Option<&'static
         .map(|(_, p)| *p)
 }
 
+fn normalize_provider(provider: &str) -> Cow<'_, str> {
+    let trimmed = provider.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+fn policy_routing_object(policy: &serde_json::Map<String, Value>) -> Value {
+    let mut obj = serde_json::Map::new();
+    for (k, forced) in policy {
+        if let Some(name) = k.strip_prefix("routing.") {
+            obj.insert(name.to_string(), forced["value"].clone());
+        }
+    }
+    Value::Object(obj)
+}
+
+fn routing_settings_from(
+    policy: Result<impl std::borrow::Borrow<serde_json::Map<String, Value>>>,
+    settings: impl FnOnce() -> Result<std::sync::Arc<Value>>,
+) -> Result<std::sync::Arc<Value>> {
+    let policy = policy?;
+    match settings() {
+        Ok(s) => Ok(s),
+        // Preserve policy-locked `routing.*` values (e.g. `routing.provider`, `routing.ladders`)
+        // when only the user's `routing.json` fails to load; policy errors already returned above.
+        Err(_) => Ok(std::sync::Arc::new(policy_routing_object(policy.borrow()))),
+    }
+}
+
 fn ladder_from_settings(settings: &Value, provider: &str) -> Vec<String> {
-    settings["ladders"][provider]
+    let provider = normalize_provider(provider);
+    settings["ladders"][provider.as_ref()]
         .as_array()
         .map(|models| {
             models
@@ -105,24 +138,39 @@ fn ladder_from_settings(settings: &Value, provider: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The ordered ladder (cheapest to strongest) configured for a provider; empty when none is set.
-#[must_use]
-pub fn ladder(state: &Path, provider: &str) -> Vec<String> {
-    let settings =
-        product_settings_arc(state, "routing").unwrap_or_else(|_| std::sync::Arc::new(Value::Null));
+fn ladder_from(
+    policy: Result<impl std::borrow::Borrow<serde_json::Map<String, Value>>>,
+    settings: impl FnOnce() -> Result<std::sync::Arc<Value>>,
+    provider: &str,
+) -> Vec<String> {
+    let Ok(settings) = routing_settings_from(policy, settings) else {
+        return Vec::new();
+    };
     ladder_from_settings(&settings, provider)
 }
 
-/// Whether `footnote_route` should evaluate the Layer 2 cost-per-resolved-task estimator in shadow mode (#268)
-/// and log `would_switch_to` without changing the active pick. Opt-in: defaults to `false`.
-/// Precedence: `FOOTNOTE_ROUTING_ESTIMATOR_SHADOW` env (`1`/`true` or `0`/`false`), then `routing.json`'s
-/// `estimator_shadow` boolean.
+/// The ordered ladder (cheapest to strongest) configured for a provider; empty when none is set.
 #[must_use]
-pub fn estimator_shadow_enabled(
-    state: Option<&Path>,
-    env: impl Fn(&str) -> Option<String>,
+pub fn ladder(state: &Path, provider: &str) -> Vec<String> {
+    ladder_from(
+        crate::config::policy_arc(),
+        || product_settings_arc(state, "routing"),
+        provider,
+    )
+}
+
+fn estimator_shadow_enabled_from(
+    policy: Result<impl std::borrow::Borrow<serde_json::Map<String, Value>>>,
+    env: Option<&str>,
+    user: impl FnOnce() -> bool,
 ) -> bool {
-    if let Some(raw) = env("FOOTNOTE_ROUTING_ESTIMATOR_SHADOW") {
+    let Ok(policy) = policy else {
+        return false;
+    };
+    if let Some(locked) = policy.borrow().get("routing.estimator_shadow") {
+        return locked["value"].as_bool().unwrap_or(false);
+    }
+    if let Some(raw) = env {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("1") || trimmed.eq_ignore_ascii_case("true") {
             return true;
@@ -131,10 +179,48 @@ pub fn estimator_shadow_enabled(
             return false;
         }
     }
-    state
-        .and_then(|s| product_settings_arc(s, "routing").ok())
-        .and_then(|v| v["estimator_shadow"].as_bool())
-        .unwrap_or(false)
+    user()
+}
+
+/// Whether `footnote_route` should evaluate the Layer 2 cost-per-resolved-task estimator in shadow mode (#268)
+/// and log `would_switch_to` without changing the active pick. Opt-in: defaults to `false`.
+/// Precedence: company policy lock on `routing.estimator_shadow` (failing closed to `false` on error), then
+/// `FOOTNOTE_ROUTING_ESTIMATOR_SHADOW` env (`1`/`true` or `0`/`false`), then `routing.json`'s
+/// `estimator_shadow` boolean.
+#[must_use]
+pub fn estimator_shadow_enabled(
+    state: Option<&Path>,
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    estimator_shadow_enabled_from(
+        crate::config::policy_arc(),
+        env("FOOTNOTE_ROUTING_ESTIMATOR_SHADOW").as_deref(),
+        || {
+            state
+                .and_then(|s| product_settings_arc(s, "routing").ok())
+                .and_then(|v| v["estimator_shadow"].as_bool())
+                .unwrap_or(false)
+        },
+    )
+}
+
+fn detect_with_from(
+    policy: Result<impl std::borrow::Borrow<serde_json::Map<String, Value>>>,
+    settings: impl FnOnce() -> Result<std::sync::Arc<Value>>,
+    client_name: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<Route> {
+    let settings = routing_settings_from(policy, settings).ok()?;
+    let manual = settings["provider"].as_str().map(normalize_provider);
+    let detected =
+        Ladders::shared().detect(client_name, || provider_for_env(env), manual.as_deref())?;
+    let provider = normalize_provider(&detected.provider).into_owned();
+    let ladder = ladder_from_settings(&settings, &provider);
+    Some(Route {
+        provider,
+        source: detected.source,
+        ladder,
+    })
 }
 
 /// Provider and ladder for a host: client name, then `env`, then the manual `routing.provider` (`auto` means none).
@@ -145,19 +231,12 @@ pub fn detect_with(
     client_name: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<Route> {
-    let settings =
-        product_settings_arc(state, "routing").unwrap_or_else(|_| std::sync::Arc::new(Value::Null));
-    let detected = Ladders::shared().detect(
+    detect_with_from(
+        crate::config::policy_arc(),
+        || product_settings_arc(state, "routing"),
         client_name,
-        || provider_for_env(env),
-        settings["provider"].as_str(),
-    )?;
-    let ladder = ladder_from_settings(&settings, &detected.provider);
-    Some(Route {
-        provider: detected.provider,
-        source: detected.source,
-        ladder,
-    })
+        env,
+    )
 }
 
 /// The route for a `footnote_route` call, with the built-in ladder where the user set none. An `explicit` provider (the
@@ -171,9 +250,10 @@ pub fn resolve_route(
 ) -> Option<Route> {
     let ladders = Ladders::shared();
     let mut route = if let Some(provider) = explicit {
+        let provider = normalize_provider(provider).into_owned();
         Route {
-            ladder: state.map(|s| ladder(s, provider)).unwrap_or_default(),
-            provider: provider.to_string(),
+            ladder: state.map(|s| ladder(s, &provider)).unwrap_or_default(),
+            provider,
             source: Source::Manual,
         }
     } else if let Some(s) = state {
@@ -197,10 +277,11 @@ pub fn resolve_route(
 /// How the host takes routing advice: built-in `advisory_only` ladders, or `routing.json` ([`advisory_only`]).
 #[must_use]
 pub fn host_for(state: Option<&Path>, provider: &str) -> Host {
+    let provider = normalize_provider(provider);
     let builtin = Ladders::shared()
-        .get(provider)
+        .get(provider.as_ref())
         .is_some_and(|l| l.advisory_only);
-    if builtin || state.is_some_and(|s| advisory_only(s, provider)) {
+    if builtin || state.is_some_and(|s| advisory_only(s, provider.as_ref())) {
         Host::Advisory
     } else {
         Host::Steerable
@@ -213,15 +294,41 @@ pub fn detect(state: &Path, client_name: Option<&str>) -> Option<Route> {
     detect_with(state, client_name, |k| std::env::var(k).ok())
 }
 
-/// Whether `routing.json` marks `provider` (or all routing) as `advisory_only: true`.
-#[must_use]
-pub fn advisory_only(state: &Path, provider: &str) -> bool {
-    let settings =
-        product_settings_arc(state, "routing").unwrap_or_else(|_| std::sync::Arc::new(Value::Null));
+fn advisory_only_from(
+    policy: Result<impl std::borrow::Borrow<serde_json::Map<String, Value>>>,
+    settings: impl FnOnce() -> Result<std::sync::Arc<Value>>,
+    provider: &str,
+) -> bool {
+    let Ok(policy) = policy else {
+        return true;
+    };
+    if policy
+        .borrow()
+        .get("routing.advisory_only")
+        .and_then(|entry| entry["value"].as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    let Ok(settings) = settings() else {
+        return true;
+    };
     if settings["advisory_only"].as_bool() == Some(true) {
         return true;
     }
-    settings["providers"][provider]["advisory_only"].as_bool() == Some(true)
+    let provider = normalize_provider(provider);
+    settings["providers"][provider.as_ref()]["advisory_only"].as_bool() == Some(true)
+}
+
+/// Whether `routing.json` marks `provider` (or all routing) as `advisory_only: true`.
+/// Fails closed to `true` on policy or settings read errors.
+#[must_use]
+pub fn advisory_only(state: &Path, provider: &str) -> bool {
+    advisory_only_from(
+        crate::config::policy_arc(),
+        || product_settings_arc(state, "routing"),
+        provider,
+    )
 }
 
 /// One shadow-routing decision row in `routing.jsonl` (#266).
@@ -2011,5 +2118,148 @@ mod tests {
         assert!(estimator_shadow_enabled(None, |k| {
             (k == "FOOTNOTE_ROUTING_ESTIMATOR_SHADOW").then(|| "1".into())
         }));
+    }
+
+    #[test]
+    fn advisory_only_and_host_for_fail_closed_on_corrupt_settings() {
+        let bad = state_with("not json");
+        assert!(advisory_only(bad.path(), "anthropic"));
+        assert_eq!(host_for(Some(bad.path()), "anthropic"), Host::Advisory);
+    }
+
+    #[test]
+    fn provider_casing_normalizes_for_ladder_resolve_route_and_advisory_only() {
+        let dir = state_with(
+            r#"{
+                "provider": "Google",
+                "ladders": {"google": ["g-lo", "g-hi"]},
+                "providers": {"google": {"advisory_only": true}}
+            }"#,
+        );
+        assert_eq!(ladder(dir.path(), "Google"), ["g-lo", "g-hi"]);
+        assert!(advisory_only(dir.path(), "Google"));
+        assert_eq!(host_for(Some(dir.path()), "Google"), Host::Advisory);
+        assert_eq!(host_for(None, "Google"), Host::Advisory);
+
+        let explicit = resolve_route(Some(dir.path()), None, Some("Google"), no_env).unwrap();
+        assert_eq!(explicit.provider, "google");
+        assert_eq!(explicit.ladder, ["g-lo", "g-hi"]);
+
+        let builtin_google = resolve_route(None, None, Some("Google"), no_env).unwrap();
+        assert_eq!(builtin_google.provider, "google");
+        assert!(builtin_google.ladder.is_empty());
+
+        let builtin_anthropic = resolve_route(None, None, Some("Anthropic"), no_env).unwrap();
+        assert_eq!(builtin_anthropic.provider, "anthropic");
+        assert_eq!(builtin_anthropic.ladder.len(), 3);
+
+        let detected = detect_with(dir.path(), Some("mystery"), no_env).unwrap();
+        assert_eq!(detected.provider, "google");
+        assert_eq!(detected.source, Source::Manual);
+        assert_eq!(detected.ladder, ["g-lo", "g-hi"]);
+    }
+
+    #[test]
+    fn advisory_only_and_estimator_shadow_fail_closed_on_policy_error_and_honor_locks() {
+        let empty = || Ok(serde_json::Map::new());
+        let policy_err = || -> Result<serde_json::Map<String, Value>> { bail!("broken policy") };
+        let settings_ok = || Ok(std::sync::Arc::new(serde_json::json!({})));
+        let settings_err = || -> Result<std::sync::Arc<Value>> { bail!("broken routing.json") };
+
+        // advisory_only fails closed on policy error and on settings error, and honors policy lock.
+        assert!(advisory_only_from(policy_err(), settings_ok, "anthropic"));
+        assert!(advisory_only_from(empty(), settings_err, "anthropic"));
+        let mut locked_adv = serde_json::Map::new();
+        locked_adv.insert(
+            "routing.advisory_only".into(),
+            serde_json::json!({"value": true}),
+        );
+        assert!(advisory_only_from(
+            Ok(locked_adv),
+            settings_err,
+            "anthropic"
+        ));
+        assert!(!advisory_only_from(empty(), settings_ok, "anthropic"));
+
+        // estimator_shadow_enabled checks policy BEFORE env and fails closed on policy error.
+        assert!(!estimator_shadow_enabled_from(
+            policy_err(),
+            Some("1"),
+            || true
+        ));
+        let mut locked_false = serde_json::Map::new();
+        locked_false.insert(
+            "routing.estimator_shadow".into(),
+            serde_json::json!({"value": false}),
+        );
+        assert!(!estimator_shadow_enabled_from(
+            Ok(locked_false),
+            Some("1"),
+            || true
+        ));
+        let mut locked_true = serde_json::Map::new();
+        locked_true.insert(
+            "routing.estimator_shadow".into(),
+            serde_json::json!({"value": true}),
+        );
+        assert!(estimator_shadow_enabled_from(
+            Ok(locked_true),
+            Some("0"),
+            || false
+        ));
+        let mut locked_bad = serde_json::Map::new();
+        locked_bad.insert(
+            "routing.estimator_shadow".into(),
+            serde_json::json!({"value": "yes"}),
+        );
+        assert!(!estimator_shadow_enabled_from(
+            Ok(locked_bad),
+            Some("1"),
+            || true
+        ));
+        assert!(estimator_shadow_enabled_from(empty(), Some("1"), || false));
+        assert!(!estimator_shadow_enabled_from(empty(), Some("0"), || true));
+    }
+
+    #[test]
+    fn ladder_and_detect_with_preserve_policy_locks_and_fail_closed_on_policy_error() {
+        let policy_err = || -> Result<serde_json::Map<String, Value>> { bail!("broken policy") };
+        let settings_ok = || {
+            Ok(std::sync::Arc::new(serde_json::json!({
+                "ladders": {"google": ["user-lo"]}
+            })))
+        };
+        let settings_err = || -> Result<std::sync::Arc<Value>> { bail!("broken routing.json") };
+
+        // Policy errors fail closed: no user ladder, no detected route.
+        assert!(ladder_from(policy_err(), settings_ok, "google").is_empty());
+        assert!(detect_with_from(policy_err(), settings_ok, Some("claude-code"), no_env).is_none());
+
+        // Policy locks survive a broken user routing.json, including mixed-case provider names.
+        let mut locked = serde_json::Map::new();
+        locked.insert(
+            "routing.provider".into(),
+            serde_json::json!({"value": "Google"}),
+        );
+        locked.insert(
+            "routing.ladders".into(),
+            serde_json::json!({"value": {"google": ["pol-lo", "pol-hi"]}}),
+        );
+        assert_eq!(
+            ladder_from(Ok(locked.clone()), settings_err, "Google"),
+            ["pol-lo", "pol-hi"]
+        );
+        let route = detect_with_from(Ok(locked), settings_err, Some("mystery"), no_env).unwrap();
+        assert_eq!(route.provider, "google");
+        assert_eq!(route.source, Source::Manual);
+        assert_eq!(route.ladder, ["pol-lo", "pol-hi"]);
+
+        // Mixed-case "AUTO" policy lock stays treated as unset.
+        let mut locked_auto = serde_json::Map::new();
+        locked_auto.insert(
+            "routing.provider".into(),
+            serde_json::json!({"value": "AUTO"}),
+        );
+        assert!(detect_with_from(Ok(locked_auto), settings_err, Some("mystery"), no_env).is_none());
     }
 }

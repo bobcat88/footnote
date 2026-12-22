@@ -131,9 +131,13 @@ def is_version_only_manifest_diff(path: str, diff_lines: list[str]) -> bool:
     is_json = normed.endswith(".json")
     is_lock = normed.endswith("Cargo.lock")
     is_cargo_toml = normed.endswith("Cargo.toml")
+    is_package_lock = normed == "apps/launcher/package-lock.json"
     changed_count = 0
     current_lock_pkg: str | None = None
     current_section: str | None = None
+    json_root = False
+    json_packages = False
+    json_root_package = False
 
     for raw in diff_lines:
         line = raw.rstrip("\r\n")
@@ -141,6 +145,9 @@ def is_version_only_manifest_diff(path: str, diff_lines: list[str]) -> bool:
             if line.startswith("@@ "):
                 current_lock_pkg = None
                 current_section = None
+                json_root = False
+                json_packages = False
+                json_root_package = False
             continue
         if not line:
             continue
@@ -148,7 +155,19 @@ def is_version_only_manifest_diff(path: str, diff_lines: list[str]) -> bool:
         body = line[1:]
 
         if prefix == " ":
-            if is_lock:
+            if is_package_lock:
+                if body == "{":
+                    json_root = True
+                elif body == '  "packages": {':
+                    json_packages = True
+                elif body == '    "": {' and json_packages:
+                    json_root_package = True
+                elif body.startswith('    "') and body.endswith('{'):
+                    json_root_package = False
+                elif body == '  },':
+                    json_packages = False
+                    json_root_package = False
+            elif is_lock:
                 m_name = LOCK_NAME_RE.match(body)
                 if m_name:
                     current_lock_pkg = m_name.group(1)
@@ -164,6 +183,11 @@ def is_version_only_manifest_diff(path: str, diff_lines: list[str]) -> bool:
         changed_count += 1
         if is_json:
             if not JSON_VERSION_RE.fullmatch(body):
+                return False
+            if is_package_lock and not (
+                (body.startswith('  "version"') and json_root)
+                or (body.startswith('      "version"') and json_root_package)
+            ):
                 return False
         else:
             if not TOML_VERSION_RE.fullmatch(body):
@@ -302,7 +326,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
                 "changed_packages": [],
             }
 
-    if any(p in FORCE_FULL_EXACT or p.startswith(FORCE_FULL_PREFIXES) or p in ("Cargo.toml", "Cargo.lock") for p in normed):
+    if any(p in FORCE_FULL_EXACT or p.startswith(FORCE_FULL_PREFIXES) or p in ("Cargo.toml", "Cargo.lock", "apps/launcher/package-lock.json") for p in normed):
         return {
             "mode": "full",
             "run_rust": True,

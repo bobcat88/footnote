@@ -263,13 +263,18 @@ pub fn pick_with_estimator(
     };
     let flags = req.flags;
     let floor = flags.security || flags.destructive || flags.review;
+    let pinned = flags
+        .pinned
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty());
     let (Some(class), Some(base_model)) = (
         task_class.and_then(norm_class),
         layer1.model.as_deref().map(str::trim),
     ) else {
         return keep(layer1);
     };
-    if floor || req.tier == Tier::Reasoning || req.host == Host::Advisory {
+    if floor || pinned || req.tier == Tier::Reasoning || req.host == Host::Advisory {
         return keep(layer1);
     }
     let Some(base) = estimator
@@ -680,5 +685,31 @@ mod tests {
             &e,
         );
         assert_eq!((d.basis, d.pick.model), (Basis::Layer1, None));
+    }
+
+    #[test]
+    fn routing_estimator_never_overrides_a_pin_on_a_measured_rung() {
+        let e = est(&[
+            samples("bugfix", MID, 40, 20, 1.0),
+            samples("bugfix", LO, 40, 40, 0.1),
+        ]);
+        let pinned = TaskFlags {
+            pinned: Some(MID.into()),
+            ..TaskFlags::default()
+        };
+        let d = run(&e, Some("bugfix"), Tier::Executor, &pinned, Host::Steerable);
+        assert_eq!(
+            (d.basis, d.pick.model.as_deref()),
+            (Basis::Layer1, Some(MID))
+        );
+        let padded = TaskFlags {
+            pinned: Some(format!(" {MID} ")),
+            ..TaskFlags::default()
+        };
+        let d = run(&e, Some("bugfix"), Tier::Executor, &padded, Host::Steerable);
+        assert_eq!(
+            (d.basis, d.pick.model.as_deref()),
+            (Basis::Layer1, Some(MID))
+        );
     }
 }
