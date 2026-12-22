@@ -280,7 +280,7 @@ pub(super) fn recall_local(
 ) -> Result<Value> {
     let c = crate::app::open(db, false)?;
     let tags = if s.infer_tags {
-        crate::memory::prompt_tags(&c, query)?
+        crate::memory::prompt_tags(&c, query, Some(project))?
     } else {
         vec![]
     };
@@ -708,7 +708,7 @@ pub(super) fn follow_up_hits(
     let topic = follow_up_topic(e, project)?;
     let c = crate::app::open(db, false).ok()?;
     let tags = if s.infer_tags {
-        crate::memory::prompt_tags(&c, &topic).ok()?
+        crate::memory::prompt_tags(&c, &topic, Some(project)).ok()?
     } else {
         vec![]
     };

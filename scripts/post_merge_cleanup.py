@@ -140,6 +140,13 @@ def main() -> int:
     cmds += [("prune", ["fetch", "--prune", "origin"]), ("worktree prune", ["worktree", "prune"])]
     for label, args in cmds:
         code, out = git(ROOT, *args)
+        if label == "remote branch" and code and "remote ref does not exist" in out:
+            check_code, check_out = git(ROOT, "ls-remote", "--heads", "origin", "--", a.branch)
+            if check_code == 0 and not check_out:
+                print("remote branch: ok (already deleted)")
+                continue
+            if check_code:
+                out += f"; remote re-check failed: {check_out}"
         print(f"{label}: {'ok' if code == 0 else 'FAILED ' + out}")
         if code:
             return 1

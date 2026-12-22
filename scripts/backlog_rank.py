@@ -900,7 +900,7 @@ def normalize_issue(row: dict) -> dict:
     }
 
 
-def fetch_open_issues(project: str, client: GitLab | None = None, limit: int = 300) -> list[dict]:
+def fetch_open_issues(project: str, client: GitLab | None = None, limit: int | None = None) -> list[dict]:
     client = client or GitLab()
     rows = client.paginate(
         f"/projects/{project_ref(project)}/issues",

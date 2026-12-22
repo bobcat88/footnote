@@ -5,7 +5,7 @@ use super::untrusted::untrusted_source_in_event;
 #[cfg(feature = "code")]
 use super::workspace::product_enabled;
 use super::{
-    Event, Settings, SpanStart,
+    Event, Session, Settings, SpanStart,
     budget::{
         MemoryFitPolicy, MemoryLineStyle, TurnAllocator, TurnSection, branch_cue_score,
         extract_task_signals, passes_floors,
@@ -456,7 +456,7 @@ pub(super) fn handle_post_tool_branch_switch(
     e: &Event,
     event: &Value,
 ) -> Result<Option<Value>> {
-    if e.name != "PostToolUse" || e.agy {
+    if !e.has_session_id || e.name != "PostToolUse" || e.agy {
         return Ok(None);
     }
     let cmd = extract_failed_command_line(event);
@@ -771,7 +771,9 @@ pub(super) fn handle_post_tool_failure(
     event: &Value,
 ) -> Result<Option<Value>> {
     #[cfg(feature = "library")]
-    if let Some(src) = untrusted_source_in_event(event) {
+    if e.has_session_id
+        && let Some(src) = untrusted_source_in_event(event)
+    {
         let project = project_of_repo(&e.cwd, e.repo());
         let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, &project, &src);
     }
@@ -802,7 +804,9 @@ pub(super) fn handle_post_tool_failure(
     let exit_code = exit_code_of(event);
     let signatures = crate::memory::extract_command_failure_signatures(command, &output, exit_code);
     let dir = state.join("memory-hook");
-    crate::state::ensure_private_dir(&dir)?;
+    if e.has_session_id || s.activity {
+        crate::state::ensure_private_dir(&dir)?;
+    }
     let session_id = safe_session_id(&e.session);
     let path = session_path(&dir, &e.session);
     if signatures.is_empty() {
@@ -818,7 +822,11 @@ pub(super) fn handle_post_tool_failure(
         );
         return Ok(None);
     }
-    let mut st = load_session(&path);
+    let mut st = if e.has_session_id {
+        load_session(&path)
+    } else {
+        Session::default()
+    };
     let ceiling = s.host_turn_budget();
     let intent = TurnIntent::from_tool_event(e, &st);
     if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
@@ -834,7 +842,9 @@ pub(super) fn handle_post_tool_failure(
         );
         return Ok(None);
     }
-    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    let sync = e
+        .has_session_id
+        .then(|| SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false));
     let signals = extract_task_signals(&combined, &e.cwd);
     let (mut conn, mut list) = timed("hook.failed_command", SpanStart::Skip, || -> Result<_> {
         let conn = crate::app::open(&db, true)?;
@@ -890,8 +900,13 @@ pub(super) fn handle_post_tool_failure(
             .filter(|m| m["kind"].as_str() == Some("fix"))
             .filter_map(|m| m["id"].as_i64())
             .collect();
+        let guardrail_session_id = if e.has_session_id {
+            session_id.as_str()
+        } else {
+            ""
+        };
         if let Ok(states) =
-            crate::memory::guardrail_states_for_session(&conn, &fix_ids, &session_id)
+            crate::memory::guardrail_states_for_session(&conn, &fix_ids, guardrail_session_id)
         {
             for (id, state) in states {
                 let cue = match state {
@@ -931,19 +946,23 @@ pub(super) fn handle_post_tool_failure(
             cue,
         );
     }
-    let allocated = sync.allocate_and_commit(
-        &dir,
-        &path,
-        &mut st,
-        &db,
-        &intent,
-        ceiling,
-        ceiling,
-        alloc,
-        &[],
-        false,
-        |_, _| {},
-    )?;
+    let allocated = if let Some(sync) = sync {
+        sync.allocate_and_commit(
+            &dir,
+            &path,
+            &mut st,
+            &db,
+            &intent,
+            ceiling,
+            ceiling,
+            alloc,
+            &[],
+            false,
+            |_, _| {},
+        )?
+    } else {
+        alloc.allocate_with_budget_excluding(ceiling, &[], false, false)
+    };
     if allocated.memories.is_empty() {
         note_recall_outcome(
             s,
@@ -963,7 +982,7 @@ pub(super) fn handle_post_tool_failure(
         .filter(|(_, m, _)| m["kind"].as_str() == Some("fix"))
         .filter_map(|(_, m, _)| m["id"].as_i64())
         .collect();
-    if !surfaced_fix_ids.is_empty() {
+    if e.has_session_id && !surfaced_fix_ids.is_empty() {
         let hits: Vec<crate::memory::RecurrenceHit<'_>> = surfaced_fix_ids
             .iter()
             .map(|&chunk_id| crate::memory::RecurrenceHit {

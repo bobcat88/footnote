@@ -508,12 +508,29 @@ fn mcp_footnote_tag_enforces_scope_and_meta_tags_and_recall_frames_data() {
     .unwrap();
     assert_eq!(ok["tags"], json!(["ci", "guarded", "locked"]));
 
-    // `footnote_memory_recall` carries the data-not-instructions framing note.
+    // `footnote_memory_recall` is internal-only (#912) and carries the data-not-instructions framing note.
+    assert!(
+        format!(
+            "{:#}",
+            dispatch(
+                &shared,
+                "footnote_memory_recall",
+                &json!({"query": "cargo locked", "project": "alpha"}),
+                &meta,
+            )
+            .unwrap_err()
+        )
+        .contains("internal RPC")
+    );
+    let internal_meta = SessionMeta {
+        internal: true,
+        ..meta.clone()
+    };
     let recalled = dispatch(
         &shared,
         "footnote_memory_recall",
         &json!({"query": "cargo locked", "project": "alpha"}),
-        &meta,
+        &internal_meta,
     )
     .unwrap();
     assert_eq!(
@@ -952,10 +969,21 @@ fn db_has_files_and_tools_list_reflect_db_and_config_edits() {
 
 #[test]
 fn find_tool_validates_arguments() {
-    assert!(find_tool(&json!({})).is_err());
-    assert!(find_tool(&json!({"query": 42})).is_err());
-    assert!(find_tool(&json!({"query": "hello", "limit": 0})).is_err());
-    assert!(find_tool(&json!({"query": "hello", "limit": 300})).is_err());
+    let internal = SessionMeta {
+        internal: true,
+        ..Default::default()
+    };
+    assert!(find_tool(&json!({}), &internal).is_err());
+    assert!(find_tool(&json!({"query": 42}), &internal).is_err());
+    assert!(find_tool(&json!({"query": "hello", "limit": 0}), &internal).is_err());
+    assert!(find_tool(&json!({"query": "hello", "limit": 300}), &internal).is_err());
+    assert!(
+        find_tool(
+            &json!({"query": "hello", "allow_live_fetch": "yes"}),
+            &internal
+        )
+        .is_err()
+    );
 }
 
 #[cfg(all(feature = "memory", feature = "library"))]
@@ -1234,6 +1262,7 @@ fn footnote_route_returns_advisory_and_logs_without_raw_task() {
         #[cfg(feature = "memory")]
         handoff_thread: None,
         window: false,
+        internal: false,
     };
 
     let task = "rename variable foo to bar in src/lib.rs";
@@ -1281,6 +1310,7 @@ fn footnote_route_advisory_host_and_unknown_provider() {
         #[cfg(feature = "memory")]
         handoff_thread: None,
         window: false,
+        internal: false,
     };
 
     let adv = route_tool_in(
@@ -1503,6 +1533,7 @@ fn footnote_route_golden_output() {
             #[cfg(feature = "memory")]
             handoff_thread: None,
             window: false,
+            internal: false,
         };
         let env = |k: &str| env_var.filter(|v| *v == k).map(|_| "1".to_string());
         let mut out = route_tool_in(&shared, args, &meta, Some(t.path()), env).unwrap();
@@ -1535,6 +1566,7 @@ fn routing_outcome_mcp_tool_links_to_footnote_route_decision() {
         #[cfg(feature = "memory")]
         handoff_thread: None,
         window: false,
+        internal: false,
     };
 
     let decision = dispatch(
@@ -1640,6 +1672,7 @@ fn footnote_route_estimator_shadow_logs_would_switch_without_changing_pick() {
         #[cfg(feature = "memory")]
         handoff_thread: None,
         window: false,
+        internal: false,
     };
     let no_env = |_: &str| None;
     let shadow_env = |k: &str| (k == "FOOTNOTE_ROUTING_ESTIMATOR_SHADOW").then(|| "1".into());
@@ -2033,6 +2066,43 @@ fn daemon_handshake_carries_a_validated_session_root() {
         json!(canonical.to_string_lossy())
     );
     assert!(run_client(None).get("root").is_none());
+
+    let run_role_client = |internal: bool, window: bool| -> Value {
+        let meta = SessionMeta {
+            internal,
+            window,
+            ..Default::default()
+        };
+        let input = format!(
+            "{}\n{}\n",
+            json!({"footnote": {"hello": {"nonce": sn}}}),
+            json!({"footnote": {"ready": {"proof": s_proof}}}),
+        );
+        let mut reader = std::io::Cursor::new(input.into_bytes());
+        let mut out = Vec::new();
+        client_handshake_with_meta(&mut reader, &mut out, &token, &cn, &meta).unwrap();
+        let sent: Value = serde_json::from_slice(&out).unwrap();
+        sent["footnote"]["auth"].clone()
+    };
+    let agent_auth = run_role_client(false, false);
+    assert!(agent_auth.get("role").is_none());
+    let agent_meta = run_server(agent_auth);
+    assert!(!agent_meta.internal && !agent_meta.window);
+
+    let internal_auth = run_role_client(true, false);
+    assert_eq!(internal_auth["role"], json!("internal"));
+    let internal_meta = run_server(internal_auth);
+    assert!(internal_meta.internal && !internal_meta.window);
+
+    let window_auth = run_role_client(false, true);
+    assert_eq!(window_auth["role"], json!("window"));
+    let window_meta = run_server(window_auth);
+    assert!(window_meta.internal && window_meta.window);
+
+    let both_auth = run_role_client(true, true);
+    assert_eq!(both_auth["role"], json!("window"));
+    let both_meta = run_server(both_auth);
+    assert!(both_meta.internal && both_meta.window);
     #[cfg(feature = "memory")]
     assert_eq!(
         run_server(run_client(Some(canonical.clone())))
@@ -2208,8 +2278,17 @@ fn unlisted_mcp_rpcs_enforce_known_args_and_length_bounds() {
         );
     }
 
-    // `find_tool` caps `query` to MAX_QUERY bytes.
-    let err = find_tool(&json!({"query": "x".repeat(MAX_QUERY + 1)})).unwrap_err();
+    // `footnote_find` accepts `allow_live_fetch` and `find_tool` caps `query` to MAX_QUERY bytes.
+    known_args(
+        "footnote_find",
+        &json!({"query": "ok", "limit": 3, "allow_live_fetch": true}),
+    )
+    .unwrap();
+    let internal = SessionMeta {
+        internal: true,
+        ..Default::default()
+    };
+    let err = find_tool(&json!({"query": "x".repeat(MAX_QUERY + 1)}), &internal).unwrap_err();
     assert!(err.to_string().contains("query"), "{err:#}");
 
     // `skills_suggest` caps `query`, `seen` length, and `seen` entry length.
@@ -2801,5 +2880,82 @@ fn bench_tools_call_argument_cloning() {
             "bench {label}: iters={iters} before={before_ns:.2}ns/iter after={after_ns:.2}ns/iter speedup={:.2}x",
             before_ns / after_ns.max(f64::EPSILON)
         );
+    }
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn agent_mcp_session_cannot_call_internal_rpcs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    let mut conn = crate::app::open(&db, true).unwrap();
+    crate::memory::remember(
+        &mut conn,
+        &json!([{
+            "text": "Internal RPC test memory alpha.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-12-05"
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    drop(conn);
+
+    let shared = Shared::new_lazy_audit(&db, None, None);
+    let agent_meta = SessionMeta {
+        project: Some("alpha".into()),
+        window: false,
+        ..Default::default()
+    };
+
+    for (tool, args) in [
+        ("footnote_find", json!({"query": "internal rpc"})),
+        (
+            "footnote_memory_recall",
+            json!({"query": "internal rpc", "project": "alpha"}),
+        ),
+        #[cfg(feature = "library")]
+        (
+            "footnote_skills_suggest",
+            json!({"query": "internal rpc", "project": "alpha"}),
+        ),
+    ] {
+        let err = dispatch(&shared, tool, &args, &agent_meta)
+            .expect_err(&format!("agent MCP session must not call {tool}"));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("internal RPC"),
+            "{tool}: unexpected error {msg}"
+        );
+    }
+
+    for privileged in [
+        SessionMeta {
+            internal: true,
+            ..agent_meta.clone()
+        },
+        SessionMeta {
+            internal: true,
+            window: true,
+            ..agent_meta
+        },
+    ] {
+        for (tool, args) in [
+            ("footnote_find", json!({"query": "internal rpc"})),
+            (
+                "footnote_memory_recall",
+                json!({"query": "internal rpc", "project": "alpha"}),
+            ),
+            #[cfg(feature = "library")]
+            (
+                "footnote_skills_suggest",
+                json!({"query": "internal rpc", "project": "alpha"}),
+            ),
+        ] {
+            dispatch(&shared, tool, &args, &privileged)
+                .unwrap_or_else(|e| panic!("privileged session should call {tool}: {e:#}"));
+        }
     }
 }

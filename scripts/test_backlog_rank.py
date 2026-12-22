@@ -30,6 +30,7 @@ from backlog_rank import (
     compute_scores,
     extract_named_refs,
     fetch_merged_mrs,
+    fetch_open_issues,
     load_blast_radius_json,
     load_tier_labels,
     main as backlog_main,
@@ -167,6 +168,40 @@ class BacklogRankTests(unittest.TestCase):
 
 
 class NormalizeIssueTests(unittest.TestCase):
+    def test_fetch_all_pages_and_surface_final_issues(self) -> None:
+        from gitlab_api import GitLab
+
+        rows = [{"iid": i, "title": f"Issue {i}", "labels": ["story", "val:1", "spd:1"]}
+                for i in range(1, 306)]
+        rows[303]["labels"] = ["story"]
+        rows[304]["labels"] = ["bug", "val:5", "spd:5", "conf:high"]
+
+        def responses():
+            for page in range(4):
+                response = mock.MagicMock()
+                response.__enter__.return_value = response
+                response.read.return_value = json.dumps(rows[page * 100:(page + 1) * 100]).encode()
+                response.headers = {"x-next-page": str(page + 2) if page < 3 else ""}
+                yield response
+
+        client = GitLab(lazy_token=False)
+        with mock.patch.object(client, "_open", side_effect=responses()):
+            fetched = fetch_open_issues("example/repo", client)
+        self.assertEqual(len(fetched), 305)
+        with mock.patch.object(client, "_open", side_effect=responses()):
+            self.assertEqual(len(fetch_open_issues("example/repo", client, limit=120)), 120)
+        for flag, expected in (("--untriaged", 304), ("--all", 305)):
+            output = io.StringIO()
+            with (mock.patch("backlog_rank.GitLab", return_value=client),
+                  mock.patch.object(client, "_open", side_effect=responses()),
+                  mock.patch.object(sys, "argv", ["backlog_rank", "--project", "example/repo", flag, "--format", "json"]),
+                  redirect_stdout(output)):
+                self.assertEqual(backlog_main(), 0)
+            result = json.loads(output.getvalue())
+            self.assertIn(expected, [issue["number"] for issue in result])
+            if flag == "--all":
+                self.assertEqual(result[0]["number"], 305)
+
     def test_gitlab_issue_becomes_story(self) -> None:
         row = {"iid": 12, "title": "T", "labels": ["val:4", "spd:5"], "description": "Depends on: #3",
                "web_url": "https://gitlab.com/g/p/-/issues/12"}

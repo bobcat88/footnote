@@ -4637,3 +4637,85 @@ fn missing_session_id_does_not_create_or_share_unknown_json() {
         "events without session_id must not persist unknown.json"
     );
 }
+
+#[test]
+fn missing_session_id_tool_hooks_do_not_create_or_share_unknown_state() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let proj_a = t.path().join("proj_a");
+    let proj_b = t.path().join("proj_b");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(proj_a.join("src")).unwrap();
+    fs::create_dir_all(proj_b.join("src")).unwrap();
+    git_in(&proj_a, &["init", "--quiet"]);
+    git_in(&proj_b, &["init", "--quiet"]);
+    fs::write(proj_a.join("src/shared.rs"), "pub fn shared() {}\n").unwrap();
+    fs::write(proj_b.join("src/shared.rs"), "pub fn shared() {}\n").unwrap();
+    // Avoid spawning a detached daemon during CLI hook tests.
+    fs::write(state.join("memory.json"), r#"{"resident":false}"#).unwrap();
+
+    command(&state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "text": "Keep src/shared.rs lock-free across projects.",
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-12-20",
+                    "anchors": ["src/shared.rs"]
+                },
+                {
+                    "text": "When cargo test fails with E0433 unresolved crate, pass --locked to cargo.",
+                    "kind": "fix",
+                    "scope": "global",
+                    "observed_at": "2026-12-20"
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    for cwd in [&proj_a, &proj_b] {
+        let edit = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": cwd,
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": cwd.join("src/shared.rs"),
+                "old_string": "shared()",
+                "new_string": "shared()"
+            }
+        });
+        let out = hook(&state, edit);
+        assert!(out.contains("lock-free"), "{cwd:?}: {out}");
+
+        let fail = json!({
+            "hook_event_name": "PostToolUseFailure",
+            "cwd": cwd,
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test" },
+            "tool_response": { "exit_code": 101, "stderr": "error[E0433]: unresolved crate" }
+        });
+        let out = hook(&state, fail);
+        assert!(out.contains("pass --locked to cargo"), "{cwd:?}: {out}");
+    }
+
+    assert!(
+        !state.join("memory-hook/unknown.json").exists(),
+        "tool hooks without session_id must not persist unknown.json"
+    );
+    if let Ok(entries) = fs::read_dir(state.join("memory-hook")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            assert!(
+                !name.to_string_lossy().starts_with("proc-"),
+                "tool hooks without session_id must not write shared process delivery file: {}",
+                name.to_string_lossy()
+            );
+        }
+    }
+}

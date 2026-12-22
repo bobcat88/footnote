@@ -31,7 +31,7 @@ pub(super) fn try_daemon_find(query: &str, limit: usize) -> Option<Value> {
     crate::daemon::call(
         &db,
         "footnote_find",
-        &json!({"query": query, "limit": limit}),
+        &json!({"query": query, "limit": limit, "allow_live_fetch": true}),
     )
     .ok()
 }
@@ -45,7 +45,7 @@ pub fn find(query: &str, limit: usize) -> Result<Value> {
     if let Some(v) = try_daemon_find(trimmed, limit) {
         return Ok(v);
     }
-    find_local(trimmed, limit)
+    find_local(trimmed, limit, true)
 }
 
 /// Opt-in per-stage timing for `footnote find`, gated by `FOOTNOTE_FIND_TIMING=1` (#384).
@@ -117,7 +117,7 @@ impl FindTiming {
     }
 }
 
-pub(crate) fn find_local(query: &str, limit: usize) -> Result<Value> {
+pub(crate) fn find_local(query: &str, limit: usize, allow_live_fetch: bool) -> Result<Value> {
     let query = query.trim();
     ensure!(
         !query.is_empty() && query.chars().count() <= 500,
@@ -143,9 +143,18 @@ pub(crate) fn find_local(query: &str, limit: usize) -> Result<Value> {
         #[cfg(not(feature = "memory"))]
         let h_mem = s.spawn(move || memory(state_ref, query, limit, timing_ref));
         #[cfg(feature = "library")]
-        let h_lib = s.spawn(move || library(state_ref, query, limit, models_ref, timing_ref));
+        let h_lib = s.spawn(move || {
+            library(
+                state_ref,
+                query,
+                limit,
+                models_ref,
+                timing_ref,
+                allow_live_fetch,
+            )
+        });
         #[cfg(not(feature = "library"))]
-        let h_lib = s.spawn(move || library(state_ref, query, limit, timing_ref));
+        let h_lib = s.spawn(move || library(state_ref, query, limit, timing_ref, allow_live_fetch));
         let cd = code(state_ref, query, limit, timing_ref);
         let mem = h_mem
             .join()
@@ -184,9 +193,9 @@ pub(crate) fn find_local_library(query: &str, limit: usize) -> Result<Value> {
     #[cfg(not(feature = "memory"))]
     let mem = not_built("memory");
     #[cfg(feature = "library")]
-    let lib = library(&state, query, limit, &models, &timing);
+    let lib = library(&state, query, limit, &models, &timing, false);
     #[cfg(not(feature = "library"))]
-    let lib = library(&state, query, limit, &timing);
+    let lib = library(&state, query, limit, &timing, false);
     #[cfg(feature = "code")]
     let cd = off(&state, "code")
         .unwrap_or_else(|| json!({"product": "code", "state": "ok", "results": []}));
@@ -676,6 +685,7 @@ pub(super) fn library(
     limit: usize,
     models: &SearchModels,
     timing: &FindTiming,
+    allow_live_fetch: bool,
 ) -> Value {
     if let Some(v) = off(state, "library") {
         return v;
@@ -744,7 +754,8 @@ pub(super) fn library(
             .map(Vec::len)
             .sum();
         // FOOTNOTE_NO_LIVE_FETCH=1 or `library.crawler_enabled = false` keeps search strictly offline.
-        if std::env::var_os("FOOTNOTE_NO_LIVE_FETCH").is_none()
+        if allow_live_fetch
+            && std::env::var_os("FOOTNOTE_NO_LIVE_FETCH").is_none()
             && may_rescue(list.len(), hits, limit)
             && found
                 .iter()
@@ -823,7 +834,7 @@ pub(super) fn library(
 }
 
 #[cfg(not(feature = "library"))]
-pub(super) fn library(_: &Path, _: &str, _: usize, _: &FindTiming) -> Value {
+pub(super) fn library(_: &Path, _: &str, _: usize, _: &FindTiming, _: bool) -> Value {
     not_built("library")
 }
 

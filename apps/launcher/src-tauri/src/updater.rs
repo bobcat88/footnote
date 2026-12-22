@@ -4,7 +4,7 @@
 use crate::engine::{run_footnote, stop_install};
 use crate::external::{WindowsSystemTool, paths_match};
 use crate::hotkey::{HOTKEY_OPERATION_LOCK, disable_global_hotkey};
-use crate::memory_capture::launcher_state_dir;
+use crate::memory_capture::{ensure_no_symlinks, launcher_state_dir, read_json_object_bounded};
 use crate::windows::{MAIN_ONLY, QUIT_REQUESTED, RESTART_REQUESTED, request_quit, require_window};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -65,7 +65,7 @@ pub(crate) async fn install_update(
         {
             return Err(format!("not a Footnote installer: {}", installer.display()));
         }
-        run_installer(&installer)?;
+        run_installer(&installer, got["version"].as_str().unwrap_or("unknown"))?;
         std::mem::forget(guard);
         // Leave a moment for the reply to reach the page, then free the launcher's files for the installer.
         std::thread::spawn(move || {
@@ -85,7 +85,7 @@ pub(crate) const INSTALLER_PATH_ENV: &str = "FOOTNOTE_INSTALLER_PATH";
 #[cfg(any(windows, test))]
 pub(crate) const LAUNCHER_PATH_ENV: &str = "FOOTNOTE_LAUNCHER_PATH";
 #[cfg(any(windows, test))]
-pub(crate) const INSTALLER_SCRIPT: &str = "Start-Process -FilePath $env:FOOTNOTE_INSTALLER_PATH -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait; Start-Process -FilePath $env:FOOTNOTE_LAUNCHER_PATH";
+pub(crate) const INSTALLER_SCRIPT: &str = r#"$p = Start-Process -FilePath $env:FOOTNOTE_INSTALLER_PATH -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru; try { if ($p.ExitCode -ne 0) { $errorData = @{ exit_code = $p.ExitCode; version = $env:FOOTNOTE_UPDATE_VERSION; message = 'The Footnote update failed.'; timestamp = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress; [IO.File]::WriteAllText($env:FOOTNOTE_UPDATE_ERROR_PATH, $errorData, [Text.UTF8Encoding]::new($false)) } else { Remove-Item -LiteralPath $env:FOOTNOTE_UPDATE_ERROR_PATH -Force -ErrorAction SilentlyContinue } } finally { Start-Process -FilePath $env:FOOTNOTE_LAUNCHER_PATH }"#;
 #[cfg(any(windows, test))]
 pub(crate) const INSTALLER_ARGS: [&str; 6] = [
     "-NoProfile",
@@ -195,12 +195,16 @@ pub(crate) fn prepare_installer_command_spec(
 }
 
 #[cfg(windows)]
-pub(crate) fn run_installer(installer: &std::path::Path) -> Result<(), String> {
+pub(crate) fn run_installer(installer: &std::path::Path, version: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let spec = prepare_installer_command_spec(installer, &me)?;
+    let marker = launcher_state_dir()?.join("update-error.json");
+    ensure_no_symlinks(&marker)?;
     let mut cmd = Command::new(spec.program);
     cmd.args(spec.args).creation_flags(spec.creation_flags);
+    cmd.env("FOOTNOTE_UPDATE_ERROR_PATH", marker);
+    cmd.env("FOOTNOTE_UPDATE_VERSION", version);
     for (key, value) in &spec.env {
         cmd.env(key, value);
     }
@@ -208,8 +212,33 @@ pub(crate) fn run_installer(installer: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn run_installer(_: &std::path::Path) -> Result<(), String> {
+pub(crate) fn run_installer(_: &std::path::Path, _: &str) -> Result<(), String> {
     Err("in-app updates install the Windows installer; elsewhere run footnote-installer.sh".into())
+}
+
+fn read_update_error(path: &Path) -> Result<Option<Value>, String> {
+    Ok(read_json_object_bounded(path)?.map(Value::Object))
+}
+
+fn clear_update_error(path: &Path) -> Result<(), String> {
+    ensure_no_symlinks(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn get_update_error(window: tauri::WebviewWindow) -> Result<Option<Value>, String> {
+    require_window(&window, MAIN_ONLY)?;
+    read_update_error(&launcher_state_dir()?.join("update-error.json"))
+}
+
+#[tauri::command]
+pub(crate) fn dismiss_update_error(window: tauri::WebviewWindow) -> Result<(), String> {
+    require_window(&window, MAIN_ONLY)?;
+    clear_update_error(&launcher_state_dir()?.join("update-error.json"))
 }
 
 pub(crate) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
@@ -247,4 +276,58 @@ pub(crate) async fn restart_app(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(all(test, windows))]
+mod installer_exit_tests {
+    use super::*;
+
+    #[test]
+    fn installer_records_failure_and_removes_stale_marker_on_success() {
+        let dir = std::env::temp_dir().join(format!("footnote-update-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("stub.rs");
+        let stub = dir.join("stub.exe");
+        std::fs::write(&source, "fn main() { std::process::exit(std::env::var(\"STUB_EXIT\").unwrap().parse().unwrap()); }").unwrap();
+        assert!(
+            Command::new("rustc")
+                .arg(&source)
+                .arg("-o")
+                .arg(&stub)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let marker = dir.join("update-error.json");
+        for code in [17, 0] {
+            let status = Command::new(WindowsSystemTool::PowerShell.resolve().unwrap())
+                .args(INSTALLER_ARGS)
+                .env(INSTALLER_PATH_ENV, &stub)
+                .env(
+                    LAUNCHER_PATH_ENV,
+                    std::env::var_os("SystemRoot")
+                        .map(PathBuf::from)
+                        .unwrap()
+                        .join("System32")
+                        .join("whoami.exe"),
+                )
+                .env("FOOTNOTE_UPDATE_ERROR_PATH", &marker)
+                .env("FOOTNOTE_UPDATE_VERSION", "1.2.3")
+                .env("STUB_EXIT", code.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            if code == 17 {
+                let value = read_update_error(&marker).unwrap().unwrap();
+                assert_eq!(value["exit_code"], 17);
+                assert_eq!(value["version"], "1.2.3");
+                clear_update_error(&marker).unwrap();
+                assert!(read_update_error(&marker).unwrap().is_none());
+                std::fs::write(&marker, "stale").unwrap();
+            } else {
+                assert!(!marker.exists());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -37,7 +37,7 @@ import ActivityWeek from "./ActivityWeek.jsx";
 import Sidebar from "./Sidebar.jsx";
 import Overview, { Problem, useUpdatedNote } from "./Overview.jsx";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
-import { AGENTS, footnote, footnoteRecent, SUMMARY_FRESH_MS, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
+import { AGENTS, footnote, footnoteRecent, SUMMARY_FRESH_MS, dismissUpdateError, getUpdateError, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
 import {
   NAV_GROUPS,
   SCREENS,
@@ -103,6 +103,13 @@ export default function App() {
   const slotSeqRef = useRef([0, 0, 0]);
   const [maximized, setMaximized] = useState(false);
   const [collapsed, setCollapsed] = useState(() => readFlag(SIDEBAR_KEY));
+  const [updateError, setUpdateError] = useState(null);
+
+  useEffect(() => {
+    let live = true;
+    getUpdateError().then((error) => { if (live) setUpdateError(error); }).catch(() => {});
+    return () => { live = false; };
+  }, []);
 
   useEffect(() => {
     const r = formatRoute(screen, view);
@@ -286,6 +293,10 @@ export default function App() {
         <Sidebar status={status} projects={projects} inboxCounts={inboxCounts} screen={screen} go={go} collapsed={collapsed} />
         <main className="viewport">
           <Scroll label={meta.title} key={screen}>
+          {updateError && <div className="inbox-error card surface sq" role="alert">
+            <p>Footnote update {updateError.version} failed (installer exit code {updateError.exit_code}). Please try the update again.</p>
+            <button type="button" className="btn" onClick={() => dismissUpdateError().then(() => setUpdateError(null)).catch(() => toast("Could not dismiss update error"))}>Dismiss</button>
+          </div>}
           <Suspense fallback={<div className="body"><span className="skel big" /><span className="skel" /></div>}>
           {screen === "enterprise" ? (
             <Enterprise />
