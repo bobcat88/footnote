@@ -2320,4 +2320,113 @@ mod async_embed_tests {
         assert_eq!(row(inactive).0, "failed");
         assert_eq!(row(other).0, "failed");
     }
+
+    #[test]
+    fn next_async_embed_wake_at_covers_missing_pending_inflight_and_saturation() {
+        let (_dir, mut c) = test_db();
+        assert_eq!(next_async_embed_wake_at(&c, 300).unwrap(), None);
+        assert!(
+            !has_table(&c, ASYNC_EMBED_QUEUE_TABLE).unwrap(),
+            "next_async_embed_wake_at must not create async_embed_queue"
+        );
+
+        ensure_async_embed_queue(&c).unwrap();
+        assert_eq!(next_async_embed_wake_at(&c, 300).unwrap(), None);
+
+        let ch_pending = save_one(
+            &mut c,
+            "Pending wake row.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        let ch_inflight = save_one(
+            &mut c,
+            "Inflight wake row.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        let ch_done = save_one(
+            &mut c,
+            "Terminal wake row.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        let cfg = AsyncEmbedConfig::default();
+        enqueue_async_embeds(
+            &mut c,
+            &[ch_pending, ch_inflight, ch_done],
+            &["m1".to_string()],
+            "b1",
+            &HashSet::new(),
+            cfg,
+            100,
+        )
+        .unwrap();
+
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'completed' WHERE chunk_id = ?1",
+            [ch_done],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'failed' WHERE chunk_id = ?1",
+            [ch_pending],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'cancelled' WHERE chunk_id = ?1",
+            [ch_inflight],
+        )
+        .unwrap();
+        assert_eq!(next_async_embed_wake_at(&c, 300).unwrap(), None);
+
+        // Pending retry only.
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'pending', next_retry_at = 500 WHERE chunk_id = ?1",
+            [ch_pending],
+        )
+        .unwrap();
+        assert_eq!(next_async_embed_wake_at(&c, 300).unwrap(), Some(500));
+
+        // Combined min: inflight lease expires later (120 + 400 = 520 > 500).
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'in_progress', started_at = 120, updated_at = 999 WHERE chunk_id = ?1",
+            [ch_inflight],
+        )
+        .unwrap();
+        assert_eq!(next_async_embed_wake_at(&c, 400).unwrap(), Some(500));
+
+        // Combined min: inflight lease expires earlier (120 + 300 = 420 < 500).
+        assert_eq!(next_async_embed_wake_at(&c, 300).unwrap(), Some(420));
+
+        // Negative stale_inflight_secs clamps to 0.
+        assert_eq!(next_async_embed_wake_at(&c, -10).unwrap(), Some(120));
+
+        // NULL started_at falls back to updated_at.
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'cancelled' WHERE chunk_id = ?1",
+            [ch_pending],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET started_at = NULL, updated_at = 250 WHERE chunk_id = ?1",
+            [ch_inflight],
+        )
+        .unwrap();
+        assert_eq!(next_async_embed_wake_at(&c, 60).unwrap(), Some(310));
+
+        // Saturating math prevents overflow on extreme timestamps.
+        c.execute(
+            "UPDATE async_embed_queue SET started_at = ?1 WHERE chunk_id = ?2",
+            params![i64::MAX - 5, ch_inflight],
+        )
+        .unwrap();
+        assert_eq!(next_async_embed_wake_at(&c, 100).unwrap(), Some(i64::MAX));
+    }
 }

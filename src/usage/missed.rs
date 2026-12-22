@@ -443,6 +443,54 @@ pub(super) fn is_shell_tool(agent: &str, name: &str) -> bool {
     super::shell::is_agent_shell_tool(agent, name)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DateOnly<'a> {
+    #[serde(borrow)]
+    timestamp: Seen<Lax<'a>>,
+    #[serde(borrow)]
+    created_at: Seen<Lax<'a>>,
+}
+
+#[cfg(test)]
+mod date_only_tests {
+    use super::*;
+
+    #[test]
+    fn non_hint_dates_match_value_reader() {
+        let nested = format!(
+            r#"{{"timestamp":"2026-01-03T00:00:00Z","payload":{{"items":["{}"]}}}}"#,
+            "x".repeat(100_000)
+        );
+        let cases = [
+            r#"{"timestamp":"2026-01-01T00:00:00Z"}"#,
+            r#"{"created_at":"2026-01-02T00:00:00Z"}"#,
+            r#"{"timestamp":null,"created_at":"2026-01-02T00:00:00Z"}"#,
+            r#"{"timestamp":42,"created_at":"2026-01-02T00:00:00Z"}"#,
+            r#"{"timestamp":{},"created_at":"2026-01-02T00:00:00Z"}"#,
+            r#"{"timestamp":"2026-01-01T00:00:00Z","timestamp":"2026-01-04T00:00:00Z"}"#,
+            nested.as_str(),
+            r#"["2026-01-01T00:00:00Z",{"timestamp":"ignored"}]"#,
+        ];
+        for line in cases {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let expected = v
+                .get("timestamp")
+                .or_else(|| v.get("created_at"))
+                .and_then(Value::as_str)
+                .and_then(super::super::parsers::utc_date)
+                .unwrap_or_else(|| "previous".into());
+            let mut st = MissedFileState {
+                date: "previous".into(),
+                ..Default::default()
+            };
+            scan_missed_line("claude-code", line.as_bytes(), &mut st, |_, _, _| false);
+            assert_eq!(st.date, expected, "{line:.200}");
+        }
+        assert!(serde_json::from_str::<DateOnly<'_>>(cases[5]).is_err());
+    }
+}
+
 /// Read the shell calls and results of one transcript line into `st`. `rules` answers the rewrite check at parse time
 /// so raw commands are never cached.
 pub(super) fn scan_missed_line(
@@ -468,16 +516,27 @@ pub(super) fn scan_missed_line(
         _ => false,
     };
     if !has_hint {
-        if (has(line, b"\"timestamp\"") || has(line, b"\"created_at\""))
-            && let Ok(v) = serde_json::from_slice::<Value>(line)
-            && let Some(ts) = v
-                .get("timestamp")
-                .or_else(|| v.get("created_at"))
-                .and_then(Value::as_str)
-            && let Some(day) = super::parsers::utc_date(ts)
-        {
-            st.date.clear();
-            st.date.push_str(&day);
+        if line.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+            return;
+        }
+        if has(line, b"\"timestamp\"") || has(line, b"\"created_at\"") {
+            let day = match serde_json::from_slice::<DateOnly<'_>>(line) {
+                Ok(d) => d
+                    .timestamp
+                    .0
+                    .or(d.created_at.0)
+                    .and_then(Lax::str)
+                    .and_then(|ts| super::parsers::utc_date(&ts)),
+                Err(_) => serde_json::from_slice::<Value>(line).ok().and_then(|v| {
+                    v.get("timestamp")
+                        .or_else(|| v.get("created_at"))
+                        .and_then(Value::as_str)
+                        .and_then(super::parsers::utc_date)
+                }),
+            };
+            if let Some(day) = day {
+                st.date = day;
+            }
         }
         return;
     }

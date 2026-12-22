@@ -20,8 +20,9 @@ pub use async_embed::{
     AsyncEmbedMode, AsyncEmbedQueueCounts, async_embed_backoff_secs, async_embed_queue_counts,
     cancel_for_chunks, drain_async_embed_queue, drain_async_embed_queue_with_models,
     enqueue_async_embeds, ensure_async_embed_queue, has_failed_async_embeds,
-    has_pending_async_embeds, pending_embedding_chunks, persisted_async_hints,
-    reclaim_stale_inflight, reconcile_missing_async_embeds, requeue_failed_for_models,
+    has_pending_async_embeds, next_async_embed_wake_at, pending_embedding_chunks,
+    persisted_async_hints, reclaim_stale_inflight, reconcile_missing_async_embeds,
+    requeue_failed_for_models,
 };
 use async_embed::{
     cancel_for_chunks_in_tx, enqueue_async_embeds_in_tx, enqueue_error_to_json,

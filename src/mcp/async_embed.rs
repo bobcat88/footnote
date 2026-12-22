@@ -10,8 +10,38 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 const MAX_DRAIN_BATCHES: usize = 16;
+const MAX_WAKE_WAIT_SECS: u64 = 86_400;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DrainOutcome {
+    completed: usize,
+    claimed: usize,
+    next_wake_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DrainPass {
+    claimed: usize,
+    next_wake_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DrainerRuntimeConfig {
+    queue: crate::memory::AsyncEmbedConfig,
+    idle_retry_wait: Duration,
+}
+
+impl Default for DrainerRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            queue: crate::memory::AsyncEmbedConfig::default(),
+            idle_retry_wait: Duration::from_secs(1),
+        }
+    }
+}
 
 struct DrainerState {
     models: Vec<PathBuf>,
@@ -39,12 +69,22 @@ pub(crate) fn loadable_models(state: &Path, models: &[PathBuf]) -> Vec<PathBuf> 
 
 pub(crate) struct AsyncEmbedDrainer {
     worker: Mutex<Option<WorkerHandle>>,
+    config: DrainerRuntimeConfig,
 }
 
 impl AsyncEmbedDrainer {
     pub(crate) fn new() -> Self {
         Self {
             worker: Mutex::new(None),
+            config: DrainerRuntimeConfig::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_config(config: DrainerRuntimeConfig) -> Self {
+        Self {
+            worker: Mutex::new(None),
+            config,
         }
     }
 
@@ -91,9 +131,10 @@ impl AsyncEmbedDrainer {
         ));
         let worker_shared = Arc::clone(&shared);
         let db_path = db.to_path_buf();
+        let config = self.config;
         match std::thread::Builder::new()
             .name("footnote-mem-embed".to_string())
-            .spawn(move || worker_loop(db_path, worker_shared))
+            .spawn(move || worker_loop_with_config(db_path, worker_shared, config))
         {
             Ok(join) => {
                 *guard = Some(WorkerHandle {
@@ -135,23 +176,99 @@ impl Drop for AsyncEmbedDrainer {
     }
 }
 
-fn worker_loop(db: PathBuf, shared: Arc<(Mutex<DrainerState>, Condvar)>) {
+fn take_dirty(state: &mut DrainerState) -> (Vec<PathBuf>, bool) {
+    state.dirty = false;
+    let backfill = state.backfill;
+    state.backfill = false;
+    (state.models.clone(), backfill)
+}
+
+fn worker_loop_with_config(
+    db: PathBuf,
+    shared: Arc<(Mutex<DrainerState>, Condvar)>,
+    config: DrainerRuntimeConfig,
+) {
+    worker_loop_with_runner(db, shared, config, drain_db_once_with_config);
+}
+
+fn worker_loop_with_runner<F>(
+    db: PathBuf,
+    shared: Arc<(Mutex<DrainerState>, Condvar)>,
+    config: DrainerRuntimeConfig,
+    mut drain_pass: F,
+) where
+    F: FnMut(&Path, &[PathBuf], bool, crate::memory::AsyncEmbedConfig) -> DrainPass,
+{
     let (lock, cvar) = &*shared;
+    let mut last_pass = DrainPass::default();
+    let mut has_run = false;
     loop {
         let (models, backfill) = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !state.dirty && !state.shutdown {
-                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.dirty {
+                    break take_dirty(&mut state);
+                }
+                if state.shutdown {
+                    return;
+                }
+                let Some(wake_ts) = (if has_run {
+                    last_pass.next_wake_at
+                } else {
+                    None
+                }) else {
+                    state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+                if wake_ts <= now {
+                    if last_pass.claimed > 0 {
+                        drop(state);
+                        std::thread::yield_now();
+                        state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.dirty {
+                            break take_dirty(&mut state);
+                        }
+                        if state.shutdown {
+                            return;
+                        }
+                        break (state.models.clone(), false);
+                    }
+                    let (guard, wait_res) = cvar
+                        .wait_timeout(state, config.idle_retry_wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                    if state.dirty {
+                        continue;
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    if wait_res.timed_out() {
+                        break (state.models.clone(), false);
+                    }
+                } else {
+                    let wait_secs = u64::try_from(wake_ts.saturating_sub(now))
+                        .unwrap_or(u64::MAX)
+                        .min(MAX_WAKE_WAIT_SECS);
+                    let (guard, wait_res) = cvar
+                        .wait_timeout(state, Duration::from_secs(wait_secs))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                    if state.dirty {
+                        continue;
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    if wait_res.timed_out() {
+                        break (state.models.clone(), false);
+                    }
+                }
             }
-            if !state.dirty && state.shutdown {
-                break;
-            }
-            state.dirty = false;
-            let backfill = state.backfill;
-            state.backfill = false;
-            (state.models.clone(), backfill)
         };
-        drain_db_once_with_mode(&db, &models, backfill);
+        last_pass = drain_pass(&db, &models, backfill, config.queue);
+        has_run = true;
     }
 }
 
@@ -159,15 +276,20 @@ fn worker_loop(db: PathBuf, shared: Arc<(Mutex<DrainerState>, Condvar)>) {
 /// When `backfill` is true (startup recovery), terminal `failed` rows for active chunks matching
 /// `models` are requeued once before draining, and `semantic::rebuild` runs afterwards only if no
 /// queue rows remain `pending`, `in_progress`, or `failed` while `needs_rebuild` is still true.
-pub(crate) fn drain_db_once_with_mode(db: &Path, models: &[PathBuf], backfill: bool) {
+fn drain_db_once_with_config(
+    db: &Path,
+    models: &[PathBuf],
+    backfill: bool,
+    config: crate::memory::AsyncEmbedConfig,
+) -> DrainPass {
     if models.is_empty() || !db.exists() {
-        return;
+        return DrainPass::default();
     }
     let mut conn = match crate::app::open(db, true) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("footnote: async embed drainer could not open db: {err}");
-            return;
+            return DrainPass::default();
         }
     };
     if backfill {
@@ -176,9 +298,24 @@ pub(crate) fn drain_db_once_with_mode(db: &Path, models: &[PathBuf], backfill: b
             eprintln!("footnote: async embed failed-row requeue failed: {err}");
         }
     }
-    if let Err(err) = drain_conn_bounded(&mut conn, models) {
-        eprintln!("footnote: async embed drain failed: {err}");
-    }
+    let pass = match drain_conn_bounded_with_config(&mut conn, models, config) {
+        Ok(outcome) => DrainPass {
+            claimed: outcome.claimed,
+            next_wake_at: outcome.next_wake_at,
+        },
+        Err(err) => {
+            eprintln!("footnote: async embed drain failed: {err}");
+            DrainPass {
+                claimed: 0,
+                next_wake_at: crate::memory::next_async_embed_wake_at(
+                    &conn,
+                    config.stale_inflight_secs,
+                )
+                .ok()
+                .flatten(),
+            }
+        }
+    };
     if backfill
         && matches!(crate::memory::has_pending_async_embeds(&conn), Ok(false))
         && matches!(crate::memory::has_failed_async_embeds(&conn), Ok(false))
@@ -187,6 +324,7 @@ pub(crate) fn drain_db_once_with_mode(db: &Path, models: &[PathBuf], backfill: b
     {
         eprintln!("footnote: startup vector backfill failed: {err}");
     }
+    pass
 }
 
 /// Shared bounded reclaim + drain loop for both `AsyncEmbedDrainer` and `hook embed`.
@@ -194,21 +332,62 @@ pub(crate) fn drain_conn_bounded(
     conn: &mut rusqlite::Connection,
     models: &[PathBuf],
 ) -> anyhow::Result<usize> {
+    drain_conn_bounded_with_config(conn, models, crate::memory::AsyncEmbedConfig::default())
+        .map(|outcome| outcome.completed)
+}
+
+fn drain_conn_bounded_with_config(
+    conn: &mut rusqlite::Connection,
+    models: &[PathBuf],
+    config: crate::memory::AsyncEmbedConfig,
+) -> anyhow::Result<DrainOutcome> {
+    drain_conn_bounded_with_runner(
+        conn,
+        models,
+        config,
+        crate::memory::drain_async_embed_queue_with_models,
+    )
+}
+
+fn drain_conn_bounded_with_runner<F>(
+    conn: &mut rusqlite::Connection,
+    models: &[PathBuf],
+    config: crate::memory::AsyncEmbedConfig,
+    mut drain_batch: F,
+) -> anyhow::Result<DrainOutcome>
+where
+    F: FnMut(
+        &mut rusqlite::Connection,
+        &[PathBuf],
+        crate::memory::AsyncEmbedConfig,
+        i64,
+    ) -> anyhow::Result<crate::memory::AsyncEmbedDrainReport>,
+{
     if models.is_empty() || !crate::memory::has_pending_async_embeds(conn)? {
-        return Ok(0);
+        return Ok(DrainOutcome::default());
     }
-    let config = crate::memory::AsyncEmbedConfig::default();
-    let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
-    crate::memory::reclaim_stale_inflight(conn, now, config.stale_inflight_secs)?;
     let mut total_completed = 0usize;
+    let mut total_claimed = 0usize;
+    let mut last_now: Option<i64> = None;
     for _ in 0..MAX_DRAIN_BATCHES {
-        let report = crate::memory::drain_async_embed_queue_with_models(conn, models, config, now)?;
+        let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+        if last_now != Some(now) {
+            crate::memory::reclaim_stale_inflight(conn, now, config.stale_inflight_secs)?;
+            last_now = Some(now);
+        }
+        let report = drain_batch(conn, models, config, now)?;
         total_completed = total_completed.saturating_add(report.completed);
+        total_claimed = total_claimed.saturating_add(report.claimed);
         if report.claimed == 0 {
             break;
         }
     }
-    Ok(total_completed)
+    let next_wake_at = crate::memory::next_async_embed_wake_at(conn, config.stale_inflight_secs)?;
+    Ok(DrainOutcome {
+        completed: total_completed,
+        claimed: total_claimed,
+        next_wake_at,
+    })
 }
 
 #[cfg(test)]
@@ -216,11 +395,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn schedule_and_shutdown_drain_without_panicking() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("memory.db");
-        let fake_model = dir.path().join("fake-model");
+    fn write_fake_model(dir: &Path) -> PathBuf {
+        let fake_model = dir.join("fake-model");
         std::fs::create_dir_all(&fake_model).unwrap();
         std::fs::write(
             fake_model.join("manifest.json"),
@@ -236,6 +412,14 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        fake_model
+    }
+
+    #[test]
+    fn schedule_and_shutdown_drain_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let fake_model = write_fake_model(dir.path());
 
         let mut conn = crate::app::open(&db, true).unwrap();
         let report = crate::memory::remember_with_embed_mode(
@@ -273,22 +457,7 @@ mod tests {
     fn schedule_startup_backfill_requeues_failed_row_without_looping() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("memory.db");
-        let fake_model = dir.path().join("fake-model");
-        std::fs::create_dir_all(&fake_model).unwrap();
-        std::fs::write(
-            fake_model.join("manifest.json"),
-            json!({
-                "runtime": "unsupported-test-runtime",
-                "files": {},
-                "pooling": "attention-mask-mean-l2",
-                "query_prefix": "",
-                "passage_prefix": "",
-                "max_length": 512,
-                "dimension": 384
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let fake_model = write_fake_model(dir.path());
 
         let mut conn = crate::app::open(&db, true).unwrap();
         crate::memory::remember_with_embed_mode(
@@ -325,6 +494,337 @@ mod tests {
         assert!(
             err.unwrap_or_default()
                 .contains("unsupported embedding runtime: unsupported-test-runtime")
+        );
+    }
+
+    #[test]
+    fn autonomous_retry_wakes_without_second_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let fake_model = write_fake_model(dir.path());
+
+        let mut conn = crate::app::open(&db, true).unwrap();
+        crate::memory::remember_with_embed_mode(
+            &mut conn,
+            &json!([{"kind": "fact", "scope": "demo", "text": "retry wakeup probe", "observed_at": "2026-12-22"}]),
+            std::slice::from_ref(&fake_model),
+            "mcp",
+            Some("demo"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        drop(conn);
+
+        let cfg = DrainerRuntimeConfig {
+            queue: crate::memory::AsyncEmbedConfig {
+                max_attempts: 3,
+                base_backoff_secs: 1,
+                max_backoff_secs: 1,
+                stale_inflight_secs: 300,
+                batch_limit: 64,
+            },
+            idle_retry_wait: Duration::from_millis(50),
+        };
+        let drainer = AsyncEmbedDrainer::with_config(cfg);
+        drainer.schedule(&db, std::slice::from_ref(&fake_model));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut status = String::new();
+        let mut attempts = 0i64;
+        while std::time::Instant::now() < deadline {
+            let conn = crate::app::open(&db, false).unwrap();
+            (status, attempts) = conn
+                .query_row(
+                    "SELECT status, attempts FROM async_embed_queue LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            if status == "failed" && attempts == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drainer.shutdown();
+
+        assert_eq!(
+            (status.as_str(), attempts),
+            ("failed", 3),
+            "expected autonomous retry wakeups through max_attempts without another schedule()"
+        );
+    }
+
+    #[test]
+    fn stale_inflight_reclaims_and_completes_autonomously() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let fake_model = write_fake_model(dir.path());
+
+        let mut conn = crate::app::open(&db, true).unwrap();
+        crate::memory::remember_with_embed_mode(
+            &mut conn,
+            &json!([{"kind": "fact", "scope": "demo", "text": "stale inflight probe", "observed_at": "2026-12-22"}]),
+            std::slice::from_ref(&fake_model),
+            "mcp",
+            Some("demo"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+        conn.execute(
+            "UPDATE async_embed_queue SET status = 'in_progress', attempts = 1, started_at = ?1, updated_at = ?1",
+            [now],
+        )
+        .unwrap();
+        drop(conn);
+
+        let shared = Arc::new((
+            Mutex::new(DrainerState {
+                models: vec![fake_model],
+                dirty: true,
+                backfill: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let db_path = db.clone();
+        let cfg = DrainerRuntimeConfig {
+            queue: crate::memory::AsyncEmbedConfig {
+                max_attempts: 3,
+                base_backoff_secs: 1,
+                max_backoff_secs: 1,
+                stale_inflight_secs: 1,
+                batch_limit: 64,
+            },
+            idle_retry_wait: Duration::from_millis(50),
+        };
+        let join = std::thread::spawn(move || {
+            worker_loop_with_runner(db_path, worker_shared, cfg, |db, models, _bf, qcfg| {
+                let mut conn = crate::app::open(db, true).unwrap();
+                let outcome =
+                    drain_conn_bounded_with_runner(&mut conn, models, qcfg, |c, _ms, ccfg, t| {
+                        crate::memory::drain_async_embed_queue(c, ccfg, t, |_, _, _| Ok(()))
+                    })
+                    .unwrap();
+                DrainPass {
+                    claimed: outcome.claimed,
+                    next_wake_at: outcome.next_wake_at,
+                }
+            });
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        let mut status = String::new();
+        while std::time::Instant::now() < deadline {
+            let conn = crate::app::open(&db, false).unwrap();
+            status = conn
+                .query_row("SELECT status FROM async_embed_queue LIMIT 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            if status == "completed" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        {
+            let (lock, cvar) = &*shared;
+            let mut state = lock.lock().unwrap();
+            state.shutdown = true;
+            cvar.notify_one();
+        }
+        join.join().unwrap();
+
+        assert_eq!(
+            status, "completed",
+            "expected fresh in_progress row to reclaim and complete autonomously"
+        );
+    }
+
+    #[test]
+    fn drains_more_than_max_batches_across_passes() {
+        const TOTAL_JOBS: usize = 1_100;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let fake_model = write_fake_model(dir.path());
+        let (model_id, _) = footnote_search::semantic::identity(&fake_model).unwrap();
+
+        let mut conn = crate::app::open(&db, true).unwrap();
+        crate::memory::ensure_async_embed_queue(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('memory:personal', 'memory://bulk', 'bulk-h', 1, 'indexed', 'memory-v1')",
+            [],
+        )
+        .unwrap();
+        let source_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO memories(source_id, kind, scope, observed_at, session, supersedes) VALUES (?1, 'fact', 'personal', '2026-12-22', NULL, NULL)",
+            [source_id],
+        )
+        .unwrap();
+        {
+            let mut ins_chunk = tx
+                .prepare(
+                    "INSERT INTO chunks(source_id, heading, line, text) VALUES (?1, '', ?2, ?3)",
+                )
+                .unwrap();
+            let mut ins_job = tx
+                .prepare(
+                    "INSERT INTO async_embed_queue(chunk_id, source_id, model_identity, batch_id, exclude_ids_json, status, attempts, max_attempts, next_retry_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, '[]', 'pending', 0, 3, 0, 0, 0)",
+                )
+                .unwrap();
+            for i in 0..TOTAL_JOBS {
+                ins_chunk
+                    .execute(rusqlite::params![
+                        source_id,
+                        i as i64 + 1,
+                        format!("job {i}")
+                    ])
+                    .unwrap();
+                let chunk_id = tx.last_insert_rowid();
+                ins_job
+                    .execute(rusqlite::params![
+                        chunk_id,
+                        source_id,
+                        model_id,
+                        format!("b-{i}")
+                    ])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let shared = Arc::new((
+            Mutex::new(DrainerState {
+                models: vec![fake_model],
+                dirty: true,
+                backfill: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let db_path = db.clone();
+        let pass_claims = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let pass_claims_worker = Arc::clone(&pass_claims);
+        let cfg = DrainerRuntimeConfig::default();
+        let join = std::thread::spawn(move || {
+            worker_loop_with_runner(db_path, worker_shared, cfg, |db, models, _bf, qcfg| {
+                let mut conn = crate::app::open(db, true).unwrap();
+                let outcome =
+                    drain_conn_bounded_with_runner(&mut conn, models, qcfg, |c, _ms, ccfg, t| {
+                        crate::memory::drain_async_embed_queue(c, ccfg, t, |_, _, _| Ok(()))
+                    })
+                    .unwrap();
+                pass_claims_worker.lock().unwrap().push(outcome.claimed);
+                DrainPass {
+                    claimed: outcome.claimed,
+                    next_wake_at: outcome.next_wake_at,
+                }
+            });
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut completed = 0i64;
+        while std::time::Instant::now() < deadline {
+            let conn = crate::app::open(&db, false).unwrap();
+            completed = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM async_embed_queue WHERE status = 'completed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if completed == TOTAL_JOBS as i64 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        {
+            let (lock, cvar) = &*shared;
+            let mut state = lock.lock().unwrap();
+            state.shutdown = true;
+            cvar.notify_one();
+        }
+        join.join().unwrap();
+
+        assert_eq!(completed, TOTAL_JOBS as i64);
+        assert_eq!(*pass_claims.lock().unwrap(), vec![1_024, 76]);
+        let conn = crate::app::open(&db, false).unwrap();
+        assert_eq!(
+            crate::memory::next_async_embed_wake_at(&conn, 300).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn shutdown_returns_immediately_with_future_retry_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let fake_model = write_fake_model(dir.path());
+
+        let mut conn = crate::app::open(&db, true).unwrap();
+        crate::memory::remember_with_embed_mode(
+            &mut conn,
+            &json!([{"kind": "fact", "scope": "demo", "text": "shutdown backoff probe", "observed_at": "2026-12-22"}]),
+            std::slice::from_ref(&fake_model),
+            "mcp",
+            Some("demo"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        drop(conn);
+
+        let cfg = DrainerRuntimeConfig {
+            queue: crate::memory::AsyncEmbedConfig {
+                max_attempts: 3,
+                base_backoff_secs: 60,
+                max_backoff_secs: 60,
+                stale_inflight_secs: 300,
+                batch_limit: 64,
+            },
+            idle_retry_wait: Duration::from_secs(1),
+        };
+        let drainer = AsyncEmbedDrainer::with_config(cfg);
+        drainer.schedule(&db, std::slice::from_ref(&fake_model));
+
+        // Wait for the first failed attempt to schedule a 60s future retry.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut next_retry_at = 0i64;
+        while std::time::Instant::now() < deadline {
+            let conn = crate::app::open(&db, false).unwrap();
+            let (attempts, retry_at): (i64, i64) = conn
+                .query_row(
+                    "SELECT attempts, next_retry_at FROM async_embed_queue LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            if attempts >= 1 && retry_at > 0 {
+                next_retry_at = retry_at;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+        assert!(
+            next_retry_at > now + 30,
+            "expected future retry backoff, got next_retry_at={next_retry_at}, now={now}"
+        );
+
+        let start = std::time::Instant::now();
+        drainer.shutdown();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown stalled waiting on future retry backoff: {elapsed:?}"
         );
     }
 }

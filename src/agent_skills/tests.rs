@@ -1498,3 +1498,231 @@ fn hyphenated_scope_and_skill_names_do_not_collide_in_agent_index() {
         .count();
     assert_eq!(docs_count, 1, "expected one markdown doc left in .docs");
 }
+
+#[test]
+fn curated_skill_held_first_edit_keeps_curated_serving_and_supports_diff_reject() {
+    let curated_cases = ["scripts", "rewrite", "unverified_session"];
+    for reason in curated_cases {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let name = format!("held-{reason}");
+        let name = name.replace('_', "-");
+        let curated_root = state.join("curated-src");
+        let curated_skill = curated_root.join(&name);
+        fs::create_dir_all(curated_skill.join("scripts")).unwrap();
+        let base_md = format!(
+            "{}1. Step 1.\n2. Step 2.\n3. Step 3.\n4. Step 4.\n5. Step 5.\n6. Step 6.\n",
+            skill_md(&name, "Original curated skill.")
+        );
+        fs::write(curated_skill.join("SKILL.md"), &base_md).unwrap();
+        fs::write(curated_skill.join("scripts/run.sh"), "echo old\n").unwrap();
+        crate::skills::index(state, "general", &[curated_root]).unwrap();
+
+        let (edit_changes, prov) = match reason {
+            "scripts" => (
+                changes(&[("scripts/run.sh", "echo new\n")]),
+                Provenance::default(),
+            ),
+            "rewrite" => (
+                changes(&[(
+                    "SKILL.md",
+                    &base_md
+                        .replace("Step 1.", "One.")
+                        .replace("Step 2.", "Two.")
+                        .replace("Step 3.", "Three.")
+                        .replace("Step 4.", "Four."),
+                )]),
+                Provenance::default(),
+            ),
+            "unverified_session" => {
+                // Corrupt the taint file so the session review is `Unverified`.
+                mark_session_untrusted(state, "other", "global", "WebFetch").unwrap();
+                fs::write(root(state).join(TAINT_FILE), "not json").unwrap();
+                (
+                    changes(&[("SKILL.md", &base_md.replace("Step 1.", "Step 1, edited."))]),
+                    Provenance {
+                        session: Some("unverified-sess".into()),
+                        ..Provenance::default()
+                    },
+                )
+            }
+            _ => unreachable!(),
+        };
+
+        let r = change_with_provenance(
+            state,
+            &name,
+            "global",
+            &edit_changes,
+            "held first edit",
+            Origin::Agent,
+            &prov,
+        )
+        .unwrap();
+        assert_eq!(r["status"], "pending", "{reason}: {r}");
+        assert_eq!(r["review_reason"], reason, "{reason}: {r}");
+
+        let stem = crate::skills::file_stem(&name);
+        assert_eq!(
+            serving(state, &name, "global"),
+            None,
+            "{reason}: curated skill must stay served while first edit is pending"
+        );
+        assert!(
+            !live(state, "global", &stem).exists(),
+            "{reason}: live directory must not exist for a held first edit"
+        );
+        let listed = list(state);
+        let entry = listed.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!(entry["dropped"], true, "{reason}: {entry}");
+
+        let base_meta =
+            read_json(&history(state, "global", &stem).join("1").join("meta.json")).unwrap();
+        assert_eq!(base_meta["status"], "baseline", "{reason}: {base_meta}");
+
+        let d = diff(state, &name, "global").unwrap();
+        assert_eq!(d["revision"], 2, "{reason}: {d}");
+        assert_eq!(d["base_revision"], Value::Null, "{reason}: {d}");
+        let expected_file = if reason == "scripts" {
+            "scripts/run.sh"
+        } else {
+            "SKILL.md"
+        };
+        let file_diff = d["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["file"] == expected_file)
+            .unwrap();
+        assert_eq!(file_diff["status"], "changed", "{reason}: {file_diff}");
+        assert!(
+            file_diff["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["op"] == "-"),
+            "{reason}: expected diff against curated baseline: {file_diff}"
+        );
+
+        let rej = reject(state, &name, "global").unwrap();
+        assert_eq!(rej["status"], "rejected", "{reason}: {rej}");
+        assert_eq!(
+            serving(state, &name, "global"),
+            None,
+            "{reason}: curated skill must stay served after reject"
+        );
+        assert!(!live(state, "global", &stem).exists(), "{reason}");
+        let listed_after = list(state);
+        let entry_after = listed_after.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!(entry_after["dropped"], true, "{reason}: {entry_after}");
+        assert!(pending(state).is_empty(), "{reason}");
+    }
+}
+
+#[test]
+fn curated_skill_held_first_edit_approve_promotes_and_indexes_with_trial() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let curated_root = state.join("curated-src");
+    let curated_skill = curated_root.join("curated-approve");
+    fs::create_dir_all(&curated_skill).unwrap();
+    let base_md = format!(
+        "{}1. Step 1.\n2. Step 2.\n3. Step 3.\n4. Step 4.\n5. Step 5.\n6. Step 6.\n",
+        skill_md("curated-approve", "Original curated description.")
+    );
+    let updated_md = base_md
+        .replace(
+            "Original curated description.",
+            "Approved agent description.",
+        )
+        .replace("Step 1.", "One.")
+        .replace("Step 2.", "Two.")
+        .replace("Step 3.", "Three.")
+        .replace("Step 4.", "Four.");
+    fs::write(curated_skill.join("SKILL.md"), &base_md).unwrap();
+    crate::skills::index(state, "general", &[curated_root]).unwrap();
+
+    let r = change(
+        state,
+        "curated-approve",
+        "global",
+        &changes(&[("SKILL.md", &updated_md)]),
+        "rewrite curated skill",
+        Origin::Agent,
+    )
+    .unwrap();
+    assert_eq!(r["status"], "pending", "{r}");
+    assert_eq!(r["revision"], 2, "{r}");
+    assert_eq!(serving(state, "curated-approve", "global"), None);
+    assert!(
+        !crate::skills::dir(state)
+            .join(format!("{THEME}.db"))
+            .is_file(),
+        "agent.db must not be written while first edit is pending"
+    );
+
+    let approved = approve(state, "curated-approve", "global").unwrap();
+    assert_eq!(approved["status"], "approved", "{approved}");
+    let (served_md, scope, rev) = serving(state, "curated-approve", "global").unwrap();
+    assert_eq!(scope, "global");
+    assert_eq!(rev, 2);
+    assert_eq!(fs::read_to_string(&served_md).unwrap(), updated_md);
+
+    let active_trials = trials(state);
+    assert_eq!(active_trials.len(), 1, "{active_trials:?}");
+    assert_eq!(active_trials[0]["revision"], 2);
+    assert_eq!(active_trials[0]["previous"], 1);
+
+    let db_path = crate::skills::dir(state).join(format!("{THEME}.db"));
+    assert!(db_path.is_file(), "agent.db must index approved skill");
+    let map_path = crate::skills::dir(state).join(format!("{THEME}.json"));
+    let map: Map<String, Value> = serde_json::from_slice(&fs::read(&map_path).unwrap()).unwrap();
+    assert!(
+        map.values().any(|v| {
+            v["name"] == "curated-approve"
+                && v["scope"] == "global"
+                && v["description"] == "Approved agent description."
+        }),
+        "agent.json missing approved skill: {map:?}"
+    );
+}
+
+#[test]
+fn curated_skill_held_first_edit_refuses_approve_after_concurrent_revise() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let curated_root = state.join("curated-src");
+    let curated_skill = curated_root.join("curated-race");
+    fs::create_dir_all(curated_skill.join("scripts")).unwrap();
+    let base_md = skill_md("curated-race", "Original curated skill.");
+    fs::write(curated_skill.join("SKILL.md"), &base_md).unwrap();
+    fs::write(curated_skill.join("scripts/run.sh"), "echo old\n").unwrap();
+    crate::skills::index(state, "general", &[curated_root]).unwrap();
+
+    let r = change(
+        state,
+        "curated-race",
+        "global",
+        &changes(&[("scripts/run.sh", "echo new\n")]),
+        "propose script edit",
+        Origin::Agent,
+    )
+    .unwrap();
+    assert_eq!(r["status"], "pending", "{r}");
+
+    let user_md = skill_md("curated-race", "User changed it first.");
+    let revised = revise(
+        state,
+        "curated-race",
+        "global",
+        &changes(&[("SKILL.md", &user_md)]),
+        "user edit",
+    )
+    .unwrap();
+    assert_eq!(revised["status"], "live", "{revised}");
+
+    let err = approve(state, "curated-race", "global").unwrap_err();
+    assert!(err.to_string().contains("changed since"), "{err}");
+    let (served_md, _, _) = serving(state, "curated-race", "global").unwrap();
+    assert_eq!(fs::read_to_string(&served_md).unwrap(), user_md);
+}
