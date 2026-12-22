@@ -29,8 +29,7 @@ pub(crate) fn log_save(db: &Path, report: &Value) {
     if !is_state_db {
         return;
     }
-    let on = footnote_core::config::product_settings(&state, "memory")
-        .map_or(true, |v| v["activity"].as_bool().unwrap_or(true));
+    let on = footnote_core::config::policy_bool_switch(&state, "memory.activity", true);
     if !on {
         return;
     }
@@ -323,7 +322,9 @@ pub(super) fn activity_in(
         "most_used": most_used,
         "recent": recent,
         "recall": {"hits": total_hits, "misses": total_misses, "skips": total_skips},
-        "activity_log": settings["activity"].as_bool().unwrap_or(true),
+        "activity_log": settings
+            .get("activity")
+            .is_none_or(|v| v.as_bool().unwrap_or(false)),
         "note": "dates in UTC; saves by the date the agent observed; prompt text is never recorded",
     }))
 }

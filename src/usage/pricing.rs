@@ -46,28 +46,234 @@ pub(super) fn write_litellm_cache(path: &Path, cache: &LiteLlmCache) -> Result<(
     crate::atomic::write_bytes_atomic(path, &serde_json::to_vec(cache)?)
 }
 
+pub(super) const PRICES_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const PRICES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[cfg(not(feature = "library"))]
+pub(super) mod http_fallback {
+    use anyhow::{Context, Result, bail};
+    use std::net::IpAddr;
+    use std::time::Duration;
+    use url::Url;
+
+    const MAX_REDIRECTS: usize = 5;
+
+    fn is_private_or_special_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                let this_network = o[0] == 0;
+                let cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+                let ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+                let deprecated_6to4_relay = o[..3] == [192, 88, 99];
+                let benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18;
+                this_network
+                    || o[0] >= 240
+                    || v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_documentation()
+                    || cgnat
+                    || ietf_protocol
+                    || deprecated_6to4_relay
+                    || benchmarking
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return is_private_or_special_ip(IpAddr::V4(v4));
+                }
+                let [a, b, c, d, e, f, _, _] = v6.segments();
+                let unique_local = a & 0xfe00 == 0xfc00;
+                let link_or_site_local = matches!(a & 0xffc0, 0xfe80 | 0xfec0);
+                let special = matches!(
+                    [a, b, c, d, e, f],
+                    [0, 0, 0, 0, 0, 0]
+                        | [0, 0, 0, 0, 0xffff, 0]
+                        | [0x64, 0xff9b, 0, 0, 0, 0]
+                        | [0x64, 0xff9b, 1, _, _, _]
+                        | [0x100, 0, 0, 0, _, _]
+                        | [0x2001, 0 | 0xdb8, _, _, _, _]
+                        | [0x2002, _, _, _, _, _]
+                );
+                v6.is_multicast() || unique_local || link_or_site_local || special
+            }
+        }
+    }
+
+    fn loopback_name(host: &str) -> bool {
+        let h = host.trim_end_matches('.').trim_matches(['[', ']']);
+        h.eq_ignore_ascii_case("localhost")
+            || h.rsplit_once('.')
+                .is_some_and(|(_, label)| label.eq_ignore_ascii_case("localhost"))
+            || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
+    pub(super) fn validate_https_target(url: &Url, allow_loopback: bool) -> bool {
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if loopback_name(host) {
+            return allow_loopback;
+        }
+        let clean = host.trim_matches(|c| c == '[' || c == ']');
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            return !is_private_or_special_ip(ip);
+        }
+        true
+    }
+
+    pub(in crate::usage) fn resolve_redirect_hop(
+        current: &Url,
+        location: &str,
+        allow_loopback: bool,
+    ) -> Result<Url> {
+        let next = current
+            .join(location.trim())
+            .context("invalid redirect URL")?;
+        if !validate_https_target(&next, allow_loopback) {
+            bail!("refusing unsafe redirect target: {next}");
+        }
+        Ok(next)
+    }
+
+    #[derive(Debug)]
+    struct PricesResolver {
+        allow_loopback: bool,
+    }
+
+    impl ureq::unversioned::resolver::Resolver for PricesResolver {
+        fn resolve(
+            &self,
+            uri: &ureq::http::Uri,
+            config: &ureq::config::Config,
+            timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error>
+        {
+            let addresses = ureq::unversioned::resolver::DefaultResolver::default()
+                .resolve(uri, config, timeout)?;
+            let local = self.allow_loopback && uri.host().is_some_and(loopback_name);
+            if addresses.iter().any(|a| {
+                if local {
+                    !a.ip().is_loopback()
+                } else {
+                    is_private_or_special_ip(a.ip())
+                }
+            }) {
+                return Err(ureq::Error::HostNotFound);
+            }
+            Ok(addresses)
+        }
+    }
+
+    pub(super) fn pinned_agent_with_loopback(
+        timeout: Duration,
+        user_agent: &str,
+        allow_loopback: bool,
+    ) -> ureq::Agent {
+        use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::Rustls)
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .timeout_global(Some(timeout))
+            .max_redirects(0)
+            .user_agent(user_agent)
+            .http_status_as_error(false)
+            .build();
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            PricesResolver { allow_loopback },
+        )
+    }
+
+    pub(super) fn get_validated_https(
+        agent: &ureq::Agent,
+        url: &Url,
+        allow_loopback: bool,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let mut cur = url.clone();
+        for _hop in 0..=MAX_REDIRECTS {
+            if !validate_https_target(&cur, allow_loopback) {
+                bail!("refusing unsafe prices URL: {cur}");
+            }
+            let resp = agent
+                .get(cur.as_str())
+                .call()
+                .context("fetch LiteLLM model prices")?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                    return Ok(resp);
+                };
+                cur = resolve_redirect_hop(&cur, loc, allow_loopback)?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        bail!("too many redirects fetching LiteLLM model prices")
+    }
+}
+
+pub(super) fn validate_prices_url(url: &url::Url, allow_loopback: bool) -> Result<()> {
+    if url.scheme() != "https" {
+        anyhow::bail!("prices URL must use https://: {url}");
+    }
+    #[cfg(feature = "library")]
+    let safe = footnote_library::http::is_safe_url(url, allow_loopback);
+    #[cfg(not(feature = "library"))]
+    let safe = http_fallback::validate_https_target(url, allow_loopback);
+    if !safe {
+        anyhow::bail!("refusing unsafe prices URL: {url}");
+    }
+    Ok(())
+}
+
+pub(super) fn fetch_prices_from(url: &str, allow_loopback: bool) -> Result<Vec<u8>> {
+    let parsed = url::Url::parse(url).context("parse LiteLLM model prices URL")?;
+    validate_prices_url(&parsed, allow_loopback)?;
+
+    #[cfg(feature = "library")]
+    let resp = {
+        let agent = if allow_loopback {
+            footnote_library::http::pinned_agent_with_loopback(PRICES_TIMEOUT, "footnote", true)
+        } else {
+            footnote_library::http::pinned_agent(PRICES_TIMEOUT, "footnote")
+        };
+        footnote_library::http::get_validated_https(&agent, &parsed, allow_loopback, None)
+            .context("fetch LiteLLM model prices")?
+            .0
+    };
+
+    #[cfg(not(feature = "library"))]
+    let resp = {
+        let agent =
+            http_fallback::pinned_agent_with_loopback(PRICES_TIMEOUT, "footnote", allow_loopback);
+        http_fallback::get_validated_https(&agent, &parsed, allow_loopback)?
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("fetch LiteLLM model prices failed with HTTP {status}");
+    }
+    resp.into_body()
+        .with_config()
+        .limit(PRICES_MAX_BYTES)
+        .read_to_vec()
+        .context("read LiteLLM model prices body")
+}
+
 /// Download LiteLLM's public model price catalog and store a compact local cache for `footnote usage`.
 pub fn sync_prices() -> Result<Value> {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    let agent = ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::Rustls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .timeout_global(Some(std::time::Duration::from_secs(20)))
-        .build()
-        .new_agent();
-    let bytes = agent
-        .get(LITELLM_URL)
-        .call()
-        .context("fetch LiteLLM model prices")?
-        .into_body()
-        .with_config()
-        .limit(32 * 1024 * 1024)
-        .read_to_vec()
-        .context("read LiteLLM model prices body")?;
+    let bytes = fetch_prices_from(LITELLM_URL, false)?;
     let raw: HashMap<String, Value> =
         serde_json::from_slice(&bytes).context("parse LiteLLM model prices JSON")?;
     let mut models = HashMap::new();

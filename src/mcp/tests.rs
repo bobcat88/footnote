@@ -110,6 +110,59 @@ fn tool_definitions_stay_within_byte_budget() {
     );
 }
 
+#[test]
+fn remember_scope_hint_names_project() {
+    let tools = tool_definitions();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "footnote_remember")
+        .unwrap();
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("<project>|user|personal"));
+    assert!(!description.contains("repo|user|personal"));
+}
+
+#[test]
+fn wake_up_limit_schema_has_no_default() {
+    let tools = tool_definitions();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "footnote_wake_up")
+        .unwrap();
+    assert!(
+        tool["inputSchema"]["properties"]["limit"]
+            .get("default")
+            .is_none()
+    );
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn wake_up_memory_defaults_to_eight() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    let mut conn = crate::app::open(&db, true)?;
+    crate::memory::remember(
+        &mut conn,
+        &json!([{"text":"test memory","kind":"fact","scope":"alpha","observed_at":"2026-12-03"}]),
+        &[],
+        "cli",
+    )?;
+    drop(conn);
+    let shared = Shared::new(&db, None, None);
+    let meta = SessionMeta {
+        project: Some("alpha".into()),
+        ..Default::default()
+    };
+    let pack = dispatch(&shared, "footnote_wake_up", &json!({}), &meta)?;
+    assert_eq!(pack["limit"], 8);
+    Ok(())
+}
+
 #[cfg(feature = "memory")]
 #[test]
 fn isolation_mcp_wake_up_cannot_replay_handoff() -> Result<()> {

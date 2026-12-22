@@ -1198,13 +1198,18 @@ fn product_of(db: &Path, name: &str) -> &'static str {
 }
 
 fn switched_on_in(state: Option<&Path>, product: &str) -> bool {
-    state
-        .and_then(|s| footnote_core::config::product_settings_arc(s, product).ok())
-        .is_none_or(|v| v["enabled"].as_bool().unwrap_or(true))
+    let key = format!("{product}.enabled");
+    match state {
+        Some(s) => footnote_core::config::policy_bool_switch(s, &key, true),
+        None => footnote_core::config::policy_arc().is_ok_and(|p| {
+            p.get(&key)
+                .is_none_or(|locked| locked["value"].as_bool().unwrap_or(false))
+        }),
+    }
 }
 
-/// A product's switch, read on every call so turning it off needs no agent restart. An unreadable settings file leaves the
-/// product on: the hook and `footnote config` report that file's error themselves.
+/// A product's switch, read on every call so turning it off needs no agent restart. Fails closed on company policy or
+/// user-settings errors.
 fn switched_on(product: &str) -> bool {
     switched_on_in(crate::state::state_dir().ok().as_deref(), product)
 }
@@ -1212,9 +1217,9 @@ fn switched_on(product: &str) -> bool {
 /// `memory.skill_rewrite` (#445, #446): agents may change skills. Off by default and when the settings cannot be read.
 #[cfg(all(feature = "memory", feature = "library"))]
 fn skill_rewrite_on() -> bool {
-    crate::state::state_dir()
-        .and_then(|state| footnote_core::config::product_settings_arc(&state, "memory"))
-        .is_ok_and(|v| v["skill_rewrite"] == true)
+    crate::state::state_dir().is_ok_and(|state| {
+        footnote_core::config::policy_bool_switch(&state, "memory.skill_rewrite", false)
+    })
 }
 
 #[cfg(all(feature = "memory", feature = "library"))]
@@ -1229,11 +1234,7 @@ fn cached_tool_definitions() -> &'static [Value] {
 }
 
 fn tools_list(db: &Path, state: Option<&Path>) -> Value {
-    let mem_settings =
-        state.and_then(|s| footnote_core::config::product_settings_arc(s, "memory").ok());
-    let mem_on = mem_settings
-        .as_ref()
-        .is_none_or(|v| v["enabled"].as_bool().unwrap_or(true));
+    let mem_on = switched_on_in(state, "memory");
     let lib_on = switched_on_in(state, "library");
     let code_on = switched_on_in(state, "code");
     let routing_on = switched_on_in(state, "routing");
@@ -1261,9 +1262,9 @@ fn tools_list(db: &Path, state: Option<&Path>) -> Value {
         .collect();
     #[cfg(all(feature = "memory", feature = "library"))]
     if mem_on
-        && mem_settings
-            .as_ref()
-            .is_some_and(|v| v["skill_rewrite"] == true)
+        && state.is_some_and(|s| {
+            footnote_core::config::policy_bool_switch(s, "memory.skill_rewrite", false)
+        })
     {
         tools.push(cached_skill_edit_definition().clone());
     }
@@ -2250,8 +2251,7 @@ fn log_mcp_activity(
     if !is_state_db {
         return;
     }
-    let on = footnote_core::config::product_settings_arc(&state, "memory")
-        .map_or(true, |v| v["activity"].as_bool().unwrap_or(true));
+    let on = footnote_core::config::policy_bool_switch(&state, "memory.activity", true);
     if !on {
         return;
     }
@@ -3954,3 +3954,110 @@ fn route_outcome_tool(shared: &Shared, args: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod policy_fail_closed_tests {
+    use super::{switched_on_in, tools_list};
+
+    #[test]
+    fn mcp_switches_fail_closed_on_policy_and_user_errors() {
+        const CHILD: &str = "FOOTNOTE_MCP_POLICY_FAIL_CLOSED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            let db = t.path().join("footnote.db");
+            let policy = t.path().join("policy.json");
+            // SAFETY: isolated child process with no concurrent env readers.
+            unsafe {
+                std::env::set_var("FOOTNOTE_POLICY_FILE", &policy);
+                std::env::set_var("FOOTNOTE_STATE_DIR", &state);
+            }
+
+            // Valid empty policy + missing user settings -> defaults remain true.
+            std::fs::write(&policy, "{}").unwrap();
+            assert!(switched_on_in(Some(&state), "memory"));
+            assert!(switched_on_in(None, "memory"));
+            assert!(
+                !tools_list(&db, Some(&state))["tools"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Policy lock false + corrupt user file -> false & empty tools list.
+            std::fs::write(
+                &policy,
+                r#"{"options":{"memory.enabled":{"value":false},"library.enabled":{"value":false},"code.enabled":{"value":false},"routing.enabled":{"value":false}}}"#,
+            )
+            .unwrap();
+            std::fs::write(state.join("memory.json"), "{broken").unwrap();
+            assert!(!switched_on_in(Some(&state), "memory"));
+            assert!(!switched_on_in(None, "memory"));
+            assert!(
+                tools_list(&db, Some(&state))["tools"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Malformed policy -> false even with no user file & state == None.
+            std::fs::remove_file(state.join("memory.json")).unwrap();
+            std::fs::write(&policy, "{bad").unwrap();
+            assert!(!switched_on_in(Some(&state), "memory"));
+            assert!(!switched_on_in(None, "memory"));
+            assert!(
+                tools_list(&db, Some(&state))["tools"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Valid empty policy + corrupt user file -> false.
+            std::fs::write(&policy, "{}").unwrap();
+            std::fs::write(state.join("memory.json"), "{broken").unwrap();
+            assert!(!switched_on_in(Some(&state), "memory"));
+            assert!(switched_on_in(Some(&state), "library"));
+
+            // Also verify activity/usage/app side-effect switches fail closed on malformed policy.
+            std::fs::write(&policy, "{bad").unwrap();
+            std::fs::remove_file(state.join("memory.json")).unwrap();
+            crate::usage::append_lean_log(&serde_json::json!({"event": "test"}));
+            assert!(!state.join("usage").join("lean.jsonl").exists());
+
+            #[cfg(feature = "memory")]
+            {
+                crate::activity::log_save(
+                    &state.join("memory.db"),
+                    &serde_json::json!({"stored": [{"scope": "global"}]}),
+                );
+                assert!(!state.join("memory-hook").join("activity.jsonl").exists());
+
+                let conn = rusqlite::Connection::open_in_memory().unwrap();
+                let meta = super::SessionMeta::default();
+                super::log_mcp_activity(
+                    &state.join("memory.db"),
+                    &conn,
+                    "recall",
+                    Some("proj"),
+                    &meta,
+                    vec![1],
+                );
+                assert!(!state.join("memory-hook").join("activity.jsonl").exists());
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::policy_fail_closed_tests::mcp_switches_fail_closed_on_policy_and_user_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+}

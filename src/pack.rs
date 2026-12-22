@@ -714,8 +714,7 @@ fn collect_code_slice(
     let Some(state) = state else {
         return ("missing_index", Vec::new());
     };
-    let enabled = footnote_core::config::product_settings(state, "code")
-        .map_or(true, |v| v["enabled"].as_bool().unwrap_or(true));
+    let enabled = footnote_core::config::policy_bool_switch(state, "code.enabled", true);
     if !enabled {
         return ("off", Vec::new());
     }
@@ -936,8 +935,7 @@ fn collect_memories(
 
     if explicit_db.is_none()
         && let Some(state) = state
-        && !footnote_core::config::product_settings(state, "memory")
-            .map_or(true, |v| v["enabled"].as_bool().unwrap_or(true))
+        && !footnote_core::config::policy_bool_switch(state, "memory.enabled", true)
     {
         return ("off", Vec::new(), Vec::new());
     }
@@ -2250,5 +2248,78 @@ mod tests {
         let bad_utf8 = t.path().join("bad.bin");
         std::fs::write(&bad_utf8, [0xff, 0xfe, b'\n']).unwrap();
         assert_eq!(count_utf8_lines(&bad_utf8, 1024), None);
+    }
+
+    #[cfg(any(feature = "code", feature = "memory"))]
+    #[test]
+    fn pack_slices_fail_closed_on_policy_and_user_errors() {
+        const CHILD: &str = "FOOTNOTE_PACK_POLICY_FAIL_CLOSED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            let policy = t.path().join("policy.json");
+            // SAFETY: isolated child process with no concurrent env readers.
+            unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy) };
+            let tokens = BTreeSet::new();
+
+            // Valid empty policy + missing user files -> not "off".
+            std::fs::write(&policy, "{}").unwrap();
+            #[cfg(feature = "code")]
+            assert_ne!(
+                collect_code_slice(Some(&state), t.path(), &mut [], &[], &tokens).0,
+                "off"
+            );
+            #[cfg(feature = "memory")]
+            assert_ne!(
+                collect_memories(Some(&state), None, "proj", "task", &[], &tokens).0,
+                "off"
+            );
+
+            // Malformed policy -> "off".
+            std::fs::write(&policy, "{bad").unwrap();
+            #[cfg(feature = "code")]
+            assert_eq!(
+                collect_code_slice(Some(&state), t.path(), &mut [], &[], &tokens).0,
+                "off"
+            );
+            #[cfg(feature = "memory")]
+            assert_eq!(
+                collect_memories(Some(&state), None, "proj", "task", &[], &tokens).0,
+                "off"
+            );
+
+            // Policy lock false + corrupt user file -> "off".
+            std::fs::write(
+                &policy,
+                r#"{"options":{"code.enabled":{"value":false},"memory.enabled":{"value":false}}}"#,
+            )
+            .unwrap();
+            std::fs::write(state.join("code.json"), "{broken").unwrap();
+            std::fs::write(state.join("memory.json"), "{broken").unwrap();
+            #[cfg(feature = "code")]
+            assert_eq!(
+                collect_code_slice(Some(&state), t.path(), &mut [], &[], &tokens).0,
+                "off"
+            );
+            #[cfg(feature = "memory")]
+            assert_eq!(
+                collect_memories(Some(&state), None, "proj", "task", &[], &tokens).0,
+                "off"
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pack::tests::pack_slices_fail_closed_on_policy_and_user_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 }

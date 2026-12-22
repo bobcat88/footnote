@@ -144,21 +144,16 @@ pub(crate) fn import_rank(
         .unwrap_or(0)
 }
 
-/// Whether `library.auto_docs` is enabled (default `true`, #633).
+/// Whether `library.auto_docs` is enabled (default `true`, #633). Fails closed on policy or settings errors.
 #[cfg(feature = "code")]
 pub(crate) fn auto_enabled(state: &Path) -> bool {
-    footnote_core::config::product_settings(state, "library")
-        .ok()
-        .and_then(|v| v["auto_docs"].as_bool())
-        .unwrap_or(true)
+    footnote_core::config::policy_bool_switch(state, "library.auto_docs", true)
 }
 
-/// Whether web doc crawling is enabled (`library.crawler_enabled`, default `true`, #135).
+/// Whether web doc crawling is enabled (`library.crawler_enabled`, default `true`, #135). Fails closed on policy or
+/// settings errors.
 pub fn crawler_enabled(state: &Path) -> bool {
-    footnote_core::config::product_settings(state, "library")
-        .ok()
-        .and_then(|v| v["crawler_enabled"].as_bool())
-        .unwrap_or(true)
+    footnote_core::config::policy_bool_switch(state, "library.crawler_enabled", true)
 }
 
 /// Whether `(site, version)` is already cached on disk (#633).
@@ -607,5 +602,62 @@ mod tests {
         let h2 = run_one();
         h1.join().unwrap().unwrap();
         h2.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn docs_switches_fail_closed_on_policy_and_user_errors() {
+        const CHILD: &str = "FOOTNOTE_DOCS_POLICY_FAIL_CLOSED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            let policy = t.path().join("policy.json");
+            // SAFETY: isolated child process with no concurrent env readers.
+            unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy) };
+
+            // Valid empty policy + missing user settings -> defaults remain true.
+            std::fs::write(&policy, "{}").unwrap();
+            assert!(crawler_enabled(&state));
+            #[cfg(feature = "code")]
+            assert!(auto_enabled(&state));
+
+            // Policy lock false + corrupt user file -> false.
+            std::fs::write(
+                &policy,
+                r#"{"options":{"library.crawler_enabled":{"value":false},"library.auto_docs":{"value":false}}}"#,
+            )
+            .unwrap();
+            std::fs::write(state.join("library.json"), "{broken").unwrap();
+            assert!(!crawler_enabled(&state));
+            #[cfg(feature = "code")]
+            assert!(!auto_enabled(&state));
+
+            // Malformed policy -> false.
+            std::fs::remove_file(state.join("library.json")).unwrap();
+            std::fs::write(&policy, "{not json").unwrap();
+            assert!(!crawler_enabled(&state));
+            #[cfg(feature = "code")]
+            assert!(!auto_enabled(&state));
+
+            // Valid empty policy + corrupt user file -> false.
+            std::fs::write(&policy, "{}").unwrap();
+            std::fs::write(state.join("library.json"), "{broken").unwrap();
+            assert!(!crawler_enabled(&state));
+            #[cfg(feature = "code")]
+            assert!(!auto_enabled(&state));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "docs::ingest::tests::docs_switches_fail_closed_on_policy_and_user_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 }

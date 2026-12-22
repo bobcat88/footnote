@@ -999,6 +999,71 @@ fn secret_detector_catches_env_style_names_and_vendor_tokens() {
 }
 
 #[test]
+fn secret_detector_catches_assignments_cli_flags_and_query_secrets() {
+    for secret in [
+        // := and => separators
+        "password := \"mysecretvalue\"",
+        "secret := abcdefgh1234",
+        "api_key => 'myapikey1234'",
+        "TOKEN=>abcdefgh12345",
+        "credential := user_pass_99",
+        "private_key => abcdef123456",
+        "passwd := hunter22pw",
+        // -u / --user user:pass
+        "curl -u user:pass https://example.com/api",
+        "curl -uuser:pass https://example.com/api",
+        "curl --user user:pass https://example.com/api",
+        "curl --user=user:pass https://example.com/api",
+        "curl -u \"alice:s3cr3t!\" https://example.com/api",
+        "curl --user='alice:s3cr3t!' https://example.com/api",
+        // CLI password flags
+        "mysql -u root -pMySecret123 mydb",
+        "mysql -pmysecret123",
+        "mysql -h db.local --password=secret123 mydb",
+        "mysql --password='secret123' mydb",
+        "sshpass -p mysecret ssh user@host",
+        "sshpass -pmysecret ssh user@host",
+        "redis-cli -h localhost -a mysecret PING",
+        "redis-cli --pass mysecret PING",
+        "redis-cli --pass=mysecret PING",
+        "docker login -u admin -p mysecret ghcr.io",
+        "docker login -pmypassword",
+        "docker login --password mysecret",
+        "docker login --password=mysecret",
+        // Query string secrets
+        "https://api.example.com/v1/data?key=AIzaSy12345678",
+        "https://api.example.com/v1/data?foo=1&key=abcdefgh1234",
+        "https://api.example.com/v1/data?api_key=sk_1234567890",
+        "https://api.example.com/v1/data?api-key=abcdef123456",
+        "https://api.example.com/v1/data?token=tok_12345678",
+        "https://api.example.com/v1/data?a=1&access_token=act_12345678",
+        "https://api.example.com/v1/data?secret=sec_12345678",
+    ] {
+        assert!(contains_secrets(secret), "missed: {secret}");
+    }
+    for benign in [
+        "mysql -u root -p",
+        "mysql -u root -p mydb",
+        "mysql -h db.local -P3306 -u root",
+        "mysql -P 3306 mydb",
+        "docker run -p 8080:80 nginx",
+        "docker run -d -p 127.0.0.1:5432:5432 postgres",
+        "docker login -u admin --password-stdin ghcr.io",
+        "sshpass -f passfile ssh user@host",
+        "redis-cli -h localhost PING",
+        "curl -url=https://example.com",
+        "curl -u https://example.com",
+        "curl -u admin",
+        "curl -u admin:",
+        "https://example.com/search?q=rust+regex",
+        "https://example.com/item?key=id",
+        "secret_count := 3",
+    ] {
+        assert!(!contains_secrets(benign), "false positive: {benign}");
+    }
+}
+
+#[test]
 fn cargo_test_preserves_failure_blocks_and_shrinks_passing_noise() {
     let mut raw = String::new();
     for i in 0..40 {
