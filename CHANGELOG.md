@@ -5,6 +5,23 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.34.4 - 2026-12-22
+
+### Security & Encryption Hardening
+
+- **Stronger update rollback floor protection:** Update signature verification now checks `update-signature-floor` for symlinks and corruption (failing closed) and refuses downgrades to `footnote-sig-v1` once a timestamped v2 signature floor has been established (#827, !668).
+- **Safer encrypted database backups and build guards:** Encrypted database backup and restore (`copy_encrypted`) now enable and verify `PRAGMA cipher_memory_security = ON`, inherit keys via `sqlite3_key_v2` without binding raw keys into SQLite heap parameters, and reject misconfigured SQLCipher feature combinations or duplicate temp-store flags at build time (#919, !668).
+
+### Deadlock & Hang Elimination
+
+- **No more MCP daemon relay deadlocks or dropped pipelined replies:** Outbound daemon requests now flow through a dedicated writer thread with a bounded permit gate so large pipelined requests and replies can never deadlock over full pipe buffers, and reply counting matches `mcp::handle` so malformed notifications missing `"jsonrpc": "2.0"` never drop valid pipelined responses on EOF (#922, !669).
+- **Bounded memory cleaning and non-hanging git timeouts:** Memory cleaning now drains bounded stdout concurrently with stdin writes and terminates the child process tree on timeout or wait errors (#843, !669), and timed-out read-only git queries terminate the full process tree without blocking on pipe-inheriting descendants (#852, !669).
+
+### Desktop Launcher, Library & CLI Reliability
+
+- **Race-free CPU effort and folder picker controls:** Serialized CPU effort setting writes in the launcher Library view so rapid clicks cannot finish out of order or restore stale values, and guarded `FolderBrowser` pick sessions against cancel and reopen races (#829, !668).
+- **Safe corpora pruning and exact `--raw` output bytes:** Coordinated corpora prune and search-history locks so concurrent search hits are never dropped during pruning, and preserved malformed `corpora-searched.json` files without wiping registered corpora (#837, !668). `footnote run --raw` now preserves exact non-UTF-8 bytes unchanged for both child processes and `--stdin` below and above the capture threshold (#838, !669).
+
 ## 0.34.3 - 2026-12-22
 
 ### Project & Session Isolation
