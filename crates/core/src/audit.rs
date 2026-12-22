@@ -285,33 +285,82 @@ fn file_id(file: &File) -> Option<FileId> {
     ))
 }
 
-fn open_audit_file(path: &Path) -> Result<File> {
+fn open_audit_options(create: bool) -> OpenOptions {
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
+    opts.read(true).write(true).create(create).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        if create {
+            opts.mode(0o600);
+        }
     }
-    let file = opts
-        .open(path)
-        .with_context(|| format!("open audit log {}", path.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts
+}
+
+fn verify_regular_handle(file: &File, path: &Path) -> Result<std::fs::Metadata> {
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat audit log {}", path.display()))?;
+    if crate::is_link_meta(&meta) {
+        bail!(
+            "symlinks/reparse points are not allowed: {}",
+            path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!("audit log {} must be a regular file", path.display());
+    }
+    Ok(meta)
+}
+
+fn tighten_audit_permissions(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = file
-            .metadata()
-            .with_context(|| format!("stat audit log {}", path.display()))?;
         if meta.permissions().mode() & 0o077 != 0 {
             crate::state::make_file_private(path)?;
         }
     }
     #[cfg(windows)]
     {
+        let _ = meta;
         if crate::state::dir_needs_acl_restriction(path)? {
             crate::state::make_file_private(path)?;
         }
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (path, meta);
+    Ok(())
+}
+
+fn open_audit_file(path: &Path) -> Result<File> {
+    let file = match open_audit_options(true).open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            bail!(
+                "symlinks/reparse points are not allowed: {}",
+                path.display()
+            );
+        }
+        Err(e) => return Err(e).with_context(|| format!("open audit log {}", path.display())),
+    };
+    let meta = verify_regular_handle(&file, path)?;
+    #[cfg(any(unix, windows))]
+    let id = file_id(&file);
+    #[cfg(not(any(unix, windows)))]
+    let id = None;
+    if !path_matches_open_file(path, id)? {
+        bail!("audit log {} changed while opening", path.display());
+    }
+    tighten_audit_permissions(path, &meta)?;
     Ok(file)
 }
 
@@ -398,6 +447,48 @@ impl Default for AuditHead {
 
 use crate::state::FileUnlockGuard as UnlockGuard;
 
+fn verify_and_prepare_existing(
+    file: &mut File,
+    path: &Path,
+    key: Option<&[u8]>,
+    meta: &std::fs::Metadata,
+) -> Result<(AuditHead, u64)> {
+    #[cfg(any(unix, windows))]
+    let id = file_id(file);
+    #[cfg(not(any(unix, windows)))]
+    let id = None;
+    // Single exclusive lock covering path identity check, read-only prefix
+    // verification, MAC key enforcement, and only then torn-tail / newline
+    // repair and permission tightening.
+    file.lock()
+        .with_context(|| format!("lock audit log {}", path.display()))?;
+    let locked = UnlockGuard(file);
+    if !path_matches_open_file(path, id)? {
+        bail!("audit log {} changed while opening", path.display());
+    }
+    let torn_offset = torn_tail_offset(locked.0)?;
+    let prefix_len = match torn_offset {
+        Some(offset) => offset,
+        None => locked.0.seek(SeekFrom::End(0))?,
+    };
+    let (head, _) = verify_prefix_locked(locked.0, prefix_len, key).with_context(|| {
+        format!(
+            "audit log {} does not verify; refusing to serve",
+            path.display()
+        )
+    })?;
+    if head.mac_version == MacVersion::FullEntry && key.is_none() {
+        bail!("audit log {} requires a MAC key to append", path.display());
+    }
+    if let Some(offset) = torn_offset {
+        drop_torn_tail(locked.0, offset, path)?;
+    }
+    ensure_trailing_newline(locked.0)?;
+    tighten_audit_permissions(path, meta)?;
+    let len = locked.0.seek(SeekFrom::End(0))?;
+    Ok((head, len))
+}
+
 impl Audit {
     /// Open (or create) the log, verifying any existing chain first. A broken
     /// chain refuses to serve: an unaccountable session must not start.
@@ -409,40 +500,39 @@ impl Audit {
             crate::state::ensure_private_dir(parent)
                 .with_context(|| format!("create audit directory {}", parent.display()))?;
         }
-        let existing = match OpenOptions::new().read(true).write(true).open(path) {
+        let existing = match open_audit_options(false).open(path) {
             Ok(file) => Some(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                bail!(
+                    "symlinks/reparse points are not allowed: {}",
+                    path.display()
+                );
+            }
             Err(e) => return Err(e).with_context(|| format!("open audit log {}", path.display())),
         };
         let (file, head, verified_len) = match existing {
             Some(mut file) => {
-                // Single `no_links`, single open, and single exclusive lock covering both torn-tail
-                // recovery and full chain verification before caching the handle for appends.
-                file.lock()
-                    .with_context(|| format!("lock audit log {}", path.display()))?;
-                let (head, verified_len) = {
-                    let locked = UnlockGuard(&mut file);
-                    if let Some(offset) = torn_tail_offset(locked.0)? {
-                        drop_torn_tail(locked.0, offset, path)?;
-                    }
-                    ensure_trailing_newline(locked.0)?;
-                    locked.0.seek(SeekFrom::Start(0))?;
-                    let (head, len, _) = verify_inner_locked(locked.0, key.as_deref())
-                        .with_context(|| {
-                            format!(
-                                "audit log {} does not verify; refusing to serve",
-                                path.display()
-                            )
-                        })?;
-                    (head, len)
-                };
+                let meta = verify_regular_handle(&file, path)?;
+                let (head, verified_len) =
+                    verify_and_prepare_existing(&mut file, path, key.as_deref(), &meta)?;
                 (file, head, verified_len)
             }
-            None => (open_audit_file(path)?, AuditHead::default(), 0),
+            None => {
+                let mut file = open_audit_file(path)?;
+                let meta = file
+                    .metadata()
+                    .with_context(|| format!("stat audit log {}", path.display()))?;
+                if meta.len() == 0 {
+                    (file, AuditHead::default(), 0)
+                } else {
+                    let (head, verified_len) =
+                        verify_and_prepare_existing(&mut file, path, key.as_deref(), &meta)?;
+                    (file, head, verified_len)
+                }
+            }
         };
-        if head.mac_version == MacVersion::FullEntry && key.is_none() {
-            bail!("audit log {} requires a MAC key to append", path.display());
-        }
         let meta = file
             .metadata()
             .with_context(|| format!("stat audit log {}", path.display()))?;
@@ -847,9 +937,25 @@ fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64, usiz
 }
 
 fn verify_inner_locked(file: &mut File, key: Option<&[u8]>) -> Result<(AuditHead, u64, usize)> {
+    file.seek(SeekFrom::Start(0))?;
+    let (head, legacy_partial) = verify_reader_locked(&mut *file, key)?;
+    let len = file.seek(SeekFrom::End(0))?;
+    Ok((head, len, legacy_partial))
+}
+
+fn verify_prefix_locked(
+    file: &mut File,
+    prefix_len: u64,
+    key: Option<&[u8]>,
+) -> Result<(AuditHead, usize)> {
+    file.seek(SeekFrom::Start(0))?;
+    verify_reader_locked((&mut *file).take(prefix_len), key)
+}
+
+fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<(AuditHead, usize)> {
     let key = key.map(hmac_key);
     let mut head = AuditHead::default();
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(input);
     // One buffer for every line. Reading raw bytes first avoids failing with UTF-8 errors when
     // a multi-byte code point straddles MAX_LINE_BYTES + 1.
     let mut buf = Vec::new();
@@ -901,8 +1007,7 @@ fn verify_inner_locked(file: &mut File, key: Option<&[u8]>) -> Result<(AuditHead
             mac_version: version,
         };
     }
-    let len = reader.into_inner().seek(SeekFrom::End(0))?;
-    Ok((head, len, legacy_partial))
+    Ok((head, legacy_partial))
 }
 
 #[cfg(test)]
@@ -2019,6 +2124,265 @@ mod tests {
             .unwrap();
         let (count, _) = verify(&path, None).unwrap();
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn audit_open_preserves_disk_bytes_on_tampered_chain_with_torn_tail() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("tampered.jsonl");
+        let mut audit = Audit::open(&path, None).unwrap();
+        put(&mut audit).unwrap();
+        drop(audit);
+
+        let original = std::fs::read_to_string(&path).unwrap();
+        let mut tampered: Value = serde_json::from_str(original.trim()).unwrap();
+        tampered["tool"] = json!("forged");
+        let mut bytes = format!("{tampered}\n").into_bytes();
+        bytes.extend_from_slice(b"{\"seq\":2,\"partial");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let err = Audit::open(&path, None)
+            .err()
+            .expect("tampered prefix must fail Audit::open");
+        assert!(
+            format!("{err:#}").contains("does not verify"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "Audit::open must not truncate torn tail when prefix chain is tampered"
+        );
+
+        // Also cover a tampered valid-JSON final line missing its trailing newline.
+        let no_nl = format!("{tampered}").into_bytes();
+        std::fs::write(&path, &no_nl).unwrap();
+        assert!(Audit::open(&path, None).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            no_nl,
+            "Audit::open must not append trailing newline when chain is tampered"
+        );
+    }
+
+    #[test]
+    fn audit_open_preserves_disk_bytes_on_wrong_mac_key_with_torn_tail() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("wrong_key.jsonl");
+        let good_key = vec![0x42_u8; 32];
+        let wrong_key = vec![0x99_u8; 32];
+        let mut audit = Audit::open(&path, Some(good_key)).unwrap();
+        put(&mut audit).unwrap();
+        drop(audit);
+
+        let valid = std::fs::read(&path).unwrap();
+        let mut with_torn = valid.clone();
+        with_torn.extend_from_slice(b"{\"seq\":2,\"partial");
+        std::fs::write(&path, &with_torn).unwrap();
+
+        let err = Audit::open(&path, Some(wrong_key.clone()))
+            .err()
+            .expect("wrong MAC key must fail Audit::open");
+        assert!(
+            format!("{err:#}").contains("MAC mismatch"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            with_torn,
+            "Audit::open must not truncate torn tail when MAC key is wrong"
+        );
+
+        // Also cover a valid v2 entry missing its trailing newline opened with wrong key.
+        let no_nl = valid
+            .strip_suffix(b"\n")
+            .expect("entry ends with newline")
+            .to_vec();
+        std::fs::write(&path, &no_nl).unwrap();
+        assert!(Audit::open(&path, Some(wrong_key)).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            no_nl,
+            "Audit::open must not append trailing newline when MAC key is wrong"
+        );
+    }
+
+    #[test]
+    fn audit_open_preserves_disk_bytes_on_missing_mac_key_with_torn_tail() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("missing_key.jsonl");
+        let key = vec![0x42_u8; 32];
+        let mut audit = Audit::open(&path, Some(key)).unwrap();
+        put(&mut audit).unwrap();
+        drop(audit);
+
+        let valid = std::fs::read(&path).unwrap();
+        let mut with_torn = valid.clone();
+        with_torn.extend_from_slice(b"{\"seq\":2,\"partial");
+        std::fs::write(&path, &with_torn).unwrap();
+
+        let err = Audit::open(&path, None)
+            .err()
+            .expect("missing MAC key on v2 log must fail Audit::open");
+        assert!(
+            format!("{err:#}").contains("requires a MAC key"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            with_torn,
+            "Audit::open must not truncate torn tail when MAC key is missing on v2 log"
+        );
+
+        // Also cover a valid v2 entry missing its trailing newline opened without key.
+        let no_nl = valid
+            .strip_suffix(b"\n")
+            .expect("entry ends with newline")
+            .to_vec();
+        std::fs::write(&path, &no_nl).unwrap();
+        assert!(Audit::open(&path, None).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            no_nl,
+            "Audit::open must not append trailing newline when MAC key is missing on v2 log"
+        );
+    }
+
+    #[test]
+    fn audit_open_tightens_permissions_on_existing_loose_file() {
+        let (_t, root) = clean_tempdir();
+        let seed_path = root.join("seed.jsonl");
+        let key = vec![0x42_u8; 32];
+        let mut seed = Audit::open(&seed_path, Some(key.clone())).unwrap();
+        put(&mut seed).unwrap();
+        drop(seed);
+        let valid_bytes = std::fs::read(&seed_path).unwrap();
+
+        let parent = root.join("loose_existing");
+        std::fs::create_dir_all(&parent).unwrap();
+        #[cfg(windows)]
+        {
+            let grant = std::process::Command::new("icacls")
+                .arg(&parent)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+                .output()
+                .unwrap();
+            assert!(grant.status.success(), "{grant:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path = parent.join("audit.jsonl");
+        std::fs::write(&path, &valid_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let before = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_ne!(before & 0o077, 0, "fixture must start loose");
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                crate::state::dir_needs_acl_restriction(&path).unwrap(),
+                "fixture must start with loose/inherited ACL"
+            );
+        }
+
+        let mut reopened = Audit::open(&path, Some(key.clone())).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(
+                !crate::state::dir_needs_acl_restriction(&path).unwrap(),
+                "Audit::open must tighten ACL on pre-existing loose audit.jsonl"
+            );
+            let out = std::process::Command::new("icacls")
+                .arg(&path)
+                .output()
+                .unwrap();
+            let listing = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            assert!(
+                !listing.contains("(i)"),
+                "inherited ACE survived: {listing}"
+            );
+            assert!(
+                !listing.contains("everyone"),
+                "Everyone survived: {listing}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(put(&mut reopened).unwrap().seq, 2);
+        assert_eq!(verify(&path, Some(&key)).unwrap().0, 2);
+    }
+
+    #[test]
+    fn open_audit_file_and_audit_open_reject_links_and_non_regular_targets() {
+        let (_t, root) = clean_tempdir();
+        let dir = root.join("subdir");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            open_audit_file(&dir).is_err(),
+            "open_audit_file must reject a directory"
+        );
+        assert!(
+            Audit::open(&dir, None).is_err(),
+            "Audit::open must reject a directory"
+        );
+
+        // Directory junction / symlink ancestor must be rejected by open_audit_file directly.
+        let real_dir = root.join("real_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_file = real_dir.join("audit.jsonl");
+        std::fs::write(&real_file, b"").unwrap();
+        let junc_dir = root.join("junc_dir");
+        assert!(link_dir(&real_dir, &junc_dir));
+        let err = open_audit_file(&junc_dir.join("audit.jsonl"))
+            .expect_err("open_audit_file must reject file behind directory link/junction");
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "unexpected error: {err:#}"
+        );
+        remove_dir_link(&junc_dir);
+
+        // Direct file symlink (existing and dangling) must be rejected by open_audit_file directly.
+        let sym_existing = root.join("sym_existing.jsonl");
+        let missing_target = root.join("never_created.jsonl");
+        let sym_dangling = root.join("sym_dangling.jsonl");
+        let existing_ok = link_file(&real_file, &sym_existing);
+        let dangling_ok = link_file(&missing_target, &sym_dangling);
+        #[cfg(unix)]
+        assert!(
+            existing_ok && dangling_ok,
+            "Unix must support creating file symlinks"
+        );
+        if existing_ok {
+            let err = open_audit_file(&sym_existing)
+                .expect_err("open_audit_file must reject file symlink");
+            assert!(
+                format!("{err:#}").contains("symlinks/reparse points"),
+                "unexpected error: {err:#}"
+            );
+        }
+        if dangling_ok {
+            let err = open_audit_file(&sym_dangling)
+                .expect_err("open_audit_file must reject dangling file symlink");
+            assert!(
+                format!("{err:#}").contains("symlinks/reparse points"),
+                "unexpected error: {err:#}"
+            );
+            assert!(
+                !missing_target.exists(),
+                "dangling symlink target must never be created"
+            );
+        }
     }
 }
 

@@ -193,12 +193,27 @@ pub fn disable(state: &Path) -> Result<Value> {
 
 /// Whether a Footnote resident daemon or background worker (`docs.embed`, `hook.embed`, `memory.clean`) is running in `state`.
 pub fn workers_running(state: &Path) -> bool {
-    if daemon_candidate(state).is_some_and(|(pid, _)| is_footnote_pid(pid)) {
+    workers_running_with(
+        state,
+        is_footnote_pid,
+        footnote_core::jobs::process_identity_matches,
+    )
+}
+
+fn workers_running_with(
+    state: &Path,
+    mut is_footnote: impl FnMut(u32) -> bool,
+    mut identity_matches: impl FnMut(u32, u64) -> bool,
+) -> bool {
+    if daemon_candidates(state)
+        .into_iter()
+        .any(|(pid, start)| is_footnote(pid) && start.is_none_or(|s| identity_matches(pid, s)))
+    {
         return true;
     }
     worker_pids(state)
         .into_iter()
-        .any(|(_, pid, _)| is_footnote_pid(pid))
+        .any(|(_, pid, start)| is_footnote(pid) && start.is_none_or(|s| identity_matches(pid, s)))
 }
 
 const MAX_IDENTITY_BYTES: u64 = 512;
@@ -238,6 +253,29 @@ fn daemon_candidate(state: &Path) -> Option<(u32, Option<u64>)> {
     Some((pid, identity["process_start"].as_u64()))
 }
 
+fn merge_daemon_candidate(out: &mut Vec<(u32, Option<u64>)>, pid: u32, start: Option<u64>) {
+    if let Some(existing) = out.iter_mut().find(|(p, _)| *p == pid) {
+        if existing.1.is_none() {
+            existing.1 = start;
+        }
+    } else {
+        out.push((pid, start));
+    }
+}
+
+/// Every daemon recorded in `state`: both live per-instance records in `<state>/daemons/`
+/// and the legacy top-level `<state>/daemon.pid` / `daemon.identity` pair (#826).
+fn daemon_candidates(state: &Path) -> Vec<(u32, Option<u64>)> {
+    let mut out = Vec::new();
+    for (pid, start) in crate::daemon::live_instance_records(state) {
+        merge_daemon_candidate(&mut out, pid, start);
+    }
+    if let Some((pid, start)) = daemon_candidate(state) {
+        merge_daemon_candidate(&mut out, pid, start);
+    }
+    out
+}
+
 fn worker_pids(state: &Path) -> Vec<(String, u32, Option<u64>)> {
     footnote_core::jobs::running_records(state)
         .filter_map(|job| {
@@ -253,7 +291,7 @@ fn worker_pids(state: &Path) -> Vec<(String, u32, Option<u64>)> {
 
 fn restart_plan(
     workers: &[(String, u32, Option<u64>)],
-    daemon: Option<(u32, Option<u64>)>,
+    daemons: &[(u32, Option<u64>)],
     mut is_live: impl FnMut(u32) -> bool,
     mut identity_matches: impl FnMut(u32, u64) -> bool,
 ) -> (Vec<(u32, u64)>, bool) {
@@ -269,7 +307,10 @@ fn restart_plan(
             blocked = true;
         }
     }
-    if let Some((pid, start)) = daemon.filter(|(pid, _)| is_live(*pid)) {
+    for &(pid, start) in daemons {
+        if !is_live(pid) {
+            continue;
+        }
         if let Some(start) = start.filter(|start| identity_matches(pid, *start)) {
             targets.push((pid, start));
         } else {
@@ -291,10 +332,10 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
     let was_docs_embedding = workers
         .iter()
         .any(|(k, pid, _)| k == "docs.embed" && is_footnote_pid(*pid));
-    let daemon = daemon_candidate(state);
+    let daemons = daemon_candidates(state);
     let (targets, initially_blocked) = restart_plan(
         &workers,
-        daemon,
+        &daemons,
         is_footnote_pid,
         footnote_core::jobs::process_identity_matches,
     );
@@ -637,7 +678,7 @@ mod tests {
         ];
         let (targets, blocked) = restart_plan(
             &workers,
-            Some((104, None)),
+            &[(104, None)],
             |pid| matches!(pid, 101..=104),
             |pid, start| (pid == 102 && start == 20) || (pid == 103 && start == 31),
         );
@@ -647,7 +688,7 @@ mod tests {
             "unverified live PIDs must block restart side effects"
         );
 
-        let (_, blocked) = restart_plan(&workers, None, |pid| pid == 101, |_, _| true);
+        let (_, blocked) = restart_plan(&workers, &[], |pid| pid == 101, |_, _| true);
         assert!(
             blocked,
             "a live PID-only worker is visible but cannot be stopped"
@@ -1235,13 +1276,81 @@ mod tests {
         drop(cloned);
     }
 
-    #[cfg(windows)]
     fn spawn_sleeper() -> std::process::Child {
-        std::process::Command::new("ping")
-            .args(["-n", "60", "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
+        #[cfg(windows)]
+        let mut c = std::process::Command::new("ping");
+        #[cfg(windows)]
+        c.args(["-n", "60", "127.0.0.1"]);
+        #[cfg(not(windows))]
+        let mut c = std::process::Command::new("sleep");
+        #[cfg(not(windows))]
+        c.arg("60");
+        c.stdout(std::process::Stdio::null())
             .spawn()
-            .expect("spawn ping")
+            .expect("spawn sleeper")
+    }
+
+    #[test]
+    fn workers_running_detects_co_running_daemon_after_published_daemon_exits() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let mut first = spawn_sleeper();
+        let mut second = spawn_sleeper();
+        let pid1 = first.id();
+        let start1 = footnote_core::jobs::process_start_identity(pid1);
+        let pid2 = second.id();
+        let start2 = footnote_core::jobs::process_start_identity(pid2);
+
+        crate::daemon::write_startup_record_for(state, "footnote-first", pid1, start1).unwrap();
+        crate::daemon::write_startup_record_for(state, "footnote-second", pid2, start2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(state.join("daemon.pid")).unwrap(),
+            pid1.to_string(),
+            "first daemon stays published in daemon.pid"
+        );
+
+        // Published daemon exits cleanly and removes `daemon.pid` / `daemon.identity` / `daemon.endpoint`.
+        crate::daemon::remove_startup_record_for(state, pid1, start1).unwrap();
+        let _ = first.kill();
+        let _ = first.wait();
+        assert!(!state.join("daemon.pid").exists());
+        assert!(!state.join("daemon.identity").exists());
+        assert!(!state.join("daemon.endpoint").exists());
+
+        // `workers_running` still detects the second live daemon via its per-instance record.
+        let is_test_daemon = |pid: u32| pid == pid1 || pid == pid2;
+        assert!(
+            workers_running_with(
+                state,
+                is_test_daemon,
+                footnote_core::jobs::process_identity_matches,
+            ),
+            "second live co-running daemon must still be detected after daemon.pid removal"
+        );
+        assert_eq!(daemon_candidates(state), vec![(pid2, start2)]);
+        // Non-footnote binaries (`ping.exe`/`sleep`) are still rejected by `is_footnote_pid`.
+        assert!(!workers_running(state));
+
+        // Once the second daemon dies (even without clean shutdown), detection clears and cleans stale files.
+        let _ = second.kill();
+        let _ = second.wait();
+        assert!(
+            !workers_running_with(
+                state,
+                is_test_daemon,
+                footnote_core::jobs::process_identity_matches,
+            ),
+            "dead second daemon must not report as running"
+        );
+        let remaining_json: Vec<_> = std::fs::read_dir(state.join("daemons"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .collect();
+        assert!(
+            remaining_json.is_empty(),
+            "stale daemon instance files should be cleaned up: {remaining_json:?}"
+        );
     }
 
     #[cfg(windows)]

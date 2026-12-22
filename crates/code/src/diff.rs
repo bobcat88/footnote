@@ -94,11 +94,18 @@ pub(crate) fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> 
 }
 
 pub(crate) fn parse_hunk_range(spec: &str) -> Option<(i64, i64)> {
-    if let Some((start, count)) = spec.split_once(',') {
-        Some((start.parse().ok()?, count.parse().ok()?))
+    let (start, count) = if let Some((start, count)) = spec.split_once(',') {
+        (start.parse::<i64>().ok()?, count.parse::<i64>().ok()?)
     } else {
-        Some((spec.parse().ok()?, 1))
+        (spec.parse::<i64>().ok()?, 1)
+    };
+    if start < 0 || count < 0 {
+        return None;
     }
+    if count > 0 {
+        start.checked_add(count - 1)?;
+    }
+    Some((start, count))
 }
 
 pub(crate) fn parse_hunk_header(line: &str) -> Option<DiffHunk> {
@@ -250,55 +257,105 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
 
 pub(crate) fn hunk_matches_symbol(start: i64, count: i64, line: i64, end_line: i64) -> bool {
     if count > 0 {
-        let end = start + count - 1;
+        let Some(end) = start.checked_add(count - 1) else {
+            return false;
+        };
         line <= end && start <= end_line
-    } else {
+    } else if count == 0 {
         start > 0 && line <= start && start < end_line
+    } else {
+        false
     }
 }
 
 pub(crate) fn hunk_contained_in_symbol(start: i64, count: i64, line: i64, end_line: i64) -> bool {
     if count > 0 {
-        let end = start + count - 1;
+        let Some(end) = start.checked_add(count - 1) else {
+            return false;
+        };
         line <= start && end <= end_line
-    } else {
+    } else if count == 0 {
         start > 0 && line <= start && start < end_line
+    } else {
+        false
     }
 }
 
 /// Indexes into `spans` (`(line, end_line)` of a file's definitions) of the definitions a hunk touches: each one it
 /// overlaps, except a definition holding a tighter one that contains the whole hunk (#85, #417).
 pub(crate) fn hunk_symbol_indexes(spans: &[(i64, i64)], start: i64, count: i64) -> Vec<usize> {
+    if count < 0 || (count > 0 && start.checked_add(count - 1).is_none()) {
+        return Vec::new();
+    }
     let overlapping: Vec<usize> = (0..spans.len())
         .filter(|&i| hunk_matches_symbol(start, count, spans[i].0, spans[i].1))
         .collect();
-    overlapping
+    let mut contained: Vec<(i64, i64)> = overlapping
         .iter()
         .copied()
-        .filter(|&i| {
+        .filter_map(|i| {
             let (line, end) = spans[i];
-            !overlapping.iter().any(|&j| {
-                let (inner_line, inner_end) = spans[j];
-                line <= inner_line
-                    && inner_end <= end
-                    && (inner_end - inner_line) < (end - line)
-                    && hunk_contained_in_symbol(start, count, inner_line, inner_end)
-            })
+            hunk_contained_in_symbol(start, count, line, end).then_some((line, end))
         })
-        .collect()
+        .collect();
+    if contained.is_empty() {
+        return overlapping;
+    }
+    // Sort both by `line` descending so a single O(k log k) sweep tracks the tightest `end`
+    // among containing symbols strictly to the right (`c.0 > line`) and at the same `line` (`c.0 == line`) (#927).
+    contained.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut by_line = overlapping;
+    by_line.sort_unstable_by(|&a, &b| spans[b].0.cmp(&spans[a].0));
+
+    let mut min_end_after: Option<i64> = None;
+    let mut c_idx = 0usize;
+    let mut q_idx = 0usize;
+    let mut keep = Vec::with_capacity(by_line.len());
+    while q_idx < by_line.len() {
+        let cur_line = spans[by_line[q_idx]].0;
+        while c_idx < contained.len() && contained[c_idx].0 > cur_line {
+            let ce = contained[c_idx].1;
+            min_end_after = Some(min_end_after.map_or(ce, |m| m.min(ce)));
+            c_idx += 1;
+        }
+        let min_end_at = if c_idx < contained.len() && contained[c_idx].0 == cur_line {
+            let ce = contained[c_idx].1;
+            while c_idx < contained.len() && contained[c_idx].0 == cur_line {
+                c_idx += 1;
+            }
+            Some(ce)
+        } else {
+            None
+        };
+        while q_idx < by_line.len() && spans[by_line[q_idx]].0 == cur_line {
+            let i = by_line[q_idx];
+            let end = spans[i].1;
+            let shadowed_after = min_end_after.is_some_and(|m| m <= end);
+            let shadowed_same = min_end_at.is_some_and(|m| m < end);
+            if !shadowed_after && !shadowed_same {
+                keep.push(i);
+            }
+            q_idx += 1;
+        }
+        if let Some(ce) = min_end_at {
+            min_end_after = Some(min_end_after.map_or(ce, |m| m.min(ce)));
+        }
+    }
+    keep.sort_unstable();
+    keep
 }
 
 pub(crate) fn hunk_display_range(h: DiffHunk, status: DiffStatus) -> [i64; 2] {
     if status == DiffStatus::Deleted || (h.new_count == 0 && h.old_count > 0) {
         let end = if h.old_count > 0 {
-            h.old_start + h.old_count - 1
+            h.old_start.saturating_add(h.old_count - 1)
         } else {
             h.old_start
         };
         [h.old_start, end]
     } else {
         let end = if h.new_count > 0 {
-            h.new_start + h.new_count - 1
+            h.new_start.saturating_add(h.new_count - 1)
         } else {
             h.new_start
         };
@@ -688,4 +745,152 @@ pub fn impact_diff(
         db,
         impact_from_diff(db, Some(root), &diff_files, base, &untracked, depth, limit),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_hunk_symbol_indexes(spans: &[(i64, i64)], start: i64, count: i64) -> Vec<usize> {
+        let overlapping: Vec<usize> = (0..spans.len())
+            .filter(|&i| hunk_matches_symbol(start, count, spans[i].0, spans[i].1))
+            .collect();
+        overlapping
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let (line, end) = spans[i];
+                !overlapping.iter().any(|&j| {
+                    let (inner_line, inner_end) = spans[j];
+                    line <= inner_line
+                        && inner_end <= end
+                        && (inner_end - inner_line) < (end - line)
+                        && hunk_contained_in_symbol(start, count, inner_line, inner_end)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overflowing_hunk_ranges_are_rejected_without_panic_or_wraparound() {
+        assert_eq!(parse_hunk_range("9223372036854775807,10"), None);
+        assert_eq!(parse_hunk_range("9223372036854775800,10"), None);
+        assert_eq!(
+            parse_hunk_range("9223372036854775807,1"),
+            Some((i64::MAX, 1))
+        );
+        assert_eq!(
+            parse_hunk_range("9223372036854775807,0"),
+            Some((i64::MAX, 0))
+        );
+        assert_eq!(parse_hunk_range("-1,1"), None);
+        assert_eq!(parse_hunk_range("1,-1"), None);
+
+        assert_eq!(
+            parse_hunk_header("@@ -9223372036854775807,10 +1,1 @@"),
+            None
+        );
+        assert_eq!(
+            parse_hunk_header("@@ -1,1 +9223372036854775807,10 @@"),
+            None
+        );
+
+        let diff = "\
+diff --git a/x.rs b/x.rs
+--- a/x.rs
++++ b/x.rs
+@@ -9223372036854775807,10 +1,1 @@
+-a
++b
+";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].hunks.is_empty());
+
+        assert!(!hunk_matches_symbol(i64::MAX, 10, 1, 100));
+        assert!(!hunk_matches_symbol(i64::MAX, 10, i64::MAX - 5, i64::MAX));
+        assert!(!hunk_contained_in_symbol(i64::MAX, 10, 1, i64::MAX));
+        assert!(!hunk_matches_symbol(1, -1, 1, 10));
+        assert!(!hunk_contained_in_symbol(1, -1, 1, 10));
+        assert!(hunk_symbol_indexes(&[(1, i64::MAX)], i64::MAX, 10).is_empty());
+
+        assert_eq!(
+            hunk_display_range(
+                DiffHunk {
+                    old_start: i64::MAX,
+                    old_count: 10,
+                    new_start: 1,
+                    new_count: 0,
+                },
+                DiffStatus::Modified,
+            ),
+            [i64::MAX, i64::MAX]
+        );
+        assert_eq!(
+            hunk_display_range(
+                DiffHunk {
+                    old_start: 1,
+                    old_count: 1,
+                    new_start: i64::MAX,
+                    new_count: 10,
+                },
+                DiffStatus::Modified,
+            ),
+            [i64::MAX, i64::MAX]
+        );
+        assert_eq!(
+            hunk_display_range(
+                DiffHunk {
+                    old_start: i64::MAX,
+                    old_count: 10,
+                    new_start: 1,
+                    new_count: 1,
+                },
+                DiffStatus::Deleted,
+            ),
+            [i64::MAX, i64::MAX]
+        );
+    }
+
+    #[test]
+    fn hunk_symbol_indexes_handles_5000_symbols_and_matches_reference() {
+        // 5,000 nested symbols containing a single hunk: only the innermost survives.
+        let nested: Vec<(i64, i64)> = (0..5_000).map(|i| (i + 1, 10_000 - i)).collect();
+        assert_eq!(hunk_symbol_indexes(&nested, 5_000, 1), vec![4_999]);
+
+        // 5,000 identical spans containing a single hunk: none strictly dominates another.
+        let identical = vec![(1_i64, 10_000_i64); 5_000];
+        let all: Vec<usize> = (0..5_000).collect();
+        assert_eq!(hunk_symbol_indexes(&identical, 5_000, 1), all);
+
+        // Edge-case equivalence against the brute-force reference definition.
+        let mixed = vec![
+            (1, 50),
+            (1, 50),
+            (1, 30),
+            (5, 25),
+            (10, 20),
+            (10, 20),
+            (12, 18),
+            (15, 40),
+            (2, 14),
+            (16, 17),
+        ];
+        for (start, count) in [
+            (12, 3),
+            (12, 7),
+            (15, 0),
+            (16, 2),
+            (10, 11),
+            (5, 1),
+            (45, 5),
+            (1, 50),
+        ] {
+            assert_eq!(
+                hunk_symbol_indexes(&mixed, start, count),
+                brute_hunk_symbol_indexes(&mixed, start, count),
+                "mismatch for ({start}, {count})"
+            );
+        }
+    }
 }

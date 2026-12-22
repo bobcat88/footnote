@@ -240,8 +240,32 @@ enum HtmlNodeData {
 
 struct HtmlNode {
     parent: Option<usize>,
-    children: Vec<usize>,
+    first_child: Option<usize>,
+    last_child: Option<usize>,
+    prev_sibling: Option<usize>,
+    next_sibling: Option<usize>,
     data: HtmlNodeData,
+}
+
+impl HtmlNode {
+    fn new(data: HtmlNodeData) -> Self {
+        Self {
+            parent: None,
+            first_child: None,
+            last_child: None,
+            prev_sibling: None,
+            next_sibling: None,
+            data,
+        }
+    }
+}
+
+fn for_each_child_rev(nodes: &[HtmlNode], parent: usize, mut f: impl FnMut(usize)) {
+    let mut cur = nodes[parent].last_child;
+    while let Some(child) = cur {
+        f(child);
+        cur = nodes[child].prev_sibling;
+    }
 }
 
 struct HtmlSink {
@@ -251,11 +275,7 @@ struct HtmlSink {
 impl Default for HtmlSink {
     fn default() -> Self {
         Self {
-            nodes: RefCell::new(vec![HtmlNode {
-                parent: None,
-                children: Vec::new(),
-                data: HtmlNodeData::Document,
-            }]),
+            nodes: RefCell::new(vec![HtmlNode::new(HtmlNodeData::Document)]),
         }
     }
 }
@@ -264,18 +284,53 @@ impl HtmlSink {
     fn alloc(&self, data: HtmlNodeData) -> usize {
         let mut nodes = self.nodes.borrow_mut();
         let id = nodes.len();
-        nodes.push(HtmlNode {
-            parent: None,
-            children: Vec::new(),
-            data,
-        });
+        nodes.push(HtmlNode::new(data));
         id
     }
 
     fn detach_from_parent(nodes: &mut [HtmlNode], id: usize) {
-        if let Some(old_parent) = nodes[id].parent.take() {
-            nodes[old_parent].children.retain(|&c| c != id);
+        let Some(old_parent) = nodes[id].parent.take() else {
+            return;
+        };
+        let prev = nodes[id].prev_sibling.take();
+        let next = nodes[id].next_sibling.take();
+        match prev {
+            Some(p) => nodes[p].next_sibling = next,
+            None => nodes[old_parent].first_child = next,
         }
+        match next {
+            Some(n) => nodes[n].prev_sibling = prev,
+            None => nodes[old_parent].last_child = prev,
+        }
+    }
+
+    fn append_child(nodes: &mut [HtmlNode], parent: usize, child: usize) {
+        nodes[child].parent = Some(parent);
+        nodes[child].prev_sibling = nodes[parent].last_child;
+        nodes[child].next_sibling = None;
+        if let Some(last) = nodes[parent].last_child {
+            nodes[last].next_sibling = Some(child);
+        } else {
+            nodes[parent].first_child = Some(child);
+        }
+        nodes[parent].last_child = Some(child);
+    }
+
+    fn insert_before_sibling(
+        nodes: &mut [HtmlNode],
+        parent: usize,
+        sibling: usize,
+        new_child: usize,
+    ) {
+        let prev = nodes[sibling].prev_sibling;
+        nodes[new_child].parent = Some(parent);
+        nodes[new_child].prev_sibling = prev;
+        nodes[new_child].next_sibling = Some(sibling);
+        match prev {
+            Some(p) => nodes[p].next_sibling = Some(new_child),
+            None => nodes[parent].first_child = Some(new_child),
+        }
+        nodes[sibling].prev_sibling = Some(new_child);
     }
 }
 
@@ -331,24 +386,19 @@ impl TreeSink for HtmlSink {
         let mut nodes = self.nodes.borrow_mut();
         match child {
             NodeOrText::AppendText(text) => {
-                if let Some(&last) = nodes[*parent].children.last()
+                if let Some(last) = nodes[*parent].last_child
                     && let HtmlNodeData::Text(existing) = &mut nodes[last].data
                 {
                     existing.push_str(&text);
                     return;
                 }
                 let id = nodes.len();
-                nodes.push(HtmlNode {
-                    parent: Some(*parent),
-                    children: Vec::new(),
-                    data: HtmlNodeData::Text(text.to_string()),
-                });
-                nodes[*parent].children.push(id);
+                nodes.push(HtmlNode::new(HtmlNodeData::Text(text.to_string())));
+                Self::append_child(&mut nodes, *parent, id);
             }
             NodeOrText::AppendNode(id) => {
                 Self::detach_from_parent(&mut nodes, id);
-                nodes[id].parent = Some(*parent);
-                nodes[*parent].children.push(id);
+                Self::append_child(&mut nodes, *parent, id);
             }
         }
     }
@@ -361,7 +411,7 @@ impl TreeSink for HtmlSink {
     ) {
         let has_parent = self.nodes.borrow()[*element].parent.is_some();
         if has_parent {
-            self.append(element, child);
+            self.append_before_sibling(element, child);
         } else {
             self.append(prev_element, child);
         }
@@ -398,31 +448,25 @@ impl TreeSink for HtmlSink {
         };
         match new_node {
             NodeOrText::AppendText(text) => {
-                let Some(idx) = nodes[parent].children.iter().position(|&c| c == *sibling) else {
+                if let Some(prev) = nodes[*sibling].prev_sibling
+                    && let HtmlNodeData::Text(existing) = &mut nodes[prev].data
+                {
+                    existing.push_str(&text);
                     return;
-                };
-                if idx > 0 {
-                    let prev = nodes[parent].children[idx - 1];
-                    if let HtmlNodeData::Text(existing) = &mut nodes[prev].data {
-                        existing.push_str(&text);
-                        return;
-                    }
                 }
                 let id = nodes.len();
-                nodes.push(HtmlNode {
-                    parent: Some(parent),
-                    children: Vec::new(),
-                    data: HtmlNodeData::Text(text.to_string()),
-                });
-                nodes[parent].children.insert(idx, id);
+                nodes.push(HtmlNode::new(HtmlNodeData::Text(text.to_string())));
+                Self::insert_before_sibling(&mut nodes, parent, *sibling, id);
             }
             NodeOrText::AppendNode(id) => {
-                Self::detach_from_parent(&mut nodes, id);
-                let Some(idx) = nodes[parent].children.iter().position(|&c| c == *sibling) else {
+                if id == *sibling {
                     return;
-                };
-                nodes[id].parent = Some(parent);
-                nodes[parent].children.insert(idx, id);
+                }
+                Self::detach_from_parent(&mut nodes, id);
+                if nodes[*sibling].parent != Some(parent) {
+                    return;
+                }
+                Self::insert_before_sibling(&mut nodes, parent, *sibling, id);
             }
         }
     }
@@ -447,12 +491,29 @@ impl TreeSink for HtmlSink {
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
-        let mut nodes = self.nodes.borrow_mut();
-        let children = std::mem::take(&mut nodes[*node].children);
-        for &child in &children {
-            nodes[child].parent = Some(*new_parent);
+        if node == new_parent {
+            return;
         }
-        nodes[*new_parent].children.extend(children);
+        let mut nodes = self.nodes.borrow_mut();
+        let Some(first) = nodes[*node].first_child.take() else {
+            return;
+        };
+        let mut last = first;
+        let mut cur = Some(first);
+        while let Some(child) = cur {
+            nodes[child].parent = Some(*new_parent);
+            last = child;
+            cur = nodes[child].next_sibling;
+        }
+        nodes[*node].last_child = None;
+        if let Some(prev_last) = nodes[*new_parent].last_child {
+            nodes[prev_last].next_sibling = Some(first);
+            nodes[first].prev_sibling = Some(prev_last);
+        } else {
+            nodes[*new_parent].first_child = Some(first);
+            nodes[first].prev_sibling = None;
+        }
+        nodes[*new_parent].last_child = Some(last);
     }
 }
 
@@ -490,17 +551,13 @@ fn collect_node_text(nodes: &[HtmlNode], id: usize, buf: &mut String) {
             HtmlNodeData::Element {
                 template_contents, ..
             } => {
-                for &child in nodes[cur].children.iter().rev() {
-                    stack.push(child);
-                }
+                for_each_child_rev(nodes, cur, |child| stack.push(child));
                 if let Some(tc) = template_contents {
                     stack.push(*tc);
                 }
             }
             HtmlNodeData::Document => {
-                for &child in nodes[cur].children.iter().rev() {
-                    stack.push(child);
-                }
+                for_each_child_rev(nodes, cur, |child| stack.push(child));
             }
             HtmlNodeData::Comment(_) | HtmlNodeData::Other => {}
         }
@@ -519,9 +576,7 @@ fn walk_hidden_and_main(
     while let Some((cur, cur_hidden)) = stack.pop() {
         match &nodes[cur].data {
             HtmlNodeData::Document => {
-                for &child in nodes[cur].children.iter().rev() {
-                    stack.push((child, cur_hidden));
-                }
+                for_each_child_rev(nodes, cur, |child| stack.push((child, cur_hidden)));
             }
             HtmlNodeData::Comment(text) => {
                 let trimmed = text.trim();
@@ -536,21 +591,21 @@ fn walk_hidden_and_main(
             } => {
                 let hidden_here = is_hidden_element(name, attrs);
                 if hidden_here {
-                    text_buf.clear();
-                    collect_node_text(nodes, cur, text_buf);
-                    let trimmed = text_buf.trim();
-                    if !trimmed.is_empty() {
-                        hidden.push(trimmed.to_string());
+                    if !cur_hidden {
+                        text_buf.clear();
+                        collect_node_text(nodes, cur, text_buf);
+                        let trimmed = text_buf.trim();
+                        if !trimmed.is_empty() {
+                            hidden.push(trimmed.to_string());
+                        }
                     }
                 } else if !cur_hidden && first_main.is_none() && is_main_landmark(name, attrs) {
                     *first_main = Some(cur);
                 }
                 let child_hidden = cur_hidden || hidden_here;
-                for &child in nodes[cur].children.iter().rev() {
-                    stack.push((child, child_hidden));
-                }
+                for_each_child_rev(nodes, cur, |child| stack.push((child, child_hidden)));
                 if let Some(tc) = template_contents {
-                    if !hidden_here {
+                    if !cur_hidden && !hidden_here {
                         text_buf.clear();
                         collect_node_text(nodes, *tc, text_buf);
                         let trimmed = text_buf.trim();
@@ -630,9 +685,7 @@ fn serialize_clean_html(nodes: &[HtmlNode], id: usize, out: &mut String) {
             }
             SerializeOp::Enter(cur) => match &nodes[cur].data {
                 HtmlNodeData::Document => {
-                    for &child in nodes[cur].children.iter().rev() {
-                        stack.push(SerializeOp::Enter(child));
-                    }
+                    for_each_child_rev(nodes, cur, |child| stack.push(SerializeOp::Enter(child)));
                 }
                 HtmlNodeData::Element { name, attrs, .. } => {
                     if should_skip_serialized_element(name, attrs) {
@@ -651,9 +704,9 @@ fn serialize_clean_html(nodes: &[HtmlNode], id: usize, out: &mut String) {
                     out.push('>');
                     if !is_void_html_element(tag) {
                         stack.push(SerializeOp::Close(tag));
-                        for &child in nodes[cur].children.iter().rev() {
+                        for_each_child_rev(nodes, cur, |child| {
                             stack.push(SerializeOp::Enter(child));
-                        }
+                        });
                     }
                 }
                 HtmlNodeData::Text(text) => push_escaped_text(out, text),
@@ -692,9 +745,7 @@ fn visible_hrefs(nodes: &[HtmlNode]) -> Vec<String> {
             }
             _ => continue,
         }
-        for &child in nodes[cur].children.iter().rev() {
-            stack.push(child);
-        }
+        for_each_child_rev(nodes, cur, |child| stack.push(child));
     }
     out
 }
@@ -1220,6 +1271,72 @@ mod tests {
         assert!(
             ad_hidden.iter().any(|h| h.contains("adopted-hidden")),
             "{ad_hidden:?}"
+        );
+    }
+
+    #[test]
+    fn nested_hidden_elements_do_not_quadratically_clone_hidden_text() {
+        let depth = 1_000;
+        let payload = "secret-payload-".repeat(64);
+        let html = format!(
+            "{}<!-- nested-comment --><template><p>tpl-secret</p><!-- tpl-comment --></template>{payload}{}",
+            "<div hidden>".repeat(depth),
+            "</div>".repeat(depth),
+        );
+        let (source, hidden) = strip_hidden_html(&html);
+        assert!(!source.contains(&payload), "hidden payload leaked");
+        assert!(!source.contains("tpl-secret"), "template text leaked");
+        assert!(!source.contains("nested-comment"), "comment leaked");
+        assert!(!source.contains("tpl-comment"), "template comment leaked");
+        let total_hidden_bytes: usize = hidden.iter().map(String::len).sum();
+        let expected_bytes =
+            payload.len() + "tpl-secret".len() + "nested-comment".len() + "tpl-comment".len();
+        assert_eq!(
+            total_hidden_bytes,
+            expected_bytes,
+            "hidden bytes grew beyond expected linear bound: {total_hidden_bytes} vs {expected_bytes} (segments: {})",
+            hidden.len()
+        );
+        assert_eq!(hidden.len(), 3, "unexpected hidden segments count");
+        assert!(
+            hidden
+                .iter()
+                .any(|h| h.contains(&payload) && h.contains("tpl-secret")),
+            "outer hidden text missing"
+        );
+        assert!(
+            hidden.iter().any(|h| h == "nested-comment"),
+            "nested comment inside hidden subtree missing"
+        );
+        assert!(
+            hidden.iter().any(|h| h == "tpl-comment"),
+            "comment inside hidden template missing"
+        );
+    }
+
+    #[test]
+    fn foster_parenting_50k_paragraphs_completes_linearly() {
+        let count = 50_000;
+        let mut html = String::with_capacity(count * 8 + 64);
+        html.push_str("<table><p>foster-first</p>");
+        for _ in 1..count - 1 {
+            html.push_str("<p>x</p>");
+        }
+        html.push_str("<p>foster-last</p></table>");
+        let start = std::time::Instant::now();
+        let (source, hidden) = strip_hidden_html(&html);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "50k foster-parented paragraphs took too long: {elapsed:?}"
+        );
+        assert!(hidden.is_empty(), "{hidden:?}");
+        let first_pos = source.find("foster-first").expect("foster-first missing");
+        let last_pos = source.find("foster-last").expect("foster-last missing");
+        let table_pos = source.find("<table").expect("table missing");
+        assert!(
+            first_pos < last_pos && last_pos < table_pos,
+            "foster-parented DOM order broken: first={first_pos}, last={last_pos}, table={table_pos}"
         );
     }
 }
