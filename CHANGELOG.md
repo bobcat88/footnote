@@ -5,6 +5,25 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.34.7 - 2026-12-22
+
+### Memory, Plugins & Skills Durability
+
+- **Atomic async-embed queueing and enrichment retry:** Opt-in async memory saves now enqueue `async_embed_queue` rows inside the save transaction via a SQLite savepoint (preserving committed memories if queueing fails), reconcile missing live chunks automatically on drain, and complete supersession and recurrence enrichment before marking queue jobs completed (#820, !678).
+- **Transactional plugin swaps and atomic sidecar writes:** Plugin installs and upgrades now retain `.bak` backups and sidecar snapshots until `record_install` commits (deleting strays only after success and surfacing any rollback error), and both hash sidecars and receipts write through unique private temp files with sync and Windows lock retry (#825, !678).
+- **Collision-free skill index keys and safe map preservation:** Agent skill index keys now length-prefix the scope directory so hyphenated scopes and skill names never collide, and incremental theme updates/removals refuse to overwrite or wipe live indexes when `<theme>.json` is unreadable, oversized, or malformed (#839, !678).
+
+### Core Security, Windows & Code Graph
+
+- **Closed state and config TOCTOU hardening gaps:** Unix private directory setup now tightens loose existing directories via `O_NOFOLLOW | O_DIRECTORY`, Unix `make_file_private` opens with `O_NOFOLLOW | O_NONBLOCK`, Windows ACL checks reuse the opened handle's directory bit instead of re-statting by path, and policy/user settings loading runs `no_links` before accepting missing files (#888, !678).
+- **Verified single-file doc checkpoints and transactional bundle deletes:** `checkpoint_to_single_file` now checks both `PRAGMA wal_checkpoint(TRUNCATE)` completion and `PRAGMA journal_mode = DELETE`, and bundle export wraps embedding/model cleanup in a single `BEGIN IMMEDIATE` transaction (#894, !677).
+- **Windows UNC path handling and windowless background spawns:** Hook and `read_cap` path normalization now strips verbatim `\\?\UNC\` and `//?/UNC/` prefixes case-insensitively before `\\?\`, and Windows subprocess spawns in `clean`, `embed_queue`, and `projects` set `CREATE_NO_WINDOW` (#901, !677).
+- **Drop stale code graph docs past the 1 MiB parser limit:** Incremental code sync now removes previously parsed documents (and edited compiler documents) that drop out of `parsed.seen` after growing past the 1 MiB parser cap instead of restamping obsolete symbols and edges (#836, !677).
+
+### Desktop Launcher
+
+- **Isolated screen errors, safe cancelled downloads, and `agent-ask` failure reporting:** The launcher now shows `<Problem />` globally only for `ENGINE_MISSING` or when the active screen's required scopes fail, ignores late resolve/reject/poll callbacks from cancelled model downloads while another model installs, and surfaces fallback `agent-ask` errors as a sticky warning toast instead of a success toast (#860, !677).
+
 ## 0.34.6 - 2026-12-22
 
 ### Security & Update Hardening
