@@ -5,6 +5,25 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.34.5 - 2026-12-22
+
+### Reliability, Routing & Code Search
+
+- **Bounded MCP code searches with truncation signaling:** `footnote_code` searches now stop cleanly at a 50,000-file cap or 10-second wall-clock deadline while preserving deterministic result order, returning `"truncated": true` instead of stalling agent sessions on huge repositories (#864, !672).
+- **Routing pins, fail-closed advisory mode, and case-insensitive provider names:** The routing estimator now leaves pinned models untouched, `advisory_only` and `estimator_shadow_enabled` fail closed on policy or settings read errors (with policy locks checked before environment overrides), `ladder` and `detect_with` preserve policy locks when user routing settings fail to load, and explicit provider names normalize case-insensitively (#881, !671).
+- **Non-blocking, link-safe transcript reads:** `read_cap` transcript inspection now refuses symlinks and junctions, opens files non-blocking with regular-file validation, and checks the size limit on the opened handle so special files cannot block or bypass limits (#884, !671).
+
+### Desktop Launcher & Docs Library
+
+- **Crash-free Usage charts and clean CodeMap `Escape` navigation:** `DailyChart` now executes all React hooks before its empty-state return so toggling between empty and populated periods no longer crashes the window, and `CodeMap` notifies parent navigation outside `setTrail` so pressing `Escape` navigates up once without duplicate history entries in StrictMode (#859, !672).
+- **Accurate live docs embedding counts:** Docs embedding status and queue counts now count only embeddings belonging to live indexed chunks so orphaned vectors no longer hide `keyword-only` status or undercount unembedded chunks (#840, !671).
+
+### Release Integrity, Gate Safety & Security Testing
+
+- **Repair incomplete GitHub draft release assets on resume:** Resuming an interrupted GitHub draft upload now retains asset state, byte size, and SHA-256 digest and re-uploads any missing, unfinished, truncated, or mismatched asset with `--clobber` before publishing (#846, !672).
+- **Stricter local gate stamping and lockfile classification:** `scripts/check.sh --scoped` no longer stamps `footnote-gate-passed` when downgrading a `full` run, and `scripts/gate_scope.py` only treats top-level root and `packages[""]` version edits in `apps/launcher/package-lock.json` as `release-prep` so third-party dependency bumps escalate to `full` (#848, !671).
+- **Stronger security and reliability test assertions:** Security tests now assert `icacls` exit status before checking permissions, handle symlink creation errors explicitly (with a Windows error-1314 skip and directory junction fallback) alongside truncation checks, verify multi-page SQLCipher page 2 tampering and page 2/3 swap rejection, and use `u32::MAX` for dead-worker PID simulation (#904, !672).
+
 ## 0.34.4 - 2026-12-22
 
 ### Security & Encryption Hardening
