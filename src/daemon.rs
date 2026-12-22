@@ -727,7 +727,13 @@ pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
     if calls.is_empty() {
         return Ok(Vec::new());
     }
-    crate::mcp::client_handshake(reader, writer, token, client_nonce)?;
+    crate::mcp::client_handshake_with_meta(
+        reader,
+        writer,
+        token,
+        client_nonce,
+        &crate::mcp::SessionMeta::internal_daemon(),
+    )?;
     let init = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,

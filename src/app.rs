@@ -1134,7 +1134,7 @@ fn memory_recall_command(
         )
     } else {
         if infer_tags && tag.is_empty() {
-            tag = crate::memory::prompt_tags(c, query)?;
+            tag = crate::memory::prompt_tags(c, query, project.as_deref())?;
         }
         crate::memory::recall_with_options(
             c,

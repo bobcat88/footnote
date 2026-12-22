@@ -95,6 +95,8 @@ fn main() {
             external::open_source_location,
             folders::browse_folders,
             updater::install_update,
+            updater::get_update_error,
+            updater::dismiss_update_error,
             updater::restart_app,
             windows::show_mini,
             windows::show_main,

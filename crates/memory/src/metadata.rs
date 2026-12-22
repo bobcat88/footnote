@@ -393,19 +393,24 @@ pub(crate) fn is_meta_tag(t: &str) -> bool {
 /// Tag engine: the existing tags that appear as whole words in a prompt (`t3-code` matches "T3 Code"). No tag word, no filter.
 /// shortcut: exact English words only (a French prompt saying "démon" does not name `daemon`); add per-tag synonyms if the
 /// review shows French prompts lose the filter's benefit.
-pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
+pub fn prompt_tags(c: &Connection, prompt: &str, project: Option<&str>) -> Result<Vec<String>> {
     if !has_tags(c)? {
         return Ok(vec![]);
     }
     let padded = normalize_padded(prompt, true);
+    let scope = project.map(normalize_scope).unwrap_or_default();
     let mut s = c.prepare_cached(&format!(
         "SELECT DISTINCT t.tag FROM memory_tags t JOIN memories m ON m.source_id=t.source_id
          JOIN sources s ON s.id=m.source_id WHERE {}
          AND t.tag NOT IN ({META_TAGS_SQL}) ORDER BY t.tag",
-        crate::scope::recall_where_with_handoff(ScopeFilter::Any, true, has_handoff_context(c)?)
+        crate::scope::recall_where_with_handoff(
+            ScopeFilter::GlobalOr("?1"),
+            true,
+            has_handoff_context(c)?
+        )
     ))?;
     let tags = s
-        .query_map([], |r| r.get::<_, String>(0))?
+        .query_map([scope], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut needle = String::new();
     Ok(tags

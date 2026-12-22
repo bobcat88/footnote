@@ -470,7 +470,8 @@ mod tests {
             "active_public_memories must exclude rows present in memory_handoff_context"
         );
         assert!(
-            !crate::prompt_tags(&c, "unicornword")?.contains(&"unicornword".to_string()),
+            !crate::prompt_tags(&c, "unicornword", Some("proj"))?
+                .contains(&"unicornword".to_string()),
             "prompt_tags must exclude tags from rows present in memory_handoff_context"
         );
         // Legacy DBs with memory_tags but without memory_handoff_context must keep working.

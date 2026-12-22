@@ -491,7 +491,7 @@ fn library_searches_multiple_corpora_in_parallel_and_preserves_ranking() {
     super::write(state, &dbs).unwrap();
     let models = super::resolve_search_models(state);
     let timing = super::FindTiming::from_env();
-    let out = super::library(state, "parallel_find_token", 5, &models, &timing);
+    let out = super::library(state, "parallel_find_token", 5, &models, &timing, false);
     assert_eq!(out["state"], "ok", "{out}");
     assert_eq!(out["corpora"], 3);
     assert_eq!(out["results"].as_array().unwrap().len(), 3);

@@ -1525,6 +1525,7 @@ fn personal_memory_cannot_be_read_by_mcp_or_aggregation() {
         assert!(!text(response).contains(secret), "{response}");
     }
     assert!(text(&results[0]).contains("Public xenolith"));
+    assert_eq!(results[3]["isError"], true, "{}", results[3]);
     assert!(text(&results[6]).contains("Public xenolith"));
     assert_eq!(results[7]["isError"], true);
     assert!(text(&results[8]).contains("chunk not found"));

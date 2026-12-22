@@ -696,6 +696,9 @@ pub(crate) fn parse_remember_item<'a>(
                     |r| r.get(0),
                 )?;
                 let target_scope = normalize_scope(&target_scope);
+                let allowed = target_scope == "global"
+                    || routing_project.is_some_and(|p| normalize_scope(p) == target_scope);
+                anyhow::ensure!(allowed, "no agent memory with id {target_chunk}");
                 anyhow::ensure!(
                     target_scope == scope,
                     "memory {target_chunk} is in scope `{target_scope}`; a memory in scope `{scope}` cannot supersede it. Save with scope `{target_scope}`, or save without `supersedes`"

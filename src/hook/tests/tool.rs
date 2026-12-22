@@ -1811,3 +1811,370 @@ fn pre_tool_edit_no_match_skips_session_delivery_sync() {
         "no-match PreToolUse should not touch memory-hook session state"
     );
 }
+
+fn read_proc_files(state: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let dir = state.join("memory-hook");
+    let mut out = std::collections::BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("proc-") {
+                out.insert(name, fs::read(entry.path()).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+fn assert_no_unknown_or_proc_files(state: &Path) {
+    let dir = state.join("memory-hook");
+    assert!(
+        !dir.join("unknown.json").exists(),
+        "events without session_id must not create unknown.json"
+    );
+    assert!(
+        !dir.join("unknown.lock").exists(),
+        "events without session_id must not create unknown.lock"
+    );
+    let proc_files = read_proc_files(state);
+    assert!(
+        proc_files.is_empty(),
+        "events without session_id must not write shared process delivery files: {:?}",
+        proc_files.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn missing_session_id_pre_tool_edit_is_isolated_and_skips_unknown_json() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let proj_a = t.path().join("proj_a");
+    let proj_b = t.path().join("proj_b");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(proj_a.join("src")).unwrap();
+    fs::create_dir_all(proj_b.join("src")).unwrap();
+    init_git_repo(&proj_a);
+    init_git_repo(&proj_b);
+    fs::write(proj_a.join("src/shared.rs"), "pub fn shared() {}\n").unwrap();
+    fs::write(proj_b.join("src/shared.rs"), "pub fn shared() {}\n").unwrap();
+
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "Always keep src/shared.rs infallible across all projects.",
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-12-20",
+                    "anchors": ["src/shared.rs"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+
+    let edit_a = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": proj_a.to_string_lossy(),
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": proj_a.join("src/shared.rs").to_string_lossy(),
+            "old_string": "shared()",
+            "new_string": "shared()"
+        }
+    });
+    let edit_b = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": proj_b.to_string_lossy(),
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": proj_b.join("src/shared.rs").to_string_lossy(),
+            "old_string": "shared()",
+            "new_string": "shared()"
+        }
+    });
+
+    for (label, ev) in [
+        ("proj_a first", &edit_a),
+        ("proj_b", &edit_b),
+        ("proj_a second", &edit_a),
+    ] {
+        let resp = handle(&state, &settings, ev).unwrap().expect(label);
+        let ctx = resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("infallible"),
+            "{label}: expected anchored memory without cross-session suppression, got: {ctx}"
+        );
+        assert_no_unknown_or_proc_files(&state);
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn missing_session_id_pre_tool_edit_impact_is_isolated() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo, _) = impact_fixture(t.path());
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+    let edit = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": repo.join("src/lib.rs").to_string_lossy(),
+            "old_string": "    x\n}",
+            "new_string": "    x + 1\n}"
+        }
+    });
+    let first = hook_context(handle(&state, &settings, &edit).unwrap());
+    let second = hook_context(handle(&state, &settings, &edit).unwrap());
+    assert!(first.contains("Impact of editing helper"), "first: {first}");
+    assert_eq!(second, first, "second call must not be suppressed");
+    assert_no_unknown_or_proc_files(&state);
+}
+
+#[test]
+fn missing_session_id_pre_tool_issue_create_is_isolated_and_skips_unknown_json() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let proj_a = t.path().join("proj_a");
+    let proj_b = t.path().join("proj_b");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    init_git_repo(&proj_a);
+    init_git_repo(&proj_b);
+
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "Auth timeout regression requires checking pool keepalive first.",
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-12-20",
+                    "tags": ["locked"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+
+    let issue_ev = |cwd: &Path| {
+        json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": cwd.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "gh issue create --title \"Auth timeout regression\" --body \"Pool keepalive\""
+            }
+        })
+    };
+
+    for (label, cwd) in [
+        ("proj_a first", &proj_a),
+        ("proj_b", &proj_b),
+        ("proj_a second", &proj_a),
+    ] {
+        let resp = handle(&state, &settings, &issue_ev(cwd))
+            .unwrap()
+            .expect(label);
+        let ctx = resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("pool keepalive"),
+            "{label}: expected memory without suppression, got: {ctx}"
+        );
+        assert_no_unknown_or_proc_files(&state);
+    }
+}
+
+#[test]
+fn missing_session_id_post_tool_branch_switch_skips_unknown_json() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let proj_a = t.path().join("proj_a");
+    let proj_b = t.path().join("proj_b");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    init_git_repo(&proj_a);
+    init_git_repo(&proj_b);
+    let db = state.join("memory.db");
+    drop(crate::app::open(&db, true).unwrap());
+
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+    let switch_ev = |cwd: &Path, cmd: &str| {
+        json!({
+            "hook_event_name": "PostToolUse",
+            "cwd": cwd.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+            "tool_response": { "exit_code": 0, "stdout": "Switched" }
+        })
+    };
+
+    assert!(
+        handle(
+            &state,
+            &settings,
+            &switch_ev(&proj_a, "git checkout -b feat/921-a")
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        handle(
+            &state,
+            &settings,
+            &switch_ev(&proj_b, "git switch -c feat/921-b")
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_no_unknown_or_proc_files(&state);
+}
+
+#[test]
+fn missing_session_id_post_tool_failure_is_isolated_and_skips_recurrence() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let proj_a = t.path().join("proj_a");
+    let proj_b = t.path().join("proj_b");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    init_git_repo(&proj_a);
+    init_git_repo(&proj_b);
+
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "When cargo test fails with E0433 unresolved crate, pass --locked to cargo.",
+                    "kind": "fix",
+                    "scope": "global",
+                    "observed_at": "2026-12-20"
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+
+    // One real session records 1 recurrence first. Without session_id we must NOT record "unknown"
+    // nor falsely project count + 1 into a "recurred across 2 sessions" guardrail cue.
+    let real_fail = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "real-sess-921",
+        "cwd": proj_a.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "tool_response": { "exit_code": 101, "stderr": "error[E0433]: unresolved crate" }
+    });
+    let real_resp = handle(&state, &settings, &real_fail).unwrap().unwrap();
+    assert!(
+        real_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("pass --locked to cargo")
+    );
+    // Snapshot proc-* files created by the real session; events without session_id must not
+    // create unknown.json/unknown.lock or create/modify any proc-* delivery file.
+    let proc_before = read_proc_files(&state);
+
+    let no_id_fail = |cwd: &Path| {
+        json!({
+            "hook_event_name": "PostToolUseFailure",
+            "cwd": cwd.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test" },
+            "tool_response": { "exit_code": 101, "stderr": "error[E0433]: unresolved crate" }
+        })
+    };
+
+    for (label, cwd) in [
+        ("proj_a first", &proj_a),
+        ("proj_b", &proj_b),
+        ("proj_a second", &proj_a),
+    ] {
+        let resp = handle(&state, &settings, &no_id_fail(cwd))
+            .unwrap()
+            .expect(label);
+        let ctx = resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx.contains("pass --locked to cargo"),
+            "{label}: expected fix memory without suppression, got: {ctx}"
+        );
+        assert!(
+            !ctx.contains("Guardrail:"),
+            "{label}: must not project missing session_id into false guardrail cue, got: {ctx}"
+        );
+        assert!(
+            !state.join("memory-hook/unknown.json").exists(),
+            "{label}: must not create unknown.json"
+        );
+        assert!(
+            !state.join("memory-hook/unknown.lock").exists(),
+            "{label}: must not create unknown.lock"
+        );
+        assert_eq!(
+            read_proc_files(&state),
+            proc_before,
+            "{label}: must not create or modify shared process delivery files"
+        );
+    }
+
+    let conn = crate::app::open(&db, false).unwrap();
+    let unknown_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM memory_recurrences WHERE session_id = 'unknown'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        unknown_rows, 0,
+        "must never record RecurrenceHit for unknown"
+    );
+    let total_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM memory_recurrences", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total_rows, 1, "only real-sess-921 recurrence should exist");
+}

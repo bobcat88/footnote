@@ -282,6 +282,10 @@ pub(crate) struct SessionMeta {
     /// The desktop window's connection (#258): the only kind that may call `footnote/read`. Set by the handshake alone,
     /// and the agents' `footnote mcp` proxy never asks for it, so an agent's session cannot reach those reads.
     pub(crate) window: bool,
+    /// Local Footnote CLI/hook (or window) daemon connection (#912): may call internal daemon RPCs
+    /// (`footnote_find`, `footnote_memory_recall`, `footnote_skills_suggest`). Set by the handshake alone;
+    /// `footnote mcp` proxies leave it `false`.
+    pub(crate) internal: bool,
 }
 
 fn clean_meta_value(value: Option<&str>) -> Option<String> {
@@ -326,6 +330,14 @@ fn trusted_root(raw: &Path) -> Option<PathBuf> {
 }
 
 impl SessionMeta {
+    /// Session metadata for a local CLI or hook daemon caller (#912).
+    pub(crate) fn internal_daemon() -> Self {
+        Self {
+            internal: true,
+            ..Default::default()
+        }
+    }
+
     /// One root or no allowlist at all: `Some(&[])` would call every record stale.
     #[must_use]
     fn evidence_allowlist(&self) -> Option<&[PathBuf]> {
@@ -379,6 +391,7 @@ pub(crate) fn local_session_meta() -> SessionMeta {
         #[cfg(feature = "memory")]
         handoff_thread: crate::session_context::Binding::conversation_id_from_env(),
         window: false,
+        internal: false,
     }
 }
 
@@ -557,6 +570,7 @@ fn server_handshake_meta<R: BufRead, W: Write>(
         .filter(|v| !v.is_null())
         .and_then(|v| serde_json::from_value::<crate::session_context::Binding>(v.clone()).ok())
         .and_then(crate::session_context::Binding::validate);
+    let role = auth["role"].as_str();
     let meta = SessionMeta {
         project: auth["project"]
             .as_str()
@@ -581,7 +595,8 @@ fn server_handshake_meta<R: BufRead, W: Write>(
                 !s.is_empty() && s.chars().count() <= 256 && !s.chars().any(char::is_control)
             })
             .map(str::to_owned),
-        window: auth["role"] == "window",
+        window: role == Some("window"),
+        internal: matches!(role, Some("internal" | "window")),
     };
     emit(
         out,
@@ -592,6 +607,7 @@ fn server_handshake_meta<R: BufRead, W: Write>(
 
 /// Client side: answer the daemon's hello, then insist that the daemon proves it
 /// holds the token before anything is forwarded to it.
+#[cfg(test)]
 pub fn client_handshake<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
@@ -651,6 +667,8 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
     }
     if meta.window {
         auth["role"] = json!("window");
+    } else if meta.internal {
+        auth["role"] = json!("internal");
     }
     let mut envelope = json!({"footnote": {"auth": auth}});
     let too_big = |e: &Value| {
@@ -1403,7 +1421,7 @@ fn skill_edit(args: &Value, session_meta: &SessionMeta) -> Result<Value> {
 /// emit its specific error for rejected estimated-cost fields.
 fn unlisted_known_args(name: &str) -> Option<&'static [&'static str]> {
     match name {
-        "footnote_find" => Some(&["limit", "query"]),
+        "footnote_find" => Some(&["allow_live_fetch", "limit", "query"]),
         "footnote_memory_recall" => Some(&[
             "anchors",
             "infer_tags",
@@ -1546,6 +1564,13 @@ fn dispatch(
     if !is_known_tool(name) {
         bail!("unknown tool: {name}");
     }
+    if matches!(
+        name,
+        "footnote_find" | "footnote_memory_recall" | "footnote_skills_suggest"
+    ) && !session_meta.internal
+    {
+        bail!("`{name}` is an internal RPC and is not available to agent MCP sessions");
+    }
     let session_project = session_meta.project.as_deref();
     let db = shared.db.as_path();
     known_args(name, args)?;
@@ -1559,7 +1584,7 @@ fn dispatch(
     }
     // Resident daemon fast-path for `footnote find` (#209); each product enforces its own switch inside `find_local`.
     if name == "footnote_find" {
-        return find_tool(args);
+        return find_tool(args, session_meta);
     }
     let blocked_product = match product_of_named(name) {
         Some(product) => (!switched_on(product)).then_some(product),
@@ -1859,7 +1884,7 @@ fn pack_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Valu
 }
 
 /// Resident daemon search handler for `footnote find` (#209): keeps warm models and caches loaded across queries.
-fn find_tool(args: &Value) -> Result<Value> {
+fn find_tool(args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     let query = match args.get("query") {
         Some(Value::String(s)) if s.len() <= MAX_QUERY => s.as_str(),
         Some(Value::String(_)) => bail!("`query` must be at most {MAX_QUERY} bytes"),
@@ -1878,7 +1903,13 @@ fn find_tool(args: &Value) -> Result<Value> {
             n as usize
         }
     };
-    crate::find::find_local(query, limit)
+    let requested_live_fetch = match args.get("allow_live_fetch") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => bail!("`allow_live_fetch` must be a boolean"),
+    };
+    let allow_live_fetch = session_meta.internal && requested_live_fetch;
+    crate::find::find_local(query, limit, allow_live_fetch)
 }
 
 /// Canonical roots of the hook-recorded projects (`<state>/projects/*.json`). The long-lived server keeps them
@@ -3142,7 +3173,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let c = read_db(db)?;
     let mut tags = tags_arg(args)?;
     if tags.is_empty() && args["infer_tags"] == true {
-        tags = crate::memory::prompt_tags(&c, &query)?;
+        tags = crate::memory::prompt_tags(&c, &query, Some(&project))?;
     }
     let mut v = crate::memory::recall_with_options(
         &c,

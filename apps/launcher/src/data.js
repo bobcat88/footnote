@@ -729,6 +729,14 @@ export function installUpdate() {
   return inApp ? invokeTauri("install_update") : Promise.resolve({ up_to_date: true });
 }
 
+export function getUpdateError() {
+  return inApp ? invokeTauri("get_update_error") : Promise.resolve(null);
+}
+
+export function dismissUpdateError() {
+  return inApp ? invokeTauri("dismiss_update_error") : Promise.resolve();
+}
+
 /** Stop any running Footnote daemon/embedding worker and restart the launcher cleanly (#677). */
 export function restartApp() {
   return inApp ? invokeTauri("restart_app") : Promise.resolve({ restarted: true });

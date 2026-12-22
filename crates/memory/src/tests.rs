@@ -3599,7 +3599,7 @@ fn remember_dedup_cache_keeps_newest_matching_write_first() {
         ]),
     );
     let replaced = seeded[2];
-    let report = super::remember(
+    let report = super::remember_in_context(
         &mut c,
         &serde_json::json!([
             {"text":"A local dashboard needs a blue header", "kind":"fact", "scope":"alpha", "observed_at":"2026-11-30"},
@@ -3608,6 +3608,8 @@ fn remember_dedup_cache_keeps_newest_matching_write_first() {
         ]),
         &[],
         "mcp",
+        Some("alpha"),
+        None,
     )
     .unwrap();
     let stored = report["stored"].as_array().unwrap();
@@ -3916,7 +3918,11 @@ fn guarded_tag_silences_until_later_session_and_stays_hidden_from_prompt_tags() 
     super::record_recurrence(&mut c, id, "s2", "failed_command").unwrap();
 
     super::retag(&mut c, id, &["guarded".into()], &[], false).unwrap();
-    assert!(super::prompt_tags(&c, "guarded").unwrap().is_empty());
+    assert!(
+        super::prompt_tags(&c, "guarded", Some("alpha"))
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         super::candidates(&c, Some("alpha"), &["rust".into()])
             .unwrap()
@@ -3975,7 +3981,7 @@ fn prompt_tags_ignores_locked_meta_tag() {
     );
     super::retag(&mut c, res[0], &["locked".into()], &[], false).unwrap();
     assert!(
-        super::prompt_tags(&c, "database is locked")
+        super::prompt_tags(&c, "database is locked", Some("alpha"))
             .unwrap()
             .is_empty()
     );
@@ -4147,7 +4153,7 @@ fn live_memory_guard_gives_one_message_for_every_write_on_a_retired_memory() {
         super::supersede_memory(&mut c, retired, "Replacement for issue 479.", None, &[])
             .unwrap_err(),
         super::archive_memory(&mut c, retired).unwrap_err(),
-        mcp_supersede(&mut c, "global", "fact", retired).unwrap_err(),
+        mcp_supersede(&mut c, None, "global", "fact", retired).unwrap_err(),
     ];
     for err in &errors {
         assert_eq!(err.to_string(), expected);
@@ -4161,7 +4167,7 @@ fn live_memory_guard_gives_one_message_for_every_write_on_a_retired_memory() {
         super::supersede_memory(&mut c, personal, "Replacement for issue 479.", None, &[])
             .unwrap_err(),
         super::archive_memory(&mut c, personal).unwrap_err(),
-        mcp_supersede(&mut c, "personal", "fact", personal).unwrap_err(),
+        mcp_supersede(&mut c, None, "personal", "fact", personal).unwrap_err(),
     ];
     for err in &errors {
         assert_eq!(err.to_string(), hidden);
@@ -4171,11 +4177,12 @@ fn live_memory_guard_gives_one_message_for_every_write_on_a_retired_memory() {
 
 fn mcp_supersede(
     c: &mut rusqlite::Connection,
+    routing_project: Option<&str>,
     scope: &str,
     kind: &str,
     old: i64,
 ) -> anyhow::Result<serde_json::Value> {
-    super::remember(
+    super::remember_in_context(
         c,
         &serde_json::json!([{
             "text": "Replacement text for issue 472.",
@@ -4186,6 +4193,8 @@ fn mcp_supersede(
         }]),
         &[],
         "mcp",
+        routing_project,
+        None,
     )
 }
 
@@ -4199,15 +4208,21 @@ fn mcp_supersedes_refuses_a_target_in_another_scope() {
             {"text": "Beta fact for issue 472.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-01"}
         ]),
     );
-    for old in &ids {
-        let err = mcp_supersede(&mut c, "alpha", "fact", *old).expect_err("cross-scope supersedes");
-        assert!(err.to_string().contains("cannot supersede"), "{err}");
-        assert_eq!(status_by_chunk(&c, *old), "indexed");
-    }
+    let err = mcp_supersede(&mut c, Some("alpha"), "alpha", "fact", ids[0])
+        .expect_err("cross-scope global supersedes");
+    assert!(err.to_string().contains("cannot supersede"), "{err}");
+    assert_eq!(status_by_chunk(&c, ids[0]), "indexed");
+
+    let err = mcp_supersede(&mut c, Some("alpha"), "alpha", "fact", ids[1])
+        .expect_err("cross-project supersedes");
+    assert!(err.to_string().contains("no agent memory"), "{err}");
+    assert!(!err.to_string().contains("beta"), "{err}");
+    assert_eq!(status_by_chunk(&c, ids[1]), "indexed");
+
     // A global memory may supersede a global one, and a project memory a memory of the same project.
-    let report = mcp_supersede(&mut c, "global", "fact", ids[0]).unwrap();
+    let report = mcp_supersede(&mut c, Some("alpha"), "global", "fact", ids[0]).unwrap();
     assert_eq!(status_by_chunk(&c, ids[0]), "superseded", "{report}");
-    mcp_supersede(&mut c, "beta", "fact", ids[1]).unwrap();
+    mcp_supersede(&mut c, Some("beta"), "beta", "fact", ids[1]).unwrap();
     assert_eq!(status_by_chunk(&c, ids[1]), "superseded");
 }
 
@@ -4221,7 +4236,7 @@ fn mcp_supersedes_of_a_binding_memory_waits_for_review() {
             "kind": "fact", "scope": "alpha", "observed_at": "2026-12-01", "tags": ["binding"]
         }]),
     );
-    let report = mcp_supersede(&mut c, "alpha", "fact", ids[0]).unwrap();
+    let report = mcp_supersede(&mut c, Some("alpha"), "alpha", "fact", ids[0]).unwrap();
     assert_eq!(report["stored"][0]["pending_review"], true, "{report}");
     assert_eq!(status_by_chunk(&c, ids[0]), "indexed");
 }
@@ -5456,4 +5471,95 @@ fn remember_utc_plus_post_midnight_handoff_retires_older_handoff_without_prematu
         }]),
     );
     assert_eq!(status_by_chunk(&c, utc_plus_handoff), "indexed");
+}
+
+#[test]
+fn mcp_supersedes_refuses_cross_project_without_leaking_target_scope() {
+    let (_dir, mut c) = test_db();
+    let beta_id = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Beta secret fact for issue 914.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-01"}
+        ]),
+    )[0];
+
+    for (routing_project, claimed_scope) in [
+        (Some("alpha"), "alpha"),
+        (Some("alpha"), "beta"),
+        (None, "beta"),
+    ] {
+        let err = super::remember_in_context(
+            &mut c,
+            &serde_json::json!([{
+                "text": "Attempted cross-project replacement for issue 914.",
+                "kind": "fact",
+                "scope": claimed_scope,
+                "observed_at": "2026-12-05",
+                "supersedes": beta_id
+            }]),
+            &[],
+            "mcp",
+            routing_project,
+            None,
+        )
+        .expect_err("cross-project supersedes must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("beta"),
+            "error must not leak target scope `beta` (routing={routing_project:?}, scope={claimed_scope}): {msg}"
+        );
+        assert!(
+            !msg.contains("Save with scope"),
+            "error must not coach resending target scope: {msg}"
+        );
+        assert_eq!(
+            status_by_chunk(&c, beta_id),
+            "indexed",
+            "target row must stay indexed"
+        );
+    }
+}
+
+#[test]
+fn prompt_tags_is_scoped_to_current_project() {
+    let (_dir, mut c) = test_db();
+    save_test(
+        &mut c,
+        serde_json::json!([
+            {
+                "text": "Alpha note about alphaonly.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-12-01",
+                "tags": ["alphaonly"]
+            },
+            {
+                "text": "Beta secret note about betaonly.",
+                "kind": "fact",
+                "scope": "beta",
+                "observed_at": "2026-12-01",
+                "tags": ["betaonly"]
+            },
+            {
+                "text": "Global note about globalonly.",
+                "kind": "fact",
+                "scope": "global",
+                "observed_at": "2026-12-01",
+                "tags": ["globalonly"]
+            }
+        ]),
+    );
+    let prompt = "alphaonly betaonly globalonly";
+    assert_eq!(
+        super::prompt_tags(&c, prompt, Some("alpha")).unwrap(),
+        vec!["alphaonly".to_string(), "globalonly".to_string()]
+    );
+    assert_eq!(
+        super::prompt_tags(&c, prompt, None).unwrap(),
+        vec!["globalonly".to_string()]
+    );
+    assert_eq!(
+        super::prompt_tags(&c, prompt, Some("")).unwrap(),
+        vec!["globalonly".to_string()]
+    );
 }

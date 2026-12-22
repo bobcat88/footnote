@@ -2,6 +2,9 @@
 """Unit tests for scripts/post_merge_cleanup.py (no network, no git)."""
 
 import unittest
+import io
+import sys
+from contextlib import redirect_stdout
 from unittest import mock
 
 from pathlib import Path
@@ -69,6 +72,52 @@ class MergedCheckTests(unittest.TestCase):
         self.assertTrue(mr_merged(gl, "johanproust/footnote", "feat/x"))
         gl.paginate.return_value = []
         self.assertFalse(mr_merged(gl, "johanproust/footnote", "feat/x"))
+
+
+class RemoteDeletionTests(unittest.TestCase):
+    def run_cleanup(self, push_result, recheck_result=None):
+        calls = []
+
+        def fake_git(cwd, *args):
+            calls.append(args)
+            if args[:2] == ("rev-parse", "--verify"):
+                return 1, ""
+            if args[:2] == ("ls-remote", "--heads"):
+                return (0, "abc refs/heads/feat/x") if calls.count(args) == 1 else recheck_result
+            if args[:2] == ("push", "origin"):
+                return push_result
+            return 0, ""
+
+        output = io.StringIO()
+        with (mock.patch("post_merge_cleanup.git", side_effect=fake_git),
+              mock.patch("post_merge_cleanup.find_worktree", return_value=None),
+              mock.patch("post_merge_cleanup.merged_mr_shas", return_value=["abc"]),
+              mock.patch("post_merge_cleanup.is_commit_merged", return_value=True),
+              mock.patch("post_merge_cleanup.detect_project", return_value="example/repo"),
+              mock.patch.object(sys, "argv", ["cleanup", "feat/x", "--apply"]),
+              redirect_stdout(output)):
+            from post_merge_cleanup import main
+            result = main()
+        return result, output.getvalue(), calls
+
+    def test_already_deleted_race_succeeds(self):
+        result, output, calls = self.run_cleanup((1, "remote ref does not exist"), (0, ""))
+        self.assertEqual(result, 0)
+        self.assertIn("already deleted", output)
+        self.assertEqual(calls.count(("ls-remote", "--heads", "origin", "--", "feat/x")), 2)
+
+    def test_auth_failure_still_fails(self):
+        result, output, calls = self.run_cleanup((1, "authentication failed"))
+        self.assertEqual(result, 1)
+        self.assertIn("FAILED authentication failed", output)
+        self.assertEqual(calls.count(("ls-remote", "--heads", "origin", "--", "feat/x")), 1)
+
+    def test_failed_or_nonempty_recheck_still_fails(self):
+        for recheck in ((1, "network failure"), (0, "abc refs/heads/feat/x")):
+            with self.subTest(recheck=recheck):
+                result, output, _ = self.run_cleanup((1, "remote ref does not exist"), recheck)
+                self.assertEqual(result, 1)
+                self.assertIn("FAILED", output)
 
 
 if __name__ == "__main__":

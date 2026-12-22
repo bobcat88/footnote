@@ -1,7 +1,7 @@
 #[cfg(feature = "library")]
 use super::workspace::{product_enabled, sanitize_doc_site};
 use super::{
-    Event, Settings,
+    Event, Session, Settings,
     budget::{
         MemoryFitPolicy, MemoryLineStyle, TurnAllocator, TurnSection, build_recall_query,
         clean_path_candidate, extract_task_signals, passes_floors, recall_relevance_prob,
@@ -888,7 +888,11 @@ fn handle_pre_tool_edit(
     else {
         return Ok(lean_out);
     };
-    let mut st = load_session(&path);
+    let mut st = if e.has_session_id {
+        load_session(&path)
+    } else {
+        Session::default()
+    };
     let ceiling = s.host_turn_budget();
     let intent = TurnIntent::from_tool_event(e, &st);
     if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
@@ -1077,8 +1081,12 @@ fn handle_pre_tool_edit(
     }
 
     // Open SharedDeliverySync only when there is at least one candidate to arbitrate (#592).
-    crate::state::ensure_private_dir(&dir)?;
-    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    if e.has_session_id || s.activity {
+        crate::state::ensure_private_dir(&dir)?;
+    }
+    let sync = e
+        .has_session_id
+        .then(|| SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false));
     memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
     indirect_memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
     doc_hints.retain(|site| !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)));
@@ -1159,31 +1167,35 @@ fn handle_pre_tool_edit(
         };
     #[cfg(not(feature = "library"))]
     let doc_hint_sites: Vec<String> = Vec::new();
-    let allocated = sync.allocate_and_commit(
-        &dir,
-        &path,
-        &mut st,
-        &db,
-        &intent,
-        ceiling,
-        ceiling,
-        alloc,
-        &doc_hint_sites,
-        false,
-        |st, allocated| {
-            let mut delivered: Vec<String> = impact_lines
-                .iter()
-                .filter(|(line, _)| allocated.text.contains(line.as_str()))
-                .map(|(_, key)| key.clone())
-                .collect();
-            if let Some((line, key)) = &dependents_line
-                && allocated.text.contains(line.as_str())
-            {
-                delivered.push(key.clone());
-            }
-            merge_impact_shown(&mut st.impact_shown, &delivered);
-        },
-    )?;
+    let allocated = if let Some(sync) = sync {
+        sync.allocate_and_commit(
+            &dir,
+            &path,
+            &mut st,
+            &db,
+            &intent,
+            ceiling,
+            ceiling,
+            alloc,
+            &doc_hint_sites,
+            false,
+            |st, allocated| {
+                let mut delivered: Vec<String> = impact_lines
+                    .iter()
+                    .filter(|(line, _)| allocated.text.contains(line.as_str()))
+                    .map(|(_, key)| key.clone())
+                    .collect();
+                if let Some((line, key)) = &dependents_line
+                    && allocated.text.contains(line.as_str())
+                {
+                    delivered.push(key.clone());
+                }
+                merge_impact_shown(&mut st.impact_shown, &delivered);
+            },
+        )?
+    } else {
+        alloc.allocate_with_budget_excluding(ceiling, &[], false, false)
+    };
     if allocated.text.is_empty() {
         note_recall_outcome(
             s,
@@ -1235,8 +1247,14 @@ fn handle_pre_tool_issue_create(
     let dir = state.join("memory-hook");
     let session_id = safe_session_id(&e.session);
     let path = session_path(&dir, &e.session);
-    crate::state::ensure_private_dir(&dir)?;
-    let mut st = load_session(&path);
+    if e.has_session_id || s.activity {
+        crate::state::ensure_private_dir(&dir)?;
+    }
+    let mut st = if e.has_session_id {
+        load_session(&path)
+    } else {
+        Session::default()
+    };
     let ceiling = s.host_turn_budget();
     let intent = TurnIntent::from_tool_event(e, &st);
     if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
@@ -1252,7 +1270,9 @@ fn handle_pre_tool_issue_create(
         );
         return Ok(lean_out);
     }
-    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    let sync = e
+        .has_session_id
+        .then(|| SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false));
     let signals = extract_task_signals(query, &e.cwd);
     let recall_q = build_recall_query(query, &signals);
     let mut hits = recall(s, &db, &project, &recall_q, &signals.anchors, 12)?;
@@ -1311,19 +1331,23 @@ fn handle_pre_tool_issue_create(
             fit,
         );
     }
-    let allocated = sync.allocate_and_commit(
-        &dir,
-        &path,
-        &mut st,
-        &db,
-        &intent,
-        ceiling,
-        ceiling,
-        alloc,
-        &[],
-        false,
-        |_, _| {},
-    )?;
+    let allocated = if let Some(sync) = sync {
+        sync.allocate_and_commit(
+            &dir,
+            &path,
+            &mut st,
+            &db,
+            &intent,
+            ceiling,
+            ceiling,
+            alloc,
+            &[],
+            false,
+            |_, _| {},
+        )?
+    } else {
+        alloc.allocate_with_budget_excluding(ceiling, &[], false, false)
+    };
     if allocated.memories.is_empty() {
         note_recall_outcome(
             s,
