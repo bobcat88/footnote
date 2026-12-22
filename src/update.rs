@@ -523,6 +523,26 @@ fn download_with_fallback(
     }
 }
 
+fn read_signature_floor(floor_file: &Path) -> Result<u64> {
+    footnote_core::no_links(floor_file)
+        .context("the update signature floor file path is unsafe; refusing update")?;
+    let raw = match std::fs::read_to_string(floor_file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(e).context("cannot read the update signature floor file; refusing update");
+        }
+    };
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()),
+        "the update signature floor file is corrupt; refusing update"
+    );
+    trimmed
+        .parse::<u64>()
+        .context("the update signature floor file is corrupt; refusing update")
+}
+
 fn download_attempt(
     state: &Path,
     release_api_url: &str,
@@ -590,16 +610,19 @@ fn download_attempt(
     .context("the installer's signature is not valid; nothing was downloaded")
     .map_err(AttemptError::Fatal)?;
     let floor_file = state.join("update-signature-floor");
-    if let Some(ts) = early.timestamp {
-        let floor = std::fs::read_to_string(&floor_file)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        if ts < floor {
+    let floor = read_signature_floor(&floor_file).map_err(AttemptError::Fatal)?;
+    match early.timestamp {
+        Some(ts) if ts < floor => {
             return Err(AttemptError::Fatal(anyhow::anyhow!(
                 "the release signature is older than one already accepted; refusing a rollback"
             )));
         }
+        None if floor > 0 => {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "the release signature lacks a timestamp (v1) after a signature floor was established; refusing a rollback"
+            )));
+        }
+        _ => {}
     }
     let dir = state.join("updates");
     crate::state::ensure_private_dir(&dir).map_err(AttemptError::Fatal)?;
@@ -1191,5 +1214,192 @@ mod tests {
             "mirror must not be called after invalid signature: {:?}",
             untouched_mirror.hits()
         );
+    }
+
+    fn signed_v2(pkcs8: &[u8], bytes: &[u8], asset: &str, version: &str, timestamp: u64) -> String {
+        crate::signing::sign_detached_v2(
+            pkcs8,
+            asset,
+            version,
+            timestamp,
+            &footnote_core::hash(bytes),
+        )
+        .unwrap()
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn v2_signature_establishes_floor_and_blocks_older_v2_and_v1_downgrade() {
+        let (pkcs8, public) = keypair();
+        let t = tempfile::tempdir().unwrap();
+        let floor_file = t.path().join("update-signature-floor");
+
+        // 1. With no floor file yet, v1 signature is still accepted.
+        let v1_sig = signed(&pkcs8, GENUINE, NAME, "9.9.9");
+        let v1_server = release(GENUINE, Some(v1_sig.clone()), None);
+        let out = run(&v1_server, t.path(), &public, &[]).unwrap();
+        assert_eq!(out["version"], "9.9.9");
+        assert!(!floor_file.exists());
+
+        // 2. A v2 signature establishes a nonzero floor.
+        let ts_high = now_secs() - 60;
+        assert!(ts_high > 0);
+        let v2_high = signed_v2(&pkcs8, GENUINE, NAME, "9.9.9", ts_high);
+        let v2_high_server = release(GENUINE, Some(v2_high), None);
+        let out = run(&v2_high_server, t.path(), &public, &[]).unwrap();
+        assert_eq!(out["version"], "9.9.9");
+        assert_eq!(
+            std::fs::read_to_string(&floor_file).unwrap(),
+            ts_high.to_string()
+        );
+
+        // 3. A newer v2 signature advances the floor atomically.
+        let ts_newer = ts_high + 10;
+        let v2_newer = signed_v2(&pkcs8, GENUINE, NAME, "9.9.9", ts_newer);
+        let v2_newer_server = release(GENUINE, Some(v2_newer), None);
+        let out = run(&v2_newer_server, t.path(), &public, &[]).unwrap();
+        assert_eq!(out["version"], "9.9.9");
+        assert_eq!(
+            std::fs::read_to_string(&floor_file).unwrap(),
+            ts_newer.to_string()
+        );
+
+        // Clear cached installer so refusal checks prove nothing is fetched or kept.
+        let _ = std::fs::remove_dir_all(t.path().join("updates"));
+
+        // 4. An older v2 signature is refused as Fatal (mirror untouched, /exe not fetched).
+        let v2_old = signed_v2(&pkcs8, GENUINE, NAME, "9.9.9", ts_high);
+        let v2_old_server = release(GENUINE, Some(v2_old), None);
+        let untouched_mirror = Server::start(|_| vec![]);
+        let err = super::download_with_fallback(
+            t.path(),
+            &format!("{}/release", v2_old_server.base),
+            Some(&format!("{}/release", untouched_mirror.base)),
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("older than"), "{err:#}");
+        assert!(!v2_old_server.hits().contains(&"/exe".to_string()));
+        assert!(untouched_mirror.hits().is_empty());
+        assert!(updates_is_clean(t.path()));
+        assert_eq!(
+            std::fs::read_to_string(&floor_file).unwrap(),
+            ts_newer.to_string()
+        );
+
+        // 5. A v1 signature is refused as Fatal once floor > 0 (mirror untouched, /exe not fetched).
+        let v1_downgrade_server = release(GENUINE, Some(v1_sig), None);
+        let err = super::download_with_fallback(
+            t.path(),
+            &format!("{}/release", v1_downgrade_server.base),
+            Some(&format!("{}/release", untouched_mirror.base)),
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("rollback"), "{err:#}");
+        assert!(!v1_downgrade_server.hits().contains(&"/exe".to_string()));
+        assert!(untouched_mirror.hits().is_empty());
+        assert!(updates_is_clean(t.path()));
+        assert_eq!(
+            std::fs::read_to_string(&floor_file).unwrap(),
+            ts_newer.to_string()
+        );
+    }
+
+    #[test]
+    fn corrupt_or_linked_signature_floor_fails_closed_as_fatal() {
+        let (pkcs8, public) = keypair();
+        let ts = now_secs() - 60;
+        let v2_sig = signed_v2(&pkcs8, GENUINE, NAME, "9.9.9", ts);
+        let v1_sig = signed(&pkcs8, GENUINE, NAME, "9.9.9");
+        let bad_contents: [(&str, &[u8]); 6] = [
+            ("non-utf8", &[0xff, 0xfe]),
+            ("empty", b""),
+            ("non-numeric", b"not-a-number\n"),
+            ("negative", b"-1\n"),
+            ("overflow", b"99999999999999999999999999\n"),
+            ("plus-prefix", b"+123\n"),
+        ];
+
+        for (sig_label, sig) in [("v2", &v2_sig), ("v1", &v1_sig)] {
+            for (case, bytes) in bad_contents {
+                let t = tempfile::tempdir().unwrap();
+                let floor_file = t.path().join("update-signature-floor");
+                std::fs::write(&floor_file, bytes).unwrap();
+                let server = release(GENUINE, Some(sig.clone()), None);
+                let untouched_mirror = Server::start(|_| vec![]);
+                let err = super::download_with_fallback(
+                    t.path(),
+                    &format!("{}/release", server.base),
+                    Some(&format!("{}/release", untouched_mirror.base)),
+                    "0.1.0",
+                    &[public.as_str()],
+                    &[],
+                )
+                .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("floor"),
+                    "{sig_label}/{case}: {err:#}"
+                );
+                assert!(
+                    !server.hits().contains(&"/exe".to_string()),
+                    "{sig_label}/{case}: /exe was fetched"
+                );
+                assert!(
+                    untouched_mirror.hits().is_empty(),
+                    "{sig_label}/{case}: mirror must not be called on Fatal"
+                );
+                assert!(updates_is_clean(t.path()), "{sig_label}/{case}");
+            }
+        }
+
+        // Symlinked (or on Windows without Developer Mode, junctioned) floor file fails closed.
+        let t = tempfile::tempdir().unwrap();
+        let floor_file = t.path().join("update-signature-floor");
+        let target = t.path().join("outside-floor");
+        std::fs::write(&target, b"0").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &floor_file).unwrap();
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&target, &floor_file) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                let dir = t.path().join("outside-floor-dir");
+                std::fs::create_dir(&dir).unwrap();
+                let linked = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&floor_file)
+                    .arg(&dir)
+                    .output()
+                    .unwrap();
+                assert!(linked.status.success(), "mklink /J failed: {linked:?}");
+            }
+            Err(e) => panic!("create symlink: {e}"),
+        }
+        let server = release(GENUINE, Some(v2_sig), None);
+        let untouched_mirror = Server::start(|_| vec![]);
+        let err = super::download_with_fallback(
+            t.path(),
+            &format!("{}/release", server.base),
+            Some(&format!("{}/release", untouched_mirror.base)),
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("floor"), "{err:#}");
+        assert!(!server.hits().contains(&"/exe".to_string()));
+        assert!(untouched_mirror.hits().is_empty());
+        assert!(updates_is_clean(t.path()));
     }
 }

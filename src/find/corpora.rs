@@ -7,6 +7,12 @@ pub(super) const LIST: &str = "corpora.json";
 pub(super) const SEARCHED: &str = "corpora-searched.json";
 /// Held while `corpora.json` is read, changed and written back.
 pub(super) const LOCK: &str = ".corpora.json.lock";
+const SEARCHED_LOCK: &str = ".corpora-searched.json.lock";
+
+fn read_searched_strict(state: &Path) -> Result<std::collections::BTreeMap<String, u64>> {
+    footnote_core::no_links(&state.join(SEARCHED))?;
+    read_strict(state, SEARCHED)
+}
 
 pub(super) fn searched_map(state: &Path) -> std::collections::BTreeMap<String, u64> {
     std::fs::read(state.join(SEARCHED))
@@ -34,10 +40,12 @@ pub(super) fn record_searched(state: &Path, dbs: &[&PathBuf]) {
         return;
     }
     // Best effort: a search never fails over its bookkeeping. Under a lock, so concurrent searches keep each other's hits (#623).
-    let Ok(_lock) = lock_file(&state.join(".corpora-searched.json.lock")) else {
+    let Ok(_lock) = lock_file(&state.join(SEARCHED_LOCK)) else {
         return;
     };
-    let mut map = searched_map(state);
+    let Ok(mut map) = read_searched_strict(state) else {
+        return;
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -149,11 +157,12 @@ pub(super) const SHOWN: usize = 200;
 /// (`Some(false)`) or cannot be judged now (`None`: it stays and is counted as `unchecked`). Judging can be slow (an
 /// unreachable share), so the removal is applied under the lock to the list as it is then; `came_back` keeps a removed
 /// path that reappeared meanwhile. A list that cannot be read is an error, never "nothing to prune".
-pub(super) fn prune_where(
+pub(super) fn prune_where<T>(
     state: &Path,
     dry_run: bool,
     mut decide: impl FnMut(&Path) -> Option<bool>,
-    came_back: impl Fn(&Path) -> bool,
+    prepare: impl FnOnce() -> Result<T>,
+    came_back: impl Fn(&Path, &T) -> bool,
 ) -> Result<Value> {
     let list: Vec<PathBuf> = read_strict(state, LIST)?;
     let mut removed = Vec::new();
@@ -166,12 +175,17 @@ pub(super) fn prune_where(
         }
     }
     if !dry_run && !removed.is_empty() {
-        removed = update_list(state, |now| {
-            let gone: Vec<PathBuf> = removed.into_iter().filter(|p| !came_back(p)).collect();
-            let before = now.len();
-            now.retain(|p| !gone.iter().any(|g| same_path(g, p)));
-            (now.len() != before, gone)
-        })?;
+        crate::state::ensure_private_dir(state)?;
+        let _list_lock = lock_file(&state.join(LOCK))?;
+        let mut now: Vec<PathBuf> = read_strict(state, LIST)?;
+        // Any additional lock is acquired after the list lock and held through the write.
+        let fresh = prepare()?;
+        removed.retain(|p| !came_back(p, &fresh));
+        let before = now.len();
+        now.retain(|p| !removed.iter().any(|g| same_path(g, p)));
+        if now.len() != before {
+            write(state, &now)?;
+        }
     }
     let count = removed.len();
     removed.truncate(SHOWN);
@@ -189,12 +203,17 @@ pub(super) fn prune_where(
 /// Remove never-searched corpora from `corpora.json` without deleting database files on disk. A search log that cannot be
 /// read would make every corpus look never searched, so it is an error.
 pub fn corpora_prune(state: &Path, dry_run: bool) -> Result<Value> {
-    let searched: std::collections::BTreeMap<String, u64> = read_strict(state, SEARCHED)?;
+    let searched = read_searched_strict(state)?;
     prune_where(
         state,
         dry_run,
         |p| Some(!searched.contains_key(&searched_key(p))),
-        |_| false,
+        || {
+            let lock = lock_file(&state.join(SEARCHED_LOCK))?;
+            let fresh = read_searched_strict(state)?;
+            Ok((lock, fresh))
+        },
+        |p, (_, fresh)| fresh.contains_key(&searched_key(p)),
     )
 }
 
@@ -207,7 +226,8 @@ pub fn corpora_prune_missing(state: &Path, dry_run: bool) -> Result<Value> {
         state,
         dry_run,
         |p| probe.of(p).map(|on_disk| !on_disk),
-        |p| matches!(p.try_exists(), Ok(true)),
+        || Ok(()),
+        |p, ()| matches!(p.try_exists(), Ok(true)),
     )
 }
 

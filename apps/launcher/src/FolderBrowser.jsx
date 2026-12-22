@@ -3,10 +3,30 @@ import { Box, ChevronRight, Database, Folder, FolderGit2, HardDrive, House, Pack
 import { browseFolders, mb } from "./data.js";
 import { Scroll, Tip, clip } from "./ui.jsx";
 
+export function createPickerSession() {
+  let generation = 0;
+  return {
+    reset() { generation += 1; },
+    async run(pick, close, error, done) {
+      const current = generation;
+      try {
+        await pick();
+        if (current === generation) close();
+      } catch (e) {
+        if (current === generation) error(e);
+      } finally {
+        if (current === generation) done();
+      }
+    },
+  };
+}
+
 /** The browser dialog. Without `gguf` or `extensions`, the folder you are in is the pick; otherwise the selected file is. */
 export default function FolderBrowser({ title, opener, label, openerLabel, openerTip, openerVariant = "btn", openerClass = "", disabled, gguf, extensions, note, action, acting, pick, listFolders = browseFolders }) {
   const dialog = useRef(null);
   const browseGen = useRef(0);
+  const session = useRef(null);
+  if (!session.current) session.current = createPickerSession();
   const id = `picker-title${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const [isOpen, setIsOpen] = useState(false);
   const [at, setAt] = useState(null); // the listing shown: { path, parent, drives, folders, files, git }
@@ -27,6 +47,7 @@ export default function FolderBrowser({ title, opener, label, openerLabel, opene
     );
   };
   const open = () => {
+    session.current.reset();
     const gen = ++browseGen.current;
     setIsOpen(true);
     listFolders(null, browseOpts).then(
@@ -38,19 +59,15 @@ export default function FolderBrowser({ title, opener, label, openerLabel, opene
       (e) => { if (gen === browseGen.current) setError(String(e)); },
     );
   };
-  const close = () => dialog.current?.close();
+  const close = () => {
+    session.current.reset();
+    dialog.current?.close();
+  };
   const target = pickingFile ? chosen : at?.path;
   const run = async () => {
     if (!target) return;
     setBusy(true);
-    try {
-      await pick(target);
-      close();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
+    await session.current.run(() => pick(target), close, (e) => setError(String(e)), () => setBusy(false));
   };
   useLayoutEffect(() => {
     const d = dialog.current;
@@ -60,10 +77,12 @@ export default function FolderBrowser({ title, opener, label, openerLabel, opene
     const d = dialog.current;
     const onClose = () => {
       browseGen.current += 1;
+      session.current.reset();
       setIsOpen(false);
       setAt(null);
       setChosen(null);
       setError(null);
+      setBusy(false);
     };
     d?.addEventListener("close", onClose);
     return () => d?.removeEventListener("close", onClose);
@@ -126,6 +145,7 @@ export default function FolderBrowser({ title, opener, label, openerLabel, opene
               ))}
             </nav>
             {note && <p className="dimmed small picker-note">{note}</p>}
+            {busy && <p className="dimmed small picker-note" role="status">Closing this window won't stop the current operation.</p>}
             {error && <p className="warn small" role="alert">{error}</p>}
             <Scroll compact className="picker-list">
               {!at ? <span className="skel" /> : at.folders.length + files.length === 0 ? (

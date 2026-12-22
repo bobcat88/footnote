@@ -32,7 +32,7 @@ fn main() {
     );
 
     #[cfg(all(
-        feature = "bundled-sqlcipher",
+        any(feature = "sqlcipher", feature = "bundled-sqlcipher"),
         not(feature = "bundled-sqlcipher-custom")
     ))]
     compile_error!(
@@ -76,7 +76,6 @@ fn main() {
 
     if cfg!(feature = "bundled-sqlcipher-custom") {
         cfg.flag("-DSQLITE_HAS_CODEC")
-            .flag("-DSQLITE_TEMP_STORE=2")
             .flag("-DSQLITE_EXTRA_INIT=sqlcipher_extra_init")
             .flag("-DSQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown")
             .flag("-DHAVE_STDINT_H=1")
@@ -85,6 +84,8 @@ fn main() {
 
     if android_target() {
         cfg.flag("-DSQLITE_TEMP_STORE=3");
+    } else if cfg!(feature = "bundled-sqlcipher-custom") {
+        cfg.flag("-DSQLITE_TEMP_STORE=2");
     }
 
     if cfg!(feature = "with-asan") {
