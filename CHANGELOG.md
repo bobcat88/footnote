@@ -5,6 +5,25 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.34.3 - 2026-12-22
+
+### Project & Session Isolation
+
+- **Strict project scoping for code lookups and joined recall:** `footnote_code`, CLI `code` / `code-impact`, and joined recall (`footnote_recall(all=true)`) now filter memories and code graphs strictly to the caller's project instead of showing symbols or project-scoped memories from other repositories (#855, #913, !665).
+- **Scoped memory supersession, tag inference, and internal RPC gating:** MCP memory supersession now verifies project ownership without revealing foreign project names, prompt tag inference stays scoped to the current project and globals, and internal CLI/hook daemon RPCs (`footnote_find`, `footnote_memory_recall`, `footnote_skills_suggest`) are now blocked for external MCP agent sessions while keeping local CLI, hook, and launcher callers working (#914, #912, !666).
+- **Isolated tool hooks when no session ID is present:** Tool hooks invoked without a `session_id` no longer share a single `unknown.json` state file or cross-session delivery and recurrence tracking across unrelated projects (#921, !666).
+
+### Privacy, Secrets & Encrypted Personal Store
+
+- **Catch secrets across large whitespace gaps:** `footnote run` now tracks streaming secret candidates across arbitrary whitespace runs exceeding 256 bytes so split credentials are never spooled to disk (#857, !665).
+- **Safer personal encrypted store setup:** Personal store creation checks fresh empty directory age before cleanup, avoids deleting a concurrent winner's store on `AlreadyExists`, and applies owner-only directory permissions on creation and restore (#918, !665).
+- **Accurate privacy, outbound egress, and mirror disclosures:** `SECURITY.md`, privacy docs, and CLI help now document default-on `memory.clean_merge`, Codex CLI LLM usage, the full outbound network surface, and automatic GitHub mirror fallback, and fix the `README.md` security section link (#891, #892, !665).
+
+### Desktop Launcher Updates & Maintainer Tooling
+
+- **Visible upgrade failure reporting on Windows:** In-app Windows upgrades now capture the silent installer's exit code and display a clear, dismissible error banner on relaunch if an upgrade fails (#920, !666).
+- **Complete backlog ranking and race-safe branch cleanup:** Backlog ranking now paginates all open issues without truncating at 300, and post-merge branch cleanup tolerates GitLab's async remote-branch deletion race (#902, #933, !666).
+
 ## 0.34.2 - 2026-12-22
 
 ### Security & Reliability Hardening

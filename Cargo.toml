@@ -11,7 +11,7 @@ wildcard_imports = "warn"
 fn_params_excessive_bools = "warn"
 
 [workspace.package]
-version = "0.34.2"
+version = "0.34.3"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://gitlab.com/johanproust/footnote"
