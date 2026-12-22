@@ -90,9 +90,8 @@ pub fn read_hash_sidecar(path: &Path) -> Option<String> {
     is_valid_sha256(&hex).then_some(hex)
 }
 
-/// Atomically write `sha256` (with a trailing newline) to `hash_sidecar_path(path)` through a private `.part` file.
+/// Atomically write `sha256` (with a trailing newline) to `hash_sidecar_path(path)` through a unique private sibling temp file.
 pub fn write_hash_sidecar(path: &Path, sha256: &str) -> Result<()> {
-    use std::io::Write as _;
     ensure!(
         is_valid_sha256(sha256),
         "SHA-256 sidecar value for {} is not 64 hex digits",
@@ -100,22 +99,8 @@ pub fn write_hash_sidecar(path: &Path, sha256: &str) -> Result<()> {
     );
     let sidecar = hash_sidecar_path(path);
     crate::no_links(&sidecar)?;
-    let mut tmp = sidecar.as_os_str().to_owned();
-    tmp.push(".part");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let res = (|| -> Result<()> {
-        let mut f = crate::state::create_private_file_new(&tmp)?;
-        f.write_all(format!("{sha256}\n").as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, &sidecar)
-            .with_context(|| format!("could not record {}", sidecar.display()))
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    crate::state::write_atomic_private(&sidecar, format!("{sha256}\n").as_bytes())
+        .with_context(|| format!("could not record {}", sidecar.display()))
 }
 
 /// Remove `path`'s `.sha256` sidecar and any half-written `.part` copy of it (best effort).
@@ -670,6 +655,47 @@ mod tests {
         fs::remove_file(&sidecar).unwrap();
         fs::create_dir(&sidecar).unwrap();
         assert_eq!(read_hash_sidecar(&lib), None);
+    }
+
+    #[test]
+    fn write_hash_sidecar_concurrent_writers_do_not_collide() {
+        let tmp = tempdir().unwrap();
+        let lib = tmp.path().join("demo.dll");
+        fs::write(&lib, b"bytes").unwrap();
+        let digests: Vec<String> = (0..8)
+            .map(|i| crate::hash(format!("payload-{i}").as_bytes()))
+            .collect();
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = digests
+                .iter()
+                .map(|digest| {
+                    let lib = &lib;
+                    s.spawn(move || {
+                        for _ in 0..25 {
+                            write_hash_sidecar(lib, digest).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        let final_sha =
+            read_hash_sidecar(&lib).expect("sidecar must be readable after concurrent writes");
+        assert!(
+            digests.contains(&final_sha),
+            "unexpected digest {final_sha}"
+        );
+
+        let mut names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["demo.dll", "demo.dll.sha256"]);
     }
 
     #[test]

@@ -21,10 +21,11 @@ pub use async_embed::{
     cancel_for_chunks, drain_async_embed_queue, drain_async_embed_queue_with_models,
     enqueue_async_embeds, ensure_async_embed_queue, has_pending_async_embeds,
     pending_embedding_chunks, persisted_async_hints, reclaim_stale_inflight,
+    reconcile_missing_async_embeds,
 };
 use async_embed::{
-    cancel_for_chunks_in_tx, enqueue_error_to_json, enqueue_report_to_json, next_batch_id,
-    resolve_model_identities,
+    cancel_for_chunks_in_tx, enqueue_async_embeds_in_tx, enqueue_error_to_json,
+    enqueue_report_to_json, next_batch_id, resolve_model_identities,
 };
 
 #[cfg(test)]
@@ -555,9 +556,11 @@ pub fn remember_in_context(
 /// Like `remember_in_context`, selecting synchronous (`AsyncEmbedMode::Sync`, the default) or
 /// opt-in durable async embedding queue (`AsyncEmbedMode::OptInAsync`, #735).
 ///
-/// The save transaction commits before any async queue work runs, and `lexical::sync` runs
-/// immediately after commit in both modes. Queue or embedding failures never fail or roll back
-/// the committed save.
+/// In `AsyncEmbedMode::OptInAsync`, model identities are resolved before opening the write
+/// transaction (no disk I/O under the SQLite write lock), and enqueue runs inside the save
+/// transaction via a `SAVEPOINT` so healthy enqueues commit atomically with the memory row while
+/// queue errors roll back only the savepoint and leave the committed save durable.
+/// `lexical::sync` runs immediately after commit in both modes.
 pub fn remember_with_embed_mode(
     c: &mut Connection,
     items: &Value,
@@ -577,7 +580,9 @@ pub fn remember_with_embed_mode(
             && !matches!(p.as_str(), "global" | "user" | "personal")
             && !p.starts_with("repo:")
     });
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let resolved_models = (mode == AsyncEmbedMode::OptInAsync && !models.is_empty())
+        .then(|| resolve_model_identities(models));
+    let mut tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure_write_tables(&tx)?;
     let mut batch = SaveBatch::new(&tx, origin, handoff_context);
     // Each item is checked against the rows the items before it wrote, as if they were saved one by one.
@@ -585,8 +590,50 @@ pub fn remember_with_embed_mode(
         let item = parse_remember_item(&tx, m, origin, routing_project.as_deref())?;
         batch.save(&tx, item)?;
     }
+    let pre_enqueued = if mode == AsyncEmbedMode::OptInAsync
+        && !models.is_empty()
+        && !batch.active_saved.is_empty()
+    {
+        match resolved_models {
+            Some(Ok(model_ids)) => {
+                let chunk_ids: Vec<i64> =
+                    batch.active_saved.iter().map(|(_, cid, _)| *cid).collect();
+                let batch_id = next_batch_id(batch.saved_now);
+                let sp = tx.savepoint()?;
+                let res = enqueue_async_embeds_in_tx(
+                    &sp,
+                    &chunk_ids,
+                    &model_ids,
+                    &batch_id,
+                    &batch.exclude_ids,
+                    AsyncEmbedConfig::default(),
+                    batch.saved_now,
+                );
+                match res {
+                    Ok(enq) => {
+                        sp.commit()?;
+                        Some(Ok(enq))
+                    }
+                    Err(err) => {
+                        drop(sp);
+                        Some(Err(err))
+                    }
+                }
+            }
+            Some(Err(err)) => Some(Err(err)),
+            None => None,
+        }
+    } else {
+        None
+    };
     tx.commit()?;
-    Ok(post_commit_enrich_with_mode(c, batch, models, mode))
+    Ok(post_commit_enrich_with_mode(
+        c,
+        batch,
+        models,
+        mode,
+        pre_enqueued,
+    ))
 }
 
 /// Refuse a corpus database: agent memory goes in its own database.
@@ -979,19 +1026,19 @@ pub(crate) fn post_commit_enrich(
     batch: SaveBatch<'_>,
     models: &[PathBuf],
 ) -> Value {
-    post_commit_enrich_with_mode(c, batch, models, AsyncEmbedMode::Sync)
+    post_commit_enrich_with_mode(c, batch, models, AsyncEmbedMode::Sync, None)
 }
 
 /// Like [`post_commit_enrich`], choosing synchronous embedding (`AsyncEmbedMode::Sync`, default)
-/// or opt-in async queueing (`AsyncEmbedMode::OptInAsync`, #735).
+/// or reporting an opt-in async queue result computed atomically inside the save transaction (#735, #820).
 pub(crate) fn post_commit_enrich_with_mode(
     c: &mut Connection,
     batch: SaveBatch<'_>,
     models: &[PathBuf],
     mode: AsyncEmbedMode,
+    pre_enqueued: Option<Result<AsyncEmbedEnqueueReport>>,
 ) -> Value {
     let SaveBatch {
-        saved_now,
         mut stored,
         duplicates,
         routed,
@@ -1043,21 +1090,8 @@ pub(crate) fn post_commit_enrich_with_mode(
                 embeddings_report = Some(emb);
             }
             AsyncEmbedMode::OptInAsync => {
-                let chunk_ids: Vec<i64> = active_saved.iter().map(|(_, cid, _)| *cid).collect();
-                if !chunk_ids.is_empty() {
-                    let emb = resolve_model_identities(models)
-                        .and_then(|model_ids| {
-                            let batch_id = next_batch_id(saved_now);
-                            enqueue_async_embeds(
-                                c,
-                                &chunk_ids,
-                                &model_ids,
-                                &batch_id,
-                                &exclude_ids,
-                                AsyncEmbedConfig::default(),
-                                saved_now,
-                            )
-                        })
+                if let Some(enq_res) = pre_enqueued {
+                    let emb = enq_res
                         .map(|enq| enqueue_report_to_json(&enq))
                         .unwrap_or_else(|e| enqueue_error_to_json(&e));
                     embeddings_report = Some(emb);
@@ -1101,6 +1135,15 @@ pub(super) fn record_fix_recurrences(
     stored: &[Value],
     fix_sessions: &HashMap<i64, Option<&str>>,
 ) {
+    let _ = record_fix_recurrences_checked(c, stored, fix_sessions);
+}
+
+/// Like [`record_fix_recurrences`], propagating write errors so async drain retries instead of dropping recurrences.
+pub(super) fn record_fix_recurrences_checked(
+    c: &mut Connection,
+    stored: &[Value],
+    fix_sessions: &HashMap<i64, Option<&str>>,
+) -> Result<()> {
     let mut keys: Vec<(i64, String)> = Vec::new();
     for item in stored {
         if item["kind"] != "fix" {
@@ -1136,7 +1179,7 @@ pub(super) fn record_fix_recurrences(
             signal: "possible_supersedes",
         })
         .collect();
-    let _ = crate::recurrence::record_recurrences(c, &hits);
+    crate::recurrence::record_recurrences(c, &hits)
 }
 
 /// Idempotently backfill `memory_anchors` from active (non-forgotten, non-superseded) memory texts (#512).

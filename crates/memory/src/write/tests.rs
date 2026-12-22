@@ -1855,4 +1855,359 @@ mod async_embed_tests {
         .unwrap();
         assert!(!has_pending_async_embeds(&c).unwrap());
     }
+
+    #[test]
+    fn opt_in_async_enqueues_atomically_with_save_tx() {
+        let (dir, mut c) = test_db();
+        let db_path = dir.path().join("memory.db");
+        let (model_dir, model_sha) = write_dummy_model(dir.path(), "atomic820");
+
+        let saved = remember_with_embed_mode(
+            &mut c,
+            &json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "Atomic save and enqueue token onyx820tx.",
+                "observed_at": "2026-12-22"
+            }]),
+            std::slice::from_ref(&model_dir),
+            "cli",
+            None,
+            None,
+            AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let cid = saved["stored"][0]["id"].as_i64().unwrap();
+        assert_eq!(saved["embeddings"]["mode"], "async");
+        assert_eq!(saved["embeddings"]["status"], "pending");
+        assert_eq!(saved["embeddings"]["enqueued_jobs"], 1);
+
+        // Fresh reader sees both the indexed memory and its pending queue row immediately.
+        let reader = Connection::open(&db_path).unwrap();
+        assert_eq!(status_of(&reader, cid), "indexed");
+        assert_eq!(
+            pending_embedding_chunks(&reader, &model_sha).unwrap(),
+            vec![cid]
+        );
+        drop(reader);
+
+        // Outer-tx rollback after savepoint commit rolls back both memory and queue rows.
+        let mut tx = c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let rb_payload = json!({
+            "kind": "fact",
+            "scope": "alpha",
+            "text": "Rolled back together token jasper820rb.",
+            "observed_at": "2026-12-22"
+        });
+        let item = parse_remember_item(&tx, &rb_payload, "cli", None).unwrap();
+        let mut batch = SaveBatch::new(&tx, "cli", None);
+        batch.save(&tx, item).unwrap();
+        let rb_cid = batch.active_saved[0].1;
+        let sp = tx.savepoint().unwrap();
+        enqueue_async_embeds_in_tx(
+            &sp,
+            &[rb_cid],
+            std::slice::from_ref(&model_sha),
+            "rb-batch",
+            &batch.exclude_ids,
+            AsyncEmbedConfig::default(),
+            batch.saved_now,
+        )
+        .unwrap();
+        sp.commit().unwrap();
+        tx.rollback().unwrap();
+
+        let chunk_exists: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunks WHERE id = ?1)",
+                [rb_cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let queue_exists: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM async_embed_queue WHERE chunk_id = ?1)",
+                [rb_cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!chunk_exists);
+        assert!(!queue_exists);
+    }
+
+    #[test]
+    fn reconcile_missing_async_embeds_recovers_failed_enqueue() {
+        let (dir, mut c) = test_db();
+        let (model_dir, model_sha) = write_dummy_model(dir.path(), "reconcile820");
+        let existing_fix = save_one(
+            &mut c,
+            "Prior daemon timeout fix for reconciliation opal820.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("seed-sess"),
+        );
+        seed_chunk_vector(&c, &model_sha, existing_fix, &unit_with_cosine(1.0));
+
+        // Force initial enqueue failure via trigger, leaving the memory durably indexed.
+        ensure_async_embed_queue(&c).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fail_reconcile_queue_insert
+             BEFORE INSERT ON async_embed_queue
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated transient queue failure');
+             END;",
+        )
+        .unwrap();
+        let saved = remember_with_embed_mode(
+            &mut c,
+            &json!([{
+                "kind": "fix",
+                "scope": "alpha",
+                "text": "Recovered daemon timeout fix after failed enqueue opal820.",
+                "observed_at": "2026-12-22",
+                "session": "rec-sess-820"
+            }]),
+            std::slice::from_ref(&model_dir),
+            "cli",
+            None,
+            None,
+            AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let recovered_fix = saved["stored"][0]["id"].as_i64().unwrap();
+        assert_eq!(saved["embeddings"]["status"], "enqueue_failed");
+        assert_eq!(status_of(&c, recovered_fix), "indexed");
+        assert!(pending_embedding_chunks(&c, &model_sha).unwrap().is_empty());
+
+        // Drop trigger and reconcile explicitly; second call is idempotent.
+        c.execute_batch("DROP TRIGGER fail_reconcile_queue_insert;")
+            .unwrap();
+        assert_eq!(
+            reconcile_missing_async_embeds(
+                &mut c,
+                std::slice::from_ref(&model_sha),
+                AsyncEmbedConfig::default(),
+                500,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            reconcile_missing_async_embeds(
+                &mut c,
+                std::slice::from_ref(&model_sha),
+                AsyncEmbedConfig::default(),
+                501,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            pending_embedding_chunks(&c, &model_sha).unwrap(),
+            vec![recovered_fix]
+        );
+
+        // Drain recovers vector, possible_supersedes hints, and memory_recurrences.
+        let drain =
+            drain_async_embed_queue(&mut c, AsyncEmbedConfig::default(), 502, |conn, id, mid| {
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(drain.completed, 1);
+        assert!(drain.hints_by_chunk.contains_key(&recovered_fix));
+        let hints = persisted_async_hints(&c, recovered_fix).unwrap().unwrap();
+        assert!(hints.iter().any(|h| h["id"].as_i64() == Some(existing_fix)));
+        let recs = recurrence_rows(&c);
+        assert!(recs.contains(&(
+            source_of(&c, existing_fix),
+            "rec-sess-820".to_string(),
+            "possible_supersedes".to_string()
+        )));
+
+        // drain_async_embed_queue_with_models also triggers reconciliation before claiming.
+        let extra = save_one(
+            &mut c,
+            "Unqueued memory discovered by drain_with_models beryl820.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        assert!(pending_embedding_chunks(&c, &model_sha).unwrap().is_empty());
+        let with_models = drain_async_embed_queue_with_models(
+            &mut c,
+            std::slice::from_ref(&model_dir),
+            AsyncEmbedConfig::default(),
+            600,
+        )
+        .unwrap();
+        assert_eq!(with_models.claimed, 1);
+        assert_eq!(
+            pending_embedding_chunks(&c, &model_sha).unwrap(),
+            vec![extra]
+        );
+    }
+
+    #[test]
+    fn drain_retries_when_enrichment_fails_before_completed() {
+        let (_dir, mut c) = test_db();
+        let model = "m1".to_string();
+        let cfg = AsyncEmbedConfig {
+            max_attempts: 3,
+            base_backoff_secs: 2,
+            max_backoff_secs: 60,
+            ..AsyncEmbedConfig::default()
+        };
+        let existing_fix = save_one(
+            &mut c,
+            "Original cache invalidation fix topaz820.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("seed-820"),
+        );
+        seed_chunk_vector(&c, &model, existing_fix, &unit_with_cosine(1.0));
+
+        // Sub-case A: failure while updating hints_json keeps job non-completed and retries.
+        let fix_a = save_one(
+            &mut c,
+            "Follow-up cache invalidation fix topaz820a.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("retry-hints-820"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_a],
+            std::slice::from_ref(&model),
+            "enrich-a",
+            &HashSet::from([fix_a]),
+            cfg,
+            1000,
+        )
+        .unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fail_hints_update
+             BEFORE UPDATE OF hints_json ON async_embed_queue
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated hints update failure');
+             END;",
+        )
+        .unwrap();
+        let d1 = drain_async_embed_queue(&mut c, cfg, 1000, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d1.completed, 0);
+        assert_eq!(d1.retried, 1);
+        let (st1, err1): (String, Option<String>) = c
+            .query_row(
+                "SELECT status, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_a],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st1, "pending");
+        assert!(
+            err1.as_deref()
+                .unwrap_or("")
+                .contains("simulated hints update failure")
+        );
+        assert!(persisted_async_hints(&c, fix_a).unwrap().is_none());
+
+        c.execute_batch("DROP TRIGGER fail_hints_update;").unwrap();
+        let d2 = drain_async_embed_queue(&mut c, cfg, 1002, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d2.completed, 1);
+        let hints_a = persisted_async_hints(&c, fix_a).unwrap().unwrap();
+        assert!(
+            hints_a
+                .iter()
+                .any(|h| h["id"].as_i64() == Some(existing_fix))
+        );
+        assert!(recurrence_rows(&c).contains(&(
+            source_of(&c, existing_fix),
+            "retry-hints-820".to_string(),
+            "possible_supersedes".to_string()
+        )));
+
+        // Sub-case B: failure while inserting memory_recurrences keeps job non-completed and retries.
+        let fix_b = save_one(
+            &mut c,
+            "Second cache invalidation fix topaz820b.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("retry-rec-820"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_b],
+            std::slice::from_ref(&model),
+            "enrich-b",
+            &HashSet::from([fix_b]),
+            cfg,
+            2000,
+        )
+        .unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fail_recurrence_insert
+             BEFORE INSERT ON memory_recurrences
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated recurrence failure');
+             END;",
+        )
+        .unwrap();
+        let d3 = drain_async_embed_queue(&mut c, cfg, 2000, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d3.completed, 0);
+        assert_eq!(d3.retried, 1);
+        let (st3, err3): (String, Option<String>) = c
+            .query_row(
+                "SELECT status, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_b],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st3, "pending");
+        assert!(
+            err3.as_deref()
+                .unwrap_or("")
+                .contains("simulated recurrence failure")
+        );
+
+        c.execute_batch("DROP TRIGGER fail_recurrence_insert;")
+            .unwrap();
+        let d4 = drain_async_embed_queue(&mut c, cfg, 2002, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d4.completed, 1);
+        // Matches both `existing_fix` and `fix_a` (same unit vector in scope "alpha").
+        assert_eq!(d4.recurrences_recorded, 2);
+        let hints_b = persisted_async_hints(&c, fix_b).unwrap().unwrap();
+        assert!(
+            hints_b
+                .iter()
+                .any(|h| h["id"].as_i64() == Some(existing_fix))
+        );
+        assert!(recurrence_rows(&c).contains(&(
+            source_of(&c, existing_fix),
+            "retry-rec-820".to_string(),
+            "possible_supersedes".to_string()
+        )));
+    }
 }

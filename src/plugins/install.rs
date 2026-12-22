@@ -599,34 +599,38 @@ fn install_from_source(
         .iter()
         .filter_map(|(_, dest, staged, _)| staged.clone().map(|s| (s, dest.clone())))
         .collect();
-    place_all(&swaps).map_err(AttemptError::Fatal)?;
-    let mut placed = Vec::with_capacity(prepared.len());
-    for (name, dest, _, fetched) in prepared {
-        record_hash(&dest, &fetched.sha256).map_err(AttemptError::Fatal)?;
-        placed.push((name, dest, fetched));
-    }
-    let mut placed = placed.into_iter();
-    let (_, _, main) = placed
-        .next()
-        .context("a plugin has at least one file")
-        .map_err(AttemptError::Fatal)?;
-    let companions = placed
-        .map(|(name, dest, f)| receipt_file(name, &dest, f.sha256))
-        .collect::<Result<Vec<_>>>()
-        .map_err(AttemptError::Fatal)?;
-    let cached = main.cached && checked.len() == 1;
-    let done = Installed {
-        path: to.clone(),
-        sha256: main.sha256,
-        cached,
-        signature_key_id: Some(main.checked.key_id),
-        source: files.assets[0].file.clone(),
-        manifest_verified,
-        files: companions,
-    };
-    remove_strays(state, spec);
-    record_install(state, spec, &done).map_err(AttemptError::Fatal)?;
-    Ok(done)
+    let hash_files: Vec<(PathBuf, String)> = prepared
+        .iter()
+        .map(|(_, dest, _, fetched)| (dest.clone(), fetched.sha256.clone()))
+        .collect();
+    let checked_len = checked.len();
+    let source_url = files.assets[0].file.clone();
+    commit_install(
+        state,
+        spec,
+        &swaps,
+        &hash_files,
+        || {
+            let mut placed = prepared.into_iter();
+            let (_, _, _, main) = placed.next().context("a plugin has at least one file")?;
+            let companions = placed
+                .map(|(name, dest, _, f)| receipt_file(name, &dest, f.sha256))
+                .collect::<Result<Vec<_>>>()?;
+            let cached = main.cached && checked_len == 1;
+            Ok(Installed {
+                path: to.clone(),
+                sha256: main.sha256,
+                cached,
+                signature_key_id: Some(main.checked.key_id),
+                source: source_url,
+                manifest_verified,
+                files: companions,
+            })
+        },
+        record_hash,
+        record_install,
+    )
+    .map_err(AttemptError::Fatal)
 }
 
 /// Refuse to swap a multi-file plugin that is already placed while a Footnote daemon or worker may hold its files: half of
@@ -645,60 +649,188 @@ fn ensure_idle_for_swap(state: &Path, spec: &PluginSpec) -> Result<()> {
     Ok(())
 }
 
-/// Rename each staged file onto its destination, in order. The file each one replaces is kept aside until all are placed; when
-/// one fails, every file already placed goes back and every staged copy is removed, so the plugin is never half swapped.
-pub(super) fn place_all(files: &[(PathBuf, PathBuf)]) -> Result<()> {
-    // (destination, where the file it replaced was moved)
-    let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::with_capacity(files.len());
-    let placed = (|| -> Result<()> {
-        for (staged, dest) in files {
-            footnote_core::no_links(dest)?;
-            let mut backup = dest.as_os_str().to_owned();
-            backup.push(".bak");
-            let backup = PathBuf::from(backup);
-            let had = std::fs::symlink_metadata(dest).is_ok();
-            if had {
-                let _ = std::fs::remove_file(&backup);
-                std::fs::rename(dest, &backup).with_context(|| {
+/// Active swap transaction holding `.bak` backups until commit or rollback.
+pub(super) struct PlacedSwap {
+    /// `(destination, backup)` in placement order; `backup` is `Some` when an existing file was moved aside.
+    done: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl PlacedSwap {
+    /// Rename each staged file onto its destination, keeping `.bak` backups alive until `commit` or `rollback`.
+    /// When placing any file fails, already-placed files are rolled back (surfacing any rollback error)
+    /// and all staged copies are removed.
+    pub(super) fn place(files: &[(PathBuf, PathBuf)]) -> Result<Self> {
+        let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(files.len());
+        let placed = (|| -> Result<()> {
+            for (staged, dest) in files {
+                footnote_core::no_links(dest)?;
+                let mut backup = dest.as_os_str().to_owned();
+                backup.push(".bak");
+                let backup = PathBuf::from(backup);
+                let had = match std::fs::symlink_metadata(dest) {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("could not inspect {}", dest.display()));
+                    }
+                };
+                if had {
+                    let _ = std::fs::remove_file(&backup);
+                    std::fs::rename(dest, &backup).with_context(|| {
+                        format!(
+                            "could not replace {} (stop any process using it and try again)",
+                            dest.display()
+                        )
+                    })?;
+                }
+                done.push((dest.clone(), had.then_some(backup)));
+                std::fs::rename(staged, dest).with_context(|| {
                     format!(
-                        "could not replace {} (stop any process using it and try again)",
+                        "could not place {} (stop any process using it and try again)",
                         dest.display()
                     )
                 })?;
             }
-            done.push((dest, had.then_some(backup)));
-            std::fs::rename(staged, dest).with_context(|| {
-                format!(
-                    "could not place {} (stop any process using it and try again)",
-                    dest.display()
-                )
-            })?;
+            Ok(())
+        })();
+        match placed {
+            Ok(()) => Ok(Self { done }),
+            Err(err) => {
+                let rb = Self { done }.rollback();
+                for (staged, _) in files {
+                    let _ = std::fs::remove_file(staged);
+                }
+                match rb {
+                    Ok(()) => Err(err),
+                    Err(rb_err) => Err(anyhow::anyhow!("{err:#}; {rb_err:#}")),
+                }
+            }
+        }
+    }
+
+    /// Remove all `.bak` backups after the install transaction has succeeded (best effort).
+    pub(super) fn commit(self) {
+        for (_, backup) in self.done {
+            if let Some(b) = backup {
+                let _ = std::fs::remove_file(b);
+            }
+        }
+    }
+
+    /// Restore every placed destination from `.bak` (or remove newly placed files), reporting any failures.
+    pub(super) fn rollback(self) -> Result<()> {
+        let mut failures = Vec::new();
+        for (dest, backup) in self.done.into_iter().rev() {
+            if let Some(b) = backup {
+                if let Err(e) = std::fs::rename(&b, &dest) {
+                    failures.push(format!(
+                        "restore {} from {}: {e}",
+                        dest.display(),
+                        b.display()
+                    ));
+                }
+            } else if let Err(e) = std::fs::remove_file(&dest)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                failures.push(format!("remove {}: {e}", dest.display()));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("rollback failed: {}", failures.join("; "));
         }
         Ok(())
-    })();
-    match placed {
-        Ok(()) => {
-            for (_, backup) in done {
-                if let Some(b) = backup {
-                    let _ = std::fs::remove_file(b);
-                }
-            }
-            Ok(())
+    }
+}
+
+/// Rename each staged file onto its destination, in order. The file each one replaces is kept aside until all are placed; when
+/// one fails, every file already placed goes back and every staged copy is removed, so the plugin is never half swapped.
+#[cfg(test)]
+pub(super) fn place_all(files: &[(PathBuf, PathBuf)]) -> Result<()> {
+    PlacedSwap::place(files)?.commit();
+    Ok(())
+}
+
+/// Snapshot an existing regular `.sha256` sidecar beside `dest` before a swap overwrites it.
+fn snapshot_sidecar(dest: &Path) -> Result<Option<Vec<u8>>> {
+    let sidecar = footnote_core::plugin_verify::hash_sidecar_path(dest);
+    footnote_core::no_links(&sidecar)?;
+    match std::fs::symlink_metadata(&sidecar) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", sidecar.display())),
+        Ok(meta) if meta.is_file() => std::fs::read(&sidecar)
+            .with_context(|| format!("read {}", sidecar.display()))
+            .map(Some),
+        Ok(_) => Ok(None),
+    }
+}
+
+/// Restore one `.sha256` sidecar to its pre-swap state (`Some(bytes)` rewritten atomically, `None` removed).
+fn restore_sidecar(dest: &Path, saved: Option<&[u8]>) -> Result<()> {
+    let sidecar = footnote_core::plugin_verify::hash_sidecar_path(dest);
+    match saved {
+        Some(bytes) => footnote_core::state::write_atomic_private(&sidecar, bytes)
+            .with_context(|| format!("restore {}", sidecar.display())),
+        None => match std::fs::remove_file(&sidecar) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("remove {}", sidecar.display())),
+        },
+    }
+}
+
+/// Run the transactional swap -> sidecars -> receipt -> commit -> remove-strays sequence.
+///
+/// On any failure after `PlacedSwap::place`, restores every touched `.sha256` sidecar and rolls back
+/// all swapped binaries, attaching any rollback error to the returned error.
+pub(super) fn commit_install(
+    state: &Path,
+    spec: &PluginSpec,
+    swaps: &[(PathBuf, PathBuf)],
+    files: &[(PathBuf, String)],
+    build_done: impl FnOnce() -> Result<Installed>,
+    write_hash: impl Fn(&Path, &str) -> Result<()>,
+    write_receipt: impl FnOnce(&Path, &PluginSpec, &Installed) -> Result<()>,
+) -> Result<Installed> {
+    let snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = files
+        .iter()
+        .map(|(dest, _)| Ok((dest.clone(), snapshot_sidecar(dest)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let swap = PlacedSwap::place(swaps)?;
+    let mut touched: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let res = (|| -> Result<Installed> {
+        for ((dest, sha256), (_, saved)) in files.iter().zip(&snapshots) {
+            write_hash(dest, sha256)?;
+            touched.push((dest.clone(), saved.clone()));
         }
-        Err(e) => {
-            for (dest, backup) in done.into_iter().rev() {
-                if let Some(b) = backup {
-                    let _ = std::fs::remove_file(dest);
-                    // lint-ignore: let-underscore-write - best-effort rollback on failed swap; original error is returned
-                    let _ = std::fs::rename(b, dest);
-                } else {
-                    let _ = std::fs::remove_file(dest);
+        let done = build_done()?;
+        write_receipt(state, spec, &done)?;
+        Ok(done)
+    })();
+    match res {
+        Ok(done) => {
+            swap.commit();
+            remove_strays(state, spec);
+            Ok(done)
+        }
+        Err(err) => {
+            let mut rollback_errors = Vec::new();
+            for (dest, saved) in touched.into_iter().rev() {
+                if let Err(rb_err) = restore_sidecar(&dest, saved.as_deref()) {
+                    rollback_errors.push(format!("{rb_err:#}"));
                 }
             }
-            for (staged, _) in files {
-                let _ = std::fs::remove_file(staged);
+            if let Err(rb_err) = swap.rollback() {
+                rollback_errors.push(format!("{rb_err:#}"));
             }
-            Err(e)
+            if rollback_errors.is_empty() {
+                Err(err)
+            } else {
+                Err(anyhow::anyhow!(
+                    "{err:#}; rollback failed: {}",
+                    rollback_errors.join("; ")
+                ))
+            }
         }
     }
 }
@@ -876,25 +1008,34 @@ pub(crate) fn install_file(
         .iter()
         .map(|(_, part, dest)| (part.clone(), dest.clone()))
         .collect();
-    place_all(&swaps)?;
-    for (f, _, dest) in &staged {
-        record_hash(dest, &f.sha256)?;
-    }
-    let mut local = local.into_iter();
-    let main = local.next().context("a plugin has at least one file")?;
-    let files = local
-        .map(|f| receipt_file(f.name, &spec.file_path(state, f.name), f.sha256))
-        .collect::<Result<Vec<_>>>()?;
-    let done = Installed {
-        path: to,
-        sha256: main.sha256,
-        cached: false,
-        signature_key_id: main.key_id,
-        source: format!("file:{}", std::path::absolute(from)?.display()),
-        manifest_verified: false,
-        files,
-    };
-    remove_strays(state, spec);
-    record_install(state, spec, &done)?;
-    Ok(done)
+    let hash_files: Vec<(PathBuf, String)> = staged
+        .iter()
+        .map(|(f, _, dest)| (dest.clone(), f.sha256.clone()))
+        .collect();
+    drop(staged);
+    let source = format!("file:{}", std::path::absolute(from)?.display());
+    commit_install(
+        state,
+        spec,
+        &swaps,
+        &hash_files,
+        || {
+            let mut local = local.into_iter();
+            let main = local.next().context("a plugin has at least one file")?;
+            let files = local
+                .map(|f| receipt_file(f.name, &spec.file_path(state, f.name), f.sha256))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Installed {
+                path: to,
+                sha256: main.sha256,
+                cached: false,
+                signature_key_id: main.key_id,
+                source,
+                manifest_verified: false,
+                files,
+            })
+        },
+        record_hash,
+        record_install,
+    )
 }

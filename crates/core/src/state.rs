@@ -277,34 +277,38 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
         #[cfg(windows)]
         create_private_dir_win(ancestor)?;
         #[cfg(not(windows))]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            match std::fs::DirBuilder::new().mode(0o700).create(ancestor) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = std::fs::symlink_metadata(ancestor).with_context(|| {
-                        format!("inspect state directory {}", ancestor.display())
-                    })?;
-                    if crate::is_link_meta(&meta) {
-                        bail!(
-                            "symlinks/reparse points are not allowed: {}",
-                            ancestor.display()
-                        );
-                    }
-                    if !meta.file_type().is_dir() {
-                        return Err(e).with_context(|| {
-                            format!("create state directory {}", ancestor.display())
-                        });
-                    }
-                }
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("create state directory {}", ancestor.display()));
-                }
-            }
-        }
+        create_private_dir_unix(ancestor)?;
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn create_private_dir_unix(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)
+                .with_context(|| format!("inspect state directory {}", dir.display()))?;
+            if crate::is_link_meta(&meta) {
+                bail!("symlinks/reparse points are not allowed: {}", dir.display());
+            }
+            if !meta.file_type().is_dir() {
+                return Err(e).with_context(|| format!("create state directory {}", dir.display()));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                    .open(dir)
+                    .with_context(|| format!("open {}", dir.display()))?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("restrict permissions on {}", dir.display()))?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("create state directory {}", dir.display())),
+    }
 }
 
 /// Make a file readable and writable by the current user only (0600; on Windows an access list with no inherited entries),
@@ -330,7 +334,7 @@ pub fn make_file_private(path: &Path) -> Result<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .with_context(|| format!("open {}", path.display()))?;
         let handle_meta = file
@@ -610,7 +614,7 @@ fn open_handle_no_follow(
     path: &Path,
     expect_dir: Option<bool>,
     access: u32,
-) -> Result<OwnedHandle> {
+) -> Result<(OwnedHandle, bool)> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -664,7 +668,7 @@ fn open_handle_no_follow(
     if expect_dir == Some(false) && is_handle_dir {
         bail!("expected regular file: {}", path.display());
     }
-    Ok(owned)
+    Ok((owned, is_handle_dir))
 }
 
 #[cfg(windows)]
@@ -721,7 +725,7 @@ pub(crate) fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
     const ACCESS_ALLOWED_ACE_TYPE: u32 = 0;
     const ACCESS_DENIED_ACE_TYPE: u32 = 1;
 
-    let handle = open_handle_no_follow(dir, None, READ_CONTROL)?;
+    let (handle, is_dir) = open_handle_no_follow(dir, None, READ_CONTROL)?;
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd_raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: `handle.0` is an open file/directory handle and `dacl`/`sd_raw` are valid out-pointers;
@@ -780,7 +784,6 @@ pub(crate) fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
     if size_info.AceCount == 0 {
         return Ok(true);
     }
-    let is_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
     let owner_sid = current_user_sid_string()?;
     for idx in 0..size_info.AceCount {
         let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -850,7 +853,7 @@ fn restrict_to_current_user(path: &Path, is_dir: bool) -> Result<()> {
     };
     use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 
-    let handle = open_handle_no_follow(path, Some(is_dir), READ_CONTROL | WRITE_DAC)?;
+    let (handle, _) = open_handle_no_follow(path, Some(is_dir), READ_CONTROL | WRITE_DAC)?;
     let sd = private_security_descriptor(is_dir)?;
     let mut present = 0;
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -1375,6 +1378,42 @@ mod tests {
         fix_private_dir(&flat).unwrap();
         assert!(!dir_needs_acl_restriction(&flat).unwrap());
     }
+
+    #[test]
+    fn open_handle_no_follow_reports_kind_and_rejects_reparse_point() {
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = t.path().join("file.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let (_dir_handle, is_dir) = open_handle_no_follow(&dir, None, READ_CONTROL).unwrap();
+        assert!(is_dir);
+        let (_file_handle, is_file_dir) = open_handle_no_follow(&file, None, READ_CONTROL).unwrap();
+        assert!(!is_file_dir);
+
+        assert!(open_handle_no_follow(&dir, Some(false), READ_CONTROL).is_err());
+        assert!(open_handle_no_follow(&file, Some(true), READ_CONTROL).is_err());
+
+        let link = t.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+        let err = match open_handle_no_follow(&link, None, READ_CONTROL) {
+            Ok(_) => panic!("expected junction to be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "unexpected error: {err:#}"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1387,6 +1426,51 @@ mod unix_tests {
         super::fix_private_dir(t.path()).unwrap();
         let mode = std::fs::metadata(t.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn create_private_dir_unix_tightens_existing_loose_dir_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let loose = t.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::create_private_dir_unix(&loose).unwrap();
+        let mode = std::fs::metadata(&loose).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&loose, &link).unwrap();
+        assert!(super::create_private_dir_unix(&link).is_err());
+
+        let file = t.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(super::create_private_dir_unix(&file).is_err());
+    }
+
+    #[test]
+    fn make_file_private_tightens_regular_file_and_rejects_links_and_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("secret.key");
+        std::fs::write(&file, b"secret").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::make_file_private(&file).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let link = t.path().join("link.key");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(super::make_file_private(&link).is_err());
+
+        let fifo = t.path().join("pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        assert!(super::make_file_private(&fifo).is_err());
     }
 }
 
