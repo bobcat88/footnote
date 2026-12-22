@@ -5,6 +5,32 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.35.1 - 2026-12-22
+
+[Visual gains report](docs/releases/v0.35.1.html) (Waves 17–25, 9 MRs, 47 issues closed).
+
+### Performance & Architecture
+
+- **Coalesced plaintext lexical writes behind a WAL tail overlay:** Plaintext `remember()` calls now skip per-write `DirLock` acquisition and 15 MB Tantivy segment commits when fewer than `FOOTNOTE_LEXICAL_TAIL_MAX` (default `64`; `0` for legacy always-sync) chunks trail the index, serving immediate multi-connection visibility from a SQLite tail overlay tokenized with the exact analyzer and flushed on threshold or daemon idle. Encrypted SQLCipher databases stay untouched on their in-memory index (#982, !693).
+- **Flat `f32` embedding pipeline and GGUF runtime ABI v2:** Embeddings now flow end to end as flat `f32` vectors (50% less vector RAM and FFI bandwidth, zero per-row `Vec<f64>` round-trip copies) while keeping `f64` mean pooling and L2 normalization, preserving `RECIPE` compatibility with `36/36` exact `i8` parity and `0.999999999999999` minimum cosine vs. `0.35.0` (#963, !692).
+- **`opt-level = 3` and SIMD vector search:** Promoted 10 hot compute crates to `opt-level = 3` within a `+1.93 MiB` stripped binary budget (`<= +2.0 MiB` cap) and added runtime-dispatched AVX2/AVX-VNNI/AVX-512 VNNI/POPCNT kernels and batch row scorers—reaching `12.8×` faster 384d and `7.1×` faster 768d dot-product micro-benchmarks (`50k` vectors), `1.52×` faster `100k` 768d RaBitQ scans, and up to `-25.8%` `find` p95 (#961, !688; #962, !689).
+- **Cached GGUF verification and buffer reuse:** `llama::verify_runtime_for` now caches verified runtime stamps (keeping live policy and symlink checks on every call), ONNX/GGUF/rebuild paths reuse scratch buffers and model identity, `embed_cache::put_batch` batches old-size lookups, and shadow staging uses insert-first writes and partial top-`k` ranking (#950, !693).
+- **Indexed memory recall, writes, and Tantivy reuse:** Switched prompt tags, session spread, anchored lookups, relations (`301 -> <=3` queries), provenance (`2× -> 1×` SHA-256), and memory writes to indexed seeks and batched queries; reused cached Tantivy readers with in-place reloads and halved small-append writer threads (`6 -> 3`) while pinning encrypted RAM indexes out of the disk LRU (#951, #969, #970, #974, !688; #976, #977, !689).
+- **Faster hooks, warm daemon, code sync, and Launcher:** Hooks persist 15 s daemon stall backoff across processes, scan tool output for secrets `1×` instead of `4×`, and read cached `code.db` stats on `SessionStart`; the daemon caches tokens, reuses a persistent Launcher pipe, pools read-only plaintext SQLite handles, parks its reaper on a condvar, and backs off Windows pipes `2–32 ms`; incremental code sync skips reading/hashing unchanged files and fuses AST walks; `crates/code` split monolithic refactor modules (`-160` net LOC) (#953, #957, !689; #945, !690; #966, !691; #906, #924, !692).
+- **Cold-cache RaBitQ warming:** Adaptive search over `scan_limit` now warms RaBitQ on cold caches so zero-keyword-overlap semantic matches are recalled consistently (#814, !690).
+
+### Security, Reliability & Windows
+
+- **Explicit approval for newly resolved doc hosts:** `footnote docs auto --yes` now approves only hosts previously presented to the user and holds newly resolved third-party hosts in `pending_hosts` until reviewed (#929, !693).
+- **Fail-closed audit log and hardened parsers:** `Audit::open` verifies chain integrity and MAC key presence before touching torn tails and refuses symlinks; bounded HTML sink, PDF precheck/FFI scans, C includes, COBOL BFS, diff hunks, `super::super` Rust moves, `robots.txt` on `llms.txt`, nested sitemaps, and FIFO guards harden ingestion and refactoring (#830, #877, #927, !686; #849, #879, #880, #928, #930, !687).
+- **Async embedding, clean, undo, docs, and plugin safety:** Per-chunk `SAVEPOINT` retries preserve hints and ignore unconfigured models; `memory clean` persists remaining caps and locks state cleanly; recursive merge undo reindexes reused merges; scoped npm doc cache keys no longer collide; plugin swaps recheck idle workers before commit; CPU-only local releases enable `--features llama` and isolate stale DLLs; and release/land flows pin exact SHAs (#826, !686; #822, #823, #845, !690; #841, #842, #847, #866, #875, #876, !691).
+- **Windows retries, atomic code cache, and hook safety:** Added bounded Windows sharing-violation retries on renames with synced atomic `corpora.json`, atomic code cache init with `busy_timeout`, delivery reset error propagation, and corrupt session preservation (#895, #896, #900, #925, !692).
+
+### Desktop Launcher, Testing & Guardrails
+
+- **Cross-platform Launcher fix and cleanup:** Removed the stray Windows-only `#[cfg]` gate on `cancel_install`, deleted dead blueprint CSS, and shared `useArmedConfirm`, `shortDate`, `lock_unpoison`, and `CREATE_NO_WINDOW` (`-52` net LOC) (#947, !693).
+- **Faster tests and permanent regression gates:** Cut suite and full-gate wall time (`nextest` `125.5 -> 73.3 s` pre-push / `94.3 s` full), eliminated flaky sleeps with deterministic sync/drop guards and `GIT_*`/policy isolation, and added thread-local memory allocation ceilings and benchmark diff gates (#936, #937, #984, !685; #905, !693).
+
 ## 0.35.0 - 2026-12-22
 
 ### Plugin Auto-Refresh & Vector Backfill
