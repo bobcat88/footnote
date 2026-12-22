@@ -58,8 +58,7 @@ main > .scroll-wrap { flex: 1; }
 .rail:hover { gap: 9px; background: color-mix(in srgb, var(--panel) 60%, transparent); }
 .rail:hover i.h2 { width: 12px; }
 .rail:hover i.h1 { width: 16px; background: color-mix(in srgb, var(--text) 70%, transparent); }
-.rail:hover i.h0 { width: 22px; background: var(--acc); }
-.rail:hover i.here:not(.h0) { width: 18px; }
+.rail:hover i.here { width: 18px; }
 .compact > .rail { right: 3px; padding: 6px 3px; gap: 5px; }
 .compact > .rail:hover { gap: 7px; }
 

@@ -1,6 +1,6 @@
 //! Embedding rebuild: the clean-state bookkeeping, `needs_rebuild`, and the batched rebuild pipeline.
 use super::cache::{conn_state_key, matrix_key};
-use super::pool::{Encoded, encode};
+use super::pool::{Encoded, encode_with_identity};
 use super::{MAX_MODELS, helper_hash, identity, read_snapshot, stored_helper};
 use anyhow::{Result, bail};
 use rusqlite::Connection;
@@ -195,14 +195,7 @@ pub(super) fn rebuild_batches(
     keep_going: &mut dyn FnMut(usize, usize) -> bool,
     max_batches: usize,
 ) -> Result<Value> {
-    rebuild_batches_with_encoder(
-        c,
-        models,
-        cache_target,
-        keep_going,
-        max_batches,
-        &mut encode,
-    )
+    rebuild_batches_inner(c, models, cache_target, keep_going, max_batches, None)
 }
 
 pub(super) type EncodeFn<'a> = &'a mut dyn FnMut(&Path, &[String], &str) -> Result<Encoded>;
@@ -234,6 +227,7 @@ impl RebuildReport {
     }
 }
 
+#[cfg(test)]
 pub(super) fn rebuild_batches_with_encoder(
     c: &mut Connection,
     models: &[PathBuf],
@@ -241,6 +235,24 @@ pub(super) fn rebuild_batches_with_encoder(
     keep_going: &mut dyn FnMut(usize, usize) -> bool,
     max_batches: usize,
     encode_fn: EncodeFn<'_>,
+) -> Result<Value> {
+    rebuild_batches_inner(
+        c,
+        models,
+        cache_target,
+        keep_going,
+        max_batches,
+        Some(encode_fn),
+    )
+}
+
+fn rebuild_batches_inner(
+    c: &mut Connection,
+    models: &[PathBuf],
+    cache_target: CacheTarget<'_>,
+    keep_going: &mut dyn FnMut(usize, usize) -> bool,
+    max_batches: usize,
+    mut encode_fn: Option<EncodeFn<'_>>,
 ) -> Result<Value> {
     if models.is_empty() || models.len() > MAX_MODELS {
         bail!("give 1 to {MAX_MODELS} --model directories");
@@ -332,6 +344,11 @@ pub(super) fn rebuild_batches_with_encoder(
             report.add(&plan, 0, 0, plan.removals.len());
             continue;
         }
+        let mut encode_batch =
+            |path: &Path, texts: &[String], kind: &str| match encode_fn.as_deref_mut() {
+                Some(encode) => encode(path, texts, kind),
+                None => encode_with_identity(path, &model_id, texts, kind),
+            };
         match embed_pending(
             c,
             model,
@@ -340,7 +357,7 @@ pub(super) fn rebuild_batches_with_encoder(
             &db_path,
             active_cache,
             keep_going,
-            encode_fn,
+            &mut encode_batch,
             &mut batches,
             max_batches,
             journal_meta.as_ref(),

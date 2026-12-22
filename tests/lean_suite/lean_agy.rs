@@ -1,14 +1,12 @@
 //! Integration tests for #65 & #569: Antigravity (`agy`) PreToolUse interception,
 //! unchanged re-read guard, large-file outline/cap, grep guidance, and install/uninstall wiring.
-use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
 fn run_lean_hook(state: &Path, event: &Value) -> Value {
-    let out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state)
+    let out = crate::common::cli_cmd(state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .args(["hook", "lean"])
         .write_stdin(event.to_string())
@@ -125,7 +123,7 @@ fn antigravity_large_indexed_code_file_gets_outline_and_grep_search_gets_guidanc
     fs::write(&big_path, &big_rs).unwrap();
 
     // Index the repo via CLI into the isolated state dir.
-    let idx_out = cargo_bin_cmd!("footnote")
+    let idx_out = crate::common::cli_cmd(&state)
         .env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .args(["code-index", &repo.to_string_lossy()])
@@ -202,7 +200,7 @@ fn install_lean_wires_and_upgrades_antigravity_matchers_and_uninstall_cleans_all
     });
     fs::write(t3_cfg.join("hooks.json"), legacy.to_string()).unwrap();
 
-    let ins = cargo_bin_cmd!("footnote")
+    let ins = crate::common::cli_cmd(&state)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .env("FOOTNOTE_STATE_DIR", &state)
@@ -230,7 +228,7 @@ fn install_lean_wires_and_upgrades_antigravity_matchers_and_uninstall_cleans_all
     assert_eq!(t3_parsed["footnote-memory"], legacy["footnote-memory"]);
 
     // Uninstall removes only `footnote-lean` from both global and T3 configs.
-    let un = cargo_bin_cmd!("footnote")
+    let un = crate::common::cli_cmd(&state)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .env("FOOTNOTE_STATE_DIR", &state)
@@ -306,7 +304,7 @@ fn outline_instead_outlines_markdown_with_separate_state_dir_and_respects_agy_th
     let spec_path = repo.join("docs/SPEC.md");
     fs::write(&spec_path, &spec).unwrap();
 
-    let idx_out = cargo_bin_cmd!("footnote")
+    let idx_out = crate::common::cli_cmd(&state)
         .env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .args(["code-index", &repo.to_string_lossy()])

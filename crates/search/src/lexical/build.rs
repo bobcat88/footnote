@@ -78,7 +78,7 @@ pub(super) struct CommitOutcome {
     pub(super) has_sources: Option<bool>,
 }
 
-fn has_sources_table(c: &Connection) -> bool {
+pub(super) fn has_sources_table(c: &Connection) -> bool {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources')",
         [],

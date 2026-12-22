@@ -1,18 +1,13 @@
 // 7-day × 24-hour activity bubble grid (#635): turns `footnote activity`'s hourly counts (or day totals when earlier days
 // have no hourly saves) into dot radii, blended save/recall fills and the week's busiest hour. Pure functions, tested in node.
 
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+import { shortDate } from "./format.js";
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 export const GRID_W = 256;
 export const SLOT = GRID_W / 24;
 export const ROW_H = 20;
 
 export const hh = (h) => String(h).padStart(2, "0");
-
-const shortDate = (iso) => {
-  const [, m, d] = String(iso ?? "").split("-").map(Number);
-  return `${d} ${MONTHS[(m || 1) - 1] ?? ""}`;
-};
 
 export function weekday(iso) {
   const [y, m, d] = String(iso ?? "").split("-").map(Number);

@@ -789,7 +789,9 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     });
     let before = pid();
     assert!(hook("slow").contains("relative % gaps"), "keyword answer");
-    std::thread::sleep(Duration::from_millis(250)); // a daemon the hook started would have bound the socket by now
+    assert!(wait_until(Duration::from_secs(10), || accepted
+        .load(Ordering::SeqCst)
+        >= 1));
     let seen = accepted.load(Ordering::SeqCst);
     assert!(seen >= 1, "the hook did not try the daemon");
     let _probe = UnixStream::connect(&sock).unwrap();
@@ -817,7 +819,10 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
         hook("failing").contains("relative % gaps"),
         "keyword answer"
     );
-    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        UnixStream::connect(&sock).is_ok(),
+        "daemon socket disappeared"
+    );
     assert_eq!(pid(), serving, "the hook started a second daemon");
     assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon stopped");
     drop(daemon);
@@ -825,6 +830,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     // No daemon at all: the hook starts one for the next prompts, which leaves after its idle time.
     let _ = fs::remove_file(&sock);
     let before = pid();
+    let _daemon_guard = common::KillDaemonOnDrop::new(&state);
     assert!(hook("none").contains("relative % gaps"), "keyword answer");
     let deadline = Instant::now() + Duration::from_secs(60);
     let started = loop {
@@ -1169,7 +1175,7 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
         .assert()
         .success();
 
-    let _daemon_guard = common::KillOnDrop::new(
+    let mut daemon_guard = common::KillOnDrop::new(
         common::std_cmd(&state)
             .arg("--db")
             .arg(&db)
@@ -1181,15 +1187,7 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
             .unwrap(),
     );
 
-    let endpoint_file = state.join("daemon.endpoint");
-    let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !endpoint_file.is_file() && std::time::Instant::now() < ready_by {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(
-        endpoint_file.is_file(),
-        "daemon did not publish its endpoint in time"
-    );
+    common::wait_for_daemon_endpoint(&mut daemon_guard, &state);
 
     let mut mcp = common::KillOnDrop::new(
         common::std_cmd(&state)

@@ -49,3 +49,10 @@ export function formatBytes(bytes, { binary = false } = {}) {
 /** Sum all token buckets (input, output, cache read/write) for a usage row. */
 export const sumTokens = (t) =>
   t ? (t.input ?? 0) + (t.output ?? 0) + (t.cache_read ?? 0) + (t.cache_write_5m ?? 0) + (t.cache_write_1h ?? 0) : 0;
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** `2026-11-16` as `16 Nov`. */
+export const shortDate = (iso) => {
+  const [, m, d] = iso.split("-").map(Number);
+  return `${d} ${MONTHS[m - 1]}`;
+};

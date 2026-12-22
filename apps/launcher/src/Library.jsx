@@ -11,7 +11,7 @@ import {
   sameCorpusPath as samePath,
   siteCrawling,
 } from "./corpora.js";
-import { PathPill, Switch, Tip, clip, toast } from "./ui.jsx";
+import { PathPill, Switch, Tip, clip, toast, useArmedConfirm } from "./ui.jsx";
 import { ChooseCorporaDir } from "./ChooseCorporaDir.jsx";
 import { ImportCorpus } from "./ImportCorpus.jsx";
 import { IndexLocalFolder } from "./IndexLocalFolder.jsx";
@@ -123,15 +123,7 @@ const CONFIRM_AFTER_MS = 400;
  * click arms it and a second clears, since one click unregisters many entries at once; a double-click or a held Enter
  * (key auto-repeat) only arms it, and it disarms after a few seconds, on Escape, on blur or when the count changes. */
 function ClearMissingPicto({ count, busy, onClear }) {
-  const [armed, setArmed] = useState(false);
-  const armedAt = useRef(0);
-  const repeating = useRef(false);
-  useEffect(() => {
-    if (!armed) return;
-    const t = setTimeout(() => setArmed(false), 4000);
-    return () => clearTimeout(t);
-  }, [armed]);
-  useEffect(() => setArmed(false), [count]);
+  const { armed, disarm, onKeyDown, onKeyUp, confirm } = useArmedConfirm({ disabled: busy, resetKey: count, confirmAfterMs: CONFIRM_AFTER_MS });
   const what = `${num(count)} missing ${count === 1 ? "corpus" : "corpora"}`;
   const tip = busy
     ? `Clearing ${num(count)} missing…`
@@ -150,24 +142,10 @@ function ClearMissingPicto({ count, busy, onClear }) {
         className={`stat clear-missing-stat warn${armed ? " armed" : ""}${busy ? " busy" : ""}`}
         aria-label={label}
         disabled={busy}
-        onBlur={() => setArmed(false)}
-        onKeyDown={(e) => {
-          if (e.repeat) repeating.current = true;
-          if (e.key === "Escape") setArmed(false);
-        }}
-        onKeyUp={() => {
-          repeating.current = false;
-        }}
-        onClick={(e) => {
-          if (busy || repeating.current) return;
-          if (!armed) {
-            armedAt.current = e.timeStamp;
-            setArmed(true);
-          } else if (e.detail <= 1 && e.timeStamp - armedAt.current >= CONFIRM_AFTER_MS) {
-            setArmed(false);
-            onClear();
-          }
-        }}
+        onBlur={disarm}
+        onKeyDown={onKeyDown}
+        onKeyUp={onKeyUp}
+        onClick={(e) => confirm(e, onClear)}
       >
         <span className="stat-ic" aria-hidden="true">
           <svg className="sweep-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">

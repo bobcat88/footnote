@@ -97,6 +97,9 @@ pub struct Gguf {
     ctx: ManuallyDrop<LlamaContext<'static>>,
     /// Frees the model when the field drops, after `Gguf::drop` has dropped the context.
     model: ModelGuard,
+    batch: LlamaBatch<'static>,
+    batch_cap: usize,
+    token_scratch: Vec<llama_cpp_2::token::LlamaToken>,
     max_len: usize,
     /// Texts per decode, and the tokens one decode may hold (`n_ubatch`).
     seqs: usize,
@@ -474,6 +477,9 @@ impl Gguf {
         Ok(Self {
             ctx: ManuallyDrop::new(ctx),
             model: guard,
+            batch: LlamaBatch::new(1, 1),
+            batch_cap: 1,
+            token_scratch: Vec::new(),
             max_len,
             seqs,
             budget: token_budget(seqs),
@@ -481,31 +487,24 @@ impl Gguf {
         })
     }
 
-    fn model(&self) -> &LlamaModel {
-        // SAFETY: owned by `self` and freed only in `drop`.
-        unsafe { self.model.0.as_ref() }
-    }
-
     /// The tokens of one text, and whether it was cut at `max_length`.
-    fn tokens(&self, text: &str) -> Result<(Vec<llama_cpp_2::token::LlamaToken>, bool)> {
-        let vocab = self.model().vocab();
+    fn tokens(&mut self, text: &str) -> Result<(Vec<llama_cpp_2::token::LlamaToken>, bool)> {
+        // SAFETY: the model guard remains live for this call and outlives the context.
+        let model = unsafe { self.model.0.as_ref() };
+        let vocab = model.vocab();
+        let mut tokens = vocab.tokenize(text.as_bytes(), true, false);
         let mut cut = false;
-        // Borrowed unless the text is cut: nearly every query and short chunk is tokenized without a copy.
-        let mut text = std::borrow::Cow::Borrowed(text.as_bytes());
-        if text.len() >= self.max_len - 4 {
-            // every token covers at least one byte, so a shorter text always fits
-            let plain = vocab.tokenize(&text, false, false);
-            if plain.len() > self.max_len - 4 {
-                text = std::borrow::Cow::Owned(vocab.detokenize(
-                    &plain[..self.max_len - 4],
-                    false,
-                    false,
-                ));
+        if text.len() >= self.max_len - 4 && tokens.len() > self.max_len - 4 {
+            self.token_scratch.clear();
+            vocab.tokenize_into(text.as_bytes(), &mut self.token_scratch, false, false);
+            if self.token_scratch.len() > self.max_len - 4 {
+                let truncated =
+                    vocab.detokenize(&self.token_scratch[..self.max_len - 4], false, false);
+                tokens.clear();
+                vocab.tokenize_into(&truncated, &mut tokens, true, false);
                 cut = true;
             }
         }
-        // Do not parse special tokens (`parse_special = false`) in untrusted document/query text (#685).
-        let tokens = vocab.tokenize(&text, true, false);
         if tokens.is_empty() || tokens.len() > CTX as usize {
             bail!("embedding input bound exceeded");
         }
@@ -535,9 +534,13 @@ impl Gguf {
         flags: &mut [u8],
     ) -> Result<()> {
         let total: usize = group.iter().map(|(t, _)| t.len()).sum();
-        let mut batch = LlamaBatch::new(total, 1);
+        if total > self.batch_cap {
+            self.batch = LlamaBatch::new(total, 1);
+            self.batch_cap = total;
+        }
+        self.batch.clear();
         for (i, (tokens, _)) in group.iter().enumerate() {
-            batch
+            self.batch
                 .add_sequence(tokens, i32::try_from(i)?, true)
                 .map_err(|e| anyhow!("{e}"))?;
         }
@@ -547,7 +550,7 @@ impl Gguf {
         // directly on causal decoder models (Qwen3, Harrier, Jina v5 small) crashes inside
         // llama.cpp with a null memory context.
         self.ctx
-            .decode(&mut batch)
+            .decode(&mut self.batch)
             .map_err(|e| anyhow!("llama.cpp decode: {e}"))?;
         for (i, ((dst, flag), (_, cut))) in out
             .chunks_exact_mut(self.dimension)

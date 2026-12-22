@@ -24,6 +24,142 @@ fn db(dir: &Path) -> Connection {
     c.execute_batch("CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,heading TEXT NOT NULL,text TEXT NOT NULL);").unwrap();
     c
 }
+
+#[test]
+fn plaintext_tail_is_visible_before_commit_and_idle_flushes() {
+    let t = tempfile::tempdir().unwrap();
+    let writer = db(t.path());
+    let reader = Connection::open(t.path().join("k.db")).unwrap();
+    assert_eq!(sync(&writer).unwrap(), Some(0));
+    writer
+        .execute(
+            "INSERT INTO chunks(heading,text) VALUES ('', 'l’élève HTTPServer running')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(maybe_sync(&writer).unwrap(), Some(0));
+    for query in ["eleve", "http", "server", "runs"] {
+        assert_eq!(top_ids(&reader, query, 10).unwrap().unwrap(), vec![1]);
+    }
+    assert!(
+        ready_only(|| top_ids(&reader, "server", 10))
+            .unwrap()
+            .is_none()
+    );
+    let only = [1].into_iter().collect();
+    let except = [1].into_iter().collect();
+    assert_eq!(
+        filtered_hits(&reader, "server", 10, Some(&only), None)
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        filtered_hits(&reader, "server", 10, None, Some(&except))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    flush_idle_tails();
+    assert_eq!(index_state(&reader).unwrap(), Some(IndexState::Built));
+    assert_eq!(top_ids(&reader, "server", 10).unwrap().unwrap(), vec![1]);
+}
+
+#[test]
+fn tail_threshold_and_top_k_before_after_sync() {
+    let t = tempfile::tempdir().unwrap();
+    let writer = db(t.path());
+    let reader = Connection::open(t.path().join("k.db")).unwrap();
+    assert_eq!(sync(&writer).unwrap(), Some(0));
+    for text in [
+        "nouveau terme rare rare",
+        "nouveau terme",
+        "autre nouveau terme",
+    ] {
+        writer
+            .execute("INSERT INTO chunks(heading,text) VALUES ('', ?1)", [text])
+            .unwrap();
+    }
+    assert_eq!(maybe_sync(&writer).unwrap(), Some(0));
+    let before = top_ids(&reader, "nouveau", 2).unwrap().unwrap();
+    sync(&writer).unwrap();
+    assert_eq!(top_ids(&reader, "nouveau", 2).unwrap().unwrap(), before);
+    let max = tail_flush_threshold();
+    if max == 64 {
+        for i in 0..64 {
+            writer
+                .execute(
+                    "INSERT INTO chunks(heading,text) VALUES ('', ?1)",
+                    [format!("threshold {i}")],
+                )
+                .unwrap();
+        }
+        assert_eq!(maybe_sync(&writer).unwrap(), Some(67));
+    }
+}
+
+#[test]
+fn zero_tail_threshold_uses_legacy_sync() {
+    if std::env::var("FOOTNOTE_LEXICAL_TAIL_MAX").as_deref() != Ok("0") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lexical::tests::zero_tail_threshold_uses_legacy_sync",
+            ])
+            .env("FOOTNOTE_LEXICAL_TAIL_MAX", "0")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let c = db(t.path());
+    assert_eq!(sync(&c).unwrap(), Some(0));
+    c.execute(
+        "INSERT INTO chunks(heading,text) VALUES ('', 'legacy immediate')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(maybe_sync(&c).unwrap(), Some(1));
+    assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+}
+
+#[test]
+#[ignore = "manual release write/read measurement"]
+fn bench_tail_write_read() {
+    let t = tempfile::tempdir().unwrap();
+    let writer = db(t.path());
+    let reader = Connection::open(t.path().join("k.db")).unwrap();
+    sync(&writer).unwrap();
+    let mut write = std::time::Duration::ZERO;
+    let mut read = std::time::Duration::ZERO;
+    for i in 0..32 {
+        let start = std::time::Instant::now();
+        writer
+            .execute(
+                "INSERT INTO chunks(heading,text) VALUES ('', ?1)",
+                [format!("benchmark unique{i} common")],
+            )
+            .unwrap();
+        maybe_sync(&writer).unwrap();
+        write += start.elapsed();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            top_ids(&reader, &format!("unique{i}"), 5)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        read += start.elapsed();
+    }
+    eprintln!(
+        "write_total_ms={:.3} read_total_ms={:.3} iterations=32",
+        write.as_secs_f64() * 1000.0,
+        read.as_secs_f64() * 1000.0
+    );
+}
 #[test]
 fn subword_token_stream_gives_parts_then_joined_with_byte_offsets() {
     let t = |w: &str, a, b| (w.to_owned(), a, b);
@@ -1438,8 +1574,10 @@ fn encrypted_lexical_sync_and_search_incrementally_without_duplication() {
 
     // Add chunk 2, sync, add chunk 3, sync, then search.
     crate::store::add_chunk(&c, 1, "H2", None, 2, "beta encrypted chunk", "").unwrap();
-    let s2 = sync(&c).unwrap();
+    let s2 = maybe_sync(&c).unwrap();
     assert_eq!(s2, Some(2));
+    flush_idle_tails();
+    assert!(!dir.exists(), "encrypted indexes must remain in RAM");
     crate::store::add_chunk(&c, 1, "H3", None, 3, "gamma encrypted chunk", "").unwrap();
     let s3 = sync(&c).unwrap();
     assert_eq!(s3, Some(3));
@@ -1472,6 +1610,8 @@ fn unencrypted_search_reloads_cached_reader_on_growth() {
         .unwrap();
     assert_eq!(top_ids(&c, "beta", 5).unwrap(), Some(vec![2]));
     let second_reader = find_cached(&dir, &None, db_id).unwrap().reader.clone();
+    assert_eq!(second_reader.searcher().num_docs(), 1);
+    assert_eq!(sync(&c).unwrap(), Some(2));
     assert_eq!(
         first_reader.searcher().num_docs(),
         2,

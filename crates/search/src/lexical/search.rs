@@ -264,8 +264,119 @@ thread_local! {
         std::cell::RefCell::new(analyzer());
 }
 
+fn tokens(text: &str) -> Vec<String> {
+    QUERY_ANALYZER.with(|cell| {
+        let mut analyzer = cell.borrow_mut();
+        let mut stream = analyzer.token_stream(text);
+        let mut result = Vec::new();
+        while stream.advance() {
+            result.push(stream.token().text.clone());
+        }
+        result
+    })
+}
+
+pub(super) fn tail_hits(
+    c: &rusqlite::Connection,
+    state: (&Open, &tantivy::Searcher),
+    seq: i64,
+    query: &str,
+    n: usize,
+    only: Option<&HashSet<i64>>,
+    except: Option<&HashSet<i64>>,
+) -> Result<Vec<(i64, f32)>> {
+    use tantivy::query::Bm25StatisticsProvider;
+    let (open, searcher) = state;
+    let terms: BTreeSet<_> = tokens(query).into_iter().collect();
+    if terms.is_empty() || n == 0 {
+        return Ok(Vec::new());
+    }
+    let has_sources = open
+        .has_sources
+        .unwrap_or_else(|| super::build::has_sources_table(c));
+    let sql = if has_sources {
+        "SELECT c.id,c.heading,c.text,COALESCE(s.path,'') FROM chunks c LEFT JOIN sources s ON s.id=c.source_id WHERE c.id>?1 AND c.id<=?2 ORDER BY c.id"
+    } else {
+        "SELECT id,heading,text,'' FROM chunks WHERE id>?1 AND id<=?2 ORDER BY id"
+    };
+    let mut statement = c.prepare_cached(sql)?;
+    let mut rows = statement.query([open.built_seq, seq])?;
+    let mut urls = crate::store::Urls::new();
+    let mut tail = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let heading: String = row.get(1)?;
+        let body: String = row.get(2)?;
+        let path: String = row.get(3)?;
+        let slug = if path.is_empty() {
+            String::new()
+        } else {
+            crate::store::source_url(&path, &mut urls)
+                .map(|url| super::build::url_slug(&url))
+                .unwrap_or_default()
+        };
+        tail.push((id, tokens(&format!("{heading}\n{body}")), tokens(&slug)));
+    }
+    let docs = searcher.total_num_docs()? + tail.len() as u64;
+    let mut stats = Vec::new();
+    for (field, url_field) in [(open.body, false), (open.url, true)] {
+        let count = searcher.total_num_tokens(field)?
+            + tail
+                .iter()
+                .map(|(_, body, url)| if url_field { url.len() } else { body.len() } as u64)
+                .sum::<u64>();
+        let avg = (count as f32 / docs.max(1) as f32).max(1.0);
+        for term in &terms {
+            let df = searcher.doc_freq(&Term::from_field_text(field, term))?
+                + tail
+                    .iter()
+                    .filter(|(_, body, url)| if url_field { url } else { body }.contains(term))
+                    .count() as u64;
+            if df > 0 {
+                let weight =
+                    tantivy::query::Bm25Weight::for_one_term_without_explain(df, docs, avg);
+                stats.push((url_field, term, weight));
+            }
+        }
+    }
+    let mut hits = query_hits_with_searcher(open, searcher, query, n, only, except)?;
+    for (id, body, url) in &tail {
+        if only.is_some_and(|ids| !ids.contains(id)) || except.is_some_and(|ids| ids.contains(id)) {
+            continue;
+        }
+        let mut score = 0.0;
+        for (is_url, term, weight) in &stats {
+            let words = if *is_url { url } else { body };
+            let freq = words.iter().filter(|word| *word == *term).count();
+            if freq == 0 {
+                continue;
+            }
+            let tf = if *is_url { 1 } else { freq as u32 };
+            let norm = tantivy::fieldnorm::FieldNormReader::fieldnorm_to_id(words.len() as u32);
+            score += weight.score(norm, tf);
+        }
+        if score > 0.0 {
+            hits.push((*id, score));
+        }
+    }
+    hits.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    hits.truncate(n);
+    Ok(hits)
+}
+
 pub(super) fn query_hits(
     open: &Open,
+    query: &str,
+    n: usize,
+    only: Option<&HashSet<i64>>,
+    except: Option<&HashSet<i64>>,
+) -> Result<Vec<(i64, f32)>> {
+    query_hits_with_searcher(open, &open.reader.searcher(), query, n, only, except)
+}
+
+fn query_hits_with_searcher(
+    open: &Open,
+    searcher: &tantivy::Searcher,
     query: &str,
     n: usize,
     only: Option<&HashSet<i64>>,
@@ -315,7 +426,6 @@ pub(super) fn query_hits(
         }
     }
 
-    let searcher = open.reader.searcher();
     let query = BooleanQuery::new(clauses);
 
     let only_filter = only.map(|ids| Arc::new(IdFilter::new(ids)));
@@ -407,6 +517,7 @@ mod tests {
         let segments = SegmentCache::from_reader(&reader, url);
         Open {
             dir: PathBuf::new(),
+            db_path: None,
             built_seq: 0,
             db_id: None,
             cipher_salt: None,
@@ -601,6 +712,7 @@ mod tests {
         let segments = SegmentCache::from_reader(&reader, url);
         let open = Open {
             dir: PathBuf::new(),
+            db_path: None,
             built_seq: 0,
             db_id: None,
             cipher_salt: None,

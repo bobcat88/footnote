@@ -5,8 +5,8 @@ use std::{fs, path::Path};
 use crate::common;
 
 fn cmd(db: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.arg("--db").arg(db).args(args);
+    let mut c = common::cli_cmd_for_db(db);
+    c.args(args);
     c
 }
 fn run(db: &Path, args: &[&str], stdin: Option<Value>) -> Value {
@@ -911,8 +911,7 @@ fn session_start_surfaces_workspace_capabilities_and_omits_unindexed() {
     fs::create_dir_all(ws_repo.join("src")).unwrap();
 
     let hook_call = |ev: Value| -> String {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let out = common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
             .arg("hook")
             .write_stdin(ev.to_string())
@@ -1109,7 +1108,7 @@ fn memory_recall_without_db_uses_the_default_memory_database() {
         )])),
     );
     let recall = |db: Option<&Path>| -> Value {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        let mut c = common::cli_cmd(&state);
         if let Some(db) = db {
             c.arg("--db").arg(db);
         }

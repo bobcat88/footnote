@@ -138,7 +138,6 @@ pub(crate) fn daemon_result(reply: daemon::Reply) -> Result<Value, String> {
     }
 }
 
-/// Windows that may call a privileged command. Capabilities scope the plugin APIs per window; custom commands are
 /// Run one allowed engine command and return its JSON. Errors are the engine's own message, or `ENGINE_MISSING`.
 pub(crate) fn run_footnote(args: Vec<String>) -> Result<Value, String> {
     if !allowed(&args) {
@@ -189,7 +188,7 @@ pub(crate) fn cancellable(args: &[String]) -> bool {
 /// Run a model install so it can be cancelled: the child stays in `INSTALL` while it runs. The engine downloads to `.partial`
 /// files renamed only when complete and hash-checked, so a cancelled install leaves no model half-installed.
 pub(crate) fn install(mut cmd: Command) -> std::io::Result<std::process::Output> {
-    let mut slot = INSTALL.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = crate::windows::lock_unpoison(&INSTALL);
     if slot.is_some() {
         return Err(std::io::Error::other("another download is in progress"));
     }
@@ -212,7 +211,7 @@ pub(crate) fn install(mut cmd: Command) -> std::io::Result<std::process::Output>
     drop(slot);
     let mut delay_ms = 25;
     let status = loop {
-        let mut slot = INSTALL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = crate::windows::lock_unpoison(&INSTALL);
         match slot
             .as_mut()
             .filter(|child| child.id() == pid)
@@ -243,10 +242,6 @@ pub(crate) fn install(mut cmd: Command) -> std::io::Result<std::process::Output>
     })
 }
 
-/// True when `s` starts with a multi-character URI scheme (`https:`, `http:`, `mailto:`, etc.),
-/// distinguishing URLs from Windows drive letters like `D:/...`.
-#[cfg(any(windows, test))]
-
 /// Stop the model, GPU add-on or plugin download in progress, if any. Returns whether one was running.
 #[tauri::command]
 pub(crate) async fn cancel_install(window: tauri::WebviewWindow) -> bool {
@@ -260,7 +255,7 @@ pub(crate) async fn cancel_install(window: tauri::WebviewWindow) -> bool {
 
 /// Stop the download in `INSTALL`, if any. Returns whether one was running.
 pub(crate) fn stop_install() -> bool {
-    let mut slot = INSTALL.lock().unwrap_or_else(|p| p.into_inner());
+    let mut slot = crate::windows::lock_unpoison(&INSTALL);
     if let Some(mut c) = slot.take() {
         let _ = c.kill();
         let _ = c.wait();

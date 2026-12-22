@@ -14,7 +14,7 @@ fn footnote_frozen(state: &Path, args: &[&str]) -> Value {
 }
 
 fn run(state: &Path, args: &[&str], autosync: bool) -> Value {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut cmd = crate::common::cli_cmd(state);
     if !autosync {
         cmd.env("FOOTNOTE_CODE_AUTOSYNC", "0");
     }
@@ -112,7 +112,7 @@ fn callers_and_callees_come_from_the_compiler_index() {
     .unwrap();
     let lib = "pub fn run() -> u32 {\n    helper() + 1\n}\n\nfn helper() -> u32 {\n    41\n}\n";
     fs::write(project.join("src/lib.rs"), lib).unwrap();
-    // A script in another language: the parser adds it beside the compiler's Rust, graded esolved.
+    // A script in another language: the parser adds it beside the compiler's Rust, graded resolved.
     fs::write(
         project.join("tool.py"),
         "def main():
@@ -342,8 +342,7 @@ fn the_architecture_map_counts_blocks_links_and_outside_packages() {
     file(&ext.join("src/lib.rs"), "pub fn call() -> u8 {\n    7\n}\n");
     let root = root_path.to_str().unwrap();
 
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out = crate::common::cli_cmd(&state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_RESOLVER_LOCKFILE_PATH")
@@ -523,8 +522,7 @@ fn a_missing_indexer_falls_back_to_the_parser_and_says_how_to_upgrade() {
     .unwrap();
     let state = dir.path().join("state");
     let run = |args: &[&str]| {
-        Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
+        crate::common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
             .env("PATH", dir.path().join("empty"))
             .args(args)
@@ -596,8 +594,7 @@ fn an_indexer_blocked_in_one_root_is_not_run_again_in_the_next() {
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", dir.path().join("state"))
+    let out = crate::common::cli_cmd(&dir.path().join("state"))
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("PATH", &bin)
         .args([
@@ -642,8 +639,7 @@ fn impact_walks_callers_level_by_level_and_lists_tests_apart() {
     .unwrap();
     let state = dir.path().join("state");
     let run = |args: &[&str]| -> serde_json::Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let out = crate::common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
             .env("PATH", dir.path().join("empty"))
             .args(args)
@@ -762,7 +758,7 @@ fn unresolved_calls_are_reported_and_guesses_stay_apart() {
     .unwrap();
     let root = project.to_str().unwrap();
     let go = |guesses: bool, state: &Path, args: &[&str]| -> Value {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        let mut c = crate::common::cli_cmd(state);
         c.env("FOOTNOTE_STATE_DIR", state)
             .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
             .env("PATH", dir.path().join("empty"))
@@ -907,7 +903,7 @@ fn an_existing_scip_index_is_the_compiler_graph_when_asked() {
         .unwrap();
     assert!(made.status.success(), "{made:?}");
     let run = |scip: bool| -> Value {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        let mut c = crate::common::cli_cmd(&dir.path().join(format!("state{scip}")));
         c.env(
             "FOOTNOTE_STATE_DIR",
             dir.path().join(format!("state{scip}")),
@@ -1033,8 +1029,7 @@ fn scip_java_overlay_via_footnote_code_scip_indexes_and_merges_java() {
     fs::write(&scip_path, &scip_bytes).unwrap();
 
     let state = dir.path().join("state");
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out = crate::common::cli_cmd(&state)
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("PATH", dir.path().join("empty"))
         .env("FOOTNOTE_CODE_SCIP", &scip_path)
@@ -1074,8 +1069,7 @@ fn scip_java_overlay_via_footnote_code_scip_indexes_and_merges_java() {
     assert_eq!(extra["symbols"][0]["name"], "ping", "{extra}");
 
     // A missing FOOTNOTE_CODE_SCIP file must fail rather than silently falling back.
-    let bad = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", dir.path().join("state-bad"))
+    let bad = crate::common::cli_cmd(&dir.path().join("state-bad"))
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("FOOTNOTE_CODE_SCIP", dir.path().join("missing.scip"))
         .args([
@@ -1126,8 +1120,7 @@ def run():
     )
     .unwrap();
     let rules = dir.path().join("rules.tsv");
-    let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", dir.path().join("state"))
+    let out = crate::common::std_cmd(&dir.path().join("state"))
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("FOOTNOTE_CODE_RULES", &rules)
         .env("PATH", dir.path().join("empty"))
@@ -1186,8 +1179,7 @@ fn a_large_whole_file_read_gets_outline_or_cap_and_exemptions_pass() {
     let hook = |input: Value| {
         let event = json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": root,
             "transcript_path": transcript, "tool_input": input});
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let out = crate::common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
             .args(["hook", "lean"])
             .write_stdin(event.to_string())
@@ -1256,7 +1248,7 @@ fn a_large_whole_file_read_gets_outline_or_cap_and_exemptions_pass() {
 #[test]
 fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
     let git = |cwd: &Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = crate::common::git_cmd()
             .current_dir(cwd)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -1340,8 +1332,7 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
                 "code": ["core.py", "helper"]
             }
         ]);
-        let rem = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let rem = crate::common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
             .args(["--db", mem_db.to_str().unwrap(), "remember"])
             .write_stdin(memories.to_string())
@@ -1603,8 +1594,7 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
     fs::write(non_git.join("a.py"), "def f():\n    pass\n").unwrap();
     footnote(&state, &["code-index", non_git.to_str().unwrap()]);
     let run_raw = |args: &[&str]| {
-        Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
+        crate::common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -1706,8 +1696,7 @@ export async function triggerSync() {
     );
 
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let out = crate::common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
             .env("PATH", dir.path().join("empty"))
             .env_remove("GIT_DIR")
@@ -1781,7 +1770,7 @@ export async function triggerSync() {
 #[test]
 fn code_impact_surfaces_js_null_caller_tests_and_inline_rust_tests() {
     let git = |cwd: &Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = crate::common::git_cmd()
             .current_dir(cwd)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -1803,8 +1792,7 @@ fn code_impact_surfaces_js_null_caller_tests_and_inline_rust_tests() {
             "method": "tools/call",
             "params": {"name": "footnote_code", "arguments": args}
         });
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", state)
+        let out = crate::common::cli_cmd(state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
             .env("FOOTNOTE_NO_LIVE_FETCH", "1")
             .env_remove("GIT_DIR")
@@ -1952,8 +1940,7 @@ mod tests {
 
     // 2a. tree-sitter (`base_ts` / `resolved`)
     let ts_state = dir.path().join("ts_state");
-    let ts_idx_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &ts_state)
+    let ts_idx_out = crate::common::cli_cmd(&ts_state)
         .env("FOOTNOTE_POLICY_FILE", ts_state.join("no-policy.json"))
         .env("PATH", dir.path().join("empty"))
         .env_remove("GIT_DIR")
@@ -2097,8 +2084,7 @@ fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_
     fs::write(repo.join("src/main.rs"), orig_main).unwrap();
 
     let root = repo.to_str().unwrap();
-    let idx_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let idx_out = crate::common::cli_cmd(&state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .env("FOOTNOTE_CODE_PARSER", "1")
         .args(["code-index", root])
@@ -2146,8 +2132,7 @@ fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_
         serde_json::to_string_pretty(&stale_json).unwrap(),
     )
     .unwrap();
-    let stale_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let stale_out = crate::common::cli_cmd(&state)
         .args([
             "code-refactor",
             "--plan",
@@ -2172,8 +2157,7 @@ fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_
 
     // 3. Apply valid saved plan via stdin `--plan - --apply`, then verify DB update + `cargo check`.
     let plan_bytes = fs::read(&plan_file).unwrap();
-    let applied_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let applied_out = crate::common::cli_cmd(&state)
         .args(["code-refactor", "--plan", "-", "--apply"])
         .write_stdin(plan_bytes)
         .output()
@@ -2273,12 +2257,20 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
     let bin = dir.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let marker = dir.path().join("indexer.done");
+    let gate = dir.path().join("indexer.go");
+    struct ReleaseGate(std::path::PathBuf);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "go");
+        }
+    }
+    let _release_gate = ReleaseGate(gate.clone());
     if cfg!(windows) {
         fs::write(
             bin.join("scip-typescript.cmd"),
             format!(
-                "@echo off\r\nif \"%1\"==\"--version\" (echo 0.0.0& exit /b 0)\r\nping -n 4 127.0.0.1 >nul\r\ncopy /y \"%FAKE_SCIP%\" \"%4\" >nul\r\necho done > \"{}\"\r\n",
-                marker.display()
+                "@echo off\r\nif \"%1\"==\"--version\" (echo 0.0.0& exit /b 0)\r\n:wait\r\nif not exist \"{}\" exit /b 1\r\nif not exist \"{}\" (ping -n 2 127.0.0.1 >nul & goto wait)\r\ncopy /y \"%FAKE_SCIP%\" \"%4\" >nul\r\necho done > \"{}\"\r\n",
+                dir.path().display(), gate.display(), marker.display()
             ),
         )
         .unwrap();
@@ -2287,8 +2279,8 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
         fs::write(
             &sh,
             format!(
-                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 0.0.0; exit 0; }}\nsleep 3\nPATH=\"/usr/bin:/bin:$PATH\" cp \"$FAKE_SCIP\" \"$4\"\nprintf done > \"{}\"\n",
-                marker.display()
+                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 0.0.0; exit 0; }}\nwhile [ ! -f \"{}\" ]; do [ -d \"{}\" ] || exit 1; /bin/sleep 0.1; done\nPATH=\"/usr/bin:/bin:$PATH\" cp \"$FAKE_SCIP\" \"$4\"\nprintf done > \"{}\"\n",
+                gate.display(), dir.path().display(), marker.display()
             ),
         )
         .unwrap();
@@ -2309,7 +2301,7 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
     } else {
         bin.as_os_str().to_owned()
     };
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut cmd = crate::common::cli_cmd(&state);
     cmd.env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .env("PATH", &test_path)
@@ -2332,13 +2324,15 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
         "cold code-index waited on background indexer before returning"
     );
 
-    // Queries succeed immediately while the background indexer sleeps.
+    // Queries succeed while the background indexer waits for the gate.
     let immediate = footnote(&state, &["code", "f", "--root", root]);
     assert_eq!(immediate["origin"], "resolved", "{immediate}");
     assert_eq!(
         immediate["symbols"][0]["callers"][0]["name"], "g",
         "{immediate}"
     );
+
+    fs::write(&gate, "go").unwrap();
 
     // Wait for detached `--precise-upgrade` to promote the graph to `compiler`.
     let db_path = std::path::PathBuf::from(fast["db"].as_str().unwrap());
@@ -2364,7 +2358,7 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
     );
 
     // Re-running plain `code-index` on a warm compiler graph preserves `origin == "compiler"`.
-    let mut warm_cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut warm_cmd = crate::common::cli_cmd(&state);
     warm_cmd
         .env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
@@ -2388,9 +2382,10 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
                 .open(&plock)
                 .is_ok_and(|f| f.try_lock().is_err()))
     {
-        if std::time::Instant::now() >= unlock_deadline {
-            break;
-        }
+        assert!(
+            std::time::Instant::now() < unlock_deadline,
+            "background indexer retained locks"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -2453,8 +2448,7 @@ fn upgrade_precise_preserves_concurrent_edits_as_reparsed() {
 
     let root = repo.to_str().unwrap();
     // Pass 1: fast parser graph via CLI (`FOOTNOTE_CODE_PARSER=1` isolates Pass 1 cleanly).
-    let pass1_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let pass1_out = crate::common::cli_cmd(&state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .env("FOOTNOTE_CODE_PARSER", "1")
         .args(["code-index", root])
@@ -2468,8 +2462,7 @@ fn upgrade_precise_preserves_concurrent_edits_as_reparsed() {
     // Edit `src/b.ts` while Pass 2 (`--precise-upgrade`) has not yet committed.
     fs::write(repo.join("src/b.ts"), "export function beta_new() {}\n").unwrap();
 
-    let pass2_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let pass2_out = crate::common::cli_cmd(&state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .env("PATH", &test_path)
         .env("FAKE_SCIP", &fake_scip)
@@ -2520,7 +2513,7 @@ fn code_index_reuses_shared_facts_cache_across_checkouts() {
     }
 
     let run_index = |repo: &Path, extra_env: &[(&str, &str)]| -> Value {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        let mut cmd = crate::common::cli_cmd(&state);
         cmd.env("FOOTNOTE_STATE_DIR", &state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
             .env("FOOTNOTE_CODE_PARSER", "1");

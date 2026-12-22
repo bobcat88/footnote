@@ -157,30 +157,46 @@ export function Switch({ checked, onChange, label, labelledBy, disabled, innerRe
   );
 }
 
+export function useArmedConfirm({ disabled, resetKey, timeoutMs = 4000, confirmAfterMs = 0 }) {
+  const [armed, setArmed] = useState(false);
+  const armedAt = useRef(0);
+  const repeating = useRef(false);
+  useEffect(() => { if (disabled) setArmed(false); }, [disabled]);
+  useEffect(() => { setArmed(false); }, [resetKey]);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), timeoutMs);
+    return () => clearTimeout(t);
+  }, [armed, timeoutMs]);
+  const onKeyDown = (e) => {
+    if (e.repeat) repeating.current = true;
+    if (e.key === "Escape") setArmed(false);
+  };
+  const onKeyUp = () => { repeating.current = false; };
+  const confirm = (e, action) => {
+    if (disabled || (confirmAfterMs && repeating.current)) return;
+    if (!armed) { armedAt.current = e.timeStamp; setArmed(true); }
+    else if (!confirmAfterMs || (e.detail <= 1 && e.timeStamp - armedAt.current >= confirmAfterMs)) {
+      setArmed(false);
+      action();
+    }
+  };
+  return { armed, disarm: () => setArmed(false), onKeyDown, onKeyUp, confirm };
+}
+
 /** A small trash button: the first click arms it (lid lifts, it takes the danger colour), the second does it. It disarms
  * itself after a few seconds or when focus leaves. */
 /** `disabled`: off without the busy look (another action holds the row, such as a search index build). */
 export function Trash({ onConfirm, busy, disabled = false, what = "this", size = 28 }) {
-  const [armed, setArmed] = useState(false);
-  useEffect(() => {
-    if (disabled) setArmed(false);
-  }, [disabled]);
-  useEffect(() => {
-    if (!armed) return;
-    const t = setTimeout(() => setArmed(false), 4000);
-    return () => clearTimeout(t);
-  }, [armed]);
+  const { armed, disarm, confirm } = useArmedConfirm({ disabled: busy || disabled });
   const label = busy ? `Removing ${what}` : armed ? `Click again to remove ${what}` : `Remove ${what}`;
   return (
     <Tip tip={busy ? "Removing…" : armed ? "Click again to confirm" : `Remove ${what}`}>
       <button type="button" className={`trash${armed ? " armed" : ""}${busy ? " busy" : ""}`} aria-label={label} disabled={busy || disabled}
-        style={{ "--sz": `${size}px` }} onBlur={() => setArmed(false)}
+        style={{ "--sz": `${size}px` }} onBlur={disarm}
         onClick={(e) => {
           e.stopPropagation();
-          if (armed) {
-            setArmed(false);
-            onConfirm();
-          } else setArmed(true);
+          confirm(e, onConfirm);
         }}>
         <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8"
           strokeLinecap="round" strokeLinejoin="round">

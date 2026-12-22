@@ -34,6 +34,8 @@ struct ProjectState {
     libraries: Vec<Value>,
     #[serde(default)]
     hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_hosts: Vec<String>,
     #[serde(default)]
     updated_unix: u64,
     #[serde(default)]
@@ -348,6 +350,7 @@ pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
                         consent: None,
                         libraries: lib_values.clone(),
                         hosts: hosts.clone(),
+                        pending_hosts: Vec::new(),
                         updated_unix: footnote_core::now_secs(),
                         last_run: None,
                     },
@@ -414,6 +417,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
                     "consent": status_str(p.consent),
                     "libraries": p.libraries,
                     "hosts": p.hosts,
+                    "pending_hosts": p.pending_hosts,
                     "updated_unix": p.updated_unix,
                     "last_run": p.last_run,
                 })
@@ -444,6 +448,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
                     consent: Some(false),
                     libraries: lib_values.clone(),
                     hosts: hosts.clone(),
+                    pending_hosts: Vec::new(),
                     updated_unix: footnote_core::now_secs(),
                     last_run,
                 },
@@ -506,10 +511,34 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         .map(|(l, h)| lib_json_with_host(l, h.as_deref()))
         .collect();
 
+    let previously_shown: BTreeSet<String> = existing
+        .map(|p| {
+            p.hosts
+                .iter()
+                .chain(&p.pending_hosts)
+                .map(|h| normalize_host(h))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            hosts_for_libs(&libs)
+                .iter()
+                .map(|h| normalize_host(h))
+                .collect()
+        });
+
     if yes {
-        with_store_locked(state, |store| {
+        let pending: BTreeSet<String> = hosts
+            .iter()
+            .map(|h| normalize_host(h))
+            .filter(|h| !previously_shown.contains(h))
+            .collect();
+        let accepted = with_store_locked(state, |store| {
             fold_project_key(store, &key);
-            let last_run = store.projects.get(&key).and_then(|p| p.last_run.clone());
+            let current = store.projects.get(&key);
+            if consent != Some(false) && current.is_some_and(|p| p.consent == Some(false)) {
+                return Ok((false, false));
+            }
+            let last_run = current.and_then(|p| p.last_run.clone());
             store.projects.insert(
                 key.clone(),
                 ProjectState {
@@ -517,29 +546,81 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
                     name: project_name(&root),
                     consent: Some(true),
                     libraries: lib_values,
-                    hosts,
+                    hosts: previously_shown.into_iter().collect(),
+                    pending_hosts: pending.into_iter().collect(),
                     updated_unix: footnote_core::now_secs(),
                     last_run,
                 },
             );
-            Ok((true, ()))
+            Ok((true, true))
         })?;
+        if !accepted {
+            return Ok(json!({"status": "declined", "project": key}));
+        }
         return sync_approved_with(state, &root, &libs, a, Some(&pre_resolved));
     }
 
-    // Status / preview for one project: resolves uncached hosts unless crawler is disabled or declined.
+    // Persist only hosts actually shown in this preview, without changing an approved list.
+    let (shown_hosts, pending_hosts, current_consent, last_run) =
+        with_store_locked(state, |store| {
+            fold_project_key(store, &key);
+            let entry = store
+                .projects
+                .entry(key.clone())
+                .or_insert_with(|| ProjectState {
+                    root: key.clone(),
+                    name: project_name(&root),
+                    consent: None,
+                    libraries: lib_values.clone(),
+                    hosts: hosts_for_libs(&libs),
+                    pending_hosts: Vec::new(),
+                    updated_unix: footnote_core::now_secs(),
+                    last_run: None,
+                });
+            if entry.consent != Some(false) {
+                let approved: BTreeSet<String> =
+                    entry.hosts.iter().map(|h| normalize_host(h)).collect();
+                let mut pending: BTreeSet<String> = entry
+                    .pending_hosts
+                    .iter()
+                    .map(|h| normalize_host(h))
+                    .collect();
+                pending.extend(
+                    hosts
+                        .iter()
+                        .map(|h| normalize_host(h))
+                        .filter(|h| !approved.contains(h)),
+                );
+                entry.pending_hosts = pending.into_iter().collect();
+                entry.libraries = lib_values.clone();
+                entry.updated_unix = footnote_core::now_secs();
+            }
+            Ok((
+                true,
+                (
+                    entry.hosts.clone(),
+                    entry.pending_hosts.clone(),
+                    entry.consent,
+                    entry.last_run.clone(),
+                ),
+            ))
+        })?;
     Ok(json!({
-        "status": status_str(consent),
-        "enabled": enabled,
-        "crawler_enabled": crawler_enabled,
-        "project": key,
-        "name": project_name(&root),
-        "count": libs.len(),
-        "prompt": prompt_for_library_count(libs.len()),
-        "libraries": lib_values,
-        "hosts": hosts,
-        "last_run": existing.and_then(|p| p.last_run.clone()),
+        "status": status_str(current_consent), "enabled": enabled, "crawler_enabled": crawler_enabled,
+        "project": key, "name": project_name(&root), "count": libs.len(),
+        "prompt": prompt_for_library_count(libs.len()), "libraries": lib_values,
+        "hosts": shown_hosts, "pending_hosts": pending_hosts, "last_run": last_run,
     }))
+}
+
+fn normalize_host(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    if let Some((name, port)) = host.rsplit_once(':')
+        && port.parse::<u16>().is_ok()
+    {
+        return format!("{}:{port}", name.trim_end_matches('.'));
+    }
+    host.trim_end_matches('.').to_string()
 }
 
 fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Value> {
@@ -567,10 +648,8 @@ fn sync_approved_with(
                 .unwrap_or_default(),
         ))
     })?;
-    let approved_hosts: BTreeSet<String> = preserved_hosts
-        .iter()
-        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-        .collect();
+    let approved_hosts: BTreeSet<String> =
+        preserved_hosts.iter().map(|h| normalize_host(h)).collect();
 
     let mut cached = Vec::new();
     let mut uncached = Vec::new();
@@ -590,6 +669,7 @@ fn sync_approved_with(
 
     let mut doc_hosts: Vec<Option<String>> = vec![None; libs.len()];
     let mut skipped = Vec::new();
+    let mut discovered = BTreeSet::new();
     let mut resolvable = Vec::new();
     for (idx, l, site, version) in uncached {
         let reg_host = registry::host_of(&registry::registry_base(&l.eco));
@@ -599,6 +679,9 @@ fn sync_approved_with(
         {
             resolvable.push((idx, l, site, version));
         } else {
+            if let Some(host) = &reg_host {
+                discovered.insert(normalize_host(host));
+            }
             skipped.push(json!({
                 "name": l.name,
                 "ecosystem": l.eco,
@@ -645,6 +728,9 @@ fn sync_approved_with(
                     if host.as_ref().is_some_and(|h| approved_hosts.contains(h)) {
                         resolved.push((url, site, version, l.name.clone()));
                     } else {
+                        if let Some(host) = &host {
+                            discovered.insert(normalize_host(host));
+                        }
                         skipped.push(json!({
                             "name": l.name,
                             "ecosystem": l.eco,
@@ -708,7 +794,7 @@ fn sync_approved_with(
         "embedding": ingest_report["embedding"],
     });
 
-    with_store_locked(state, |store| {
+    let pending_hosts = with_store_locked(state, |store| {
         fold_project_key(store, &key);
         let current_consent = store.projects.get(&key).and_then(|p| p.consent);
         let entry = store
@@ -720,12 +806,27 @@ fn sync_approved_with(
                 consent: Some(true),
                 libraries: Vec::new(),
                 hosts: preserved_hosts.clone(),
+                pending_hosts: Vec::new(),
                 updated_unix: 0,
                 last_run: None,
             });
         // Never overwrite a concurrent `docs auto --no` opt-out (`Some(false)`) back to `Some(true)`.
         if current_consent != Some(false) {
             entry.consent = Some(true);
+        }
+        if current_consent != Some(false) {
+            let approved: BTreeSet<String> =
+                entry.hosts.iter().map(|h| normalize_host(h)).collect();
+            let mut pending: BTreeSet<String> = entry
+                .pending_hosts
+                .iter()
+                .map(|h| normalize_host(h))
+                .collect();
+            pending.extend(discovered.into_iter().filter(|h| !approved.contains(h)));
+            entry.pending_hosts = pending
+                .into_iter()
+                .filter(|h| !approved.contains(h))
+                .collect();
         }
         entry.name = project_name(root);
         entry.libraries = lib_values;
@@ -734,11 +835,14 @@ fn sync_approved_with(
         }
         entry.updated_unix = footnote_core::now_secs();
         entry.last_run = Some(last_run.clone());
-        Ok((true, ()))
+        Ok((true, entry.pending_hosts.clone()))
     })?;
 
     Ok(json!({
         "status": status,
+        "pending_hosts": pending_hosts,
+        "message": if pending_hosts.is_empty() { "No hosts await approval." } else { "Review pending hosts before approving them." },
+        "next": if pending_hosts.is_empty() { None } else { Some(format!("footnote docs auto --yes {}", key)) },
         "project": key,
         "name": project_name(root),
         "cached": cached,
@@ -754,6 +858,22 @@ mod tests {
     use super::registry::*;
     use super::*;
     use url::Url;
+
+    #[test]
+    fn old_project_state_defaults_to_no_pending_hosts() {
+        let state: ProjectState = serde_json::from_value(json!({
+            "root": "project", "name": "project", "consent": true
+        }))
+        .unwrap();
+        assert!(state.pending_hosts.is_empty());
+        assert!(
+            serde_json::to_value(state)
+                .unwrap()
+                .get("pending_hosts")
+                .is_none()
+        );
+        assert_eq!(normalize_host("Example.COM.:8080"), "example.com:8080");
+    }
 
     #[test]
     fn same_name_in_two_ecosystems_gets_two_cache_sites() {
@@ -1286,6 +1406,7 @@ mod tests {
                 consent: Some(false),
                 libraries: Vec::new(),
                 hosts: Vec::new(),
+                pending_hosts: Vec::new(),
                 updated_unix: 0,
                 last_run: None,
             },
@@ -1362,7 +1483,7 @@ mod tests {
         )
         .unwrap();
 
-        let hosts = out["hosts"].as_array().unwrap();
+        let hosts = out["pending_hosts"].as_array().unwrap();
         assert!(
             hosts
                 .iter()
@@ -1409,6 +1530,7 @@ mod tests {
                 consent: Some(true),
                 libraries: Vec::new(),
                 hosts: vec![format!("127.0.0.1:{reg_port}")],
+                pending_hosts: Vec::new(),
                 updated_unix: 0,
                 last_run: None,
             },
@@ -1531,6 +1653,7 @@ mod tests {
                 consent: Some(true),
                 libraries: Vec::new(),
                 hosts: vec!["crates.io".into(), "docs.rs".into()],
+                pending_hosts: Vec::new(),
                 updated_unix: 0,
                 last_run: None,
             },
@@ -1588,7 +1711,8 @@ mod tests {
             &default_add(),
         )
         .unwrap();
-        assert_eq!(out["status"], "queued", "{out:?}");
+        assert_eq!(out["status"], "up_to_date", "{out:?}");
+        assert_eq!(out["pending_hosts"].as_array().unwrap().len(), 1);
         let packument_hits = reg_logged
             .lock()
             .unwrap()
@@ -1658,6 +1782,7 @@ mod tests {
                     format!("127.0.0.1:{reg_port}"),
                     format!("127.0.0.1:{doc_port}"),
                 ],
+                pending_hosts: Vec::new(),
                 updated_unix: 0,
                 last_run: None,
             },
