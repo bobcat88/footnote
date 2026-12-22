@@ -68,7 +68,33 @@ const ActivityScreen = lazy(() => import("./Activity.jsx"));
 const ProjectCard = lazy(() => import("./ProjectCard.jsx"));
 
 const ALL_SCOPES = ["status", "projects", "activity"];
+const SCREEN_SCOPES = {
+  overview: ["status", "projects", "activity"],
+  inbox: ["status", "projects"],
+  projects: ["projects"],
+  code: ["status", "projects"],
+  library: [],
+  models: [],
+  plugins: [],
+  memory: [],
+  activity: [],
+  search: [],
+  usage: [],
+  skills: [],
+  enterprise: [],
+};
 const SIDEBAR_KEY = "footnote.sidebar.collapsed";
+
+function screenScopeError(screen, scopeErrors) {
+  const errors = Array.isArray(scopeErrors) ? scopeErrors : [];
+  if (errors.some((e) => e === "ENGINE_MISSING")) return "ENGINE_MISSING";
+  const required = SCREEN_SCOPES[screen] ?? ALL_SCOPES;
+  for (const scope of required) {
+    const idx = ALL_SCOPES.indexOf(scope);
+    if (idx >= 0 && errors[idx]) return errors[idx];
+  }
+  return null;
+}
 
 function readFlag(key) {
   try {
@@ -94,7 +120,7 @@ function onTitleDoubleClick(e) {
   getCurrentWindow().toggleMaximize().catch(() => {});
 }
 
-export default function App() {
+export default function App({ loadScopes = load } = {}) {
   const [[screen, view], setScreen] = useState(() => resolveLauncherRoute(location.hash, loadLastRoute()));
   const [inboxTick, setInboxTick] = useState(0);
   const [inboxSummary, setInboxSummary] = useState(null);
@@ -144,7 +170,7 @@ export default function App() {
     for (const slotIdx of targetIndices) slotSeqRef.current[slotIdx] = seq;
     const hasInboxScope = list.some((scope) => scope !== "status");
     setState((s) => ({ ...s, loading: true }));
-    const r = await load(reads, { force });
+    const r = await loadScopes(reads, { force });
     const isLatest = seq === refreshSeqRef.current;
     setState((s) => {
       const nextData = Array.isArray(s.data) ? [...s.data] : [undefined, undefined, undefined];
@@ -163,16 +189,14 @@ export default function App() {
         }
       });
       if (!applied && !isLatest) return s;
-      const nextError = nextErrors.find(Boolean);
       return {
         loading: isLatest ? false : s.loading,
         data: nextData,
         scopeErrors: nextErrors,
-        ...(nextError ? { error: nextError } : {}),
       };
     });
     if (hasInboxScope) setInboxTick((t) => t + 1);
-  }, []);
+  }, [loadScopes]);
   useEffect(() => {
     refresh(ALL_SCOPES, { force: false });
   }, [refresh]);
@@ -246,6 +270,7 @@ export default function App() {
   const inboxCounts =
     inboxSummary?.review != null ? countInboxPending({ ...inboxSummary, projects, status }) : null;
   const meta = SCREENS[screen];
+  const screenError = screenScopeError(screen, state.scopeErrors);
   useSpotlight();
   useUpdatedNote(status);
 
@@ -300,8 +325,8 @@ export default function App() {
           <Suspense fallback={<div className="body"><span className="skel big" /><span className="skel" /></div>}>
           {screen === "enterprise" ? (
             <Enterprise />
-          ) : state.error ? (
-            <Problem error={state.error} retry={() => refresh()} />
+          ) : screenError ? (
+            <Problem error={screenError} retry={() => refresh()} />
           ) : screen === "inbox" ? (
             <ReviewInbox initialTab={resolveInboxTab(view)} status={status} projects={projects} go={go} refresh={refresh} />
           ) : screen === "projects" ? (

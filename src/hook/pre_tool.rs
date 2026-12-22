@@ -823,10 +823,45 @@ fn canonical_cwd(cwd: &str) -> std::path::PathBuf {
         return p.to_path_buf();
     };
     #[cfg(windows)]
-    if let Some(s) = canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        return std::path::PathBuf::from(s);
+    if let Some(s) = canon.to_str() {
+        return normalize_canonical_cwd(s);
     }
     canon
+}
+
+#[cfg(windows)]
+fn normalize_canonical_cwd(s: &str) -> std::path::PathBuf {
+    if s.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return std::path::PathBuf::from(format!(r"\\{}", &s[8..]));
+    }
+    if s.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("//?/UNC/"))
+    {
+        return std::path::PathBuf::from(format!("//{}", &s[8..]));
+    }
+    std::path::PathBuf::from(
+        s.strip_prefix(r"\\?\")
+            .or_else(|| s.strip_prefix("//?/"))
+            .unwrap_or(s),
+    )
+}
+
+#[cfg(all(test, windows))]
+mod unc_tests {
+    #[test]
+    fn canonical_cwd_unc() {
+        for path in [
+            r"\\?\UNC\server\share\repo\file.rs",
+            r"\\?\unc\server\share\repo\file.rs",
+        ] {
+            assert_eq!(
+                super::normalize_canonical_cwd(path),
+                std::path::PathBuf::from(r"\\server\share\repo\file.rs")
+            );
+        }
+    }
 }
 
 pub(super) fn handle_pre_tool_use(

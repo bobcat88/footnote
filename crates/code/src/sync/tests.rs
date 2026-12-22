@@ -975,4 +975,101 @@ mod carry_overflow_tests {
             .unwrap();
         assert_eq!(docs, vec!["src/a.rs"]);
     }
+
+    #[test]
+    fn sync_removes_stale_docs_when_file_grows_past_parser_limit() {
+        let (_dir, root, db) = small_py_graph();
+        let ref_rows = |path: &Path| -> Vec<(String, String, Option<String>, i64, String)> {
+            let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let mut q = c
+                .prepare(
+                    "SELECT f.path, s.scip, cs.scip, r.line, r.origin \
+                     FROM refs r \
+                     JOIN files f ON f.id = r.file_id \
+                     JOIN symbols s ON s.id = r.symbol_id \
+                     LEFT JOIN symbols cs ON cs.id = r.caller_id \
+                     ORDER BY f.path, s.scip, cs.scip, r.line, r.origin",
+                )
+                .unwrap();
+            q.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let stamp_paths = |path: &Path| -> Vec<String> {
+            let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let mut q = c.prepare("SELECT path FROM stamps ORDER BY path").unwrap();
+            q.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let unresolved_rows = |path: &Path| -> Vec<(String, i64, Option<String>, String)> {
+            let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let mut q = c
+                .prepare(
+                    "SELECT f.path, u.line, cs.scip, u.name \
+                     FROM unresolved u \
+                     JOIN files f ON f.id = u.file_id \
+                     LEFT JOIN symbols cs ON cs.id = u.caller_id \
+                     ORDER BY f.path, u.line, cs.scip, u.name",
+                )
+                .unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        let before_refs = ref_rows(&db);
+        assert!(
+            before_refs
+                .iter()
+                .any(|(f, s, ..)| f == "b.py" && s.contains("a.py") && s.contains("alpha")),
+            "expected initial b.py -> a.py alpha edge, got {before_refs:?}"
+        );
+
+        let mut big = String::from("def alpha():\n    return 1\n");
+        let pad = "#x\n".repeat(usize::try_from(ts::MAX_FILE).unwrap() / 3 + 1);
+        big.push_str(&pad);
+        assert!(big.len() as u64 > ts::MAX_FILE);
+        std::fs::write(root.join("a.py"), big).unwrap();
+
+        forget_check(&db);
+        let v = sync(&root, &db).unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+
+        let db_clean = root.parent().unwrap().join("clean.db");
+        crate::index_parser(&root, &db_clean).unwrap();
+
+        let inc_snap = graph_snapshot(&db);
+        assert!(
+            !inc_snap.files.iter().any(|(p, _)| p == "a.py"),
+            "stale a.py remained in files: {:?}",
+            inc_snap.files
+        );
+        assert!(
+            !inc_snap.docs.iter().any(|(p, ..)| p == "a.py"),
+            "stale a.py remained in docs: {:?}",
+            inc_snap.docs
+        );
+        assert!(
+            !inc_snap.symbols.iter().any(|(p, ..)| p == "a.py"),
+            "stale a.py symbol remained: {:?}",
+            inc_snap.symbols
+        );
+        assert_eq!(inc_snap, graph_snapshot(&db_clean));
+        assert_eq!(ref_rows(&db), ref_rows(&db_clean));
+        assert!(
+            !ref_rows(&db)
+                .iter()
+                .any(|(_, s, ..)| s.contains("a.py") || s.contains("alpha")),
+            "stale ref to a.py/alpha remained: {:?}",
+            ref_rows(&db)
+        );
+        assert_eq!(unresolved_rows(&db), unresolved_rows(&db_clean));
+        assert_eq!(stamp_paths(&db), stamp_paths(&db_clean));
+    }
 }

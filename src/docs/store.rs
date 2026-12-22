@@ -205,7 +205,19 @@ pub(crate) fn remove_sqlite_files(db: &Path) {
 /// Fold the write-ahead log into `c`'s database file and leave WAL mode, so the database is one file (no `-wal`, no
 /// `-shm`) that can be renamed or hashed once `c` is dropped.
 pub(crate) fn checkpoint_to_single_file(c: &rusqlite::Connection) -> Result<()> {
-    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    ensure!(
+        busy == 0 && log == checkpointed,
+        "WAL checkpoint incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
+    );
+    let mode: String = c.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+    ensure!(
+        mode.eq_ignore_ascii_case("delete"),
+        "journal mode is {mode}, expected delete"
+    );
     Ok(())
 }
 
@@ -330,6 +342,25 @@ pub fn remove(state: &Path, site: &str, version: Option<&str>) -> Result<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_rejects_an_open_read_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docs.db");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE pages (id INTEGER); INSERT INTO pages VALUES (1);").unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM pages;").unwrap();
+        writer
+            .execute_batch("INSERT INTO pages VALUES (2);")
+            .unwrap();
+
+        let error = checkpoint_to_single_file(&writer).unwrap_err();
+        assert!(error.to_string().contains("checkpoint"), "{error}");
+        drop(reader);
+        checkpoint_to_single_file(&writer).unwrap();
+    }
 
     #[test]
     fn rollback_keeps_the_part_marker_when_the_old_pages_cannot_be_restored() {

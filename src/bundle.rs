@@ -473,7 +473,9 @@ fn install_file_with_limit(
         );
         if stripped {
             let c = crate::app::open(&part, true)?;
-            c.execute_batch("DELETE FROM embeddings; DELETE FROM embedding_models;")?;
+            c.execute_batch(
+                "BEGIN IMMEDIATE; DELETE FROM embeddings; DELETE FROM embedding_models; COMMIT;",
+            )?;
             docs::checkpoint_to_single_file(&c)?;
             drop(c);
         }

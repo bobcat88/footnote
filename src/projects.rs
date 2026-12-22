@@ -301,6 +301,11 @@ fn codex_command(program: &Path, out_file: &Path) -> std::process::Command {
     // `--full-auto` is rejected by Codex 0.171+ (#542); approval and sandbox are spelled out. No network (#548): the
     // sandbox reaches no host, so the push (and any exfiltration) is Footnote's job after the run.
     let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
     c.args([
         "-a",
         "never",
@@ -348,6 +353,11 @@ const CLAUDE_DENIED: [&str; 8] = [
 
 fn claude_command(program: &Path) -> std::process::Command {
     let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
     // `--tools Bash`: no Edit, Write, WebFetch or WebSearch in the run. `dontAsk`: whatever is not allowed below is refused.
     // `--setting-sources ""`: no settings file is read, neither the repository's `.claude/settings*.json` (an injected diff
     // may have written one) nor the user's. The user's own PreToolUse hooks would otherwise auto-approve every Bash
@@ -440,6 +450,11 @@ fn run_push(root: &str, args: &[String]) -> Result<()> {
     use std::process::Stdio;
     use wait_timeout::ChildExt;
     let mut cmd = footnote_core::git_command(Path::new(root))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())

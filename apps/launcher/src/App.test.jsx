@@ -1,0 +1,178 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "./App.jsx";
+
+const SAMPLE_STATUS = {
+  version: "0.34.6",
+  products: {
+    memory: { built: true, enabled: true, memories: 12, saved_last_7_days: 3, recalls_last_7_days: 9, agents: [] },
+    library: { built: true, enabled: true },
+    code: { built: true, enabled: true, graphs: 1 },
+  },
+};
+
+const SAMPLE_PROJECTS = {
+  projects: [
+    {
+      name: "alpha",
+      path: "D:/work/alpha",
+      exists: true,
+      code_graph: true,
+      memories: 4,
+      first_seen: "2026-11-01",
+      last_seen: "2026-12-22",
+      git: { uncommitted: 0 },
+    },
+  ],
+  ignored: [],
+};
+
+const SAMPLE_ACTIVITY = { days: [], most_used: [] };
+
+function makeLoader(resultsByScope) {
+  return vi.fn(async (reads) => {
+    const data = [];
+    const errors = [];
+    let hasSuccess = false;
+    for (const [scope] of reads) {
+      const entry = resultsByScope[scope];
+      if (entry && "error" in entry) {
+        data.push(undefined);
+        errors.push(entry.error);
+      } else {
+        data.push(entry?.data);
+        errors.push(undefined);
+        hasSuccess = true;
+      }
+    }
+    const firstError = errors.find(Boolean);
+    if (!hasSuccess && firstError) return { error: firstError, errors };
+    if (firstError) return { data, errors, error: firstError };
+    return { data };
+  });
+}
+
+describe("App per-scope error handling (#860)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    location.hash = "";
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    location.hash = "";
+  });
+
+  it("keeps Projects screen visible when only activity fails", async () => {
+    location.hash = "#/projects";
+    const loadScopes = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { data: SAMPLE_PROJECTS },
+      activity: { error: "activity timed out" },
+    });
+
+    render(<App loadScopes={loadScopes} />);
+
+    expect(await screen.findByRole("heading", { name: "alpha", level: 3 })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Footnote could not read its data" })).toBeNull();
+  });
+
+  it("keeps Models screen mounted when status and activity fail with non-missing errors", async () => {
+    location.hash = "#/models";
+    const loadScopes = makeLoader({
+      status: { error: "status timed out" },
+      projects: { data: SAMPLE_PROJECTS },
+      activity: { error: "activity timed out" },
+    });
+
+    render(<App loadScopes={loadScopes} />);
+
+    await waitFor(() => expect(loadScopes).toHaveBeenCalled());
+    await waitFor(() => {
+      expect(screen.queryByRole("heading", { name: "Footnote could not read its data" })).toBeNull();
+      expect(screen.queryByText(/status timed out/)).toBeNull();
+    });
+  });
+
+  it("shows Problem on Overview when its required activity scope fails", async () => {
+    location.hash = "#/overview";
+    const loadScopes = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { data: SAMPLE_PROJECTS },
+      activity: { error: "activity timed out" },
+    });
+
+    render(<App loadScopes={loadScopes} />);
+
+    expect(await screen.findByRole("heading", { name: "Footnote could not read its data" })).toBeTruthy();
+    expect(screen.getByText("activity timed out")).toBeTruthy();
+  });
+
+  it("shows Problem on Projects when the projects scope fails", async () => {
+    location.hash = "#/projects";
+    const loadScopes = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { error: "projects db locked" },
+      activity: { data: SAMPLE_ACTIVITY },
+    });
+
+    render(<App loadScopes={loadScopes} />);
+
+    expect(await screen.findByRole("heading", { name: "Footnote could not read its data" })).toBeTruthy();
+    expect(screen.getByText("projects db locked")).toBeTruthy();
+  });
+
+  it("shows Problem on Code when a required scope fails, but not when only activity fails", async () => {
+    location.hash = "#/code";
+    const activityOnlyFail = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { data: SAMPLE_PROJECTS },
+      activity: { error: "activity timed out" },
+    });
+
+    const { unmount } = render(<App loadScopes={activityOnlyFail} />);
+    await waitFor(() => expect(activityOnlyFail).toHaveBeenCalled());
+    await waitFor(() => {
+      expect(screen.queryByRole("heading", { name: "Footnote could not read its data" })).toBeNull();
+      expect(screen.queryByText("activity timed out")).toBeNull();
+    });
+    unmount();
+
+    const projectsFail = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { error: "projects db locked" },
+      activity: { data: SAMPLE_ACTIVITY },
+    });
+    render(<App loadScopes={projectsFail} />);
+    expect(await screen.findByRole("heading", { name: "Footnote could not read its data" })).toBeTruthy();
+    expect(screen.getByText("projects db locked")).toBeTruthy();
+  });
+
+  it("replaces screens globally when any scope reports ENGINE_MISSING", async () => {
+    location.hash = "#/projects";
+    const loadScopes = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { data: SAMPLE_PROJECTS },
+      activity: { error: "ENGINE_MISSING" },
+    });
+
+    render(<App loadScopes={loadScopes} />);
+
+    expect(await screen.findByRole("heading", { name: "The Footnote engine was not found" })).toBeTruthy();
+  });
+
+  it("keeps Enterprise screen accessible even on ENGINE_MISSING", async () => {
+    location.hash = "#/enterprise";
+    const loadScopes = makeLoader({
+      status: { error: "ENGINE_MISSING" },
+      projects: { error: "ENGINE_MISSING" },
+      activity: { error: "ENGINE_MISSING" },
+    });
+
+    render(<App loadScopes={loadScopes} />);
+
+    await waitFor(() => expect(loadScopes).toHaveBeenCalled());
+    expect(screen.queryByRole("heading", { name: "The Footnote engine was not found" })).toBeNull();
+  });
+});
