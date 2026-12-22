@@ -420,3 +420,48 @@ fn evaluation_split_is_clean_and_deterministic() {
         println!("EVAL_JSON_BEGIN\n{pretty}\nEVAL_JSON_END");
     }
 }
+
+#[test]
+fn folded_text_ascii_fast_path_and_unicode_fallback() {
+    let ascii = super::FoldedText::new("MAX_RETRY_COUNT <= 500 ms before 2027-01-15");
+    assert!(ascii.is_ascii_fast_path());
+    assert_eq!(
+        ascii.len(),
+        "MAX_RETRY_COUNT <= 500 ms before 2027-01-15".len()
+    );
+    assert_eq!(ascii.orig_slice(0, 15), Some("MAX_RETRY_COUNT"));
+
+    let unicode = super::FoldedText::new("Échéance avant le 2027-02-28 ≤ 5 μs");
+    assert!(!unicode.is_ascii_fast_path());
+
+    // Verify exact extraction on ASCII fast path including attached units and UPPER_SNAKE.
+    let conds = extract_conditions(11, "Set MAX_RETRIES <= 500ms unless 2 attempts fail.");
+    assert!(
+        conds
+            .iter()
+            .any(|c| c.kind == ConditionKind::Identifier && c.text == "MAX_RETRIES")
+    );
+    assert!(
+        conds
+            .iter()
+            .any(|c| c.kind == ConditionKind::ThresholdOrNumber && c.text == "<= 500ms")
+    );
+    assert!(
+        conds
+            .iter()
+            .any(|c| c.kind == ConditionKind::Exception && c.text == "unless")
+    );
+    assert!(
+        conds
+            .iter()
+            .any(|c| c.kind == ConditionKind::ThresholdOrNumber && c.text == "2 attempts")
+    );
+
+    // Untruncated render preserves exact text and SHA without truncating.
+    let text = "Keep latency <= 200ms before 2027-03-01.";
+    let r = render_with_provenance(12, text, text.len());
+    assert!(!r.truncated);
+    assert_eq!(r.rendered, text);
+    assert_eq!(r.source_sha256, hash(text.as_bytes()));
+    assert_eq!(r.baseline_dropped_conditions, 0);
+}

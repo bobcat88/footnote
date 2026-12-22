@@ -171,13 +171,48 @@ interprocess.workspace = true
 libsqlite3-sys = { path = "crates/sqlcipher-rust/libsqlite3-sys-patch" }
 
 # Release binaries: thin LTO, single codegen unit, and stripped symbols (#368).
-# opt-level "z": Windows exe 13.9 % smaller, clean build 37 % faster, no
-# measured runtime cost (#368).
+# opt-level "z" keeps cold CLI/installer/grammar crates small; hot compute crates
+# below are promoted to opt-level 3 so LLVM vectorizes/unrolls inner loops (#961).
 [profile.release]
 opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Tier A hot compute core promoted to opt-level 3 (#961): dense/lexical search, SQLite/zstd C cores,
+# pattern scanning primitives, and tree-sitter runtime. Cold crates, all tree-sitter-* grammar crates,
+# and size-heavy crates that exceeded the +2.0 MiB stripped binary budget (footnote-code, footnote-memory,
+# tantivy-columnar, regex-automata, tokenizers, fancy-regex) stay at "z". Never set panic = "abort"
+# (catch_unwind is used in production).
+[profile.release.package.footnote-search]
+opt-level = 3
+
+[profile.release.package.tantivy]
+opt-level = 3
+
+[profile.release.package.tantivy-bitpacker]
+opt-level = 3
+
+[profile.release.package.tantivy-fst]
+opt-level = 3
+
+[profile.release.package.bitpacking]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.tree-sitter]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
 
 # The profile that 'dist' will build with
 [profile.dist]

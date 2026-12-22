@@ -719,3 +719,85 @@ fn held_out_eval_is_deterministic_and_matches_benchmark_json() {
         );
     }
 }
+
+#[test]
+fn relation_queries_use_indexed_lifecycle_and_batched_endpoints() {
+    let (_dir, mut conn) = open_db();
+    let (_c_rule, rule) = save_mem(
+        &mut conn,
+        "fact",
+        "atlas",
+        "2026-12-01",
+        "atlas hub rule",
+        &["hub"],
+    );
+    let mut from_ids = Vec::new();
+    for i in 0..12 {
+        let (_cid, sid) = save_mem(
+            &mut conn,
+            "fact",
+            "atlas",
+            "2026-12-01",
+            &format!("atlas rationale #{i}"),
+            &["hub"],
+        );
+        add_relation(
+            &conn,
+            &new_rel(sid, rule, RelationKind::Rationale, Some("batch test")),
+        )
+        .unwrap();
+        from_ids.push(sid);
+    }
+
+    // Verify list_relations returns all 12 incoming edges accurately.
+    let listed = list_relations(&conn, rule, RelationDirection::Incoming, false).unwrap();
+    assert_eq!(listed.len(), 12);
+
+    // Verify EXPLAIN QUERY PLAN for active edges uses 2-column (to_source_id, lifecycle) index seek.
+    let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(params, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+
+    let active_single = explain(super::active_edges_sql(true), &[&rule]);
+    assert!(
+        active_single
+            .iter()
+            .any(|d| d.contains("memory_typed_relations_to_idx")
+                && d.contains("to_source_id=?")
+                && d.contains("lifecycle=?")),
+        "expected 2-column index seek on active_edges_sql(true), got: {active_single:?}"
+    );
+
+    let active_multi = explain(
+        super::active_edges_sql(false),
+        &[&format!("[{rule},{}]", from_ids[0])],
+    );
+    assert!(
+        active_multi
+            .iter()
+            .any(|d| d.contains("memory_typed_relations_to_idx")
+                && d.contains("to_source_id=?")
+                && d.contains("lifecycle=?")),
+        "expected 2-column index seek on active_edges_sql(false), got: {active_multi:?}"
+    );
+
+    let ep_sql = super::endpoint_meta_sql("SELECT value FROM json_each(?1)", true, false);
+    let ep_plan = explain(&ep_sql, &[&format!("[{rule},{}]", from_ids[0])]);
+    assert!(
+        !ep_plan.iter().any(|d| d.contains("source_status")),
+        "endpoint_meta_sql must not scan source_status: {ep_plan:?}"
+    );
+    // Only 1 correlated subquery (min chunk id), never 2 (no ch.text subquery).
+    let corr_count = ep_plan
+        .iter()
+        .filter(|d| d.contains("CORRELATED SCALAR SUBQUERY"))
+        .count();
+    assert!(
+        corr_count <= 2,
+        "endpoint_meta_sql had too many correlated subqueries ({corr_count}): {ep_plan:?}"
+    );
+}

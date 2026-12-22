@@ -178,7 +178,7 @@ pub(super) fn cleanup_stale_meta_temps(dir: &Path) {
     }
 }
 
-fn write_meta_payload(dir: &Path, payload: &str) -> Result<()> {
+fn write_meta_payload(dir: &Path, payload: &str, cleanup_temps: bool) -> Result<()> {
     let mut tmp = tempfile::Builder::new()
         .prefix(".footnote.json.")
         .suffix(".tmp")
@@ -190,31 +190,35 @@ fn write_meta_payload(dir: &Path, payload: &str) -> Result<()> {
     tmp.as_file().sync_all()?;
     let target = dir.join(META);
     #[cfg(windows)]
-    {
-        retry_windows_delete_pending(
-            50,
-            tmp.into_temp_path(),
-            |temp_path| temp_path.persist(&target).map_err(|e| (e.path, e.error)),
-            retryable_meta_error,
-        )
-        .with_context(|| format!("persist {}", target.display()))?;
+    let persist_res = retry_windows_delete_pending(
+        50,
+        tmp.into_temp_path(),
+        |temp_path| temp_path.persist(&target).map_err(|e| (e.path, e.error)),
+        retryable_meta_error,
+    )
+    .with_context(|| format!("persist {}", target.display()));
+    #[cfg(not(windows))]
+    let persist_res = tmp
+        .into_temp_path()
+        .persist(&target)
+        .map_err(|e| e.error)
+        .with_context(|| format!("persist {}", target.display()));
+    if let Err(err) = persist_res {
+        cleanup_stale_meta_temps(dir);
+        return Err(err);
     }
     #[cfg(not(windows))]
-    {
-        tmp.into_temp_path()
-            .persist(&target)
-            .map_err(|e| e.error)
-            .with_context(|| format!("persist {}", target.display()))?;
-        if let Ok(d) = fs::File::open(dir) {
-            // lint-ignore: let-underscore-write - best-effort parent directory sync after atomic persist
-            let _ = d.sync_all();
-        }
+    if let Ok(d) = fs::File::open(dir) {
+        // lint-ignore: let-underscore-write - best-effort parent directory sync after atomic persist
+        let _ = d.sync_all();
     }
-    cleanup_stale_meta_temps(dir);
+    if cleanup_temps {
+        cleanup_stale_meta_temps(dir);
+    }
     Ok(())
 }
 
-pub(super) fn write_built(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
+fn write_built_inner(dir: &Path, seq: i64, id: Option<i64>, cleanup_temps: bool) -> Result<()> {
     let payload = serde_json::json!({
         "built_seq": seq,
         "db_id": id,
@@ -223,7 +227,15 @@ pub(super) fn write_built(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
         "tantivy": "0.27"
     })
     .to_string();
-    write_meta_payload(dir, &payload)
+    write_meta_payload(dir, &payload, cleanup_temps)
+}
+
+pub(super) fn write_built(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
+    write_built_inner(dir, seq, id, false)
+}
+
+pub(super) fn write_built_fresh(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
+    write_built_inner(dir, seq, id, true)
 }
 
 /// A Windows reader can pin a segment after earlier files have been removed. Keep the
@@ -264,5 +276,5 @@ pub(super) fn mark_stale(dir: &Path) -> Result<()> {
         "schema": 0,
     })
     .to_string();
-    write_meta_payload(dir, &payload)
+    write_meta_payload(dir, &payload, true)
 }

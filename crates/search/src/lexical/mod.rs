@@ -26,7 +26,9 @@ mod search;
 mod tests;
 
 use analyzer::{ANALYZER, analyzer, schema};
-use build::{build_fresh_in_staging, index_chunks_and_commit, is_writer_locked, payload_seq};
+use build::{
+    SchemaFields, build_fresh_in_staging, index_chunks_and_commit, is_writer_locked, payload_seq,
+};
 use filesystem::{
     MetaState, corrupt_index_msg, leaf_no_link, read_built, read_built_with, write_built,
 };
@@ -37,6 +39,18 @@ use lock::{acquire_dir_lock, is_locked_in_process, lock_path_of, try_acquire_dir
 const SCHEMA_VERSION: u64 = 3;
 const META: &str = "footnote.json";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MetaStamp {
+    footnote: FileStamp,
+    tantivy_meta: FileStamp,
+}
+
 struct Open {
     dir: PathBuf,
     built_seq: i64,
@@ -45,15 +59,27 @@ struct Open {
     reader: IndexReader,
     body: Field,
     url: Field,
-    meta_stamp: Option<(u64, std::time::SystemTime)>,
+    meta_stamp: Option<MetaStamp>,
+    segments: search::SegmentCache,
+    has_sources: Option<bool>,
 }
 
-fn read_meta_stamp(dir: &Path) -> Option<(u64, std::time::SystemTime)> {
-    let meta = fs::symlink_metadata(dir.join(META)).ok()?;
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         return None;
     }
-    Some((meta.len(), meta.modified().ok()?))
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok()?,
+    })
+}
+
+fn read_meta_stamp(dir: &Path) -> Option<MetaStamp> {
+    Some(MetaStamp {
+        footnote: file_stamp(&dir.join(META))?,
+        tantivy_meta: file_stamp(&dir.join("meta.json"))?,
+    })
 }
 
 enum OpenMode {
@@ -265,31 +291,60 @@ fn open_with_state(
 ) -> Result<Option<Open>> {
     OPENED.with(|n| n.set(n.get() + 1));
     let (schema, id, body, url) = schema();
+    let fields = SchemaFields { id, body, url };
     if cipher_salt.is_some() {
         if let Some(cached) = find_cached(&dir, &cipher_salt, None)
             && seq > cached.built_seq
         {
             let index = cached.reader.searcher().index().clone();
-            index_chunks_and_commit(c, &index, id, body, url, cached.built_seq, seq)?;
-            cached.reader.reload()?;
+            let metas = index
+                .load_metas()
+                .with_context(|| corrupt_index_msg("", &dir, &dir, None))?;
+            // Check commit payload so a prior failed `reload()` never re-appends already-committed chunks in RAM.
+            let committed_seq = match payload_seq(&metas, &dir)? {
+                Some(p) => cached.built_seq.max(p),
+                None => cached.built_seq,
+            };
+            let (committed, has_sources) = if seq > committed_seq {
+                let outcome = index_chunks_and_commit(
+                    c,
+                    &index,
+                    fields,
+                    committed_seq,
+                    seq,
+                    cached.has_sources,
+                )?;
+                (outcome.committed, outcome.has_sources)
+            } else {
+                (false, cached.has_sources)
+            };
+            let segments = if committed || committed_seq > cached.built_seq {
+                cached.reader.reload()?;
+                search::SegmentCache::from_reader(&cached.reader, url)
+            } else {
+                cached.segments.clone()
+            };
             return Ok(Some(Open {
                 dir,
-                built_seq: seq,
+                built_seq: seq.max(committed_seq),
                 db_id: None,
                 cipher_salt,
                 reader: cached.reader.clone(),
                 body,
                 url,
                 meta_stamp: None,
+                segments,
+                has_sources,
             }));
         }
         let index = Index::create_in_ram(schema);
         index.tokenizers().register(ANALYZER, analyzer());
-        index_chunks_and_commit(c, &index, id, body, url, 0, seq)?;
+        let has_sources = index_chunks_and_commit(c, &index, fields, 0, seq, None)?.has_sources;
         let reader = index
             .reader_builder()
             .reload_policy(tantivy::ReloadPolicy::Manual)
             .try_into()?;
+        let segments = search::SegmentCache::from_reader(&reader, url);
         return Ok(Some(Open {
             dir,
             built_seq: seq,
@@ -299,6 +354,8 @@ fn open_with_state(
             body,
             url,
             meta_stamp: None,
+            segments,
+            has_sources,
         }));
     }
 
@@ -338,13 +395,18 @@ fn open_with_state(
         }
     };
 
-    let mut reused_reader: Option<IndexReader> = None;
-    let (index, built_seq) = match built {
+    let mut reused_reader: Option<(IndexReader, Option<search::SegmentCache>)> = None;
+    let (index, built_seq, has_sources) = match built {
         Some(meta_seq) => {
-            let index = Index::open_in_dir(&dir)
-                .with_context(|| corrupt_index_msg("", &dir, &dir, None))?;
+            let cached = find_cached(&dir, &cipher_salt, db_id);
+            let known_has_sources = cached.as_ref().and_then(|o| o.has_sources);
+            let index = match &cached {
+                Some(c_open) => c_open.reader.searcher().index().clone(),
+                None => Index::open_in_dir(&dir)
+                    .with_context(|| corrupt_index_msg("", &dir, &dir, None))?,
+            };
             if meta_seq >= seq && (!locked || is_ready_only()) {
-                (index, meta_seq)
+                (index, meta_seq, known_has_sources)
             } else {
                 index.tokenizers().register(ANALYZER, analyzer());
                 let metas = index
@@ -361,36 +423,59 @@ fn open_with_state(
                     if is_ready_only() {
                         return Ok(None);
                     }
-                    index_chunks_and_commit(c, &index, id, body, url, committed_seq, seq)?;
+                    let outcome = index_chunks_and_commit(
+                        c,
+                        &index,
+                        fields,
+                        committed_seq,
+                        seq,
+                        known_has_sources,
+                    )?;
                     write_built(&dir, seq, db_id)?;
-                    if let Some(cached) = find_cached(&dir, &cipher_salt, db_id)
-                        && cached.reader.reload().is_ok()
-                    {
-                        reused_reader = Some(cached.reader.clone());
+                    if let Some(cached) = cached {
+                        if !outcome.committed && committed_seq == cached.built_seq {
+                            reused_reader =
+                                Some((cached.reader.clone(), Some(cached.segments.clone())));
+                        } else if cached.reader.reload().is_ok() {
+                            reused_reader = Some((cached.reader.clone(), None));
+                        }
                     }
-                    (index, seq)
+                    (index, seq, outcome.has_sources)
                 } else {
                     if committed_seq > meta_seq && locked && !is_ready_only() {
                         write_built(&dir, committed_seq, db_id)?;
                     }
-                    (index, committed_seq)
+                    if let Some(cached) = cached {
+                        if committed_seq == cached.built_seq {
+                            reused_reader =
+                                Some((cached.reader.clone(), Some(cached.segments.clone())));
+                        } else if cached.reader.reload().is_ok() {
+                            reused_reader = Some((cached.reader.clone(), None));
+                        }
+                    }
+                    (index, committed_seq, known_has_sources)
                 }
             }
         }
         None => {
-            build_fresh_in_staging(c, &dir, schema, id, body, url, seq)?;
-            let index = Index::open_in_dir(&dir)
-                .with_context(|| corrupt_index_msg("", &dir, &dir, None))?;
-            index.tokenizers().register(ANALYZER, analyzer());
-            (index, seq)
+            let (index, has_sources) = build_fresh_in_staging(c, &dir, schema, fields, seq)?;
+            (index, seq, has_sources)
         }
     };
-    let reader = match reused_reader {
-        Some(r) => r,
-        None => index
-            .reader_builder()
-            .reload_policy(tantivy::ReloadPolicy::Manual)
-            .try_into()?,
+    let (reader, segments) = match reused_reader {
+        Some((r, Some(seg))) => (r, seg),
+        Some((r, None)) => {
+            let seg = search::SegmentCache::from_reader(&r, url);
+            (r, seg)
+        }
+        None => {
+            let r = index
+                .reader_builder()
+                .reload_policy(tantivy::ReloadPolicy::Manual)
+                .try_into()?;
+            let seg = search::SegmentCache::from_reader(&r, url);
+            (r, seg)
+        }
     };
     let meta_stamp = read_meta_stamp(&dir);
     if !locked {
@@ -413,6 +498,8 @@ fn open_with_state(
         body,
         url,
         meta_stamp,
+        segments,
+        has_sources,
     }))
 }
 
@@ -508,9 +595,28 @@ pub fn sync(c: &Connection) -> Result<Option<i64>> {
     footnote_core::no_links(&dir)?;
     let seq = sequence(c)?;
     let db_id = db_identity(c)?;
+    if matches!(
+        read_built_with(&dir, leaf_no_link, db_id),
+        Ok(MetaState::Ready(built)) if built >= seq
+    ) && let Some(cached) = take_current_cached(cell, &dir, &cipher_salt, seq, db_id)?
+    {
+        return Ok(Some(cached.built_seq));
+    }
     let _lock = acquire_dir_lock(&dir, seq, db_id)?;
     let seq = sequence(c)?;
-    Ok(open_with_state(c, dir, cipher_salt, seq, OpenMode::Locked)?.map(|o| o.built_seq))
+    if matches!(
+        read_built_with(&dir, leaf_no_link, db_id),
+        Ok(MetaState::Ready(built)) if built >= seq
+    ) && let Some(cached) = take_current_cached(cell, &dir, &cipher_salt, seq, db_id)?
+    {
+        return Ok(Some(cached.built_seq));
+    }
+    let Some(o) = open_with_state(c, dir, cipher_salt, seq, OpenMode::Locked)? else {
+        return Ok(None);
+    };
+    let built_seq = o.built_seq;
+    insert_cached(cell, std::sync::Arc::new(o))?;
+    Ok(Some(built_seq))
 }
 
 /// Chunk ids and BM25 scores matching any of the query's words, best first. `Ok(None)`: no derived index here, use FTS5.
@@ -530,13 +636,50 @@ fn insert_cached(cell: &Mutex<Vec<std::sync::Arc<Open>>>, o: std::sync::Arc<Open
             cache.remove(i);
         }
         cache.push(o);
-        if cache.len() > MAX_OPEN {
-            Some(cache.remove(0))
+        // Pin encrypted RAM indexes out of the disk-corpus LRU so browsing >32 unencrypted corpora
+        // never evicts an encrypted RAM index and forces a full 0..seq rebuild.
+        let disk_count = cache.iter().filter(|e| e.cipher_salt.is_none()).count();
+        if disk_count > MAX_OPEN {
+            cache
+                .iter()
+                .position(|e| e.cipher_salt.is_none())
+                .map(|pos| cache.remove(pos))
         } else {
             None
         }
     };
     drop(evicted);
+    Ok(())
+}
+
+fn evict_if_same(
+    cell: &Mutex<Vec<std::sync::Arc<Open>>>,
+    cached: &std::sync::Arc<Open>,
+) -> Result<()> {
+    let removed = {
+        let mut cache = cell
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
+        cache
+            .iter()
+            .position(|o| std::sync::Arc::ptr_eq(o, cached))
+            .map(|i| cache.remove(i))
+    };
+    drop(removed);
+    Ok(())
+}
+
+fn promote_cached(
+    cell: &Mutex<Vec<std::sync::Arc<Open>>>,
+    cached: &std::sync::Arc<Open>,
+) -> Result<()> {
+    let mut cache = cell
+        .lock()
+        .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
+    if let Some(i) = cache.iter().position(|o| std::sync::Arc::ptr_eq(o, cached)) {
+        cache.remove(i);
+        cache.push(cached.clone());
+    }
     Ok(())
 }
 
@@ -547,47 +690,90 @@ fn take_current_cached(
     seq: i64,
     db_id: Option<i64>,
 ) -> Result<Option<std::sync::Arc<Open>>> {
-    let cached = {
+    let found = {
         let cache = cell
             .lock()
             .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
         cache
             .iter()
-            .find(|o| o.dir == dir && &o.cipher_salt == cipher_salt && o.db_id == db_id)
-            .cloned()
+            .position(|o| o.dir == dir && &o.cipher_salt == cipher_salt && o.db_id == db_id)
+            .map(|i| (cache[i].clone(), i + 1 == cache.len()))
     };
-    let Some(cached) = cached else {
+    let Some((cached, was_last)) = found else {
         return Ok(None);
     };
     // Validate on-disk identity and metadata without holding OPEN: searches for other corpora
     // must not wait on filesystem reads. The caller checked the index directory and its ancestors.
-    let meta_current = if cached.cipher_salt.is_some() {
-        true
-    } else if let Some(stamp) = cached.meta_stamp {
-        read_meta_stamp(dir) == Some(stamp)
-    } else {
-        matches!(
-            read_built_with(dir, leaf_no_link, db_id),
-            Ok(MetaState::Ready(built)) if built >= seq
-        )
-    };
-    let current = cached.built_seq == seq && meta_current;
-    let keep_lagging = seq > cached.built_seq && meta_current;
-    if !keep_lagging {
-        let mut cache = cell
-            .lock()
-            .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
-        if let Some(i) = cache
-            .iter()
-            .position(|o| std::sync::Arc::ptr_eq(o, &cached))
-        {
-            cache.remove(i);
-            if current {
-                cache.push(cached.clone());
+    if cached.cipher_salt.is_some() {
+        if cached.built_seq == seq {
+            if !was_last {
+                promote_cached(cell, &cached)?;
             }
+            return Ok(Some(cached));
+        }
+        if seq > cached.built_seq {
+            return Ok(None);
+        }
+        evict_if_same(cell, &cached)?;
+        return Ok(None);
+    }
+
+    let current_stamp = read_meta_stamp(dir);
+    if cached.meta_stamp.is_some() && current_stamp == cached.meta_stamp {
+        if cached.built_seq == seq {
+            if !was_last {
+                promote_cached(cell, &cached)?;
+            }
+            return Ok(Some(cached));
+        }
+        if seq > cached.built_seq {
+            return Ok(None);
+        }
+        evict_if_same(cell, &cached)?;
+        return Ok(None);
+    }
+
+    // Metadata stamp changed: reload the existing IndexReader in place for incremental appends
+    // instead of destroying and reopening it; evict on same-seq rewrites, stale/corrupt state, or reload errors.
+    if let (Some(stamp), Ok(MetaState::Ready(built))) =
+        (current_stamp, read_built_with(dir, leaf_no_link, db_id))
+        && built > cached.built_seq
+    {
+        if built >= seq {
+            if cached.reader.reload().is_ok() && read_meta_stamp(dir) == Some(stamp) {
+                let segments = search::SegmentCache::from_reader(&cached.reader, cached.url);
+                let refreshed = std::sync::Arc::new(Open {
+                    dir: cached.dir.clone(),
+                    built_seq: built,
+                    db_id: cached.db_id,
+                    cipher_salt: cached.cipher_salt.clone(),
+                    reader: cached.reader.clone(),
+                    body: cached.body,
+                    url: cached.url,
+                    meta_stamp: Some(stamp),
+                    segments,
+                    has_sources: cached.has_sources,
+                });
+                let mut cache = cell
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
+                if let Some(i) = cache
+                    .iter()
+                    .position(|o| std::sync::Arc::ptr_eq(o, &cached))
+                {
+                    cache.remove(i);
+                    cache.push(refreshed.clone());
+                }
+                return Ok(Some(refreshed));
+            }
+        } else {
+            // Disk index advanced past cached.built_seq, and DB grew further: keep cached for open_with_state reload.
+            return Ok(None);
         }
     }
-    Ok(current.then_some(cached))
+
+    evict_if_same(cell, &cached)?;
+    Ok(None)
 }
 
 pub(crate) fn filtered_hits(
@@ -607,6 +793,12 @@ pub(crate) fn filtered_hits(
     let db_id = if cipher_salt.is_none() {
         // This API also accepts SQLite connections opened outside store::open.
         footnote_core::no_links(&dir)?;
+        if is_ready_only() {
+            leaf_no_link(&lock_path_of(&dir))?;
+            if is_building(&dir) {
+                return Ok(None);
+            }
+        }
         db_identity(c)?
     } else {
         None

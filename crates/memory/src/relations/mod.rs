@@ -21,7 +21,7 @@
 //! `from_source_id` (its rationale, its exception, or its replacement), with
 //! an auditable [`RelationContribution`] explaining why the edge fired.
 
-use crate::metadata::{has_handoff_context, has_table, has_tags, origins_for_ids, tags_for_ids};
+use crate::metadata::{has_table, hydrate_chunked};
 use crate::{Connection, Result, Value, bail, json, normalize_scope, parse_days, project_scope};
 use footnote_search::store::MEMORY_SCOPE;
 use rusqlite::{OptionalExtension, params};
@@ -321,15 +321,190 @@ impl RelationRecallResult {
 }
 
 #[derive(Clone, Debug)]
-struct EndpointInfo {
+struct EndpointMeta {
     source_id: i64,
     chunk_id: Option<i64>,
     kind: String,
     scope: String,
     status: String,
     observed_at: String,
-    text: String,
     is_handoff: bool,
+}
+
+struct RelationTableFlags {
+    relations: bool,
+    tags: bool,
+    origins: bool,
+    handoff_ctx: bool,
+}
+
+fn relation_table_flags(c: &Connection) -> Result<RelationTableFlags> {
+    let mut s = c.prepare_cached(
+        "SELECT name FROM sqlite_master WHERE type='table'
+         AND name IN ('memory_typed_relations','memory_tags','memory_origin','memory_handoff_context')",
+    )?;
+    let mut flags = RelationTableFlags {
+        relations: false,
+        tags: false,
+        origins: false,
+        handoff_ctx: false,
+    };
+    for name in s.query_map([], |r| r.get::<_, String>(0))? {
+        match name?.as_str() {
+            RELATIONS_TABLE => flags.relations = true,
+            "memory_tags" => flags.tags = true,
+            "memory_origin" => flags.origins = true,
+            "memory_handoff_context" => flags.handoff_ctx = true,
+            _ => {}
+        }
+    }
+    Ok(flags)
+}
+
+fn endpoint_meta_sql(ph: &str, tags_present: bool, handoff_ctx_present: bool) -> String {
+    let handoff_expr = match (tags_present, handoff_ctx_present) {
+        (false, false) => "0",
+        (true, false) => {
+            "EXISTS(SELECT 1 FROM memory_tags ht WHERE ht.source_id = m.source_id AND ht.tag = 'handoff')"
+        }
+        (false, true) => {
+            "EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id = m.source_id)"
+        }
+        (true, true) => {
+            "(EXISTS(SELECT 1 FROM memory_tags ht WHERE ht.source_id = m.source_id AND ht.tag = 'handoff') \
+             OR EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id = m.source_id))"
+        }
+    };
+    format!(
+        "SELECT m.source_id,
+                (SELECT min(ch.id) FROM chunks ch WHERE ch.source_id = m.source_id),
+                m.kind,
+                {MEMORY_SCOPE},
+                s.status,
+                m.observed_at,
+                {handoff_expr}
+         FROM memories m
+         CROSS JOIN sources s ON s.id = m.source_id
+         WHERE m.source_id IN ({ph})"
+    )
+}
+
+fn load_endpoints_meta(
+    c: &Connection,
+    source_ids: &[i64],
+    tags_present: bool,
+    handoff_ctx_present: bool,
+) -> Result<HashMap<i64, EndpointMeta>> {
+    let mut out = HashMap::with_capacity(source_ids.len());
+    if source_ids.is_empty() {
+        return Ok(out);
+    }
+    hydrate_chunked(
+        c,
+        &[],
+        source_ids,
+        |ph| endpoint_meta_sql(ph, tags_present, handoff_ctx_present),
+        |r| {
+            let sid: i64 = r.get(0)?;
+            out.insert(
+                sid,
+                EndpointMeta {
+                    source_id: sid,
+                    chunk_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    scope: normalize_scope(&r.get::<_, String>(3)?),
+                    status: r.get(4)?,
+                    observed_at: r.get(5)?,
+                    is_handoff: r.get(6)?,
+                },
+            );
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+fn active_edges_sql(single: bool) -> &'static str {
+    if single {
+        "SELECT id, from_source_id, to_source_id, relation, observed_at, source_origin, evidence_note
+         FROM memory_typed_relations
+         WHERE to_source_id = ?1 AND lifecycle = 'active'"
+    } else {
+        "SELECT id, from_source_id, to_source_id, relation, observed_at, source_origin, evidence_note
+         FROM memory_typed_relations
+         WHERE to_source_id IN (SELECT value FROM json_each(?1)) AND lifecycle = 'active'"
+    }
+}
+
+fn non_active_edges_count_sql(single: bool) -> &'static str {
+    if single {
+        "SELECT count(*) FROM memory_typed_relations WHERE to_source_id = ?1 AND lifecycle != 'active'"
+    } else {
+        "SELECT count(*) FROM memory_typed_relations WHERE to_source_id IN (SELECT value FROM json_each(?1)) AND lifecycle != 'active'"
+    }
+}
+
+fn chunk_texts_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| format!("SELECT id, text FROM chunks WHERE id IN ({ph})"),
+        |r| {
+            out.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+fn tags_for_chunk_ids(
+    c: &Connection,
+    ids: &[i64],
+    has_t: bool,
+) -> Result<HashMap<i64, Vec<String>>> {
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+    if !has_t || ids.is_empty() {
+        return Ok(out);
+    }
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, t.tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id IN ({ph}) ORDER BY c.id, t.tag"
+            )
+        },
+        |r| {
+            out.entry(r.get(0)?).or_default().push(r.get(1)?);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+fn origins_for_chunk_ids(c: &Connection, ids: &[i64], has_o: bool) -> Result<HashMap<i64, String>> {
+    let mut out = HashMap::new();
+    if !has_o || ids.is_empty() {
+        return Ok(out);
+    }
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, o.origin FROM memory_origin o JOIN chunks c ON c.source_id=o.source_id WHERE c.id IN ({ph})"
+            )
+        },
+        |r| {
+            out.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
 /// Return whether the lazy `memory_typed_relations` table already exists.
@@ -380,76 +555,29 @@ fn validate_provenance(
     Ok((obs.to_string(), origin.to_string(), note))
 }
 
-fn load_endpoint(
-    c: &Connection,
-    source_id: i64,
-    tags_present: bool,
-    handoff_ctx_present: bool,
-) -> Result<Option<EndpointInfo>> {
-    let sql = format!(
-        "SELECT m.source_id,
-                (SELECT min(ch.id) FROM chunks ch WHERE ch.source_id = m.source_id),
-                m.kind,
-                {MEMORY_SCOPE},
-                s.status,
-                m.observed_at,
-                COALESCE((SELECT ch.text FROM chunks ch WHERE ch.source_id = m.source_id ORDER BY ch.id LIMIT 1), '')
-         FROM memories m
-         JOIN sources s ON s.id = m.source_id
-         WHERE m.source_id = ?1"
-    );
-    let row = c
-        .query_row(&sql, [source_id], |r| {
-            Ok(EndpointInfo {
-                source_id: r.get(0)?,
-                chunk_id: r.get(1)?,
-                kind: r.get(2)?,
-                scope: normalize_scope(&r.get::<_, String>(3)?),
-                status: r.get(4)?,
-                observed_at: r.get(5)?,
-                text: r.get(6)?,
-                is_handoff: false,
-            })
-        })
-        .optional()?;
-    let Some(mut info) = row else {
-        return Ok(None);
-    };
-    if tags_present {
-        let tagged_handoff: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag='handoff')",
-            [source_id],
-            |r| r.get(0),
-        )?;
-        info.is_handoff |= tagged_handoff;
-    }
-    if handoff_ctx_present {
-        let has_ctx: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory_handoff_context WHERE source_id=?1)",
-            [source_id],
-            |r| r.get(0),
-        )?;
-        info.is_handoff |= has_ctx;
-    }
-    Ok(Some(info))
-}
-
 fn validate_same_scope_live_pair(
     c: &Connection,
     from_source_id: i64,
     to_source_id: i64,
-) -> Result<(EndpointInfo, EndpointInfo)> {
+) -> Result<(EndpointMeta, EndpointMeta)> {
     if from_source_id <= 0 || to_source_id <= 0 {
         bail!("relation endpoints must be positive source ids");
     }
     if from_source_id == to_source_id {
         bail!("self-loop relation refused: from_source_id == to_source_id ({from_source_id})");
     }
-    let tags_present = has_tags(c)?;
-    let handoff_ctx_present = has_handoff_context(c)?;
-    let from = load_endpoint(c, from_source_id, tags_present, handoff_ctx_present)?
+    let flags = relation_table_flags(c)?;
+    let mut eps = load_endpoints_meta(
+        c,
+        &[from_source_id, to_source_id],
+        flags.tags,
+        flags.handoff_ctx,
+    )?;
+    let from = eps
+        .remove(&from_source_id)
         .ok_or_else(|| anyhow::anyhow!("missing relation source endpoint {from_source_id}"))?;
-    let to = load_endpoint(c, to_source_id, tags_present, handoff_ctx_present)?
+    let to = eps
+        .remove(&to_source_id)
         .ok_or_else(|| anyhow::anyhow!("missing relation target endpoint {to_source_id}"))?;
 
     for ep in [&from, &to] {
@@ -499,7 +627,7 @@ fn validate_same_scope_live_pair(
     Ok((from, to))
 }
 
-fn is_endpoint_safe_for_scope(ep: &EndpointInfo, allowed_project: Option<&str>) -> bool {
+fn is_endpoint_safe_for_scope(ep: &EndpointMeta, allowed_project: Option<&str>) -> bool {
     if ep.status != "indexed"
         || ep.chunk_id.is_none()
         || ep.scope.is_empty()
@@ -627,15 +755,18 @@ fn read_raw_relation_by_id(c: &Connection, relation_id: i64) -> Result<RawRelati
 /// Retire a typed relation edge by id without deleting its provenance record.
 pub fn retire_relation(c: &Connection, relation_id: i64) -> Result<RelationRecord> {
     let raw = read_raw_relation_by_id(c, relation_id)?;
-    let tags_present = has_tags(c)?;
-    let handoff_ctx_present = has_handoff_context(c)?;
-    let from = load_endpoint(c, raw.from_source_id, tags_present, handoff_ctx_present)?;
-    let to = load_endpoint(c, raw.to_source_id, tags_present, handoff_ctx_present)?;
-    let scope = match (from, to) {
+    let flags = relation_table_flags(c)?;
+    let eps = load_endpoints_meta(
+        c,
+        &[raw.from_source_id, raw.to_source_id],
+        flags.tags,
+        flags.handoff_ctx,
+    )?;
+    let scope = match (eps.get(&raw.from_source_id), eps.get(&raw.to_source_id)) {
         (Some(f), Some(t))
             if f.scope == t.scope && !f.scope.is_empty() && f.scope != "personal" =>
         {
-            f.scope
+            f.scope.clone()
         }
         _ => bail!(
             "cannot retire cross-scope, personal, or missing-endpoint relation {}",
@@ -690,7 +821,8 @@ pub fn list_relations(
     direction: RelationDirection,
     include_retired: bool,
 ) -> Result<Vec<RelationRecord>> {
-    if !has_relations_table(c)? {
+    let flags = relation_table_flags(c)?;
+    if !flags.relations {
         return Ok(Vec::new());
     }
     let dir_clause = match direction {
@@ -709,7 +841,7 @@ pub fn list_relations(
          WHERE {dir_clause}{lc_clause}
          ORDER BY observed_at DESC, id DESC"
     );
-    let mut stmt = c.prepare(&sql)?;
+    let mut stmt = c.prepare_cached(&sql)?;
     let raw_rows: Vec<_> = stmt
         .query_map([source_id], |r| {
             Ok((
@@ -724,9 +856,11 @@ pub fn list_relations(
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let tags_present = has_tags(c)?;
-    let handoff_ctx_present = has_handoff_context(c)?;
-    let mut out = Vec::new();
+    if raw_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parsed_rows = Vec::with_capacity(raw_rows.len());
+    let mut endpoint_ids = Vec::with_capacity(raw_rows.len() * 2);
     for (id, from_id, to_id, rel_s, lc_s, observed_at, source_origin, evidence_note) in raw_rows {
         let Ok(relation) = RelationKind::parse(&rel_s) else {
             continue;
@@ -737,10 +871,30 @@ pub fn list_relations(
         if from_id == to_id {
             continue;
         }
-        let (Some(from), Some(to)) = (
-            load_endpoint(c, from_id, tags_present, handoff_ctx_present)?,
-            load_endpoint(c, to_id, tags_present, handoff_ctx_present)?,
-        ) else {
+        endpoint_ids.push(from_id);
+        endpoint_ids.push(to_id);
+        parsed_rows.push((
+            id,
+            from_id,
+            to_id,
+            relation,
+            lifecycle,
+            observed_at,
+            source_origin,
+            evidence_note,
+        ));
+    }
+    if parsed_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    endpoint_ids.sort_unstable();
+    endpoint_ids.dedup();
+    let endpoints = load_endpoints_meta(c, &endpoint_ids, flags.tags, flags.handoff_ctx)?;
+    let mut out = Vec::new();
+    for (id, from_id, to_id, relation, lifecycle, observed_at, source_origin, evidence_note) in
+        parsed_rows
+    {
+        let (Some(from), Some(to)) = (endpoints.get(&from_id), endpoints.get(&to_id)) else {
             continue;
         };
         if from.status != "indexed"
@@ -764,7 +918,7 @@ pub fn list_relations(
             observed_at,
             source_origin,
             evidence_note,
-            scope: from.scope,
+            scope: from.scope.clone(),
         });
     }
     Ok(out)
@@ -772,12 +926,16 @@ pub fn list_relations(
 
 fn chunk_to_source_map(c: &Connection, chunk_ids: &[i64]) -> Result<HashMap<i64, i64>> {
     let mut out = HashMap::with_capacity(chunk_ids.len());
-    let mut stmt = c.prepare_cached("SELECT source_id FROM chunks WHERE id=?1")?;
-    for &cid in chunk_ids {
-        if let Some(sid) = stmt.query_row([cid], |r| r.get::<_, i64>(0)).optional()? {
-            out.insert(cid, sid);
-        }
-    }
+    hydrate_chunked(
+        c,
+        &[],
+        chunk_ids,
+        |ph| format!("SELECT id, source_id FROM chunks WHERE id IN ({ph})"),
+        |r| {
+            out.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -809,7 +967,8 @@ pub fn expand_recall_with_relations(
 ) -> Result<RelationRecallResult> {
     config.validate()?;
     let base_memories = baseline["memories"].as_array().cloned().unwrap_or_default();
-    if !has_relations_table(c)? {
+    let flags = relation_table_flags(c)?;
+    if !flags.relations {
         return Ok(RelationRecallResult {
             mode: RelationMode::OneHopTyped,
             table_present: false,
@@ -828,13 +987,17 @@ pub fn expand_recall_with_relations(
         .filter_map(|m| m["id"].as_i64())
         .collect();
     let chunk_to_source = chunk_to_source_map(c, &seed_chunk_ids)?;
-    let seed_source_ids: Vec<i64> = seed_chunk_ids
-        .iter()
-        .filter_map(|cid| chunk_to_source.get(cid).copied())
-        .collect();
-    let baseline_source_set: HashSet<i64> = seed_source_ids.iter().copied().collect();
+    let mut unique_seed_ids: Vec<i64> = Vec::with_capacity(seed_chunk_ids.len());
+    let mut baseline_source_set: HashSet<i64> = HashSet::with_capacity(seed_chunk_ids.len());
+    for cid in &seed_chunk_ids {
+        if let Some(&sid) = chunk_to_source.get(cid)
+            && baseline_source_set.insert(sid)
+        {
+            unique_seed_ids.push(sid);
+        }
+    }
 
-    if seed_source_ids.is_empty()
+    if unique_seed_ids.is_empty()
         || config.max_expansions_per_seed == 0
         || config.max_total_expansions == 0
     {
@@ -851,139 +1014,178 @@ pub fn expand_recall_with_relations(
         });
     }
 
-    let tags_present = has_tags(c)?;
-    let handoff_ctx_present = has_handoff_context(c)?;
-    let mut stmt = c.prepare_cached(
-        "SELECT id, from_source_id, to_source_id, relation, lifecycle, observed_at, source_origin, evidence_note
-         FROM memory_typed_relations
-         WHERE to_source_id = ?1",
-    )?;
+    let mut endpoint_cache =
+        load_endpoints_meta(c, &unique_seed_ids, flags.tags, flags.handoff_ctx)?;
+    let safe_seed_ids: Vec<i64> = unique_seed_ids
+        .into_iter()
+        .filter(|sid| {
+            endpoint_cache
+                .get(sid)
+                .is_some_and(|ep| is_endpoint_safe_for_scope(ep, project))
+        })
+        .collect();
+    if safe_seed_ids.is_empty() {
+        return Ok(RelationRecallResult {
+            mode: RelationMode::OneHopTyped,
+            table_present: true,
+            hops_executed: HARD_MAX_HOPS,
+            memories: base_memories,
+            baseline,
+            added_memories: Vec::new(),
+            contributions: Vec::new(),
+            replaced_source_ids: Vec::new(),
+            skipped_edges: 0,
+        });
+    }
 
-    let mut added_source_set: HashSet<i64> = HashSet::new();
-    let mut contributions: Vec<RelationContribution> = Vec::new();
-    let mut added_specs: Vec<(i64, EndpointInfo, RelationContribution)> = Vec::new();
-    let mut replaced_by_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    struct RawActiveEdge {
+        edge_id: i64,
+        from_id: i64,
+        relation: RelationKind,
+        observed_at: String,
+        source_origin: String,
+        evidence_note: Option<String>,
+    }
+
+    let mut edges_by_via: HashMap<i64, Vec<RawActiveEdge>> = HashMap::new();
+    let mut missing_target_ids: Vec<i64> = Vec::new();
     let mut skipped_edges = 0usize;
-    let mut seen_seed_ids: HashSet<i64> = HashSet::new();
-    let mut total_added = 0usize;
 
-    for &via_source_id in &seed_source_ids {
-        // Deduplicate seeds if baseline ever referenced two chunks of one source.
-        if !seen_seed_ids.insert(via_source_id) {
-            continue;
-        }
-        let Some(via_ep) = load_endpoint(c, via_source_id, tags_present, handoff_ctx_present)?
-        else {
-            continue;
-        };
-        if !is_endpoint_safe_for_scope(&via_ep, project) {
-            continue;
-        }
-
-        let mut raw_edges: Vec<(i64, i64, RelationKind, String, String, Option<String>)> =
-            Vec::new();
-        let mut rows = stmt.query([via_source_id])?;
+    let read_active = |stmt: &mut rusqlite::CachedStatement<'_>,
+                       param: &dyn rusqlite::ToSql,
+                       edges_by_via: &mut HashMap<i64, Vec<RawActiveEdge>>,
+                       missing_target_ids: &mut Vec<i64>,
+                       skipped_edges: &mut usize|
+     -> Result<()> {
+        let mut rows = stmt.query([param])?;
         while let Some(r) = rows.next()? {
             let edge_id: i64 = r.get(0)?;
             let from_id: i64 = r.get(1)?;
             let to_id: i64 = r.get(2)?;
             let rel_s: String = r.get(3)?;
-            let lc_s: String = r.get(4)?;
-            let observed_at: String = r.get(5)?;
-            let source_origin: String = r.get(6)?;
-            let evidence_note: Option<String> = r.get(7)?;
+            let observed_at: String = r.get(4)?;
+            let source_origin: String = r.get(5)?;
+            let evidence_note: Option<String> = r.get(6)?;
 
             let Ok(relation) = RelationKind::parse(&rel_s) else {
-                skipped_edges += 1;
+                *skipped_edges += 1;
                 continue;
             };
-            let Ok(lifecycle) = RelationLifecycle::parse(&lc_s) else {
-                skipped_edges += 1;
-                continue;
-            };
-            if lifecycle != RelationLifecycle::Active
-                || !config.allows_kind(relation)
-                || from_id == to_id
-                || to_id != via_source_id
-            {
-                skipped_edges += 1;
+            if !config.allows_kind(relation) || from_id == to_id {
+                *skipped_edges += 1;
                 continue;
             }
-            raw_edges.push((
+            if !endpoint_cache.contains_key(&from_id) {
+                missing_target_ids.push(from_id);
+            }
+            edges_by_via.entry(to_id).or_default().push(RawActiveEdge {
                 edge_id,
                 from_id,
                 relation,
                 observed_at,
                 source_origin,
                 evidence_note,
-            ));
+            });
         }
-        drop(rows);
+        Ok(())
+    };
+
+    let non_active_skipped: i64 = if let [single_seed] = safe_seed_ids.as_slice() {
+        let mut active_stmt = c.prepare_cached(active_edges_sql(true))?;
+        read_active(
+            &mut active_stmt,
+            single_seed,
+            &mut edges_by_via,
+            &mut missing_target_ids,
+            &mut skipped_edges,
+        )?;
+        let mut count_stmt = c.prepare_cached(non_active_edges_count_sql(true))?;
+        count_stmt.query_row([single_seed], |r| r.get(0))?
+    } else {
+        let seeds_json = serde_json::to_string(&safe_seed_ids)?;
+        let mut active_stmt = c.prepare_cached(active_edges_sql(false))?;
+        read_active(
+            &mut active_stmt,
+            &seeds_json,
+            &mut edges_by_via,
+            &mut missing_target_ids,
+            &mut skipped_edges,
+        )?;
+        let mut count_stmt = c.prepare_cached(non_active_edges_count_sql(false))?;
+        count_stmt.query_row([&seeds_json], |r| r.get(0))?
+    };
+    skipped_edges += usize::try_from(non_active_skipped).unwrap_or(0);
+
+    if !missing_target_ids.is_empty() {
+        missing_target_ids.sort_unstable();
+        missing_target_ids.dedup();
+        let loaded_targets =
+            load_endpoints_meta(c, &missing_target_ids, flags.tags, flags.handoff_ctx)?;
+        endpoint_cache.extend(loaded_targets);
+    }
+
+    let mut added_source_set: HashSet<i64> = HashSet::new();
+    let mut contributions: Vec<RelationContribution> = Vec::new();
+    let mut added_specs: Vec<(i64, i64, usize)> = Vec::new();
+    let mut replaced_by_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut total_added = 0usize;
+
+    for via_source_id in safe_seed_ids {
+        let Some(mut raw_edges) = edges_by_via.remove(&via_source_id) else {
+            continue;
+        };
+        let Some(via_ep) = endpoint_cache.get(&via_source_id) else {
+            continue;
+        };
 
         // Deterministic ordering: replaces -> exception -> rationale, newest observed_at, highest id.
         raw_edges.sort_by(|a, b| {
-            a.2.priority()
-                .cmp(&b.2.priority())
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| b.0.cmp(&a.0))
+            a.relation
+                .priority()
+                .cmp(&b.relation.priority())
+                .then_with(|| b.observed_at.cmp(&a.observed_at))
+                .then_with(|| b.edge_id.cmp(&a.edge_id))
         });
 
         let mut added_for_seed = 0usize;
-        for (edge_id, target_source_id, relation, observed_at, source_origin, evidence_note) in
-            raw_edges
-        {
-            let Some(target_ep) =
-                load_endpoint(c, target_source_id, tags_present, handoff_ctx_present)?
-            else {
+        for edge in raw_edges {
+            let Some(target_ep) = endpoint_cache.get(&edge.from_id) else {
                 skipped_edges += 1;
                 continue;
             };
             // Fail-closed: enforce live/public/non-handoff/same-scope on raw DB rows too.
-            if !is_endpoint_safe_for_scope(&target_ep, project) || target_ep.scope != via_ep.scope {
+            if !is_endpoint_safe_for_scope(target_ep, project) || target_ep.scope != via_ep.scope {
                 skipped_edges += 1;
                 continue;
             }
 
-            if relation == RelationKind::Replaces {
+            if edge.relation == RelationKind::Replaces {
                 let entry = replaced_by_map.entry(via_source_id).or_default();
-                if !entry.contains(&target_source_id) {
-                    entry.push(target_source_id);
+                if !entry.contains(&edge.from_id) {
+                    entry.push(edge.from_id);
                 }
             }
 
             let reason = format_reason(
-                relation,
-                target_source_id,
+                edge.relation,
+                edge.from_id,
                 via_source_id,
-                &observed_at,
-                &source_origin,
-                evidence_note.as_deref(),
+                &edge.observed_at,
+                &edge.source_origin,
+                edge.evidence_note.as_deref(),
             );
 
-            if baseline_source_set.contains(&target_source_id) {
+            if baseline_source_set.contains(&edge.from_id)
+                || added_source_set.contains(&edge.from_id)
+            {
                 contributions.push(RelationContribution {
-                    relation_id: edge_id,
-                    relation,
+                    relation_id: edge.edge_id,
+                    relation: edge.relation,
                     via_source_id,
-                    target_source_id,
-                    observed_at,
-                    source_origin,
-                    evidence_note,
-                    newly_added: false,
-                    reason,
-                });
-                continue;
-            }
-
-            if added_source_set.contains(&target_source_id) {
-                contributions.push(RelationContribution {
-                    relation_id: edge_id,
-                    relation,
-                    via_source_id,
-                    target_source_id,
-                    observed_at,
-                    source_origin,
-                    evidence_note,
+                    target_source_id: edge.from_id,
+                    observed_at: edge.observed_at,
+                    source_origin: edge.source_origin,
+                    evidence_note: edge.evidence_note,
                     newly_added: false,
                     reason,
                 });
@@ -997,54 +1199,62 @@ pub fn expand_recall_with_relations(
                 continue;
             }
 
-            let contrib = RelationContribution {
-                relation_id: edge_id,
-                relation,
+            let contrib_idx = contributions.len();
+            added_source_set.insert(edge.from_id);
+            contributions.push(RelationContribution {
+                relation_id: edge.edge_id,
+                relation: edge.relation,
                 via_source_id,
-                target_source_id,
-                observed_at,
-                source_origin,
-                evidence_note,
+                target_source_id: edge.from_id,
+                observed_at: edge.observed_at,
+                source_origin: edge.source_origin,
+                evidence_note: edge.evidence_note,
                 newly_added: true,
                 reason,
-            };
-            added_source_set.insert(target_source_id);
-            contributions.push(contrib.clone());
-            added_specs.push((via_source_id, target_ep, contrib));
+            });
+            added_specs.push((via_source_id, edge.from_id, contrib_idx));
             added_for_seed += 1;
             total_added += 1;
         }
     }
 
-    let added_chunk_ids: Vec<i64> = added_specs
-        .iter()
-        .filter_map(|(_, ep, _)| ep.chunk_id)
-        .collect();
-    let tag_map = tags_for_ids(c, &added_chunk_ids)?;
-    let origin_map = origins_for_ids(c, &added_chunk_ids)?;
-
-    let mut added_by_via: HashMap<i64, Vec<Value>> = HashMap::new();
+    let mut added_by_via: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut added_memories: Vec<Value> = Vec::with_capacity(added_specs.len());
-    for (via_source_id, ep, contrib) in added_specs {
-        let Some(chunk_id) = ep.chunk_id else {
-            continue;
-        };
-        let tags = tag_map.get(&chunk_id).cloned().unwrap_or_default();
-        let origin = origin_map.get(&chunk_id).cloned();
-        let entry = json!({
-            "id": chunk_id,
-            "source_id": ep.source_id,
-            "kind": ep.kind,
-            "scope": ep.scope,
-            "observed_at": ep.observed_at,
-            "tags": tags,
-            "origin": origin,
-            "text": ep.text,
-            "score": Value::Null,
-            "relation_contribution": contrib.to_json(),
-        });
-        added_memories.push(entry.clone());
-        added_by_via.entry(via_source_id).or_default().push(entry);
+    if !added_specs.is_empty() {
+        let added_chunk_ids: Vec<i64> = added_specs
+            .iter()
+            .filter_map(|(_, tid, _)| endpoint_cache.get(tid).and_then(|ep| ep.chunk_id))
+            .collect();
+        let text_map = chunk_texts_for_ids(c, &added_chunk_ids)?;
+        let tag_map = tags_for_chunk_ids(c, &added_chunk_ids, flags.tags)?;
+        let origin_map = origins_for_chunk_ids(c, &added_chunk_ids, flags.origins)?;
+
+        for (via_source_id, target_source_id, contrib_idx) in added_specs {
+            let Some(ep) = endpoint_cache.get(&target_source_id) else {
+                continue;
+            };
+            let Some(chunk_id) = ep.chunk_id else {
+                continue;
+            };
+            let tags = tag_map.get(&chunk_id).cloned().unwrap_or_default();
+            let origin = origin_map.get(&chunk_id).cloned();
+            let text = text_map.get(&chunk_id).map_or("", String::as_str);
+            let entry = json!({
+                "id": chunk_id,
+                "source_id": ep.source_id,
+                "kind": ep.kind,
+                "scope": ep.scope,
+                "observed_at": ep.observed_at,
+                "tags": tags,
+                "origin": origin,
+                "text": text,
+                "score": Value::Null,
+                "relation_contribution": contributions[contrib_idx].to_json(),
+            });
+            let idx = added_memories.len();
+            added_memories.push(entry);
+            added_by_via.entry(via_source_id).or_default().push(idx);
+        }
     }
 
     let mut memories: Vec<Value> = Vec::with_capacity(base_memories.len() + added_memories.len());
@@ -1063,9 +1273,11 @@ pub fn expand_recall_with_relations(
         }
         memories.push(item);
         if let Some(sid) = via_source
-            && let Some(extras) = added_by_via.remove(&sid)
+            && let Some(indices) = added_by_via.remove(&sid)
         {
-            memories.extend(extras);
+            for idx in indices {
+                memories.push(added_memories[idx].clone());
+            }
         }
     }
 

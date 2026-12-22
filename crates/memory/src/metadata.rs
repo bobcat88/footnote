@@ -390,25 +390,105 @@ pub(crate) fn is_meta_tag(t: &str) -> bool {
     META_TAGS.contains(&t)
 }
 
+const MAX_TAG_LEN: usize = 32;
+const PROMPT_TAG_MAX_NGRAMS: usize = 128;
+
+fn prompt_tag_ngrams(trimmed: &str) -> Option<Vec<String>> {
+    let words: Vec<&str> = trimmed.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut seen: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    let mut buf = String::with_capacity(MAX_TAG_LEN);
+    for i in 0..words.len() {
+        if words[i].len() > MAX_TAG_LEN {
+            continue;
+        }
+        buf.clear();
+        buf.push_str(words[i]);
+        if !is_meta_tag(&buf) && seen.insert(buf.clone()) && seen.len() > PROMPT_TAG_MAX_NGRAMS {
+            return None;
+        }
+        for word in &words[i + 1..] {
+            if buf.len() + 1 + word.len() > MAX_TAG_LEN {
+                break;
+            }
+            buf.push('-');
+            buf.push_str(word);
+            if !is_meta_tag(&buf) && seen.insert(buf.clone()) && seen.len() > PROMPT_TAG_MAX_NGRAMS
+            {
+                return None;
+            }
+        }
+    }
+    let mut ngrams: Vec<String> = seen.into_iter().collect();
+    ngrams.sort_unstable();
+    Some(ngrams)
+}
+
+fn prompt_tags_ngram_sql(has_handoff_context: bool) -> String {
+    let recall_cond = crate::scope::recall_where_with_handoff(
+        ScopeFilter::GlobalOr("?1"),
+        true,
+        has_handoff_context,
+    )
+    .replacen("s.status='indexed'", "+s.status='indexed'", 1);
+    format!(
+        "SELECT dt.value
+         FROM (SELECT DISTINCT value FROM json_each(?2)) dt
+         WHERE dt.value NOT IN ({META_TAGS_SQL})
+           AND EXISTS (
+               SELECT 1
+               FROM memory_tags t
+               CROSS JOIN memories m ON m.source_id=t.source_id
+               CROSS JOIN sources s ON s.id=m.source_id
+               WHERE t.tag=dt.value AND {recall_cond}
+           )
+         ORDER BY dt.value
+         LIMIT {MAX_TAGS}"
+    )
+}
+
+fn prompt_tags_fallback_sql(has_handoff_context: bool) -> String {
+    let recall_cond = crate::scope::recall_where_with_handoff(
+        ScopeFilter::GlobalOr("?1"),
+        true,
+        has_handoff_context,
+    )
+    .replacen("s.status='indexed'", "+s.status='indexed'", 1);
+    format!(
+        "SELECT DISTINCT t.tag
+         FROM memories m
+         CROSS JOIN sources s ON s.id=m.source_id
+         CROSS JOIN memory_tags t ON t.source_id=m.source_id
+         WHERE {recall_cond}
+           AND t.tag NOT IN ({META_TAGS_SQL})
+         ORDER BY t.tag"
+    )
+}
+
 /// Tag engine: the existing tags that appear as whole words in a prompt (`t3-code` matches "T3 Code"). No tag word, no filter.
 /// shortcut: exact English words only (a French prompt saying "démon" does not name `daemon`); add per-tag synonyms if the
 /// review shows French prompts lose the filter's benefit.
 pub fn prompt_tags(c: &Connection, prompt: &str, project: Option<&str>) -> Result<Vec<String>> {
-    if !has_tags(c)? {
+    let padded = normalize_padded(prompt, true);
+    let trimmed = padded.trim();
+    if trimmed.is_empty() || !has_tags(c)? {
         return Ok(vec![]);
     }
-    let padded = normalize_padded(prompt, true);
     let scope = project.map(normalize_scope).unwrap_or_default();
-    let mut s = c.prepare_cached(&format!(
-        "SELECT DISTINCT t.tag FROM memory_tags t JOIN memories m ON m.source_id=t.source_id
-         JOIN sources s ON s.id=m.source_id WHERE {}
-         AND t.tag NOT IN ({META_TAGS_SQL}) ORDER BY t.tag",
-        crate::scope::recall_where_with_handoff(
-            ScopeFilter::GlobalOr("?1"),
-            true,
-            has_handoff_context(c)?
-        )
-    ))?;
+    let has_hc = has_handoff_context(c)?;
+    if let Some(ngrams) = prompt_tag_ngrams(trimmed) {
+        if ngrams.is_empty() {
+            return Ok(vec![]);
+        }
+        let ngrams_json = serde_json::to_string(&ngrams)?;
+        let mut s = c.prepare_cached(&prompt_tags_ngram_sql(has_hc))?;
+        return Ok(s
+            .query_map(params![scope, ngrams_json], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    let mut s = c.prepare_cached(&prompt_tags_fallback_sql(has_hc))?;
     let tags = s
         .query_map([scope], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1185,5 +1265,115 @@ mod tests {
             allocs <= 10,
             "candidate_pool warm hit allocs={allocs} exceeded ceiling 10"
         );
+    }
+
+    #[test]
+    fn prompt_tags_explain_avoids_source_status_and_matches_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        crate::write::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-01", "text": "t3 code note", "tags": ["t3-code", "rust", "locked"]},
+                {"kind": "fact", "scope": "global", "observed_at": "2026-12-02", "text": "global sql", "tags": ["sqlite", "wal-mode"]},
+                {"kind": "fact", "scope": "other", "observed_at": "2026-12-03", "text": "other project", "tags": ["other-tag"]},
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+
+        for has_hc in [false, true] {
+            if has_hc {
+                c.execute_batch(crate::HANDOFF_CONTEXT).unwrap();
+            }
+            let ngram_sql = format!("EXPLAIN QUERY PLAN {}", prompt_tags_ngram_sql(has_hc));
+            let ngram_plan: Vec<String> = c
+                .prepare(&ngram_sql)
+                .unwrap()
+                .query_map(["proj", r#"["rust","t3-code"]"#], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                !ngram_plan.iter().any(|d| d.contains("source_status")),
+                "prompt_tags ngram plan must not scan source_status (has_hc={has_hc}): {ngram_plan:?}"
+            );
+            assert!(
+                ngram_plan.iter().any(|d| d.contains("memory_tags_by_tag")),
+                "prompt_tags ngram plan must seek memory_tags_by_tag (has_hc={has_hc}): {ngram_plan:?}"
+            );
+
+            let fallback_sql = format!("EXPLAIN QUERY PLAN {}", prompt_tags_fallback_sql(has_hc));
+            let fallback_plan: Vec<String> = c
+                .prepare(&fallback_sql)
+                .unwrap()
+                .query_map(["proj"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                !fallback_plan.iter().any(|d| d.contains("source_status")),
+                "prompt_tags fallback plan must not scan source_status (has_hc={has_hc}): {fallback_plan:?}"
+            );
+            assert!(
+                fallback_plan
+                    .first()
+                    .is_some_and(|d| d.contains("memory_scope_norm")),
+                "prompt_tags fallback plan must drive from memory_scope_norm (has_hc={has_hc}): {fallback_plan:?}"
+            );
+        }
+
+        // Empty / punctuation-only prompts return empty immediately (0 SQL).
+        assert_eq!(
+            prompt_tags(&c, "", Some("proj")).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            prompt_tags(&c, "   !!! --- ...  ", Some("proj")).unwrap(),
+            Vec::<String>::new()
+        );
+
+        // Standard prompt matching hyphenated & unigram tags, excluding meta tags & other scopes.
+        assert_eq!(
+            prompt_tags(
+                &c,
+                "Check T3 Code with SQLite WAL mode, locked rust, and other tag",
+                Some("proj")
+            )
+            .unwrap(),
+            vec!["rust", "sqlite", "t3-code", "wal-mode"]
+        );
+
+        // Huge prompt (> 128 n-grams) exercises the CROSS JOIN fallback and matches exact parity.
+        let filler: String = (0..140).map(|i| format!("w{i} ")).collect();
+        let huge_prompt = format!("{filler} T3 Code sqlite wal mode rust locked other tag");
+        assert!(prompt_tag_ngrams(normalize_padded(&huge_prompt, true).trim()).is_none());
+        assert_eq!(
+            prompt_tags(&c, &huge_prompt, Some("proj")).unwrap(),
+            vec!["rust", "sqlite", "t3-code", "wal-mode"]
+        );
+
+        // MAX_TAGS cap + sorted dedup parity (both fast path and fallback).
+        let many: Vec<Value> = (0..15)
+            .map(|i| {
+                json!({
+                    "kind": "fact",
+                    "scope": "proj",
+                    "observed_at": "2026-12-04",
+                    "text": format!("many tag note {i}"),
+                    "tags": [format!("tag-{i:02}")],
+                })
+            })
+            .collect();
+        crate::write::remember(&mut c, &Value::Array(many), &[], "cli").unwrap();
+        let all_tags_prompt: String = (0..15).map(|i| format!("tag {i:02} ")).collect();
+        let expected: Vec<String> = (0..MAX_TAGS).map(|i| format!("tag-{i:02}")).collect();
+        assert_eq!(
+            prompt_tags(&c, &all_tags_prompt, Some("proj")).unwrap(),
+            expected
+        );
+        let huge_all = format!("{filler} {all_tags_prompt}");
+        assert_eq!(prompt_tags(&c, &huge_all, Some("proj")).unwrap(), expected);
     }
 }
