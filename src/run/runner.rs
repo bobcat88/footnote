@@ -209,6 +209,12 @@ pub(super) fn read_input(opts: &RunOptions, cwd: &Path) -> Result<Input> {
             log_lean_run(family, total_bytes, summary.len(), handle_id.as_deref(), 0);
             return Ok(Input::Done(0));
         }
+        if opts.raw {
+            let mut output = std::io::stdout().lock();
+            output.write_all(&bytes)?;
+            output.flush()?;
+            return Ok(Input::Done(0));
+        }
         let raw_output = String::from_utf8(bytes).context("read stdin")?;
         return Ok(Input::Captured {
             raw_output,
@@ -1154,6 +1160,13 @@ pub(super) fn spawn_and_capture_with(
             handle_id.as_deref(),
             exit_code,
         );
+        return Ok((None, exit_code, blocked));
+    }
+
+    if cfg.raw {
+        out_stream.write_all(&stderr_bytes)?;
+        out_stream.write_all(&stdout_bytes)?;
+        out_stream.flush()?;
         return Ok((None, exit_code, blocked));
     }
 

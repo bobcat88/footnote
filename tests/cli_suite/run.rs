@@ -4,6 +4,46 @@ use serde_json::Value;
 use std::fs;
 use tempfile::TempDir;
 
+fn check_raw_non_utf8(repetitions: usize, stream: &str) {
+    let state = TempDir::new().unwrap();
+    let expected = [0xff, 0xfe, 0x80, 0x00].repeat(repetitions);
+    let output = if stream == "stdin" {
+        common::cli_cmd(state.path())
+            .args(["run", "--stdin", "--raw"])
+            .write_stdin(expected.clone())
+            .output()
+            .unwrap()
+    } else {
+        let script =
+            format!("import sys; sys.{stream}.buffer.write(bytes([255,254,128,0])*{repetitions})");
+        common::cli_cmd(state.path())
+            .args(["run", "--raw", "--", "python", "-c", &script])
+            .output()
+            .unwrap()
+    };
+    assert!(output.status.success(), "{:?}", output.status);
+    assert!(
+        output.stdout == expected,
+        "{stream}, repetitions={repetitions}"
+    );
+}
+
+#[test]
+fn raw_preserves_non_utf8_stdin() {
+    for repetitions in [1, 2 * 1024 * 1024 + 1] {
+        check_raw_non_utf8(repetitions, "stdin");
+    }
+}
+
+#[test]
+fn raw_preserves_non_utf8_child_output() {
+    for repetitions in [1, 2 * 1024 * 1024 + 1] {
+        for stream in ["stdout", "stderr"] {
+            check_raw_non_utf8(repetitions, stream);
+        }
+    }
+}
+
 #[test]
 fn run_preserves_exit_code_and_shortens_with_reversible_handle() {
     let state = TempDir::new().unwrap();

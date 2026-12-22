@@ -19,9 +19,9 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
     },
     time::{Duration, Instant},
 };
@@ -893,18 +893,73 @@ pub fn proxy(shared: &Shared) -> Result<()> {
 
 /// Times one session re-connects to a daemon that went away before it serves in-process for good.
 const MAX_RECONNECTS: usize = 3;
+/// Maximum stdin frames queued ahead of the daemon writer so memory stays bounded while replies drain concurrently.
+const MAX_IN_FLIGHT_INPUTS: usize = 64;
+
+type InputGate = Arc<(Mutex<usize>, Condvar)>;
+
+fn acquire_input_permit(gate: &InputGate) {
+    let mut in_flight = gate
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *in_flight >= MAX_IN_FLIGHT_INPUTS {
+        in_flight = gate
+            .1
+            .wait(in_flight)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *in_flight += 1;
+}
+
+fn release_input_permit(gate: &InputGate, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let mut in_flight = gate
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *in_flight = in_flight.saturating_sub(count);
+    gate.1.notify_all();
+}
+
+struct ArcStream(Arc<Stream>);
+
+impl Read for ArcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for ArcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
+    }
+}
 
 fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
-    // A single stdin reader survives reconnects. Neither a blocked stdin read nor a
-    // blocked daemon read can prevent the other side from reporting EOF.
-    let (send, events) = sync_channel(1);
+    // A single stdin reader survives reconnects. An unbounded event channel paired with a bounded input permit gate
+    // guarantees daemon replies and writer completions can never block behind inbound stdin frames.
+    let (send, events) = channel::<Event>();
+    let input_gate: InputGate = Arc::new((Mutex::new(0), Condvar::new()));
     let agent = send.clone();
+    let stdin_gate = Arc::clone(&input_gate);
     std::thread::spawn(move || {
         let mut reader = std::io::stdin().lock();
         loop {
+            acquire_input_permit(&stdin_gate);
             let line = next_input(&mut reader);
             let stop = !matches!(&line, Ok(Some(_))) && !is_oversize(&line);
-            if agent.send(Event::Input(line)).is_err() || stop {
+            if agent.send(Event::Input(line)).is_err() {
+                release_input_permit(&stdin_gate, 1);
+                return;
+            }
+            if stop {
                 return;
             }
         }
@@ -915,6 +970,7 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
             stream,
             &events,
             send.clone(),
+            &input_gate,
             reconnects,
             std::mem::take(&mut pending),
         )? {
@@ -948,6 +1004,7 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
                 let mut rest = BufReader::new(AgentInput {
                     pending: Some(std::io::Cursor::new(lost)),
                     events,
+                    input_gate,
                 });
                 return session_loop(&mut rest, &mut std::io::stdout().lock(), shared, false);
             }
@@ -970,6 +1027,9 @@ enum Event {
     Input(std::io::Result<Option<Vec<u8>>>),
     // A failed write can race a response from the old connection.
     Output(usize, Option<Vec<u8>>),
+    WriteDone(usize),
+    WriteFailed(usize, Vec<u8>),
+    WriterFinished(usize),
 }
 
 fn next_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
@@ -1034,6 +1094,7 @@ fn oversize_reply() -> Vec<u8> {
 struct AgentInput {
     pending: Option<std::io::Cursor<Vec<u8>>>,
     events: Receiver<Event>,
+    input_gate: InputGate,
 }
 
 impl Read for AgentInput {
@@ -1046,10 +1107,19 @@ impl Read for AgentInput {
             match self.events.recv() {
                 // An oversize frame was skipped: a malformed line makes the session answer `-32700` for it.
                 Ok(Event::Input(line)) if is_oversize(&line) => {
+                    release_input_permit(&self.input_gate, 1);
                     self.pending = Some(std::io::Cursor::new(b"{\n".to_vec()));
                 }
-                Ok(Event::Input(line)) => self.pending = line?.map(std::io::Cursor::new),
-                Ok(Event::Output(..)) => continue,
+                Ok(Event::Input(line)) => {
+                    release_input_permit(&self.input_gate, 1);
+                    self.pending = line?.map(std::io::Cursor::new);
+                }
+                Ok(
+                    Event::Output(..)
+                    | Event::WriteDone(_)
+                    | Event::WriteFailed(..)
+                    | Event::WriterFinished(_),
+                ) => continue,
                 Err(_) => self.pending = None,
             }
         }
@@ -1057,17 +1127,22 @@ impl Read for AgentInput {
     }
 }
 
-/// Whether this line is, or will be answered by, a JSON-RPC reply. The daemon answers a batch, a non-object or
-/// malformed JSON with one `-32600`/`-32700` error, so those count; only a notification (an object without `id`) does not.
+/// Whether this line is, or will be answered by, a JSON-RPC reply. Matches `mcp::handle`: malformed JSON, non-objects,
+/// objects missing or mismatching `"jsonrpc": "2.0"`, and objects carrying `id` all produce one reply; only a valid
+/// JSON-RPC notification does not.
 fn has_rpc_id(line: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(line)
-        .map_or(true, |v| !v.is_object() || v.get("id").is_some())
+    serde_json::from_slice::<serde_json::Value>(line).map_or(true, |v| {
+        !v.is_object()
+            || v.get("id").is_some()
+            || v.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
+    })
 }
 
 fn relay(
     stream: Stream,
     events: &Receiver<Event>,
-    send: SyncSender<Event>,
+    send: Sender<Event>,
+    input_gate: &InputGate,
     attempt: usize,
     first: Vec<u8>,
 ) -> Result<Relay> {
@@ -1088,32 +1163,106 @@ fn relay(
         }
     }
     let stream = Arc::new(stream);
-    let incoming = Arc::clone(&stream);
+    let mut out = std::io::stdout().lock();
+    relay_io(
+        ArcStream(Arc::clone(&stream)),
+        ArcStream(stream),
+        &mut out,
+        events,
+        send,
+        input_gate,
+        attempt,
+        first,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
+    daemon_reader: R,
+    mut daemon_writer: W,
+    out: &mut Out,
+    events: &Receiver<Event>,
+    send: Sender<Event>,
+    input_gate: &InputGate,
+    attempt: usize,
+    first: Vec<u8>,
+) -> Result<Relay> {
+    let send_out = send.clone();
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(&*incoming);
+        let mut reader = BufReader::new(daemon_reader);
         while let Ok(Some(line)) = next_line(&mut reader) {
-            if send.send(Event::Output(attempt, Some(line))).is_err() {
+            if send_out.send(Event::Output(attempt, Some(line))).is_err() {
                 return;
             }
         }
-        let _ = send.send(Event::Output(attempt, None));
+        let _ = send_out.send(Event::Output(attempt, None));
     });
 
-    let mut writer = &*stream;
-    let mut out = std::io::stdout().lock();
+    // Dedicated writer decouples outbound daemon writes from inbound response draining so full OS pipe/socket buffers
+    // in both directions can never deadlock the proxy against the single-threaded per-connection daemon loop (#922).
+    let (write_tx, write_rx) = channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        while let Ok(line) = write_rx.recv() {
+            if daemon_writer
+                .write_all(&line)
+                .and_then(|()| daemon_writer.flush())
+                .is_err()
+            {
+                let mut unsent = line;
+                for queued in write_rx.try_iter() {
+                    unsent.extend_from_slice(&queued);
+                }
+                let _ = send.send(Event::WriteFailed(attempt, unsent));
+                return;
+            }
+            if send.send(Event::WriteDone(attempt)).is_err() {
+                return;
+            }
+        }
+        let _ = send.send(Event::WriterFinished(attempt));
+    });
+
+    let mut write_tx = Some(write_tx);
+    let mut write_has_permit = std::collections::VecDeque::<bool>::new();
     let mut outstanding = 0usize;
-    let mut pending = (!first.is_empty()).then_some(first);
+    let mut stdin_eof = false;
+    let mut writer_finished = false;
     let mut drain = None::<Instant>;
+
+    let release_all_permits = |queue: &mut std::collections::VecDeque<bool>| {
+        let permits = queue.drain(..).filter(|&has_permit| has_permit).count();
+        release_input_permit(input_gate, permits);
+    };
+
+    if !first.is_empty()
+        && let Some(tx) = write_tx.as_ref()
+    {
+        for part in first.split_inclusive(|&b| b == b'\n') {
+            if part.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            if tx.send(part.to_vec()).is_err() {
+                return Ok(Relay::DaemonLost(first));
+            }
+            write_has_permit.push_back(false);
+            outstanding += usize::from(has_rpc_id(part));
+        }
+    }
+
     loop {
-        let event = if let Some(line) = pending.take() {
-            Event::Input(Ok(Some(line)))
-        } else if let Some(deadline) = drain {
-            if outstanding == 0 || Instant::now() >= deadline {
+        if stdin_eof && writer_finished && outstanding == 0 {
+            release_all_permits(&mut write_has_permit);
+            return Ok(Relay::Done);
+        }
+        let event = if let Some(deadline) = drain {
+            if Instant::now() >= deadline {
+                release_all_permits(&mut write_has_permit);
                 return Ok(Relay::Done);
             }
             match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    release_all_permits(&mut write_has_permit);
                     return Ok(Relay::Done);
                 }
             }
@@ -1123,36 +1272,78 @@ fn relay(
         match event {
             Event::Input(line) => {
                 if is_oversize(&line) {
+                    release_input_permit(input_gate, 1);
                     let reply = oversize_reply();
                     if let Err(e) = out.write_all(&reply).and_then(|()| out.flush()) {
                         if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            release_all_permits(&mut write_has_permit);
                             return Ok(Relay::Done);
                         }
+                        release_all_permits(&mut write_has_permit);
                         return Err(e.into());
                     }
                     continue;
                 }
-                let Some(line) = line? else {
-                    drain = Some(Instant::now() + Duration::from_secs(3));
+                let Some(line) = (match line {
+                    Ok(v) => v,
+                    Err(e) => {
+                        release_input_permit(input_gate, 1);
+                        release_all_permits(&mut write_has_permit);
+                        return Err(e.into());
+                    }
+                }) else {
+                    release_input_permit(input_gate, 1);
+                    stdin_eof = true;
+                    write_tx = None;
                     continue;
                 };
                 if line.iter().all(u8::is_ascii_whitespace) {
+                    release_input_permit(input_gate, 1);
                     continue;
                 }
-                if writer
-                    .write_all(&line)
-                    .and_then(|()| writer.flush())
-                    .is_err()
-                {
-                    return Ok(Relay::DaemonLost(line));
+                if let Some(tx) = write_tx.as_ref() {
+                    let expects_reply = has_rpc_id(&line);
+                    if let Err(e) = tx.send(line) {
+                        release_input_permit(input_gate, 1);
+                        release_all_permits(&mut write_has_permit);
+                        return Ok(Relay::DaemonLost(e.0));
+                    }
+                    write_has_permit.push_back(true);
+                    outstanding += usize::from(expects_reply);
+                } else {
+                    release_input_permit(input_gate, 1);
                 }
-                outstanding += usize::from(has_rpc_id(&line));
+            }
+            Event::WriteDone(from) if from != attempt => continue,
+            Event::WriteDone(_) => {
+                if write_has_permit.pop_front() == Some(true) {
+                    release_input_permit(input_gate, 1);
+                }
+            }
+            Event::WriterFinished(from) if from != attempt => continue,
+            Event::WriterFinished(_) => {
+                writer_finished = true;
+                if stdin_eof && drain.is_none() {
+                    drain = Some(Instant::now() + Duration::from_secs(3));
+                }
+            }
+            Event::WriteFailed(from, _) if from != attempt => continue,
+            Event::WriteFailed(_, unsent) => {
+                release_all_permits(&mut write_has_permit);
+                return Ok(Relay::DaemonLost(unsent));
             }
             Event::Output(from, _) if from != attempt => continue,
-            Event::Output(_, None) if drain.is_some() => return Ok(Relay::Done),
-            Event::Output(_, None) => return Ok(Relay::DaemonLost(Vec::new())),
+            Event::Output(_, None) if stdin_eof => {
+                release_all_permits(&mut write_has_permit);
+                return Ok(Relay::Done);
+            }
+            Event::Output(_, None) => {
+                release_all_permits(&mut write_has_permit);
+                return Ok(Relay::DaemonLost(Vec::new()));
+            }
             Event::Output(_, Some(line)) => {
                 if let Err(e) = out.write_all(&line).and_then(|()| out.flush()) {
+                    release_all_permits(&mut write_has_permit);
                     if e.kind() == std::io::ErrorKind::BrokenPipe {
                         return Ok(Relay::Done);
                     }
@@ -1331,8 +1522,9 @@ mod tests {
         let (client, server) = connected_pair("refuse");
         drop(server);
         let pending = b"pending\n".to_vec();
-        let (send, events) = sync_channel(1);
-        let outcome = relay(client, &events, send, 0, pending.clone()).unwrap();
+        let (send, events) = channel::<Event>();
+        let gate: InputGate = Arc::new((Mutex::new(0), Condvar::new()));
+        let outcome = relay(client, &events, send, &gate, 0, pending.clone()).unwrap();
         assert!(matches!(outcome, Relay::DaemonLost(line) if line == pending));
     }
 
@@ -1878,8 +2070,166 @@ mod tests {
         assert!(has_rpc_id(b"[]"));
         assert!(has_rpc_id(b"{not json\n"));
         assert!(has_rpc_id(b"5"));
-        assert!(!has_rpc_id(br#"{"method":"notifications/initialized"}"#));
-        assert!(!has_rpc_id(br#"{"method":"x","params":{"id":2}}"#));
+        assert!(has_rpc_id(br#"{"method":"notifications/initialized"}"#));
+        assert!(has_rpc_id(br#"{"method":"x","params":{"id":2}}"#));
+        assert!(!has_rpc_id(
+            br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        ));
+        assert!(!has_rpc_id(
+            br#"{"jsonrpc":"2.0","method":"x","params":{"id":2}}"#
+        ));
+    }
+
+    #[test]
+    fn relay_pipelines_large_requests_and_replies_without_deadlock() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = 24usize;
+        let pad = "x".repeat(32 * 1024);
+
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut writer = sock;
+            for expected_id in 1..=count {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["id"], expected_id);
+                let reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": expected_id,
+                    "result": { "payload": req["params"]["payload"] },
+                });
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                writer.write_all(&bytes).unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let client_reader = client.try_clone().unwrap();
+        let (send, events) = channel::<Event>();
+        let gate: InputGate = Arc::new((Mutex::new(0), Condvar::new()));
+        for id in 1..=count {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "echo",
+                "params": { "payload": pad },
+            });
+            let mut bytes = serde_json::to_vec(&req).unwrap();
+            bytes.push(b'\n');
+            acquire_input_permit(&gate);
+            send.send(Event::Input(Ok(Some(bytes)))).unwrap();
+        }
+        acquire_input_permit(&gate);
+        send.send(Event::Input(Ok(None))).unwrap();
+
+        let (done_tx, done_rx) = channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let res = relay_io(
+                client_reader,
+                client,
+                &mut out,
+                &events,
+                send,
+                &gate,
+                0,
+                Vec::new(),
+            )
+            .map(|r| (matches!(r, Relay::Done), out));
+            let _ = done_tx.send(res);
+        });
+
+        let (is_done, out) = done_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("relay deadlocked on pipelined large frames")
+            .unwrap();
+        assert!(is_done);
+        server.join().unwrap();
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), count);
+        for (idx, line) in lines.iter().enumerate() {
+            assert_eq!(line["id"], idx + 1);
+            assert_eq!(line["result"]["payload"].as_str().unwrap().len(), pad.len());
+        }
+    }
+
+    #[test]
+    fn relay_drains_pipelined_reply_after_notification_missing_jsonrpc() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut writer = sock;
+
+            let mut line1 = String::new();
+            reader.read_line(&mut line1).unwrap();
+            writer
+                .write_all(
+                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}
+"#,
+                )
+                .unwrap();
+            writer.flush().unwrap();
+
+            let mut line2 = String::new();
+            reader.read_line(&mut line2).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n")
+                .unwrap();
+            writer.flush().unwrap();
+        });
+
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let client_reader = client.try_clone().unwrap();
+        let (send, events) = channel::<Event>();
+        let gate: InputGate = Arc::new((Mutex::new(0), Condvar::new()));
+        for raw in [
+            b"{\"method\":\"notifications/initialized\"}\n".as_slice(),
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".as_slice(),
+        ] {
+            acquire_input_permit(&gate);
+            send.send(Event::Input(Ok(Some(raw.to_vec())))).unwrap();
+        }
+        acquire_input_permit(&gate);
+        send.send(Event::Input(Ok(None))).unwrap();
+
+        let mut out = Vec::new();
+        let res = relay_io(
+            client_reader,
+            client,
+            &mut out,
+            &events,
+            send,
+            &gate,
+            0,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(matches!(res, Relay::Done));
+        server.join().unwrap();
+
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["error"]["code"], -32600);
+        assert!(lines[0]["id"].is_null());
+        assert_eq!(lines[1]["id"], 1);
+        assert_eq!(lines[1]["result"]["ok"], true);
     }
 
     #[test]
