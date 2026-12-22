@@ -573,6 +573,35 @@ fn relay_rejects_an_oversize_frame_and_keeps_serving() {
     assert_eq!(replies[1]["id"], 4);
 }
 
+#[test]
+fn relay_closes_when_oversize_frame_exceeds_discard_cap() {
+    use std::io::{Read, Write};
+    with_relay(|_, proxy| {
+        let mut stdin = proxy.stdin.take().unwrap();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let input = vec![b'x'; 1_000_001 + 64 * 1024 * 1024];
+            let _ = stdin.write_all(&input);
+            let _ = stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":862,\"method\":\"ping\"}\n");
+            let _ = hold.recv();
+        });
+        let closed = wait_until(std::time::Duration::from_secs(30), || {
+            proxy.try_wait().unwrap().is_some()
+        });
+        drop(release);
+        writer.join().unwrap();
+        assert!(closed, "relay kept the session open");
+        let mut out = String::new();
+        proxy
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert!(out.is_empty(), "unexpected replies: {out}");
+    });
+}
+
 /// An agent's relay outlives its daemon: once the daemon stops (an install replacing the binary, a crash), the
 /// next call is answered in-process instead of the agent losing its memory tools until it reconnects.
 #[test]

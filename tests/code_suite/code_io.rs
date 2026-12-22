@@ -267,3 +267,104 @@ fn rejects_traversal_targets_and_skips_symlinks() {
         );
     }
 }
+
+#[test]
+fn file_qualified_symbol_fails_closed_when_unresolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    build_sample_repo(&repo);
+    let root = repo.to_str().unwrap();
+
+    // 1. Missing index (no DB): must fail closed instead of scanning the whole file.
+    let (ok_unindexed, unindexed) = run_footnote(
+        &state,
+        &[
+            "code-io",
+            "--root",
+            root,
+            "--target",
+            "src/api.rs::health_check",
+        ],
+    );
+    assert!(ok_unindexed, "{unindexed}");
+    assert_eq!(unindexed["indexed"], false, "{unindexed}");
+    assert_eq!(unindexed["files_scanned"], 0, "{unindexed}");
+    assert_eq!(unindexed["files_total"], 0, "{unindexed}");
+    assert_eq!(unindexed["counts"]["total"], 0, "{unindexed}");
+    assert_eq!(unindexed["files"], json!([]));
+    assert_eq!(unindexed["config"], json!([]));
+    assert_eq!(unindexed["env_vars"], json!([]));
+    assert_eq!(unindexed["tables"], json!([]));
+    assert_eq!(unindexed["routes"], json!([]));
+    assert_eq!(
+        unindexed["resolved_symbol"],
+        json!({ "name": "src/api.rs::health_check", "files": [] }),
+        "{unindexed}"
+    );
+
+    // Index the repo via parser (empty PATH guarantees zero external tool execution).
+    let (idx_ok, idx) = run_footnote(&state, &["code-index", root]);
+    assert!(idx_ok, "{idx}");
+
+    // 2. Missing symbol in an indexed file: must fail closed instead of scanning the whole file.
+    let (ok_missing, missing) = run_footnote(
+        &state,
+        &[
+            "code-io",
+            "--root",
+            root,
+            "--target",
+            "src/api.rs::does_not_exist",
+        ],
+    );
+    assert!(ok_missing, "{missing}");
+    assert_eq!(missing["indexed"], true, "{missing}");
+    assert_eq!(missing["files_scanned"], 0, "{missing}");
+    assert_eq!(missing["files_total"], 0, "{missing}");
+    assert_eq!(missing["counts"]["total"], 0, "{missing}");
+    assert_eq!(missing["files"], json!([]));
+    assert_eq!(missing["config"], json!([]));
+    assert_eq!(missing["env_vars"], json!([]));
+    assert_eq!(missing["tables"], json!([]));
+    assert_eq!(missing["routes"], json!([]));
+    assert_eq!(
+        missing["resolved_symbol"],
+        json!({ "name": "src/api.rs::does_not_exist", "files": [] }),
+        "{missing}"
+    );
+
+    // 3. Resolved file-qualified symbol: returns only that symbol's I/O, not sibling functions.
+    let (ok_resolved, resolved) = run_footnote(
+        &state,
+        &[
+            "code-io",
+            "--root",
+            root,
+            "--target",
+            "src/api.rs::health_check",
+        ],
+    );
+    assert!(ok_resolved, "{resolved}");
+    assert_eq!(resolved["indexed"], true, "{resolved}");
+    assert_eq!(resolved["files_scanned"], 1, "{resolved}");
+    assert_eq!(resolved["files_total"], 1, "{resolved}");
+    let envs: Vec<&str> = resolved["env_vars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(envs, vec!["SERVICE_PORT"], "{resolved}");
+    let routes: Vec<&str> = resolved["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(routes, vec!["GET /health"], "{resolved}");
+    assert_eq!(resolved["files"], json!([]), "{resolved}");
+    assert_eq!(resolved["config"], json!([]), "{resolved}");
+    assert_eq!(resolved["tables"], json!([]), "{resolved}");
+}

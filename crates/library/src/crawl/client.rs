@@ -50,6 +50,18 @@ impl Default for Client {
     }
 }
 
+/// Convert a `robots.txt` `Crawl-delay` to a bounded [`Duration`], rejecting non-finite or
+/// negative values and clamping finite delays to `0.0..=MAX_CRAWL_DELAY_SECS`.
+fn crawl_delay(robot: Option<&crate::robots::Robot>) -> Option<Duration> {
+    let secs = robot?.delay?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f32(
+        secs.clamp(0.0, crate::robots::MAX_CRAWL_DELAY_SECS),
+    ))
+}
+
 /// A fetched body as indexable text, with the links it holds; `None` for anything that is not a page or is quarantined.
 pub(super) fn text_of(body: String, last: &Url, kind: &str) -> Option<(String, Vec<Url>)> {
     if !(kind.contains("html") || kind.contains("markdown") || kind.contains("text/plain")) {
@@ -138,10 +150,7 @@ impl Client {
         ) else {
             return (Vec::new(), Vec::new());
         };
-        let delay = rules
-            .as_ref()
-            .and_then(|r| r.delay)
-            .map(Duration::from_secs_f32);
+        let delay = crawl_delay(rules.as_ref());
         let queue = seeds
             .into_iter()
             .chain(sitemap(
@@ -182,10 +191,7 @@ impl Client {
         let Ok(rules) = robots(agent, &scope, allow_loopback, pinned.as_deref()) else {
             return Vec::new();
         };
-        let delay = rules
-            .as_ref()
-            .and_then(|r| r.delay)
-            .map(Duration::from_secs_f32);
+        let delay = crawl_delay(rules.as_ref());
         let guard = Guard {
             robots: rules.as_ref(),
             scope: Some(&scope),
@@ -290,11 +296,7 @@ impl Client {
         let Ok(robots) = robots(agent, scope, allow_loopback, pinned.as_deref()) else {
             return (Vec::new(), Vec::new());
         };
-        let delay = robots
-            .as_ref()
-            .and_then(|r| r.delay)
-            .map(|d| Duration::from_secs_f32(d.clamp(0.0, 60.0)))
-            .filter(|d| !d.is_zero());
+        let delay = crawl_delay(robots.as_ref()).filter(|d| !d.is_zero());
         let max_requests = room.saturating_mul(REQUEST_MULTIPLIER);
         let mut seen: HashSet<String> = known.clone();
         let (mut out, mut empty) = (Vec::new(), Vec::new());
@@ -386,4 +388,91 @@ impl Client {
 /// The key a page URL is compared by during discovery.
 pub fn key_of(url: &str) -> Option<String> {
     Url::parse(url).ok().map(|u| page_key(&u))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn serve_robots(robots_body: String) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = thread::spawn(move || {
+            let mut served = 0usize;
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /robots.txt ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        robots_body.len(),
+                        robots_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    served += 1;
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = stream.flush();
+                if served >= 2 {
+                    break;
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}/docs/"), handle)
+    }
+
+    #[test]
+    fn crawl_delay_clamps_unvalidated_robot_delay_and_rejects_invalid() {
+        let mut robot = crate::robots::Robot::parse("FootnoteDocs", "User-agent: *\n");
+        for (raw, expected) in [
+            (1e30, Some(Duration::from_secs(60))),
+            (86400.0, Some(Duration::from_secs(60))),
+            (60.1, Some(Duration::from_secs(60))),
+            (60.0, Some(Duration::from_secs(60))),
+            (1.5, Some(Duration::from_secs_f32(1.5))),
+            (0.0, Some(Duration::ZERO)),
+            (f32::INFINITY, None),
+            (f32::NEG_INFINITY, None),
+            (f32::NAN, None),
+            (-5.0, None),
+        ] {
+            robot.delay = Some(raw);
+            let got = crawl_delay(Some(&robot));
+            assert_eq!(got, expected, "raw delay={raw}");
+            if let Some(d) = got {
+                assert!(d <= Duration::from_secs(60));
+            }
+        }
+    }
+
+    #[test]
+    fn find_new_and_fetch_on_miss_do_not_panic_on_huge_crawl_delay() {
+        for raw in ["1e30", "86400", "inf", "nan", "-5", "1.5"] {
+            let body = format!("User-agent: *\nCrawl-delay: {raw}\nDisallow: /\n");
+            let (scope, handle) = serve_robots(body);
+            let client = Client::default();
+            let known = HashSet::new();
+            let (found, empty) = client.find_new(&scope, &known, Vec::new(), 1);
+            assert!(found.is_empty());
+            assert!(empty.is_empty());
+            let _ = handle.join();
+
+            let body = format!("User-agent: *\nCrawl-delay: {raw}\nDisallow: /\n");
+            let (scope, handle) = serve_robots(body);
+            let miss = client.fetch_on_miss(&scope, "query", &known, 1);
+            assert!(miss.is_empty());
+            let _ = handle.join();
+        }
+    }
 }
