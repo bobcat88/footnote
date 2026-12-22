@@ -279,7 +279,11 @@ pub(crate) fn recover_interrupted_swap(part: &Path, pages: &Path, pages_old: &Pa
     }
     if part.exists() || !pages.exists() {
         remove_dir_if_present(pages)?;
-        std::fs::rename(pages_old, pages)?;
+        footnote_core::state::rename_retrying(
+            pages_old,
+            pages,
+            std::time::Duration::from_millis(250),
+        )?;
     }
     Ok(())
 }
@@ -299,7 +303,11 @@ pub(crate) fn rollback_part_and_pages(
     if clean_pages {
         remove_dir_if_present(pages)?;
         if had_pages {
-            std::fs::rename(pages_old, pages)?;
+            footnote_core::state::rename_retrying(
+                pages_old,
+                pages,
+                std::time::Duration::from_millis(250),
+            )?;
         }
     }
     remove_sqlite_files(part)?;

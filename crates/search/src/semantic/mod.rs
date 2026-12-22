@@ -263,7 +263,7 @@ mod resident_tests {
             .get_or_init(Default::default)
             .lock()
             .unwrap()
-            .push(((id, "alpha".to_string()), Arc::new(q)));
+            .push(((id, "alpha".to_string()), Arc::from(q)));
         (c, model)
     }
 
@@ -377,7 +377,7 @@ mod embed_cache_tests {
         m
     }
 
-    pub(super) fn deterministic_vec(model_sha: &str, text: &str, dim: usize) -> Vec<f64> {
+    pub(super) fn deterministic_vec(model_sha: &str, text: &str, dim: usize) -> Vec<f32> {
         let digest = footnote_core::hash(format!("{model_sha}\0{text}").as_bytes());
         let seed_bytes = digest.as_bytes();
         let mut state = 0xcbf2_9ce4_8422_2325u64;
@@ -394,10 +394,7 @@ mod embed_cache_tests {
             v.push(bits * 2.0 - 1.0);
         }
         let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
-        for x in &mut v {
-            *x /= norm;
-        }
-        v
+        v.into_iter().map(|x| (x / norm) as f32).collect()
     }
 
     pub(super) fn make_fake_encoder(

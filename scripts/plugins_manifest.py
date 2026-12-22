@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 ABI_VERSION = 1
+GGUF_ABI_VERSION = 2
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 
 
@@ -47,7 +48,7 @@ def entry(spec: str, version: str) -> dict:
         "platform": platform,
         "asset": path.name,
         "version": version,
-        "abi_version": ABI_VERSION,
+        "abi_version": GGUF_ABI_VERSION if plugin_id == "gguf-runtime" else ABI_VERSION,
         "size": path.stat().st_size,
         "sha256": file_sha256(path),
     }

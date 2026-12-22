@@ -475,7 +475,7 @@ installer:windows:
       })
       [ordered]@{
         id = 'gguf-runtime'; name = 'GGUF runtime (llama.cpp)'; platform = 'windows-x64'; version = $engineVersion
-        abi_version = 1; sha256 = (Get-FileHash "$rtDir\$($ggufFiles[0])" -Algorithm SHA256).Hash.ToLower()
+        abi_version = 2; sha256 = (Get-FileHash "$rtDir\$($ggufFiles[0])" -Algorithm SHA256).Hash.ToLower()
         size_bytes = (Get-Item "$rtDir\$($ggufFiles[0])").Length; source = 'ci-probe'; path = "$rtDir\$($ggufFiles[0])"
         installed_at = $now; verified_at = $now; signature_key_id = $null; manifest_verified = $false; files = $companions
       } | ConvertTo-Json -Compress -Depth 4 | Set-Content -NoNewline -Encoding ascii "$rtDir\installed.json"

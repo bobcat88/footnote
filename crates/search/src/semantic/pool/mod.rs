@@ -188,8 +188,8 @@ pub(super) fn encode_with_identity(
         if e.vectors.len() != part.len()
             || e.vectors.dim() != e.dimension
             || e.vectors.rows().any(|v| {
-                v.iter().any(|x| !x.is_finite())
-                    || (v.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() > 0.01
+                let norm_sq = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                !(0.0..=0.01).contains(&(norm_sq - 1.0).abs())
             })
         {
             bail!("embedding model/dimension/norm mismatch");
@@ -225,7 +225,7 @@ pub fn embed(model: &Path, texts: &[String], kind: &str) -> Result<Value> {
 /// Query vectors already encoded, by model identity and query text, oldest first: one `find` over many corpora asks every corpus
 /// the same question with the same models, and encoding it once is enough (#670). The vector depends on nothing else.
 pub(super) const QUERY_VECTORS_KEPT: usize = 16;
-pub(super) type QueryVectors = Vec<((String, String), Arc<Vec<f64>>)>;
+pub(super) type QueryVectors = Vec<((String, String), Arc<[f32]>)>;
 pub(super) static QUERY_VECTORS: OnceLock<Mutex<QueryVectors>> = OnceLock::new();
 pub(super) type QueryVectorGates = Mutex<HashMap<(String, String), std::sync::Weak<Mutex<()>>>>;
 pub(super) static QUERY_VECTOR_GATES: OnceLock<QueryVectorGates> = OnceLock::new();
@@ -248,10 +248,10 @@ impl Drop for QueryGateCleanup<'_> {
 pub(super) fn query_vector_with(
     identity: &str,
     q: &str,
-    encode: impl FnOnce() -> Result<Vec<f64>>,
-) -> Result<Arc<Vec<f64>>> {
+    encode: impl FnOnce() -> Result<Arc<[f32]>>,
+) -> Result<Arc<[f32]>> {
     let cache = QUERY_VECTORS.get_or_init(Default::default);
-    let lookup = || -> Result<Option<Arc<Vec<f64>>>> {
+    let lookup = || -> Result<Option<Arc<[f32]>>> {
         let mut kept = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
@@ -294,7 +294,7 @@ pub(super) fn query_vector_with(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("missing query vector gate"))?;
     load_once(gate, lookup, || {
-        let v = Arc::new(encode()?);
+        let v = encode()?;
         let mut kept = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
@@ -306,10 +306,10 @@ pub(super) fn query_vector_with(
     })
 }
 
-pub(super) fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> {
+pub(super) fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<[f32]>> {
     query_vector_with(identity, q, || {
         let e = encode_with_identity(model, identity, &[q.to_string()], "query")?;
-        Ok(e.vectors.row(0).to_vec())
+        Ok(Arc::from(e.vectors.row(0)))
     })
 }
 
@@ -317,9 +317,9 @@ pub(super) fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<
 pub(super) fn query_vectors(
     recipes: &[(PathBuf, String, String)],
     q: &str,
-) -> Result<Vec<Vec<f64>>> {
+) -> Result<Vec<Arc<[f32]>>> {
     let cache = QUERY_VECTORS.get_or_init(Default::default);
-    let mut out: Vec<Option<Vec<f64>>> = vec![None; recipes.len()];
+    let mut out: Vec<Option<Arc<[f32]>>> = vec![None; recipes.len()];
     {
         let mut kept = cache
             .lock()
@@ -330,7 +330,7 @@ pub(super) fn query_vectors(
                 .position(|((id, text), _)| id == identity && text == q)
             {
                 let hit = kept.remove(pos);
-                out[idx] = Some(hit.1.to_vec());
+                out[idx] = Some(Arc::clone(&hit.1));
                 kept.push(hit);
             }
         }
@@ -344,9 +344,9 @@ pub(super) fn query_vectors(
         let idx = missing[0];
         let (m, identity, _) = &recipes[idx];
         let v = crate::metrics::timed!("search.query_vector", query_vector(m, identity, q))?;
-        out[idx] = Some(v.to_vec());
+        out[idx] = Some(v);
     } else if missing.len() > 1 {
-        let encoded: Vec<Result<(usize, Vec<f64>)>> = std::thread::scope(|s| {
+        let encoded: Vec<_> = std::thread::scope(|s| {
             let handles: Vec<_> = missing
                 .iter()
                 .map(|&idx| {
@@ -356,7 +356,7 @@ pub(super) fn query_vectors(
                             "search.query_vector",
                             query_vector(m, identity, q)
                         )?;
-                        Ok((idx, v.to_vec()))
+                        Ok::<_, anyhow::Error>((idx, v))
                     })
                 })
                 .collect();

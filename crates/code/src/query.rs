@@ -1,6 +1,6 @@
 use super::{block, lookup_shape, origin, read, sync};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -25,7 +25,7 @@ pub fn enclosing_symbols(
     if paths.is_empty() || !db.is_file() {
         return out;
     }
-    let Ok(c) = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+    let Ok(c) = open_read_only(db) else {
         return out;
     };
     let want: std::collections::BTreeSet<String> =
@@ -76,9 +76,18 @@ pub(crate) fn outline_inner(db: &Path, path: &str) -> Result<Value> {
 /// The graph at `db`, opened read-only once for several [`outline_in`] and [`lookup_in`] calls (what `footnote pack` makes
 /// for each target file and symbol).
 pub fn open_reader(db: &Path) -> Result<Connection> {
-    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| missing_graph_message(db))?;
+    let c = open_read_only(db).with_context(|| missing_graph_message(db))?;
     let _ = c.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
+    Ok(c)
+}
+
+pub(crate) fn open_read_only(db: &Path) -> rusqlite::Result<Connection> {
+    open_graph_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+pub(crate) fn open_graph_with_flags(db: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let c = Connection::open_with_flags(db, flags)?;
+    c.busy_timeout(sync::INLINE_BUSY)?;
     Ok(c)
 }
 

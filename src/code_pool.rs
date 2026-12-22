@@ -19,7 +19,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Idle TTL for pooled read-only Code Graph connections (well under `replace_db`'s 2 s retry window).
 pub(crate) const IDLE_EVICT: Duration = Duration::from_millis(400);
-const REAPER_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_POOLED_DBS: usize = 8;
 const SYNC_COALESCE_DELAY: Duration = Duration::from_millis(300);
 const MAX_SYNC_QUEUE: usize = 64;
@@ -50,9 +49,23 @@ struct PooledConn {
 
 /// Bounded LRU pool of read-only Code Graph SQLite connections with automatic idle reaping.
 pub(crate) struct CodeGraphPool {
-    inner: Arc<Mutex<HashMap<PathBuf, PooledConn>>>,
+    inner: Arc<(Mutex<PoolState>, Condvar)>,
     idle_evict: Duration,
     reaper_started: AtomicBool,
+}
+
+#[derive(Default)]
+struct PoolState {
+    entries: HashMap<PathBuf, PooledConn>,
+    closed: bool,
+}
+
+impl Drop for CodeGraphPool {
+    fn drop(&mut self) {
+        let (lock, changed) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        changed.notify_one();
+    }
 }
 
 fn try_start_thread(flag: &AtomicBool, spawn: impl FnOnce() -> std::io::Result<()>) -> bool {
@@ -69,23 +82,38 @@ fn try_start_thread(flag: &AtomicBool, spawn: impl FnOnce() -> std::io::Result<(
 impl CodeGraphPool {
     fn new(idle_evict: Duration) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new((Mutex::new(PoolState::default()), Condvar::new())),
             idle_evict,
             reaper_started: AtomicBool::new(false),
         }
     }
 
-    fn ensure_reaper(&self, tick: Duration) {
+    fn ensure_reaper(&self) {
         let inner = Arc::clone(&self.inner);
         let idle = self.idle_evict;
         let _ = try_start_thread(&self.reaper_started, || {
             std::thread::Builder::new()
                 .name("footnote-code-pool-reaper".into())
                 .spawn(move || {
-                    loop {
-                        std::thread::sleep(tick);
-                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.retain(|_, entry| entry.last_used.elapsed() < idle);
+                    let (lock, changed) = &*inner;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !guard.closed {
+                        let now = Instant::now();
+                        guard
+                            .entries
+                            .retain(|_, entry| now.duration_since(entry.last_used) < idle);
+                        guard = match guard.entries.values().map(|entry| entry.last_used).min() {
+                            Some(oldest) => {
+                                changed
+                                    .wait_timeout(
+                                        guard,
+                                        idle.saturating_sub(now.duration_since(oldest)),
+                                    )
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0
+                            }
+                            None => changed.wait(guard).unwrap_or_else(|e| e.into_inner()),
+                        };
                     }
                 })
                 .map(|_| ())
@@ -108,9 +136,14 @@ impl CodeGraphPool {
 
         let key = pool_key(db);
         let stamp_before = read_stamp(db);
+        let (lock, changed) = &*self.inner;
         let pooled = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.remove(&key)
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entries.remove(&key);
+            if entry.is_some() {
+                changed.notify_one();
+            }
+            if let Some(entry) = entry
                 && stamp_before.is_some_and(|s| s == entry.stamp)
                 && entry.last_used.elapsed() < self.idle_evict
             {
@@ -132,18 +165,19 @@ impl CodeGraphPool {
             && let Some(stamp_after) = read_stamp(db)
             && stamp_before.is_none_or(|s| s == stamp_after)
         {
-            self.ensure_reaper(REAPER_INTERVAL.min(self.idle_evict.max(Duration::from_millis(20))));
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= MAX_POOLED_DBS
-                && !guard.contains_key(&key)
-                && let Some(oldest) = guard
+            self.ensure_reaper();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = &mut guard.entries;
+            if entries.len() >= MAX_POOLED_DBS
+                && !entries.contains_key(&key)
+                && let Some(oldest) = entries
                     .iter()
                     .min_by_key(|(_, e)| e.last_used)
                     .map(|(k, _)| k.clone())
             {
-                guard.remove(&oldest);
+                entries.remove(&oldest);
             }
-            guard.insert(
+            entries.insert(
                 key,
                 PooledConn {
                     conn,
@@ -151,6 +185,7 @@ impl CodeGraphPool {
                     last_used: Instant::now(),
                 },
             );
+            changed.notify_one();
         }
 
         out
@@ -159,22 +194,33 @@ impl CodeGraphPool {
     /// Evict any cached connection for `db` immediately (e.g. before `code-sync` / `replace_db`).
     pub(crate) fn evict(&self, db: &Path) {
         let key = pool_key(db);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&key);
+        let (lock, changed) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.remove(&key);
         if key != db {
-            guard.remove(db);
+            guard.entries.remove(db);
         }
+        changed.notify_one();
     }
 
     /// Drop all pooled connections (e.g. when the daemon enters idle unload).
     pub(crate) fn clear(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        let (lock, changed) = &*self.inner;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clear();
+        changed.notify_one();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }
 
@@ -184,78 +230,115 @@ pub(crate) fn global_pool() -> &'static CodeGraphPool {
 }
 
 struct SyncQueue {
-    state: Arc<(Mutex<HashMap<PathBuf, Instant>>, Condvar)>,
+    state: Arc<(Mutex<SyncState>, Condvar)>,
     delay: Duration,
     worker_started: AtomicBool,
     runner: Arc<dyn Fn(PathBuf) + Send + Sync>,
 }
 
+#[derive(Default)]
+struct SyncState {
+    pending: HashMap<PathBuf, Instant>,
+    shutdown_deadline: Option<Instant>,
+    drained: Option<bool>,
+}
+
 impl SyncQueue {
     fn new(delay: Duration, runner: impl Fn(PathBuf) + Send + Sync + 'static) -> Self {
         Self {
-            state: Arc::new((Mutex::new(HashMap::new()), Condvar::new())),
+            state: Arc::new((Mutex::new(SyncState::default()), Condvar::new())),
             delay,
             worker_started: AtomicBool::new(false),
             runner: Arc::new(runner),
         }
     }
 
-    fn ensure_worker(&self) {
+    fn ensure_worker(&self) -> bool {
         let state = Arc::clone(&self.state);
         let runner = Arc::clone(&self.runner);
-        let _ = try_start_thread(&self.worker_started, || {
+        try_start_thread(&self.worker_started, || {
             std::thread::Builder::new()
                 .name("footnote-code-sync-worker".into())
                 .spawn(move || {
                     let (lock, cvar) = &*state;
                     loop {
-                        let due_roots: Vec<PathBuf> = {
+                        let root = {
                             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                let Some(&next_at) = guard.values().min() else {
-                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                                    continue;
-                                };
                                 let now = Instant::now();
-                                if next_at <= now {
-                                    let ready: Vec<PathBuf> = guard
-                                        .iter()
-                                        .filter(|&(_, &at)| at <= now)
-                                        .map(|(p, _)| p.clone())
-                                        .collect();
-                                    for p in &ready {
-                                        guard.remove(p);
-                                    }
-                                    break ready;
+                                let next = guard.pending.iter().min_by_key(|(_, at)| *at);
+                                if let Some(deadline) = guard.shutdown_deadline
+                                    && (now >= deadline || next.is_none())
+                                {
+                                    guard.drained = Some(next.is_none());
+                                    guard.pending.clear();
+                                    cvar.notify_all();
+                                    return;
                                 }
-                                let (next_guard, _) = cvar
-                                    .wait_timeout(guard, next_at.saturating_duration_since(now))
-                                    .unwrap_or_else(|e| e.into_inner());
-                                guard = next_guard;
+                                guard = match next {
+                                    Some((root, at))
+                                        if *at <= now || guard.shutdown_deadline.is_some() =>
+                                    {
+                                        let root = root.clone();
+                                        guard.pending.remove(&root);
+                                        break root;
+                                    }
+                                    Some((_, at)) => {
+                                        let delay = at.saturating_duration_since(now);
+                                        cvar.wait_timeout(guard, delay)
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .0
+                                    }
+                                    None => cvar.wait(guard).unwrap_or_else(|e| e.into_inner()),
+                                };
                             }
                         };
-                        for root in due_roots {
-                            runner(root);
-                        }
+                        runner(root);
                     }
                 })
                 .map(|_| ())
-        });
+        })
     }
 
     fn push(&self, root: PathBuf) -> bool {
         let key = std::path::absolute(&root).unwrap_or(root);
-        self.ensure_worker();
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_SYNC_QUEUE && !guard.contains_key(&key) {
+        if guard.shutdown_deadline.is_some()
+            || (guard.pending.len() >= MAX_SYNC_QUEUE && !guard.pending.contains_key(&key))
+            || !self.ensure_worker()
+        {
             return false;
         }
         guard
+            .pending
             .entry(key)
             .or_insert_with(|| Instant::now() + self.delay);
         cvar.notify_one();
         true
+    }
+
+    fn shutdown(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = *guard
+            .shutdown_deadline
+            .get_or_insert_with(|| Instant::now() + timeout);
+        if !self.worker_started.load(Ordering::Acquire) {
+            return true;
+        }
+        cvar.notify_all();
+        while guard.drained.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            guard = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        guard.drained == Some(true)
     }
 }
 
@@ -278,10 +361,80 @@ pub(crate) fn queue_background_sync(root: PathBuf) -> bool {
     global_sync_queue().push(root)
 }
 
+pub(crate) fn shutdown_background_sync(timeout: Duration) -> bool {
+    global_sync_queue().shutdown(timeout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn reaper_wakes_when_an_empty_pool_gets_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        write_test_sqlite(&db, "wake");
+        let pool = CodeGraphPool::new(Duration::from_millis(100));
+        for _ in 0..2 {
+            pool.with_conn(&db, |_| Ok(())).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while pool.len() != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // After the first eviction, taking the mutex again observes the empty
+            // pool after the reaper has released the mutex to wait for a new entry.
+            assert_eq!(pool.len(), 0);
+        }
+    }
+
+    #[test]
+    fn shutdown_runs_pending_work_without_waiting_for_coalescing() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let queue = SyncQueue::new(Duration::from_secs(60), move |root| {
+            send.send(root).unwrap();
+        });
+        let root = std::path::absolute("pending").unwrap();
+        assert!(queue.push(root.clone()));
+        assert!(queue.shutdown(Duration::from_secs(2)));
+        assert_eq!(receive.try_recv().unwrap(), root);
+        assert!(!queue.push(root));
+    }
+
+    #[test]
+    fn shutdown_times_out_on_running_work_and_skips_queued_work_afterward() {
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let wait_release = Mutex::new(wait_release);
+        let queue = SyncQueue::new(Duration::ZERO, move |root| {
+            started.send(root).unwrap();
+            let _ = wait_release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        });
+        let running = std::path::absolute("running").unwrap();
+        assert!(queue.push(running.clone()));
+        assert_eq!(
+            wait_started.recv_timeout(Duration::from_secs(2)).unwrap(),
+            running
+        );
+        assert!(queue.push(PathBuf::from("queued")));
+
+        let before_shutdown = Instant::now();
+        assert!(!queue.shutdown(Duration::from_millis(40)));
+        assert!(before_shutdown.elapsed() < Duration::from_secs(2));
+        assert!(!queue.push(PathBuf::from("late")));
+        release.send(()).unwrap();
+        let (lock, changed) = &*queue.state;
+        let (guard, _) = changed
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2), |state| {
+                state.drained.is_none()
+            })
+            .unwrap();
+        assert_eq!(guard.drained, Some(false));
+        assert!(wait_started.try_recv().is_err());
+    }
 
     fn write_test_sqlite(path: &Path, marker: &str) {
         let conn = Connection::open(path).unwrap();

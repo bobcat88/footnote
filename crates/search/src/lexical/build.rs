@@ -318,7 +318,7 @@ pub(super) fn build_fresh_in_staging(
         index_chunks_and_commit(c, &index, fields, 0, seq, None)?.has_sources
     };
     write_built_fresh(&staging, seq, db_identity(c)?)?;
-    fs::rename(&staging, dir)
+    footnote_core::state::rename_retrying(&staging, dir, std::time::Duration::from_millis(250))
         .with_context(|| format!("publish derived lexical index at {}", dir.display()))?;
     guard.disarm();
     #[cfg(not(windows))]

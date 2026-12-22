@@ -2653,3 +2653,70 @@ fn stalled_daemon_probe_coalesces_consecutive_probes_without_waiting() {
     assert!(started.elapsed() < std::time::Duration::from_millis(200));
     assert!(res.to_string().contains("zzspawnfallback"));
 }
+
+#[test]
+fn corrupt_session_is_not_overwritten() {
+    let t = tempfile::tempdir().unwrap();
+    let path = session_path(t.path(), "corrupt");
+    let original = b"{invalid json";
+    fs::write(&path, original).unwrap();
+    assert!(load_session_unlocked(&path).is_err());
+    assert!(save_session_preserving_delivery(t.path(), &path, &mut Session::default()).is_err());
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn process_reset_failure_is_returned() {
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join("db");
+    fs::write(&db, "").unwrap();
+    let binding = Binding::from_process(
+        crate::session_context::ProcessIdentity {
+            pid: 4401,
+            start_time: 100,
+        },
+        "repo",
+        t.path(),
+    )
+    .unwrap();
+    let mut st = Session::default();
+    let seed = SharedDeliverySync::open_with_bindings(
+        t.path(),
+        &mut st,
+        vec![binding.clone()],
+        "session",
+        &db,
+        true,
+    );
+    let session = session_path(t.path(), "session");
+    seed.commit_and_save(t.path(), &session, &mut st, &db)
+        .unwrap();
+    let lock = fs::read_dir(t.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("proc-")
+                && path.extension().is_some_and(|ext| ext == "lock")
+        })
+        .unwrap();
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let before = fs::read(&session).unwrap();
+    let sync = SharedDeliverySync::open_with_bindings(
+        t.path(),
+        &mut st,
+        vec![binding],
+        "session",
+        &db,
+        true,
+    );
+    assert!(
+        sync.commit_and_save(t.path(), &session, &mut st, &db)
+            .is_err()
+    );
+    assert_eq!(fs::read(session).unwrap(), before);
+}

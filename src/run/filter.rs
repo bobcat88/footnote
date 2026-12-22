@@ -1167,9 +1167,7 @@ pub(super) fn resolve_code_links(cwd: &Path, digest: &str) -> String {
     if !db.is_file() {
         return String::new();
     }
-    let Ok(conn) =
-        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-    else {
+    let Ok(conn) = footnote_code::open_reader(&db) else {
         return String::new();
     };
 

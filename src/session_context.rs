@@ -858,11 +858,18 @@ fn try_lock_existing(lock_path: &Path) -> Option<FileLock> {
     Some(FileLock { file })
 }
 
-fn remove_stale_pair(json_path: &Path, lock_path: &Path, remove_json: bool) {
+fn remove_stale_pair(json_path: &Path, lock_path: &Path, remove_json: bool, now: SystemTime) {
     if fs::symlink_metadata(lock_path).is_ok() {
         let Some(guard) = try_lock_existing(lock_path) else {
             return;
         };
+        if (remove_json && !is_stale_regular_file(json_path, now))
+            || (!remove_json
+                && (!is_stale_regular_file(lock_path, now)
+                    || fs::symlink_metadata(json_path).is_ok()))
+        {
+            return;
+        }
         if remove_json {
             let _ = fs::remove_file(json_path);
         }
@@ -876,7 +883,7 @@ fn remove_stale_pair(json_path: &Path, lock_path: &Path, remove_json: bool) {
             drop(guard);
             let _ = fs::remove_file(lock_path);
         }
-    } else if remove_json {
+    } else if remove_json && is_stale_regular_file(json_path, now) {
         let _ = fs::remove_file(json_path);
     }
 }
@@ -905,7 +912,7 @@ fn prune_stale_process_files(dir: &Path, keep_stem: &str) {
             }
             checked += 1;
             if is_stale_regular_file(&path, now) {
-                remove_stale_pair(&path, &dir.join(format!("{stem}.lock")), true);
+                remove_stale_pair(&path, &dir.join(format!("{stem}.lock")), true, now);
             }
         } else if let Some(stem) = name_str.strip_suffix(".lock") {
             if stem == keep_stem {
@@ -915,9 +922,9 @@ fn prune_stale_process_files(dir: &Path, keep_stem: &str) {
             if is_stale_regular_file(&path, now) {
                 let json_path = dir.join(format!("{stem}.json"));
                 if fs::symlink_metadata(&json_path).is_err() {
-                    remove_stale_pair(&json_path, &path, false);
+                    remove_stale_pair(&json_path, &path, false, now);
                 } else if is_stale_regular_file(&json_path, now) {
-                    remove_stale_pair(&json_path, &path, true);
+                    remove_stale_pair(&json_path, &path, true, now);
                 }
             }
         }
@@ -1991,5 +1998,22 @@ mod tests {
         save_process_delivery(&hook_dir, &binding, &db, &s1).unwrap();
         reset_process_delivery(&hook_dir, &binding, &db, &s1).unwrap();
         assert!(load_process_delivery(&hook_dir, &binding, &db).is_none());
+    }
+}
+
+#[cfg(test)]
+mod prune_race_tests {
+    use super::*;
+
+    #[test]
+    fn refreshed_process_file_survives_prune_after_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let json = t.path().join("proc-test.json");
+        let lock = t.path().join("proc-test.lock");
+        fs::write(&json, "fresh").unwrap();
+        fs::write(&lock, "").unwrap();
+        remove_stale_pair(&json, &lock, true, SystemTime::now());
+        assert!(json.exists());
+        assert!(lock.exists());
     }
 }

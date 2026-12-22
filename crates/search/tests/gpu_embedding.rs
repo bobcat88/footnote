@@ -26,8 +26,11 @@ fn model_dir() -> Option<PathBuf> {
     dir.join("model.gguf").is_file().then_some(dir)
 }
 
-fn cosine(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>()
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum()
 }
 
 #[test]
@@ -66,9 +69,9 @@ fn gpu_vectors_match_cpu_vectors() {
     let mut on_gpu = Gguf::load_placed(&file, pooling, max_len, GPU_TUNING, Place::Gpu(gpu.index))
         .expect("GPU model");
     for text in SAMPLE {
-        let (a, _) = cpu.embed(text).unwrap();
-        let (b, _) = on_gpu.embed(text).unwrap();
-        let c = cosine(&a, &b);
+        let a = cpu.embed_many_into_vectors(&[text]).unwrap();
+        let b = on_gpu.embed_many_into_vectors(&[text]).unwrap();
+        let c = cosine(a.vectors.row(0), b.vectors.row(0));
         assert!(c >= 0.999, "cosine {c} on {text:?}");
     }
 }

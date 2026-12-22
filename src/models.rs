@@ -597,14 +597,18 @@ pub(crate) fn fetch_verified<T>(
             )));
         }
         let checked = check(d.part, &got).map_err(crate::update::fatal_err)?;
-        fs::rename(d.part, d.dest)
-            .with_context(|| {
-                format!(
-                    "could not place {} (stop any process using it and try again)",
-                    d.dest.display()
-                )
-            })
-            .map_err(crate::update::fatal_err)?;
+        footnote_core::state::rename_retrying(
+            d.part,
+            d.dest,
+            std::time::Duration::from_millis(250),
+        )
+        .with_context(|| {
+            format!(
+                "could not place {} (stop any process using it and try again)",
+                d.dest.display()
+            )
+        })
+        .map_err(crate::update::fatal_err)?;
         Ok(Fetched {
             sha256: got,
             checked,

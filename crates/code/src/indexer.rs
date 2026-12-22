@@ -459,28 +459,80 @@ pub(crate) fn project_name(root: &Path) -> String {
 /// two seconds (readers hold a graph for one query).
 pub(crate) fn replace_db(building: &Path, db: &Path) -> Result<()> {
     let started = Instant::now();
-    // Callers hold the graph's lock. A rollback journal left by a stamp refresh that died mid-write belongs to the old file:
-    // SQLite would roll it back onto the new one at its next open, so it goes first.
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let mut p = db.as_os_str().to_owned();
-        p.push(suffix);
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
     loop {
-        match std::fs::rename(building, db) {
-            Ok(()) => return Ok(()),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::PermissionDenied
-                    && db.is_file()
-                    && started.elapsed() < std::time::Duration::from_secs(2) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+        let mut backup = None;
+        let mut moved = Vec::new();
+        let attempt = (|| -> Result<()> {
+            // Callers hold the graph's lock. SQLite sidecars belong to the old graph and must be
+            // out of the way before the new graph is visible.
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let mut name = db.as_os_str().to_owned();
+                name.push(suffix);
+                let original = PathBuf::from(name);
+                match std::fs::metadata(&original) {
+                    Ok(meta) if meta.is_file() => {}
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("inspect {}", original.display()));
+                    }
+                }
+                let dir = match &backup {
+                    Some(dir) => dir,
+                    None => {
+                        let parent = db.parent().filter(|p| !p.as_os_str().is_empty());
+                        backup.insert(
+                            tempfile::Builder::new()
+                                .prefix(".code-sidecars-")
+                                .tempdir_in(parent.unwrap_or(Path::new(".")))?,
+                        )
+                    }
+                };
+                let saved = dir.path().join(suffix);
+                std::fs::rename(&original, &saved)
+                    .with_context(|| format!("move aside {}", original.display()))?;
+                moved.push((original, saved));
             }
-            Err(e) => return Err(e).with_context(|| format!("replace {}", db.display())),
+            std::fs::rename(building, db).with_context(|| format!("replace {}", db.display()))
+        })();
+        let Err(mut error) = attempt else {
+            if let Some(dir) = backup
+                && let Err(e) = dir.close()
+            {
+                eprintln!(
+                    "replaced {}, but could not remove old sidecars: {e}",
+                    db.display()
+                );
+            }
+            return Ok(());
+        };
+        let retry = error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        // Restore before waiting to retry so the old graph keeps its journal between attempts.
+        let mut restore_failed = false;
+        for (original, saved) in moved.into_iter().rev() {
+            if let Err(e) = std::fs::rename(&saved, &original) {
+                restore_failed = true;
+                error = error.context(format!(
+                    "restore {} from {}: {e}",
+                    original.display(),
+                    saved.display()
+                ));
+            }
         }
+        if restore_failed && let Some(dir) = backup {
+            // A failed restore can leave the only copy of a sidecar in this directory.
+            drop(dir.keep());
+        }
+        if restore_failed
+            || !retry
+            || !db.is_file()
+            || started.elapsed() >= std::time::Duration::from_secs(2)
+        {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 

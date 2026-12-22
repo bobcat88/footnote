@@ -3,7 +3,7 @@ use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
 use crate::semantic::embed_cache_tests::{
     deterministic_vec, make_fake_encoder, make_synthetic_model, seed_doc_chunks,
 };
-use crate::semantic::quant::{dot_i8, quantize, quantize_query};
+use crate::semantic::quant::{dot_i8, quantize, quantize_query_values};
 use crate::semantic::rebuild::{
     CacheTarget, EMBEDDING_STATE_SCHEMA, rebuild_batches_with_encoder, rebuild_fingerprint,
 };
@@ -812,7 +812,7 @@ fn build_synthetic_corpus(
 }
 
 fn score_current_dense(m: &Matrix, v: &Verified, query: &[f64]) -> Vec<((u8, i64), f32)> {
-    let (qi, qs) = quantize_query(query);
+    let (qi, qs) = quantize_query_values(query);
     let dim = m.dim;
     let mut scores = Vec::new();
     for (row, &key) in m.keys.iter().enumerate() {

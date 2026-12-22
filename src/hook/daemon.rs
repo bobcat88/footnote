@@ -8,12 +8,13 @@ use std::{
     process::Command,
     sync::{
         OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_ACTIVE_PROBES: usize = 4;
 const DAEMON_STALL_BACKOFF_MS: u64 = 15_000;
 const MAX_DAEMON_QUERY_BYTES: usize = 512;
 const MAX_DAEMON_FILTER_BYTES: usize = 200;
@@ -215,7 +216,28 @@ pub(super) fn probe_daemon_with<T: Send + 'static>(
     now_ms: u64,
     call: impl FnOnce(&interprocess::local_socket::Stream) -> Result<T> + Send + 'static,
 ) -> DaemonProbe<T> {
-    probe_daemon_with_backoff(db, None, timeout, skip_until_ms, now_ms, 0, call)
+    probe_daemon_with_backoff(db, None, timeout, skip_until_ms, now_ms, 0, |stream, _| {
+        call(stream)
+    })
+}
+
+struct ProbeSlot<'a>(&'a AtomicUsize);
+
+impl<'a> ProbeSlot<'a> {
+    fn acquire(active: &'a AtomicUsize) -> Option<Self> {
+        active
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_ACTIVE_PROBES).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(active))
+    }
+}
+
+impl Drop for ProbeSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub(super) fn probe_daemon_with_backoff<T: Send + 'static>(
@@ -225,7 +247,7 @@ pub(super) fn probe_daemon_with_backoff<T: Send + 'static>(
     skip_until_ms: &AtomicU64,
     mono_now_ms: u64,
     unix_now: u64,
-    call: impl FnOnce(&interprocess::local_socket::Stream) -> Result<T> + Send + 'static,
+    call: impl FnOnce(&interprocess::local_socket::Stream, Instant) -> Result<T> + Send + 'static,
 ) -> DaemonProbe<T> {
     if mono_now_ms < skip_until_ms.load(Ordering::Relaxed) {
         return DaemonProbe::Stalled;
@@ -240,17 +262,25 @@ pub(super) fn probe_daemon_with_backoff<T: Send + 'static>(
             return DaemonProbe::Stalled;
         }
     }
+    static ACTIVE_PROBES: AtomicUsize = AtomicUsize::new(0);
+    let Some(slot) = ProbeSlot::acquire(&ACTIVE_PROBES) else {
+        return DaemonProbe::Stalled;
+    };
+    let deadline = Instant::now() + timeout;
     let (send, recv) = std::sync::mpsc::channel();
     let resident_db = db.to_path_buf();
-    std::thread::spawn(move || {
-        let _ = send.send(
-            crate::daemon::connect(&resident_db)
-                .ok()
-                .map(|stream| call(&stream)),
-        );
+    let worker = std::thread::Builder::new().spawn(move || {
+        let outcome = crate::daemon::connect(&resident_db)
+            .ok()
+            .map(|stream| call(&stream, deadline));
+        drop(slot);
+        let _ = send.send(outcome);
     });
     record_probe_outcome(
-        recv.recv_timeout(timeout),
+        match worker {
+            Ok(_) => recv.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Err(_) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        },
         backoff_file,
         skip_until_ms,
         mono_now_ms,
@@ -557,7 +587,9 @@ pub(super) fn suggest_skills_with(
             skip_until_ms,
             daemon_now_ms(),
             unix_now_ms(),
-            move |stream| crate::daemon::call_over(stream, "footnote_skills_suggest", &args),
+            move |stream, deadline| {
+                crate::daemon::probe_one(stream, "footnote_skills_suggest", &args, deadline)
+            },
         ) && let Some(list) = v["skills"].as_array()
         {
             return list.clone();
@@ -587,7 +619,7 @@ pub(super) fn call_running_daemon(
         &DAEMON_SKIP_UNTIL_MS,
         daemon_now_ms(),
         unix_now_ms(),
-        move |stream| crate::daemon::call_over(stream, &tool_name, &args_owned),
+        move |stream, deadline| crate::daemon::probe_one(stream, &tool_name, &args_owned, deadline),
     ) {
         DaemonProbe::Ok(v) => Some(v),
         DaemonProbe::Absent | DaemonProbe::Stalled => None,
@@ -680,13 +712,14 @@ pub(super) fn recall_and_skills_pipelined_with(
         &DAEMON_SKIP_UNTIL_MS,
         daemon_now_ms(),
         unix_now_ms(),
-        move |stream| {
-            crate::daemon::call_many_over(
+        move |stream, deadline| {
+            crate::daemon::probe_many(
                 stream,
                 &[
                     ("footnote_memory_recall", &r_args),
                     ("footnote_skills_suggest", &s_args),
                 ],
+                deadline,
             )
         },
     ) {
@@ -756,7 +789,7 @@ pub(super) fn recall_with_skip(
     if s.resident && !s.models.is_empty() {
         let args = recall_args(s, project, query, anchors, limit);
         let bp = db.parent().map(|st| backoff_path(st, db));
-        // A stalled daemon must not hold up the user's prompt. Its worker ends when this hook process exits.
+        // A stalled daemon must not hold up the user's prompt or keep its connection open.
         match probe_daemon_with_backoff(
             db,
             bp.as_deref(),
@@ -764,7 +797,9 @@ pub(super) fn recall_with_skip(
             skip_until_ms,
             daemon_now_ms(),
             unix_now_ms(),
-            move |stream| crate::daemon::call_over(stream, "footnote_memory_recall", &args),
+            move |stream, deadline| {
+                crate::daemon::probe_one(stream, "footnote_memory_recall", &args, deadline)
+            },
         ) {
             DaemonProbe::Ok(value) => return Ok(value),
             // No daemon: start one for the next prompts; this one is answered by keyword.
@@ -925,6 +960,19 @@ mod resident_wanted_tests {
     use super::*;
 
     #[test]
+    fn probe_slots_are_bounded_and_reusable() {
+        let active = AtomicUsize::new(0);
+        let mut slots: Vec<_> = (0..MAX_ACTIVE_PROBES)
+            .map(|_| ProbeSlot::acquire(&active).unwrap())
+            .collect();
+        assert!(ProbeSlot::acquire(&active).is_none());
+        drop(slots.pop());
+        assert!(ProbeSlot::acquire(&active).is_some());
+        drop(slots);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn model_free_install_wants_a_daemon_only_for_the_code_pool() {
         let mut s = Settings::default();
         s.models.clear();
@@ -977,7 +1025,7 @@ mod resident_wanted_tests {
             &skip_second,
             1,
             unix_now + 5_000,
-            move |_| {
+            move |_, _| {
                 called_clone.store(true, Ordering::Relaxed);
                 Ok(())
             },
@@ -991,11 +1039,11 @@ mod resident_wanted_tests {
         let expired: DaemonProbe<()> = probe_daemon_with_backoff(
             &db,
             Some(&bp),
-            Duration::from_millis(50),
+            Duration::from_secs(2),
             &skip_expired,
             1,
             unix_now + DAEMON_STALL_BACKOFF_MS,
-            |_| Ok(()),
+            |_, _| Ok(()),
         );
         assert!(matches!(expired, DaemonProbe::Absent));
         assert!(!bp.exists());

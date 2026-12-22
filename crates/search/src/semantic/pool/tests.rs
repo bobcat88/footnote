@@ -53,8 +53,8 @@ fn query_vectors_encodes_multiple_models_in_parallel_and_uses_cache() {
     unload();
     let seq0 = query_vector(&recipes[0].0, &recipes[0].1, q).unwrap();
     let seq1 = query_vector(&recipes[1].0, &recipes[1].1, q).unwrap();
-    assert_eq!(par[0], *seq0);
-    assert_eq!(par[1], *seq1);
+    assert_eq!(par[0], seq0);
+    assert_eq!(par[1], seq1);
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn query_vector_single_flight_encodes_once_under_concurrency() {
     let q = "single flight concurrent query encoding";
     let calls = AtomicUsize::new(0);
     let barrier = std::sync::Barrier::new(6);
-    let vecs: Vec<Arc<Vec<f64>>> = std::thread::scope(|s| {
+    let vecs: Vec<Arc<[f32]>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..6)
             .map(|_| {
                 s.spawn(|| {
@@ -73,7 +73,7 @@ fn query_vector_single_flight_encodes_once_under_concurrency() {
                     query_vector_with(id, q, || {
                         std::thread::sleep(std::time::Duration::from_millis(30));
                         let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                        Ok(vec![n as f64, 0.5, -0.25])
+                        Ok(Arc::from([n as f32, 0.5, -0.25]))
                     })
                     .unwrap()
                 })
@@ -86,8 +86,11 @@ fn query_vector_single_flight_encodes_once_under_concurrency() {
         1,
         "concurrent misses for the same (identity, query) must encode once"
     );
+    let recipes = [(PathBuf::new(), id.to_owned(), String::new())];
+    let cached = query_vectors(&recipes, q).unwrap();
     for v in &vecs {
-        assert_eq!(v.as_slice(), &[1.0, 0.5, -0.25]);
+        assert!(Arc::ptr_eq(v, &cached[0]));
+        assert_eq!(v.as_ref(), &[1.0, 0.5, -0.25]);
     }
 }
 
@@ -167,8 +170,8 @@ fn query_vector_gates_drop_to_zero_after_completion() {
     let prefix = "test-query-gate-cleanup";
     for i in 0..105 {
         let q = format!("{prefix}-q-{i}");
-        let v = query_vector_with(prefix, &q, || Ok(vec![i as f64])).unwrap();
-        assert_eq!(v.as_slice(), &[i as f64]);
+        let v = query_vector_with(prefix, &q, || Ok(Arc::from([i as f32]))).unwrap();
+        assert_eq!(v.as_ref(), &[i as f32]);
     }
     let err = query_vector_with(prefix, "err-q", || anyhow::bail!("encode failed"));
     assert!(err.is_err());
@@ -197,7 +200,7 @@ fn query_vector_gates_drop_to_zero_after_completion() {
                     query_vector_with(prefix, &q_conc, || {
                         std::thread::sleep(Duration::from_millis(30));
                         let n = calls.fetch_add(1, Ordering::SeqCst);
-                        Ok(vec![42.0 + n as f64])
+                        Ok(Arc::from([42.0 + n as f32]))
                     })
                     .unwrap()
                 })
@@ -207,7 +210,7 @@ fn query_vector_gates_drop_to_zero_after_completion() {
     });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     for r in results {
-        assert_eq!(r.as_slice(), &[42.0]);
+        assert_eq!(r.as_ref(), &[42.0]);
     }
     let gates_len_after = QUERY_VECTOR_GATES.get().map_or(0, |g| {
         g.lock()

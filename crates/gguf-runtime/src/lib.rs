@@ -513,23 +513,26 @@ impl Gguf {
     }
 
     /// One unit vector per text, in order, `seqs` texts per decode (as many as fit the token budget).
-    pub fn embed_many<S: AsRef<str>>(&mut self, texts: &[S]) -> Result<Vec<(Vec<f64>, bool)>> {
+    fn embed_many_into(&mut self, texts: &[&str], out: &mut [f32], flags: &mut [u8]) -> Result<()> {
         let mut all = Vec::with_capacity(texts.len());
         for t in texts {
-            all.push(self.tokens(t.as_ref())?);
+            all.push(self.tokens(t)?);
         }
         let lengths: Vec<usize> = all.iter().map(|(t, _)| t.len()).collect();
-        let mut out = Vec::with_capacity(all.len());
+        let dim = self.dimension;
         for range in plan_groups(&lengths, self.seqs, self.budget) {
-            self.decode_group(&all[range], &mut out)?;
+            let start = range.start * dim;
+            let end = range.end * dim;
+            self.decode_group(&all[range.clone()], &mut out[start..end], &mut flags[range])?;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn decode_group(
         &mut self,
         group: &[(Vec<llama_cpp_2::token::LlamaToken>, bool)],
-        out: &mut Vec<(Vec<f64>, bool)>,
+        out: &mut [f32],
+        flags: &mut [u8],
     ) -> Result<()> {
         let total: usize = group.iter().map(|(t, _)| t.len()).sum();
         let mut batch = LlamaBatch::new(total, 1);
@@ -546,7 +549,12 @@ impl Gguf {
         self.ctx
             .decode(&mut batch)
             .map_err(|e| anyhow!("llama.cpp decode: {e}"))?;
-        for (i, (_, cut)) in group.iter().enumerate() {
+        for (i, ((dst, flag), (_, cut))) in out
+            .chunks_exact_mut(self.dimension)
+            .zip(flags)
+            .zip(group)
+            .enumerate()
+        {
             let v = self
                 .ctx
                 .embeddings_seq_ith(i32::try_from(i)?)
@@ -560,11 +568,13 @@ impl Gguf {
                 .sum::<f64>()
                 .sqrt()
                 .max(1e-12);
-            let unit: Vec<f64> = v.iter().map(|x| *x as f64 / norm).collect();
-            if unit.iter().any(|a| !a.is_finite()) {
+            for (dst, &x) in dst.iter_mut().zip(v) {
+                *dst = (f64::from(x) / norm) as f32;
+            }
+            if dst.iter().any(|a| !a.is_finite()) {
                 bail!("invalid embedding output");
             }
-            out.push((unit, *cut));
+            *flag = u8::from(*cut);
         }
         Ok(())
     }
@@ -742,12 +752,12 @@ pub unsafe extern "C" fn footnote_gguf_load(
 /// # Safety
 /// See `abi::EmbedFn`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn footnote_gguf_embed(
+pub unsafe extern "C" fn footnote_gguf_embed_f32(
     model: *mut c_void,
     texts: *const *const u8,
     lens: *const usize,
     n: usize,
-    vectors: *mut f64,
+    vectors: *mut f32,
     cut: *mut u8,
     err: *mut *mut c_char,
 ) -> c_int {
@@ -780,25 +790,15 @@ pub unsafe extern "C" fn footnote_gguf_embed(
             };
             owned.push(std::str::from_utf8(bytes).context("a text is not UTF-8")?);
         }
-        let done = g.embed_many(&owned)?;
-        let dim = g.dimension;
-        let total = checked_output_len(n, dim)?;
-        // SAFETY: the ABI's contract: room for `n * dimension` values and `n` flags.
+        let total = checked_output_len(n, g.dimension)?;
+        // SAFETY: the ABI requires initialized, distinct output buffers for these values and flags.
         let (out, flags) = unsafe {
             (
                 std::slice::from_raw_parts_mut(vectors, total),
                 std::slice::from_raw_parts_mut(cut, n),
             )
         };
-        for ((dst, flag), (v, was_cut)) in out
-            .chunks_exact_mut(dim)
-            .zip(flags.iter_mut())
-            .zip(done.iter())
-        {
-            dst.copy_from_slice(v);
-            *flag = u8::from(*was_cut);
-        }
-        Ok(())
+        g.embed_many_into(&owned, out, flags)
     })
 }
 

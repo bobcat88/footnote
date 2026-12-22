@@ -150,7 +150,7 @@ fn verified_unchanged_stamps(
 use crate::ts::{self, Seen};
 use crate::{normalize_rel_path, scip};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -180,7 +180,7 @@ const LIST_PATHS: usize = 5;
 const INLINE_PARSE_MAX: usize = 32;
 /// How long a sync waits for another connection holding the facts store: in the background, and inside a query.
 const STORE_BUSY: Duration = Duration::from_secs(5);
-const INLINE_BUSY: Duration = Duration::from_millis(200);
+pub(crate) const INLINE_BUSY: Duration = Duration::from_millis(200);
 /// Cross-worktree/cross-clone content-addressed parser facts cache beside `<graph>.db`.
 const GLOBAL_CACHE_FILE: &str = "shared.facts-cache";
 const GLOBAL_CACHE_BUSY: Duration = Duration::from_millis(200);
@@ -803,7 +803,7 @@ thread_local! {
 
 fn open_graph(db: &Path) -> rusqlite::Result<Connection> {
     GRAPH_OPENS.with(|n| n.set(n.get() + 1));
-    Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    crate::query::open_read_only(db)
 }
 
 /// The previous graph's sync tables, and the connection that read them.
@@ -948,7 +948,7 @@ pub(crate) struct WarmSummary {
 /// Lock-free read-only map of tracked document hashes (`path -> sha256`) for `upgrade_precise` staleness checks.
 pub(crate) fn read_doc_shas(db: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let Ok(c) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+    let Ok(c) = crate::query::open_read_only(db) else {
         return out;
     };
     if !has_table(&c, "docs") {
@@ -969,7 +969,7 @@ pub(crate) fn read_doc_shas(db: &Path) -> HashMap<String, String> {
 /// Read tracked paths (`stamps`, covering both source files and manifest inputs) from an existing graph without
 /// walking the repository on disk.
 pub(crate) fn warm_paths(db: &Path) -> Option<Vec<String>> {
-    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let c = crate::query::open_read_only(db).ok()?;
     if !stamps_usable(&c) {
         return None;
     }
@@ -980,7 +980,7 @@ pub(crate) fn warm_paths(db: &Path) -> Option<Vec<String>> {
 
 /// Read existing graph grade, tracking status, and counts without modifying the database.
 pub(crate) fn warm_summary_paths(db: &Path, paths: &[String]) -> Option<WarmSummary> {
-    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let c = crate::query::open_read_only(db).ok()?;
     let origin = crate::origin(&c).ok()?;
     // An older graph may predate C++ support and have no module stamp at all.
     let tracked =
@@ -1035,7 +1035,7 @@ pub fn is_tracked_path(path: &str) -> bool {
 pub(crate) const PARSER_RETRY_SECS: i64 = 3600;
 
 fn parser_failed_at(db: &Path) -> Option<i64> {
-    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let c = crate::query::open_read_only(db).ok()?;
     meta(&c, "parser_failed_at")?.parse().ok()
 }
 
@@ -1149,7 +1149,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
             }));
         }
         // The same kind of build the graph had: a parser graph stays a parser graph (no indexer run in the background).
-        let parser = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let parser = crate::query::open_read_only(db)
             .ok()
             .and_then(|c| crate::origin(&c).ok())
             .is_some_and(|o| o == "resolved");

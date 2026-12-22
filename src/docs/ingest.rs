@@ -406,10 +406,18 @@ fn swap_in_build(db: &Path, s: &Staging, from: Option<&Path>) -> Result<Value> {
             // Marks the swap as unfinished until `swap_in` renames it away, so a crash from here on is recoverable (#622).
             std::fs::File::create(&s.part)?;
             if had_pages {
-                std::fs::rename(&s.pages, &s.pages_old)?;
+                footnote_core::state::rename_retrying(
+                    &s.pages,
+                    &s.pages_old,
+                    std::time::Duration::from_millis(250),
+                )?;
                 pages_swapped = true;
             }
-            std::fs::rename(&s.pages_part, &s.pages)?;
+            footnote_core::state::rename_retrying(
+                &s.pages_part,
+                &s.pages,
+                std::time::Duration::from_millis(250),
+            )?;
             pages_swapped = true;
         }
         let report = build_part(&s.part, from.unwrap_or(&s.pages))?;
