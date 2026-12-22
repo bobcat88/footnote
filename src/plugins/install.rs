@@ -96,6 +96,7 @@ fn release_files_cached(
     release_api_url: &str,
     spec: &PluginSpec,
     cache: &mut ReleaseCache,
+    manifest_required: &mut bool,
 ) -> std::result::Result<ReleaseFiles, AttemptError> {
     let version = &spec.version;
     if let Some(prev) = cache.failed_apis.get(release_api_url) {
@@ -132,7 +133,7 @@ fn release_files_cached(
         cache.releases.insert(release_api_url.to_string(), release);
     }
     let release = &cache.releases[release_api_url];
-    release_files_from(release, spec)
+    release_files_from(release, spec, manifest_required)
 }
 
 fn direct_release_files(
@@ -168,12 +169,16 @@ fn direct_release_files(
 fn release_files_from(
     release: &Value,
     spec: &PluginSpec,
+    manifest_required: &mut bool,
 ) -> std::result::Result<ReleaseFiles, AttemptError> {
     let version = &spec.version;
     let assets = crate::update::asset_links(release)
         .with_context(|| format!("release v{version} has no published assets yet"))
         .map_err(AttemptError::Transport)?;
     let find = |wanted: &str| assets.iter().find(|a| a["name"].as_str() == Some(wanted));
+    if find(MANIFEST_NAME).is_some() || find(&format!("{MANIFEST_NAME}.sig")).is_some() {
+        *manifest_required = true;
+    }
     let url = |asset: &Value, of: &str, what: &str| -> std::result::Result<String, AttemptError> {
         let url = crate::update::asset_url(asset)
             .with_context(|| format!("{of} {what} URL missing"))
@@ -408,8 +413,9 @@ pub(super) fn install_release_with_sources(
     let _lock = change_lock(state, spec)?;
     ensure_idle_for_swap(state, spec)?;
     let mut errors = Vec::new();
+    let mut manifest_required = false;
     for source in sources {
-        match install_from_source(state, spec, source, ctx, cache) {
+        match install_from_source(state, spec, source, ctx, cache, &mut manifest_required) {
             Ok(done) => return Ok(done),
             Err(AttemptError::Fatal(err)) => return Err(err),
             Err(AttemptError::Transport(err)) => errors.push(format!("{err:#}")),
@@ -432,12 +438,20 @@ fn install_from_source(
     source: &ReleaseSource,
     ctx: &Ctx,
     cache: &mut ReleaseCache,
+    manifest_required: &mut bool,
 ) -> std::result::Result<Installed, AttemptError> {
     use crate::signing::fetch_small_text;
     let files = match source {
-        ReleaseSource::Api(url) => release_files_cached(url, spec, cache)?,
+        ReleaseSource::Api(url) => release_files_cached(url, spec, cache, manifest_required)?,
         ReleaseSource::DirectBase(base) => direct_release_files(base, spec)?,
     };
+    if files.manifest.is_some() {
+        *manifest_required = true;
+    } else if *manifest_required {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "fallback release source omitted {MANIFEST_NAME} and {MANIFEST_NAME}.sig after an earlier source advertised a manifest; refusing downgrade"
+        )));
+    }
     // Refuse a release whose signature does not cover a file's checksum before downloading anything.
     let mut checked = Vec::with_capacity(files.assets.len());
     for links in &files.assets {
@@ -499,7 +513,9 @@ fn install_from_source(
             let expected = c.expected.as_str();
             let verify_file = |file: &Path, got: &str| {
                 if let Some(entry) = &c.entry {
-                    let size = std::fs::metadata(file)?.len();
+                    let size = std::fs::metadata(file)
+                        .map_err(|e| crate::update::fatal_err(e.into()))?
+                        .len();
                     if size != entry.size {
                         integrity_failed.set(true);
                         bail!(
@@ -525,9 +541,9 @@ fn install_from_source(
                 res
             };
             // Reuse an already-placed file only if it still passes every check; otherwise stage into `.staged`.
-            footnote_core::no_links(&dest)?;
+            footnote_core::no_links(&dest).map_err(crate::update::fatal_err)?;
             if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
-                let got = crate::models::sha256_file(&dest)?;
+                let got = crate::models::sha256_file(&dest).map_err(crate::update::fatal_err)?;
                 if got == expected
                     && let Ok(checked_sig) = verify_file(&dest, &got)
                 {

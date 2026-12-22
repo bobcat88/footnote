@@ -251,14 +251,48 @@ pub(crate) fn github_direct_download_base(release_api_url: &str) -> Option<Strin
     Some(format!("{GITHUB_DOWNLOAD_BASE}/{tag}"))
 }
 
-/// Whether a `fetch_text_with_limit` / `get_text` error is a transport or availability failure
-/// eligible for mirror fallback (never HTTPS policy, redirect downgrade, size cap, or UTF-8 errors).
+/// Marks an error as non-transport (HTTPS policy, size cap, integrity, or local FS) so mirror fallback fails closed.
+#[derive(Debug)]
+pub(crate) struct NonRetryableError(pub(crate) anyhow::Error);
+
+impl std::fmt::Display for NonRetryableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for NonRetryableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+pub(crate) fn fatal_err(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(NonRetryableError(err))
+}
+
+/// Whether a fetch/staging error is a transport or availability failure eligible for mirror fallback
+/// (never HTTPS policy, redirect downgrade, size cap, UTF-8, or typed local/fatal errors).
 pub(crate) fn is_transport_fetch_err(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}");
-    !(msg.contains("release files must come over HTTPS only")
+    if err.chain().any(|cause| {
+        cause.is::<NonRetryableError>()
+            || matches!(
+                cause.downcast_ref::<ureq::Error>(),
+                Some(ureq::Error::RequireHttpsOnly(_) | ureq::Error::TlsRequired)
+            )
+    }) {
+        return false;
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    !(msg.contains("release files must come over https only")
+        || msg.contains("configured for https only")
+        || msg.contains("tls required")
         || msg.contains("redirected to ")
         || msg.contains("more than ")
-        || msg.contains("not UTF-8 text"))
+        || msg.contains("exceeding cap of")
+        || msg.contains("exceeded cap of")
+        || msg.contains("not utf-8 text")
+        || msg.contains("symlinks/reparse points are not allowed"))
 }
 
 /// The release's downloadable files: GitLab keeps them under `assets.links`, GitHub under `assets`.
@@ -328,6 +362,9 @@ fn latest_with_fallback(
     match latest_from(primary_url) {
         Ok(found) => Ok(found),
         Err(primary_err) => {
+            if !is_transport_fetch_err(&primary_err) {
+                return Err(primary_err);
+            }
             let Some(fb) = fallback_url else {
                 return Err(primary_err);
             };
@@ -1401,5 +1438,251 @@ mod tests {
         assert!(!server.hits().contains(&"/exe".to_string()));
         assert!(untouched_mirror.hits().is_empty());
         assert!(updates_is_clean(t.path()));
+    }
+
+    /// Loopback HTTP server returning custom raw responses (status line + headers + body).
+    fn raw_http_server(
+        handler: impl Fn(&str) -> (String, Vec<(String, String)>, Vec<u8>) + Send + 'static,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = hits.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                if path == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    break;
+                }
+                seen.lock().unwrap().push(path.clone());
+                let (status, headers, body) = handler(&path);
+                let mut head = format!("HTTP/1.1 {status}\r\n");
+                for (k, v) in headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("Connection: close\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (base, hits, handle)
+    }
+
+    fn stop_raw_server(base: &str, handle: std::thread::JoinHandle<()>) {
+        let _ = crate::models::agent().get(&format!("{base}/__stop")).call();
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn is_transport_fetch_err_rejects_downgrade_cap_utf8_and_link_errors() {
+        let fatal_cases: Vec<anyhow::Error> = vec![
+            anyhow::Error::new(ureq::Error::RequireHttpsOnly("http://example.com/a".into()))
+                .context("read https://gitlab.example/a"),
+            anyhow::Error::new(ureq::Error::TlsRequired).context("read https://gitlab.example/b"),
+            anyhow::anyhow!("configured for https only: http://example.com/c"),
+            anyhow::anyhow!("TLS required, but transport is unsecured"),
+            anyhow::anyhow!("read https://a: redirected to http://b, which is not HTTPS"),
+            anyhow::anyhow!("download https://a announced 200 bytes, exceeding cap of 100 bytes"),
+            anyhow::anyhow!("download https://a exceeded cap of 100 bytes (received 101 bytes)"),
+            anyhow::anyhow!("read https://a: more than 4096 bytes"),
+            anyhow::anyhow!("read https://a: not UTF-8 text"),
+            anyhow::anyhow!("symlinks/reparse points are not allowed"),
+            super::fatal_err(anyhow::anyhow!("disk full")).context("stage"),
+        ];
+        for err in fatal_cases {
+            assert!(
+                !super::is_transport_fetch_err(&err),
+                "expected non-transport error, got transport=true for: {err:#}"
+            );
+        }
+        let transport_cases = [
+            anyhow::anyhow!("read https://a: HTTP 429 Too Many Requests"),
+            anyhow::anyhow!("read https://a: HTTP 503 Service Unavailable"),
+            anyhow::anyhow!("read https://a: timeout: recv response"),
+            anyhow::anyhow!("read https://a: dns failed: host not found"),
+        ];
+        for err in transport_cases {
+            assert!(
+                super::is_transport_fetch_err(&err),
+                "expected transport error for: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn latest_with_fallback_refuses_non_transport_primary_error() {
+        let mirror = Server::start(|base| {
+            let rel = serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": [{
+                    "name": NAME,
+                    "browser_download_url": format!("{base}/exe"),
+                    "size": GENUINE.len(),
+                }]
+            });
+            vec![("/release".to_string(), rel.to_string().into_bytes())]
+        });
+        let mirror_url = format!("{}/release", mirror.base);
+
+        // 1. Non-HTTPS primary URL.
+        assert!(
+            super::latest_with_fallback("http://example.com/release", Some(&mirror_url)).is_err()
+        );
+        assert!(mirror.hits().is_empty(), "non-HTTPS URL hit mirror");
+
+        // 2. Oversize LATEST response (> 1 MiB).
+        let big = Server::start(|_| vec![("/release".to_string(), vec![b'a'; 1024 * 1024 + 16])]);
+        assert!(
+            super::latest_with_fallback(&format!("{}/release", big.base), Some(&mirror_url))
+                .is_err()
+        );
+        assert!(mirror.hits().is_empty(), "oversize LATEST hit mirror");
+
+        // 3. Invalid UTF-8 LATEST response.
+        let bad_utf8 = Server::start(|_| vec![("/release".to_string(), vec![0xff, 0xfe, 0xfd])]);
+        assert!(
+            super::latest_with_fallback(&format!("{}/release", bad_utf8.base), Some(&mirror_url))
+                .is_err()
+        );
+        assert!(mirror.hits().is_empty(), "invalid UTF-8 LATEST hit mirror");
+    }
+
+    #[test]
+    fn download_with_fallback_refuses_redirect_downgrade_and_oversize_without_mirror() {
+        let (pkcs8, public) = keypair();
+        let sum = format!("{}  {NAME}\n", footnote_core::hash(GENUINE));
+        let valid_sig = signed(&pkcs8, GENUINE, NAME, "9.9.9");
+        let mirror = Server::start(|_| vec![]);
+        let mirror_url = format!("{}/release", mirror.base);
+
+        // 1. /exe redirects to http://example.com/evil.exe (RequireHttpsOnly).
+        let t1 = tempfile::tempdir().unwrap();
+        let (p1_base, p1_hits, p1_handle) = raw_http_server(|path| {
+            if path == "/exe" {
+                (
+                    "302 Found".into(),
+                    vec![
+                        ("Location".into(), "http://example.com/evil.exe".into()),
+                        ("Content-Length".into(), "0".into()),
+                    ],
+                    vec![],
+                )
+            } else {
+                (
+                    "404 Not Found".into(),
+                    vec![("Content-Length".into(), "0".into())],
+                    vec![],
+                )
+            }
+        });
+        // Use a dedicated release server pointing /exe at p1_base/exe.
+        let exe_redir_url = format!("{p1_base}/exe");
+        let rel1_sum = sum.clone();
+        let rel1_sig = valid_sig.clone();
+        let rel1 = Server::start(move |base| {
+            let rel = serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": {"links": [
+                    {"name": NAME, "direct_asset_url": exe_redir_url},
+                    {"name": format!("{NAME}.sha256"), "direct_asset_url": format!("{base}/sha")},
+                    {"name": format!("{NAME}.sig"), "direct_asset_url": format!("{base}/sig")},
+                ]}
+            });
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/sha".to_string(), rel1_sum.into_bytes()),
+                ("/sig".to_string(), rel1_sig.into_bytes()),
+            ]
+        });
+        let err = super::download_with_fallback(
+            t1.path(),
+            &format!("{}/release", rel1.base),
+            Some(&mirror_url),
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(p1_hits.lock().unwrap().contains(&"/exe".to_string()));
+        stop_raw_server(&p1_base, p1_handle);
+        assert!(
+            format!("{err:#}").contains("configured for https only"),
+            "{err:#}"
+        );
+        assert!(
+            mirror.hits().is_empty(),
+            "redirect downgrade must not fall back to mirror: {:?}",
+            mirror.hits()
+        );
+        assert!(updates_is_clean(t1.path()));
+
+        // 2. /exe announces Content-Length exceeding cap (announced ... exceeding cap of).
+        let t2 = tempfile::tempdir().unwrap();
+        let (big_base, big_hits, big_handle) = raw_http_server(|path| {
+            if path == "/exe" {
+                (
+                    "200 OK".into(),
+                    vec![("Content-Length".into(), "2000000".into())],
+                    vec![],
+                )
+            } else {
+                (
+                    "404 Not Found".into(),
+                    vec![("Content-Length".into(), "0".into())],
+                    vec![],
+                )
+            }
+        });
+        let big_exe_url = format!("{big_base}/exe");
+        let rel2_sum = sum;
+        let rel2_sig = valid_sig;
+        let rel2 = Server::start(move |base| {
+            let rel = serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": {"links": [
+                    {"name": NAME, "direct_asset_url": big_exe_url, "size": 10},
+                    {"name": format!("{NAME}.sha256"), "direct_asset_url": format!("{base}/sha")},
+                    {"name": format!("{NAME}.sig"), "direct_asset_url": format!("{base}/sig")},
+                ]}
+            });
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/sha".to_string(), rel2_sum.into_bytes()),
+                ("/sig".to_string(), rel2_sig.into_bytes()),
+            ]
+        });
+        let err = super::download_with_fallback(
+            t2.path(),
+            &format!("{}/release", rel2.base),
+            Some(&mirror_url),
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(big_hits.lock().unwrap().contains(&"/exe".to_string()));
+        stop_raw_server(&big_base, big_handle);
+        assert!(format!("{err:#}").contains("exceeding cap of"), "{err:#}");
+        assert!(
+            mirror.hits().is_empty(),
+            "oversize body must not fall back to mirror: {:?}",
+            mirror.hits()
+        );
+        assert!(updates_is_clean(t2.path()));
     }
 }

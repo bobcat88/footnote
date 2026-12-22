@@ -33,11 +33,26 @@ pub(super) fn litellm_cache_path() -> Result<PathBuf> {
     Ok(litellm_cache_path_in(&crate::state::state_dir()?))
 }
 
+fn is_valid_scaled_price(x: f64) -> bool {
+    x.is_finite() && x >= 0.0
+}
+
+fn is_valid_per_token_price(x: f64) -> bool {
+    is_valid_scaled_price(x) && (x * 1e6).is_finite()
+}
+
+fn is_valid_price(p: &Price) -> bool {
+    [p.input, p.write_5m, p.write_1h, p.read, p.output]
+        .into_iter()
+        .all(is_valid_scaled_price)
+}
+
 pub(super) fn load_litellm_cache_with_hash_in(state: &Path) -> Option<(LiteLlmCache, String)> {
     let path = litellm_cache_path_in(state);
     footnote_core::no_links(&path).ok()?;
     let bytes = footnote_core::bounded_read(&path).ok()?;
-    let cache: LiteLlmCache = serde_json::from_slice(&bytes).ok()?;
+    let mut cache: LiteLlmCache = serde_json::from_slice(&bytes).ok()?;
+    cache.models.retain(|_, p| is_valid_price(p));
     let hash = footnote_core::hash(&bytes)[..12].to_string();
     Some((cache, hash))
 }
@@ -276,43 +291,7 @@ pub fn sync_prices() -> Result<Value> {
     let bytes = fetch_prices_from(LITELLM_URL, false)?;
     let raw: HashMap<String, Value> =
         serde_json::from_slice(&bytes).context("parse LiteLLM model prices JSON")?;
-    let mut models = HashMap::new();
-    for (k, v) in raw {
-        let Some(inp) = v.get("input_cost_per_token").and_then(Value::as_f64) else {
-            continue;
-        };
-        let Some(out) = v.get("output_cost_per_token").and_then(Value::as_f64) else {
-            continue;
-        };
-        if !(inp.is_finite() && out.is_finite() && inp >= 0.0 && out >= 0.0) {
-            continue;
-        }
-        let read = v
-            .get("cache_read_input_token_cost")
-            .and_then(Value::as_f64)
-            .filter(|x| x.is_finite() && *x >= 0.0)
-            .unwrap_or(inp);
-        let write_5m = v
-            .get("cache_creation_input_token_cost")
-            .and_then(Value::as_f64)
-            .filter(|x| x.is_finite() && *x >= 0.0)
-            .unwrap_or(inp);
-        let write_1h = v
-            .get("cache_creation_input_token_cost_above_1hr")
-            .and_then(Value::as_f64)
-            .filter(|x| x.is_finite() && *x >= 0.0)
-            .unwrap_or(write_5m);
-        models.insert(
-            k.to_ascii_lowercase(),
-            Price {
-                input: inp * 1e6,
-                write_5m: write_5m * 1e6,
-                write_1h: write_1h * 1e6,
-                read: read * 1e6,
-                output: out * 1e6,
-            },
-        );
-    }
+    let models = parse_litellm_models(raw);
     let synced_at = time::OffsetDateTime::now_utc().date().to_string();
     let count = models.len();
     let cache = LiteLlmCache {
@@ -327,6 +306,47 @@ pub fn sync_prices() -> Result<Value> {
         "synced_at": synced_at,
         "models": count,
     }))
+}
+
+fn parse_litellm_models(raw: HashMap<String, Value>) -> HashMap<String, Price> {
+    let mut models = HashMap::new();
+    for (k, v) in raw {
+        let Some(inp) = v.get("input_cost_per_token").and_then(Value::as_f64) else {
+            continue;
+        };
+        let Some(out) = v.get("output_cost_per_token").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !(is_valid_per_token_price(inp) && is_valid_per_token_price(out)) {
+            continue;
+        }
+        let read = v
+            .get("cache_read_input_token_cost")
+            .and_then(Value::as_f64)
+            .filter(|x| is_valid_per_token_price(*x))
+            .unwrap_or(inp);
+        let write_5m = v
+            .get("cache_creation_input_token_cost")
+            .and_then(Value::as_f64)
+            .filter(|x| is_valid_per_token_price(*x))
+            .unwrap_or(inp);
+        let write_1h = v
+            .get("cache_creation_input_token_cost_above_1hr")
+            .and_then(Value::as_f64)
+            .filter(|x| is_valid_per_token_price(*x))
+            .unwrap_or(write_5m);
+        let price = Price {
+            input: inp * 1e6,
+            write_5m: write_5m * 1e6,
+            write_1h: write_1h * 1e6,
+            read: read * 1e6,
+            output: out * 1e6,
+        };
+        if is_valid_price(&price) {
+            models.insert(k.to_ascii_lowercase(), price);
+        }
+    }
+    models
 }
 
 pub(super) fn litellm_price_lookup(cache: &LiteLlmCache, model: &str) -> Option<Price> {
@@ -539,4 +559,168 @@ pub(super) fn request(model: &str, mut t: Tokens) -> Tokens {
     t.cost_output = t.output as f64 * p.output / 1e6;
     t.api_price_usd = t.cost_input + t.cost_cache_write + t.cost_cache_read + t.cost_output;
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_litellm_models_rejects_scaled_overflow_prices() {
+        let raw: HashMap<String, Value> = serde_json::from_value(json!({
+            "valid": {
+                "input_cost_per_token": 2e-6,
+                "output_cost_per_token": 4e-6,
+                "cache_read_input_token_cost": 0.5e-6,
+                "cache_creation_input_token_cost": 2.5e-6,
+                "cache_creation_input_token_cost_above_1hr": 3e-6
+            },
+            "overflow-input": {
+                "input_cost_per_token": 1e305,
+                "output_cost_per_token": 1e-6
+            },
+            "overflow-output": {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 1e305
+            },
+            "overflow-read": {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "cache_read_input_token_cost": 1e305
+            },
+            "overflow-write-5m": {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "cache_creation_input_token_cost": 1e305
+            },
+            "overflow-write-1h": {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "cache_creation_input_token_cost": 1.5e-6,
+                "cache_creation_input_token_cost_above_1hr": 1e305
+            }
+        }))
+        .unwrap();
+
+        let models = parse_litellm_models(raw);
+        assert!(!models.contains_key("overflow-input"));
+        assert!(!models.contains_key("overflow-output"));
+
+        let valid = models.get("valid").expect("valid model retained");
+        assert!((valid.input - 2.0).abs() < 1e-9);
+        assert!((valid.output - 4.0).abs() < 1e-9);
+        assert!((valid.read - 0.5).abs() < 1e-9);
+        assert!((valid.write_5m - 2.5).abs() < 1e-9);
+        assert!((valid.write_1h - 3.0).abs() < 1e-9);
+
+        let r = models.get("overflow-read").expect("fallback to input");
+        assert!((r.read - 1.0).abs() < 1e-9);
+        let w5 = models.get("overflow-write-5m").expect("fallback to input");
+        assert!((w5.write_5m - 1.0).abs() < 1e-9);
+        let w1 = models
+            .get("overflow-write-1h")
+            .expect("fallback to write_5m");
+        assert!((w1.write_1h - 1.5).abs() < 1e-9);
+
+        // Serializing and reloading must never be poisoned with `null` from `inf`.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LiteLlmCache {
+            synced_at: "2026-12-22".into(),
+            models,
+        };
+        let path = litellm_cache_path_in(dir.path());
+        write_litellm_cache(&path, &cache).unwrap();
+        let (reloaded, _) =
+            load_litellm_cache_with_hash_in(dir.path()).expect("cache reloads cleanly");
+        assert_eq!(reloaded.models.len(), 4);
+    }
+
+    #[test]
+    fn load_litellm_cache_drops_negative_and_non_finite_prices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = litellm_cache_path_in(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let payload = json!({
+            "synced_at": "2026-12-22",
+            "models": {
+                "valid": {
+                    "input": 1.0,
+                    "write_5m": 1.25,
+                    "write_1h": 2.0,
+                    "read": 0.1,
+                    "output": 5.0
+                },
+                "neg-input": {
+                    "input": -1.0,
+                    "write_5m": 1.0,
+                    "write_1h": 1.0,
+                    "read": 0.1,
+                    "output": 5.0
+                },
+                "neg-write-5m": {
+                    "input": 1.0,
+                    "write_5m": -0.5,
+                    "write_1h": 1.0,
+                    "read": 0.1,
+                    "output": 5.0
+                },
+                "neg-write-1h": {
+                    "input": 1.0,
+                    "write_5m": 1.0,
+                    "write_1h": -2.0,
+                    "read": 0.1,
+                    "output": 5.0
+                },
+                "neg-read": {
+                    "input": 1.0,
+                    "write_5m": 1.0,
+                    "write_1h": 1.0,
+                    "read": -0.1,
+                    "output": 5.0
+                },
+                "neg-output": {
+                    "input": 1.0,
+                    "write_5m": 1.0,
+                    "write_1h": 1.0,
+                    "read": 0.1,
+                    "output": -5.0
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let (loaded, _) = load_litellm_cache_with_hash_in(dir.path()).expect("valid cache loads");
+        assert!(loaded.models.contains_key("valid"));
+        for bad in [
+            "neg-input",
+            "neg-write-5m",
+            "neg-write-1h",
+            "neg-read",
+            "neg-output",
+        ] {
+            assert!(!loaded.models.contains_key(bad), "{bad} should be dropped");
+        }
+        assert_eq!(loaded.models.len(), 1);
+
+        // Non-finite JSON representations (null from overflowed f64, Infinity, NaN) fail to load.
+        for raw in [
+            r#"{"synced_at":"2026-12-22","models":{"bad":{"input":null,"write_5m":1.0,"write_1h":1.0,"read":0.1,"output":5.0}}}"#,
+            r#"{"synced_at":"2026-12-22","models":{"bad":{"input":Infinity,"write_5m":1.0,"write_1h":1.0,"read":0.1,"output":5.0}}}"#,
+            r#"{"synced_at":"2026-12-22","models":{"bad":{"input":NaN,"write_5m":1.0,"write_1h":1.0,"read":0.1,"output":5.0}}}"#,
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(load_litellm_cache_with_hash_in(dir.path()).is_none());
+        }
+
+        // Direct predicate check for non-finite and negative values.
+        assert!(is_valid_price(&p(0.0, 1.0, 2.0, 0.1, 5.0)));
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!is_valid_price(&p(bad, 1.0, 1.0, 1.0, 1.0)));
+            assert!(!is_valid_price(&p(1.0, bad, 1.0, 1.0, 1.0)));
+            assert!(!is_valid_price(&p(1.0, 1.0, bad, 1.0, 1.0)));
+            assert!(!is_valid_price(&p(1.0, 1.0, 1.0, bad, 1.0)));
+            assert!(!is_valid_price(&p(1.0, 1.0, 1.0, 1.0, bad)));
+        }
+    }
 }

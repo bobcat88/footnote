@@ -2093,3 +2093,240 @@ fn upgrade_batch_caches_failed_primary_and_skips_it_for_second_plugin() {
         mirror.hits()
     );
 }
+
+#[test]
+fn install_never_falls_back_on_symlinked_dest() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("1.2.3");
+    let dest = spec.binary_path(&state);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let target = f.dir.path().join("outside-target.bin");
+    std::fs::write(&target, b"outside").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &dest).unwrap();
+    #[cfg(windows)]
+    match std::os::windows::fs::symlink_file(&target, &dest) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            let dir = f.dir.path().join("outside-target-dir");
+            std::fs::create_dir(&dir).unwrap();
+            let linked = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&dest)
+                .arg(&dir)
+                .output()
+                .unwrap();
+            assert!(linked.status.success(), "mklink /J failed: {linked:?}");
+        }
+        Err(e) => panic!("create symlink: {e}"),
+    }
+
+    let bytes = b"plugin-bytes";
+    let raw = manifest_json(bytes, "1.2.3", |_| {});
+    let primary = release_with_manifest(
+        bytes,
+        signed(&f.pkcs8, bytes, "1.2.3"),
+        Some(raw.clone()),
+        Some(sign_manifest(&f.pkcs8, &raw, "1.2.3")),
+        &[],
+    );
+    let untouched_mirror = github_mirror_server(&f, "1.2.3", bytes);
+    let sources = vec![
+        ReleaseSource::Api(format!("{}/release", primary.base)),
+        ReleaseSource::Api(format!("{}/release", untouched_mirror.base)),
+    ];
+    let mut cache = ReleaseCache::default();
+    let err =
+        install_release_with_sources(&state, &spec, &sources, &f.ctx(), &mut cache).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("symlinks/reparse points"),
+        "{err:#}"
+    );
+    assert!(
+        !primary.hits().contains(&"/bin".to_string()),
+        "primary /bin must not be downloaded when dest is a link"
+    );
+    assert!(
+        untouched_mirror.hits().is_empty(),
+        "mirror must not be called on symlinked dest: {:?}",
+        untouched_mirror.hits()
+    );
+}
+
+#[test]
+fn install_refuses_manifest_stripping_fallback_after_primary_advertises_manifest() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("1.2.3");
+    let bytes = b"plugin-bytes";
+    let sum = footnote_core::hash(bytes);
+    let sig = sign_detached(&f.pkcs8, "test-plugin.bin", "1.2.3", &sum).unwrap();
+
+    // 1. Primary advertises manifest + sig, fails with 404 (transport) on /manifest.
+    let p_sum = sum.clone();
+    let p_sig = sig.clone();
+    let primary = Server::start(move |base: &str| {
+        let rel = json!({"tag_name": "v1.2.3", "assets": {"links": [
+            {"name": "test-plugin.bin", "direct_asset_url": format!("{base}/bin")},
+            {"name": "test-plugin.bin.sha256", "direct_asset_url": format!("{base}/sha")},
+            {"name": "test-plugin.bin.sig", "direct_asset_url": format!("{base}/sig")},
+            {"name": MANIFEST_NAME, "direct_asset_url": format!("{base}/manifest")},
+            {"name": format!("{MANIFEST_NAME}.sig"), "direct_asset_url": format!("{base}/manifest.sig")},
+        ]}});
+        vec![
+            ("/release".to_string(), rel.to_string().into_bytes()),
+            (
+                "/sha".to_string(),
+                format!("{p_sum}  test-plugin.bin\n").into_bytes(),
+            ),
+            ("/sig".to_string(), p_sig.into_bytes()),
+        ]
+    });
+
+    // Mirror omits both plugins-manifest.json and plugins-manifest.json.sig.
+    let m_bytes = bytes.to_vec();
+    let m_sum = sum;
+    let m_sig = sig;
+    let stripped_mirror = Server::start(move |base: &str| {
+        let rel = json!({
+            "tag_name": "v1.2.3",
+            "assets": [
+                {"name": "test-plugin.bin", "browser_download_url": format!("{base}/test-plugin.bin"), "size": m_bytes.len()},
+                {"name": "test-plugin.bin.sha256", "browser_download_url": format!("{base}/test-plugin.bin.sha256")},
+                {"name": "test-plugin.bin.sig", "browser_download_url": format!("{base}/test-plugin.bin.sig")},
+            ]
+        });
+        vec![
+            ("/release".to_string(), rel.to_string().into_bytes()),
+            ("/test-plugin.bin".to_string(), m_bytes),
+            (
+                "/test-plugin.bin.sha256".to_string(),
+                format!("{m_sum}  test-plugin.bin\n").into_bytes(),
+            ),
+            ("/test-plugin.bin.sig".to_string(), m_sig.into_bytes()),
+        ]
+    });
+
+    let sources = vec![
+        ReleaseSource::Api(format!("{}/release", primary.base)),
+        ReleaseSource::Api(format!("{}/release", stripped_mirror.base)),
+    ];
+    let mut cache = ReleaseCache::default();
+    let err =
+        install_release_with_sources(&state, &spec, &sources, &f.ctx(), &mut cache).unwrap_err();
+    assert!(
+        format!("{err:#}").contains(MANIFEST_NAME),
+        "expected manifest downgrade error, got: {err:#}"
+    );
+    assert!(
+        !stripped_mirror
+            .hits()
+            .contains(&"/test-plugin.bin".to_string()),
+        "must not download from manifest-stripping mirror: {:?}",
+        stripped_mirror.hits()
+    );
+    assert!(nothing_placed(&state, &spec));
+
+    // 2. Primary advertises manifest + sig but misses the plugin asset link; fallback still cannot strip manifest.
+    let primary_missing_asset = Server::start(|base: &str| {
+        let rel = json!({"tag_name": "v1.2.3", "assets": {"links": [
+            {"name": MANIFEST_NAME, "direct_asset_url": format!("{base}/manifest")},
+            {"name": format!("{MANIFEST_NAME}.sig"), "direct_asset_url": format!("{base}/manifest.sig")},
+        ]}});
+        vec![("/release".to_string(), rel.to_string().into_bytes())]
+    });
+    let sources2 = vec![
+        ReleaseSource::Api(format!("{}/release", primary_missing_asset.base)),
+        ReleaseSource::Api(format!("{}/release", stripped_mirror.base)),
+    ];
+    let mut cache2 = ReleaseCache::default();
+    let err2 =
+        install_release_with_sources(&state, &spec, &sources2, &f.ctx(), &mut cache2).unwrap_err();
+    assert!(
+        format!("{err:#}").contains(MANIFEST_NAME),
+        "expected manifest downgrade error when primary missed asset, got: {err2:#}"
+    );
+    assert!(
+        !stripped_mirror
+            .hits()
+            .contains(&"/test-plugin.bin".to_string()),
+        "must not download from manifest-stripping mirror: {:?}",
+        stripped_mirror.hits()
+    );
+    assert!(nothing_placed(&state, &spec));
+}
+
+#[test]
+fn install_never_falls_back_on_oversize_streaming_body() {
+    use std::io::{Read, Write};
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("1.2.3");
+    let bytes = b"12345"; // 5 bytes
+    let raw = manifest_json(bytes, "1.2.3", |_| {});
+    let manifest_sig = sign_manifest(&f.pkcs8, &raw, "1.2.3");
+    let sum = footnote_core::hash(bytes);
+    let sig = signed(&f.pkcs8, bytes, "1.2.3");
+
+    // Raw HTTP server returning 10 bytes with NO Content-Length to hit `exceeded cap of`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bin_base = format!("http://{}", listener.local_addr().unwrap());
+    let bin_handle = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path == "/__stop" {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                break;
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789");
+        }
+    });
+    let bin_url = format!("{bin_base}/bin");
+    let primary = Server::start(move |base: &str| {
+        let rel = json!({"tag_name": "v1.2.3", "assets": {"links": [
+            {"name": "test-plugin.bin", "direct_asset_url": bin_url},
+            {"name": "test-plugin.bin.sha256", "direct_asset_url": format!("{base}/sha")},
+            {"name": "test-plugin.bin.sig", "direct_asset_url": format!("{base}/sig")},
+            {"name": MANIFEST_NAME, "direct_asset_url": format!("{base}/manifest")},
+            {"name": format!("{MANIFEST_NAME}.sig"), "direct_asset_url": format!("{base}/manifest.sig")},
+        ]}});
+        vec![
+            ("/release".to_string(), rel.to_string().into_bytes()),
+            (
+                "/sha".to_string(),
+                format!("{sum}  test-plugin.bin\n").into_bytes(),
+            ),
+            ("/sig".to_string(), sig.into_bytes()),
+            ("/manifest".to_string(), raw.into_bytes()),
+            ("/manifest.sig".to_string(), manifest_sig.into_bytes()),
+        ]
+    });
+    let untouched_mirror = github_mirror_server(&f, "1.2.3", bytes);
+    let sources = vec![
+        ReleaseSource::Api(format!("{}/release", primary.base)),
+        ReleaseSource::Api(format!("{}/release", untouched_mirror.base)),
+    ];
+    let mut cache = ReleaseCache::default();
+    let err =
+        install_release_with_sources(&state, &spec, &sources, &f.ctx(), &mut cache).unwrap_err();
+    let _ = crate::models::agent()
+        .get(&format!("{bin_base}/__stop"))
+        .call();
+    let _ = bin_handle.join();
+    assert!(format!("{err:#}").contains("exceeded cap of"), "{err:#}");
+    assert!(
+        untouched_mirror.hits().is_empty(),
+        "mirror must not be called on oversize streaming body: {:?}",
+        untouched_mirror.hits()
+    );
+    assert!(nothing_placed(&state, &spec));
+}

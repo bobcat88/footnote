@@ -794,6 +794,25 @@ fn agent_name(agent: &str) -> &str {
     }
 }
 
+/// Check whether a deliverable request targets this session without claiming or expiring it.
+pub(crate) fn has_request_for_session(state: &Path, project: &str, session: &str) -> bool {
+    let Some(ask) = fs::read(ask_path(state, project))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    if now() - ask["asked_at"].as_i64().unwrap_or(0) > ASK_TTL_SECS || ask["kind"] != "commit" {
+        return false;
+    }
+    let last = last_session(state, project);
+    let target = last
+        .as_ref()
+        .and_then(|l| l["session"].as_str())
+        .or(ask["session"].as_str());
+    target.is_none_or(|t| t == session)
+}
+
 /// Claim the waiting request for `project` for `session`, once: only the project's last session may take it (the one the
 /// request names, unless another session started a turn there since), and the rename succeeds for one hook only. `via`
 /// says at which hook (`prompt`, `session start`, `end of turn`) for the receipt the window shows. The text to give the

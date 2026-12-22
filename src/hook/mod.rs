@@ -963,8 +963,9 @@ fn handle_event_with_env(
         sync: &mut sync,
         observed,
     };
+    let mut pending_handoff = None;
     let out = match e.name.as_str() {
-        "SessionStart" => handle_session_start(cx)?,
+        "SessionStart" => handle_session_start_with_handoff(cx, &mut pending_handoff)?,
         "UserPromptSubmit" | "PreInvocation" => {
             // The prompt handler commits and saves the session itself.
             let out = handle_prompt_submit(cx)?;
@@ -974,11 +975,15 @@ fn handle_event_with_env(
         "Stop" => handle_stop(cx)?,
         _ => None,
     };
-    let out = deliver_queued_request(state, e, &project, st.skill_edit_asked, st.subagent, out);
+    let queued_stop = e.name == "Stop"
+        && !e.stop_active
+        && out.is_none()
+        && !st.subagent
+        && crate::projects::has_request_for_session(state, &project, &e.session);
     if e.has_session_id && !session_saved {
         if let Some(sync) = sync {
             sync.commit_and_save(&dir, &path, &mut st, &db)?;
-        } else if e.name == "Stop" && !e.stop_active && out.is_none() {
+        } else if e.name == "Stop" && !e.stop_active && out.is_none() && !queued_stop {
             save_session_ending_turn(
                 &dir,
                 &path,
@@ -990,6 +995,38 @@ fn handle_event_with_env(
         } else {
             save_session_preserving_delivery(&dir, &path, &mut st)?;
         }
+    }
+    if e.has_session_id {
+        if let Some((id, branch_or_worktree)) = pending_handoff {
+            let _ = crate::app::open(&db, true).and_then(|mut w| {
+                crate::memory::consume_handoffs_for_worktree(
+                    &mut w,
+                    &project,
+                    branch_or_worktree.as_deref(),
+                    id,
+                )
+            });
+        }
+        // A request arriving after the peek must wait until the next event: this save ended the turn.
+        if e.name != "Stop" || out.is_some() || e.stop_active || queued_stop {
+            return Ok(deliver_queued_request(
+                state,
+                e,
+                &project,
+                st.skill_edit_asked,
+                st.subagent,
+                out,
+            ));
+        }
+    } else if session_saved {
+        return Ok(deliver_queued_request(
+            state,
+            e,
+            &project,
+            st.skill_edit_asked,
+            st.subagent,
+            out,
+        ));
     }
     Ok(out)
 }
@@ -1053,7 +1090,15 @@ fn deliver_queued_request(
 
 /// `SessionStart`: clears what the new context has not seen and gives the startup pack, the branch cue and the notices.
 /// The caller commits the delivery sync and saves the session.
+#[cfg(test)]
 fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
+    handle_session_start_with_handoff(cx, &mut None)
+}
+
+fn handle_session_start_with_handoff(
+    cx: EventCtx<'_>,
+    pending_handoff: &mut Option<(i64, Option<String>)>,
+) -> Result<Option<Value>> {
     let EventCtx { env, st, sync, .. } = cx;
     let HookEnv {
         state,
@@ -1248,14 +1293,7 @@ fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
         && e.source != "compact"
         && st.shown.contains(&id)
     {
-        let _ = crate::app::open(db, true).and_then(|mut w| {
-            crate::memory::consume_handoffs_for_worktree(
-                &mut w,
-                project,
-                branch_or_worktree.as_deref(),
-                id,
-            )
-        });
+        *pending_handoff = Some((id, branch_or_worktree));
     }
     Ok(context(e, allocated.text))
 }
@@ -2332,6 +2370,131 @@ fn log_line(e: &anyhow::Error) -> String {
         "{} hook failed: {e}",
         time::OffsetDateTime::now_utc().unix_timestamp()
     )
+}
+
+#[cfg(test)]
+mod persist_before_consume_tests {
+    use super::*;
+
+    #[test]
+    fn session_start_save_failure_preserves_handoff_and_ask() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("persist-start");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let project = project_of(&repo.to_string_lossy());
+        let db = state.join("memory.db");
+        let settings = Settings {
+            db: Some(db.clone()),
+            ..Default::default()
+        };
+        let key = handoff_key(
+            &repo.to_string_lossy(),
+            handoff_context_of(&repo.to_string_lossy()),
+            None,
+        );
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember_in_context(&mut c, &json!([{
+            "kind":"session", "scope":project, "text":"Unfinished handoff survives save failure.",
+            "observed_at":time::OffsetDateTime::now_utc().date().to_string(), "tags":["handoff"]
+        }]), &[], "mcp", Some(&project), key.as_deref()).unwrap();
+        drop(c);
+        let ask = queue(&state, &project, "start");
+        let dir = state.join("memory-hook");
+        fs::create_dir_all(session_path(&dir, "start")).unwrap();
+        let event = json!({"hook_event_name":"SessionStart", "session_id":"start", "cwd":repo});
+        assert!(handle_with_env(&state, &settings, &event, &|_| None).is_err());
+        let c = crate::app::open(&db, false).unwrap();
+        let status: String = c.query_row("SELECT s.status FROM sources s JOIN memories m ON m.source_id=s.id WHERE m.kind='session'", [], |r| r.get(0)).unwrap();
+        drop(c);
+        assert!(
+            ask.exists() && status == "indexed",
+            "save failure consumed ask or handoff: ask={}, status={status}",
+            ask.exists()
+        );
+        fs::remove_dir(session_path(&dir, "start")).unwrap();
+        let out = handle_with_env(&state, &settings, &event, &|_| None)
+            .unwrap()
+            .unwrap()
+            .to_string();
+        assert!(
+            out.contains("Unfinished handoff survives save failure"),
+            "handoff was retired: {out}"
+        );
+        assert!(out.contains("commit and push"), "{out}");
+        assert!(!ask.exists());
+        let c = crate::app::open(&db, false).unwrap();
+        let status: String = c.query_row("SELECT s.status FROM sources s JOIN memories m ON m.source_id=s.id WHERE m.kind='session'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "recalled");
+        drop(c);
+        let next = json!({"hook_event_name":"SessionStart", "session_id":"next", "cwd":repo});
+        let out = handle_with_env(&state, &settings, &next, &|_| None).unwrap();
+        assert!(out.is_none_or(|value| {
+            !value
+                .to_string()
+                .contains("Unfinished handoff survives save failure")
+        }));
+    }
+
+    fn queue(state: &Path, project: &str, session: &str) -> PathBuf {
+        let dir = state.join("agent-asks");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{project}.json"));
+        fs::write(&path, json!({"kind":"commit", "path":"fixture", "uncommitted":1,
+            "session":session, "agent":"claude", "asked_at":time::OffsetDateTime::now_utc().unix_timestamp()}).to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn stop_save_failure_preserves_queued_ask() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("persist-stop");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let project = project_of(&repo.to_string_lossy());
+        let ask = queue(&state, &project, "stop");
+        let dir = state.join("memory-hook");
+        fs::create_dir_all(session_path(&dir, "stop")).unwrap();
+        let event = json!({"hook_event_name":"Stop", "session_id":"stop", "cwd":repo});
+        let settings = Settings::default();
+        assert!(handle_with_env(&state, &settings, &event, &|_| None).is_err());
+        assert!(ask.exists(), "save failure consumed queued ask");
+        fs::remove_dir(session_path(&dir, "stop")).unwrap();
+        let mut existing = Session {
+            turn_key: Some("turn-before-ask".into()),
+            ..Default::default()
+        };
+        save_session_preserving_delivery(&dir, &session_path(&dir, "stop"), &mut existing).unwrap();
+        let out = handle_with_env(&state, &settings, &event, &|_| None)
+            .unwrap()
+            .unwrap()
+            .to_string();
+        assert!(out.contains("commit and push"), "{out}");
+        assert!(!ask.exists());
+        assert_eq!(
+            load_session(&session_path(&dir, "stop"))
+                .turn_key
+                .as_deref(),
+            Some("turn-before-ask")
+        );
+    }
 }
 
 #[cfg(test)]
