@@ -9,14 +9,14 @@
 //!
 //! Protocol: the engine's (`src/daemon.rs`, `src/mcp.rs`). The daemon sends a nonce; the window answers with its own nonce
 //! and an HMAC-SHA256 of both under the per-user token (never sent), asks for the `window` role, and only goes on if the
-//! daemon proves the same in turn. Then one `footnote/read` request, one reply.
+//! daemon proves the same in turn. The window reuses that authenticated connection for subsequent reads.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// The reads the engine's daemon answers (`WINDOW_READS` in `src/app.rs`); an exact list, never a pattern.
@@ -34,6 +34,8 @@ const READS: &[&[&str]] = &[
 ];
 /// A whole exchange, handshake included. A daemon slower than this is as good as absent: the read is spawned instead.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(2_000);
+/// Release an idle pipe so an inactive Launcher cannot keep the daemon resident.
+const PIPE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 /// How long a busy pipe (all its instances taken) is retried before spawning instead.
 #[cfg(windows)]
 const BUSY_RETRY: Duration = Duration::from_millis(150);
@@ -99,6 +101,7 @@ impl Drop for InFlightGuard {
 /// clears both handles under the lock before dropping its pipes.
 #[derive(Default)]
 struct PipeCancel {
+    cancelled: AtomicBool,
     #[cfg(windows)]
     handles: std::sync::Mutex<Option<(isize, isize)>>,
 }
@@ -106,6 +109,7 @@ struct PipeCancel {
 impl PipeCancel {
     #[cfg(windows)]
     fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
         let Ok(guard) = self.handles.lock() else {
             return;
         };
@@ -125,18 +129,21 @@ impl PipeCancel {
     }
 
     #[cfg(not(windows))]
-    fn cancel(&self) {}
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
-#[cfg(windows)]
 struct PipeCancelGuard<'a>(&'a PipeCancel);
 
-#[cfg(windows)]
 impl Drop for PipeCancelGuard<'_> {
     fn drop(&mut self) {
+        #[cfg(windows)]
         if let Ok(mut guard) = self.0.handles.lock() {
             *guard = None;
         }
+        #[cfg(not(windows))]
+        let _ = self.0;
     }
 }
 
@@ -182,24 +189,35 @@ pub fn read(args: &[String]) -> Option<Reply> {
 }
 
 fn read_in(state: &Path, args: &[String]) -> Option<Reply> {
+    read_in_with_pool(state, args, &WINDOW_PIPE, skip_slot(args), &IN_FLIGHT_READS)
+}
+
+fn read_in_with_pool(
+    state: &Path,
+    args: &[String],
+    pool: &'static Mutex<Option<PooledPipe>>,
+    skip_until: &AtomicU64,
+    in_flight: &'static AtomicUsize,
+) -> Option<Reply> {
     if !READS
         .iter()
         .any(|r| r.iter().copied().eq(args.iter().map(String::as_str)))
     {
         return None;
     }
-    let skip_until = skip_slot(args);
     if now_ms() < skip_until.load(Ordering::Relaxed) {
         return None;
     }
-    // No file, no daemon (or an old one): the common case when it is not running, and it costs one failed open.
-    let endpoint = read_small(&state.join("daemon.endpoint"), MAX_STATE_FILE)?;
-    let token = read_small(&state.join("daemon.token"), MAX_STATE_FILE)?;
-    let (endpoint, token) = (endpoint.trim().to_string(), token.trim().to_string());
-    if !valid_endpoint(&endpoint) || token.len() < 32 {
+    let Some(stamp) = DiscoveryStamp::read(state) else {
+        if let Ok(mut slot) = pool.try_lock() {
+            slot.take();
+        }
+        return None;
+    };
+    if std::ptr::eq(pool, &WINDOW_PIPE) && !start_pipe_reaper() {
         return None;
     }
-    if !try_acquire_slot(&IN_FLIGHT_READS, MAX_IN_FLIGHT_READS) {
+    if !try_acquire_slot(in_flight, MAX_IN_FLIGHT_READS) {
         return None;
     }
     let (state, args) = (state.to_path_buf(), args.to_vec());
@@ -211,12 +229,12 @@ fn read_in(state: &Path, args: &[String]) -> Option<Reply> {
     if std::thread::Builder::new()
         .name("daemon-read".into())
         .spawn(move || {
-            let _guard = InFlightGuard(&IN_FLIGHT_READS);
-            let _ = tx.send(exchange(&state, &endpoint, &token, &args, &worker_cancel));
+            let _guard = InFlightGuard(in_flight);
+            let _ = tx.send(pooled_exchange(pool, &state, stamp, &args, &worker_cancel));
         })
         .is_err()
     {
-        IN_FLIGHT_READS.fetch_sub(1, Ordering::AcqRel);
+        in_flight.fetch_sub(1, Ordering::AcqRel);
         return None;
     }
     let outcome = rx.recv_timeout(EXCHANGE_TIMEOUT);
@@ -249,29 +267,201 @@ enum Failure {
     Unusable,
 }
 
-fn exchange(
+#[derive(PartialEq, Eq)]
+struct DiscoveryStamp {
+    endpoint: FileStamp,
+    token: FileStamp,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        crate::ensure_no_symlinks(path).ok()?;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_STATE_FILE {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            identity: (meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+impl DiscoveryStamp {
+    fn read(state: &Path) -> Option<Self> {
+        Some(Self {
+            endpoint: FileStamp::read(&state.join("daemon.endpoint"))?,
+            token: FileStamp::read(&state.join("daemon.token"))?,
+        })
+    }
+}
+
+struct WindowPipe {
+    reader: BufReader<Pipe>,
+    writer: Pipe,
+}
+
+struct PooledPipe {
+    state: PathBuf,
+    stamp: DiscoveryStamp,
+    pipe: WindowPipe,
+    last_used: Instant,
+}
+
+static WINDOW_PIPE: Mutex<Option<PooledPipe>> = Mutex::new(None);
+
+fn start_pipe_reaper() -> bool {
+    static REAPER: OnceLock<bool> = OnceLock::new();
+    *REAPER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("daemon-pipe-reaper".into())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    if let Ok(mut slot) = WINDOW_PIPE.try_lock()
+                        && slot
+                            .as_ref()
+                            .is_some_and(|pipe| pipe.last_used.elapsed() >= PIPE_IDLE_TIMEOUT)
+                    {
+                        slot.take();
+                    }
+                }
+            })
+            .is_ok()
+    })
+}
+
+fn pooled_exchange(
+    pool: &Mutex<Option<PooledPipe>>,
     state: &Path,
-    endpoint: &str,
-    token: &str,
+    stamp: DiscoveryStamp,
     args: &[String],
     cancel: &PipeCancel,
 ) -> Result<Option<Reply>, Failure> {
-    let (mut reader, mut writer) = connect(state, endpoint).map_err(|_| Failure::Absent)?;
-    #[cfg(windows)]
-    let _cancel_guard = {
-        use std::os::windows::io::AsRawHandle;
-        if let Ok(mut guard) = cancel.handles.lock() {
-            *guard = Some((
-                reader.get_ref().as_raw_handle() as isize,
-                writer.as_raw_handle() as isize,
+    // A concurrent slow read must not hold fast reads behind it.
+    let mut slot = pool.try_lock().map_err(|_| Failure::Absent)?;
+    if let Some(mut cached) = slot.take()
+        && cached.state == state
+        && cached.stamp == stamp
+    {
+        match cached.pipe.request(args, cancel) {
+            Ok(reply @ Some(_)) => {
+                cached.last_used = Instant::now();
+                *slot = Some(cached);
+                return Ok(reply);
+            }
+            Ok(None) => return Ok(None),
+            Err(err) if disconnected(&err) => {}
+            Err(_) => return Err(Failure::Unusable),
+        }
+    }
+
+    let endpoint =
+        read_small(&state.join("daemon.endpoint"), MAX_STATE_FILE).ok_or(Failure::Absent)?;
+    let token = read_small(&state.join("daemon.token"), MAX_STATE_FILE).ok_or(Failure::Absent)?;
+    let (endpoint, token) = (endpoint.trim(), token.trim());
+    if !valid_endpoint(endpoint) || token.len() < 32 {
+        return Err(Failure::Absent);
+    }
+    let mut pipe = WindowPipe::connect(state, endpoint, token, cancel)?;
+    let reply = pipe.request(args, cancel).map_err(|_| Failure::Unusable)?;
+    if reply.is_some() && DiscoveryStamp::read(state).as_ref() == Some(&stamp) {
+        *slot = Some(PooledPipe {
+            state: state.to_path_buf(),
+            stamp,
+            pipe,
+            last_used: Instant::now(),
+        });
+    }
+    Ok(reply)
+}
+
+fn disconnected(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    matches!(err.kind(), BrokenPipe | ConnectionReset | UnexpectedEof)
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(109 | 232 | 233)))
+}
+
+impl WindowPipe {
+    fn register<'a>(&self, cancel: &'a PipeCancel) -> std::io::Result<PipeCancelGuard<'a>> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let mut handles = cancel.handles.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.cancelled.load(Ordering::Acquire) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            *handles = Some((
+                self.reader.get_ref().as_raw_handle() as isize,
+                self.writer.as_raw_handle() as isize,
             ));
         }
-        PipeCancelGuard(cancel)
-    };
-    #[cfg(not(windows))]
-    let _ = cancel;
+        #[cfg(not(windows))]
+        if cancel.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(PipeCancelGuard(cancel))
+    }
+
+    fn connect(
+        state: &Path,
+        endpoint: &str,
+        token: &str,
+        cancel: &PipeCancel,
+    ) -> Result<Self, Failure> {
+        let (reader, writer) = connect(state, endpoint).map_err(|_| Failure::Absent)?;
+        let mut pipe = Self { reader, writer };
+        {
+            let _guard = pipe.register(cancel).map_err(|_| Failure::Unusable)?;
+            authenticate(&mut pipe.reader, &mut pipe.writer, token)?;
+        }
+        Ok(pipe)
+    }
+
+    fn request(&mut self, args: &[String], cancel: &PipeCancel) -> std::io::Result<Option<Reply>> {
+        let _guard = self.register(cancel)?;
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "footnote/read", "params": {"args": args}});
+        send(&mut self.writer, &request)?;
+        let reply = line(&mut self.reader)?;
+        if reply["id"] != 1 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        if let Some(output) = reply["result"]["output"].as_str() {
+            return Ok(Some(Reply::Output(output.to_string())));
+        }
+        match (
+            reply["error"]["code"].as_i64(),
+            reply["error"]["message"].as_str(),
+        ) {
+            (Some(-32000), Some(message)) => Ok(Some(Reply::Error(message.to_string()))),
+            // A daemon of another version that does not know the read: spawn.
+            _ => Ok(None),
+        }
+    }
+}
+
+fn authenticate(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    token: &str,
+) -> Result<(), Failure> {
     let bad = |_| Failure::Unusable;
-    let hello = line(&mut reader).map_err(bad)?;
+    let hello = line(reader).map_err(bad)?;
     let server_nonce = hello["footnote"]["hello"]["nonce"]
         .as_str()
         .unwrap_or_default();
@@ -284,8 +474,8 @@ fn exchange(
         "proof": proof(token, "c", server_nonce, &client_nonce),
         "role": "window",
     });
-    send(&mut writer, &json!({"footnote": {"auth": auth}})).map_err(bad)?;
-    let ready = line(&mut reader).map_err(bad)?;
+    send(writer, &json!({"footnote": {"auth": auth}})).map_err(bad)?;
+    let ready = line(reader).map_err(bad)?;
     let provided = ready["footnote"]["ready"]["proof"]
         .as_str()
         .unwrap_or_default();
@@ -293,22 +483,7 @@ fn exchange(
     if !ct_eq(provided.as_bytes(), expected.as_bytes()) {
         return Err(Failure::Unusable); // not this user's daemon: nothing more is sent to it
     }
-    let request =
-        json!({"jsonrpc": "2.0", "id": 1, "method": "footnote/read", "params": {"args": args}});
-    send(&mut writer, &request).map_err(bad)?;
-    let reply = line(&mut reader).map_err(bad)?;
-    if let Some(output) = reply["result"]["output"].as_str() {
-        return Ok(Some(Reply::Output(output.to_string())));
-    }
-    match (
-        reply["error"]["code"].as_i64(),
-        reply["error"]["message"].as_str(),
-    ) {
-        // The engine's own error for this read.
-        (Some(-32000), Some(message)) => Ok(Some(Reply::Error(message.to_string()))),
-        // A daemon of another version that does not know the read: spawn.
-        _ => Ok(None),
-    }
+    Ok(())
 }
 
 fn is_nonce(s: &str) -> bool {
@@ -360,8 +535,11 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 fn line(reader: &mut impl BufRead) -> std::io::Result<Value> {
     let mut buf = Vec::new();
     let n = reader.take(MAX_REPLY).read_until(b'\n', &mut buf)?;
-    if n == 0 || !buf.ends_with(b"\n") {
+    if n == 0 {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    if !buf.ends_with(b"\n") {
+        return Err(std::io::ErrorKind::InvalidData.into());
     }
     serde_json::from_slice(&buf).map_err(std::io::Error::other)
 }
@@ -492,6 +670,132 @@ mod tests {
     }
 
     /// A stale endpoint name (the daemon is gone) is not an error: the read is spawned, and the next one tries again.
+    #[cfg(windows)]
+    fn test_server_pipe(endpoint: &str) -> Pipe {
+        use std::os::windows::io::FromRawHandle;
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open: u32,
+                mode: u32,
+                instances: u32,
+                out_size: u32,
+                in_size: u32,
+                timeout: u32,
+                security: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+        }
+        let name: Vec<u16> = format!(r"\\.\pipe\{endpoint}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: name is NUL-terminated, and the remaining arguments select a blocking duplex pipe.
+        let raw = unsafe {
+            CreateNamedPipeW(name.as_ptr(), 3, 0, 2, 4096, 4096, 0, std::ptr::null_mut())
+        };
+        assert_ne!(raw as isize, -1);
+        // SAFETY: the successful call returned a new handle owned by this test.
+        unsafe { Pipe::from_raw_handle(raw) }
+    }
+
+    fn serve_test_reads(mut pipe: Pipe, token: &str, count: usize) {
+        let nonce = "a".repeat(64);
+        send(&mut pipe, &json!({"footnote": {"hello": {"nonce": nonce}}})).unwrap();
+        let mut reader = BufReader::new(pipe.try_clone().unwrap());
+        let auth = line(&mut reader).unwrap();
+        let client_nonce = auth["footnote"]["auth"]["nonce"].as_str().unwrap();
+        assert_eq!(auth["footnote"]["auth"]["role"], "window");
+        assert_eq!(
+            auth["footnote"]["auth"]["proof"],
+            proof(token, "c", &nonce, client_nonce)
+        );
+        let server_proof = proof(token, "s", &nonce, client_nonce);
+        send(
+            &mut pipe,
+            &json!({"footnote": {"ready": {"proof": server_proof}}}),
+        )
+        .unwrap();
+        for index in 0..count {
+            let request = line(&mut reader).unwrap();
+            assert_eq!(request["method"], "footnote/read");
+            send(
+                &mut pipe,
+                &json!({"jsonrpc":"2.0", "id": request["id"],
+                "result":{"output":index.to_string()}}),
+            )
+            .unwrap();
+            #[cfg(windows)]
+            pipe.sync_all().unwrap();
+        }
+    }
+
+    #[test]
+    fn reuses_authenticated_pipe_and_reconnects_after_disconnect() {
+        let state = std::env::temp_dir().join(format!("fn-launcher-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let endpoint = format!("footnote-launcher-reuse-{}", std::process::id());
+        let token = "b".repeat(64);
+        std::fs::write(state.join("daemon.endpoint"), &endpoint).unwrap();
+        std::fs::write(state.join("daemon.token"), &token).unwrap();
+        #[cfg(windows)]
+        let accept = {
+            use std::os::windows::io::AsRawHandle;
+            unsafe extern "system" {
+                fn ConnectNamedPipe(
+                    pipe: *mut std::ffi::c_void,
+                    overlapped: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+            let mut pipes = (0..2)
+                .map(|_| test_server_pipe(&endpoint))
+                .collect::<Vec<_>>()
+                .into_iter();
+            move || {
+                let pipe = pipes.next().unwrap();
+                // SAFETY: the pipe stays live through the synchronous connect.
+                let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) };
+                if ok == 0 {
+                    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(535));
+                }
+                pipe
+            }
+        };
+        #[cfg(unix)]
+        let accept = {
+            let listener =
+                std::os::unix::net::UnixListener::bind(state.join(format!("{endpoint}.sock")))
+                    .unwrap();
+            move || listener.accept().unwrap().0
+        };
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut accept = accept;
+            serve_test_reads(accept(), &token, 2);
+            closed_tx.send(()).unwrap();
+            serve_test_reads(accept(), &token, 1);
+        });
+        let pool = Mutex::new(None);
+        let args = ["jobs".to_string()];
+        let request = || {
+            pooled_exchange(
+                &pool,
+                &state,
+                DiscoveryStamp::read(&state).unwrap(),
+                &args,
+                &PipeCancel::default(),
+            )
+            .ok()
+            .flatten()
+        };
+        assert_eq!(request(), Some(Reply::Output("0".into())));
+        assert_eq!(request(), Some(Reply::Output("1".into())));
+        closed_rx.recv_timeout(EXCHANGE_TIMEOUT).unwrap();
+        assert_eq!(request(), Some(Reply::Output("0".into())));
+        server.join().unwrap();
+        drop(pool);
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
     #[test]
     fn no_daemon_means_spawn() {
         let dir = std::env::temp_dir().join(format!("fn-launcher-{}", std::process::id()));
@@ -644,9 +948,12 @@ mod tests {
         std::fs::write(dir.join("daemon.token"), "b".repeat(64)).unwrap();
 
         let args = vec!["jobs".to_string()];
-        let before = IN_FLIGHT_READS.load(Ordering::Acquire);
+        static POOL: Mutex<Option<PooledPipe>> = Mutex::new(None);
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        let skip = AtomicU64::new(0);
+        let before = IN_FLIGHT.load(Ordering::Acquire);
         let start = Instant::now();
-        let reply = read_in(&dir, &args);
+        let reply = read_in_with_pool(&dir, &args, &POOL, &skip, &IN_FLIGHT);
         let elapsed = start.elapsed();
 
         assert_eq!(reply, None, "silent pipe must fall back to spawn");
@@ -657,11 +964,11 @@ mod tests {
 
         // Give the cancelled reader thread a moment to unwind and release its slot.
         let settle_deadline = Instant::now() + Duration::from_secs(2);
-        while IN_FLIGHT_READS.load(Ordering::Acquire) > before && Instant::now() < settle_deadline {
+        while IN_FLIGHT.load(Ordering::Acquire) > before && Instant::now() < settle_deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
-            IN_FLIGHT_READS.load(Ordering::Acquire),
+            IN_FLIGHT.load(Ordering::Acquire),
             before,
             "cancelled reader thread should release its in-flight slot"
         );
@@ -669,7 +976,6 @@ mod tests {
         let _ = done_tx.send(());
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
-        SKIP_UNTIL_MS.store(0, Ordering::Relaxed);
     }
 
     #[cfg(windows)]
@@ -736,13 +1042,11 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let guard = InFlightGuard(&SLOTS);
-            let _ = exchange(
-                Path::new(""),
-                &endpoint,
-                &"b".repeat(64),
-                &["x".repeat(1024 * 1024)],
-                &worker_cancel,
-            );
+            if let Ok(mut pipe) =
+                WindowPipe::connect(Path::new(""), &endpoint, &"b".repeat(64), &worker_cancel)
+            {
+                let _ = pipe.request(&["x".repeat(1024 * 1024)], &worker_cancel);
+            }
             drop(guard);
             let _ = done_tx.send(());
         });

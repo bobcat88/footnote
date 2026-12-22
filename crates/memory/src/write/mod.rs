@@ -1395,6 +1395,7 @@ pub fn restore(c: &mut Connection, id: i64) -> Result<Value> {
             [source],
             |r| r.get::<_, Option<i64>>(0),
         )?
+        && source_status(&tx, old)? == "indexed"
     {
         retire(&tx, old, "superseded")?;
     }

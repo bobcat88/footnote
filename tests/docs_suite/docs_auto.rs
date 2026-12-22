@@ -246,7 +246,7 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
     assert!(ingested.contains(&"docsrs-serde"), "{yes}");
     assert!(ingested.contains(&"requests-pypi"), "{yes}");
     assert!(ingested.contains(&"express-npm"), "{yes}");
-    assert!(ingested.contains(&"-acme-ui-npm"), "{yes}");
+    assert!(ingested.contains(&"@acme+ui-npm"), "{yes}");
 
     let skipped = yes["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 1, "{yes}");
@@ -297,7 +297,7 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
     assert!(cached.contains(&"docsrs-serde"), "{idx2}");
     assert!(cached.contains(&"requests-pypi"), "{idx2}");
     assert!(cached.contains(&"express-npm"), "{idx2}");
-    assert!(cached.contains(&"-acme-ui-npm"), "{idx2}");
+    assert!(cached.contains(&"@acme+ui-npm"), "{idx2}");
     let newly_ingested: Vec<&str> = idx2["auto_docs"]["libraries"]
         .as_array()
         .unwrap()
@@ -663,7 +663,7 @@ fn docs_auto_rejects_crafted_manifest_entries_and_encodes_scoped_npm() {
     assert_eq!(
         ingested,
         vec![
-            "-types-node-npm",
+            "@types+node-npm",
             "docsrs-serde",
             "github.com-gin-gonic-gin-go",
             "requests-pypi"

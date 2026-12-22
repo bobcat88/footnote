@@ -3608,3 +3608,27 @@ mod async_embed_tests {
         assert!(!has_failed_async_embeds_for_models(&c, &[]).unwrap());
     }
 }
+
+#[test]
+fn approving_pending_does_not_supersede_deleted_memory() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+    let old = remember(&mut c, &json!([{
+        "kind": "preference", "scope": "global", "text": "Prefer original setting.", "observed_at": "2026-01-01"
+    }]), &[], "cli").unwrap()["stored"][0]["id"].as_i64().unwrap();
+    let pending = remember(&mut c, &json!([{
+        "kind": "preference", "scope": "global", "text": "Prefer different setting.", "observed_at": "2026-01-02", "supersedes": old
+    }]), &[], "mcp").unwrap()["stored"][0]["id"].as_i64().unwrap();
+    let source = |c: &Connection, id| {
+        c.query_row("SELECT source_id FROM chunks WHERE id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(source_status(&c, source(&c, pending)).unwrap(), "pending");
+    forget(&mut c, old).unwrap();
+    restore(&mut c, pending).unwrap();
+    assert_eq!(source_status(&c, source(&c, old)).unwrap(), "deleted");
+    assert_eq!(source_status(&c, source(&c, pending)).unwrap(), "indexed");
+}

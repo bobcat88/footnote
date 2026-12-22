@@ -2096,3 +2096,39 @@ fn frozen_held_out_eval_matches_committed_json() {
         );
     }
 }
+
+#[test]
+fn recursive_undo_reindexes_reused_merge() {
+    let (_dir, mut c) = test_db();
+    let a = store_one(&mut c, "alpha", "fact", "First unique item.", "2026-01-01");
+    let b = store_one(&mut c, "alpha", "fact", "Second unique item.", "2026-01-01");
+    let third = store_one(&mut c, "alpha", "fact", "Third unique item.", "2026-01-01");
+    let d = store_one(&mut c, "alpha", "fact", "Fourth unique item.", "2026-01-01");
+    assert_eq!(
+        merge(&mut c, &[a, b, third], "First unique item.").unwrap()["merged"],
+        a
+    );
+    let e = merge(&mut c, &[a, d], "Combined item for later merge.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    let report = restore(&mut c, b).unwrap();
+    for id in [a, b, d] {
+        assert_eq!(source_status(&c, source_id_of(&c, id)).unwrap(), "indexed");
+    }
+    assert_eq!(
+        source_status(&c, source_id_of(&c, third)).unwrap(),
+        "superseded"
+    );
+    assert_eq!(source_status(&c, source_id_of(&c, e)).unwrap(), "deleted");
+    assert!(
+        report["also_restored"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(a))
+    );
+    restore(&mut c, third).unwrap();
+    assert_eq!(
+        source_status(&c, source_id_of(&c, third)).unwrap(),
+        "indexed"
+    );
+}

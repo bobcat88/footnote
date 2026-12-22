@@ -87,8 +87,14 @@ pub(crate) fn keep_heap_out_of_crash_reports() {
     });
 }
 
+#[path = "reader_pool.rs"]
+pub(crate) mod reader_pool;
+
 /// Open a database: an encrypted personal store through its key, anything else as before.
 pub fn open(path: &Path, write: bool) -> Result<rusqlite::Connection> {
+    if write {
+        reader_pool::evict(path);
+    }
     if let Some(dir) = personal_dir(path) {
         #[cfg(all(feature = "encryption", windows))]
         {

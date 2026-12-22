@@ -79,6 +79,7 @@ fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Opti
         .max(started_at);
     if unload_due(idle, footnote_core::now_secs(), last, in_flight, unloaded) {
         footnote_search::semantic::unload();
+        crate::app::reader_pool::clear();
         #[cfg(feature = "code")]
         crate::code_pool::global_pool().clear();
     }
@@ -608,33 +609,18 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     // Update exit (#515): leave between requests once `footnote update` (or anything else) replaces the binary, so a fix
     // reaches the recall path at once. The next hook call starts the new build; open agent sessions serve in-process.
     let started = *STARTED.get_or_init(Instant::now);
+    crate::app::reader_pool::enable();
     let shared = Arc::new(shared);
     #[cfg(feature = "memory")]
-    if shared.db.exists()
-        && let Ok(ro) = crate::app::open(&shared.db, false)
-        && crate::memory::is_memory_db(&ro).unwrap_or(false)
-    {
-        let models: Vec<std::path::PathBuf> = crate::models::in_use(&state)
-            .unwrap_or_default()
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect();
-        let loadable = crate::mcp::async_embed::loadable_models(&state, &models);
-        let resolved = crate::memory::resolve_drain_models(&loadable);
-        let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
-        if !model_ids.is_empty()
-            && (crate::memory::has_pending_async_embeds_for_models(&ro, &model_ids)
-                .unwrap_or(false)
-                || crate::memory::has_failed_async_embeds_for_models(&ro, &model_ids)
-                    .unwrap_or(false)
-                || matches!(crate::semantic::needs_rebuild(&ro, &loadable), Ok(true)))
-        {
-            shared.schedule_startup_backfill(&loadable);
-        }
-    }
+    let startup_backfill = {
+        let shared = Arc::clone(&shared);
+        let state = state.clone();
+        spawn_startup_backfill(move || check_startup_backfill(&shared, &state))
+    };
     // The memory health check (#312) rides on this watcher: once at start, then looked at once an hour (it runs once a day).
     #[cfg(feature = "memory")]
     let shared_for_watcher = Arc::clone(&shared);
+    let watched_exe = exe.clone();
     std::thread::spawn(move || {
         let mut unloaded = None;
         let started_at = footnote_core::now_secs();
@@ -650,7 +636,7 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
                 idle.unwrap_or(Duration::from_secs(5))
                     .clamp(Duration::from_secs(1), Duration::from_secs(5)),
             );
-            if let (Some(exe), Some(built)) = (&exe, built)
+            if let (Some(exe), Some(built)) = (&watched_exe, built)
                 && replaced(exe, built)
                 && begin_exit(&STOPPING, &ACTIVE, &crate::mcp::IN_FLIGHT)
             {
@@ -677,7 +663,12 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             eprintln!("footnote daemon: could not clear discovery files: {e:#}");
         }
         #[cfg(feature = "memory")]
-        shared_for_watcher.shutdown_async_embed();
+        {
+            if let Some(worker) = startup_backfill {
+                let _ = worker.join();
+            }
+            shared_for_watcher.shutdown_async_embed();
+        }
         std::process::exit(0);
     });
     for connection in listener.incoming() {
@@ -699,17 +690,70 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             continue;
         };
         let shared = Arc::clone(&shared);
+        let exe = exe.clone();
         std::thread::spawn(move || {
             let _slot = slot;
             let mut reader = BufReader::new(DeadlineReader::handshake(&stream, HANDSHAKE_TIMEOUT));
             let mut out = &stream;
-            if let Err(e) = session_loop(&mut reader, &mut out, &shared, true) {
+            let result =
+                crate::mcp::session_loop_with(&mut reader, &mut out, &shared, true, |meta| {
+                    // A Launcher pipe can span several requests. Let the watcher retire an updated daemon.
+                    !meta.window
+                        || !exe
+                            .as_deref()
+                            .zip(built)
+                            .is_some_and(|(path, stamp)| replaced(path, stamp))
+                });
+            if let Err(e) = result {
                 // A rejected handshake or a dropped agent is routine, not fatal.
                 eprintln!("footnote daemon: session ended: {e:#}");
             }
         });
     }
     Ok(())
+}
+
+#[cfg(feature = "memory")]
+fn spawn_startup_backfill(
+    work: impl FnOnce() + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    match std::thread::Builder::new()
+        .name("daemon-backfill".into())
+        .spawn(work)
+    {
+        Ok(worker) => Some(worker),
+        Err(err) => {
+            eprintln!("footnote daemon: could not start backfill check: {err}");
+            None
+        }
+    }
+}
+
+#[cfg(feature = "memory")]
+fn check_startup_backfill(shared: &Shared, state: &Path) {
+    if shared.db.exists()
+        && let Ok(ro) = crate::app::open(&shared.db, false)
+        && crate::memory::is_memory_db(&ro).unwrap_or(false)
+    {
+        let models: Vec<std::path::PathBuf> = crate::models::in_use(state)
+            .unwrap_or_default()
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        let loadable = crate::mcp::async_embed::loadable_models(state, &models);
+        let resolved = crate::memory::resolve_drain_models(&loadable);
+        let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
+        if !model_ids.is_empty()
+            && (crate::memory::has_pending_async_embeds_for_models(&ro, &model_ids)
+                .unwrap_or(false)
+                || crate::memory::has_failed_async_embeds_for_models(&ro, &model_ids)
+                    .unwrap_or(false)
+                || matches!(crate::semantic::needs_rebuild(&ro, &loadable), Ok(true)))
+        {
+            drop(ro);
+            shared.schedule_startup_backfill(&loadable);
+        }
+    }
 }
 
 /// Hold the corpus's daemon lock for the life of the process: `None` when another daemon holds it. The OS drops the lock
@@ -833,6 +877,47 @@ pub fn call_over(
         .context("missing daemon reply")?
 }
 
+type TokenStamp = footnote_core::config::FileStamp;
+
+#[derive(Default)]
+struct TokenCache(Option<(std::path::PathBuf, TokenStamp, Arc<str>)>);
+
+impl TokenCache {
+    fn get(&mut self, path: &Path, load: impl FnOnce() -> Result<String>) -> Result<Arc<str>> {
+        let stamp = || {
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map(|m| TokenStamp::from_metadata(&m))
+                .filter(|s| s.is_file && s.is_cacheable())
+        };
+        footnote_core::no_links(path)?;
+        let before = stamp();
+        if let Some((cached_path, cached_stamp, token)) = &self.0
+            && cached_path == path
+            && before.as_ref() == Some(cached_stamp)
+        {
+            return Ok(Arc::clone(token));
+        }
+        self.0 = None;
+        let token: Arc<str> = load()?.into();
+        if let Some(after) = stamp()
+            && before.as_ref() == Some(&after)
+        {
+            self.0 = Some((path.to_path_buf(), after, Arc::clone(&token)));
+        }
+        Ok(token)
+    }
+}
+
+fn client_token() -> Result<Arc<str>> {
+    static CACHE: std::sync::Mutex<TokenCache> = std::sync::Mutex::new(TokenCache(None));
+    let path = crate::state::token_path()?;
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&path, crate::state::load_or_create_token)
+}
+
 /// Pipeline multiple `tools/call` requests over one authenticated daemon connection.
 /// Each tool result is returned independently in the order of `calls`, so one tool failure
 /// never fails its siblings.
@@ -846,7 +931,7 @@ pub fn call_many_over(
     call_many_with_timeout(
         stream,
         calls,
-        &crate::state::load_or_create_token()?,
+        &client_token()?,
         // One deadline across authentication and all replies, including notifications.
         Duration::from_secs(60),
     )
@@ -902,23 +987,9 @@ pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
         client_nonce,
         &crate::mcp::SessionMeta::internal_daemon(),
     )?;
-    let init = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {"name": "footnote-cli", "version": env!("CARGO_PKG_VERSION")}
-        }
-    });
-    let initialized = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    let mut payload = format!("{init}\n{initialized}\n");
+    let mut payload = String::new();
     for (idx, (tool, arguments)) in calls.iter().enumerate() {
-        let req_id = idx + 2;
+        let req_id = idx + 1;
         let request = serde_json::json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -948,15 +1019,9 @@ pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
         let Some(id_num) = reply["id"].as_u64() else {
             continue; // notification
         };
-        if id_num == 1 {
-            if !reply["error"].is_null() {
-                anyhow::bail!("daemon initialize: {}", reply["error"]);
-            }
-            continue;
-        }
         if let Some(slot_idx) = usize::try_from(id_num)
             .ok()
-            .and_then(|n| n.checked_sub(2))
+            .and_then(|n| n.checked_sub(1))
             .filter(|&i| i < results.len())
             && results[slot_idx].is_none()
         {
@@ -1935,7 +2000,57 @@ mod tests {
     }
 
     #[test]
-    fn pipelined_call_over_completes_initialize_and_tool_call_with_session_loop() {
+    fn token_cache_reloads_on_stamp_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.token");
+        let mut cache = TokenCache::default();
+        std::fs::write(&path, "a".repeat(64)).unwrap();
+        let load = || Ok(std::fs::read_to_string(&path)?);
+        let first = cache.get(&path, load).unwrap();
+        let hit = cache
+            .get(&path, || panic!("cache hit reopened token"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        std::fs::write(&path, "b".repeat(65)).unwrap();
+        let next = cache.get(&path, load).unwrap();
+        assert_eq!(&*next, "b".repeat(65));
+        std::fs::remove_file(&path).unwrap();
+        assert!(cache.get(&path, load).is_err());
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn accepts_while_startup_backfill_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = format!("footnote-readiness-test-{}", std::process::id());
+        let listener = ListenerOptions::new()
+            .name(test_name(dir.path(), &endpoint))
+            .create_sync()
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let worker = spawn_startup_backfill(move || {
+                entered_tx.send(()).unwrap();
+                let _ = finish_rx.recv_timeout(Duration::from_secs(5));
+            })
+            .unwrap();
+            let stream = listener.accept().unwrap();
+            accepted_tx.send(()).unwrap();
+            worker.join().unwrap();
+            drop(stream);
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _client = connect_test(dir.path(), &endpoint);
+        let accepted = accepted_rx.recv_timeout(Duration::from_secs(2));
+        let _ = finish_tx.send(());
+        server.join().unwrap();
+        accepted.unwrap();
+    }
+
+    #[test]
+    fn internal_tool_call_works_with_session_loop() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("corpus.db");
         crate::app::open(&db, true).unwrap();
@@ -2031,12 +2146,11 @@ mod tests {
             "{{\"footnote\":{{\"ready\":{{\"proof\":\"{}\"}}}}}}\n",
             proof(&token, "s", SN, CN)
         );
-        let init_ok = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
         let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n";
-        let r3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"call\\\":3}\"}],\"isError\":false}}\n";
-        let r4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32602,\"message\":\"bad\"}}\n";
-        let r2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"call\\\":2}\"}],\"isError\":false}}\n";
-        let input = format!("{hello}{ready}{init_ok}{notif}{r3}{r4}{r2}");
+        let r3 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"call\\\":3}\"}],\"isError\":false}}\n";
+        let r4 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"bad\"}}\n";
+        let r2 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"call\\\":2}\"}],\"isError\":false}}\n";
+        let input = format!("{hello}{ready}{notif}{r3}{r4}{r2}");
         let mut reader = BufReader::new(input.as_bytes());
         let mut out: Vec<u8> = Vec::new();
         let a = serde_json::json!({"idx": 1});
@@ -2050,6 +2164,17 @@ mod tests {
             &[("t1", &a), ("t2", &b), ("t3", &c)],
         )
         .unwrap();
+        let sent: Vec<serde_json::Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[0]["footnote"]["auth"].is_object());
+        for (index, request) in sent[1..].iter().enumerate() {
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(request["id"], index + 1);
+        }
         assert_eq!(results.len(), 3);
         assert_eq!(results[0].as_ref().unwrap()["call"], 2);
         assert_eq!(results[1].as_ref().unwrap()["call"], 3);

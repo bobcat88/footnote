@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -287,6 +288,8 @@ def _fetch_mr_meta(
     if mr.get("state") != "opened":
         raise FlowError(f"MR !{iid} is not open (state={mr.get('state')!r})")
     changes_obj = gl.request("GET", f"/projects/{pref}/merge_requests/{iid}/changes")
+    if not isinstance(changes_obj, dict) or changes_obj.get("overflow") or not isinstance(changes_obj.get("changes"), list):
+        raise FlowError(f"MR !{iid} changes are incomplete")
     changes_list = changes_obj.get("changes", []) if isinstance(changes_obj, dict) else []
     paths = sorted(
         {
@@ -345,7 +348,7 @@ def cmd_land(
     for iid in args.mrs:
         branch = str(mrs[iid]["source_branch"])
         _run(["git", "fetch", "origin", branch], cwd=wt, runner=runner)
-        _run(["git", "merge", "--no-ff", "--no-edit", f"origin/{branch}"], cwd=wt, runner=runner)
+        _run(["git", "merge", "--no-ff", "--no-edit", str(mrs[iid]["sha"])], cwd=wt, runner=runner)
 
     bash = release_local.find_git_bash()
     _run([bash, "scripts/check.sh", "--full"], cwd=wt, runner=runner)
@@ -355,7 +358,7 @@ def cmd_land(
         client.request(
             "PUT",
             f"/projects/{pref}/merge_requests/{iid}/merge",
-            {"squash": True, "should_remove_source_branch": True},
+            {"squash": True, "should_remove_source_branch": True, "sha": mrs[iid]["sha"]},
         )
         branch = str(mrs[iid]["source_branch"])
         _run([sys.executable, str(root / "scripts" / "post_merge_cleanup.py"), branch, "--apply"], cwd=root, runner=runner)
@@ -412,7 +415,14 @@ def cmd_release(
         if cliff:
             _run([sys.executable, str(wt / "scripts" / "changelog.py"), cliff], cwd=wt, runner=runner)
 
+    def require_clean_main() -> None:
+        cur = _run(["git", "branch", "--show-current"], cwd=root, capture=True, runner=runner).stdout.strip()
+        dirty = _run(["git", "status", "--porcelain"], cwd=root, capture=True, runner=runner).stdout.strip()
+        if cur != "main" or dirty:
+            raise FlowError("release requires a clean main checkout")
+
     def do_release_mr() -> None:
+        require_clean_main()
         _run(["git", "add", "-u"], cwd=wt, runner=runner)
         _run(["git", "commit", "-m", f"chore(release): prepare {tag}"], cwd=wt, runner=runner)
         _run(["git", "push", "-u", "origin", branch], cwd=wt, runner=runner)
@@ -435,18 +445,40 @@ def cmd_release(
             runner=runner,
         )
         _run(["glab", "mr", "merge", "--squash", "--remove-source-branch", "--yes"], cwd=wt, runner=runner)
+        result = _run(["glab", "mr", "view", branch, "--output", "json"], cwd=wt, capture=True, runner=runner)
+        try:
+            merged = json.loads(result.stdout).get("state") == "merged"
+        except (ValueError, AttributeError):
+            merged = False
+        if not merged:
+            raise FlowError("release MR has not merged")
         _run(["git", "worktree", "remove", "--force", str(wt)], cwd=root, runner=runner)
         _run(["git", "fetch", "--prune", "origin", "main"], cwd=root, runner=runner)
-        cur = _run(["git", "branch", "--show-current"], cwd=root, capture=True, check=False, runner=runner).stdout.strip()
-        dirty = _run(["git", "status", "--porcelain"], cwd=root, capture=True, check=False, runner=runner).stdout.strip()
-        if cur == "main" and not dirty:
-            _run(["git", "merge", "--ff-only", "origin/main"], cwd=root, runner=runner)
+        require_clean_main()
+        _run(["git", "merge", "--ff-only", "origin/main"], cwd=root, runner=runner)
 
     def do_tag() -> None:
+        require_clean_main()
+        manifest = _run(["git", "show", "origin/main:Cargo.toml"], cwd=root, capture=True, runner=runner).stdout
+        try:
+            manifest_version = tomllib.loads(manifest)["workspace"]["package"]["version"]
+        except (ValueError, KeyError, TypeError) as err:
+            raise FlowError("invalid origin/main workspace version") from err
+        if manifest_version != version:
+            raise FlowError(f"origin/main version {manifest_version!r} does not match {version}")
+        head = _run(["git", "rev-parse", "HEAD"], cwd=root, capture=True, runner=runner).stdout.strip()
+        remote = _run(["git", "rev-parse", "origin/main"], cwd=root, capture=True, runner=runner).stdout.strip()
+        if not head or head != remote:
+            raise FlowError("main checkout does not match origin/main")
         _run(["git", "tag", tag, "origin/main"], cwd=root, runner=runner)
         _run(["git", "push", "origin", tag], cwd=root, runner=runner)
 
     def do_build_publish() -> None:
+        require_clean_main()
+        head = _run(["git", "rev-parse", "HEAD"], cwd=root, capture=True, runner=runner).stdout.strip()
+        tagged = _run(["git", "rev-parse", f"{tag}^{{commit}}"], cwd=root, capture=True, runner=runner).stdout.strip()
+        if not head or head != tagged:
+            raise FlowError("main checkout does not match release tag")
         cmd = [
             sys.executable,
             str(root / "scripts" / "release_local.py"),

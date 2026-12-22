@@ -256,11 +256,12 @@ fn lib_json(l: &Lib) -> Value {
 }
 
 /// The docs cache site of `l`: qualified by ecosystem so cargo `uuid` and npm `uuid` never share a corpus (#529).
-/// Cargo keeps the `docsrs-` convention the site matcher reads as Rust; the others take their ecosystem as a suffix.
+/// Cargo keeps the `docsrs-` convention; scoped npm names get their suffix during normalization.
 fn cache_key(l: &Lib) -> (String, String) {
     let name = docs::safe("site", &l.name).unwrap_or_else(|_| l.name.clone());
     let site = match l.eco.as_str() {
         "cargo" => format!("docsrs-{name}"),
+        "npm" if name.starts_with('@') => name,
         eco => format!("{name}-{eco}"),
     };
     (site, cache_version(l))
@@ -283,6 +284,11 @@ fn cached_key(state: &Path, l: &Lib, libs: &[Lib]) -> Result<Option<(String, Str
     let key = cache_key(l);
     if docs::is_cached(state, &key.0, &key.1)? {
         return Ok(Some(key));
+    }
+    // Flattened scoped sites are still addressable by their stored site names. Their directories
+    // cannot identify the original package, even when this project only declares one candidate.
+    if l.eco == "npm" && l.name.starts_with('@') {
+        return Ok(None);
     }
     let twin = libs.iter().any(|o| o.name == l.name && o.eco != l.eco);
     let legacy = (
@@ -762,6 +768,35 @@ mod tests {
         let db = docs::cache_db_path(state, site, version);
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         std::fs::write(db, b"x").unwrap();
+    }
+
+    #[test]
+    fn scoped_npm_cache_keys_keep_package_identity_across_projects() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let first = mk_lib("npm", "@foo/bar-baz", None, false);
+        let second = mk_lib("npm", "@foo-bar/baz", None, false);
+        let both = [first.clone(), second.clone()];
+        let (first_key, second_key) = (cache_key(&first), cache_key(&second));
+        assert_ne!(first_key, second_key);
+
+        for legacy in ["-foo-bar-baz", "-foo-bar-baz-npm"] {
+            put_corpus(state, legacy, "latest");
+            let (_, _, db) = docs::find_entry(state, legacy, Some("latest")).unwrap();
+            assert_eq!(db, docs::cache_db_path(state, legacy, "latest"));
+        }
+        put_corpus(state, &first_key.0, &first_key.1);
+        for libs in [both.as_slice(), std::slice::from_ref(&second)] {
+            assert!(cached_key(state, &second, libs).unwrap().is_none());
+        }
+        put_corpus(state, &second_key.0, &second_key.1);
+        for (lib, key) in [(&first, first_key), (&second, second_key)] {
+            assert_eq!(cached_key(state, lib, &both).unwrap(), Some(key.clone()));
+            assert_eq!(
+                cached_key(state, lib, std::slice::from_ref(lib)).unwrap(),
+                Some(key)
+            );
+        }
     }
 
     #[test]
