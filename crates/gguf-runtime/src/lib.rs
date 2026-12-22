@@ -19,7 +19,13 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{mem::ManuallyDrop, num::NonZeroU32, path::Path, ptr::NonNull, sync::OnceLock};
+use std::{
+    mem::ManuallyDrop,
+    num::NonZeroU32,
+    path::Path,
+    ptr::NonNull,
+    sync::{OnceLock, RwLock},
+};
 
 const CTX: u32 = 1024;
 
@@ -172,26 +178,33 @@ fn model_params(gpu_index: Option<usize>) -> Result<LlamaModelParams> {
 fn devices_json() -> Result<String> {
     use llama_cpp_2::{LlamaBackendDeviceType as T, list_llama_ggml_backend_devices};
     backend()?;
-    let rows: Vec<serde_json::Value> = list_llama_ggml_backend_devices()
-        .into_iter()
-        .map(|d| {
-            serde_json::json!({
-                "index": d.index,
-                "name": if d.description.is_empty() { d.name.clone() } else { d.description.clone() },
-                "backend": d.backend,
-                "discrete": d.device_type == T::Gpu,
-                "memory_free": d.memory_free as u64,
-            })
+    let rows: Vec<serde_json::Value> = {
+        let _registry_guard = REGISTRY_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        list_llama_ggml_backend_devices()
+    }
+    .into_iter()
+    .map(|d| {
+        serde_json::json!({
+            "index": d.index,
+            "name": if d.description.is_empty() { d.name.clone() } else { d.description.clone() },
+            "backend": d.backend,
+            "discrete": d.device_type == T::Gpu,
+            "memory_free": d.memory_free as u64,
         })
-        .collect();
+    })
+    .collect();
     Ok(serde_json::to_string(&rows)?)
 }
 
 /// The backend `footnote_gguf_init` made.
 static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
+/// Serializes ggml's backend registry: late Vulkan registration takes a write lock; readers take a read lock.
+/// Lock order is strictly `BACKEND` -> `REGISTRY_LOCK`.
+static REGISTRY_LOCK: RwLock<()> = RwLock::new(());
 static VULKAN_TRIED: AtomicBool = AtomicBool::new(false);
 
 fn try_register_vulkan_with(
+    registry_lock: &RwLock<()>,
     tried: &AtomicBool,
     vulkan: Option<&Path>,
     is_registered: impl FnOnce() -> bool,
@@ -200,11 +213,18 @@ fn try_register_vulkan_with(
     let Some(vk) = vulkan else {
         return;
     };
-    if !tried.swap(true, Ordering::AcqRel) && !is_registered() && !load(vk) {
-        eprintln!(
-            "footnote: the GPU backend at {} did not start (no Vulkan driver, or the module does not load); embedding on the CPU",
-            vk.display()
-        );
+    if tried.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = registry_lock.write().unwrap_or_else(|e| e.into_inner());
+    if !tried.load(Ordering::Relaxed) {
+        if !is_registered() && !load(vk) {
+            eprintln!(
+                "footnote: the GPU backend at {} did not start (no Vulkan driver, or the module does not load); embedding on the CPU",
+                vk.display()
+            );
+        }
+        tried.store(true, Ordering::Release);
     }
 }
 
@@ -234,7 +254,13 @@ fn init(backend_dir: &Path, vulkan: Option<&Path>, verbose: bool) -> Result<()> 
         Ok(b)
     });
     if res.is_ok() {
-        try_register_vulkan_with(&VULKAN_TRIED, vulkan, vulkan_registered, load_vulkan_module);
+        try_register_vulkan_with(
+            &REGISTRY_LOCK,
+            &VULKAN_TRIED,
+            vulkan,
+            vulkan_registered,
+            load_vulkan_module,
+        );
     }
     res.as_ref()
         .map(|_| ())
@@ -246,7 +272,13 @@ fn init(backend_dir: &Path, vulkan: Option<&Path>, verbose: bool) -> Result<()> 
 /// `vulkan-1.dll`, a mismatched build) leaves the CPU, as a GPU without room does.
 fn load_modules(backend_dir: &Path, vulkan: Option<&Path>) -> Result<()> {
     load_cpu_modules(backend_dir)?;
-    try_register_vulkan_with(&VULKAN_TRIED, vulkan, vulkan_registered, load_vulkan_module);
+    try_register_vulkan_with(
+        &REGISTRY_LOCK,
+        &VULKAN_TRIED,
+        vulkan,
+        vulkan_registered,
+        load_vulkan_module,
+    );
     Ok(())
 }
 
@@ -367,8 +399,12 @@ fn load_vulkan_module(path: &Path) -> bool {
 /// Read a GGUF's metadata (loads the weights, on the CPU) as JSON. Refuses a file without an embedding pooling type: a chat model
 /// or a reranker would otherwise import fine and fail at the first recall.
 fn inspect(path: &Path) -> Result<String> {
-    let model = LlamaModel::load_from_file(backend()?, path, &model_params(None)?)
-        .map_err(|e| anyhow!("not a GGUF model llama.cpp can load: {e}"))?;
+    let b = backend()?;
+    let model = {
+        let _registry_guard = REGISTRY_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        LlamaModel::load_from_file(b, path, &model_params(None)?)
+            .map_err(|e| anyhow!("not a GGUF model llama.cpp can load: {e}"))?
+    };
     let meta = |key: &str| model.meta_val_str(key).ok();
     let arch = meta("general.architecture").context("GGUF without general.architecture")?;
     let pooling = match meta(&format!("{arch}.pooling_type")).as_deref() {
@@ -412,6 +448,7 @@ impl Gguf {
             bail!("unsupported max_length for a GGUF model");
         }
         let b = backend()?;
+        let _registry_guard = REGISTRY_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let guard = ModelGuard::new(
             LlamaModel::load_from_file(b, path, &model_params(gpu_index)?)
                 .map_err(|e| anyhow!("load GGUF model: {e}"))?,
@@ -433,6 +470,7 @@ impl Gguf {
         let ctx = model
             .new_context(b, params)
             .map_err(|e| anyhow!("llama.cpp context: {e}"))?;
+        drop(_registry_guard);
         Ok(Self {
             ctx: ManuallyDrop::new(ctx),
             model: guard,
@@ -944,10 +982,12 @@ mod tests {
 
     #[test]
     fn vulkan_registration_remains_available_after_cpu_only_init() {
+        let lock = RwLock::new(());
         let tried = AtomicBool::new(false);
         let mut loaded = Vec::new();
         // First call: CPU-only (`vulkan = None`). Must not lock out a later Vulkan call.
         try_register_vulkan_with(
+            &lock,
             &tried,
             None,
             || false,
@@ -960,6 +1000,7 @@ mod tests {
         // Second call: bulk GPU allowed (`vulkan = Some(...)`). Must attempt load once.
         let vk = Path::new("ggml-vulkan.dll");
         try_register_vulkan_with(
+            &lock,
             &tried,
             Some(vk),
             || false,
@@ -970,5 +1011,198 @@ mod tests {
         );
         assert_eq!(loaded, vec![vk.to_path_buf()]);
         assert!(tried.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn second_vulkan_caller_waits_for_first_registration_to_finish() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let lock = Arc::new(RwLock::new(()));
+        let tried = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(AtomicBool::new(false));
+        let first_done = Arc::new(AtomicBool::new(false));
+        let second_done_early = Arc::new(AtomicBool::new(false));
+
+        let t1 = {
+            let lock = Arc::clone(&lock);
+            let tried = Arc::clone(&tried);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let first_done = Arc::clone(&first_done);
+            std::thread::spawn(move || {
+                try_register_vulkan_with(
+                    &lock,
+                    &tried,
+                    Some(Path::new("ggml-vulkan.dll")),
+                    || false,
+                    |_| {
+                        entered.wait();
+                        while !release.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                        first_done.store(true, Ordering::Release);
+                        true
+                    },
+                );
+            })
+        };
+
+        entered.wait();
+        let t2 = {
+            let lock = Arc::clone(&lock);
+            let tried = Arc::clone(&tried);
+            let first_done = Arc::clone(&first_done);
+            let second_done_early = Arc::clone(&second_done_early);
+            std::thread::spawn(move || {
+                try_register_vulkan_with(
+                    &lock,
+                    &tried,
+                    Some(Path::new("ggml-vulkan.dll")),
+                    || false,
+                    |_| panic!("second caller must not load vulkan again"),
+                );
+                if !first_done.load(Ordering::Acquire) {
+                    second_done_early.store(true, Ordering::Release);
+                }
+            })
+        };
+
+        std::thread::sleep(Duration::from_millis(50));
+        release.store(true, Ordering::Release);
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(
+            !second_done_early.load(Ordering::Acquire),
+            "second caller returned before first registration completed"
+        );
+        assert!(tried.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn vulkan_registration_waits_for_active_reader() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let lock = Arc::new(RwLock::new(()));
+        let tried = Arc::new(AtomicBool::new(false));
+        let reader_holding = Arc::new(Barrier::new(2));
+        let writer_entered_early = Arc::new(AtomicBool::new(false));
+        let reader_released = Arc::new(AtomicBool::new(false));
+
+        let reader = {
+            let lock = Arc::clone(&lock);
+            let reader_holding = Arc::clone(&reader_holding);
+            let reader_released = Arc::clone(&reader_released);
+            std::thread::spawn(move || {
+                let _guard = lock.read().unwrap_or_else(|e| e.into_inner());
+                reader_holding.wait();
+                std::thread::sleep(Duration::from_millis(50));
+                reader_released.store(true, Ordering::Release);
+            })
+        };
+
+        reader_holding.wait();
+        let writer = {
+            let lock = Arc::clone(&lock);
+            let tried = Arc::clone(&tried);
+            let reader_released = Arc::clone(&reader_released);
+            let writer_entered_early = Arc::clone(&writer_entered_early);
+            std::thread::spawn(move || {
+                try_register_vulkan_with(
+                    &lock,
+                    &tried,
+                    Some(Path::new("ggml-vulkan.dll")),
+                    || false,
+                    |_| {
+                        if !reader_released.load(Ordering::Acquire) {
+                            writer_entered_early.store(true, Ordering::Release);
+                        }
+                        true
+                    },
+                );
+            })
+        };
+
+        reader.join().unwrap();
+        writer.join().unwrap();
+        assert!(
+            !writer_entered_early.load(Ordering::Acquire),
+            "writer entered load while reader still held registry lock"
+        );
+        assert!(tried.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn vulkan_registration_and_readers_never_overlap() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        for _ in 0..64 {
+            let lock = Arc::new(RwLock::new(()));
+            let tried = Arc::new(AtomicBool::new(false));
+            let active_readers = Arc::new(AtomicUsize::new(0));
+            let writer_active = Arc::new(AtomicBool::new(false));
+            let overlap = Arc::new(AtomicBool::new(false));
+            let load_calls = Arc::new(AtomicUsize::new(0));
+
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    let lock = Arc::clone(&lock);
+                    let active_readers = Arc::clone(&active_readers);
+                    let writer_active = Arc::clone(&writer_active);
+                    let overlap = Arc::clone(&overlap);
+                    s.spawn(move || {
+                        for _ in 0..20 {
+                            let _guard = lock.read().unwrap_or_else(|e| e.into_inner());
+                            active_readers.fetch_add(1, Ordering::AcqRel);
+                            if writer_active.load(Ordering::Acquire) {
+                                overlap.store(true, Ordering::Release);
+                            }
+                            std::thread::yield_now();
+                            if writer_active.load(Ordering::Acquire) {
+                                overlap.store(true, Ordering::Release);
+                            }
+                            active_readers.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    });
+                }
+
+                for _ in 0..2 {
+                    let lock = Arc::clone(&lock);
+                    let tried = Arc::clone(&tried);
+                    let active_readers = Arc::clone(&active_readers);
+                    let writer_active = Arc::clone(&writer_active);
+                    let overlap = Arc::clone(&overlap);
+                    let load_calls = Arc::clone(&load_calls);
+                    s.spawn(move || {
+                        try_register_vulkan_with(
+                            &lock,
+                            &tried,
+                            Some(Path::new("ggml-vulkan.dll")),
+                            || false,
+                            |_| {
+                                load_calls.fetch_add(1, Ordering::AcqRel);
+                                writer_active.store(true, Ordering::Release);
+                                if active_readers.load(Ordering::Acquire) > 0 {
+                                    overlap.store(true, Ordering::Release);
+                                }
+                                std::thread::yield_now();
+                                if active_readers.load(Ordering::Acquire) > 0 {
+                                    overlap.store(true, Ordering::Release);
+                                }
+                                writer_active.store(false, Ordering::Release);
+                                true
+                            },
+                        );
+                    });
+                }
+            });
+
+            assert!(!overlap.load(Ordering::Acquire));
+            assert_eq!(load_calls.load(Ordering::Acquire), 1);
+            assert!(tried.load(Ordering::Acquire));
+        }
     }
 }

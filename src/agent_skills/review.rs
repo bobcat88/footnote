@@ -137,7 +137,7 @@ pub fn change_with_provenance(
             &Map::new(),
             &format!("copied from the curated skill (theme {theme})"),
             Origin::User,
-            true,
+            goes_live,
             &Provenance::default(),
         )?;
         seeded_rev = Some(base_n);
@@ -146,9 +146,22 @@ pub fn change_with_provenance(
             sha256(&folder.join("SKILL.md")).unwrap_or_default()
         ));
         meta["base_path"] = json!(folder);
-        meta["revision"] = json!(base_n);
-        meta["dropped"] = json!(false);
-        Some(target.clone())
+        if goes_live {
+            meta["revision"] = json!(base_n);
+            meta["dropped"] = json!(false);
+            Some(target.clone())
+        } else {
+            if let Err(e) = set_status(state, scope, &stem, base_n, "baseline") {
+                let _ = fs::remove_dir_all(history(state, scope, &stem).join(base_n.to_string()));
+                return Err(e);
+            }
+            meta["dropped"] = json!(true);
+            Some(
+                history(state, scope, &stem)
+                    .join(base_n.to_string())
+                    .join("files"),
+            )
+        }
     } else {
         from
     };
@@ -172,7 +185,9 @@ pub fn change_with_provenance(
         Err(e) => {
             if let Some(base_rev) = seeded_rev {
                 let _ = fs::remove_dir_all(history(state, scope, &stem).join(base_rev.to_string()));
-                let _ = fs::remove_dir_all(&target);
+                if goes_live {
+                    let _ = fs::remove_dir_all(&target);
+                }
             }
             return Err(e);
         }
@@ -188,7 +203,11 @@ pub fn change_with_provenance(
         } else {
             Value::Null
         };
-        meta["pending"] = json!({"revision": n, "base_revision": base});
+        let mut pending = json!({"revision": n, "base_revision": base});
+        if let Some(base_n) = seeded_rev {
+            pending["diff_base"] = json!(base_n);
+        }
+        meta["pending"] = pending;
         let rev_meta = history(state, scope, &stem)
             .join(n.to_string())
             .join("meta.json");
@@ -281,10 +300,14 @@ pub fn approve(state: &Path, name: &str, scope: &str) -> Result<Value> {
         .join("files");
     make_live_from(&files, &live(state, scope, &stem))?;
     set_status(state, scope, &stem, n, "approved")?;
+    let trial_base = pending["diff_base"]
+        .as_u64()
+        .map(|b| json!(b))
+        .unwrap_or_else(|| live_now.clone());
     meta["revision"] = json!(n);
     meta["dropped"] = json!(false);
     meta["pending"] = Value::Null;
-    meta["trial"] = trial(true, n, &live_now);
+    meta["trial"] = trial(true, n, &trial_base);
     write_json(&meta_file, &meta)?;
     reindex_skill(state, name, scope, true)?;
     Ok(json!({"name": name, "scope": scope, "revision": n, "status": "approved"}))
@@ -393,6 +416,7 @@ pub fn diff(state: &Path, name: &str, scope: &str) -> Result<Value> {
     let new = hist.join(n.to_string()).join("files");
     let old = meta["pending"]["base_revision"]
         .as_u64()
+        .or_else(|| meta["pending"]["diff_base"].as_u64())
         .map(|b| hist.join(b.to_string()).join("files"));
     let rev = read_json(&hist.join(n.to_string()).join("meta.json")).unwrap_or_default();
     let mut files = Vec::new();

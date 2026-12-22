@@ -607,6 +607,32 @@ pub fn has_failed_async_embeds(c: &Connection) -> Result<bool> {
     Ok(exists)
 }
 
+/// Return the earliest Unix timestamp (seconds) when a queued job becomes eligible to run
+/// or have a stale `in_progress` lease reclaimed.
+///
+/// Returns `Ok(None)` without mutating the database when `async_embed_queue` does not exist
+/// or has no `pending` or `in_progress` rows.
+pub fn next_async_embed_wake_at(c: &Connection, stale_inflight_secs: i64) -> Result<Option<i64>> {
+    if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(None);
+    }
+    let next_pending: Option<i64> = c
+        .prepare_cached(
+            "SELECT MIN(next_retry_at) FROM async_embed_queue WHERE status = 'pending'",
+        )?
+        .query_row([], |r| r.get(0))?;
+    let oldest_inflight: Option<i64> = c
+        .prepare_cached(
+            "SELECT MIN(COALESCE(started_at, updated_at)) FROM async_embed_queue WHERE status = 'in_progress'",
+        )?
+        .query_row([], |r| r.get(0))?;
+    let next_inflight = oldest_inflight.map(|ts| ts.saturating_add(stale_inflight_secs.max(0)));
+    Ok(match (next_pending, next_inflight) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
 /// Reset terminal `failed` queue jobs for active chunks matching `models` back to `pending`.
 /// Call only on explicit recovery entrypoints (startup, plugin refresh, or `hook embed`),
 /// never inside the retry loop.

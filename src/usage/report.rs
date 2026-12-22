@@ -345,6 +345,8 @@ pub(super) fn usage_with_sources(
             }
         }
     }
+    // Match the previous BTreeMap aggregation order, including floating-point sums.
+    work.sort_by(|a, b| a.key.cmp(&b.key));
     // Any entry left in `prev_entries` was removed on disk.
     let mut remove_keys: Vec<String> = prev_entries.into_keys().collect();
     let mut dropped = remove_keys.len();
@@ -376,7 +378,9 @@ pub(super) fn usage_with_sources(
     }
 
     let (mut files, mut new_bytes, mut shards_written) = (0usize, 0u64, 0usize);
-    let mut loaded_states: BTreeMap<String, FileState> = BTreeMap::new();
+    let rules = load_activity_rules(state);
+    let mut rows: BTreeMap<(String, String, String), Tokens> = BTreeMap::new();
+    let mut by_activity: HashMap<String, Tokens> = HashMap::new();
     {
         let outcomes: Vec<WorkerOutcome> = par_map(work, |item| {
             let WorkItem {
@@ -419,11 +423,11 @@ pub(super) fn usage_with_sources(
                 };
             }
             let sp = shard_path(&files_dir, &key);
-            let (mut st, prev_bytes) = if let Some(leg) = legacy {
+            let (mut st, prev_hash) = if let Some(leg) = legacy {
                 (leg, None)
             } else if existing.is_some() {
                 match read_shard(&sp, &key, &price_version) {
-                    Ok(Some((s, b))) => (s, Some(b)),
+                    Ok(Some((s, b))) => (s, Some(footnote_core::hash(&b))),
                     Ok(None) => (FileState::default(), None),
                     Err(e) => return WorkerOutcome::Fatal(e),
                 }
@@ -447,7 +451,7 @@ pub(super) fn usage_with_sources(
                 }
             };
             let mut shard_written = false;
-            if prev_bytes.is_none() || changed {
+            if prev_hash.is_none() || changed {
                 let shard_ref = ShardRef {
                     key: &key,
                     prices: &price_version,
@@ -458,7 +462,7 @@ pub(super) fn usage_with_sources(
                     Ok(v) => v,
                     Err(e) => return WorkerOutcome::Fatal(e.into()),
                 };
-                if prev_bytes.as_deref() != Some(serialized.as_slice()) {
+                if prev_hash.as_deref() != Some(footnote_core::hash(&serialized).as_str()) {
                     if let Err(e) = crate::atomic::write_bytes_atomic(&sp, &serialized) {
                         return WorkerOutcome::Fatal(e);
                     }
@@ -477,10 +481,11 @@ pub(super) fn usage_with_sources(
             }
         });
         for outcome in outcomes {
-            match outcome {
+            let loaded = match outcome {
                 WorkerOutcome::Kept { key, entry } => {
                     files += 1;
                     manifest.entries.insert(key, entry);
+                    None
                 }
                 WorkerOutcome::Read {
                     key,
@@ -496,8 +501,8 @@ pub(super) fn usage_with_sources(
                     }
                     entries_changed |= entry_changed;
                     files += 1;
-                    manifest.entries.insert(key.clone(), entry);
-                    loaded_states.insert(key, *st);
+                    manifest.entries.insert(key, entry);
+                    Some(st)
                 }
                 WorkerOutcome::Aged { key, had_entry } => {
                     if had_entry {
@@ -505,6 +510,7 @@ pub(super) fn usage_with_sources(
                         entries_changed = true;
                         remove_keys.push(key);
                     }
+                    None
                 }
                 WorkerOutcome::Failed {
                     key,
@@ -513,11 +519,30 @@ pub(super) fn usage_with_sources(
                 } => {
                     if let (Some(entry), Some(st)) = (existing, st) {
                         files += 1;
-                        manifest.entries.insert(key.clone(), entry);
-                        loaded_states.insert(key, *st);
+                        manifest.entries.insert(key, entry);
+                        Some(st)
+                    } else {
+                        None
                     }
                 }
                 WorkerOutcome::Fatal(err) => return Err(err),
+            };
+            if let Some(st) = loaded {
+                let activity = rules.classify(&st.meta);
+                for (k, t) in &st.rows {
+                    let mut p = k.splitn(3, '|');
+                    let (date, agent, model) = (
+                        p.next().unwrap_or(""),
+                        p.next().unwrap_or(""),
+                        p.next().unwrap_or(""),
+                    );
+                    if date >= first.as_str() {
+                        rows.entry((date.into(), agent.into(), model.into()))
+                            .or_default()
+                            .add(t);
+                        by_activity.entry(activity.to_string()).or_default().add(t);
+                    }
+                }
             }
         }
     }
@@ -536,26 +561,6 @@ pub(super) fn usage_with_sources(
     }
     let dirty = manifest_dirty || shards_written > 0 || dropped > 0;
 
-    let rules = load_activity_rules(state);
-    let mut rows: BTreeMap<(String, String, String), Tokens> = BTreeMap::new();
-    let mut by_activity: HashMap<String, Tokens> = HashMap::new();
-    for st in loaded_states.values() {
-        let activity = rules.classify(&st.meta);
-        for (k, t) in &st.rows {
-            let mut p = k.splitn(3, '|');
-            let (date, agent, model) = (
-                p.next().unwrap_or(""),
-                p.next().unwrap_or(""),
-                p.next().unwrap_or(""),
-            );
-            if date >= first.as_str() {
-                rows.entry((date.into(), agent.into(), model.into()))
-                    .or_default()
-                    .add(t);
-                by_activity.entry(activity.to_string()).or_default().add(t);
-            }
-        }
-    }
     let mut totals = Tokens::default();
     let mut by: [HashMap<String, Tokens>; 3] = Default::default();
     let mut by_day_agent: BTreeMap<(String, String), Tokens> = BTreeMap::new();
@@ -738,6 +743,56 @@ pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
 #[cfg(test)]
 mod w4b_report_tests {
     use super::*;
+
+    #[test]
+    fn warm_multiple_transcripts_keep_shards_and_aggregates() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let sessions = t.path().join("claude");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        for (id, input) in [("one", 120), ("two", 240)] {
+            let line = json!({
+                "type": "assistant", "timestamp": format!("{today}T12:00:00Z"),
+                "message": {"id": id, "model": "claude-sonnet-4-5",
+                    "usage": {"input_tokens": input, "output_tokens": 30}}
+            });
+            std::fs::write(sessions.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+        }
+        let sources = [("claude-code", sessions, claude_line as Parse)];
+        let (first, wrote) = usage_with_sources(&state, &sources, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(first["totals"]["input"], 360);
+        let shards = state.join("usage/files");
+        let snapshots: Vec<_> = std::fs::read_dir(shards)
+            .unwrap()
+            .map(|e| {
+                let path = e.unwrap().path();
+                let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                let old =
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+                file.set_times(std::fs::FileTimes::new().set_modified(old))
+                    .unwrap();
+                (
+                    path.clone(),
+                    std::fs::read(&path).unwrap(),
+                    std::fs::metadata(path).unwrap().modified().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(snapshots.len(), 2);
+        let (warm, wrote) = usage_with_sources(&state, &sources, 7).unwrap();
+        assert!(!wrote);
+        assert_eq!(warm["totals"], first["totals"]);
+        assert_eq!(warm["by_activity"], first["by_activity"]);
+        for (path, bytes, modified) in snapshots {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(path).unwrap().modified().unwrap(),
+                modified
+            );
+        }
+    }
 
     /// Results come back in input order, whichever thread finished first: callers merge them in that order, so float
     /// totals and sample lists stay the same from one run to the next (#731).
