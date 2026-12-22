@@ -5,6 +5,19 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.34.2 - 2026-12-22
+
+### Security & Reliability Hardening
+
+- **Fail-closed policy checks and safer MCP tool hints:** Company policy locks now fail closed across every default-on setting whenever `policy.json` or a user settings file is unreadable, symlinked, malformed, or contains a wrong-typed value, so broken config files can never silently unlock disabled features (#871, !663). The `footnote_remember` tool schema now directs agents to `<project>|user|personal` instead of `repo|user|personal` so saved memories are never orphaned, and `footnote_wake_up` no longer advertises a misleading `default: 5` limit hint (#893, !663).
+- **Safer usage caches, secret scanning, and price syncing:** `usage/missed.json` no longer stores raw shell command lines — rule coverage is computed at parse time and the cache format is bumped so older raw entries are dropped automatically. Secret scanning now also catches `:=`/`=>` assignments, `-u user:pass`, CLI password flags (`mysql`, `sshpass`, `redis-cli`, `docker login`), and query-string keys, and LiteLLM price syncing enforces HTTPS-only requests that block plaintext downgrades, environment proxies, and private-IP redirects (#915, !663).
+- **Stricter read-only git queries and bounded regex memory:** Replaced the `footnote_code` read-only `git:` flag denylist with a per-subcommand allowlist (blocking arbitrary file-reading flags like `-X`, `--exclude-from`, `--pathspec-from-file`, and `-O`, plus outside paths across all subcommands) and capped compiled search/glob regex memory to 256 KiB per pattern (#926, !663).
+
+### Data Isolation & Windows Hardening
+
+- **Isolated model imports and safer documentation bundles:** Concurrent model downloads and imports now stage into separate per-attempt folders so a failed or overlapping download can never wipe out another import in progress (#873, !662). Exporting a documentation bundle now stages into an isolated temporary snapshot and writes the final `.fnbundle` atomically without clobbering unrelated files, and local bundle imports enforce the same size cap before hashing or reading (#917, !662).
+- **Tighter Windows pipe permissions and crash-dump hygiene:** Windows daemon named pipes now bind their access control descriptor directly to the current user's explicit SID instead of the generic Owner Rights wildcard (#897, !662), and personal CLI subcommands now disable Windows Error Reporting heap dumps at startup so sensitive personal memory data is never written to crash dumps (#916, !662).
+
 ## 0.34.1 - 2026-12-22
 
 ### Desktop Launcher & Search Fixes
