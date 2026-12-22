@@ -1176,3 +1176,91 @@ fn find_code_db_handles_unc_key_and_rejects_symlinks() {
         "UNC prefix must normalize to //server/share/repo, got {unc}"
     );
 }
+
+const TEST_STDOUT_BYTES: usize = 128 * 1024;
+const TEST_PROMPT_BYTES: usize = 256 * 1024;
+
+#[test]
+fn run_prompt_cmd_test_child() {
+    use std::io::{Read, Write};
+
+    let Ok(mode) = std::env::var("FOOTNOTE_CLEAN_TEST_CHILD") else {
+        return;
+    };
+    match mode.as_str() {
+        "stdout_before_stdin" => {
+            // Exit after a short window so a deadlocked parent fails fast instead of hanging.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                std::process::exit(42);
+            });
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(b"BEGIN:").unwrap();
+            stdout.write_all(&vec![b'S'; TEST_STDOUT_BYTES]).unwrap();
+            stdout.write_all(b":END").unwrap();
+            stdout.flush().unwrap();
+
+            let mut received = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut received).unwrap();
+            if received.len() == TEST_PROMPT_BYTES && received.iter().all(|&b| b == b'P') {
+                std::process::exit(0);
+            }
+            std::process::exit(43);
+        }
+        "oversize_stdout" => {
+            let chunk = vec![b'X'; 64 * 1024];
+            let target = agent::MAX_REPLY_BYTES + 1024 * 1024;
+            let mut written = 0u64;
+            let mut stdout = std::io::stdout().lock();
+            while written < target {
+                if stdout.write_all(&chunk).is_err() {
+                    break;
+                }
+                written += chunk.len() as u64;
+            }
+            let _ = stdout.flush();
+            std::process::exit(0);
+        }
+        other => panic!("unknown FOOTNOTE_CLEAN_TEST_CHILD mode: {other}"),
+    }
+}
+
+fn spawn_prompt_cmd_child(mode: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "clean::tests::run_prompt_cmd_test_child",
+        "--nocapture",
+    ])
+    .env("FOOTNOTE_CLEAN_TEST_CHILD", mode);
+    cmd
+}
+
+#[test]
+fn run_prompt_cmd_drains_stdout_concurrently_with_stdin_write() {
+    let prompt = "P".repeat(TEST_PROMPT_BYTES);
+    let expected = format!("BEGIN:{}:END", "S".repeat(TEST_STDOUT_BYTES));
+    let out = agent::run_prompt_cmd(
+        spawn_prompt_cmd_child("stdout_before_stdin"),
+        "test-child",
+        &prompt,
+    )
+    .expect("run_prompt_cmd must not deadlock when child writes stdout before draining stdin");
+    assert!(
+        out.contains(&expected),
+        "expected full {} byte marker payload, got {} bytes",
+        expected.len(),
+        out.len()
+    );
+}
+
+#[test]
+fn run_prompt_cmd_rejects_oversized_stdout() {
+    let err = agent::run_prompt_cmd(spawn_prompt_cmd_child("oversize_stdout"), "test-child", "")
+        .expect_err("oversized stdout must fail cleanly");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("exceed") || msg.contains("limit") || msg.contains("large"),
+        "expected clear size-limit error, got: {msg}"
+    );
+}

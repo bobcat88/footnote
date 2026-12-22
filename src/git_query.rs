@@ -45,11 +45,14 @@ pub(crate) fn run_git_command(
             }
             (out, truncated)
         });
-        let Some(status) = child.wait_timeout(timeout)? else {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return Ok(None);
+        let status = match child.wait_timeout(timeout) {
+            Ok(Some(status)) => status,
+            Ok(None) | Err(_) => {
+                footnote_core::kill_process_tree(&mut child);
+                // A descendant can still hold stdout open. Do not wait for EOF here.
+                drop(reader);
+                return Ok(None);
+            }
         };
         let (out, truncated) = reader.join().unwrap_or_default();
         let text = match String::from_utf8(out) {
@@ -92,6 +95,57 @@ pub(crate) fn has_untrusted_filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_with_inherited_stdout() {
+        const MODE: &str = "FOOTNOTE_GIT_QUERY_TIMEOUT_TEST";
+        match std::env::var(MODE).as_deref() {
+            Ok("grandchild") => {
+                std::thread::sleep(Duration::from_secs(5));
+                return;
+            }
+            Ok("child") => {
+                let mut grandchild = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "git_query::tests::timeout_with_inherited_stdout"])
+                    .env(MODE, "grandchild")
+                    .spawn()
+                    .unwrap();
+                std::fs::write(
+                    std::env::var_os("FOOTNOTE_GIT_QUERY_PID_FILE").unwrap(),
+                    grandchild.id().to_string(),
+                )
+                .unwrap();
+                let _ = grandchild.wait();
+                return;
+            }
+            _ => {}
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("pid");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .env(MODE, "child")
+            .env("FOOTNOTE_GIT_QUERY_PID_FILE", &pid_file);
+        let start = std::time::Instant::now();
+        let result = run_git_command(
+            command,
+            &["--exact", "git_query::tests::timeout_with_inherited_stdout"],
+            Duration::from_millis(300),
+        );
+        let elapsed = start.elapsed();
+        if elapsed < Duration::from_secs(3) {
+            let pid = std::fs::read_to_string(&pid_file).expect("grandchild started");
+            #[cfg(windows)]
+            let _ = Command::new("taskkill").args(["/F", "/PID", &pid]).output();
+            #[cfg(unix)]
+            let _ = Command::new("kill").args(["-KILL", &pid]).output();
+        } else {
+            // On a slow failure, let the bounded grandchild exit before the assertion.
+            std::thread::sleep(Duration::from_secs(6));
+        }
+        assert!(result.is_none());
+        assert!(elapsed < Duration::from_secs(3));
+    }
 
     #[test]
     fn run_git_command_bounds_output_size() {

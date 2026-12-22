@@ -1,12 +1,14 @@
 //! Agent CLI selection and subprocess invocation for claude and codex.
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use wait_timeout::ChildExt;
 
 use super::TIMEOUT;
+
+pub(super) const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) fn pick(agent: Option<&str>, model: Option<&str>) -> Result<(String, String)> {
     let agent = match agent {
@@ -70,38 +72,71 @@ pub(super) fn run_prompt_cmd(mut cmd: Command, label: &str, prompt: &str) -> Res
     let mut child = cmd
         .spawn()
         .with_context(|| format!("cannot start {label}"))?;
-    let write_res = match child.stdin.take() {
-        Some(mut stdin) => stdin.write_all(prompt.as_bytes()),
-        None => {
-            footnote_core::kill_process_tree(&mut child);
-            bail!("no stdin");
-        }
-    };
-    if let Err(e) = write_res {
-        footnote_core::kill_process_tree(&mut child);
-        return Err(e.into());
-    }
-    // Read stdout on a thread so a large answer cannot fill the pipe while we wait.
-    let mut stdout = match child.stdout.take() {
+    let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
             footnote_core::kill_process_tree(&mut child);
             bail!("no stdout");
         }
     };
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
-        s
-    });
-    let Some(status) = child.wait_timeout(TIMEOUT)? else {
-        footnote_core::kill_process_tree(&mut child);
-        bail!("{label} timed out after {} minutes", TIMEOUT.as_secs() / 60);
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            footnote_core::kill_process_tree(&mut child);
+            bail!("no stdin");
+        }
     };
-    let stdout = reader.join().unwrap_or_default();
+    // Read stdout on a thread before writing stdin so a child writing a large reply
+    // cannot deadlock with a full stdin pipe, and bound reads to MAX_REPLY_BYTES + 1.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = std::io::Read::take(stdout, MAX_REPLY_BYTES + 1).read_to_end(&mut buf);
+        res.map(|_| buf)
+    });
+    // Write prompt on a separate thread so wait_timeout stays armed even if the child stalls on stdin.
+    let prompt_bytes = prompt.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || {
+        let res = stdin.write_all(&prompt_bytes);
+        drop(stdin);
+        res
+    });
+    let status = match child.wait_timeout(TIMEOUT) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            footnote_core::kill_process_tree(&mut child);
+            bail!("{label} timed out after {} minutes", TIMEOUT.as_secs() / 60);
+        }
+        Err(e) => {
+            footnote_core::kill_process_tree(&mut child);
+            return Err(e.into());
+        }
+    };
+    let read_res = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("{label} stdout reader panicked"))?;
+    let write_res = writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("{label} stdin writer panicked"))?;
+    // Check reply-size overflow before exit status so a child exiting on BrokenPipe
+    // after stdout closes still reports the oversized reply clearly.
+    if let Ok(buf) = &read_res
+        && buf.len() as u64 > MAX_REPLY_BYTES
+    {
+        bail!("{label} reply exceeded {MAX_REPLY_BYTES} bytes");
+    }
     if !status.success() {
         bail!("{label} failed ({status})");
     }
+    if let Err(e) = write_res
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(e).with_context(|| format!("failed to write prompt to {label}"));
+    }
+    let buf = read_res.with_context(|| format!("failed to read output from {label}"))?;
+    let stdout = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
     Ok(stdout)
 }
 
