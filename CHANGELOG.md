@@ -5,6 +5,25 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.34.6 - 2026-12-22
+
+### Security & Update Hardening
+
+- **Fail closed on update downgrades, size caps, local link errors, and manifest stripping:** Update and plugin mirror fallbacks now stop immediately instead of falling back on HTTPS policy or redirect downgrades, oversized downloads, invalid UTF-8 responses, local filesystem or symlink/reparse-point errors, or non-transport `LATEST` failures, and refuse any fallback source that omits `plugins-manifest.json` and its signature after an earlier source advertised a manifest (#824, !675).
+- **Aggregate rewrite budget across multi-file agent skill edits:** `footnote_skill_edit` now sums changed lines across all Markdown files in an edit against the live skill's total Markdown line count, holding batches of multiple small `references/*.md` additions for user review instead of letting them bypass the per-file rewrite limit (#883, !675).
+
+### Hooks, Daemon & Launcher Reliability
+
+- **Persist hook session state before consuming handoffs and queued asks:** `SessionStart` now defers retiring consumed handoff memories and `SessionStart`/`Stop` defer removing queued `agent-ask` files until after session state saves cleanly, while peeking pending `Stop` requests non-destructively so session delivery tracking is preserved without losing items on save failures (#923, !675).
+- **Close the daemon relay when oversized stdin hits the discard limit:** When an oversized input frame exceeds the 64 MiB discard cap without reaching a newline, the daemon relay now terminates the session immediately instead of continuing mid-frame and potentially forwarding trailing bytes as a new request (#862, !674).
+- **Cancel both Windows named-pipe handles on launcher timeout:** Launcher daemon IPC now tracks both reader and writer handles under its cancellation mutex, invokes `CancelIoEx` on both on timeout, and clears both before drop so stalled writes release worker slots cleanly (#861, !674).
+
+### Code Graph, Library & Usage Pricing
+
+- **Fail closed on unresolved file-qualified `io_map` targets:** Querying `io_map` with `path/to/file.rs::missing_symbol` now returns an empty scoped symbol result instead of scanning the entire file and attributing unrelated functions' I/O to the requested symbol (#865, !674).
+- **Clamp `robots.txt` `Crawl-delay` values:** The documentation crawler now clamps `Crawl-delay` to `0.0..=60.0` at parse time and defensively rejects non-finite or negative values and clamps finite delays before `Duration::from_secs_f32` so hostile headers cannot panic or stall crawls (#878, !674).
+- **Validate scaled usage pricing values:** LiteLLM pricing sync now checks that all five per-token price fields remain finite and non-negative after multiplying by `1e6` before caching, and cache loading drops entries with negative or non-finite values so overflowing entries cannot poison the catalog (#844, !675).
+
 ## 0.34.5 - 2026-12-22
 
 ### Reliability, Routing & Code Search
