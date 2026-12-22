@@ -50,12 +50,16 @@ pub(super) fn hook_agent_tool(event: &Value) -> (&'static str, &str) {
     } else {
         "claude-code"
     };
-    let tool = event["tool_name"]
+    (agent, hook_tool_name(event))
+}
+
+/// The tool name of a Claude Code, Codex or Antigravity hook event, or `""`.
+pub(crate) fn hook_tool_name(event: &Value) -> &str {
+    event["tool_name"]
         .as_str()
         .or_else(|| event["toolName"].as_str())
         .or_else(|| event["toolCall"]["name"].as_str())
-        .unwrap_or("");
-    (agent, tool)
+        .unwrap_or("")
 }
 
 pub(super) fn hook_decision_in(
@@ -378,12 +382,17 @@ pub(super) struct AgyReadEntry {
     slices: Vec<AgyReadSlice>,
 }
 
-pub(super) fn tool_input_object(event: &Value) -> Option<&serde_json::Map<String, Value>> {
+/// The raw tool input of a hook event (`Null` when absent).
+pub(crate) fn tool_input_value(event: &Value) -> &Value {
     event
         .get("tool_input")
         .or_else(|| event.get("toolInput"))
         .or_else(|| event.get("toolCall").and_then(|tc| tc.get("args")))
-        .and_then(Value::as_object)
+        .unwrap_or(&Value::Null)
+}
+
+pub(crate) fn tool_input_object(event: &Value) -> Option<&serde_json::Map<String, Value>> {
+    tool_input_value(event).as_object()
 }
 
 /// A cwd written the Windows way: `C:\`, `C:/`, a UNC path, or `//wsl.localhost/` and `//wsl$/` (#349).
@@ -400,7 +409,8 @@ pub(super) fn is_windows_cwd(cwd: &str) -> bool {
             .any(|p| cwd.len() >= p.len() && cwd[..p.len()].eq_ignore_ascii_case(p))
 }
 
-pub(super) fn event_cwd(event: &Value) -> Option<&Path> {
+/// The working directory of a hook event: `cwd`, `workspaceRoot`, then the first of `workspacePaths`.
+pub(crate) fn event_cwd_str(event: &Value) -> Option<&str> {
     ["cwd", "workspaceRoot"]
         .into_iter()
         .filter_map(|k| event[k].as_str())
@@ -412,7 +422,10 @@ pub(super) fn event_cwd(event: &Value) -> Option<&Path> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         })
-        .map(Path::new)
+}
+
+pub(crate) fn event_cwd(event: &Value) -> Option<&Path> {
+    event_cwd_str(event).map(Path::new)
 }
 
 pub(super) fn is_agy_read_tool(tool: &str) -> bool {
@@ -426,7 +439,7 @@ pub(super) fn is_agy_edit_tool(tool: &str) -> bool {
 }
 
 #[cfg(feature = "code")]
-pub(super) fn has_slice_args(input: &serde_json::Map<String, Value>) -> bool {
+pub(crate) fn has_slice_args(input: &serde_json::Map<String, Value>) -> bool {
     [
         "offset",
         "limit",
@@ -440,7 +453,7 @@ pub(super) fn has_slice_args(input: &serde_json::Map<String, Value>) -> bool {
     .any(|k| input.get(*k).is_some_and(|v| !v.is_null()))
 }
 
-pub(super) fn extract_path_arg(
+pub(crate) fn extract_path_arg(
     event: &Value,
     input: &serde_json::Map<String, Value>,
     keys: &[&str],
@@ -538,49 +551,29 @@ pub(super) fn save_reread_cache(dir: &Path, path: &Path, cache: &mut AgyReadCach
 }
 
 pub(super) fn prune_reread_cache_dir(dir: &Path) {
+    prune_dir_ttl_and_count(
+        dir,
+        &["json"],
+        "json",
+        AGY_REREAD_TTL_SECS,
+        AGY_REREAD_MAX_CONVS,
+    );
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let now = SystemTime::now();
-    let ttl = Duration::from_secs(AGY_REREAD_TTL_SECS);
-    let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new();
-    let mut locks: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let cutoff = ttl_cutoff(AGY_REREAD_TTL_SECS);
     for entry in entries.flatten() {
-        let p = entry.path();
-        let ext = p.extension().and_then(|e| e.to_str());
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .unwrap_or(UNIX_EPOCH);
-        if ext == Some("lock") {
-            locks.push((mtime, p));
+        let lock_path = entry.path();
+        if lock_path.extension().and_then(|e| e.to_str()) != Some("lock")
+            || entry_mtime(&entry) >= cutoff
+            || lock_path.with_extension("json").exists()
+        {
             continue;
         }
-        if ext != Some("json") {
-            continue;
-        }
-        if now.duration_since(mtime).unwrap_or_default() > ttl {
-            let _ = fs::remove_file(&p);
-        } else {
-            kept.push((mtime, p));
-        }
-    }
-    if kept.len() > AGY_REREAD_MAX_CONVS {
-        kept.sort_by_key(|(mtime, _)| *mtime);
-        let drop_n = kept.len().saturating_sub(AGY_REREAD_MAX_CONVS);
-        for (_, p) in kept.into_iter().take(drop_n) {
-            let _ = fs::remove_file(p);
-        }
-    }
-    for (mtime, lock_path) in locks {
-        let json_exists = lock_path.with_extension("json").exists();
-        if !json_exists
-            && now.duration_since(mtime).unwrap_or_default() > ttl
-            && let Ok(file) = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
+        if let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
             && file.try_lock().is_ok()
         {
             let _ = fs::remove_file(&lock_path);

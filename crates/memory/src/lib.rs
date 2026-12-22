@@ -143,6 +143,7 @@ mod anchored;
 mod dates;
 mod experiment;
 mod health;
+mod hot_index;
 pub mod intent;
 mod merge;
 mod metadata;
@@ -164,6 +165,9 @@ pub use anchored::*;
 pub use dates::*;
 pub use experiment::*;
 pub use health::*;
+pub use hot_index::{
+    hot_index_bytes, hot_index_hits, hot_index_resident, set_hot_index_enabled, warm_hot_index,
+};
 pub use merge::*;
 pub use metadata::*;
 pub use pack::*;

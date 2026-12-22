@@ -277,54 +277,70 @@ pub(super) fn load_git_facts(root: &Path) -> GitFacts {
     };
 
     let (tracked_build_dirs, tracked_secrets, commits) = if has_head {
-        let mut secret_args = vec!["ls-files", "--"];
-        secret_args.extend_from_slice(SECRET_PATHSPECS);
-        let secrets = run_git(root, &secret_args)
-            .filter(|(code, _)| *code == Some(0))
-            .map(|(_, out)| {
-                let mut list: Vec<String> = out
-                    .lines()
-                    .map(|l| l.trim().replace('\\', "/"))
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                list.sort();
-                list.dedup();
-                list
-            });
-
-        let dirs = run_git(root, &["ls-tree", "-r", "-d", "--name-only", "HEAD"])
-            .filter(|(code, _)| *code == Some(0))
-            .map(|(_, out)| {
-                let mut found = BTreeSet::new();
-                for line in out.lines() {
-                    let norm = line.trim().replace('\\', "/");
-                    if !norm.is_empty() && is_tracked_build_dir(&norm) {
-                        found.insert(norm);
+        // The three reads are independent and each one is a process start, so they run at once (#955). Each one's
+        // result is as before; only the wait overlaps.
+        let secrets = || {
+            let mut secret_args = vec!["ls-files", "--"];
+            secret_args.extend_from_slice(SECRET_PATHSPECS);
+            run_git(root, &secret_args)
+                .filter(|(code, _)| *code == Some(0))
+                .map(|(_, out)| {
+                    let mut list: Vec<String> = out
+                        .lines()
+                        .map(|l| l.trim().replace('\\', "/"))
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    list.sort();
+                    list.dedup();
+                    list
+                })
+        };
+        let dirs = || {
+            run_git(root, &["ls-tree", "-r", "-d", "--name-only", "HEAD"])
+                .filter(|(code, _)| *code == Some(0))
+                .map(|(_, out)| {
+                    let mut found = BTreeSet::new();
+                    for line in out.lines() {
+                        let norm = line.trim().replace('\\', "/");
+                        if !norm.is_empty() && is_tracked_build_dir(&norm) {
+                            found.insert(norm);
+                        }
                     }
-                }
-                found.into_iter().collect()
-            });
-
-        let sample = COMMIT_SAMPLE.to_string();
-        let log_res = run_git(
-            root,
-            &[
-                "log",
-                "-n",
-                &sample,
-                "--no-merges",
-                "--no-show-signature",
-                "--format=%s",
-                "HEAD",
-            ],
-        )
-        .filter(|(code, _)| *code == Some(0))
-        .map(|(_, out)| {
-            let subjects: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-            let valid = subjects.iter().filter(|s| is_conventional(s)).count();
-            (valid, subjects.len())
-        });
-        (dirs, secrets, log_res)
+                    found.into_iter().collect::<Vec<String>>()
+                })
+        };
+        let log = || {
+            let sample = COMMIT_SAMPLE.to_string();
+            run_git(
+                root,
+                &[
+                    "log",
+                    "-n",
+                    &sample,
+                    "--no-merges",
+                    "--no-show-signature",
+                    "--format=%s",
+                    "HEAD",
+                ],
+            )
+            .filter(|(code, _)| *code == Some(0))
+            .map(|(_, out)| {
+                let subjects: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+                let valid = subjects.iter().filter(|s| is_conventional(s)).count();
+                (valid, subjects.len())
+            })
+        };
+        std::thread::scope(|scope| {
+            let secrets = scope.spawn(secrets);
+            let dirs = scope.spawn(dirs);
+            // A read that panicked is a read that gave no answer, as one that failed to run.
+            let log = log();
+            (
+                dirs.join().unwrap_or(None),
+                secrets.join().unwrap_or(None),
+                log,
+            )
+        })
     } else {
         (None, None, Some((0, 0)))
     };

@@ -516,6 +516,7 @@ fn area_rank(area_id: &str) -> usize {
 
 fn assess(path: &Path) -> Result<Report> {
     let ctx = Ctx::open(path)?;
+    ctx.prefetch();
     let criteria: Vec<CriterionReport> = CRITERIA
         .iter()
         .map(|spec| {

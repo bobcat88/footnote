@@ -370,15 +370,93 @@ pub(super) fn open_folder_corpus(state: &Path, db: &Path) -> Option<rusqlite::Co
 
 #[cfg(feature = "library")]
 pub(super) fn corpus_partial_scans(
-    state: &Path,
+    running: &RunningIndexes,
     db: &Path,
     c: &rusqlite::Connection,
 ) -> Option<Vec<Value>> {
     let scans = footnote_library::partial_scans(c).ok()?;
-    if !scans.is_empty() && folder_indexing(state, db) {
+    if !scans.is_empty() && running.owns(db) {
         return Some(Vec::new());
     }
     Some(scans)
+}
+
+/// `f` over every item, on a few scoped threads, results in item order. Probing a corpus can wait out a slow disk or
+/// share (`PROBE_TIMEOUT`), so a long list is not probed one after the other (#955).
+pub(super) fn map_parallel<T: Send>(items: &[&Path], f: impl Fn(&Path) -> T + Sync) -> Vec<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const MAX_WORKERS: usize = 8;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(|p| f(p)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut slots: Vec<Option<T>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut done = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(p) = items.get(i) else { break };
+                    done.push((i, f(p)));
+                }
+                done
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(done) => {
+                    for (i, value) in done {
+                        slots[i] = Some(value);
+                    }
+                }
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    });
+    slots.into_iter().flatten().collect()
+}
+
+/// The folder slugs `corpora index` is writing right now, read from the job records once per listing, and only if a
+/// corpus has unfinished scans to compare (#955): the records are not re-read for every corpus.
+pub(super) struct RunningIndexes<'a> {
+    state: &'a Path,
+    labels: std::sync::OnceLock<Vec<String>>,
+}
+
+impl<'a> RunningIndexes<'a> {
+    pub(super) fn new(state: &'a Path) -> Self {
+        Self {
+            state,
+            labels: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Whether `corpora index` is writing the folder corpus `db`: its job is labelled with the folder slug.
+    pub(super) fn owns(&self, db: &Path) -> bool {
+        let stem = db
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        self.labels
+            .get_or_init(|| {
+                footnote_core::jobs::list(self.state)
+                    .ok()
+                    .and_then(|v| v["jobs"].as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|j| j["kind"] == "library.index" && j["state"] == "running")
+                    .filter_map(|j| j["label"].as_str().map(str::to_lowercase))
+                    .collect()
+            })
+            .iter()
+            .any(|label| slug_owns(&stem, label))
+    }
 }
 
 /// The corpus list as `footnote status` shows it: `exists` plus `partial_scans` on folder corpora (#586).
@@ -392,12 +470,16 @@ pub fn status_corpora(state: &Path, list: &[PathBuf]) -> Vec<Value> {
     #[cfg(feature = "library")]
     {
         let mut rows = listing(list);
-        for (row, db) in rows.iter_mut().zip(list) {
-            if row["exists"] == true {
-                let partial =
-                    open_folder_corpus(state, db).and_then(|c| corpus_partial_scans(state, db, &c));
-                row["partial_scans"] = json!(partial);
-            }
+        let live: Vec<usize> = (0..rows.len())
+            .filter(|&i| rows[i]["exists"] == true)
+            .collect();
+        let dbs: Vec<&Path> = live.iter().map(|&i| list[i].as_path()).collect();
+        let running = RunningIndexes::new(state);
+        let probed = map_parallel(&dbs, |db| {
+            open_folder_corpus(state, db).and_then(|c| corpus_partial_scans(&running, db, &c))
+        });
+        for (i, partial) in live.into_iter().zip(probed) {
+            rows[i]["partial_scans"] = json!(partial);
         }
         rows
     }
@@ -847,7 +929,7 @@ pub(super) struct CorpusState {
 /// The keyword index and unfinished scan state of a registered folder corpus (#425, #586), read without building it. Doc
 /// sites are left out (`docs list` reports theirs, and probing every cached site here would slow this list down), and so
 /// are encrypted personal stores.
-pub(super) fn corpus_state(state: &Path, db: &Path) -> CorpusState {
+pub(super) fn corpus_state(state: &Path, db: &Path, running: &RunningIndexes) -> CorpusState {
     let Some(c) = open_folder_corpus(state, db) else {
         return CorpusState {
             index: None,
@@ -860,7 +942,9 @@ pub(super) fn corpus_state(state: &Path, db: &Path) -> CorpusState {
         .flatten()
         .map(footnote_search::lexical::IndexState::as_str);
     #[cfg(feature = "library")]
-    let partial_scans = corpus_partial_scans(state, db, &c);
+    let partial_scans = corpus_partial_scans(running, db, &c);
+    #[cfg(not(feature = "library"))]
+    let _ = running;
     CorpusState {
         index,
         #[cfg(feature = "library")]
@@ -896,18 +980,7 @@ pub(super) fn slug_owns(stem: &str, label: &str) -> bool {
 
 /// Whether `corpora index` is writing the folder corpus `db`: its job is labelled with the folder slug.
 pub(super) fn folder_indexing(state: &Path, db: &Path) -> bool {
-    let stem = db
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    footnote_core::jobs::list(state)
-        .ok()
-        .and_then(|v| v["jobs"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter(|j| j["kind"] == "library.index" && j["state"] == "running")
-        .filter_map(|j| j["label"].as_str().map(str::to_lowercase))
-        .any(|label| slug_owns(&stem, &label))
+    RunningIndexes::new(state).owns(db)
 }
 
 /// `footnote corpora reindex <db>`: build a registered folder corpus's keyword index now (#425). Refused while the folder
@@ -971,14 +1044,18 @@ pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
     }
     let dir = resolve_corpora_dir_readonly(&state)?;
     let mut rows = listing(&list);
-    for (row, db) in rows.iter_mut().zip(&list) {
-        if row["exists"] == true {
-            let cs = corpus_state(&state, db);
-            row["index"] = json!(cs.index);
-            #[cfg(feature = "library")]
-            {
-                row["partial_scans"] = json!(cs.partial_scans);
-            }
+    let live: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows[i]["exists"] == true)
+        .collect();
+    let dbs: Vec<&Path> = live.iter().map(|&i| list[i].as_path()).collect();
+    let running = RunningIndexes::new(&state);
+    let probed = map_parallel(&dbs, |db| corpus_state(&state, db, &running));
+    for (i, cs) in live.into_iter().zip(probed) {
+        let row = &mut rows[i];
+        row["index"] = json!(cs.index);
+        #[cfg(feature = "library")]
+        {
+            row["partial_scans"] = json!(cs.partial_scans);
         }
     }
     Ok(json!({

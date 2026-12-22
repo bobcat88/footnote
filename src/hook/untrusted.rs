@@ -5,6 +5,9 @@ use super::pre_tool::{hook_tool_input_value, hook_tool_name};
 #[cfg(feature = "library")]
 use super::shell::is_shell_tool;
 use super::{Session, Settings};
+use crate::usage::transcript::parse_rfc3339;
+#[cfg(feature = "library")]
+use crate::usage::unwrap_agy_arg_str;
 use serde_json::Value;
 use std::{fs, io::Read, path::Path};
 
@@ -70,10 +73,7 @@ pub(super) fn transcript_tail_in(buf: &[u8]) -> Option<TranscriptTail> {
             }
             let last_ts_unix = v["created_at"]
                 .as_str()
-                .and_then(|ts| {
-                    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
-                        .ok()
-                })
+                .and_then(parse_rfc3339)
                 .map(|dt| dt.unix_timestamp());
             return Some(TranscriptTail {
                 tokens,
@@ -91,9 +91,7 @@ pub(super) fn transcript_tail_in(buf: &[u8]) -> Option<TranscriptTail> {
             n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
         let last_ts_unix = v["timestamp"]
             .as_str()
-            .and_then(|ts| {
-                time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok()
-            })
+            .and_then(parse_rfc3339)
             .map(|dt| dt.unix_timestamp());
         Some(TranscriptTail {
             tokens,
@@ -840,26 +838,40 @@ pub(super) fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<Str
     None
 }
 
+/// One tool call's input. `agy` marks an Antigravity planner call: its string values may be JSON-quoted, null values
+/// are skipped, and `CommandLine` comes first. Otherwise `command` comes first and a non-object input is itself the command.
+/// A `command` array is an argv for a shell tool.
 #[cfg(feature = "library")]
-fn untrusted_call_input(tool: &str, input: &Value) -> Option<String> {
+fn untrusted_call_input(tool: &str, input: &Value, agy: bool) -> Option<String> {
     let classify = |command: &Value| match command {
         Value::Array(_) if is_shell_tool(tool) => untrusted_command_value(command),
+        _ if agy => {
+            untrusted_tool_source(tool, command.as_str().map(unwrap_agy_arg_str).as_deref())
+        }
         _ => untrusted_tool_source(tool, command.as_str()),
     };
-    if let Some(fields) = input.as_object() {
-        return ["command", "CommandLine", "cmd", "script", "input"]
+    let keys = if agy {
+        ["CommandLine", "command", "cmd", "script", "input"]
+    } else {
+        ["command", "CommandLine", "cmd", "script", "input"]
+    };
+    match input.as_object() {
+        Some(fields) => keys
             .into_iter()
             .filter_map(|key| fields.get(key))
+            .filter(|value| !(agy && value.is_null()))
             .find_map(classify)
-            .or_else(|| untrusted_tool_source(tool, None));
+            .or_else(|| untrusted_tool_source(tool, None)),
+        None if agy => untrusted_tool_source(tool, None),
+        None => classify(input),
     }
-    classify(input)
 }
 
 #[cfg(feature = "library")]
 pub(super) fn untrusted_source_in_event(event: &Value) -> Option<String> {
     let tool = hook_tool_name(event);
-    untrusted_call_input(tool, hook_tool_input_value(event)).or_else(|| opaque_exec_source(tool))
+    untrusted_call_input(tool, hook_tool_input_value(event), false)
+        .or_else(|| opaque_exec_source(tool))
 }
 
 #[cfg(feature = "library")]
@@ -869,43 +881,15 @@ fn opaque_exec_source(tool: &str) -> Option<String> {
         .then(|| "shell:exec".into())
 }
 
-/// One Antigravity tool call: string commands may be JSON-quoted, and `command` may be an argv array.
-#[cfg(feature = "library")]
-fn untrusted_planner_call(name: &str, args: &Value) -> Option<String> {
-    let classify = |key: &str| match &args[key] {
-        Value::Array(_) if is_shell_tool(name) => untrusted_command_value(&args[key]),
-        v => untrusted_tool_source(name, unwrap_transcript_arg(v).as_deref()),
-    };
-    ["CommandLine", "command", "cmd", "script", "input"]
-        .into_iter()
-        .filter(|key| !args[*key].is_null())
-        .find_map(classify)
-        .or_else(|| untrusted_tool_source(name, None))
-        .or_else(|| opaque_exec_source(name))
-}
-
 #[cfg(feature = "library")]
 fn untrusted_codex_input(tool: &str, input: &Value) -> Option<String> {
     if let Some(raw) = input.as_str()
         && raw.trim_start().starts_with(['{', '['])
         && let Ok(parsed) = serde_json::from_str::<Value>(raw)
     {
-        return untrusted_call_input(tool, &parsed);
+        return untrusted_call_input(tool, &parsed, false);
     }
-    untrusted_call_input(tool, input)
-}
-
-#[cfg(feature = "library")]
-pub(super) fn unwrap_transcript_arg(v: &Value) -> Option<String> {
-    let raw = v.as_str()?;
-    let trimmed = raw.trim();
-    if trimmed.starts_with('"')
-        && trimmed.ends_with('"')
-        && let Ok(inner) = serde_json::from_str::<String>(trimmed)
-    {
-        return Some(inner);
-    }
-    Some(raw.to_string())
+    untrusted_call_input(tool, input, false)
 }
 
 #[cfg(feature = "library")]
@@ -980,7 +964,9 @@ pub(super) fn scan_untrusted_transcript_in(
             if let Some(calls) = v["tool_calls"].as_array() {
                 for tc in calls {
                     let name = tc["name"].as_str().unwrap_or_default();
-                    if let Some(src) = untrusted_planner_call(name, &tc["args"]) {
+                    if let Some(src) = untrusted_call_input(name, &tc["args"], true)
+                        .or_else(|| opaque_exec_source(name))
+                    {
                         first_source = Some(src);
                         break;
                     }
@@ -990,7 +976,7 @@ pub(super) fn scan_untrusted_transcript_in(
             for p in parts {
                 if p["type"] == "tool_use" {
                     let name = p["name"].as_str().unwrap_or_default();
-                    if let Some(src) = untrusted_call_input(name, &p["input"]) {
+                    if let Some(src) = untrusted_call_input(name, &p["input"], false) {
                         first_source = Some(src);
                         break;
                     }

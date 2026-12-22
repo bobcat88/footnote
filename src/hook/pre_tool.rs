@@ -223,25 +223,10 @@ pub(super) fn format_jit_doc_hint(anchor: &str, sites: &[String]) -> Option<(Str
     Some((line, kept))
 }
 
-pub(super) fn hook_tool_name(event: &Value) -> &str {
-    event["tool_name"]
-        .as_str()
-        .or_else(|| event["toolName"].as_str())
-        .or_else(|| event["toolCall"]["name"].as_str())
-        .unwrap_or("")
-}
-
-pub(super) fn hook_tool_input(event: &Value) -> Option<&serde_json::Map<String, Value>> {
-    hook_tool_input_value(event).as_object()
-}
-
-pub(super) fn hook_tool_input_value(event: &Value) -> &Value {
-    event
-        .get("tool_input")
-        .or_else(|| event.get("toolInput"))
-        .or_else(|| event.get("toolCall").and_then(|tc| tc.get("args")))
-        .unwrap_or(&Value::Null)
-}
+pub(super) use crate::run::hook_tool_name;
+pub(super) use crate::run::tool_input_object as hook_tool_input;
+#[cfg(feature = "library")]
+pub(super) use crate::run::tool_input_value as hook_tool_input_value;
 
 pub(super) fn is_edit_tool(tool: &str) -> bool {
     crate::run::is_known_edit_tool(tool)
@@ -793,44 +778,11 @@ fn canonical_cwd(cwd: &str) -> std::path::PathBuf {
     };
     #[cfg(windows)]
     if let Some(s) = canon.to_str() {
-        return normalize_canonical_cwd(s);
+        return std::path::PathBuf::from(
+            footnote_core::path_map::strip_windows_verbatim_str(s).into_owned(),
+        );
     }
     canon
-}
-
-#[cfg(windows)]
-fn normalize_canonical_cwd(s: &str) -> std::path::PathBuf {
-    if s.get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
-    {
-        return std::path::PathBuf::from(format!(r"\\{}", &s[8..]));
-    }
-    if s.get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("//?/UNC/"))
-    {
-        return std::path::PathBuf::from(format!("//{}", &s[8..]));
-    }
-    std::path::PathBuf::from(
-        s.strip_prefix(r"\\?\")
-            .or_else(|| s.strip_prefix("//?/"))
-            .unwrap_or(s),
-    )
-}
-
-#[cfg(all(test, windows))]
-mod unc_tests {
-    #[test]
-    fn canonical_cwd_unc() {
-        for path in [
-            r"\\?\UNC\server\share\repo\file.rs",
-            r"\\?\unc\server\share\repo\file.rs",
-        ] {
-            assert_eq!(
-                super::normalize_canonical_cwd(path),
-                std::path::PathBuf::from(r"\\server\share\repo\file.rs")
-            );
-        }
-    }
 }
 
 pub(super) fn handle_pre_tool_use(

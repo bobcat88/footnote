@@ -7,53 +7,64 @@ pub fn contains_secrets(text: &str) -> bool {
     // fail to build, and then every text counts as secret (fail closed).
     static PATTERNS: OnceLock<Option<RegexSet>> = OnceLock::new();
     let set = PATTERNS.get_or_init(|| {
-        RegexSet::new([
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
-            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
-            r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
-            r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
-            r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}",
-            r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{1,64}:[^/\s@]{6,}@[^\s/]+",
-            // Names that merely contain a keyword (AWS_SECRET_ACCESS_KEY, GITLAB_TOKEN); an optional
-            // closing quote lets JSON `"password": "..."` match.
-            r"(?i)(?:password|passwd|secret|token|credential|api[_-]?key|private[_-]?key)[A-Za-z0-9_-]*['\x22]?\s*(?::=|=>|[:=])\s*['\x22]?[A-Za-z0-9_/+.-]{8,}",
-            // Basic auth user:pass flags (-u user:pass, -uuser:pass, --user user:pass, --user=user:pass).
-            r"(?:^|[\s;|&(])(?:-u\s*|--user(?:=|\s+))['\x22]?[^:\s'\x22/\\=]{1,64}:[^\s'\x22/\\]",
-            // CLI password flags (keep short flags case-sensitive so `mysql -P3306` does not false-positive,
-            // and require a value attached to `mysql -p` so bare interactive `mysql -p` is not flagged).
-            r"\b(?:mysql|mysqldump|mariadb)\b[^\r\n;|&]*[^\S\r\n](?:-p['\x22]?[^\s;|&'\x22]+|--password(?:=|\s+)['\x22]?[^\s;|&'\x22]+)",
-            r"\bsshpass\b[^\r\n;|&]*[^\S\r\n]-p\s*['\x22]?[^\s;|&'\x22]+",
-            r"\bredis-cli\b[^\r\n;|&]*[^\S\r\n](?:-a\s*|--pass(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
-            r"\bdocker\s+login\b[^\r\n;|&]*[^\S\r\n](?:-p\s*|--password(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
-            // Query-string credentials (?key=..., &api_key=..., ?token=..., etc.).
-            r"(?i)[?&](?:api[_-]?key|key|token|access[_-]?token|secret)=[A-Za-z0-9_/+.~-]{8,}",
-            r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
-            r"\bglpat-[A-Za-z0-9_-]{20,}",
-            r"\bxox[bpas]-[A-Za-z0-9-]{10,}",
-            r"\bAIza[0-9A-Za-z_-]{30,}",
-            r"\bnpm_[A-Za-z0-9]{36}\b",
-            r"\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}",
-        ])
-        .ok()
+        let cli = CLI_SECRET_RULES
+            .iter()
+            .map(|(header, flag)| format!(r"{header}[^\r\n;|&]*[^\S\r\n]{flag}"));
+        RegexSet::new(SECRET_PATTERNS.iter().map(|p| (*p).to_string()).chain(cli)).ok()
     });
     set.as_ref().is_none_or(|set| set.is_match(text))
 }
 
+const SECRET_PATTERNS: &[&str] = &[
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
+    r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}",
+    r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{1,64}:[^/\s@]{6,}@[^\s/]+",
+    // Names that merely contain a keyword (AWS_SECRET_ACCESS_KEY, GITLAB_TOKEN); an optional
+    // closing quote lets JSON `"password": "..."` match.
+    r"(?i)(?:password|passwd|secret|token|credential|api[_-]?key|private[_-]?key)[A-Za-z0-9_-]*['\x22]?\s*(?::=|=>|[:=])\s*['\x22]?[A-Za-z0-9_/+.-]{8,}",
+    // Basic auth user:pass flags (-u user:pass, -uuser:pass, --user user:pass, --user=user:pass).
+    r"(?:^|[\s;|&(])(?:-u\s*|--user(?:=|\s+))['\x22]?[^:\s'\x22/\\=]{1,64}:[^\s'\x22/\\]",
+    // Query-string credentials (?key=..., &api_key=..., ?token=..., etc.).
+    r"(?i)[?&](?:api[_-]?key|key|token|access[_-]?token|secret)=[A-Za-z0-9_/+.~-]{8,}",
+    r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    r"\bglpat-[A-Za-z0-9_-]{20,}",
+    r"\bxox[bpas]-[A-Za-z0-9-]{10,}",
+    r"\bAIza[0-9A-Za-z_-]{30,}",
+    r"\bnpm_[A-Za-z0-9]{36}\b",
+    r"\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}",
+];
+
+/// CLI password flags as `(command header, flag and value)`. Short flags stay case-sensitive so `mysql -P3306` does not
+/// false-positive, and `mysql -p` needs an attached value so a bare interactive `mysql -p` is not flagged. The batch
+/// scan matches `header … <blank> flag` on one line; the streaming scan finds the header and the flag separately
+/// (`cli_header_flags`, `cli_flag_matches`), and the table index is the bit it tracks.
+const CLI_SECRET_RULES: [(&str, &str); 4] = [
+    (
+        r"\b(?:mysql|mysqldump|mariadb)\b",
+        r"(?:-p['\x22]?[^\s;|&'\x22]+|--password(?:=|\s+)['\x22]?[^\s;|&'\x22]+)",
+    ),
+    (r"\bsshpass\b", r"-p\s*['\x22]?[^\s;|&'\x22]+"),
+    (
+        r"\bredis-cli\b",
+        r"(?:-a\s*|--pass(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
+    ),
+    (
+        r"\bdocker\s+login\b",
+        r"(?:-p\s*|--password(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
+    ),
+];
+
 const STREAM_SECRET_COLLAPSED_CAP: usize = 512;
 
-/// Bit positions match `cli_flag_matches`: 0=mysql/mysqldump/mariadb, 1=sshpass, 2=redis-cli, 3=docker login.
+/// Bit positions match `CLI_SECRET_RULES` and `cli_flag_matches`.
 fn cli_header_flags(segment: &str) -> u8 {
     static HEADERS: OnceLock<Option<RegexSet>> = OnceLock::new();
-    let set = HEADERS.get_or_init(|| {
-        RegexSet::new([
-            r"\b(?:mysql|mysqldump|mariadb)\b",
-            r"\bsshpass\b",
-            r"\bredis-cli\b",
-            r"\bdocker\s+login\b",
-        ])
-        .ok()
-    });
+    let set = HEADERS
+        .get_or_init(|| RegexSet::new(CLI_SECRET_RULES.iter().map(|(header, _)| *header)).ok());
     let Some(set) = set.as_ref() else {
         return 0;
     };
@@ -70,12 +81,11 @@ fn cli_flag_matches(flags: u8, segment: &str) -> bool {
     }
     static FLAGS: OnceLock<Option<RegexSet>> = OnceLock::new();
     let set = FLAGS.get_or_init(|| {
-        RegexSet::new([
-            r"\s(?:-p['\x22]?[^\s;|&'\x22]+|--password(?:=|\s+)['\x22]?[^\s;|&'\x22]+)",
-            r"\s-p\s*['\x22]?[^\s;|&'\x22]+",
-            r"\s(?:-a\s*|--pass(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
-            r"\s(?:-p\s*|--password(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
-        ])
+        RegexSet::new(
+            CLI_SECRET_RULES
+                .iter()
+                .map(|(_, flag)| format!(r"\s{flag}")),
+        )
         .ok()
     });
     let Some(set) = set.as_ref() else {
@@ -379,37 +389,61 @@ pub(super) fn remove_handle(id: &str) {
 }
 
 pub(super) fn prune_handles(dir: &Path) {
+    prune_dir_ttl_and_count(dir, &["txt", "tmp"], "txt", HANDLE_TTL_SECS, MAX_HANDLES);
+}
+
+/// Modification time of a directory entry, or the epoch when it cannot be read.
+pub(super) fn entry_mtime(entry: &fs::DirEntry) -> SystemTime {
+    entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .unwrap_or(UNIX_EPOCH)
+}
+
+/// The instant before which a file counts as expired under a `ttl_secs` lifetime.
+pub(super) fn ttl_cutoff(ttl_secs: u64) -> SystemTime {
+    SystemTime::now()
+        .checked_sub(Duration::from_secs(ttl_secs))
+        .unwrap_or(UNIX_EPOCH)
+}
+
+/// Delete the files of `dir` with one of `ttl_exts` that are older than `ttl_secs`, then the oldest surviving `count_ext`
+/// files beyond `max_files`. Shared by the raw-output handle store and the re-read cache.
+pub(super) fn prune_dir_ttl_and_count(
+    dir: &Path,
+    ttl_exts: &[&str],
+    count_ext: &str,
+    ttl_secs: u64,
+    max_files: usize,
+) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
-    let cutoff = SystemTime::now()
-        .checked_sub(Duration::from_secs(HANDLE_TTL_SECS))
-        .unwrap_or(UNIX_EPOCH);
+    let cutoff = ttl_cutoff(ttl_secs);
     let mut entries: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str());
-        if ext != Some("txt") && ext != Some("tmp") {
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|ext| ttl_exts.contains(ext))
+        else {
             continue;
-        }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(UNIX_EPOCH);
+        };
+        let mtime = entry_mtime(&entry);
         if mtime < cutoff {
             let _ = fs::remove_file(&path);
-        } else if ext == Some("txt") {
+        } else if ext == count_ext {
             entries.push((mtime, path));
         }
     }
-    if entries.len() > MAX_HANDLES {
+    if entries.len() > max_files {
         entries.sort_by_key(|(t, _)| *t);
-        for (_, path) in &entries[..entries.len() - MAX_HANDLES] {
+        for (_, path) in &entries[..entries.len() - max_files] {
             let _ = fs::remove_file(path);
         }
     }
 }
-
 pub(super) fn validate_handle_id(id: &str) -> Result<()> {
     let valid = (3..=32).contains(&id.len())
         && id.starts_with("h-")

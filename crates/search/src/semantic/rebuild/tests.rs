@@ -2175,6 +2175,136 @@ mod shadow_tests {
     }
 
     #[test]
+    fn activation_rejects_in_place_corpus_mutation_after_verify() {
+        let t = tempfile::tempdir().unwrap();
+        let c = seed_corpus_with_records(&t.path().join("drift.db"), 6, 2);
+        let dim = 16usize;
+        let corpus_gen = compute_corpus_generation(&c).unwrap();
+        let (a_entries, n_chunks, n_records) = build_inputs_for_corpus(&c, "a", dim, true);
+        let (b_entries, _, _) = build_inputs_for_corpus(&c, "b", dim, true);
+        install_active_model(&c, "model-a", r#"{"id":"a"}"#, "h1", dim, &a_entries);
+        let active_a = snapshot_active_model(&c, "model-a");
+
+        let f = fp("model-b", "sha-b", "h2", 6, corpus_gen);
+        let req = ShadowBatchRequest {
+            fingerprint: &f,
+            manifest: r#"{"id":"b"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 4,
+        };
+        stage_shadow_batch(&c, &req, &b_entries).unwrap();
+        let queries = held_out_basis_queries(dim, 4);
+        let verify_cfg = ShadowVerifyConfig {
+            fingerprint: &f,
+            held_out: &queries,
+            min_recall_at_k: 1.0,
+            min_mrr: 0.9,
+            max_rank_regression: None,
+        };
+        let ok = verify_shadow_space(&c, &verify_cfg, None).unwrap();
+        assert!(ok.passed, "failures: {:?}", ok.failures);
+
+        // Re-index chunk 1 in place: same chunk and staged counts, new content and revision.
+        c.execute(
+            "UPDATE chunks SET text='Rewritten after verification.' WHERE id=1",
+            [],
+        )
+        .unwrap();
+        c.execute("UPDATE sources SET revision=revision+1 WHERE id=1", [])
+            .unwrap();
+        let live_chunks: i64 = c
+            .query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live_chunks as usize, n_chunks);
+        assert_ne!(compute_corpus_generation(&c).unwrap(), corpus_gen);
+
+        let err = activate_shadow_space(&c, &f, Some("model-a")).unwrap_err();
+        assert!(
+            err.to_string().contains("corpus generation drift"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(snapshot_active_model(&c, "model-a"), active_a);
+        assert!(snapshot_active_model(&c, "model-b").is_empty());
+        let rb_rows: i64 = c
+            .query_row("SELECT count(*) FROM embedding_rollback_spaces", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rb_rows, 0);
+        assert_eq!(
+            inspect_shadow_space(&c, "model-b").unwrap().unwrap().state,
+            ShadowState::Verified
+        );
+    }
+
+    #[test]
+    fn verify_baseline_excludes_vectors_of_deleted_or_non_indexed_sources() {
+        let t = tempfile::tempdir().unwrap();
+        let c = seed_corpus_with_records(&t.path().join("baseline.db"), 6, 0);
+        let dim = 16usize;
+        let corpus_gen = compute_corpus_generation(&c).unwrap();
+        let (a_entries, n_chunks, n_records) = build_inputs_for_corpus(&c, "a", dim, true);
+        let (b_entries, _, _) = build_inputs_for_corpus(&c, "b", dim, true);
+        install_active_model(&c, "model-a", r#"{"id":"a"}"#, "h1", dim, &a_entries);
+
+        // Stale baseline vectors: a chunk of a deleted source, and a chunk row that no longer
+        // exists. Both sit exactly on the query direction, so they outrank the real chunk 1.
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor)
+             VALUES(100,'docs','docs/gone.md','gone',1,'deleted','utf8-v3')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&c, 100, "Gone", None, 1, "Deleted source chunk.", "Gone").unwrap();
+        let gone_chunk_id: i64 = c
+            .query_row("SELECT max(id) FROM chunks", [], |r| r.get(0))
+            .unwrap();
+        let query_vec = unit_basis_vec(dim, 0, 0.5);
+        let decoy = crate::semantic::quant::quantize(&query_vec);
+        for id in [gone_chunk_id, 9_999] {
+            c.execute(
+                "INSERT INTO embeddings(model, kind, id, signature, vector)
+                 VALUES('model-a','chunk',?1,'stale',?2)",
+                params![id, decoy],
+            )
+            .unwrap();
+        }
+
+        let f = fp("model-b", "sha-b", "h2", 6, corpus_gen);
+        let req = ShadowBatchRequest {
+            fingerprint: &f,
+            manifest: r#"{"id":"b"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 4,
+        };
+        stage_shadow_batch(&c, &req, &b_entries).unwrap();
+        let queries = vec![HeldOutQuery {
+            query_id: "q-0".to_owned(),
+            query_vector: query_vec,
+            baseline_query_vector: None,
+            expected_chunk_ids: vec![1],
+            top_k: 1,
+        }];
+        let cfg = ShadowVerifyConfig {
+            fingerprint: &f,
+            held_out: &queries,
+            min_recall_at_k: 1.0,
+            min_mrr: 1.0,
+            max_rank_regression: Some(0.0),
+        };
+        let report = verify_shadow_space(&c, &cfg, Some("model-a")).unwrap();
+        assert_eq!(report.quality.baseline_recall_at_k, Some(1.0));
+        assert_eq!(report.quality.baseline_mrr, Some(1.0));
+        assert!(report.passed, "failures: {:?}", report.failures);
+    }
+
+    #[test]
     fn rollback_and_explicit_cleanup_never_auto_delete_previous_space() {
         let t = tempfile::tempdir().unwrap();
         let c = seed_corpus_with_records(&t.path().join("rb.db"), 6, 2);

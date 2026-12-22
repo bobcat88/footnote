@@ -660,18 +660,7 @@ pub(super) fn code_sync_after_tool_with_settings(
 #[cfg(feature = "code")]
 fn norm_path_for_root(p: &Path) -> String {
     let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let s = p.to_string_lossy().replace('\\', "/");
-    #[cfg(windows)]
-    let s = if s
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("//?/UNC/"))
-    {
-        format!("//{}", &s[8..])
-    } else {
-        s.strip_prefix("//?/").unwrap_or(&s).to_string()
-    };
-    #[cfg(not(windows))]
-    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
+    let s = footnote_core::path_map::normalize_path_key(&p.to_string_lossy());
     let s = s.trim_end_matches('/');
     if cfg!(windows) {
         s.to_ascii_lowercase()
@@ -1047,21 +1036,4 @@ pub(super) fn handle_post_tool_failure(
         anchor_hits,
     );
     Ok(context(e, allocated.text))
-}
-
-#[cfg(all(test, windows, feature = "code"))]
-mod unc_tests {
-    #[test]
-    fn path_within_unc_root() {
-        use std::path::Path;
-        for path in [
-            r"\\?\UNC\server\share\repo\file.rs",
-            r"\\?\unc\server\share\repo\file.rs",
-        ] {
-            assert!(super::path_within_root(
-                Path::new(path),
-                Path::new(r"\\server\share\repo")
-            ));
-        }
-    }
 }

@@ -571,18 +571,7 @@ impl Event {
         };
         let name = text(&["hook_event_name", "hookEventName"], "");
         let agy = shell::is_agy_event(v);
-        let workspace_first = v["workspacePaths"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let cwd = ["cwd", "workspaceRoot"]
-            .into_iter()
-            .filter_map(|k| v[k].as_str())
-            .find(|s| !s.is_empty())
-            .or(workspace_first)
-            .unwrap_or(".")
-            .to_string();
+        let cwd = crate::run::event_cwd_str(v).unwrap_or(".").to_string();
         let cwd = map(&cwd);
         let explicit_session = ["session_id", "sessionId", "conversationId"]
             .iter()

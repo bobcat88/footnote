@@ -14,7 +14,7 @@ mod report;
 mod shell;
 #[cfg(test)]
 mod tests;
-mod transcript;
+pub(crate) mod transcript;
 
 pub use pricing::sync_prices;
 pub use report::{gain, session, usage};

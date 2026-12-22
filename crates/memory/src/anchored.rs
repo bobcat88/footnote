@@ -6,6 +6,7 @@ use super::{
     fts_probe_tokens_for_tier1, has_anchors, has_table, hydrate_chunked, json, normalize_scope,
     origins_for_ids, params, sig_specificity, tags_for_ids,
 };
+use crate::hot_index::HotAnchored;
 
 /// One anchor: a path or a symbol, at most 300 characters on one line; `\` becomes `/` and a leading `./` is dropped, so
 /// `src\usage.rs` and `./src/usage.rs` are the same anchor.
@@ -87,6 +88,12 @@ fn anchored_table_flags(c: &Connection) -> Result<AnchoredTableFlags> {
 fn load_hydrated(c: &Connection, ids: &[i64], has_t: bool, has_o: bool) -> Result<Hydrated> {
     if ids.is_empty() || (!has_t && !has_o) {
         return Ok(Hydrated::default());
+    }
+    if let Some(hot) = crate::hot_index::get(c) {
+        return Ok(Hydrated {
+            tags: hot.tags_for_ids(ids),
+            origins: hot.origins_for_ids(ids),
+        });
     }
     let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
     if has_t {
@@ -295,6 +302,41 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Memories of an anchored lookup picked and ordered by the hot index (#983); SQLite only supplies their text.
+/// `None` when no index matches the database or a row's text vanished, so the caller runs its SQL.
+fn hot_anchored_rows(
+    c: &Connection,
+    anchors: &NormalizedAnchors,
+    scope: Option<&str>,
+    limit: usize,
+) -> Option<Vec<(HotAnchored, String)>> {
+    let hot = crate::hot_index::get(c)?;
+    let list: &[String] = match anchors {
+        NormalizedAnchors::Single(single) => std::slice::from_ref(single),
+        NormalizedAnchors::Multi(many) => many,
+    };
+    let rows = hot.anchored_in_scope(list, scope, limit);
+    if rows.is_empty() {
+        return Some(rows.into_iter().map(|r| (r, String::new())).collect());
+    }
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut texts: HashMap<i64, String> = HashMap::with_capacity(ids.len());
+    hydrate_chunked(
+        c,
+        &[],
+        &ids,
+        |ph| format!("SELECT c.id, c.text FROM chunks c WHERE c.id IN ({ph})"),
+        |r| {
+            texts.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        },
+    )
+    .ok()?;
+    rows.into_iter()
+        .map(|r| texts.remove(&r.id).map(|text| (r, text)))
+        .collect()
+}
+
 /// Live memories anchored to any of `anchors`, scoped to `global` plus `project` (or every scope when `None`),
 /// preferring `fix` memories first ("last time this broke, the cause was...") and ordered deterministically (#241).
 pub fn anchored_in_scope(
@@ -309,6 +351,27 @@ pub fn anchored_in_scope(
     let Some(norm_anchors) = normalize_anchors(anchors) else {
         return Ok(vec![]);
     };
+    if let Some(rows) = hot_anchored_rows(
+        c,
+        &norm_anchors,
+        project.map(normalize_scope).as_deref(),
+        limit,
+    ) {
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+        let row_ids: Vec<i64> = rows.iter().map(|(r, _)| r.id).collect();
+        // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
+        let hydrated = load_hydrated(c, &row_ids, true, true).unwrap_or_default();
+        return Ok(rows
+            .into_iter()
+            .map(|(r, text)| {
+                let mut v = hydrated.entry(r.id, r.kind, &r.scope, &r.observed_at, json!(text));
+                v["match"] = json!("anchor");
+                v
+            })
+            .collect());
+    }
     let flags = anchored_table_flags(c)?;
     if !flags.anchors {
         return Ok(vec![]);
@@ -375,6 +438,28 @@ pub fn anchored_in_scope_with_anchor(
     let Some(norm_anchors) = normalize_anchors(anchors) else {
         return Ok(vec![]);
     };
+    if let Some(rows) = hot_anchored_rows(
+        c,
+        &norm_anchors,
+        project.map(normalize_scope).as_deref(),
+        limit,
+    ) {
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+        let row_ids: Vec<i64> = rows.iter().map(|(r, _)| r.id).collect();
+        // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
+        let hydrated = load_hydrated(c, &row_ids, true, true).unwrap_or_default();
+        return Ok(rows
+            .into_iter()
+            .map(|(r, text)| {
+                let mut v = hydrated.entry(r.id, r.kind, &r.scope, &r.observed_at, json!(text));
+                v["match"] = json!("anchor");
+                v["matched_anchor"] = json!(r.anchor);
+                v
+            })
+            .collect());
+    }
     let flags = anchored_table_flags(c)?;
     if !flags.anchors {
         return Ok(vec![]);

@@ -1,4 +1,8 @@
 //! Identify a test recovery from the host's transcript, without storing commands or tool output.
+use crate::usage::transcript::{
+    ClaudeMessage, ClaudeMsgContent, ClaudePart, CodexItem, CodexPayload, CommandValue,
+    ResultContent, parse_exit_code_prefix, parse_rfc3339,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::{
@@ -48,110 +52,6 @@ pub(crate) struct Scan {
     pub(crate) commit: bool,
     /// More than `MAX_SCAN` was new since the last scan and only the newest part was read.
     pub(crate) gap: bool,
-}
-
-#[derive(Deserialize, Default)]
-struct FixDuration {
-    secs: Option<i64>,
-    nanos: Option<i64>,
-}
-
-#[derive(Deserialize, Default)]
-struct FixFileChange<'a> {
-    #[serde(default, borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    move_path: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum FixCommand<'a> {
-    Str(#[serde(borrow)] Cow<'a, str>),
-    Args(#[serde(borrow)] Vec<Cow<'a, str>>),
-}
-
-#[derive(Deserialize, Default)]
-struct FixItem<'a> {
-    #[serde(default, borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    cwd: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    status: Option<Cow<'a, str>>,
-    #[serde(default)]
-    exit_code: Option<i64>,
-    #[serde(default)]
-    duration: Option<FixDuration>,
-    #[serde(default, borrow)]
-    command: Option<FixCommand<'a>>,
-    #[serde(default, borrow)]
-    changes: Option<HashMap<Cow<'a, str>, FixFileChange<'a>>>,
-}
-
-#[derive(Deserialize, Default)]
-struct FixPayload<'a> {
-    #[serde(default, borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    item: Option<FixItem<'a>>,
-}
-
-#[derive(Deserialize, Default)]
-struct FixPartInput<'a> {
-    #[serde(default)]
-    run_in_background: Option<bool>,
-    #[serde(default, borrow)]
-    command: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    file_path: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
-struct FixTextBlock<'a> {
-    #[serde(default, borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    text: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum FixContent<'a> {
-    Str(#[serde(borrow)] Cow<'a, str>),
-    Blocks(#[serde(borrow)] Vec<FixTextBlock<'a>>),
-    Other(serde::de::IgnoredAny),
-}
-
-#[derive(Deserialize, Default)]
-struct FixPart<'a> {
-    #[serde(default, borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    id: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    name: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    tool_use_id: Option<Cow<'a, str>>,
-    #[serde(default)]
-    is_error: Option<bool>,
-    #[serde(default, borrow)]
-    input: Option<FixPartInput<'a>>,
-    #[serde(default, borrow)]
-    content: Option<FixContent<'a>>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum FixMsgContent<'a> {
-    Parts(#[serde(borrow)] Vec<FixPart<'a>>),
-    Other(serde::de::IgnoredAny),
-}
-
-#[derive(Deserialize, Default)]
-struct FixMessage<'a> {
-    #[serde(default, borrow)]
-    content: Option<FixMsgContent<'a>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -233,9 +133,9 @@ struct FixLine<'a> {
     #[serde(default, borrow)]
     cwd: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
-    payload: Option<FixPayload<'a>>,
+    payload: Option<CodexPayload<'a>>,
     #[serde(default, borrow)]
-    message: Option<FixMessage<'a>>,
+    message: Option<ClaudeMessage<'a>>,
     #[serde(default, borrow, rename = "toolUseResult")]
     tool_use_result: Option<FixToolResult<'a>>,
 }
@@ -256,7 +156,7 @@ fn fix_completed_calls(row: &FixLine<'_>) -> u64 {
         return 0;
     }
     match row.message.as_ref().and_then(|m| m.content.as_ref()) {
-        Some(FixMsgContent::Parts(parts)) => parts
+        Some(ClaudeMsgContent::Parts(parts)) => parts
             .iter()
             .filter(|part| part.kind.as_deref() == Some("tool_result"))
             .count() as u64,
@@ -265,15 +165,11 @@ fn fix_completed_calls(row: &FixLine<'_>) -> u64 {
 }
 
 fn fix_timestamp(row: &FixLine<'_>) -> Option<i64> {
-    let at = time::OffsetDateTime::parse(
-        row.timestamp.as_deref()?,
-        &time::format_description::well_known::Rfc3339,
-    )
-    .ok()?;
+    let at = parse_rfc3339(row.timestamp.as_deref()?)?;
     i64::try_from(at.unix_timestamp_nanos() / 1_000).ok()
 }
 
-fn fix_command_start(item: &FixItem<'_>, completed_at: i64) -> Option<i64> {
+fn fix_command_start(item: &CodexItem<'_>, completed_at: i64) -> Option<i64> {
     let duration = item.duration.as_ref()?;
     let secs = duration.secs?;
     let nanos = duration.nanos?;
@@ -296,10 +192,10 @@ fn fix_same_directory(dirs: &mut HashMap<String, bool>, path: Option<&str>, cwd:
     same
 }
 
-fn fix_codex_raw(item: &FixItem<'_>) -> Option<String> {
+fn fix_codex_raw(item: &CodexItem<'_>) -> Option<String> {
     match item.command.as_ref()? {
-        FixCommand::Str(raw) => Some(raw.clone().into_owned()),
-        FixCommand::Args(args) => {
+        CommandValue::Str(raw) => Some(raw.clone().into_owned()),
+        CommandValue::Args(args) => {
             let shell = Path::new(args.first()?.as_ref()).file_stem()?.to_str()?;
             if matches!(
                 shell.to_ascii_lowercase().as_str(),
@@ -316,7 +212,7 @@ fn fix_codex_raw(item: &FixItem<'_>) -> Option<String> {
     }
 }
 
-fn fix_codex_status(item: &FixItem<'_>) -> Option<bool> {
+fn fix_codex_status(item: &CodexItem<'_>) -> Option<bool> {
     match (item.status.as_deref()?, item.exit_code?) {
         ("completed", 0) => Some(true),
         ("failed", 1 | 101) => Some(false),
@@ -324,7 +220,7 @@ fn fix_codex_status(item: &FixItem<'_>) -> Option<bool> {
     }
 }
 
-fn fix_claude_action(part: &FixPart<'_>, at: i64) -> Option<Action> {
+fn fix_claude_action(part: &ClaudePart<'_>, at: i64) -> Option<Action> {
     let input = part.input.as_ref()?;
     match part.name.as_deref()? {
         "Bash" | "PowerShell" if input.run_in_background != Some(true) => {
@@ -338,7 +234,7 @@ fn fix_claude_action(part: &FixPart<'_>, at: i64) -> Option<Action> {
     }
 }
 
-fn fix_claude_status(part: &FixPart<'_>, result: Option<&FixToolResult<'_>>) -> Option<bool> {
+fn fix_claude_status(part: &ClaudePart<'_>, result: Option<&FixToolResult<'_>>) -> Option<bool> {
     if result.is_some_and(|r| r.interrupted == Some(true) || r.background_task_id.is_some()) {
         return None;
     }
@@ -348,14 +244,11 @@ fn fix_claude_status(part: &FixPart<'_>, result: Option<&FixToolResult<'_>>) -> 
             .then_some(true);
     }
     fn exit_code(text: &str) -> Option<&str> {
-        text.trim_start()
-            .strip_prefix("Exit code ")?
-            .split_whitespace()
-            .next()
+        parse_exit_code_prefix(text)?.split_whitespace().next()
     }
     let code = match part.content.as_ref()? {
-        FixContent::Str(s) => exit_code(s)?,
-        FixContent::Blocks(blocks) => blocks.iter().find_map(|block| {
+        ResultContent::Str(s) => exit_code(s)?,
+        ResultContent::Blocks(blocks) => blocks.iter().find_map(|block| {
             block
                 .kind
                 .as_deref()
@@ -364,7 +257,7 @@ fn fix_claude_status(part: &FixPart<'_>, result: Option<&FixToolResult<'_>>) -> 
                 .flatten()
                 .and_then(exit_code)
         })?,
-        FixContent::Other(_) => return None,
+        ResultContent::Other(_) => return None,
     };
     matches!(code, "1" | "101").then_some(false)
 }
@@ -578,7 +471,7 @@ impl Capture {
             }
             return;
         }
-        let Some(FixMsgContent::Parts(parts)) =
+        let Some(ClaudeMsgContent::Parts(parts)) =
             row.message.as_ref().and_then(|m| m.content.as_ref())
         else {
             return;
@@ -911,7 +804,7 @@ mod tests {
             ]
         })
         .to_string();
-        let block_101: FixPart<'_> = serde_json::from_str(&b101_raw).unwrap();
+        let block_101: ClaudePart<'_> = serde_json::from_str(&b101_raw).unwrap();
         assert_eq!(fix_claude_status(&block_101, Some(&ok_result)), Some(false));
 
         let b1_raw = json!({
@@ -919,7 +812,7 @@ mod tests {
             "content": [{"type": "text", "text": "Exit code 1\nassertion failed"}]
         })
         .to_string();
-        let block_1: FixPart<'_> = serde_json::from_str(&b1_raw).unwrap();
+        let block_1: ClaudePart<'_> = serde_json::from_str(&b1_raw).unwrap();
         assert_eq!(fix_claude_status(&block_1, Some(&ok_result)), Some(false));
 
         let b2_raw = json!({
@@ -927,7 +820,7 @@ mod tests {
             "content": [{"type": "text", "text": "Exit code 2\nusage error"}]
         })
         .to_string();
-        let block_2: FixPart<'_> = serde_json::from_str(&b2_raw).unwrap();
+        let block_2: ClaudePart<'_> = serde_json::from_str(&b2_raw).unwrap();
         assert_eq!(fix_claude_status(&block_2, Some(&ok_result)), None);
     }
 
