@@ -5,6 +5,21 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.35.2 - 2026-12-22
+
+[Visual gains report](docs/releases/v0.35.2.html) (Wave 26, MR !696, 5 issues closed).
+
+### Performance & Architecture
+
+- **Immutable hot columnar index for warm memory recall:** Added a process-local, structure-of-arrays + CSR `Arc<MemoryHotIndex>` for plaintext memory databases (zero raw memory text held in RAM, bounded by a 32 MiB LRU, strictly bypassed for SQLCipher encrypted databases, and cleared on daemon idle). Extended `CANDIDATE_GEN_*` triggers to `memory_anchors`, `memory_handoff_context`, and `memory_origin` so generation stamps stay exact across every recall input. At 10,000 memories, warm recall improves from `5.386 ms` to `1.113 ms` p50 (`4.84×` faster; p95 `5.893 -> 1.371 ms`, `4.30×`) with `~1.12 MiB` resident overhead (#983, !696).
+- **Faster CLI reads, parallel discovery, and cheaper usage scans:** Bypassed `clap` parsing for 10 allowlisted hot window reads, hot `footnote run`, and `footnote [--db P] mcp`; parallelized folder-corpus probes (8 threads), readiness checks, and pooled code-graph searches (`lookup_summary_in`); reused buffers and generation-memoized LiteLLM pricing lookups; skipped re-hashing unchanged warm usage shards by exact `(len, mtime)` while keeping low-RAM hashing; and avoided redundant `lean_ledger` reads in `gain --attrib` (#955, !696).
+
+### Security, Reliability & Cleanup
+
+- **Fail-closed shadow activation and indexed-only verification:** Shadow embedding activation now recomputes `compute_corpus_generation` inside the write transaction and aborts on concurrent corpus drift before mutating `embeddings`, while `verify_shadow_space` restricts baseline vectors to `status = 'indexed'` chunks (#816, !696).
+- **Bounded `robots.txt` fetches and linear wildcard matching:** Capped `robots.txt` fetches and parses at 512 KiB, enforced 10,000-rule and 4,096-byte pattern caps (truncating over-long `Disallow` and dropping over-long `Allow`), and replaced exponential wildcard matching with an `O(|pattern| + |path|)` matcher (#886, !696).
+- **Hook, runner, and path extractor consolidation:** Unified hook transcript extractors, cross-platform verbatim-prefix path normalization, CLI secret rules, test-runner output capping, TTL/count directory pruning, and rewrite tables across `src/hook/` and `src/run/` (`-121` net LOC) (#942, !696).
+
 ## 0.35.1 - 2026-12-22
 
 [Visual gains report](docs/releases/v0.35.1.html) (Waves 17–25, 9 MRs, 47 issues closed).
