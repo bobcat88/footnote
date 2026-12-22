@@ -68,7 +68,9 @@ fn abandon_unfinished_at(dir: &Path, keys: &impl Keys, now: std::time::SystemTim
             "the system clock is too early to date an unfinished personal store; fix the clock and try again"
         );
     };
+    let mut empty = true;
     for e in fs::read_dir(dir)? {
+        empty = false;
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
         if !OWN.contains(&name.as_str()) {
@@ -91,6 +93,12 @@ fn abandon_unfinished_at(dir: &Path, keys: &impl Keys, now: std::time::SystemTim
             );
         }
     }
+    if empty && fs::symlink_metadata(dir)?.modified()? > recent {
+        bail!(
+            "{} is being created by another process; try again in two minutes",
+            dir.display()
+        );
+    }
     if let Ok(id) = read_exact_file::<16>(&dir.join(KEY_ID)) {
         keys.delete(&id)?;
     }
@@ -105,10 +113,20 @@ fn finish_or_undo(
     id: [u8; 16],
     steps: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let done = steps();
+    let registered = write_new(&dir.join(KEY_ID), &id);
+    let key_id_exists = registered.as_ref().is_err_and(|err| {
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists)
+        })
+    });
+    let done = registered.and_then(|()| steps());
     if done.is_err() {
         let _ = keys.delete(&id);
-        remove_partial(dir);
+        if !key_id_exists {
+            remove_partial(dir);
+        }
     }
     done
 }
@@ -145,10 +163,10 @@ fn create_new_with(dir: &Path, keys: &impl Keys) -> Result<Zeroizing<String>> {
     footnote_core::no_links(dir)?;
     abandon_unfinished(dir, keys)?;
     fs::create_dir(dir).context("create new personal store directory")?;
+    footnote_core::state::fix_private_dir(dir).inspect_err(|_| remove_partial(dir))?;
     let key = recovery::generate()?;
     let id = keys.insert(&key).inspect_err(|_| remove_partial(dir))?;
     finish_or_undo(dir, keys, id, || {
-        write_new(&dir.join(KEY_ID), &id)?;
         drop(footnote_search::store::open_encrypted(
             &dir.join(DB),
             true,
@@ -196,13 +214,11 @@ fn restore_new_with(
     footnote_core::no_links(dir)?;
     abandon_unfinished(dir, keys)?;
     fs::create_dir(dir).context("create new personal store directory")?;
+    footnote_core::state::fix_private_dir(dir).inspect_err(|_| remove_partial(dir))?;
     footnote_search::store::copy_encrypted(backup, &dir.join(DB), &key)
         .inspect_err(|_| remove_partial(dir))?;
     let id = keys.insert(&key).inspect_err(|_| remove_partial(dir))?;
-    finish_or_undo(dir, keys, id, || {
-        write_new(&dir.join(KEY_ID), &id)?;
-        write_new(&dir.join(MARKER), READY)
-    })
+    finish_or_undo(dir, keys, id, || write_new(&dir.join(MARKER), READY))
 }
 
 fn open_existing_with(dir: &Path, write: bool, keys: &impl Keys) -> Result<Connection> {
@@ -254,6 +270,79 @@ mod tests {
         fn delete(&self, id: &[u8; 16]) -> Result<()> {
             self.0.borrow_mut().remove(id);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn empty_directory_is_only_abandoned_after_the_recency_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("personal");
+        let keys = FixtureKeys::default();
+        fs::create_dir(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        assert!(abandon_unfinished_at(&dir, &keys, now).is_err());
+        assert!(dir.is_dir());
+        abandon_unfinished_at(&dir, &keys, now + std::time::Duration::from_secs(3600)).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn losing_key_id_creation_preserves_the_winning_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("personal");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(KEY_ID), [9; 16]).unwrap();
+        fs::write(dir.join(DB), b"winner").unwrap();
+        let keys = FixtureKeys::default();
+        let id = keys.insert(&[7; 32]).unwrap();
+        assert!(finish_or_undo(&dir, &keys, id, || Ok(())).is_err());
+        assert!(keys.load(&id).unwrap().is_none());
+        assert_eq!(fs::read(dir.join(KEY_ID)).unwrap(), [9; 16]);
+        assert_eq!(fs::read(dir.join(DB)).unwrap(), b"winner");
+    }
+
+    #[test]
+    fn created_and_restored_directories_are_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("icacls")
+                .arg(tmp.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let original = tmp.path().join("original");
+        let restored = tmp.path().join("restored");
+        let backup = tmp.path().join("backup.db");
+        let keys = FixtureKeys::default();
+        let token = create_new_with(&original, &keys).unwrap();
+        let key = recovery::decode(&token).unwrap();
+        footnote_search::store::copy_encrypted(&original.join(DB), &backup, &key).unwrap();
+        restore_new_with(&restored, &backup, &token, &keys).unwrap();
+        for dir in [&original, &restored] {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            #[cfg(windows)]
+            {
+                let output = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "$a = [System.IO.Directory]::GetAccessControl($env:FOOTNOTE_TEST_DIR); $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; if (!$a.AreAccessRulesProtected) { exit 1 }; foreach ($r in $a.Access) { $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; if ($r.IsInherited -or ($r.AccessControlType -eq 'Allow' -and $sid -ne $user -and $sid -ne 'S-1-5-18')) { exit 2 } }"])
+                    .env("FOOTNOTE_TEST_DIR", dir)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "ACL is not private: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         }
     }
 

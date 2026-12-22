@@ -140,8 +140,9 @@ footnote memory recurrences --project Footnote --limit 10
 ## Keeping memory tidy
 
 Every 7 days (`memory.clean_days`), the next session start reviews stale project memories with an agent you already use
-(Claude Code with Haiku; with Codex it uses local rules only). It sends project memories only, never conversations, global or
-personal memories, and changes nothing if it would retire or merge more than 15% of them.
+(Claude Code with Haiku; Codex uses the Codex CLI LLM via `codex exec` when `codex` is on `PATH`, falling back to local
+rules only when it is absent). It sends project memories only, never conversations, global or personal memories, and
+changes nothing if it would retire or merge more than 15% of them.
 
 ```bash
 footnote memory-clean --dry-run              # what it would retire, and why

@@ -2174,7 +2174,7 @@ fn mcp_recall_and_get_log_session_joined_activity_without_personal_ids() {
 fn joined_recall_by_file_path_returns_memories_code_block_and_cross_links() {
     let t = tmp();
     let state = t.path().join("state");
-    let repo = t.path().join("repo");
+    let repo = t.path().join("alpha");
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(repo.join("crates/code/src")).unwrap();
     fs::write(
@@ -2182,6 +2182,7 @@ fn joined_recall_by_file_path_returns_memories_code_block_and_cross_links() {
         "pub fn index_crate() -> i32 {\n    1\n}\n",
     )
     .unwrap();
+    common::init_git_repo(&repo);
 
     common::cli_cmd(&state)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
@@ -2325,7 +2326,7 @@ fn joined_recall_by_file_path_returns_memories_code_block_and_cross_links() {
 fn joined_recall_enforces_strict_scope_isolation_for_personal_and_other_projects() {
     let t = tmp();
     let state = t.path().join("state");
-    let repo = t.path().join("repo");
+    let repo = t.path().join("alpha");
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(repo.join("crates/code/src")).unwrap();
     fs::write(
@@ -2333,6 +2334,7 @@ fn joined_recall_enforces_strict_scope_isolation_for_personal_and_other_projects
         "pub fn scoped_fn() -> i32 {\n    7\n}\n",
     )
     .unwrap();
+    common::init_git_repo(&repo);
 
     common::cli_cmd(&state)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
@@ -3396,4 +3398,213 @@ fn mcp_wake_up_reports_truncated_flag_when_max_chars_drops_items() {
     let wake: Value = serde_json::from_str(&text(&r[0])).unwrap();
     assert_eq!(wake["kind"], "memory_pack");
     assert_eq!(wake["truncated"], true, "{wake}");
+}
+
+#[cfg(all(feature = "memory", feature = "code"))]
+#[test]
+fn code_lookups_and_joined_code_enforce_caller_project_scope_855_913() {
+    let t = tmp();
+    let state = t.path().join("state");
+    let alpha = t.path().join("alpha");
+    let beta = t.path().join("beta");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(alpha.join("src")).unwrap();
+    fs::create_dir_all(beta.join("src")).unwrap();
+    fs::write(
+        alpha.join("src/main.rs"),
+        "pub fn parse(alpha_arg: i32) -> i32 {\n    alpha_helper(alpha_arg)\n}\npub fn alpha_helper(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        beta.join("src/main.rs"),
+        "pub fn parse(beta_arg: i32) -> i32 {\n    beta_helper(beta_arg)\n}\npub fn beta_helper(x: i32) -> i32 { x + 2 }\n",
+    )
+    .unwrap();
+
+    for repo in [&alpha, &beta] {
+        common::init_git_repo(repo);
+        common::cli_cmd(&state)
+            .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+            .args(["code-index"])
+            .arg(repo)
+            .assert()
+            .success();
+    }
+
+    let db = state.join("memory.db");
+    let saved = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "text": "ALPHA_ANCHOR_MEM for src/main.rs and `parse`",
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "observed_at": "2026-12-01",
+                    "code": ["src/main.rs", "parse"]
+                },
+                {
+                    "text": "GLOBAL_ANCHOR_MEM for src/main.rs and `parse`",
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-12-02",
+                    "code": ["src/main.rs", "parse"]
+                },
+                {
+                    "text": "BETA_ANCHOR_SECRET for src/main.rs and `parse`",
+                    "kind": "fix",
+                    "scope": "beta",
+                    "observed_at": "2026-12-05",
+                    "code": ["src/main.rs", "parse"]
+                },
+                {
+                    "text": "PERSONAL_ANCHOR_SECRET for src/main.rs and `parse`",
+                    "kind": "fix",
+                    "scope": "personal",
+                    "observed_at": "2026-12-06",
+                    "code": ["src/main.rs", "parse"]
+                },
+                {
+                    "text": "BETA_TEXT_SECRET mentions `parse` without anchor",
+                    "kind": "fact",
+                    "scope": "beta",
+                    "observed_at": "2026-12-04"
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stored = serde_json::from_slice::<Value>(&saved).unwrap()["stored"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let beta_id = stored[2]["id"].as_i64().unwrap();
+    let personal_id = stored[3]["id"].as_i64().unwrap();
+
+    let alpha_root = alpha.to_str().unwrap();
+    let replies = memory_session(
+        &state,
+        &[
+            (
+                "footnote_code",
+                json!({"op": "read", "target": "parse", "root": alpha_root}),
+            ),
+            (
+                "footnote_code",
+                json!({"op": "symbol", "target": "parse", "root": alpha_root}),
+            ),
+            (
+                "footnote_code",
+                json!({"op": "impact", "target": "parse", "root": alpha_root}),
+            ),
+            (
+                "footnote_code",
+                json!({"op": "impact", "target": ["parse"], "root": alpha_root}),
+            ),
+            (
+                "footnote_recall",
+                json!({"query": "parse", "all": true, "project": "alpha", "limit": 10}),
+            ),
+            (
+                "footnote_recall",
+                json!({"query": "src/main.rs", "all": true, "project": "alpha", "limit": 10}),
+            ),
+        ],
+    );
+
+    for (idx, label) in [
+        (0, "code read"),
+        (1, "code symbol"),
+        (2, "code impact"),
+        (3, "code impact batch"),
+    ] {
+        assert_eq!(
+            replies[idx]["isError"],
+            json!(false),
+            "{label}: {}",
+            replies[idx]
+        );
+        let raw = text(&replies[idx]);
+        assert!(raw.contains("ALPHA_ANCHOR_MEM"), "{label}: {raw}");
+        assert!(raw.contains("GLOBAL_ANCHOR_MEM"), "{label}: {raw}");
+        assert!(
+            !raw.contains("BETA_ANCHOR_SECRET"),
+            "{label} leaked beta: {raw}"
+        );
+        assert!(
+            !raw.contains("BETA_TEXT_SECRET"),
+            "{label} leaked beta text: {raw}"
+        );
+        assert!(
+            !raw.contains("PERSONAL_ANCHOR_SECRET"),
+            "{label} leaked personal: {raw}"
+        );
+    }
+
+    for (idx, label) in [(4, "recall parse"), (5, "recall src/main.rs")] {
+        assert_eq!(
+            replies[idx]["isError"],
+            json!(false),
+            "{label}: {}",
+            replies[idx]
+        );
+        let raw = text(&replies[idx]);
+        assert!(
+            !raw.contains("beta_arg"),
+            "{label} leaked beta symbol: {raw}"
+        );
+        assert!(
+            !raw.contains("beta_helper"),
+            "{label} leaked beta helper: {raw}"
+        );
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let code_prod = &v["products"][2];
+        assert_eq!(code_prod["state"], "ok", "{label}: {code_prod}");
+        for res in code_prod["results"].as_array().unwrap() {
+            let link_ids = res["links"]["memory_ids"].as_array().unwrap();
+            assert!(
+                !link_ids.contains(&json!(beta_id)),
+                "{label} leaked beta id: {res}"
+            );
+            assert!(
+                !link_ids.contains(&json!(personal_id)),
+                "{label} leaked personal id: {res}"
+            );
+        }
+    }
+
+    // CLI paths (`app::code_lookup` and `app::code_impact_with_db` -> `code_impact_in`).
+    for args in [
+        vec!["code", "parse", "--root", alpha_root],
+        vec!["code-impact", "parse", "--root", alpha_root],
+    ] {
+        let out = cmd(&db)
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .args(&args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let raw = String::from_utf8(out).unwrap();
+        assert!(raw.contains("ALPHA_ANCHOR_MEM"), "{args:?}: {raw}");
+        assert!(raw.contains("GLOBAL_ANCHOR_MEM"), "{args:?}: {raw}");
+        assert!(
+            !raw.contains("BETA_ANCHOR_SECRET"),
+            "{args:?} leaked beta: {raw}"
+        );
+        assert!(
+            !raw.contains("BETA_TEXT_SECRET"),
+            "{args:?} leaked beta text: {raw}"
+        );
+        assert!(
+            !raw.contains("PERSONAL_ANCHOR_SECRET"),
+            "{args:?} leaked personal: {raw}"
+        );
+    }
 }

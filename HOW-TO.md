@@ -191,11 +191,11 @@ footnote config set routing.provider openai   # anthropic, openai, google or aut
 # routing.json: {"ladders": {"openai": ["<cheapest model>", "<next>", "<strongest model>"]}}
 ```
 
-**Memory cleaning.** Every 7 days, the next session start uses Claude Code with Haiku, when selected, to review stale project memories: finished work, decisions a later memory replaces, repeats. With Codex selected, cleaning uses only local rules. Those rules retire exact duplicates, handoffs older than `memory.handoff_ttl_hours` (48) and session notes older than `memory.session_ttl_days` (14). A model review costs about 40k input tokens on your subscription, and never sends conversations or global memories. A failed run (no tokens left, CLI missing) is retried the next day, up to 7 times. `footnote status` shows the next run and any warning.
+**Memory cleaning.** Every 7 days, the next session start uses Claude Code with Haiku, when selected, to review stale project memories: finished work, decisions a later memory replaces, repeats. With Codex selected, cleaning invokes the Codex CLI LLM via `codex exec` when `codex` is on `PATH`; only when it is absent does it fall back to local rules. Those rules retire exact duplicates, handoffs older than `memory.handoff_ttl_hours` (48) and session notes older than `memory.session_ttl_days` (14). A model review costs about 40k input tokens on your subscription, and never sends conversations or global memories. A failed run (no tokens left, CLI missing) is retried the next day, up to 7 times. `footnote status` shows the next run and any warning.
 
 ```bash
 footnote memory-clean --dry-run              # what it would retire, and why
-footnote memory-clean --agent codex       # use local rules only; keep this choice for later runs
+footnote memory-clean --agent codex          # use Codex if installed; keep this choice for later runs
 footnote memory-restore 354                  # bring one back
 footnote config set memory.clean_days 0      # turn the schedule off
 ```

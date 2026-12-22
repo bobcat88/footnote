@@ -176,7 +176,8 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
                 footnote_code::graph_read_in(c, &db, &root, target_read, opts)
             })?;
             if let Some((query, files)) = read_related_target(&v) {
-                let related = crate::find::related(&query, &files, 3);
+                let project = app::code_project(&root);
+                let related = crate::find::related(&query, &files, 3, project.as_deref());
                 if let Some(bytes) = attach_bounded_related(&mut v, related, MAX_RESPONSE) {
                     stats.returned_bytes = bytes;
                 }
@@ -273,7 +274,8 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
                     .flatten()
                     .filter_map(|s| s["path"].as_str().map(String::from))
                     .collect();
-                v["related"] = crate::find::related(name, &files, 3);
+                let project = app::code_project(&root);
+                v["related"] = crate::find::related(name, &files, 3, project.as_deref());
             }
             Ok(v)
         }
@@ -490,11 +492,20 @@ fn code_batch(
         ..footnote_code::ReadOptions::default()
     };
     if op == "impact" {
+        let project = app::code_project(root);
         let guard = footnote_code::GuardCtx::new(root);
         let impact_depth = depth.unwrap_or(3);
         return crate::code_pool::global_pool().with_conn(&db, |c| {
             collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| {
-                app::code_impact_in(c, &db, Some(&guard), item, impact_depth, limit)
+                app::code_impact_in(
+                    c,
+                    &db,
+                    Some(&guard),
+                    item,
+                    impact_depth,
+                    limit,
+                    project.as_deref(),
+                )
             })
         });
     }
@@ -1594,10 +1605,35 @@ fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) -
     }
 }
 
-#[cfg(all(feature = "code", feature = "memory"))]
+#[cfg(feature = "code")]
 fn graph_root_in(c: &Connection) -> Option<String> {
     c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))
         .ok()
+}
+
+#[cfg(all(feature = "code", feature = "memory"))]
+fn normalized_project(name: &str) -> String {
+    crate::memory::normalize_scope(name)
+}
+
+#[cfg(all(feature = "code", not(feature = "memory")))]
+fn normalized_project(name: &str) -> String {
+    let s = name.trim().to_lowercase();
+    if s == "user" { "global".into() } else { s }
+}
+
+#[cfg(all(feature = "code", feature = "memory"))]
+fn project_of_graph_root(root: &str) -> String {
+    normalized_project(&crate::hook::project_of(root))
+}
+
+#[cfg(all(feature = "code", not(feature = "memory")))]
+fn project_of_graph_root(root: &str) -> String {
+    let name = Path::new(root)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    normalized_project(&name)
 }
 
 #[cfg(feature = "code")]
@@ -1656,6 +1692,9 @@ pub(super) fn joined_code(
     limit: usize,
     project: Option<&str>,
 ) -> Result<Value> {
+    let Some(want) = project.map(normalized_project).filter(|p| !p.is_empty()) else {
+        return Ok(json!({"product": "code", "state": "empty", "results": []}));
+    };
     let mut graphs: Vec<PathBuf> = std::fs::read_dir(state.join("code"))
         .into_iter()
         .flatten()
@@ -1664,29 +1703,15 @@ pub(super) fn joined_code(
         .filter(|p| p.extension().is_some_and(|x| x == "db"))
         .collect();
     graphs.sort();
-    // One `meta.root` read per graph for this call: the sort and the loop below share it.
-    #[cfg(feature = "memory")]
-    let roots: std::collections::HashMap<PathBuf, String> = graphs
-        .iter()
-        .map(|g| {
-            let root = crate::code_pool::global_pool()
-                .with_conn(g, |c| Ok(graph_root_in(c)))
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            (g.clone(), root)
-        })
-        .collect();
-    #[cfg(feature = "memory")]
-    if let Some(proj) = project {
-        let want = crate::memory::normalize_scope(proj);
-        graphs.sort_by_key(|g| {
-            let matches = Some(&roots[g]).filter(|r| !r.is_empty()).is_some_and(|r| {
-                crate::memory::normalize_scope(&crate::hook::project_of(r)) == want
-            });
-            (!matches, g.clone())
-        });
-    }
+    // Strictly isolate joined code reads to graphs whose `meta.root` matches the caller project (#913).
+    graphs.retain(|g| {
+        crate::code_pool::global_pool()
+            .with_conn(g, |c| Ok(graph_root_in(c)))
+            .ok()
+            .flatten()
+            .filter(|r| !r.is_empty())
+            .is_some_and(|r| project_of_graph_root(&r) == want)
+    });
     if graphs.is_empty() {
         return Ok(json!({"product": "code", "state": "empty", "results": []}));
     }
@@ -1711,19 +1736,7 @@ pub(super) fn joined_code(
         if results.len() >= limit {
             break;
         }
-        #[cfg(feature = "memory")]
-        let root = roots[g].clone();
-        #[cfg(feature = "memory")]
-        let derived_scope = if project.is_none() && !root.is_empty() {
-            let p = crate::hook::project_of(&root);
-            (!p.is_empty()).then_some(p)
-        } else {
-            None
-        };
-        #[cfg(feature = "memory")]
-        let effective_scope = project.or(derived_scope.as_deref());
-        #[cfg(not(feature = "memory"))]
-        let effective_scope = project;
+        let effective_scope = Some(want.as_str());
 
         // Query file-presence, outline, map, and symbol lookup on a single pooled connection per graph.
         let block_name = block_of_path(&norm_path);
@@ -3173,5 +3186,196 @@ other
         assert_eq!(syms.len(), 1);
         assert_eq!(syms[0]["more_callers"], json!(true));
         assert_eq!(syms[0]["total_callers"], json!(3));
+    }
+
+    #[cfg(all(feature = "code", feature = "memory"))]
+    #[test]
+    fn joined_code_filters_graphs_to_caller_project_and_never_derives_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let alpha = dir.path().join("alpha");
+        let beta = dir.path().join("beta");
+        std::fs::create_dir_all(alpha.join("src")).unwrap();
+        std::fs::create_dir_all(beta.join("src")).unwrap();
+        for repo in [&alpha, &beta] {
+            let status = footnote_core::git_command(repo)
+                .unwrap()
+                .args(["init", "-q"])
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+        std::fs::write(
+            alpha.join("src/main.rs"),
+            "pub fn parse(alpha_arg: i32) { alpha_only_helper(alpha_arg); }\npub fn alpha_only_helper(_x: i32) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            beta.join("src/main.rs"),
+            "pub fn parse(beta_arg: i32) { beta_only_helper(beta_arg); }\npub fn beta_only_helper(_x: i32) {}\n",
+        )
+        .unwrap();
+
+        let alpha_db = app::code_db_in(&state, &alpha).unwrap();
+        let beta_db = app::code_db_in(&state, &beta).unwrap();
+        std::fs::create_dir_all(alpha_db.parent().unwrap()).unwrap();
+        footnote_code::index(&alpha, &alpha_db).unwrap();
+        footnote_code::index(&beta, &beta_db).unwrap();
+
+        let mem_path = state.join("memory.db");
+        let mut mem = app::open(&mem_path, true).unwrap();
+        let saved = crate::memory::remember(
+            &mut mem,
+            &json!([
+                {
+                    "text": "alpha-parse-memory on src/main.rs `parse`",
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "observed_at": "2026-12-01",
+                    "code": ["parse", "src/main.rs"]
+                },
+                {
+                    "text": "beta-parse-memory on src/main.rs `parse`",
+                    "kind": "fix",
+                    "scope": "beta",
+                    "observed_at": "2026-12-05",
+                    "code": ["parse", "src/main.rs"]
+                },
+                {
+                    "text": "global-parse-memory on src/main.rs `parse`",
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-12-02",
+                    "code": ["parse", "src/main.rs"]
+                },
+                {
+                    "text": "personal-parse-memory on src/main.rs `parse`",
+                    "kind": "fix",
+                    "scope": "personal",
+                    "observed_at": "2026-12-06",
+                    "code": ["parse", "src/main.rs"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let stored = saved["stored"].as_array().unwrap();
+        let alpha_id = stored[0]["id"].as_i64().unwrap();
+        let beta_id = stored[1]["id"].as_i64().unwrap();
+        let global_id = stored[2]["id"].as_i64().unwrap();
+        let personal_id = stored[3]["id"].as_i64().unwrap();
+
+        // 1. Caller project "alpha" gets only alpha graph symbols and alpha/global memory links.
+        let by_sym = joined_code(&state, Some(&mem), "parse", 10, Some("alpha")).unwrap();
+        let sym_raw = serde_json::to_string(&by_sym).unwrap();
+        assert_eq!(by_sym["state"], "ok", "{by_sym}");
+        assert!(sym_raw.contains("alpha_arg"), "{sym_raw}");
+        assert!(
+            !sym_raw.contains("beta_arg"),
+            "beta symbol leaked into alpha query: {sym_raw}"
+        );
+        let sym_ids: Vec<i64> = by_sym["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r["links"]["memory_ids"].as_array().into_iter().flatten())
+            .filter_map(Value::as_i64)
+            .collect();
+        assert!(sym_ids.contains(&alpha_id), "{by_sym}");
+        assert!(sym_ids.contains(&global_id), "{by_sym}");
+        assert!(!sym_ids.contains(&beta_id), "beta memory leaked: {by_sym}");
+        assert!(
+            !sym_ids.contains(&personal_id),
+            "personal memory leaked: {by_sym}"
+        );
+
+        let by_file = joined_code(&state, Some(&mem), "src/main.rs", 10, Some("alpha")).unwrap();
+        let file_raw = serde_json::to_string(&by_file).unwrap();
+        assert_eq!(by_file["state"], "ok", "{by_file}");
+        assert!(file_raw.contains("alpha_only_helper"), "{file_raw}");
+        assert!(
+            !file_raw.contains("beta_only_helper"),
+            "beta file symbols leaked into alpha query: {file_raw}"
+        );
+        let file_ids: Vec<i64> = by_file["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(by_file["blocks"].as_array().into_iter().flatten())
+            .flat_map(|r| r["links"]["memory_ids"].as_array().into_iter().flatten())
+            .filter_map(Value::as_i64)
+            .collect();
+        assert!(file_ids.contains(&alpha_id), "{by_file}");
+        assert!(file_ids.contains(&global_id), "{by_file}");
+        assert!(
+            !file_ids.contains(&beta_id),
+            "beta memory leaked: {by_file}"
+        );
+        assert!(
+            !file_ids.contains(&personal_id),
+            "personal memory leaked: {by_file}"
+        );
+
+        // 2. Missing, blank, or unmatched caller project returns empty with zero graph or memory leaks.
+        for bad_proj in [None, Some(""), Some("   "), Some("unknown")] {
+            let empty = joined_code(&state, Some(&mem), "parse", 10, bad_proj).unwrap();
+            assert_eq!(empty["state"], "empty", "project={bad_proj:?}: {empty}");
+            assert_eq!(empty["results"], json!([]), "project={bad_proj:?}: {empty}");
+            let empty_raw = serde_json::to_string(&empty).unwrap();
+            assert!(!empty_raw.contains("beta_arg"), "{empty_raw}");
+            assert!(!empty_raw.contains("alpha_arg"), "{empty_raw}");
+            assert!(!empty_raw.contains("beta-parse-memory"), "{empty_raw}");
+        }
+    }
+
+    #[cfg(all(feature = "code", not(feature = "memory")))]
+    #[test]
+    fn joined_code_filters_graphs_without_memory_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let alpha = dir.path().join("alpha");
+        let beta = dir.path().join("beta");
+        std::fs::create_dir_all(alpha.join("src")).unwrap();
+        std::fs::create_dir_all(beta.join("src")).unwrap();
+        for repo in [&alpha, &beta] {
+            let status = footnote_core::git_command(repo)
+                .unwrap()
+                .args(["init", "-q"])
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+        std::fs::write(
+            alpha.join("src/main.rs"),
+            "pub fn parse(alpha_arg: i32) { alpha_only_helper(alpha_arg); }\npub fn alpha_only_helper(_x: i32) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            beta.join("src/main.rs"),
+            "pub fn parse(beta_arg: i32) { beta_only_helper(beta_arg); }\npub fn beta_only_helper(_x: i32) {}\n",
+        )
+        .unwrap();
+
+        let alpha_db = app::code_db_in(&state, &alpha).unwrap();
+        let beta_db = app::code_db_in(&state, &beta).unwrap();
+        std::fs::create_dir_all(alpha_db.parent().unwrap()).unwrap();
+        footnote_code::index(&alpha, &alpha_db).unwrap();
+        footnote_code::index(&beta, &beta_db).unwrap();
+
+        let by_file = joined_code(&state, None, "src/main.rs", 10, Some("alpha")).unwrap();
+        let file_raw = serde_json::to_string(&by_file).unwrap();
+        assert_eq!(by_file["state"], "ok", "{by_file}");
+        assert!(file_raw.contains("alpha_only_helper"), "{file_raw}");
+        assert!(
+            !file_raw.contains("beta_only_helper"),
+            "beta file symbols leaked without memory feature: {file_raw}"
+        );
+
+        for bad_proj in [None, Some(""), Some("   "), Some("unknown")] {
+            let empty = joined_code(&state, None, "parse", 10, bad_proj).unwrap();
+            assert_eq!(empty["state"], "empty", "project={bad_proj:?}: {empty}");
+            assert_eq!(empty["results"], json!([]), "project={bad_proj:?}: {empty}");
+        }
     }
 }

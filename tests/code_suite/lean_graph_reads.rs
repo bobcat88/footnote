@@ -318,6 +318,7 @@ fn shared_fixture() -> &'static SharedFixture {
         let state = dir.path().join("state");
         fs::create_dir_all(&state).unwrap();
         build_fixture_repo(&repo);
+        crate::common::init_git_repo(&repo);
         let root_str = repo.to_string_lossy().into_owned();
         run_footnote(&state, &["code-index", &root_str]);
         let direct_db = dir.path().join("direct.db");
@@ -667,6 +668,13 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
                 "scope": "personal",
                 "observed_at": "2026-11-25",
                 "code": ["compute_fee"]
+            },
+            {
+                "text": "FOREIGN_PROJECT_READ_SECRET: beta note on compute_fee and src/billing.rs.",
+                "kind": "fix",
+                "scope": "beta",
+                "observed_at": "2026-11-26",
+                "code": ["compute_fee", "src/billing.rs"]
             }
         ]);
         let rem = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
@@ -779,6 +787,10 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
         sym_raw.len()
     );
     assert!(!sym_raw.contains("PERSONAL_READ_SECRET"), "{sym_raw}");
+    assert!(
+        !sym_raw.contains("FOREIGN_PROJECT_READ_SECRET"),
+        "{sym_raw}"
+    );
     let sym = mcp_json(&sym_res);
     assert_eq!(sym["mode"], "symbol", "{sym}");
     #[cfg(any(feature = "memory", feature = "library"))]
@@ -808,6 +820,11 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
     }
 
     // 2. Qualified symbol (`billing::validate`): resolves file `src/billing.rs` for anchored memories.
+    let qualified_raw = batch[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !qualified_raw.contains("FOREIGN_PROJECT_READ_SECRET"),
+        "{qualified_raw}"
+    );
     let qualified = mcp_json(&batch[1]["result"]);
     assert_eq!(qualified["mode"], "symbol", "{qualified}");
     #[cfg(feature = "memory")]
@@ -821,6 +838,11 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
     }
 
     // 3. Large file (`outline_first`): attaches related memories on file path and doc hits on file stem.
+    let large_raw = batch[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !large_raw.contains("FOREIGN_PROJECT_READ_SECRET"),
+        "{large_raw}"
+    );
     let large = mcp_json(&batch[2]["result"]);
     assert_eq!(large["mode"], "outline_first", "{large}");
     #[cfg(feature = "memory")]

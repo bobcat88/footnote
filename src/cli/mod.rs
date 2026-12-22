@@ -382,7 +382,7 @@ pub(crate) enum Action {
     },
     /// Update this binary to a newer release (`--check` or `--download`).
     ///
-    /// The current binary is kept beside it so `rollback` can put it back. Data in the state folder is not touched. `--check` compares this version with the latest GitLab release; `--download` fetches that release's Windows installer and checks its SHA-256 (the launcher then runs it).
+    /// The current binary is kept beside it so `rollback` can put it back. Data in the state folder is not touched. `--check` compares this version with the latest GitLab release; `--download` fetches that release's Windows installer and checks its SHA-256 (the launcher then runs it). When needed, release requests fall back to the GitHub mirror (`api.github.com` and `github.com`).
     #[command(display_order = 13)]
     Update {
         /// The new footnote binary (checked with `--version` before anything moves).

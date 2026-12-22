@@ -202,26 +202,38 @@ pub(crate) fn find_local_library(query: &str, limit: usize) -> Result<Value> {
 /// and a lookup must stay fast (no model load). A corpus whose derived lexical index is missing, behind or being built is
 /// searched with FTS5: a code answer never builds an index nor waits for another process's build (#421).
 #[cfg(feature = "code")]
-pub fn related(name: &str, files: &[String], limit: usize) -> Value {
-    footnote_search::lexical::ready_only(|| related_now(name, files, limit, true))
+pub fn related(name: &str, files: &[String], limit: usize, project: Option<&str>) -> Value {
+    footnote_search::lexical::ready_only(|| related_now(name, files, limit, true, project))
 }
 
 /// Only the `memory` half of [`related`]: no Library corpus is opened or searched.
 #[cfg(feature = "code")]
-pub fn related_memories(name: &str, files: &[String], limit: usize) -> Value {
-    let mut v = footnote_search::lexical::ready_only(|| related_now(name, files, limit, false));
+pub fn related_memories(
+    name: &str,
+    files: &[String],
+    limit: usize,
+    project: Option<&str>,
+) -> Value {
+    let mut v =
+        footnote_search::lexical::ready_only(|| related_now(name, files, limit, false, project));
     v.get_mut("memory").map_or(Value::Null, Value::take)
 }
 
 #[cfg(feature = "code")]
-pub(super) fn related_now(name: &str, files: &[String], limit: usize, with_library: bool) -> Value {
+pub(super) fn related_now(
+    name: &str,
+    files: &[String],
+    limit: usize,
+    with_library: bool,
+    project: Option<&str>,
+) -> Value {
     if limit == 0 {
         return json!({"memory": [], "library": []});
     }
     let Ok(state) = crate::state::state_dir() else {
         return json!(null);
     };
-    let _ = (name, files, limit, with_library, &state); // used only when Memory or Library is in the build
+    let _ = (name, files, limit, with_library, project, &state); // used only when Memory or Library is in the build
     #[cfg(any(feature = "memory", feature = "library"))]
     let words_in = |c: &rusqlite::Connection, is_memory: bool| -> Result<Vec<Value>> {
         // The word search splits `search_db` into "search" and "db"; keep only passages that name the symbol itself.
@@ -229,7 +241,7 @@ pub(super) fn related_now(name: &str, files: &[String], limit: usize, with_libra
             c,
             name,
             limit.saturating_mul(10).clamp(1, 20),
-            &search_filters(c, is_memory)?,
+            &search_filters(c, is_memory, Some(project.unwrap_or_default()))?,
         )?;
         Ok(hits["results"]
             .as_array()
@@ -265,7 +277,15 @@ pub(super) fn related_now(name: &str, files: &[String], limit: usize, with_libra
             .and_then(|db| crate::app::open(db, false).ok());
         let mut hits: Vec<Value> = c
             .as_ref()
-            .and_then(|c| footnote_memory::anchored(c, &anchors, limit).ok())
+            .and_then(|c| {
+                footnote_memory::anchored_in_scope(
+                    c,
+                    &anchors,
+                    Some(project.unwrap_or_default()),
+                    limit,
+                )
+                .ok()
+            })
             .unwrap_or_default()
             .into_iter()
             .map(|h| json!({"id": h["id"], "text": text(&h["text"], 300), "match": "anchor"}))
@@ -506,16 +526,20 @@ fn isolation_find_skips_handoffs() -> Result<()> {
 }
 
 #[cfg(any(feature = "memory", feature = "library"))]
-fn search_filters(c: &rusqlite::Connection, is_memory: bool) -> Result<crate::records::Filters> {
+fn search_filters(
+    c: &rusqlite::Connection,
+    is_memory: bool,
+    project: Option<&str>,
+) -> Result<crate::records::Filters> {
     #[cfg(feature = "memory")]
     if is_memory {
         return Ok(crate::records::Filters {
-            only: Some(footnote_memory::candidates(c, None, &[])?),
+            only: Some(footnote_memory::candidates(c, project, &[])?),
             ..Default::default()
         });
     }
     #[cfg(not(feature = "memory"))]
-    let _ = (c, is_memory);
+    let _ = (c, is_memory, project);
     Ok(crate::records::Filters::default())
 }
 
@@ -532,7 +556,7 @@ pub(super) fn search_db(
 ) -> Result<Vec<Value>> {
     let t_open = timing.and_then(FindTiming::start);
     let c = crate::app::open(db, false)?;
-    let filters = search_filters(&c, is_memory)?;
+    let filters = search_filters(&c, is_memory, None)?;
     let active = models_for(&c, models, is_memory);
     if let Some(t) = timing {
         FindTiming::add(&t.library_open_and_models_us, t_open);

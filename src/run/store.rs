@@ -22,10 +22,10 @@ pub fn contains_secrets(text: &str) -> bool {
             r"(?:^|[\s;|&(])(?:-u\s*|--user(?:=|\s+))['\x22]?[^:\s'\x22/\\=]{1,64}:[^\s'\x22/\\]",
             // CLI password flags (keep short flags case-sensitive so `mysql -P3306` does not false-positive,
             // and require a value attached to `mysql -p` so bare interactive `mysql -p` is not flagged).
-            r"\b(?:mysql|mysqldump|mariadb)\b[^\r\n;|&]*\s(?:-p['\x22]?[^\s;|&'\x22]+|--password(?:=|\s+)['\x22]?[^\s;|&'\x22]+)",
-            r"\bsshpass\b[^\r\n;|&]*\s-p\s*['\x22]?[^\s;|&'\x22]+",
-            r"\bredis-cli\b[^\r\n;|&]*\s(?:-a\s*|--pass(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
-            r"\bdocker\s+login\b[^\r\n;|&]*\s(?:-p\s*|--password(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
+            r"\b(?:mysql|mysqldump|mariadb)\b[^\r\n;|&]*[^\S\r\n](?:-p['\x22]?[^\s;|&'\x22]+|--password(?:=|\s+)['\x22]?[^\s;|&'\x22]+)",
+            r"\bsshpass\b[^\r\n;|&]*[^\S\r\n]-p\s*['\x22]?[^\s;|&'\x22]+",
+            r"\bredis-cli\b[^\r\n;|&]*[^\S\r\n](?:-a\s*|--pass(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
+            r"\bdocker\s+login\b[^\r\n;|&]*[^\S\r\n](?:-p\s*|--password(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
             // Query-string credentials (?key=..., &api_key=..., ?token=..., etc.).
             r"(?i)[?&](?:api[_-]?key|key|token|access[_-]?token|secret)=[A-Za-z0-9_/+.~-]{8,}",
             r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
@@ -38,6 +38,245 @@ pub fn contains_secrets(text: &str) -> bool {
         .ok()
     });
     set.as_ref().is_none_or(|set| set.is_match(text))
+}
+
+const STREAM_SECRET_COLLAPSED_CAP: usize = 512;
+
+/// Bit positions match `cli_flag_matches`: 0=mysql/mysqldump/mariadb, 1=sshpass, 2=redis-cli, 3=docker login.
+fn cli_header_flags(segment: &str) -> u8 {
+    static HEADERS: OnceLock<Option<RegexSet>> = OnceLock::new();
+    let set = HEADERS.get_or_init(|| {
+        RegexSet::new([
+            r"\b(?:mysql|mysqldump|mariadb)\b",
+            r"\bsshpass\b",
+            r"\bredis-cli\b",
+            r"\bdocker\s+login\b",
+        ])
+        .ok()
+    });
+    let Some(set) = set.as_ref() else {
+        return 0;
+    };
+    let mut flags = 0u8;
+    for idx in set.matches(segment) {
+        flags |= 1u8 << idx;
+    }
+    flags
+}
+
+fn cli_flag_matches(flags: u8, segment: &str) -> bool {
+    if flags == 0 {
+        return false;
+    }
+    static FLAGS: OnceLock<Option<RegexSet>> = OnceLock::new();
+    let set = FLAGS.get_or_init(|| {
+        RegexSet::new([
+            r"\s(?:-p['\x22]?[^\s;|&'\x22]+|--password(?:=|\s+)['\x22]?[^\s;|&'\x22]+)",
+            r"\s-p\s*['\x22]?[^\s;|&'\x22]+",
+            r"\s(?:-a\s*|--pass(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
+            r"\s(?:-p\s*|--password(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
+        ])
+        .ok()
+    });
+    let Some(set) = set.as_ref() else {
+        return true;
+    };
+    set.matches(segment)
+        .into_iter()
+        .any(|idx| (flags & (1u8 << idx)) != 0)
+}
+
+/// Bounded O(1) streaming secret scanner that collapses consecutive whitespace
+/// (preserving newlines so line-scoped CLI rules do not cross lines) and tracks
+/// active CLI command prefixes across drained segment text.
+#[derive(Default)]
+pub(super) struct SecretStreamScanner {
+    collapsed: String,
+    utf8_carry: [u8; 3],
+    utf8_carry_len: u8,
+    active_cli: u8,
+}
+
+impl SecretStreamScanner {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.collapsed.clear();
+        self.utf8_carry_len = 0;
+        self.active_cli = 0;
+    }
+
+    /// Feed `chunk` into the collapsed streaming window; returns `true` on match.
+    pub(super) fn push_and_check(&mut self, chunk: &[u8]) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut rest = chunk;
+
+        // Complete any partial UTF-8 sequence carried from the previous chunk.
+        while self.utf8_carry_len > 0 && !rest.is_empty() {
+            let carry_len = self.utf8_carry_len as usize;
+            let take = rest.len().min(4 - carry_len);
+            let mut buf = [0u8; 4];
+            buf[..carry_len].copy_from_slice(&self.utf8_carry[..carry_len]);
+            buf[carry_len..carry_len + take].copy_from_slice(&rest[..take]);
+            let total = carry_len + take;
+            match std::str::from_utf8(&buf[..total]) {
+                Ok(s) => {
+                    self.utf8_carry_len = 0;
+                    rest = &rest[take..];
+                    if self.push_str(s, &mut changed) {
+                        return true;
+                    }
+                }
+                Err(e) if e.error_len().is_none() => {
+                    let valid = e.valid_up_to();
+                    if valid > 0
+                        && let Ok(s) = std::str::from_utf8(&buf[..valid])
+                        && self.push_str(s, &mut changed)
+                    {
+                        return true;
+                    }
+                    let rem = &buf[valid..total];
+                    self.utf8_carry[..rem.len()].copy_from_slice(rem);
+                    self.utf8_carry_len = rem.len() as u8;
+                    rest = &rest[take..];
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0
+                        && let Ok(s) = std::str::from_utf8(&buf[..valid])
+                        && self.push_str(s, &mut changed)
+                    {
+                        return true;
+                    }
+                    if self.push_char('\u{FFFD}', &mut changed) {
+                        return true;
+                    }
+                    let consumed = valid + e.error_len().unwrap_or(1);
+                    if consumed >= carry_len {
+                        self.utf8_carry_len = 0;
+                        rest = &rest[consumed - carry_len..];
+                    } else {
+                        self.utf8_carry.copy_within(consumed..carry_len, 0);
+                        self.utf8_carry_len = (carry_len - consumed) as u8;
+                    }
+                }
+            }
+        }
+
+        let mut chunks = rest.utf8_chunks().peekable();
+        while let Some(utf8_chunk) = chunks.next() {
+            if !utf8_chunk.valid().is_empty() && self.push_str(utf8_chunk.valid(), &mut changed) {
+                return true;
+            }
+            let invalid = utf8_chunk.invalid();
+            if !invalid.is_empty() {
+                if chunks.peek().is_none()
+                    && invalid.len() <= 3
+                    && std::str::from_utf8(invalid)
+                        .err()
+                        .is_some_and(|e| e.error_len().is_none())
+                {
+                    self.utf8_carry[..invalid.len()].copy_from_slice(invalid);
+                    self.utf8_carry_len = invalid.len() as u8;
+                } else if self.push_char('\u{FFFD}', &mut changed) {
+                    return true;
+                }
+            }
+        }
+
+        changed && self.check_current_buffer()
+    }
+
+    fn push_str(&mut self, s: &str, changed: &mut bool) -> bool {
+        for c in s.chars() {
+            if self.push_char(c, changed) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_char(&mut self, c: char, changed: &mut bool) -> bool {
+        if c.is_whitespace() {
+            let is_nl = c == '\n' || c == '\r';
+            if is_nl {
+                if self.check_segment_cli_and_reset() {
+                    return true;
+                }
+                if self.collapsed.ends_with(' ') {
+                    self.collapsed.pop();
+                    self.collapsed.push('\n');
+                    *changed = true;
+                } else if !self.collapsed.ends_with('\n') {
+                    self.collapsed.push('\n');
+                    *changed = true;
+                }
+            } else if !self.collapsed.ends_with([' ', '\n']) {
+                self.collapsed.push(' ');
+                *changed = true;
+            }
+        } else if matches!(c, ';' | '|' | '&') {
+            if self.check_segment_cli_and_reset() {
+                return true;
+            }
+            self.collapsed.push(c);
+            *changed = true;
+        } else {
+            self.collapsed.push(c);
+            *changed = true;
+        }
+
+        if self.collapsed.len() >= STREAM_SECRET_COLLAPSED_CAP * 2 {
+            if self.check_current_buffer() {
+                return true;
+            }
+            let drop_n = self
+                .collapsed
+                .ceil_char_boundary(self.collapsed.len() - STREAM_SECRET_COLLAPSED_CAP);
+            self.record_drained_cli(drop_n);
+            self.collapsed.drain(..drop_n);
+        }
+        false
+    }
+
+    fn check_current_buffer(&self) -> bool {
+        if contains_secrets(&self.collapsed) {
+            return true;
+        }
+        // Only apply drained CLI state when no segment delimiter sits inside `self.collapsed`.
+        self.active_cli != 0
+            && !self.collapsed.contains(['\r', '\n', ';', '|', '&'])
+            && cli_flag_matches(self.active_cli, &self.collapsed)
+    }
+
+    fn check_segment_cli_and_reset(&mut self) -> bool {
+        let hit = self.active_cli != 0
+            && !self.collapsed.contains(['\r', '\n', ';', '|', '&'])
+            && cli_flag_matches(self.active_cli, &self.collapsed);
+        self.active_cli = 0;
+        hit
+    }
+
+    fn record_drained_cli(&mut self, drop_n: usize) {
+        let prefix = &self.collapsed[..drop_n];
+        let seg_start = if let Some(pos) = prefix.rfind(['\r', '\n', ';', '|', '&']) {
+            self.active_cli = 0;
+            pos + 1
+        } else {
+            0
+        };
+        let end = self.collapsed[drop_n..]
+            .find(['\r', '\n', ';', '|', '&'])
+            .map_or(self.collapsed.len(), |i| drop_n + i);
+        // Extend slightly past `drop_n` (up to the next delimiter) so a header straddling the cut isn't missed.
+        let ext = self.collapsed.ceil_char_boundary((drop_n + 16).min(end));
+        self.active_cli |= cli_header_flags(&self.collapsed[seg_start..ext]);
+    }
 }
 
 pub(super) fn outputs_dir() -> Result<PathBuf> {

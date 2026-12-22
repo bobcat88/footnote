@@ -213,7 +213,7 @@ fn build_catalogue() -> Vec<OptionSpec> {
             range: None,
             choices: None,
             gain: "The scheduled cleaning also merges near-duplicate project memories of one scope into one memory that keeps their tags and code anchors, so recall and the session-start pack stop repeating a fact; `footnote memory-restore` undoes a merge whole",
-            cost: "One more tool-free model call per run on the same agent (Claude Code with Haiku), sending only clusters of near-duplicate project memories, each in full; never global or personal memories. `footnote memory-clean --merge --dry-run` lists the proposals first",
+            cost: "One more tool-free model call per run on the same agent (Claude Code with Haiku or Codex), sending only clusters of near-duplicate project memories, each in full; never global or personal memories. `footnote memory-clean --merge --dry-run` lists the proposals first",
         },
         OptionSpec {
             key: "memory.handoff_ttl_hours",

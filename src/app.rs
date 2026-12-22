@@ -1863,6 +1863,17 @@ pub(crate) enum CodeView {
     Targeted,
 }
 
+#[cfg(all(feature = "code", feature = "memory"))]
+pub(crate) fn code_project(root: &Path) -> Option<String> {
+    let p = crate::hook::project_of(&root.to_string_lossy());
+    (!p.is_empty()).then_some(p)
+}
+
+#[cfg(all(feature = "code", not(feature = "memory")))]
+pub(crate) fn code_project(_root: &Path) -> Option<String> {
+    None
+}
+
 /// A symbol lookup, with optional source lines and related Memory and Library context.
 #[cfg(feature = "code")]
 pub(crate) fn code_lookup(root: &Path, name: &str, limit: usize, view: CodeView) -> Result<Value> {
@@ -1892,7 +1903,9 @@ pub(crate) fn code_lookup(root: &Path, name: &str, limit: usize, view: CodeView)
             .flatten()
             .filter_map(|s| s["path"].as_str().map(String::from))
             .collect();
-        v["related"] = crate::find::related(name, &files, 3);
+        let abs_root = canonical(root).unwrap_or_else(|_| root.to_path_buf());
+        let project = code_project(&abs_root);
+        v["related"] = crate::find::related(name, &files, 3, project.as_deref());
     }
     Ok(v)
 }
@@ -1912,9 +1925,11 @@ pub(crate) fn code_impact_with_db(
     depth: usize,
     limit: usize,
 ) -> Result<Value> {
+    let abs_root = canonical(root).unwrap_or_else(|_| root.to_path_buf());
+    let project = code_project(&abs_root);
     let guard = footnote_code::GuardCtx::new(root);
     crate::code_pool::global_pool().with_conn(db, |c| {
-        code_impact_in(c, db, Some(&guard), name, depth, limit)
+        code_impact_in(c, db, Some(&guard), name, depth, limit, project.as_deref())
     })
 }
 
@@ -1927,6 +1942,7 @@ pub(crate) fn code_impact_in(
     name: &str,
     depth: usize,
     limit: usize,
+    project: Option<&str>,
 ) -> Result<Value> {
     let mut v = footnote_code::impact_in(c, db, name, depth, limit)?;
     // The same per-definition summary and radius the PreToolUse hook shows before an edit (#417).
@@ -1947,7 +1963,7 @@ pub(crate) fn code_impact_in(
                 .filter_map(|f| f.as_str().map(String::from)),
         )
         .collect();
-    v["memories"] = crate::find::related_memories(name, &files, 5);
+    v["memories"] = crate::find::related_memories(name, &files, 5, project);
     Ok(v)
 }
 
