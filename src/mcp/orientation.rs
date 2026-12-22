@@ -564,8 +564,9 @@ mod tests {
         if let Some(parent) = db.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        let conn = Connection::open(db).unwrap();
-        conn.execute_batch(
+        let mut conn = Connection::open(db).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(
             "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL);
              CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL,
@@ -580,7 +581,7 @@ mod tests {
                refs INTEGER NOT NULL);",
         )
         .unwrap();
-        conn.execute(
+        tx.execute(
             "INSERT INTO meta(key, value) VALUES ('root', ?1), ('origin', 'compiler'), ('indexed_at', '2026-12-15T00:00:00Z')",
             [root.to_string_lossy().as_ref()],
         )
@@ -591,73 +592,89 @@ mod tests {
         let mut first_sym_by_block: Vec<i64> = Vec::new();
         let mut first_file_by_block: Vec<i64> = Vec::new();
 
-        for b in 0..num_blocks {
-            let block_dir = if b == 0 {
-                "src/entry".to_string()
-            } else {
-                format!("crates/mod_{b:03}")
-            };
-            for f in 0..files_per_block {
-                let path = if b == 0 && f == 0 {
-                    format!("{block_dir}/main.rs")
-                } else {
-                    format!("{block_dir}/file_{f:03}.rs")
-                };
-                conn.execute(
-                    "INSERT INTO files(id, path, sha256) VALUES (?1, ?2, 'abc')",
-                    rusqlite::params![file_id, path],
+        {
+            let mut insert_file = tx
+                .prepare_cached("INSERT INTO files(id, path, sha256) VALUES (?1, ?2, 'abc')")
+                .unwrap();
+            let mut insert_sym = tx
+                .prepare_cached(
+                    "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+                     VALUES (?1, ?2, ?3, 'function', 'pub fn x()', ?4, ?5, ?6)",
                 )
                 .unwrap();
-                if f == 0 {
-                    first_file_by_block.push(file_id);
-                }
-                for s in 0..syms_per_file {
-                    let name = if b == 0 && f == 0 && s == 0 {
-                        "main".to_string()
-                    } else {
-                        format!("sym_b{b}_f{f}_s{s}")
-                    };
-                    let scip = format!("scip {b}/{f}/{s}");
-                    let line = (s as i64) * 5 + 1;
-                    conn.execute(
-                        "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
-                         VALUES (?1, ?2, ?3, 'function', 'pub fn x()', ?4, ?5, ?6)",
-                        rusqlite::params![sym_id, scip, name, file_id, line, line + 3],
-                    )
-                    .unwrap();
-                    if f == 0 && s == 0 {
-                        first_sym_by_block.push(sym_id);
-                    }
-                    sym_id += 1;
-                }
-                file_id += 1;
-            }
-        }
+            let mut insert_ref = tx
+                .prepare_cached(
+                    "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (?1, ?2, ?3, NULL, 'compiler')",
+                )
+                .unwrap();
 
-        // Cross-block references: block b references block (b + 1), leaving block 0 with 0 incoming refs,
-        // and block 1..num_blocks referenced heavily by multiple files to create hotspots.
-        for b in 0..num_blocks.saturating_sub(1) {
-            let target_sym = first_sym_by_block[b + 1];
-            let caller_file = first_file_by_block[b];
-            conn.execute(
-                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (?1, ?2, 10, NULL, 'compiler')",
-                rusqlite::params![target_sym, caller_file],
-            )
-            .unwrap();
-        }
-        // Extra fan-in to block 1's first symbol from many files.
-        if num_blocks >= 2 {
-            let hotspot_sym = first_sym_by_block[1];
-            for fid in 1..file_id {
-                if fid != first_file_by_block[1] {
-                    conn.execute(
-                        "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (?1, ?2, 12, NULL, 'compiler')",
-                        rusqlite::params![hotspot_sym, fid],
-                    )
+            for b in 0..num_blocks {
+                let block_dir = if b == 0 {
+                    "src/entry".to_string()
+                } else {
+                    format!("crates/mod_{b:03}")
+                };
+                for f in 0..files_per_block {
+                    let path = if b == 0 && f == 0 {
+                        format!("{block_dir}/main.rs")
+                    } else {
+                        format!("{block_dir}/file_{f:03}.rs")
+                    };
+                    insert_file
+                        .execute(rusqlite::params![file_id, path])
+                        .unwrap();
+                    if f == 0 {
+                        first_file_by_block.push(file_id);
+                    }
+                    for s in 0..syms_per_file {
+                        let name = if b == 0 && f == 0 && s == 0 {
+                            "main".to_string()
+                        } else {
+                            format!("sym_b{b}_f{f}_s{s}")
+                        };
+                        let scip = format!("scip {b}/{f}/{s}");
+                        let line = (s as i64) * 5 + 1;
+                        insert_sym
+                            .execute(rusqlite::params![
+                                sym_id,
+                                scip,
+                                name,
+                                file_id,
+                                line,
+                                line + 3
+                            ])
+                            .unwrap();
+                        if f == 0 && s == 0 {
+                            first_sym_by_block.push(sym_id);
+                        }
+                        sym_id += 1;
+                    }
+                    file_id += 1;
+                }
+            }
+
+            // Cross-block references: block b references block (b + 1), leaving block 0 with 0 incoming refs,
+            // and block 1..num_blocks referenced heavily by multiple files to create hotspots.
+            for b in 0..num_blocks.saturating_sub(1) {
+                let target_sym = first_sym_by_block[b + 1];
+                let caller_file = first_file_by_block[b];
+                insert_ref
+                    .execute(rusqlite::params![target_sym, caller_file, 10i64])
                     .unwrap();
+            }
+            // Extra fan-in to block 1's first symbol from many files.
+            if num_blocks >= 2 {
+                let hotspot_sym = first_sym_by_block[1];
+                for fid in 1..file_id {
+                    if fid != first_file_by_block[1] {
+                        insert_ref
+                            .execute(rusqlite::params![hotspot_sym, fid, 12i64])
+                            .unwrap();
+                    }
                 }
             }
         }
+        tx.commit().unwrap();
     }
 
     #[test]

@@ -144,8 +144,73 @@ class RealProfileTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertIn("parity [find]: MISMATCH", buf2.getvalue())
 
-    def test_profile_cli_validation(self):
-        rc = pb.main(["--profile", "real", "--only", "code-index", "--binary", "footnote"])
+            # Opt-in --fail-on-parity exits non-zero on mismatch.
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = pb.main(["compare", str(a_path), str(b_path), "--fail-on-parity"])
+            self.assertEqual(rc3, 1)
+
+            # Opt-in --max-regression-pct exits non-zero on latency regression, zero when within threshold.
+            b_slow = {**result(0.250, 0.280), "result_keys": a_res["result_keys"]}
+            b_path.write_text(json.dumps({"meta": base_meta, "ops": {"find": b_slow}}), encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(pb.main(["compare", str(a_path), str(b_path)]), 0)
+                self.assertEqual(pb.main(["compare", str(a_path), str(b_path), "--max-regression-pct", "15"]), 1)
+                self.assertEqual(
+                    pb.main(["compare", str(a_path), str(b_path), "--max-regression-pct", "30", "--fail-on-parity"]),
+                    0,
+                )
+
+    def test_extract_memory_hook_and_mcp_result_keys(self):
+        import json
+
+        recall_json = json.dumps({
+            "kind": "memory_recall",
+            "memories": [
+                {"id": 4, "kind": "fact", "scope": "global", "text": "C:/secret/path"},
+                {"id": 9, "kind": "fix", "scope": "proj", "text": "/tmp/foo"},
+            ],
+        })
+        self.assertEqual(
+            pb.extract_memory_recall_result_keys(recall_json),
+            ["memory:fact:global:4", "memory:fix:proj:9"],
+        )
+
+        hook_json = json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": "Possibly relevant:\n- [id 4 · fact · 2026-11-01] sqlite\n- [id 9 · fix] wal",
+            }
+        })
+        self.assertEqual(
+            pb.extract_hook_prompt_result_keys(hook_json),
+            ["hook:event:UserPromptSubmit", "hook:memory:4", "hook:memory:9"],
+        )
+        self.assertEqual(pb.extract_hook_prompt_result_keys(""), [])
+
+        mcp_stats = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "footnote", "version": "0.35.0"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": json.dumps({"db": "C:/Users/x/mem.db", "sources": 12, "chunks": 12})}]}}),
+        ])
+        self.assertEqual(
+            pb.extract_mcp_result_keys(mcp_stats),
+            ["mcp:init:footnote", "mcp:stat:chunks=12", "mcp:stat:sources=12"],
+        )
+
+        mcp_recall = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "footnote"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": recall_json}]}}),
+        ])
+        self.assertEqual(
+            pb.extract_mcp_result_keys(mcp_recall),
+            ["mcp:init:footnote", "memory:fact:global:4", "memory:fix:proj:9"],
+        )
+
+    def test_real_ops_inventory_and_profile_cli_validation(self):
+        for expected in ("memory-remember", "memory-pack", "memory-anchored", "mcp-recall", "code-index"):
+            self.assertIn(expected, pb.REAL_OPS)
+        self.assertNotIn("code-index", pb.REAL_DEFAULT_OPS)
+        rc = pb.main(["--profile", "real", "--only", "not-a-valid-op", "--binary", "footnote"])
         self.assertEqual(rc, 2)
 
 

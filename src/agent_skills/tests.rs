@@ -672,7 +672,47 @@ fn a_skill_past_the_cap_fails_before_any_file_is_written() {
 fn a_skill_keeps_only_the_newest_revisions_and_never_drops_the_live_one() {
     let t = tempfile::tempdir().unwrap();
     let s = t.path();
-    for i in 0..MAX_REVISIONS + 10 {
+    let hist = history(s, "global", "busy");
+    let seeded = (MAX_REVISIONS - 2) as u64;
+    // Seed the first `MAX_REVISIONS - 2` revisions directly, then run 12 real `revise` calls
+    // across the `MAX_REVISIONS` boundary so pruning and reindexing are exercised without 48
+    // redundant reindexes.
+    for n in 1..=seeded {
+        let rev = hist.join(n.to_string());
+        let files = rev.join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(
+            files.join("SKILL.md"),
+            skill_md("busy", &format!("version {}", n - 1)),
+        )
+        .unwrap();
+        write_json(
+            &rev.join("meta.json"),
+            &json!({
+                "revision": n,
+                "at": "",
+                "reason": "edit",
+                "by": "user",
+                "status": "live",
+                "changed": ["SKILL.md"],
+            }),
+        )
+        .unwrap();
+    }
+    let live_dir = live(s, "global", "busy");
+    fs::create_dir_all(&live_dir).unwrap();
+    fs::write(
+        live_dir.join("SKILL.md"),
+        skill_md("busy", &format!("version {}", seeded - 1)),
+    )
+    .unwrap();
+    write_json(
+        &meta_path(s, "global", "busy"),
+        &json!({"name": "busy", "scope": "global", "dropped": false, "revision": seeded}),
+    )
+    .unwrap();
+
+    for i in seeded..(MAX_REVISIONS + 10) as u64 {
         revise(
             s,
             "busy",
@@ -682,7 +722,6 @@ fn a_skill_keeps_only_the_newest_revisions_and_never_drops_the_live_one() {
         )
         .unwrap();
     }
-    let hist = history(s, "global", "busy");
     let kept: Vec<u64> = fs::read_dir(&hist)
         .unwrap()
         .filter_map(|e| e.unwrap().file_name().to_string_lossy().parse().ok())

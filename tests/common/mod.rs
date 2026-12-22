@@ -14,18 +14,22 @@ const SCRUBBED_GIT_VARS: &[&str] = &[
     "GIT_PREFIX",
 ];
 
+const SCRUBBED_AGENT_HOME_VARS: &[&str] =
+    &["CLAUDE_CONFIG_DIR", "CODEX_HOME", "DSH_HOME", "GEMINI_HOME"];
+
 /// Build an isolated `assert_cmd::Command` for the `footnote` binary.
 ///
 /// Sets `FOOTNOTE_STATE_DIR` to `state`, points `FOOTNOTE_POLICY_FILE` at a
 /// non-existent sentinel inside `state` so host `/etc/footnote/policy.json` or
 /// `%ProgramData%/footnote/policy.json` cannot leak into tests, and scrubs
-/// `GIT_*` environment variables inherited from git hooks or worktree shells.
+/// `GIT_*` and agent config-home environment variables inherited from hooks,
+/// worktree shells, or the host environment.
 #[allow(dead_code)]
 pub fn cli_cmd(state: &Path) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     cmd.env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"));
-    for var in SCRUBBED_GIT_VARS {
+    for var in SCRUBBED_GIT_VARS.iter().chain(SCRUBBED_AGENT_HOME_VARS) {
         cmd.env_remove(var);
     }
     cmd
@@ -58,7 +62,7 @@ pub fn std_cmd_for(exe: &Path, state: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"));
-    for var in SCRUBBED_GIT_VARS {
+    for var in SCRUBBED_GIT_VARS.iter().chain(SCRUBBED_AGENT_HOME_VARS) {
         cmd.env_remove(var);
     }
     cmd

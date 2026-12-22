@@ -17,6 +17,15 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn seed_scope_db(path: &std::path::Path, count: usize) -> rusqlite::Connection {
     let mut conn = store::open(path, true).expect("open rw");
+    // Ensure the candidate generation table and triggers exist before bulk insert so
+    // lexical::sync indexes only this single anchor row instead of the full bulk corpus.
+    let anchor = serde_json::json!([{
+        "kind": "fact",
+        "scope": "alpha",
+        "observed_at": "2026-12-01",
+        "text": "bench anchor memory"
+    }]);
+    footnote_memory::remember(&mut conn, &anchor, &[], "cli").expect("remember anchor");
     let tx = conn.unchecked_transaction().expect("begin tx");
     {
         let mut ins_src = tx
@@ -47,14 +56,6 @@ fn seed_scope_db(path: &std::path::Path, count: usize) -> rusqlite::Connection {
         }
     }
     tx.commit().expect("commit");
-    // Ensure the candidate generation table and triggers exist so the cache is active.
-    let anchor = serde_json::json!([{
-        "kind": "fact",
-        "scope": "alpha",
-        "observed_at": "2026-12-01",
-        "text": "bench anchor memory"
-    }]);
-    footnote_memory::remember(&mut conn, &anchor, &[], "cli").expect("remember anchor");
     conn
 }
 

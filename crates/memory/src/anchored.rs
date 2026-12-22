@@ -1119,6 +1119,140 @@ mod tests {
         assert_eq!(hits[0]["match"], "error_signature");
         Ok(())
     }
+
+    #[test]
+    fn anchored_in_scope_and_under_allocation_ceilings_and_index_plans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let items: Vec<Value> = (0..12)
+            .map(|i| {
+                let path = match i % 4 {
+                    0 => "src/main.rs",
+                    1 => "src/lib.rs",
+                    2 => "src/util.rs",
+                    _ => "docs/guide.md",
+                };
+                json!({
+                    "kind": if i % 3 == 0 { "fix" } else { "fact" },
+                    "scope": if i % 5 == 0 { "global" } else { "proj" },
+                    "observed_at": format!("2026-12-{:02}", 10 + i),
+                    "text": format!("Anchored memory {i} touching `{path}`."),
+                    "code": [path],
+                    "tags": ["rust"],
+                })
+            })
+            .collect();
+        remember(&mut c, &Value::Array(items), &[], "cli")?;
+
+        // Verify EXPLAIN QUERY PLAN for single-anchor, multi-anchor, and non-root anchored_under.
+        let scope_where =
+            crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(&c)?);
+        let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>> {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let rows = stmt
+                .query_map(params, |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+
+        let assert_uses_anchor_index = |label: &str, plan: &[String]| {
+            assert!(
+                !plan.iter().any(|d| d.contains("SCAN memory_anchors")
+                    || d.contains("SCAN a ")
+                    || d.ends_with("SCAN a")),
+                "{label}: unexpected full scan of memory_anchors: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|d| d.contains("SEARCH a USING")),
+                "{label}: expected index seek on memory_anchors (`SEARCH a USING`), got: {plan:?}"
+            );
+        };
+
+        let single_sql = format!(
+            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+             FROM memory_anchors a
+             JOIN sources s ON s.id=a.source_id
+             JOIN memories m ON m.source_id=s.id
+             JOIN chunks ch ON ch.source_id=s.id
+             WHERE {scope_where} AND a.anchor = ?2
+             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+             LIMIT ?3"
+        );
+        let single_plan = explain(&single_sql, &[&Some("proj"), &"src/main.rs", &10_i64])?;
+        assert_uses_anchor_index("anchored_in_scope(single)", &single_plan);
+        assert!(
+            single_plan
+                .iter()
+                .any(|d| d.contains("memory_anchors_by_anchor")),
+            "anchored_in_scope(single) expected memory_anchors_by_anchor index, got: {single_plan:?}"
+        );
+
+        let multi_sql = format!(
+            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+             FROM memory_anchors a
+             JOIN sources s ON s.id=a.source_id
+             JOIN memories m ON m.source_id=s.id
+             JOIN chunks ch ON ch.source_id=s.id
+             WHERE {scope_where} AND a.anchor IN (SELECT value FROM json_each(?2))
+             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+             LIMIT ?3"
+        );
+        let multi_plan = explain(
+            &multi_sql,
+            &[&Some("proj"), &"[\"src/main.rs\",\"src/lib.rs\"]", &10_i64],
+        )?;
+        assert_uses_anchor_index("anchored_in_scope(multi)", &multi_plan);
+
+        let under_base = format!(
+            "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
+             JOIN chunks ch ON ch.source_id=s.id
+             WHERE {scope_where} AND (a.anchor = ?2 OR (a.anchor COLLATE NOCASE >= ?3 AND a.anchor COLLATE NOCASE < ?4))"
+        );
+        let under_count_plan = explain(
+            &format!("SELECT count(DISTINCT s.id) {under_base}"),
+            &[&Some("proj"), &"src", &"src/", &"src0"],
+        )?;
+        assert_uses_anchor_index("anchored_under(count)", &under_count_plan);
+
+        let under_rows_plan = explain(
+            &format!(
+                "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {under_base}
+                 ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?5"
+            ),
+            &[&Some("proj"), &"src", &"src/", &"src0", &10_i64],
+        )?;
+        assert_uses_anchor_index("anchored_under(rows)", &under_rows_plan);
+
+        // Warm prepared statements before counting per-call Rust heap allocations.
+        let single_arg = vec!["src/main.rs".to_string()];
+        let warm_scope = anchored_in_scope(&c, &single_arg, Some("proj"), 10)?;
+        assert_eq!(warm_scope.len(), 3);
+        let (warm_n, warm_under) = anchored_under(&c, "src", Some("proj"), 10)?;
+        assert_eq!(warm_n, 9);
+        assert_eq!(warm_under.len(), 9);
+
+        let (hits, scope_allocs) = crate::test_alloc::count_allocs(|| {
+            anchored_in_scope(&c, &single_arg, Some("proj"), 10).unwrap()
+        });
+        assert_eq!(hits.len(), 3);
+
+        let ((n, rows), under_allocs) = crate::test_alloc::count_allocs(|| {
+            anchored_under(&c, "src", Some("proj"), 10).unwrap()
+        });
+        assert_eq!(n, 9);
+        assert_eq!(rows.len(), 9);
+
+        // Calibrated on 043edd09: anchored_in_scope(single)=122, anchored_under(non-root)=162.
+        assert!(
+            scope_allocs <= 150,
+            "anchored_in_scope(single) allocs={scope_allocs} exceeded ceiling 150"
+        );
+        assert!(
+            under_allocs <= 200,
+            "anchored_under(non-root) allocs={under_allocs} exceeded ceiling 200"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

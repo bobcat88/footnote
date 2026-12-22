@@ -509,8 +509,13 @@ fn held_out_eval_is_deterministic_and_matches_benchmark_json() {
 
     let dir1 = tempfile::tempdir().unwrap();
     let dir2 = tempfile::tempdir().unwrap();
-    let run1 = run_eval(&dir1.path().join("eval1.db"), &DepthPolicyConfig::DEFAULT).unwrap();
-    let run2 = run_eval(&dir2.path().join("eval2.db"), &DepthPolicyConfig::DEFAULT).unwrap();
+    let p1 = dir1.path().join("eval1.db");
+    let p2 = dir2.path().join("eval2.db");
+    let (run1, run2) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| run_eval(&p1, &DepthPolicyConfig::DEFAULT).unwrap());
+        let h2 = s.spawn(|| run_eval(&p2, &DepthPolicyConfig::DEFAULT).unwrap());
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
 
     // Strict determinism across independent SQLite DBs on all non-timing fields.
     assert_eq!(run1.to_deterministic_json(), run2.to_deterministic_json());

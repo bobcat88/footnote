@@ -1154,4 +1154,36 @@ mod tests {
         let legacy_updated = retag(&mut c, legacy_id, &[], &["handoff".into()], false).unwrap();
         assert_eq!(legacy_updated["tags"], json!([]));
     }
+
+    #[test]
+    fn candidate_pool_warm_hit_allocation_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let items: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({
+                    "kind": "fact",
+                    "scope": if i % 2 == 0 { "proj" } else { "global" },
+                    "observed_at": format!("2026-12-{:02}", 10 + i),
+                    "text": format!("Warm candidate pool fixture memory {i} about sqlite."),
+                    "tags": ["rust", "sqlite"],
+                })
+            })
+            .collect();
+        crate::write::remember(&mut c, &Value::Array(items), &[], "cli").unwrap();
+        // Warm candidate cache, conn_state_key token, and prepared statements.
+        let warm = candidate_pool(&c, Some("proj"), &[]).unwrap();
+        assert_eq!(warm.ids.len(), 8);
+
+        let (hit, allocs) =
+            crate::test_alloc::count_allocs(|| candidate_pool(&c, Some("proj"), &[]).unwrap());
+        assert_eq!(hit.ids, warm.ids);
+        assert_eq!(hit.memories, warm.memories);
+        assert_eq!(hit.newest, warm.newest);
+        // Calibrated on 043edd09: warm candidate_pool hit = 5 allocs.
+        assert!(
+            allocs <= 10,
+            "candidate_pool warm hit allocs={allocs} exceeded ceiling 10"
+        );
+    }
 }

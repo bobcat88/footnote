@@ -18,6 +18,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -52,19 +53,75 @@ SEED_TEXTS = [
 ]
 SEED_MEMORIES = [{"kind": "fact", "scope": "user", "observed_at": "2026-11-01", "text": f"Benchmark memory {i}: {t}"} for i, t in enumerate(SEED_TEXTS)]
 ALL_OPS = ["code-index", "code-impact", "pack", "find", "library-index", "docs-add", "docs-auto", "memory-recall"]
-REAL_OPS = ["find-cold", "find", "hook-prompt", "daemon-mcp"]
+REAL_DEFAULT_OPS = [
+    "find-cold",
+    "find",
+    "hook-prompt",
+    "daemon-mcp",
+    "mcp-recall",
+    "memory-remember",
+    "memory-pack",
+    "memory-anchored",
+]
+REAL_OPS = [*REAL_DEFAULT_OPS, "code-index"]
 PROFILES = ("small", "real")
 REAL_CORPORA_COUNT = 24
 REAL_EMBEDDED_CORPORA = 4
+REMEMBER_BENCH_ITEMS = [
+    {
+        "kind": "fact",
+        "scope": "bench",
+        "observed_at": "2026-11-01",
+        "text": "Benchmark write memory: SQLite WAL keeps concurrent readers unblocked.",
+        "tags": ["sqlite", "bench"],
+    }
+]
+ANCHORED_BENCH_ITEMS = [
+    {
+        "kind": "fix",
+        "scope": "global",
+        "observed_at": "2026-11-02",
+        "text": "Keep `src/find.rs` anchored lookup on the index path without full scans.",
+        "code": ["src/find.rs"],
+        "tags": ["perf"],
+    },
+    {
+        "kind": "fact",
+        "scope": "global",
+        "observed_at": "2026-11-01",
+        "text": "Anchored benchmark fact referencing `src/find.rs`.",
+        "code": ["src/find.rs"],
+    },
+]
 HOOK_PROMPT_EVENT = {
     "hook_event_name": "UserPromptSubmit",
     "session_id": "bench-real-session",
     "prompt": "Why did we choose sqlite for lexical search?",
 }
+HOOK_ANCHORED_EVENT = {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Edit",
+    "tool_input": {
+        "file_path": "src/find.rs",
+        "old_string": "search",
+        "new_string": "search",
+    },
+}
 MCP_INIT_AND_STATS = (
     json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
     + "\n"
     + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "footnote_stats", "arguments": {}}})
+    + "\n"
+)
+MCP_INIT_AND_RECALL = (
+    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+    + "\n"
+    + json.dumps({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "footnote_recall", "arguments": {"query": RECALL_QUERY, "mode": "lexical", "limit": 5}},
+    })
     + "\n"
 )
 
@@ -262,15 +319,23 @@ def run_ops(sb: Sandbox, names: list[str], runs: int, warmup: int, log=print) ->
     for name in names:
         op = ops[name]
         samples = []
+        result_keys: list[str] | None = None
         for i in range(warmup + runs):
             state = sb.fresh_state() if op["cold"] else warm
-            dt = sb.run(state, op["args"](state))
+            if name == "memory-recall":
+                dt, stdout, _ = sb.run_capture(state, op["args"](state))
+                if i >= warmup and result_keys is None:
+                    result_keys = extract_memory_recall_result_keys(stdout)
+            else:
+                dt = sb.run(state, op["args"](state))
             if op["cold"]:
                 shutil.rmtree(state, ignore_errors=True)
             if i >= warmup:
                 samples.append(dt)
         res = summarize(samples)
         res["cold"] = op["cold"]
+        if result_keys is not None:
+            res["result_keys"] = result_keys
         # Recorded without the machine's temp path, so a result file can be committed as is.
         root = str(sb.root)
         res["command"] = ["footnote", *(a.replace(root, "<sandbox>") for a in op["args"](Path("<state>")))]
@@ -294,6 +359,118 @@ def extract_find_result_keys(stdout: str) -> list[str]:
             if ident is None:
                 ident = item.get("detail") or item.get("title") or ""
             keys.append(f"{pname}:{src}:{ident}")
+    return keys
+
+
+def extract_memory_recall_result_keys(stdout: str) -> list[str]:
+    """Deterministic, path-free result keys from `footnote memory-recall` JSON output."""
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    keys: list[str] = []
+    for item in data.get("memories", []):
+        if not isinstance(item, dict):
+            continue
+        scope = str(item.get("scope", ""))
+        kind = str(item.get("kind", ""))
+        ident = item.get("id", "")
+        keys.append(f"memory:{kind}:{scope}:{ident}")
+    return keys
+
+
+_HOOK_ID_RE = re.compile(r"\[id\s+(\d+)\b")
+
+
+def extract_hook_prompt_result_keys(stdout: str) -> list[str]:
+    """Deterministic, path-free result keys from `footnote hook` UserPromptSubmit JSON output."""
+    text = stdout.strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    keys: list[str] = []
+    hso = data.get("hookSpecificOutput")
+    if isinstance(hso, dict):
+        ev = hso.get("hookEventName")
+        if isinstance(ev, str) and ev:
+            keys.append(f"hook:event:{ev}")
+        ctx = hso.get("additionalContext")
+    else:
+        ctx = data.get("additionalContext") or data.get("systemMessage")
+    if isinstance(ctx, str) and ctx:
+        ids = _HOOK_ID_RE.findall(ctx)
+        if ids:
+            for mid in ids:
+                keys.append(f"hook:memory:{mid}")
+        else:
+            keys.append(f"hook:ctx_lines:{len(ctx.splitlines())}")
+    return keys
+
+
+_MCP_PATH_KEYS = frozenset({"db", "path", "state_dir", "root", "cwd", "version", "timestamp", "endpoint"})
+
+
+def extract_mcp_result_keys(stdout: str) -> list[str]:
+    """Deterministic, path-free result keys from newline-delimited MCP JSON-RPC responses."""
+    keys: list[str] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        if "error" in msg and "result" not in msg:
+            code = msg["error"].get("code", "") if isinstance(msg["error"], dict) else ""
+            keys.append(f"mcp:rpc_error:{code}")
+            continue
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            continue
+        srv = result.get("serverInfo")
+        if isinstance(srv, dict) and isinstance(srv.get("name"), str):
+            keys.append(f"mcp:init:{srv['name']}")
+            continue
+        if result.get("isError"):
+            keys.append("mcp:tool_error")
+            continue
+        content = result.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+                continue
+            body_text = part["text"]
+            try:
+                body = json.loads(body_text)
+            except json.JSONDecodeError:
+                keys.append(f"mcp:text_lines:{len(body_text.splitlines())}")
+                continue
+            if isinstance(body, dict) and isinstance(body.get("memories"), list):
+                keys.extend(extract_memory_recall_result_keys(body_text))
+            elif isinstance(body, dict) and isinstance(body.get("products"), list):
+                keys.extend(extract_find_result_keys(body_text))
+            elif isinstance(body, dict):
+                for k in sorted(body):
+                    if k in _MCP_PATH_KEYS:
+                        continue
+                    v = body[k]
+                    if isinstance(v, (bool, int)):
+                        keys.append(f"mcp:stat:{k}={v}")
+                    elif isinstance(v, list):
+                        keys.append(f"mcp:stat:{k}_len={len(v)}")
+                    elif isinstance(v, dict):
+                        keys.append(f"mcp:stat:{k}_keys={len(v)}")
     return keys
 
 
@@ -413,17 +590,21 @@ def run_real_ops(sb: Sandbox, names: list[str], runs: int, warmup: int, use_mode
     if "hook-prompt" in names:
         hook_payload = json.dumps({**HOOK_PROMPT_EVENT, "cwd": str(sb.corpus)})
         samples = []
+        result_keys = []
         for i in range(warmup + runs):
-            dt, _, _ = sb.run_capture(state, ["hook"], stdin=hook_payload, drop_env=("FOOTNOTE_HOOK_OFF",))
+            dt, stdout, _ = sb.run_capture(state, ["hook"], stdin=hook_payload, drop_env=("FOOTNOTE_HOOK_OFF",))
             if i >= warmup:
                 samples.append(dt)
+                if not result_keys:
+                    result_keys = extract_hook_prompt_result_keys(stdout)
         res = summarize(samples)
         res["cold"] = False
         res["command"] = ["footnote", "hook"]
+        res["result_keys"] = result_keys
         results["hook-prompt"] = res
         log(f"  hook-prompt: median {_ms(res['median'])} ms")
 
-    if "daemon-mcp" in names:
+    if "daemon-mcp" in names or "mcp-recall" in names:
         db_path = str(state / "memory.db")
         daemon_proc = subprocess.Popen(
             [sb.binary, "--db", db_path, "serve", "--mcp", "--daemon", "--no-audit"],
@@ -443,18 +624,42 @@ def run_real_ops(sb: Sandbox, names: list[str], runs: int, warmup: int, use_mode
                 if time.monotonic() > ready_by:
                     raise BenchError("daemon-mcp: the daemon published no endpoint within 60 s")
                 time.sleep(0.01)
-            samples = []
-            for i in range(warmup + runs):
-                dt, stdout, _ = sb.run_capture(state, ["--db", db_path, "mcp"], stdin=MCP_INIT_AND_STATS)
-                if "serverInfo" not in stdout:
-                    raise BenchError(f"daemon-mcp response missing serverInfo: {stdout[:200]}")
-                if i >= warmup:
-                    samples.append(dt)
-            res = summarize(samples)
-            res["cold"] = False
-            res["command"] = ["footnote", "--db", db_path.replace(root, "<sandbox>"), "mcp"]
-            results["daemon-mcp"] = res
-            log(f"  daemon-mcp: median {_ms(res['median'])} ms")
+
+            if "daemon-mcp" in names:
+                samples = []
+                result_keys = []
+                for i in range(warmup + runs):
+                    dt, stdout, _ = sb.run_capture(state, ["--db", db_path, "mcp"], stdin=MCP_INIT_AND_STATS)
+                    if "serverInfo" not in stdout:
+                        raise BenchError(f"daemon-mcp response missing serverInfo: {stdout[:200]}")
+                    if i >= warmup:
+                        samples.append(dt)
+                        if not result_keys:
+                            result_keys = extract_mcp_result_keys(stdout)
+                res = summarize(samples)
+                res["cold"] = False
+                res["command"] = ["footnote", "--db", db_path.replace(root, "<sandbox>"), "mcp"]
+                res["result_keys"] = result_keys
+                results["daemon-mcp"] = res
+                log(f"  daemon-mcp: median {_ms(res['median'])} ms")
+
+            if "mcp-recall" in names:
+                samples = []
+                result_keys = []
+                for i in range(warmup + runs):
+                    dt, stdout, _ = sb.run_capture(state, ["--db", db_path, "mcp"], stdin=MCP_INIT_AND_RECALL)
+                    if "serverInfo" not in stdout:
+                        raise BenchError(f"mcp-recall response missing serverInfo: {stdout[:200]}")
+                    if i >= warmup:
+                        samples.append(dt)
+                        if not result_keys:
+                            result_keys = extract_mcp_result_keys(stdout)
+                res = summarize(samples)
+                res["cold"] = False
+                res["command"] = ["footnote", "--db", db_path.replace(root, "<sandbox>"), "mcp", "(footnote_recall)"]
+                res["result_keys"] = result_keys
+                results["mcp-recall"] = res
+                log(f"  mcp-recall: median {_ms(res['median'])} ms")
         finally:
             daemon_proc.terminate()
             try:
@@ -462,6 +667,83 @@ def run_real_ops(sb: Sandbox, names: list[str], runs: int, warmup: int, use_mode
             except subprocess.TimeoutExpired:
                 daemon_proc.kill()
                 daemon_proc.wait(timeout=5)
+
+    if "memory-remember" in names:
+        remember_stdin = json.dumps(REMEMBER_BENCH_ITEMS)
+        samples = []
+        for i in range(warmup + runs):
+            tmp_state = sb.fresh_state()
+            try:
+                dt = sb.run(tmp_state, ["--db", str(tmp_state / "memory.db"), "remember"], stdin=remember_stdin)
+            finally:
+                shutil.rmtree(tmp_state, ignore_errors=True)
+            if i >= warmup:
+                samples.append(dt)
+        res = summarize(samples)
+        res["cold"] = True
+        res["command"] = ["footnote", "--db", "<state>/memory.db", "remember"]
+        results["memory-remember"] = res
+        log(f"  memory-remember: median {_ms(res['median'])} ms")
+
+    if "memory-pack" in names:
+        db_path = str(state / "memory.db")
+        samples = []
+        for i in range(warmup + runs):
+            dt = sb.run(state, ["--db", db_path, "memory-pack"])
+            if i >= warmup:
+                samples.append(dt)
+        res = summarize(samples)
+        res["cold"] = False
+        res["command"] = ["footnote", "--db", db_path.replace(root, "<sandbox>"), "memory-pack"]
+        results["memory-pack"] = res
+        log(f"  memory-pack: median {_ms(res['median'])} ms")
+
+    if "memory-anchored" in names:
+        anchored_state = sb.fresh_state()
+        try:
+            sb.run(
+                anchored_state,
+                ["--db", str(anchored_state / "memory.db"), "remember"],
+                stdin=json.dumps([*SEED_MEMORIES, *ANCHORED_BENCH_ITEMS]),
+            )
+            samples = []
+            for i in range(warmup + runs):
+                event = {
+                    **HOOK_ANCHORED_EVENT,
+                    "session_id": f"bench-anchored-{i}",
+                    "cwd": str(sb.corpus),
+                }
+                dt, _, _ = sb.run_capture(
+                    anchored_state,
+                    ["hook"],
+                    stdin=json.dumps(event),
+                    drop_env=("FOOTNOTE_HOOK_OFF",),
+                )
+                if i >= warmup:
+                    samples.append(dt)
+        finally:
+            shutil.rmtree(anchored_state, ignore_errors=True)
+        res = summarize(samples)
+        res["cold"] = False
+        res["command"] = ["footnote", "hook", "(PreToolUse Edit src/find.rs)"]
+        results["memory-anchored"] = res
+        log(f"  memory-anchored: median {_ms(res['median'])} ms")
+
+    if "code-index" in names:
+        samples = []
+        for i in range(warmup + runs):
+            tmp_state = sb.fresh_state()
+            try:
+                dt = sb.run(tmp_state, ["code-index", str(sb.corpus)])
+            finally:
+                shutil.rmtree(tmp_state, ignore_errors=True)
+            if i >= warmup:
+                samples.append(dt)
+        res = summarize(samples)
+        res["cold"] = True
+        res["command"] = ["footnote", "code-index", "<sandbox>/corpus"]
+        results["code-index"] = res
+        log(f"  code-index: median {_ms(res['median'])} ms")
 
     return results, real_info
 
@@ -503,7 +785,7 @@ def collect_meta(
 def cmd_run(args) -> int:
     profile = args.profile
     valid_ops = REAL_OPS if profile == "real" else ALL_OPS
-    names = list(valid_ops)
+    names = list(REAL_DEFAULT_OPS if profile == "real" else ALL_OPS)
     if args.only:
         names = [n.strip() for n in args.only.split(",") if n.strip()]
         bad = [n for n in names if n not in valid_ops]
@@ -541,7 +823,40 @@ def cmd_run(args) -> int:
     return 0
 
 
+def evaluate_compare_gates(
+    a: dict,
+    b: dict,
+    *,
+    fail_on_parity: bool = False,
+    max_regression_pct: float | None = None,
+) -> list[str]:
+    """Return gate failure descriptions for opt-in parity and regression checks."""
+    failures: list[str] = []
+    if fail_on_parity:
+        for name in a["ops"]:
+            if name in b["ops"] and "result_keys" in a["ops"][name] and "result_keys" in b["ops"][name]:
+                ka, kb = a["ops"][name]["result_keys"], b["ops"][name]["result_keys"]
+                if ka != kb:
+                    failures.append(f"parity mismatch on [{name}]: A={len(ka)} vs B={len(kb)}")
+    if max_regression_pct is not None:
+        for name in a["ops"]:
+            if name not in b["ops"]:
+                continue
+            x, y = a["ops"][name], b["ops"][name]
+            for stat in ("median", "p95"):
+                chg = pct_change(x[stat], y[stat])
+                if chg is not None and chg > max_regression_pct:
+                    failures.append(
+                        f"regression on [{name}] {stat}: {_ms(x[stat])} -> {_ms(y[stat])} ms "
+                        f"({chg:+.1f}% > +{max_regression_pct:.1f}%)"
+                    )
+    return failures
+
+
 def cmd_compare(args) -> int:
+    if args.max_regression_pct is not None and args.max_regression_pct < 0:
+        print("--max-regression-pct must be >= 0", file=sys.stderr)
+        return 2
     a = json.loads(Path(args.a).read_text(encoding="utf-8"))
     b = json.loads(Path(args.b).read_text(encoding="utf-8"))
     for tag, d in (("A", a), ("B", b)):
@@ -558,6 +873,16 @@ def cmd_compare(args) -> int:
             ka, kb = a["ops"][name]["result_keys"], b["ops"][name]["result_keys"]
             status = f"MATCH ({len(ka)} results)" if ka == kb else f"MISMATCH (A={len(ka)}, B={len(kb)})"
             print(f"parity [{name}]: {status}")
+    failures = evaluate_compare_gates(
+        a,
+        b,
+        fail_on_parity=args.fail_on_parity,
+        max_regression_pct=args.max_regression_pct,
+    )
+    if failures:
+        for msg in failures:
+            print(f"FAIL: {msg}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -568,6 +893,17 @@ def main(argv: list[str] | None = None) -> int:
                                     description="Compare two result files (negative change = faster).")
         p.add_argument("a")
         p.add_argument("b")
+        p.add_argument(
+            "--fail-on-parity",
+            action="store_true",
+            help="exit non-zero if any shared op has mismatched result_keys",
+        )
+        p.add_argument(
+            "--max-regression-pct",
+            type=float,
+            default=None,
+            help="exit non-zero if any shared op median or p95 increases by more than this percentage",
+        )
         return cmd_compare(p.parse_args(argv[1:]))
     p = argparse.ArgumentParser(
         description="Repeatable speed benchmark for Footnote hot paths. "

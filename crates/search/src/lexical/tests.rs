@@ -605,25 +605,44 @@ fn an_index_of_an_older_analyzer_is_rebuilt() {
 /// #670: alternating between databases never re-opens an index; a current one is not reloaded; the 33rd evicts the oldest.
 #[test]
 fn many_indexes_stay_open_side_by_side_up_to_the_cache_size() {
+    let t = tempfile::tempdir().unwrap();
+    let count = MAX_OPEN + 1;
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(count);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let built = std::sync::Mutex::new(Vec::with_capacity(count));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    let c = crate::store::open(&t.path().join(format!("c{i}.db")), true).unwrap();
+                    c.execute(
+                        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+                        [],
+                    )
+                    .unwrap();
+                    c.execute(
+                        "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','1','alpha beta')",
+                        [],
+                    )
+                    .unwrap();
+                    sync(&c).unwrap();
+                    built.lock().unwrap().push((i, c));
+                }
+            });
+        }
+    });
+    let mut built = built.into_inner().unwrap();
+    built.sort_by_key(|(i, _)| *i);
+    let dbs: Vec<Connection> = built.into_iter().map(|(_, c)| c).collect();
+
     let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     let _cache = exclusive_cache();
-    let t = tempfile::tempdir().unwrap();
-    let dbs: Vec<Connection> = (0..=MAX_OPEN)
-        .map(|i| {
-            let c = crate::store::open(&t.path().join(format!("c{i}.db")), true).unwrap();
-            c.execute(
-                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
-                [],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','1','alpha beta')",
-                [],
-            )
-            .unwrap();
-            c
-        })
-        .collect();
     let hits = |c: &Connection| top_hits(c, "alpha", 5).unwrap().unwrap().len();
     unload();
     let start = opened();

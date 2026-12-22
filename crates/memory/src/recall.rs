@@ -1921,6 +1921,47 @@ mod tests {
     }
 
     #[test]
+    fn partial_sort_selection_zero_allocations() {
+        let meta = MemoryMeta {
+            kind: "note".to_string(),
+            scope: "global".to_string(),
+            observed_at: "2026-12-01".to_string(),
+            session: None,
+        };
+        let mut seeds: Vec<SeedInfo> = (0..256)
+            .map(|i| SeedInfo {
+                id: i as i64,
+                score: ((i * 37) % 101) as f64 / 100.0,
+            })
+            .collect();
+        let (_, seed_allocs) =
+            crate::test_alloc::count_allocs(|| select_top_seeds(&mut seeds, ASSOC_SEEDS));
+        assert_eq!(seeds.len(), ASSOC_SEEDS);
+        assert_eq!(
+            seed_allocs, 0,
+            "select_top_seeds must be in-place (0 allocs), got {seed_allocs}"
+        );
+
+        let mut cands: Vec<ScoredRecallCandidate<'_>> = (0..256)
+            .map(|i| ScoredRecallCandidate {
+                activation: ((i * 53) % 101) as f64 / 100.0,
+                rank_idx: i,
+                id: i as i64,
+                meta: &meta,
+                show_score: false,
+                kind: RecallCandidateKind::Neighbor,
+            })
+            .collect();
+        let (_, cand_allocs) =
+            crate::test_alloc::count_allocs(|| select_top_candidates(&mut cands, 10, None));
+        assert_eq!(cands.len(), 10);
+        assert_eq!(
+            cand_allocs, 0,
+            "select_top_candidates (per_session=None, limit<len) must be in-place (0 allocs), got {cand_allocs}"
+        );
+    }
+
+    #[test]
     #[ignore = "manual release benchmark for #807"]
     fn bench_recall_partial_sort_807() {
         let meta = MemoryMeta {
