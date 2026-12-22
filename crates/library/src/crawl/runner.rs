@@ -1,12 +1,12 @@
 use super::discovery::{
-    SeedDiscovery, SeedLimits, UrlFlags, discover_seeds, robots, write_crawl_manifests,
+    Guard, SeedDiscovery, SeedLimits, UrlFlags, discover_seeds, robots, write_crawl_manifests,
 };
 use super::html::extract_page_text;
 use super::transport::{
     Fetch, FetchedPage, agent_for, call_validated, fetch, host_matches, is_loopback_host, page,
     pinned_host_for, validate_target,
 };
-use super::urls::{in_scope, next_url, normalize, page_key, page_url, redirect_scope};
+use super::urls::{in_scope, next_url, normalize, page_key, page_url, redirect_scope, same_origin};
 use super::{
     BTreeMap, Context, Duration, HashSet, MAX_CONCURRENCY, Mutex, Options, Path, QuarantinedPage,
     Result, Url, Validators, Value, VecDeque, bail, fs, json, mpsc, thread,
@@ -145,7 +145,7 @@ fn refresh_loopback_policy(
     (allow_loopback, agent)
 }
 
-/// Validate the start URL and host pinning, fetch the start page, read robots.txt and discover the seeds.
+/// Validate the start URL and host pinning, read robots.txt, fetch the start page if allowed, and discover the seeds.
 fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
     let raw_start = Url::parse(o.start).context("start URL")?;
     if !matches!(raw_start.scheme(), "http" | "https") {
@@ -170,38 +170,75 @@ fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
     }
     footnote_core::no_links(out)?;
     fs::create_dir_all(out)?;
-    let agent = agent_for(allow_loopback);
-    let mut landing = None; // the page the start URL redirected to: it may sit outside a folder that has no page of its own
-    let mut initial_page = None;
-    let start = match call_validated(
-        &agent,
-        &start,
+    let fetch_robots = |agent: &ureq::Agent, site: &Url, allow_loopback: bool| match robots(
+        agent,
+        site,
         allow_loopback,
         pinned.as_deref(),
-        None,
-        None,
     ) {
-        Ok((mut r, last)) => match page(&mut r, &last) {
-            Some(mut fetched) => {
-                fetched.last = normalize(fetched.last);
-                let last = fetched.last.clone();
-                landing = Some(last.clone());
-                initial_page = Some(fetched);
-                redirect_scope(&start, &last)
-            }
-            None => start,
-        },
-        Err(err) => {
-            handle_start_error(&start, err)?;
-            start
-        }
-    };
-    let (allow_loopback, agent) = refresh_loopback_policy(&start, allow_loopback, agent);
-    let robots = match robots(&agent, &start, allow_loopback, pinned.as_deref()) {
-        Ok(rules) => rules,
+        Ok(rules) => Ok(rules),
+        Err(why) if why.starts_with("refusing ") => bail!("{why}"),
         Err(why) => bail!(
-            "robots.txt of {start} could not be read ({why}); refusing to crawl without it, try again later"
+            "robots.txt of {site} could not be read ({why}); refusing to crawl without it, try again later"
         ),
+    };
+    let initial_start = start;
+    let mut allow_loopback = allow_loopback;
+    let mut agent = agent_for(allow_loopback);
+    let mut robots = fetch_robots(&agent, &initial_start, allow_loopback)?;
+    let mut landing = None; // the page the start URL redirected to: it may sit outside a folder that has no page of its own
+    let mut initial_page = None;
+    let start = if (Guard {
+        robots: robots.as_ref(),
+        scope: None,
+    })
+    .allows_fetch(&initial_start)
+    {
+        match call_validated(
+            &agent,
+            &initial_start,
+            allow_loopback,
+            pinned.as_deref(),
+            None,
+            None,
+        ) {
+            Ok((mut r, last)) => {
+                let norm_last = normalize(last.clone());
+                let scope = redirect_scope(&initial_start, &norm_last);
+                let cross_origin = !same_origin(&norm_last, &initial_start);
+                if cross_origin {
+                    (allow_loopback, agent) =
+                        refresh_loopback_policy(&scope, allow_loopback, agent);
+                    robots = fetch_robots(&agent, &scope, allow_loopback)?;
+                }
+                let allowed_last = (Guard {
+                    robots: robots.as_ref(),
+                    scope: None,
+                })
+                .allows_fetch(&last);
+                if allowed_last {
+                    match page(&mut r, &last) {
+                        Some(mut fetched) => {
+                            fetched.last = norm_last.clone();
+                            landing = Some(norm_last);
+                            initial_page = Some(fetched);
+                            scope
+                        }
+                        None if cross_origin => scope,
+                        None => initial_start,
+                    }
+                } else {
+                    drop(r);
+                    scope
+                }
+            }
+            Err(err) => {
+                handle_start_error(&initial_start, err)?;
+                initial_start
+            }
+        }
+    } else {
+        initial_start
     };
     // robots.txt Crawl-delay means one request at a time with that pause between them.
     let delay = robots

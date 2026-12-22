@@ -414,10 +414,14 @@ pub fn diff(state: &Path, name: &str, scope: &str) -> Result<Value> {
         .with_context(|| format!("no change to `{name}` is waiting for review"))?;
     let hist = history(state, scope, &stem);
     let new = hist.join(n.to_string()).join("files");
+    footnote_core::no_links(&new)?;
     let old = meta["pending"]["base_revision"]
         .as_u64()
         .or_else(|| meta["pending"]["diff_base"].as_u64())
         .map(|b| hist.join(b.to_string()).join("files"));
+    if let Some(ref d) = old {
+        footnote_core::no_links(d)?;
+    }
     let rev = read_json(&hist.join(n.to_string()).join("meta.json")).unwrap_or_default();
     let mut files = Vec::new();
     for rel in rev["changed"]
@@ -427,8 +431,17 @@ pub fn diff(state: &Path, name: &str, scope: &str) -> Result<Value> {
         .filter_map(Value::as_str)
     {
         let Ok(path) = inside(rel) else { continue };
-        let before = old.as_ref().and_then(|d| fs::read(d.join(&path)).ok());
-        let after = fs::read(new.join(&path)).ok();
+        let before = match old.as_ref() {
+            Some(d) => {
+                let p = d.join(&path);
+                footnote_core::no_links(&p)?;
+                fs::read(&p).ok()
+            }
+            None => None,
+        };
+        let after_path = new.join(&path);
+        footnote_core::no_links(&after_path)?;
+        let after = fs::read(&after_path).ok();
         let status = match (&before, &after) {
             (None, Some(_)) => "added",
             (Some(_), None) => "removed",

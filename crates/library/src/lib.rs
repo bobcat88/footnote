@@ -233,7 +233,14 @@ impl std::io::Write for CountingSink {
 fn hash_file_bounded(path: &Path) -> Result<(String, u64)> {
     use std::io::Read;
     no_links(path)?;
-    let file = fs::File::open(path)?;
+    let leaf_meta = fs::symlink_metadata(path)?;
+    if is_link_meta(&leaf_meta) || !leaf_meta.is_file() {
+        bail!("source must be a regular file");
+    }
+    if leaf_meta.len() > footnote_core::MAX_FILE {
+        bail!("source exceeds 16 MiB");
+    }
+    let file = footnote_core::state::open_regular_read(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         bail!("source must be a regular file");
@@ -1219,6 +1226,47 @@ mod tests {
         let (sha, len) = hash_file_bounded(&file).unwrap();
         assert_eq!(len, payload.len() as u64);
         assert_eq!(sha, hash(&payload));
+    }
+
+    #[test]
+    fn hash_file_bounded_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).unwrap();
+        let err = hash_file_bounded(&sub).unwrap_err();
+        assert!(err.to_string().contains("regular file"), "{err}");
+
+        let target = dir.path().join("target.bin");
+        fs::write(&target, b"hello").unwrap();
+        let link = dir.path().join("link.bin");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if linked {
+            let err = hash_file_bounded(&link).unwrap_err();
+            assert!(
+                err.to_string().contains("link") || err.to_string().contains("reparse"),
+                "{err}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("pipe");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let err = hash_file_bounded(&fifo).unwrap_err();
+            assert!(err.to_string().contains("regular file"), "{err}");
+        }
     }
 
     #[test]

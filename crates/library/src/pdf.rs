@@ -97,6 +97,33 @@ fn parse_u32_token(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
     seen.then_some((value, idx))
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => b.checked_sub(b'0'),
+        b'a'..=b'f' => b.checked_sub(b'a').and_then(|v| v.checked_add(10)),
+        b'A'..=b'F' => b.checked_sub(b'A').and_then(|v| v.checked_add(10)),
+        _ => None,
+    }
+}
+
+fn unescape_pdf_name(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while let Some(b) = raw.get(i).copied() {
+        if b == b'#'
+            && let Some(hi) = raw.get(i.saturating_add(1)).copied().and_then(hex_nibble)
+            && let Some(lo) = raw.get(i.saturating_add(2)).copied().and_then(hex_nibble)
+        {
+            out.push((hi << 4) | lo);
+            i = i.saturating_add(3);
+            continue;
+        }
+        out.push(b);
+        i = i.saturating_add(1);
+    }
+    out
+}
+
 fn parse_pdf_name(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     if bytes.get(start).copied() != Some(b'/') {
         return None;
@@ -113,7 +140,7 @@ fn parse_pdf_name(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     if slice.is_empty() {
         return None;
     }
-    Some((slice.to_vec(), idx))
+    Some((unescape_pdf_name(slice), idx))
 }
 
 fn parse_indirect_ref(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
@@ -185,21 +212,66 @@ fn parse_dict_name_refs(bytes: &[u8]) -> Vec<(Vec<u8>, u32)> {
     out
 }
 
+fn build_dict_match_table(bytes: &[u8], start: usize) -> HashMap<usize, usize> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut matches: HashMap<usize, usize> = HashMap::new();
+    let mut idx = start;
+    while idx < bytes.len() {
+        let pair = idx.checked_add(2).and_then(|end| bytes.get(idx..end));
+        if pair == Some(b"<<") {
+            stack.push(idx);
+            idx = idx.saturating_add(2);
+        } else if pair == Some(b">>") {
+            if let Some(open_pos) = stack.pop() {
+                matches.insert(open_pos, idx);
+            }
+            idx = idx.saturating_add(2);
+        } else {
+            idx = idx.saturating_add(1);
+        }
+    }
+    matches
+}
+
 fn parse_xobject_entries(header: &[u8]) -> (Vec<(Vec<u8>, u32)>, Vec<u32>) {
     let mut inline = Vec::new();
     let mut indirect = Vec::new();
+    let mut dict_matches: Option<HashMap<usize, usize>> = None;
     let mut idx = 0usize;
-    let key = b"/XObject";
-    while let Some(pos) = find_subslice(header, key, idx) {
-        let after_key = pos.saturating_add(key.len());
-        if !is_pdf_boundary(header, after_key) {
+    while let Some(pos) = find_subslice(header, b"/", idx) {
+        let Some((name, after_key)) = parse_pdf_name(header, pos) else {
+            idx = pos.saturating_add(1);
+            continue;
+        };
+        if name != b"XObject" {
             idx = after_key;
             continue;
         }
         let val_start = skip_pdf_ws(header, after_key);
-        if let Some((dict_slice, after_dict)) = extract_matching_dict_slice(header, val_start) {
-            inline.extend(parse_dict_name_refs(dict_slice));
-            idx = after_dict;
+        let is_dict_open = val_start
+            .checked_add(2)
+            .and_then(|end| header.get(val_start..end))
+            == Some(b"<<");
+        if is_dict_open {
+            let matched = if let Some(table) = dict_matches.as_ref() {
+                table.get(&val_start).copied().and_then(|close_pos| {
+                    let inner = header.get(val_start.saturating_add(2)..close_pos)?;
+                    Some((inner, close_pos.saturating_add(2)))
+                })
+            } else if let Some(found) = extract_matching_dict_slice(header, val_start) {
+                Some(found)
+            } else {
+                // First unclosed `<<`: precompute all remaining `<<`/`>>` matches in one
+                // linear pass so repeated unclosed `/XObject <<` cannot go quadratic (#880).
+                dict_matches = Some(build_dict_match_table(header, after_key));
+                None
+            };
+            if let Some((dict_slice, after_dict)) = matched {
+                inline.extend(parse_dict_name_refs(dict_slice));
+                idx = after_dict;
+            } else {
+                idx = val_start.saturating_add(2);
+            }
         } else if let Some((ref_obj, after_ref)) = parse_indirect_ref(header, val_start) {
             indirect.push(ref_obj);
             idx = after_ref;
@@ -210,30 +282,77 @@ fn parse_xobject_entries(header: &[u8]) -> (Vec<(Vec<u8>, u32)>, Vec<u32>) {
     (inline, indirect)
 }
 
+fn parse_resources_refs(header: &[u8]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while let Some(pos) = find_subslice(header, b"/", idx) {
+        if let Some((name, after_name)) = parse_pdf_name(header, pos) {
+            if name == b"Resources"
+                && let Some((ref_obj, after_ref)) = parse_indirect_ref(header, after_name)
+            {
+                out.push(ref_obj);
+                idx = after_ref;
+                continue;
+            }
+            idx = after_name;
+        } else {
+            idx = pos.saturating_add(1);
+        }
+    }
+    out
+}
+
+fn parse_indirect_ref_array_body(bytes: &[u8]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let start = skip_pdf_ws(bytes, 0);
+    if bytes.get(start).copied() != Some(b'[') {
+        return out;
+    }
+    let Some(close) = find_subslice(bytes, b"]", start.saturating_add(1)) else {
+        return out;
+    };
+    let mut cur = start.saturating_add(1);
+    while cur < close {
+        if let Some((obj_num, next)) = parse_indirect_ref(bytes, cur) {
+            out.push(obj_num);
+            cur = next;
+        } else {
+            cur = cur.saturating_add(1);
+        }
+    }
+    out
+}
+
 fn parse_contents_refs(header: &[u8]) -> Vec<u32> {
     let mut out = Vec::new();
     let mut idx = 0usize;
-    let key = b"/Contents";
-    while let Some(pos) = find_subslice(header, key, idx) {
-        let after_key = pos.saturating_add(key.len());
-        if !is_pdf_boundary(header, after_key) {
+    let mut no_closing_bracket = false;
+    while let Some(pos) = find_subslice(header, b"/", idx) {
+        let Some((name, after_key)) = parse_pdf_name(header, pos) else {
+            idx = pos.saturating_add(1);
+            continue;
+        };
+        if name != b"Contents" {
             idx = after_key;
             continue;
         }
         let val_start = skip_pdf_ws(header, after_key);
         if header.get(val_start).copied() == Some(b'[') {
-            if let Some(close) = find_subslice(header, b"]", val_start.saturating_add(1)) {
-                let mut cur = val_start.saturating_add(1);
-                while cur < close {
-                    if let Some((obj_num, next)) = parse_indirect_ref(header, cur) {
-                        out.push(obj_num);
-                        cur = next;
-                    } else {
-                        cur = cur.saturating_add(1);
+            if !no_closing_bracket {
+                if let Some(close) = find_subslice(header, b"]", val_start.saturating_add(1)) {
+                    let mut cur = val_start.saturating_add(1);
+                    while cur < close {
+                        if let Some((obj_num, next)) = parse_indirect_ref(header, cur) {
+                            out.push(obj_num);
+                            cur = next;
+                        } else {
+                            cur = cur.saturating_add(1);
+                        }
                     }
+                    idx = close.saturating_add(1);
+                    continue;
                 }
-                idx = close.saturating_add(1);
-                continue;
+                no_closing_bracket = true;
             }
         } else if let Some((obj_num, next)) = parse_indirect_ref(header, val_start) {
             out.push(obj_num);
@@ -341,18 +460,21 @@ fn scan_indirect_objects(bytes: &[u8]) -> Vec<(u32, &[u8])> {
             idx = after_kw;
             continue;
         }
-        let search_start = if let Some((_, s_start)) = find_stream_keyword(bytes, after_kw)
-            && let Some(next_endobj) = find_subslice(bytes, b"endobj", after_kw)
-            && s_start < next_endobj
-        {
-            find_subslice(bytes, b"endstream", s_start)
-                .map(|p| p.saturating_add(9))
-                .unwrap_or(after_kw)
-        } else {
-            after_kw
-        };
-        let Some(end_obj) = find_subslice(bytes, b"endobj", search_start) else {
+        let Some(next_endobj) = find_subslice(bytes, b"endobj", after_kw) else {
             break;
+        };
+        let end_obj = if let Some(prefix) = bytes.get(..next_endobj)
+            && let Some((_, s_start)) = find_stream_keyword(prefix, after_kw)
+            && let Some(endstream_pos) = find_subslice(bytes, b"endstream", s_start)
+        {
+            let Some(after_stream_endobj) =
+                find_subslice(bytes, b"endobj", endstream_pos.saturating_add(9))
+            else {
+                break;
+            };
+            after_stream_endobj
+        } else {
+            next_endobj
         };
         if let Some(body) = bytes.get(after_kw..end_obj) {
             out.push((obj_num, body));
@@ -385,18 +507,293 @@ fn count_do_invocations(stream_bytes: &[u8]) -> HashMap<Vec<u8>, usize> {
     counts
 }
 
-fn decode_stream_for_precheck(header: &[u8], payload: &[u8]) -> Vec<u8> {
-    if find_subslice(header, b"/FlateDecode", 0).is_some() {
-        let mut inflated = Vec::new();
-        if flate2::read::ZlibDecoder::new(payload)
-            .take(MAX_PRECHECK_INFLATE_BYTES)
-            .read_to_end(&mut inflated)
-            .is_ok()
-        {
-            return inflated;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamFilter {
+    None,
+    FlateDecode,
+}
+
+fn skip_pdf_literal_string(bytes: &[u8], start: usize) -> usize {
+    if bytes.get(start).copied() != Some(b'(') {
+        return start;
+    }
+    let mut idx = start.saturating_add(1);
+    let mut depth: usize = 1;
+    while let Some(b) = bytes.get(idx).copied() {
+        match b {
+            b'\\' => {
+                idx = idx.saturating_add(2);
+            }
+            b'(' => {
+                depth = depth.saturating_add(1);
+                idx = idx.saturating_add(1);
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                idx = idx.saturating_add(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {
+                idx = idx.saturating_add(1);
+            }
         }
     }
-    payload.to_vec()
+    idx
+}
+
+fn skip_pdf_comment(bytes: &[u8], start: usize) -> usize {
+    if bytes.get(start).copied() != Some(b'%') {
+        return start;
+    }
+    let mut idx = start.saturating_add(1);
+    while let Some(b) = bytes.get(idx).copied() {
+        idx = idx.saturating_add(1);
+        if b == b'\n' || b == b'\r' {
+            break;
+        }
+    }
+    idx
+}
+
+fn parse_filter_value(header: &[u8], start: usize) -> Result<(StreamFilter, usize)> {
+    let val_start = skip_pdf_ws(header, start);
+    match header.get(val_start).copied() {
+        Some(b'/') => {
+            let Some((name, after_name)) = parse_pdf_name(header, val_start) else {
+                bail!("malformed PDF /Filter name");
+            };
+            if name == b"FlateDecode" {
+                Ok((StreamFilter::FlateDecode, after_name))
+            } else {
+                bail!(
+                    "unsupported PDF stream filter /{}",
+                    String::from_utf8_lossy(&name)
+                );
+            }
+        }
+        Some(b'[') => {
+            let mut cur = val_start.saturating_add(1);
+            let mut filters: Vec<Vec<u8>> = Vec::new();
+            loop {
+                cur = skip_pdf_ws(header, cur);
+                match header.get(cur).copied() {
+                    Some(b']') => {
+                        cur = cur.saturating_add(1);
+                        break;
+                    }
+                    Some(b'/') => {
+                        let Some((name, next)) = parse_pdf_name(header, cur) else {
+                            bail!("malformed PDF /Filter array entry");
+                        };
+                        filters.push(name);
+                        cur = next;
+                    }
+                    _ => {
+                        bail!("malformed or unsupported PDF /Filter array");
+                    }
+                }
+            }
+            match filters.as_slice() {
+                [] => Ok((StreamFilter::None, cur)),
+                [only] if only.as_slice() == b"FlateDecode" => Ok((StreamFilter::FlateDecode, cur)),
+                [only] => bail!(
+                    "unsupported PDF stream filter /{}",
+                    String::from_utf8_lossy(only)
+                ),
+                _ => bail!(
+                    "chained PDF stream filters ({} filters) are not supported in precheck",
+                    filters.len()
+                ),
+            }
+        }
+        _ => bail!("unsupported or indirect PDF /Filter value"),
+    }
+}
+
+fn parse_stream_filter(header: &[u8]) -> Result<StreamFilter> {
+    let mut idx = skip_pdf_ws(header, 0);
+    if idx.checked_add(2).and_then(|end| header.get(idx..end)) == Some(b"<<") {
+        idx = idx.saturating_add(2);
+    }
+    let mut depth: usize = 0;
+    let mut found: Option<StreamFilter> = None;
+    while idx < header.len() {
+        match header.get(idx).copied() {
+            Some(b'%') => {
+                idx = skip_pdf_comment(header, idx);
+                continue;
+            }
+            Some(b'(') => {
+                idx = skip_pdf_literal_string(header, idx);
+                continue;
+            }
+            _ => {}
+        }
+        let pair = idx.checked_add(2).and_then(|end| header.get(idx..end));
+        if pair == Some(b"<<") {
+            depth = depth.saturating_add(1);
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        if pair == Some(b">>") {
+            depth = depth.saturating_sub(1);
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        if depth == 0
+            && header.get(idx).copied() == Some(b'/')
+            && let Some((name, after_name)) = parse_pdf_name(header, idx)
+        {
+            if name == b"Filter" {
+                if found.is_some() {
+                    bail!("duplicate PDF /Filter entry in stream header");
+                }
+                let (filter, after_val) = parse_filter_value(header, after_name)?;
+                found = Some(filter);
+                idx = after_val;
+                continue;
+            }
+            idx = after_name;
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(found.unwrap_or(StreamFilter::None))
+}
+
+fn stream_xobject_subtype(header: &[u8]) -> (bool, bool) {
+    let mut idx = skip_pdf_ws(header, 0);
+    if idx.checked_add(2).and_then(|end| header.get(idx..end)) == Some(b"<<") {
+        idx = idx.saturating_add(2);
+    }
+    let mut depth: usize = 0;
+    let mut is_form = false;
+    let mut is_image = false;
+    while idx < header.len() {
+        match header.get(idx).copied() {
+            Some(b'%') => {
+                idx = skip_pdf_comment(header, idx);
+                continue;
+            }
+            Some(b'(') => {
+                idx = skip_pdf_literal_string(header, idx);
+                continue;
+            }
+            _ => {}
+        }
+        let pair = idx.checked_add(2).and_then(|end| header.get(idx..end));
+        if pair == Some(b"<<") {
+            depth = depth.saturating_add(1);
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        if pair == Some(b">>") {
+            depth = depth.saturating_sub(1);
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        if depth == 0
+            && header.get(idx).copied() == Some(b'/')
+            && let Some((name, after_name)) = parse_pdf_name(header, idx)
+        {
+            if name == b"Subtype" {
+                let val_start = skip_pdf_ws(header, after_name);
+                if let Some((subtype, after_sub)) = parse_pdf_name(header, val_start) {
+                    if subtype == b"Form" {
+                        is_form = true;
+                    } else if subtype == b"Image" {
+                        is_image = true;
+                    }
+                    idx = after_sub;
+                    continue;
+                }
+            }
+            idx = after_name;
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    (is_form, is_image)
+}
+
+fn decode_stream_for_precheck(header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+    match parse_stream_filter(header)? {
+        StreamFilter::None => Ok(payload.to_vec()),
+        StreamFilter::FlateDecode => {
+            let mut inflated = Vec::new();
+            flate2::read::ZlibDecoder::new(payload)
+                .take(MAX_PRECHECK_INFLATE_BYTES)
+                .read_to_end(&mut inflated)
+                .context("decompressing PDF FlateDecode stream during precheck")?;
+            if u64::try_from(inflated.len()).unwrap_or(u64::MAX) >= MAX_PRECHECK_INFLATE_BYTES {
+                bail!(
+                    "PDF stream reached precheck inflation limit ({MAX_PRECHECK_INFLATE_BYTES} bytes)"
+                );
+            }
+            Ok(inflated)
+        }
+    }
+}
+
+fn add_weighted_edge(
+    weighted: &mut HashMap<u32, HashMap<u32, usize>>,
+    from: u32,
+    to: u32,
+    count: usize,
+) {
+    let entry = weighted.entry(from).or_default().entry(to).or_insert(0);
+    *entry = entry.saturating_add(count);
+}
+
+/// Resolve a `/XObject` name for `start` by checking `start`'s own `/XObject` map (when
+/// `include_self` is true) and otherwise walking inherited parent `/Resources` along `/XObject`
+/// edges (BFS with cycle protection and a bounded step budget so malformed graphs fail closed).
+fn resolve_xobject_name_inherited(
+    start: u32,
+    name: &[u8],
+    include_self: bool,
+    obj_xobjects: &HashMap<u32, HashMap<Vec<u8>, u32>>,
+    xobject_parents: &HashMap<u32, Vec<u32>>,
+    remaining_steps: &mut usize,
+) -> Result<Vec<u32>> {
+    if include_self && let Some(&target) = obj_xobjects.get(&start).and_then(|m| m.get(name)) {
+        return Ok(vec![target]);
+    }
+    let mut resolved = Vec::new();
+    let mut visited: HashSet<u32> = HashSet::new();
+    visited.insert(start);
+    let mut queue = std::collections::VecDeque::new();
+    if let Some(parents) = xobject_parents.get(&start) {
+        for &p in parents {
+            if visited.insert(p) {
+                queue.push_back(p);
+            }
+        }
+    }
+    while let Some(anc) = queue.pop_front() {
+        let Some(next_budget) = remaining_steps.checked_sub(1) else {
+            bail!(
+                "PDF Form XObject resource inheritance exceeds visit budget ({MAX_PAGE_OBJECT_VISITS})"
+            );
+        };
+        *remaining_steps = next_budget;
+        if let Some(&target) = obj_xobjects.get(&anc).and_then(|m| m.get(name)) {
+            if !resolved.contains(&target) {
+                resolved.push(target);
+            }
+            continue;
+        }
+        if let Some(parents) = xobject_parents.get(&anc) {
+            for &p in parents {
+                if visited.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 /// Reject PDFs whose Form XObject reference graph contains a cycle or expands past
@@ -406,8 +803,11 @@ fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<()> {
     let objects = scan_indirect_objects(bytes);
     let mut obj_xobjects: HashMap<u32, HashMap<Vec<u8>, u32>> = HashMap::new();
     let mut dict_maps: HashMap<u32, HashMap<Vec<u8>, u32>> = HashMap::new();
+    let mut array_refs: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut indirect_xobj_refs: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut indirect_res_refs: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut content_owners: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut streams: Vec<(u32, &[u8], &[u8])> = Vec::new();
     let mut do_calls: HashMap<u32, HashMap<Vec<u8>, usize>> = HashMap::new();
 
     for (obj_num, body) in objects {
@@ -428,6 +828,13 @@ fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<()> {
                 .or_default()
                 .extend(indirect);
         }
+        let res_refs = parse_resources_refs(header);
+        if !res_refs.is_empty() {
+            indirect_res_refs
+                .entry(obj_num)
+                .or_default()
+                .extend(res_refs);
+        }
         for content_obj in parse_contents_refs(header) {
             content_owners.entry(content_obj).or_default().push(obj_num);
         }
@@ -439,14 +846,32 @@ fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<()> {
                     map.insert(name, target);
                 }
             }
-        }
-        if let Some(payload) = stream_payload {
-            let decoded = decode_stream_for_precheck(header, payload);
-            let calls = count_do_invocations(&decoded);
-            if !calls.is_empty() {
-                do_calls.insert(obj_num, calls);
+            let arr = parse_indirect_ref_array_body(header);
+            if !arr.is_empty() {
+                array_refs.insert(obj_num, arr);
             }
         }
+        if let Some(payload) = stream_payload {
+            streams.push((obj_num, header, payload));
+        }
+    }
+
+    // Expand indirect `/Contents N 0 R` where N is an array of content stream references.
+    let indirect_content_expansions: Vec<(u32, Vec<u32>)> = content_owners
+        .iter()
+        .filter_map(|(&content_obj, owners)| {
+            array_refs
+                .get(&content_obj)
+                .map(|targets| (owners.clone(), targets.clone()))
+        })
+        .flat_map(|(owners, targets)| {
+            targets
+                .into_iter()
+                .map(move |target| (target, owners.clone()))
+        })
+        .collect();
+    for (target, owners) in indirect_content_expansions {
+        content_owners.entry(target).or_default().extend(owners);
     }
 
     for (obj_num, refs) in indirect_xobj_refs {
@@ -460,30 +885,84 @@ fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<()> {
         }
     }
 
+    for (obj_num, res_refs) in indirect_res_refs {
+        for res_obj in res_refs {
+            if let Some(entries) = obj_xobjects.get(&res_obj).cloned() {
+                let map = obj_xobjects.entry(obj_num).or_default();
+                for (name, target) in entries {
+                    map.entry(name).or_insert(target);
+                }
+            }
+        }
+    }
+
+    let mut xobject_targets: HashSet<u32> = HashSet::new();
+    let mut xobject_parents: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut defined_xobject_names: HashSet<Vec<u8>> = HashSet::new();
+    for (&parent, map) in &obj_xobjects {
+        for (name, &child) in map {
+            defined_xobject_names.insert(name.clone());
+            xobject_targets.insert(child);
+            if child != parent {
+                let parents = xobject_parents.entry(child).or_default();
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+        }
+    }
+
+    for (obj_num, header, payload) in streams {
+        let is_content = content_owners.contains_key(&obj_num);
+        let (is_form, is_image) = stream_xobject_subtype(header);
+        let is_xobject_target = xobject_targets.contains(&obj_num);
+        if !(is_content || is_form || (is_xobject_target && !is_image)) {
+            continue;
+        }
+        let decoded = decode_stream_for_precheck(header, payload)?;
+        let calls = count_do_invocations(&decoded);
+        if !calls.is_empty() {
+            do_calls.insert(obj_num, calls);
+        }
+    }
+
     let mut weighted: HashMap<u32, HashMap<u32, usize>> = HashMap::new();
-    for (obj_num, calls) in &do_calls {
-        let local_map = obj_xobjects.get(obj_num);
-        let owners = content_owners.get(obj_num);
+    let mut remaining_inherit_steps: usize = 1_000_000;
+    for (&obj_num, calls) in &do_calls {
+        let local_map = obj_xobjects.get(&obj_num);
+        let owners = content_owners.get(&obj_num);
         for (name, &count) in calls {
+            if !defined_xobject_names.contains(name) {
+                continue;
+            }
             if let Some(target) = local_map.and_then(|m| m.get(name)).copied() {
-                let entry = weighted
-                    .entry(*obj_num)
-                    .or_default()
-                    .entry(target)
-                    .or_insert(0);
-                *entry = entry.saturating_add(count);
-            } else if let Some(owner_list) = owners {
+                add_weighted_edge(&mut weighted, obj_num, target, count);
+                continue;
+            }
+            if let Some(owner_list) = owners {
                 for &owner in owner_list {
-                    if let Some(target) =
-                        obj_xobjects.get(&owner).and_then(|m| m.get(name)).copied()
-                    {
-                        let entry = weighted
-                            .entry(owner)
-                            .or_default()
-                            .entry(target)
-                            .or_insert(0);
-                        *entry = entry.saturating_add(count);
+                    for target in resolve_xobject_name_inherited(
+                        owner,
+                        name,
+                        true,
+                        &obj_xobjects,
+                        &xobject_parents,
+                        &mut remaining_inherit_steps,
+                    )? {
+                        add_weighted_edge(&mut weighted, owner, target, count);
                     }
+                }
+            }
+            if xobject_parents.contains_key(&obj_num) {
+                for target in resolve_xobject_name_inherited(
+                    obj_num,
+                    name,
+                    false,
+                    &obj_xobjects,
+                    &xobject_parents,
+                    &mut remaining_inherit_steps,
+                )? {
+                    add_weighted_edge(&mut weighted, obj_num, target, count);
                 }
             }
         }
@@ -1006,16 +1485,32 @@ impl PageObjectStats {
     }
 }
 
-/// Scan the page objects, stopping as soon as the OCR decision is settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisitOutcome {
+    Continue,
+    NeedsOcr,
+    BudgetExceeded,
+}
+
+impl VisitOutcome {
+    #[must_use]
+    fn escalates_to_ocr(self) -> bool {
+        matches!(self, Self::NeedsOcr | Self::BudgetExceeded)
+    }
+}
+
+/// Scan the page objects, stopping as soon as the OCR decision is settled or a
+/// visit/depth cap is reached (#879).
 ///
 /// The flags and the ratio only ever grow and `ocr_decision` is monotone in
 /// them, so the first time it turns `true` the final answer is `true` too.
-/// A page that does not need OCR is always scanned in full.
+/// Exhausting `MAX_PAGE_OBJECT_VISITS` or `MAX_FORM_DEPTH` halts FFI traversal
+/// immediately and escalates to OCR so uninspected objects are never silently skipped.
 fn inspect_page_objects(
     page: &PdfPage<'_>,
     page_area: f64,
     trimmed_chars: usize,
-) -> Result<PageObjectStats> {
+) -> Result<VisitOutcome> {
     let mut stats = PageObjectStats::default();
     let mut remaining_visits = MAX_PAGE_OBJECT_VISITS;
     let objects = page.objects();
@@ -1029,8 +1524,7 @@ fn inspect_page_objects(
             &mut remaining_visits,
             &mut stats,
         )
-    })?;
-    Ok(stats)
+    })
 }
 
 fn consume_page_object_visit(remaining_visits: &mut usize) -> bool {
@@ -1041,19 +1535,29 @@ fn consume_page_object_visit(remaining_visits: &mut usize) -> bool {
     true
 }
 
-fn visit_objects<T>(
-    objects: impl Iterator<Item = std::result::Result<T, PdfiumError>>,
-    mut visit: impl FnMut(&T) -> Result<bool>,
-) -> Result<bool> {
-    for obj in objects {
-        if visit(&obj.context("loading PDF page object")?)? {
-            return Ok(true);
-        }
+fn check_form_depth_budget(depth: usize) -> VisitOutcome {
+    if depth >= MAX_FORM_DEPTH {
+        VisitOutcome::BudgetExceeded
+    } else {
+        VisitOutcome::Continue
     }
-    Ok(false)
 }
 
-/// Returns `true` when the scan can stop because the page needs OCR.
+fn visit_objects<T>(
+    objects: impl Iterator<Item = std::result::Result<T, PdfiumError>>,
+    mut visit: impl FnMut(&T) -> Result<VisitOutcome>,
+) -> Result<VisitOutcome> {
+    for obj in objects {
+        let outcome = visit(&obj.context("loading PDF page object")?)?;
+        if outcome != VisitOutcome::Continue {
+            return Ok(outcome);
+        }
+    }
+    Ok(VisitOutcome::Continue)
+}
+
+/// Returns `VisitOutcome::NeedsOcr` once the page is settled as needing OCR, or
+/// `VisitOutcome::BudgetExceeded` when the visit or Form XObject depth cap is hit.
 fn visit_object(
     obj: &PdfPageObject<'_>,
     area_scale: f64,
@@ -1062,16 +1566,16 @@ fn visit_object(
     trimmed_chars: usize,
     remaining_visits: &mut usize,
     stats: &mut PageObjectStats,
-) -> Result<bool> {
+) -> Result<VisitOutcome> {
     if !consume_page_object_visit(remaining_visits) {
-        return Ok(false);
+        return Ok(VisitOutcome::BudgetExceeded);
     }
     match obj {
         PdfPageObject::Image(img) => {
             stats.has_images = true;
             stats.has_non_text_objects = true;
             if stats.needs_ocr(trimmed_chars) {
-                return Ok(true);
+                return Ok(VisitOutcome::NeedsOcr);
             }
             let bounds = img.bounds().context("reading PDF image bounds")?;
             let w = f64::from(bounds.width().value).abs();
@@ -1081,11 +1585,18 @@ fn visit_object(
                 bail!("invalid PDF image area");
             }
             stats.max_image_area_ratio = stats.max_image_area_ratio.max(ratio);
-            Ok(stats.needs_ocr(trimmed_chars))
+            Ok(if stats.needs_ocr(trimmed_chars) {
+                VisitOutcome::NeedsOcr
+            } else {
+                VisitOutcome::Continue
+            })
         }
         PdfPageObject::XObjectForm(form) => {
-            if depth >= MAX_FORM_DEPTH {
-                return Ok(false);
+            if check_form_depth_budget(depth) == VisitOutcome::BudgetExceeded {
+                return Ok(VisitOutcome::BudgetExceeded);
+            }
+            if *remaining_visits == 0 && !form.as_range().is_empty() {
+                return Ok(VisitOutcome::BudgetExceeded);
             }
             let child_scale = form
                 .matrix()
@@ -1113,10 +1624,14 @@ fn visit_object(
                 )
             })
         }
-        PdfPageObject::Text(_) => Ok(false),
+        PdfPageObject::Text(_) => Ok(VisitOutcome::Continue),
         _ => {
             stats.has_non_text_objects = true;
-            Ok(stats.needs_ocr(trimmed_chars))
+            Ok(if stats.needs_ocr(trimmed_chars) {
+                VisitOutcome::NeedsOcr
+            } else {
+                VisitOutcome::Continue
+            })
         }
     }
 }
@@ -1223,8 +1738,8 @@ fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
         let text = extract_page_text(&page, MAX_CHARS.saturating_sub(total_chars))?;
         let page_area = checked_page_area(page.width().value, page.height().value)?;
         let trimmed_chars = text.trim().chars().count();
-        let stats = inspect_page_objects(&page, page_area, trimmed_chars)?;
-        if stats.needs_ocr(trimmed_chars) {
+        let visit_outcome = inspect_page_objects(&page, page_area, trimmed_chars)?;
+        if visit_outcome.escalates_to_ocr() {
             return Ok(PdfOutcome::NeedsOcr);
         }
 
@@ -1495,7 +2010,7 @@ mod tests {
         let mut visited = Vec::new();
         let err = visit_objects(objects.into_iter(), |object| {
             visited.push(*object);
-            Ok(false)
+            Ok(VisitOutcome::Continue)
         })
         .unwrap_err();
         assert_eq!(visited, [1]);
@@ -2483,6 +2998,430 @@ mod tests {
         walk_dag(0, &mut remaining, &mut visited);
         assert_eq!(visited, MAX_PAGE_OBJECT_VISITS);
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn scan_indirect_objects_handles_20k_tiny_non_stream_objects_with_1mib_tail_fast() {
+        let mut pdf = Vec::with_capacity(20_000 * 20 + 1_048_576);
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        for n in 1..=20_000u32 {
+            pdf.extend_from_slice(format!("{n} 0 obj<<>>endobj\n").as_bytes());
+        }
+        pdf.extend(std::iter::repeat_n(b'%', 1_048_576));
+
+        let t0 = std::time::Instant::now();
+        let objects = scan_indirect_objects(&pdf);
+        let elapsed = t0.elapsed();
+        assert_eq!(objects.len(), 20_000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "scan_indirect_objects took {elapsed:?} on 20k tiny objects + 1 MiB tail"
+        );
+    }
+
+    #[test]
+    fn visit_objects_stops_immediately_when_remaining_visits_reaches_zero() {
+        // Case 1: starting with remaining_visits == 0 halts on first item without pulling the rest.
+        let mut fetched = 0usize;
+        let mut remaining = 0usize;
+        let outcome = visit_objects(
+            (0..500).map(|i| {
+                fetched += 1;
+                Ok::<usize, PdfiumError>(i)
+            }),
+            |_| {
+                if !consume_page_object_visit(&mut remaining) {
+                    return Ok(VisitOutcome::BudgetExceeded);
+                }
+                Ok(VisitOutcome::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, VisitOutcome::BudgetExceeded);
+        assert!(outcome.escalates_to_ocr());
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            fetched, 1,
+            "must halt immediately without further iterator/FFI calls"
+        );
+
+        // Case 2: exhausting mid-iteration halts immediately on the first over-budget item.
+        let mut fetched = 0usize;
+        let mut remaining = 3usize;
+        let outcome = visit_objects(
+            (0..500).map(|i| {
+                fetched += 1;
+                Ok::<usize, PdfiumError>(i)
+            }),
+            |_| {
+                if !consume_page_object_visit(&mut remaining) {
+                    return Ok(VisitOutcome::BudgetExceeded);
+                }
+                Ok(VisitOutcome::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, VisitOutcome::BudgetExceeded);
+        assert!(outcome.escalates_to_ocr());
+        assert_eq!(remaining, 0);
+        assert_eq!(fetched, 4);
+    }
+
+    #[test]
+    fn form_depth_cap_stops_traversal_and_escalates_to_ocr() {
+        assert_eq!(
+            check_form_depth_budget(MAX_FORM_DEPTH - 1),
+            VisitOutcome::Continue
+        );
+        assert_eq!(
+            check_form_depth_budget(MAX_FORM_DEPTH),
+            VisitOutcome::BudgetExceeded
+        );
+        assert!(check_form_depth_budget(MAX_FORM_DEPTH).escalates_to_ocr());
+
+        // Simulate nested XObjectForm traversal using visit_objects + check_form_depth_budget:
+        // once depth == MAX_FORM_DEPTH is reached, remaining sibling objects must not be fetched.
+        fn walk_nested(
+            depth: usize,
+            remaining: &mut usize,
+            fetched: &std::cell::Cell<usize>,
+        ) -> Result<VisitOutcome> {
+            let siblings = (0..10).map(|idx| {
+                fetched.set(fetched.get() + 1);
+                Ok::<usize, PdfiumError>(idx)
+            });
+            visit_objects(siblings, |_| {
+                if !consume_page_object_visit(remaining) {
+                    return Ok(VisitOutcome::BudgetExceeded);
+                }
+                if check_form_depth_budget(depth) == VisitOutcome::BudgetExceeded {
+                    return Ok(VisitOutcome::BudgetExceeded);
+                }
+                walk_nested(depth + 1, remaining, fetched)
+            })
+        }
+
+        let mut remaining = MAX_PAGE_OBJECT_VISITS;
+        let fetched = std::cell::Cell::new(0usize);
+        let outcome = walk_nested(0, &mut remaining, &fetched).unwrap();
+        assert_eq!(outcome, VisitOutcome::BudgetExceeded);
+        assert!(outcome.escalates_to_ocr());
+        // Only one child per level (0..=MAX_FORM_DEPTH) is fetched before immediate halt.
+        assert_eq!(fetched.get(), MAX_FORM_DEPTH + 1);
+
+        // End-to-end PDFium check when available: linear nested Form XObject chain of depth
+        // MAX_FORM_DEPTH + 1 has plenty of text and no images, yet escalates to NeedsOcr.
+        if !is_available() {
+            return;
+        }
+        let long_text = "This digital document has ample selectable text exceeding eighty characters on the page while nesting Form XObjects past the recursion limit.";
+        assert!(long_text.chars().count() >= OCR_MIN_TEXT_CHARS);
+        let levels = MAX_FORM_DEPTH + 2;
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        let page_stream = format!("BT /F1 10 Tf 36 720 Td ({long_text}) Tj ET\n/F0 Do\n");
+        let mut obj5 = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+        obj5.extend_from_slice(page_stream.as_bytes());
+        obj5.extend_from_slice(b"endstream");
+        objects.push(obj5);
+        for level in 0..levels {
+            let next_obj_num = 6 + level + 1;
+            let body = if level + 1 < levels {
+                b"/Sub Do\n".to_vec()
+            } else {
+                b"BT /F1 10 Tf 36 680 Td (Deep leaf) Tj ET\n".to_vec()
+            };
+            let resources = if level + 1 < levels {
+                format!("<< /XObject << /Sub {next_obj_num} 0 R >> >>")
+            } else {
+                "<< /Font << /F1 4 0 R >> >>".to_string()
+            };
+            let mut form = format!(
+                "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Resources {resources} /Length {} >>\nstream\n",
+                body.len()
+            )
+            .into_bytes();
+            form.extend_from_slice(&body);
+            form.extend_from_slice(b"endstream");
+            objects.push(form);
+        }
+        let pdf = build_pdf(&objects);
+        assert!(matches!(
+            try_extract_pdf(&pdf).unwrap(),
+            PdfOutcome::NeedsOcr
+        ));
+    }
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn precheck_rejects_256kib_flate_truncation() {
+        // Direct decode_stream_for_precheck check: payload inflating to >= 256 KiB fails closed.
+        let mut padded = vec![b' '; usize::try_from(MAX_PRECHECK_INFLATE_BYTES).unwrap()];
+        padded.extend_from_slice(b"/Sub Do /Sub Do /Sub Do /Sub Do\n");
+        let compressed = zlib_compress(&padded);
+        let err =
+            decode_stream_for_precheck(b"<< /Filter /FlateDecode >>", &compressed).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("inflation limit"),
+            "unexpected error: {err:#}"
+        );
+
+        // Exact MAX_PRECHECK_INFLATE_BYTES also fails closed.
+        let exact = vec![b' '; usize::try_from(MAX_PRECHECK_INFLATE_BYTES).unwrap()];
+        assert!(
+            decode_stream_for_precheck(b"<< /Filter /FlateDecode >>", &zlib_compress(&exact))
+                .is_err()
+        );
+
+        // Full PDF check: a Form XObject hiding `/Sub Do` past 256 KiB padding fails closed.
+        let mut form = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Filter /FlateDecode /Resources << /XObject << /Sub 6 0 R >> >> /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        form.extend_from_slice(&compressed);
+        form.extend_from_slice(b"\nendstream");
+        let page_stream = b"/F0 Do\n";
+        let mut contents = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+        contents.extend_from_slice(page_stream);
+        contents.extend_from_slice(b"endstream");
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            contents,
+            form,
+        ]);
+        let err = check_form_xobject_expansion_budget(&pdf).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("inflation limit"),
+            "unexpected PDF precheck error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn precheck_hex_unescapes_filters_and_rejects_unsupported_or_chained_filters() {
+        let plain = b"/Sub Do /Sub Do\n";
+        let compressed = zlib_compress(plain);
+
+        // Hex-escaped /Fl#61teDecode (single name and single-element array) decodes cleanly.
+        assert_eq!(
+            decode_stream_for_precheck(b"<< /Filter /Fl#61teDecode >>", &compressed).unwrap(),
+            plain
+        );
+        assert_eq!(
+            decode_stream_for_precheck(b"<< /F#69lter [/Fl#61teDecode] >>", &compressed).unwrap(),
+            plain
+        );
+
+        // Unsupported single filters fail closed (including hex-escaped names and indirect refs).
+        for header in [
+            b"<< /Filter /ASCIIHexDecode >>".as_slice(),
+            b"<< /Filter /ASCII85Decode >>".as_slice(),
+            b"<< /Filter /LZWDecode >>".as_slice(),
+            b"<< /Filter /ASCII#38#35Decode >>".as_slice(),
+            b"<< /Filter [/ASCII85Decode] >>".as_slice(),
+            b"<< /Filter 9 0 R >>".as_slice(),
+        ] {
+            assert!(
+                decode_stream_for_precheck(header, plain).is_err(),
+                "expected failure for header {}",
+                String::from_utf8_lossy(header)
+            );
+        }
+
+        // Chained filters fail closed even when every stage is /FlateDecode.
+        let double_compressed = zlib_compress(&compressed);
+        for header in [
+            b"<< /Filter [/FlateDecode /FlateDecode] >>".as_slice(),
+            b"<< /Filter [/Fl#61teDecode /FlateDecode] >>".as_slice(),
+            b"<< /Filter [/FlateDecode /ASCII85Decode] >>".as_slice(),
+        ] {
+            let err = decode_stream_for_precheck(header, &double_compressed).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("chained"),
+                "expected chained-filter error for {}: {err:#}",
+                String::from_utf8_lossy(header)
+            );
+        }
+
+        // Full PDF precheck catches a Form XObject cycle compressed with /Fl#61teDecode.
+        let cycle_compressed = zlib_compress(b"/Sub Do\n");
+        let mut cycle_form = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Filter /Fl#61teDecode /Resources << /XObject << /Sub 6 0 R >> >> /Length {} >>\nstream\n",
+            cycle_compressed.len()
+        )
+        .into_bytes();
+        cycle_form.extend_from_slice(&cycle_compressed);
+        cycle_form.extend_from_slice(b"\nendstream");
+        let page_stream = b"/F0 Do\n";
+        let mut contents = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+        contents.extend_from_slice(page_stream);
+        contents.extend_from_slice(b"endstream");
+        let hex_cycle_pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            contents.clone(),
+            cycle_form,
+        ]);
+        let err = check_form_xobject_expansion_budget(&hex_cycle_pdf).unwrap_err();
+        assert!(format!("{err:#}").contains("visit budget"), "{err:#}");
+
+        // Full PDF precheck rejects a Form XObject using chained filters.
+        let mut chained_form = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Filter [/FlateDecode /FlateDecode] /Length {} >>\nstream\n",
+            double_compressed.len()
+        )
+        .into_bytes();
+        chained_form.extend_from_slice(&double_compressed);
+        chained_form.extend_from_slice(b"\nendstream");
+        let chained_pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            contents.clone(),
+            chained_form,
+        ]);
+        assert!(check_form_xobject_expansion_budget(&chained_pdf).is_err());
+
+        // Benign JPEG Image XObject (/Subtype /Image /Filter /DCTDecode) must still be accepted.
+        let jpeg_img = b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length 4 >>\nstream\n\xFF\xD8\xFF\xD9\nendstream".to_vec();
+        let img_pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            contents,
+            jpeg_img,
+        ]);
+        assert!(check_form_xobject_expansion_budget(&img_pdf).is_ok());
+    }
+
+    #[test]
+    fn precheck_propagates_inherited_form_xobject_resources() {
+        // Case 1: Parent Form XObject (obj 6) defines /XObject << /F1 7 0 R ... /F14 20 0 R >>;
+        // child Form XObjects (objs 7..19) omit /Resources and inherit them across multiple hops.
+        let levels = 15usize;
+        let mut parent_xobjs = String::new();
+        for level in 1..levels {
+            let obj_num = 6 + level;
+            parent_xobjs.push_str(&format!("/F{level} {obj_num} 0 R "));
+        }
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        let page_stream = b"/F0 Do\n";
+        let mut obj5 = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+        obj5.extend_from_slice(page_stream);
+        obj5.extend_from_slice(b"endstream");
+        objects.push(obj5);
+
+        // Obj 6: root Form XObject carrying the shared /Resources /XObject map.
+        let root_body = b"/F1 Do /F1 Do /F1 Do /F1 Do\n";
+        let mut root_form = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Resources << /XObject << {parent_xobjs}>> >> /Length {} >>\nstream\n",
+            root_body.len()
+        )
+        .into_bytes();
+        root_form.extend_from_slice(root_body);
+        root_form.extend_from_slice(b"endstream");
+        objects.push(root_form);
+
+        // Objs 7..=20: NO /Resources dictionary at all — each inherits from parent Form XObject 6.
+        for level in 1..levels {
+            let body = if level + 1 < levels {
+                let next = level + 1;
+                format!("/F{next} Do /F{next} Do /F{next} Do /F{next} Do\n").into_bytes()
+            } else {
+                b"BT /F1 12 Tf 72 720 Td (Leaf) Tj ET\n".to_vec()
+            };
+            let mut form = format!(
+                "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Length {} >>\nstream\n",
+                body.len()
+            )
+            .into_bytes();
+            form.extend_from_slice(&body);
+            form.extend_from_slice(b"endstream");
+            objects.push(form);
+        }
+
+        let inherited_dag_pdf = build_pdf(&objects);
+        let err = check_form_xobject_expansion_budget(&inherited_dag_pdf).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("visit budget"),
+            "expected inherited-resources DAG rejection, got: {err:#}"
+        );
+
+        // Case 2: Multi-hop inheritance where grandparent (Page 3) defines /Cycle -> 7,
+        // parent Form (obj 6) only defines /Child -> 7, and Child (obj 7) invokes /Root -> 6.
+        let form6_body = b"/Child Do\n";
+        let mut form6 = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Resources << /XObject << /Child 7 0 R >> >> /Length {} >>\nstream\n",
+            form6_body.len()
+        )
+        .into_bytes();
+        form6.extend_from_slice(form6_body);
+        form6.extend_from_slice(b"endstream");
+        let form7_body = b"/Root Do\n";
+        let mut form7 = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Length {} >>\nstream\n",
+            form7_body.len()
+        )
+        .into_bytes();
+        form7.extend_from_slice(form7_body);
+        form7.extend_from_slice(b"endstream");
+        let page_contents = b"/Root Do\n";
+        let mut obj5_cycle =
+            format!("<< /Length {} >>\nstream\n", page_contents.len()).into_bytes();
+        obj5_cycle.extend_from_slice(page_contents);
+        obj5_cycle.extend_from_slice(b"endstream");
+        let multihop_cycle_pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Root 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            obj5_cycle,
+            form6,
+            form7,
+        ]);
+        let err = check_form_xobject_expansion_budget(&multihop_cycle_pdf).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("visit budget"),
+            "expected multi-hop inherited cycle rejection, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn parse_xobject_entries_handles_50k_unclosed_dicts_linearly() {
+        let mut input = b"/XObject << ".repeat(50_000);
+        input.extend_from_slice(b"/XObject << /F0 6 0 R >>");
+
+        let t0 = std::time::Instant::now();
+        let (inline, indirect) = parse_xobject_entries(&input);
+        let elapsed = t0.elapsed();
+        assert_eq!(inline, vec![(b"F0".to_vec(), 6)]);
+        assert!(indirect.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "parse_xobject_entries took {elapsed:?} on 50k unclosed /XObject <<"
+        );
     }
 
     #[test]

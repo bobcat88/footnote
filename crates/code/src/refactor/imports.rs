@@ -319,18 +319,558 @@ pub(super) fn rewrite_python_imports(
         }
     }
     if unaliased_dotted && from_dot != to_dot {
-        walk_ast(root, |node| {
-            if matches!(node.kind(), "import_statement" | "import_from_statement") {
-                return false;
-            }
-            if node.kind() == "attribute" && node_text(node, bytes) == from_dot {
-                file_edits.push(node_text_edit(node, bytes, to_dot.to_string()));
-                return false;
-            }
-            true
-        });
+        let root_ident = from_dot.split('.').next().unwrap_or(from_dot);
+        let mut scopes = vec![PyScope {
+            kind: PyScopeKind::Lexical,
+            shadows_root: false,
+            is_global: false,
+        }];
+        walk_py_dotted_refs(
+            root,
+            bytes,
+            from_dot,
+            to_dot,
+            root_ident,
+            &mut scopes,
+            &mut file_edits,
+        );
     }
     file_edits
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PyScopeKind {
+    Lexical,
+    ClassBody,
+}
+
+#[derive(Clone, Copy)]
+struct PyScope {
+    kind: PyScopeKind,
+    shadows_root: bool,
+    is_global: bool,
+}
+
+fn py_root_is_shadowed(scopes: &[PyScope]) -> bool {
+    let mut crossed_callable_or_comp = false;
+    for (idx, scope) in scopes.iter().enumerate().rev() {
+        if scope.kind == PyScopeKind::ClassBody {
+            if crossed_callable_or_comp {
+                continue;
+            }
+            if scope.shadows_root {
+                return true;
+            }
+            continue;
+        }
+        if scope.is_global {
+            return scopes.first().is_some_and(|m| m.shadows_root);
+        }
+        if scope.shadows_root {
+            return true;
+        }
+        if idx > 0 {
+            crossed_callable_or_comp = true;
+        }
+    }
+    false
+}
+
+fn collect_py_target_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
+    match node.kind() {
+        "identifier" => {
+            out.insert(node_text(node, bytes).to_string());
+        }
+        "attribute" | "subscript" | "call" | "type" => {}
+        "as_pattern" => {
+            if let Some(alias) = node.child_by_field_name("alias") {
+                collect_py_target_idents(alias, bytes, out);
+            }
+        }
+        "as_pattern_target"
+        | "pattern_list"
+        | "tuple_pattern"
+        | "list_pattern"
+        | "list_splat_pattern"
+        | "dictionary_splat_pattern"
+        | "splat_pattern"
+        | "parenthesized_expression" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                collect_py_target_idents(ch, bytes, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_py_param_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
+    match node.kind() {
+        "identifier" => {
+            out.insert(node_text(node, bytes).to_string());
+        }
+        "default_parameter" | "typed_default_parameter" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                collect_py_target_idents(name, bytes, out);
+            }
+        }
+        "typed_parameter" => {
+            let type_child = node.child_by_field_name("type");
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if Some(ch) == type_child {
+                    continue;
+                }
+                collect_py_param_idents(ch, bytes, out);
+            }
+        }
+        "parameters"
+        | "lambda_parameters"
+        | "list_splat_pattern"
+        | "dictionary_splat_pattern"
+        | "tuple_pattern"
+        | "list_pattern" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                collect_py_param_idents(ch, bytes, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_py_case_pattern_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
+    match node.kind() {
+        "identifier" => {
+            let txt = node_text(node, bytes);
+            if txt != "_" {
+                out.insert(txt.to_string());
+            }
+        }
+        "dotted_name" | "attribute" | "integer" | "float" | "string" | "true" | "false"
+        | "none" => {}
+        "as_pattern" => {
+            if let Some(alias) = node.child_by_field_name("alias") {
+                collect_py_target_idents(alias, bytes, out);
+            }
+            if let Some(first) = node.named_child(0) {
+                collect_py_case_pattern_idents(first, bytes, out);
+            }
+        }
+        "class_pattern" => {
+            let mut cur = node.walk();
+            for (idx, ch) in node.named_children(&mut cur).enumerate() {
+                // First child is the class name (value lookup), not a binding target.
+                if idx == 0 {
+                    continue;
+                }
+                collect_py_case_pattern_idents(ch, bytes, out);
+            }
+        }
+        "keyword_pattern" => {
+            if let Some(val) = node.named_child(1) {
+                collect_py_case_pattern_idents(val, bytes, out);
+            }
+        }
+        _ => {
+            let mut cur = node.walk();
+            for ch in node.named_children(&mut cur) {
+                collect_py_case_pattern_idents(ch, bytes, out);
+            }
+        }
+    }
+}
+
+fn collect_py_import_shadow_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
+    match node.kind() {
+        "import_statement" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if ch.kind() == "aliased_import"
+                    && let Some(alias) = ch.child_by_field_name("alias")
+                {
+                    out.insert(node_text(alias, bytes).to_string());
+                }
+            }
+        }
+        "import_from_statement" => {
+            let mut cur = node.walk();
+            if cur.goto_first_child() {
+                loop {
+                    if cur.field_name() == Some("name") {
+                        let ch = cur.node();
+                        if ch.kind() == "dotted_name" {
+                            out.insert(node_text(ch, bytes).to_string());
+                        } else if ch.kind() == "aliased_import"
+                            && let Some(alias) = ch.child_by_field_name("alias")
+                        {
+                            out.insert(node_text(alias, bytes).to_string());
+                        }
+                    }
+                    if !cur.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_py_scope_bindings(
+    body: Node<'_>,
+    bytes: &[u8],
+    out: &mut HashSet<String>,
+    globals: &mut HashSet<String>,
+) {
+    walk_ast(body, |n| {
+        let k = n.kind();
+        if n != body && matches!(k, "function_definition" | "class_definition") {
+            if let Some(name) = n.child_by_field_name("name") {
+                out.insert(node_text(name, bytes).to_string());
+            }
+            return false;
+        }
+        if n != body && k == "lambda" {
+            return false;
+        }
+        if n != body
+            && matches!(
+                k,
+                "list_comprehension"
+                    | "dictionary_comprehension"
+                    | "set_comprehension"
+                    | "generator_expression"
+            )
+        {
+            // Walrus `:=` targets inside a comprehension bind in the enclosing scope.
+            walk_ast(n, |cn| {
+                if matches!(
+                    cn.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                ) {
+                    return false;
+                }
+                if cn.kind() == "named_expression"
+                    && let Some(name) = cn.child_by_field_name("name")
+                {
+                    collect_py_target_idents(name, bytes, out);
+                }
+                true
+            });
+            return false;
+        }
+        match k {
+            "global_statement" => {
+                let mut cur = n.walk();
+                for ch in n.children(&mut cur) {
+                    if ch.kind() == "identifier" {
+                        globals.insert(node_text(ch, bytes).to_string());
+                    }
+                }
+            }
+            "assignment" | "augmented_assignment" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    collect_py_target_idents(left, bytes, out);
+                }
+            }
+            "named_expression" => {
+                if let Some(name) = n.child_by_field_name("name") {
+                    collect_py_target_idents(name, bytes, out);
+                }
+            }
+            "for_statement" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    collect_py_target_idents(left, bytes, out);
+                }
+            }
+            "with_item" => {
+                if let Some(pat) = n.named_child(0).filter(|c| c.kind() == "as_pattern") {
+                    collect_py_target_idents(pat, bytes, out);
+                }
+            }
+            "except_clause" => {
+                let mut prev_was_as = false;
+                let mut cur = n.walk();
+                for ch in n.children(&mut cur) {
+                    if ch.kind() == "as_pattern" {
+                        collect_py_target_idents(ch, bytes, out);
+                    } else if prev_was_as && ch.kind() == "identifier" {
+                        out.insert(node_text(ch, bytes).to_string());
+                    }
+                    prev_was_as = ch.kind() == "as";
+                }
+            }
+            "case_pattern" => {
+                collect_py_case_pattern_idents(n, bytes, out);
+                return false;
+            }
+            "import_statement" | "import_from_statement" => {
+                collect_py_import_shadow_idents(n, bytes, out);
+                return false;
+            }
+            _ => {}
+        }
+        true
+    });
+}
+
+fn py_import_binds_target_module(node: Node<'_>, bytes: &[u8], from_dot: &str) -> bool {
+    if node.kind() != "import_statement" {
+        return false;
+    }
+    let mut cur = node.walk();
+    node.children(&mut cur)
+        .any(|ch| ch.kind() == "dotted_name" && node_text(ch, bytes) == from_dot)
+}
+
+fn py_stmt_shadows_root_at_module_level(stmt: Node<'_>, bytes: &[u8], root_ident: &str) -> bool {
+    let mut bound = HashSet::new();
+    match stmt.kind() {
+        "expression_statement" => {
+            if let Some(inner) = stmt.named_child(0)
+                && matches!(inner.kind(), "assignment" | "augmented_assignment")
+                && let Some(left) = inner.child_by_field_name("left")
+            {
+                collect_py_target_idents(left, bytes, &mut bound);
+            }
+        }
+        "for_statement" => {
+            if let Some(left) = stmt.child_by_field_name("left") {
+                collect_py_target_idents(left, bytes, &mut bound);
+            }
+        }
+        "function_definition" | "class_definition" => {
+            if let Some(name) = stmt.child_by_field_name("name") {
+                bound.insert(node_text(name, bytes).to_string());
+            }
+        }
+        "decorated_definition" => {
+            if let Some(def) = stmt.child_by_field_name("definition")
+                && let Some(name) = def.child_by_field_name("name")
+            {
+                bound.insert(node_text(name, bytes).to_string());
+            }
+        }
+        "import_statement" | "import_from_statement" => {
+            collect_py_import_shadow_idents(stmt, bytes, &mut bound);
+        }
+        _ => {}
+    }
+    bound.contains(root_ident)
+}
+
+fn walk_py_dotted_refs(
+    node: Node<'_>,
+    bytes: &[u8],
+    from_dot: &str,
+    to_dot: &str,
+    root_ident: &str,
+    scopes: &mut Vec<PyScope>,
+    file_edits: &mut Vec<TextEdit>,
+) {
+    match node.kind() {
+        "import_statement" | "import_from_statement" => {}
+        "attribute" if node_text(node, bytes) == from_dot => {
+            if !py_root_is_shadowed(scopes) {
+                file_edits.push(node_text_edit(node, bytes, to_dot.to_string()));
+            }
+        }
+        "module" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if py_import_binds_target_module(ch, bytes, from_dot) {
+                    scopes[0].shadows_root = false;
+                    continue;
+                }
+                if ch.kind() == "for_statement" {
+                    if let Some(right) = ch.child_by_field_name("right") {
+                        walk_py_dotted_refs(
+                            right, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                        );
+                    }
+                    if py_stmt_shadows_root_at_module_level(ch, bytes, root_ident) {
+                        scopes[0].shadows_root = true;
+                    }
+                    if let Some(body) = ch.child_by_field_name("body") {
+                        walk_py_dotted_refs(
+                            body, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                        );
+                    }
+                    if let Some(alt) = ch.child_by_field_name("alternative") {
+                        walk_py_dotted_refs(
+                            alt, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                        );
+                    }
+                    continue;
+                }
+                if ch.kind() == "with_statement" {
+                    let body = ch.child_by_field_name("body");
+                    let mut wcur = ch.walk();
+                    for wch in ch.children(&mut wcur) {
+                        if Some(wch) != body {
+                            walk_py_dotted_refs(
+                                wch, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                            );
+                        }
+                    }
+                    let mut bound = HashSet::new();
+                    walk_ast(ch, |wn| {
+                        if Some(wn) == body {
+                            return false;
+                        }
+                        if wn.kind() == "with_item"
+                            && let Some(pat) =
+                                wn.named_child(0).filter(|c| c.kind() == "as_pattern")
+                        {
+                            collect_py_target_idents(pat, bytes, &mut bound);
+                        }
+                        true
+                    });
+                    if bound.contains(root_ident) {
+                        scopes[0].shadows_root = true;
+                    }
+                    if let Some(body_node) = body {
+                        walk_py_dotted_refs(
+                            body_node, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                        );
+                    }
+                    continue;
+                }
+                walk_py_dotted_refs(ch, bytes, from_dot, to_dot, root_ident, scopes, file_edits);
+                if py_stmt_shadows_root_at_module_level(ch, bytes, root_ident) {
+                    scopes[0].shadows_root = true;
+                }
+            }
+        }
+        "function_definition" => {
+            let body = node.child_by_field_name("body");
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if Some(ch) == body {
+                    continue;
+                }
+                walk_py_dotted_refs(ch, bytes, from_dot, to_dot, root_ident, scopes, file_edits);
+            }
+            if let Some(body_node) = body {
+                let mut bindings = HashSet::new();
+                let mut globals = HashSet::new();
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    collect_py_param_idents(params, bytes, &mut bindings);
+                }
+                collect_py_scope_bindings(body_node, bytes, &mut bindings, &mut globals);
+                let is_global = globals.contains(root_ident);
+                let shadows_root = !is_global && bindings.contains(root_ident);
+                scopes.push(PyScope {
+                    kind: PyScopeKind::Lexical,
+                    shadows_root,
+                    is_global,
+                });
+                walk_py_dotted_refs(
+                    body_node, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                );
+                scopes.pop();
+            }
+        }
+        "lambda" => {
+            if let Some(params) = node.child_by_field_name("parameters") {
+                walk_py_dotted_refs(
+                    params, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                );
+            }
+            if let Some(body_node) = node.child_by_field_name("body") {
+                let mut bindings = HashSet::new();
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    collect_py_param_idents(params, bytes, &mut bindings);
+                }
+                scopes.push(PyScope {
+                    kind: PyScopeKind::Lexical,
+                    shadows_root: bindings.contains(root_ident),
+                    is_global: false,
+                });
+                walk_py_dotted_refs(
+                    body_node, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                );
+                scopes.pop();
+            }
+        }
+        "class_definition" => {
+            let body = node.child_by_field_name("body");
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if Some(ch) == body {
+                    continue;
+                }
+                walk_py_dotted_refs(ch, bytes, from_dot, to_dot, root_ident, scopes, file_edits);
+            }
+            if let Some(body_node) = body {
+                let mut bindings = HashSet::new();
+                let mut globals = HashSet::new();
+                collect_py_scope_bindings(body_node, bytes, &mut bindings, &mut globals);
+                let is_global = globals.contains(root_ident);
+                let shadows_root = !is_global && bindings.contains(root_ident);
+                scopes.push(PyScope {
+                    kind: PyScopeKind::ClassBody,
+                    shadows_root,
+                    is_global,
+                });
+                walk_py_dotted_refs(
+                    body_node, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                );
+                scopes.pop();
+            }
+        }
+        "list_comprehension"
+        | "dictionary_comprehension"
+        | "set_comprehension"
+        | "generator_expression" => {
+            let mut bindings = HashSet::new();
+            let mut first_for_right: Option<Node<'_>> = None;
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if ch.kind() == "for_in_clause" {
+                    if first_for_right.is_none() {
+                        first_for_right = ch.child_by_field_name("right");
+                    }
+                    if let Some(left) = ch.child_by_field_name("left") {
+                        collect_py_target_idents(left, bytes, &mut bindings);
+                    }
+                }
+            }
+            // The outermost iterable expression is evaluated in the enclosing scope.
+            if let Some(iter_node) = first_for_right {
+                walk_py_dotted_refs(
+                    iter_node, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                );
+            }
+            scopes.push(PyScope {
+                kind: PyScopeKind::Lexical,
+                shadows_root: bindings.contains(root_ident),
+                is_global: false,
+            });
+            let mut cur2 = node.walk();
+            for ch in node.children(&mut cur2) {
+                if ch.kind() == "for_in_clause" {
+                    if let Some(right) = ch.child_by_field_name("right")
+                        && Some(right) != first_for_right
+                    {
+                        walk_py_dotted_refs(
+                            right, bytes, from_dot, to_dot, root_ident, scopes, file_edits,
+                        );
+                    }
+                    continue;
+                }
+                walk_py_dotted_refs(ch, bytes, from_dot, to_dot, root_ident, scopes, file_edits);
+            }
+            scopes.pop();
+        }
+        _ => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                walk_py_dotted_refs(ch, bytes, from_dot, to_dot, root_ident, scopes, file_edits);
+            }
+        }
+    }
 }
 
 pub(super) fn try_split_grouped_rust_use(
@@ -938,4 +1478,172 @@ pub(super) fn apply_raw_replacements(text: &str, mut edits: Vec<(usize, usize, S
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refactor::parse_tree;
+
+    fn rewrite_py(src: &str, from_norm: &str, to_norm: &str) -> String {
+        let tree = parse_tree(CodeLang::Python, "app.py", src).unwrap();
+        let from_dot = python_module_name(from_norm);
+        let to_dot = python_module_name(to_norm);
+        let edits = rewrite_python_imports(
+            "app.py",
+            tree.root_node(),
+            src.as_bytes(),
+            from_norm,
+            to_norm,
+            &from_dot,
+            &to_dot,
+        );
+        apply_text_edits(src, edits)
+    }
+
+    #[test]
+    fn rewrite_python_imports_skips_shadowed_root_and_rewrites_unshadowed() {
+        let src = "\
+import a.b
+
+top = a.b.run()
+
+def unshadowed():
+    return a.b.run()
+
+def shadowed_param(a):
+    return a.b()
+
+def sig_uses_outer(a: a.b.T = a.b.DEFAULT) -> a.b.R:
+    return a.b()
+
+def outer_shadow(a):
+    def inner():
+        return a.b()
+    return inner()
+
+def outer_global(a):
+    def inner():
+        global a
+        return a.b()
+    return inner()
+
+def local_assign():
+    a = make_obj()
+    return a.b()
+
+def attr_assign():
+    a.b.flag = True
+    return a.b.run()
+
+f_shadow = lambda a: a.b()
+f_default = lambda a=a.b(): a.b()
+f_unshadowed = lambda x: a.b(x)
+
+comp_shadow = [a.b() for a in a.b()]
+comp_unshadowed = [a.b(x) for x in items]
+
+class C(a.b.Base):
+    a = make_obj()
+    v = a.b()
+    def m(self):
+        return a.b()
+";
+        let got = rewrite_py(src, "a/b.py", "pkg/b.py");
+        let expected = "\
+import pkg.b
+
+top = pkg.b.run()
+
+def unshadowed():
+    return pkg.b.run()
+
+def shadowed_param(a):
+    return a.b()
+
+def sig_uses_outer(a: pkg.b.T = pkg.b.DEFAULT) -> pkg.b.R:
+    return a.b()
+
+def outer_shadow(a):
+    def inner():
+        return a.b()
+    return inner()
+
+def outer_global(a):
+    def inner():
+        global a
+        return pkg.b()
+    return inner()
+
+def local_assign():
+    a = make_obj()
+    return a.b()
+
+def attr_assign():
+    pkg.b.flag = True
+    return pkg.b.run()
+
+f_shadow = lambda a: a.b()
+f_default = lambda a=pkg.b(): a.b()
+f_unshadowed = lambda x: pkg.b(x)
+
+comp_shadow = [a.b() for a in pkg.b()]
+comp_unshadowed = [pkg.b(x) for x in items]
+
+class C(pkg.b.Base):
+    a = make_obj()
+    v = a.b()
+    def m(self):
+        return pkg.b()
+";
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn rewrite_python_imports_handles_with_except_for_and_module_rebind() {
+        let src = "\
+import a.b
+
+def with_shadow(ctx):
+    with ctx() as a:
+        return a.b()
+
+def except_shadow():
+    try:
+        pass
+    except Exception as a:
+        return a.b()
+
+def for_shadow(xs):
+    for a in xs:
+        a.b()
+
+before_rebind = a.b.call()
+a = a.b.wrap()
+after_rebind = a.b()
+";
+        let got = rewrite_py(src, "a/b.py", "pkg/b.py");
+        let expected = "\
+import pkg.b
+
+def with_shadow(ctx):
+    with ctx() as a:
+        return a.b()
+
+def except_shadow():
+    try:
+        pass
+    except Exception as a:
+        return a.b()
+
+def for_shadow(xs):
+    for a in xs:
+        a.b()
+
+before_rebind = pkg.b.call()
+a = pkg.b.wrap()
+after_rebind = a.b()
+";
+        assert_eq!(got, expected);
+    }
 }

@@ -120,29 +120,120 @@ pub(super) fn without_ascii_whitespace(val: &str) -> Cow<'_, str> {
     Cow::Owned(val.chars().filter(|c| !c.is_ascii_whitespace()).collect())
 }
 
+fn strip_css_comments(val: &str) -> Cow<'_, str> {
+    if !val.contains("/*") {
+        return Cow::Borrowed(val);
+    }
+    let mut out = String::with_capacity(val.len());
+    let mut rest = val;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 2..].find("*/") {
+            rest = &rest[start + 2 + end + 2..];
+        } else {
+            return Cow::Owned(out);
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 pub(super) fn is_zero_alpha_color(val: &str) -> bool {
     let compact = without_ascii_whitespace(val);
-    if compact.eq_ignore_ascii_case("transparent") || compact == "#0000" || compact == "#00000000" {
+    if compact.eq_ignore_ascii_case("transparent") {
         return true;
     }
-    if let Some(inner) = compact
+    if let Some(hex) = compact.strip_prefix('#') {
+        if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if hex.len() == 4 {
+                return hex.ends_with('0');
+            }
+            if hex.len() == 8 {
+                return hex.ends_with("00");
+            }
+        }
+        return false;
+    }
+    let fn_inner = compact
         .get(..5)
         .filter(|prefix| {
             prefix.eq_ignore_ascii_case("rgba(") || prefix.eq_ignore_ascii_case("hsla(")
         })
         .map(|_| &compact[5..])
-        .and_then(|r| r.strip_suffix(')'))
-        && let Some(alpha) = inner.rsplit(',').next()
-    {
-        return parse_zero_dim(alpha);
+        .or_else(|| {
+            compact
+                .get(..4)
+                .filter(|prefix| {
+                    prefix.eq_ignore_ascii_case("rgb(") || prefix.eq_ignore_ascii_case("hsl(")
+                })
+                .map(|_| &compact[4..])
+        })
+        .and_then(|r| r.strip_suffix(')'));
+    if let Some(inner) = fn_inner {
+        if let Some((_, alpha)) = inner.rsplit_once('/') {
+            return parse_zero_dim(alpha);
+        }
+        let mut parts = inner.split(',');
+        if parts.next().is_some()
+            && parts.next().is_some()
+            && parts.next().is_some()
+            && let Some(alpha) = parts.next()
+            && parts.next().is_none()
+        {
+            return parse_zero_dim(alpha);
+        }
     }
-    if (compact
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case("rgb(") || p.eq_ignore_ascii_case("hsl(")))
-        && let Some(inner) = compact.strip_suffix(')')
-        && let Some((_, alpha)) = inner.rsplit_once('/')
-    {
-        return parse_zero_dim(alpha);
+    false
+}
+
+fn is_zero_clip_path(val: &str) -> bool {
+    let compact = without_ascii_whitespace(val);
+    let lower = compact.to_ascii_lowercase();
+    if lower.contains("inset(100%)") {
+        return true;
+    }
+    if let Some(idx) = lower.find("circle(") {
+        let after = &lower[idx + 7..];
+        if let Some((args, _)) = after.split_once(')') {
+            let radius = args.split("at").next().unwrap_or(args);
+            if parse_zero_dim(radius) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_zero_scale_transform(val: &str) -> bool {
+    let compact = without_ascii_whitespace(val);
+    let lower = compact.to_ascii_lowercase();
+    for (prefix, is_xy) in [("scalex(", false), ("scaley(", false), ("scale(", true)] {
+        let mut rest = lower.as_str();
+        while let Some(idx) = rest.find(prefix) {
+            let after = &rest[idx + prefix.len()..];
+            let boundary_ok = idx == 0
+                || (!rest.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                    && rest.as_bytes()[idx - 1] != b'-'
+                    && rest.as_bytes()[idx - 1] != b'_');
+            if boundary_ok && let Some((args, _)) = after.split_once(')') {
+                if is_xy {
+                    let mut parts = args.split(',');
+                    if let Some(x) = parts.next()
+                        && parse_zero_dim(x)
+                    {
+                        return true;
+                    }
+                    if let Some(y) = parts.next()
+                        && parse_zero_dim(y)
+                    {
+                        return true;
+                    }
+                } else if parse_zero_dim(args) {
+                    return true;
+                }
+            }
+            rest = after;
+        }
     }
     false
 }
@@ -176,6 +267,7 @@ pub(super) fn is_large_negative_offset(val: &str) -> bool {
 }
 
 pub(super) fn is_hidden_inline_style(style: &str) -> bool {
+    let style = strip_css_comments(style);
     for decl in style.split(';') {
         let Some((raw_prop, raw_val)) = decl.split_once(':') else {
             continue;
@@ -198,12 +290,11 @@ pub(super) fn is_hidden_inline_style(style: &str) -> bool {
         } else if prop.eq_ignore_ascii_case("color") {
             is_zero_alpha_color(val)
         } else if prop.eq_ignore_ascii_case("clip-path") {
-            without_ascii_whitespace(val)
-                .as_bytes()
-                .windows(11)
-                .any(|s| s.eq_ignore_ascii_case(b"inset(100%)"))
+            is_zero_clip_path(val)
         } else if prop.eq_ignore_ascii_case("clip") {
             is_rect_zero_clip(val)
+        } else if prop.eq_ignore_ascii_case("transform") {
+            is_zero_scale_transform(val)
         } else if [
             "left",
             "top",
@@ -211,6 +302,7 @@ pub(super) fn is_hidden_inline_style(style: &str) -> bool {
             "bottom",
             "text-indent",
             "margin-left",
+            "margin-top",
         ]
         .iter()
         .any(|p| prop.eq_ignore_ascii_case(p))
@@ -616,7 +708,13 @@ fn walk_hidden_and_main(
                     stack.push((*tc, true));
                 }
             }
-            HtmlNodeData::Text(_) | HtmlNodeData::Other => {}
+            HtmlNodeData::Text(text) => {
+                let tags = extract_unicode_tags(text);
+                if !tags.is_empty() {
+                    hidden.extend(tags);
+                }
+            }
+            HtmlNodeData::Other => {}
         }
     }
 }

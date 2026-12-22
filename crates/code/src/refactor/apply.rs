@@ -219,10 +219,22 @@ fn prepare_edit(
             edit.old_text,
             actual
         );
+        let next_len = (new_buf.len() as u64)
+            .saturating_add((edit.start_byte - cursor) as u64)
+            .saturating_add(edit.new_text.len() as u64);
+        ensure!(
+            next_len <= MAX_SOURCE_FILE_BYTES,
+            "edit plan for `{norm}` exceeds the {MAX_SOURCE_FILE_BYTES}-byte source file limit"
+        );
         new_buf.extend_from_slice(&live.bytes()[cursor..edit.start_byte]);
         new_buf.extend_from_slice(edit.new_text.as_bytes());
         cursor = edit.end_byte;
     }
+    let final_len = (new_buf.len() as u64).saturating_add((live.bytes().len() - cursor) as u64);
+    ensure!(
+        final_len <= MAX_SOURCE_FILE_BYTES,
+        "edit plan for `{norm}` exceeds the {MAX_SOURCE_FILE_BYTES}-byte source file limit"
+    );
     new_buf.extend_from_slice(&live.bytes()[cursor..]);
     std::str::from_utf8(&new_buf)
         .with_context(|| format!("resulting bytes for `{norm}` are not valid UTF-8"))?;
@@ -822,5 +834,29 @@ mod tests {
         assert_eq!(fs::read_to_string(&deleted).unwrap(), "restored\n");
         assert!(restore_file(t.path(), &canon_root, &deleted, b"overwrite\n", true).is_err());
         assert_eq!(fs::read_to_string(&deleted).unwrap(), "restored\n");
+    }
+
+    #[test]
+    fn apply_refuses_oversized_edit_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = "src/file.rs";
+        let mut file = fixture_file(root, path, FileAction::Edit);
+        let original = fs::read(root.join(path)).unwrap();
+
+        // Case 1: single replacement pushes output past MAX_SOURCE_FILE_BYTES during edit loop.
+        file.edits[0].new_text = "a".repeat(MAX_SOURCE_FILE_BYTES as usize + 1);
+        let plan = fixture_plan(root, vec![file.clone()]);
+        let err = apply_plan(root, None, &plan).unwrap_err().to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert_eq!(fs::read(root.join(path)).unwrap(), original);
+
+        // Case 2: edit alone fits, but trailing untouched bytes push final output over the limit.
+        let untouched_len = original.len() - (file.edits[0].end_byte - file.edits[0].start_byte);
+        file.edits[0].new_text = "b".repeat(MAX_SOURCE_FILE_BYTES as usize - untouched_len + 1);
+        let plan2 = fixture_plan(root, vec![file]);
+        let err2 = apply_plan(root, None, &plan2).unwrap_err().to_string();
+        assert!(err2.contains("exceeds"), "{err2}");
+        assert_eq!(fs::read(root.join(path)).unwrap(), original);
     }
 }

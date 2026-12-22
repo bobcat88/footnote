@@ -1,6 +1,6 @@
 ---
-skill_hash: 95704ffad22a97c8
-reviewed: 2026-12-01
+skill_hash: 34f7a31b4bee72f1
+reviewed: 2026-12-22
 ---
 # chain-footnote-calls: sources
 
