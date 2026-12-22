@@ -3619,6 +3619,70 @@ mod async_embed_tests {
         assert!(has_failed_async_embeds_for_models(&c, &[model_b_id.as_str()]).unwrap());
         assert!(!has_failed_async_embeds_for_models(&c, &[]).unwrap());
     }
+
+    #[test]
+    fn prune_terminal_async_embed_jobs_enforces_ttl_limit_and_preserves_active_and_recent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("prune.db"), true).unwrap();
+        ensure_async_embed_queue(&c).unwrap();
+        let now = 2_000_000_i64;
+        let old = now - ASYNC_EMBED_TERMINAL_RETENTION_SECS - 10;
+        let recent = now - 60;
+
+        let insert = |cid: i64, status: &str, updated_at: i64, hints: Option<&str>| {
+            c.execute(
+                "INSERT INTO async_embed_queue(
+                    chunk_id, source_id, model_identity, batch_id, exclude_ids_json,
+                    status, attempts, max_attempts, next_retry_at, hints_json,
+                    created_at, updated_at, started_at
+                 ) VALUES(?1, ?1, 'm1', 'b1', '[]', ?2, 1, 3, 0, ?3, ?4, ?4, NULL)",
+                params![cid, status, hints, updated_at],
+            )
+            .unwrap();
+        };
+        insert(1, "completed", old, Some(r#"[{"id":99}]"#));
+        insert(2, "failed", old + 1, None);
+        insert(3, "cancelled", old + 2, None);
+        insert(4, "dropped", old + 3, None);
+        insert(5, "pending", old, None);
+        insert(6, "in_progress", old, None);
+        insert(7, "completed", recent, Some(r#"[{"id":42}]"#));
+
+        // Respect batch limit of 2 oldest expired terminal rows.
+        assert_eq!(
+            prune_terminal_async_embed_jobs(&mut c, now, ASYNC_EMBED_TERMINAL_RETENTION_SECS, 2)
+                .unwrap(),
+            2
+        );
+        // Remaining 2 expired terminal rows are pruned automatically on an empty drain.
+        let cfg = AsyncEmbedConfig::default();
+        let drained = drain_async_embed_queue_for_models(
+            &mut c,
+            Some(&["no-matching-model"]),
+            cfg,
+            now,
+            |_c, _id, _mid| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(drained.claimed, 0);
+
+        let remaining: Vec<(i64, String)> = c
+            .prepare("SELECT chunk_id, status FROM async_embed_queue ORDER BY chunk_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![
+                (5, "pending".to_string()),
+                (6, "in_progress".to_string()),
+                (7, "completed".to_string()),
+            ]
+        );
+        assert!(persisted_async_hints(&c, 7).unwrap().is_some());
+    }
 }
 
 #[test]

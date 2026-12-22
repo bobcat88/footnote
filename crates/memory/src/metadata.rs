@@ -960,6 +960,39 @@ pub fn clear_candidate_cache() {
     crate::hot_index::clear();
 }
 
+#[doc(hidden)]
+pub fn candidate_cache_len_for_test() -> usize {
+    candidate_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .len()
+}
+
+#[doc(hidden)]
+pub fn candidate_cache_conn_checks_for_test(
+    c: &Connection,
+    scope: Option<&str>,
+    tags: &[String],
+) -> Result<Vec<(u32, i64, i64, u64)>> {
+    let db_path = c.path().unwrap_or_default();
+    let app_id: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    let key = CandidateCacheKey {
+        db_path: db_path.to_owned(),
+        app_id,
+        scope: scope.map(normalize_scope),
+        tags: normalize_tags_key(tags),
+    };
+    let cache = candidate_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(cache
+        .entries
+        .get(&key)
+        .map(|e| e.conn_checks.clone())
+        .unwrap_or_default())
+}
+
 /// Chunk ids recall may rank, chosen before ranking: live memories of `scope` (global ones plus that project; None: every
 /// scope) and, when `tags` are given, memories sharing one of them or carrying no tag at all (an untagged memory is unknown,
 /// not excluded, so incomplete tagging never hides a relevant memory).
@@ -1114,6 +1147,7 @@ pub fn candidate_pool(
             && entry.instance_id == instance_id
             && entry.generation == generation
         {
+            entry.conn_checks.retain(|c| c.0 != conn_check.0);
             if entry.conn_checks.len() >= MAX_CONN_CHECKS {
                 entry.conn_checks.remove(0);
             }

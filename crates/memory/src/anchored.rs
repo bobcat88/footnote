@@ -63,22 +63,25 @@ struct AnchoredTableFlags {
     anchors: bool,
     tags: bool,
     origins: bool,
+    handoff_context: bool,
 }
 
 fn anchored_table_flags(c: &Connection) -> Result<AnchoredTableFlags> {
     let mut s = c.prepare_cached(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memory_anchors','memory_tags','memory_origin')",
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memory_anchors','memory_tags','memory_origin','memory_handoff_context')",
     )?;
     let mut flags = AnchoredTableFlags {
         anchors: false,
         tags: false,
         origins: false,
+        handoff_context: false,
     };
     for name in s.query_map([], |r| r.get::<_, String>(0))? {
         match name?.as_str() {
             "memory_anchors" => flags.anchors = true,
             "memory_tags" => flags.tags = true,
             "memory_origin" => flags.origins = true,
+            "memory_handoff_context" => flags.handoff_context = true,
             _ => {}
         }
     }
@@ -140,8 +143,9 @@ const ANCHORED_FROM_SQL: &str = "FROM memory_anchors a
          CROSS JOIN memories m ON m.source_id=s.id
          CROSS JOIN chunks ch ON ch.source_id=s.id";
 
-fn anchored_sql(single: bool, tagged: bool) -> String {
-    let where_clause = crate::scope::recall_where(ScopeFilter::Any, tagged);
+fn anchored_sql(single: bool, tagged: bool, has_handoff_context: bool) -> String {
+    let where_clause =
+        crate::scope::recall_where_with_handoff(ScopeFilter::Any, tagged, has_handoff_context);
     if single {
         format!(
             "SELECT ch.id, ch.text, m.observed_at {ANCHORED_FROM_SQL}
@@ -157,8 +161,12 @@ fn anchored_sql(single: bool, tagged: bool) -> String {
     }
 }
 
-fn anchored_in_scope_sql(single: bool, tagged: bool) -> String {
-    let where_clause = crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), tagged);
+fn anchored_in_scope_sql(single: bool, tagged: bool, has_handoff_context: bool) -> String {
+    let where_clause = crate::scope::recall_where_with_handoff(
+        ScopeFilter::GlobalOrOptional("?1"),
+        tagged,
+        has_handoff_context,
+    );
     if single {
         format!(
             "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
@@ -180,8 +188,16 @@ fn anchored_in_scope_sql(single: bool, tagged: bool) -> String {
     }
 }
 
-fn anchored_in_scope_with_anchor_sql(single: bool, tagged: bool) -> String {
-    let where_clause = crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), tagged);
+fn anchored_in_scope_with_anchor_sql(
+    single: bool,
+    tagged: bool,
+    has_handoff_context: bool,
+) -> String {
+    let where_clause = crate::scope::recall_where_with_handoff(
+        ScopeFilter::GlobalOrOptional("?1"),
+        tagged,
+        has_handoff_context,
+    );
     if single {
         format!(
             "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor AS matched_anchor
@@ -204,8 +220,12 @@ fn anchored_in_scope_with_anchor_sql(single: bool, tagged: bool) -> String {
     }
 }
 
-fn anchor_candidates_sql(single: bool, tagged: bool) -> String {
-    let where_clause = crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), tagged);
+fn anchor_candidates_sql(single: bool, tagged: bool, has_handoff_context: bool) -> String {
+    let where_clause = crate::scope::recall_where_with_handoff(
+        ScopeFilter::GlobalOrOptional("?1"),
+        tagged,
+        has_handoff_context,
+    );
     let anchor_pred = if single {
         "a.anchor = ?2"
     } else {
@@ -290,11 +310,11 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
         }))
     };
     if let [single] = anchors {
-        let mut s = c.prepare_cached(&anchored_sql(true, flags.tags))?;
+        let mut s = c.prepare_cached(&anchored_sql(true, flags.tags, flags.handoff_context))?;
         let rows = s.query_map(params![single, limit as i64], map_row)?;
         return Ok(rows.collect::<rusqlite::Result<_>>()?);
     }
-    let mut s = c.prepare_cached(&anchored_sql(false, flags.tags))?;
+    let mut s = c.prepare_cached(&anchored_sql(false, flags.tags, flags.handoff_context))?;
     let rows = s.query_map(
         params![serde_json::to_string(anchors)?, limit as i64],
         map_row,
@@ -389,12 +409,20 @@ pub fn anchored_in_scope(
     };
     let rows = match norm_anchors {
         NormalizedAnchors::Single(single) => {
-            let mut s = c.prepare_cached(&anchored_in_scope_sql(true, flags.tags))?;
+            let mut s = c.prepare_cached(&anchored_in_scope_sql(
+                true,
+                flags.tags,
+                flags.handoff_context,
+            ))?;
             s.query_map(params![scoped_project, single, limit as i64], map_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         }
         NormalizedAnchors::Multi(normalized) => {
-            let mut s = c.prepare_cached(&anchored_in_scope_sql(false, flags.tags))?;
+            let mut s = c.prepare_cached(&anchored_in_scope_sql(
+                false,
+                flags.tags,
+                flags.handoff_context,
+            ))?;
             s.query_map(
                 params![
                     scoped_project,
@@ -478,12 +506,20 @@ pub fn anchored_in_scope_with_anchor(
     };
     let rows = match norm_anchors {
         NormalizedAnchors::Single(single) => {
-            let mut s = c.prepare_cached(&anchored_in_scope_with_anchor_sql(true, flags.tags))?;
+            let mut s = c.prepare_cached(&anchored_in_scope_with_anchor_sql(
+                true,
+                flags.tags,
+                flags.handoff_context,
+            ))?;
             s.query_map(params![scoped_project, single, limit as i64], map_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         }
         NormalizedAnchors::Multi(normalized) => {
-            let mut s = c.prepare_cached(&anchored_in_scope_with_anchor_sql(false, flags.tags))?;
+            let mut s = c.prepare_cached(&anchored_in_scope_with_anchor_sql(
+                false,
+                flags.tags,
+                flags.handoff_context,
+            ))?;
             s.query_map(
                 params![
                     scoped_project,
@@ -661,7 +697,11 @@ fn anchor_candidates(
     }
     let rows: Vec<(i64, i64, String, String, String, String)> = match query.sig_anchors.as_slice() {
         [single] => {
-            let mut s = c.prepare_cached(&anchor_candidates_sql(true, flags.tags))?;
+            let mut s = c.prepare_cached(&anchor_candidates_sql(
+                true,
+                flags.tags,
+                flags.handoff_context,
+            ))?;
             s.query_map(params![scoped_project, single], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -675,7 +715,11 @@ fn anchor_candidates(
             .collect::<rusqlite::Result<Vec<_>>>()?
         }
         many => {
-            let mut s = c.prepare_cached(&anchor_candidates_sql(false, flags.tags))?;
+            let mut s = c.prepare_cached(&anchor_candidates_sql(
+                false,
+                flags.tags,
+                flags.handoff_context,
+            ))?;
             s.query_map(params![scoped_project, serde_json::to_string(many)?], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -955,7 +999,11 @@ fn fts_fallback(
            AND {}
            AND m.kind='fix'
          ORDER BY m.observed_at DESC, ch.id DESC",
-        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?2"), flags.tags)
+        crate::scope::recall_where_with_handoff(
+            ScopeFilter::GlobalOrOptional("?2"),
+            flags.tags,
+            flags.handoff_context,
+        )
     ))?;
     let rows: Vec<(i64, String, String, String, String)> = stmt
         .query_map(params![fts_query, scoped_project], |r| {
@@ -1062,8 +1110,11 @@ pub fn anchored_under(
         return Ok((0, vec![]));
     }
     let project = project.map(normalize_scope);
-    let scope =
-        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?);
+    let scope = crate::scope::recall_where_with_handoff(
+        ScopeFilter::GlobalOrOptional("?1"),
+        crate::has_tags(c)?,
+        crate::has_handoff_context(c)?,
+    );
     let (root_filter, mut args): (Option<&str>, Vec<rusqlite::types::Value>) = if under_norm == "."
     {
         // SQL cannot tell `Cargo.toml` or `Makefile` from `Pool.new`; the sweep's classifier can, on the few distinct candidates.
@@ -1484,7 +1535,12 @@ mod tests {
 
         // Verify EXPLAIN QUERY PLAN for all anchored lookups (never scanning source_status or memory_anchors).
         let tagged = crate::has_tags(&c)?;
-        let scope_where = crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), tagged);
+        let has_hc = crate::has_handoff_context(&c)?;
+        let scope_where = crate::scope::recall_where_with_handoff(
+            ScopeFilter::GlobalOrOptional("?1"),
+            tagged,
+            has_hc,
+        );
         let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>> {
             let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
             let rows = stmt
@@ -1511,17 +1567,19 @@ mod tests {
             );
         };
 
-        let anchored_single_plan =
-            explain(&anchored_sql(true, tagged), &[&"src/main.rs", &10_i64])?;
+        let anchored_single_plan = explain(
+            &anchored_sql(true, tagged, has_hc),
+            &[&"src/main.rs", &10_i64],
+        )?;
         assert_uses_anchor_index("anchored(single)", &anchored_single_plan);
         let anchored_multi_plan = explain(
-            &anchored_sql(false, tagged),
+            &anchored_sql(false, tagged, has_hc),
             &[&"[\"src/main.rs\",\"src/lib.rs\"]", &10_i64],
         )?;
         assert_uses_anchor_index("anchored(multi)", &anchored_multi_plan);
 
         let single_plan = explain(
-            &anchored_in_scope_sql(true, tagged),
+            &anchored_in_scope_sql(true, tagged, has_hc),
             &[&Some("proj"), &"src/main.rs", &10_i64],
         )?;
         assert_uses_anchor_index("anchored_in_scope(single)", &single_plan);
@@ -1533,13 +1591,13 @@ mod tests {
         );
 
         let multi_plan = explain(
-            &anchored_in_scope_sql(false, tagged),
+            &anchored_in_scope_sql(false, tagged, has_hc),
             &[&Some("proj"), &"[\"src/main.rs\",\"src/lib.rs\"]", &10_i64],
         )?;
         assert_uses_anchor_index("anchored_in_scope(multi)", &multi_plan);
 
         let with_anchor_single_plan = explain(
-            &anchored_in_scope_with_anchor_sql(true, tagged),
+            &anchored_in_scope_with_anchor_sql(true, tagged, has_hc),
             &[&Some("proj"), &"src/main.rs", &10_i64],
         )?;
         assert_uses_anchor_index(
@@ -1554,7 +1612,7 @@ mod tests {
         );
 
         let with_anchor_multi_plan = explain(
-            &anchored_in_scope_with_anchor_sql(false, tagged),
+            &anchored_in_scope_with_anchor_sql(false, tagged, has_hc),
             &[&Some("proj"), &"[\"src/main.rs\",\"src/lib.rs\"]", &10_i64],
         )?;
         assert_uses_anchor_index(
@@ -1563,13 +1621,13 @@ mod tests {
         );
 
         let cand_single_plan = explain(
-            &anchor_candidates_sql(true, tagged),
+            &anchor_candidates_sql(true, tagged, has_hc),
             &[&Some("proj"), &"err:code:E0382"],
         )?;
         assert_uses_anchor_index("anchor_candidates(single)", &cand_single_plan);
 
         let cand_multi_plan = explain(
-            &anchor_candidates_sql(false, tagged),
+            &anchor_candidates_sql(false, tagged, has_hc),
             &[&Some("proj"), &"[\"err:code:E0382\",\"err:code:E0502\"]"],
         )?;
         assert_uses_anchor_index("anchor_candidates(multi)", &cand_multi_plan);

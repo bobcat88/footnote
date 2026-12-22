@@ -253,7 +253,11 @@ pub(crate) fn agent_memory_source(
     chunk: i64,
     project: Option<&str>,
 ) -> Result<i64> {
-    let live = crate::scope::recall_where(ScopeFilter::GlobalOrNonEmpty("?2"), crate::has_tags(c)?);
+    let live = crate::scope::recall_where_with_handoff(
+        ScopeFilter::GlobalOrNonEmpty("?2"),
+        crate::has_tags(c)?,
+        crate::has_handoff_context(c)?,
+    );
     c.query_row(
         &format!("SELECT m.source_id FROM chunks c JOIN memories m ON m.source_id=c.source_id JOIN sources s ON s.id=m.source_id
                   WHERE c.id=?1 AND {live}"),
@@ -304,7 +308,7 @@ pub fn agent_can_read_in_context(
     if kind == "session" && scope == "global" {
         return Ok(false);
     }
-    if kind == "session" && crate::has_handoff_context(c)? {
+    if crate::has_handoff_context(c)? {
         let stored_ctx: Option<String> = c
             .query_row(
                 "SELECT context FROM memory_handoff_context WHERE source_id=?1",

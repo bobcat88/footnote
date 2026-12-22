@@ -300,6 +300,38 @@ mod window_read_tests {
         );
     }
 
+    #[cfg(all(feature = "code", windows))]
+    #[test]
+    fn code_db_in_normalizes_windows_casing_and_resolves_legacy_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let a = super::super::code_db_in(&state, Path::new(r"c:\Foo\Bar")).unwrap();
+        let b = super::super::code_db_in(&state, Path::new(r"C:\foo\bar")).unwrap();
+        let c = super::super::code_db_in(&state, Path::new("c:/Foo/Bar/")).unwrap();
+        let d = super::super::code_db_in(&state, Path::new(r"\\?\C:\Foo\Bar")).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(a, d);
+
+        let mixed_root = tmp.path().join("MixedCaseRepo");
+        std::fs::create_dir_all(&mixed_root).unwrap();
+        let norm_db = super::super::code_db_in(&state, &mixed_root).unwrap();
+        let legacy_key = footnote_core::hash(
+            super::super::canonical(&mixed_root)
+                .unwrap()
+                .to_string_lossy()
+                .as_bytes(),
+        );
+        let legacy_db = state.join("code").join(format!("{}.db", &legacy_key[..16]));
+        assert_ne!(norm_db, legacy_db);
+        std::fs::create_dir_all(legacy_db.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_db, b"legacy").unwrap();
+        assert_eq!(
+            super::super::resolve_code_db_in(&state, &mixed_root).unwrap(),
+            legacy_db
+        );
+    }
+
     #[cfg(feature = "code")]
     #[test]
     fn worktree_main_root_rejects_forged_commondir_and_missing_backpointer() {

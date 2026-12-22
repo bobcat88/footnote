@@ -1648,3 +1648,94 @@ fn xlsx_streaming_matches_range_when_first_columns_are_empty() {
     assert_eq!(streamed, "# Résumé\n | val1 |  | val2\nleft\n");
     assert_eq!(streamed, dense[0].text);
 }
+
+#[test]
+fn xlsx_rejects_worksheet_target_inside_unread_media() {
+    let mut entries = sample_xlsx_entries();
+    let media_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="media/sheet1.bin"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#;
+    for (name, content) in &mut entries {
+        if *name == "xl/_rels/workbook.xml.rels" {
+            *content = media_rels;
+        }
+    }
+    entries.push((
+        "xl/media/sheet1.bin",
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#,
+    ));
+    let err = extract_office(&build_zip(&entries), "xlsx").unwrap_err();
+    assert!(format!("{err:#}").contains("unread media"), "{err:#}");
+}
+
+#[test]
+fn xlsx_pass_two_rejects_forged_header_media_bin() {
+    let size = MAX_XML_BYTES as usize + 64_000;
+    let mut bytes = build_xlsx_with_extra_entries(0, &[("xl/media/sheet1.bin", size)]);
+    forge_zip_entry_uncompressed_size(&mut bytes, b"xl/media/sheet1.bin", 16);
+    let err = extract_office(&bytes, "xlsx").unwrap_err();
+    assert!(forged_size_rejected(&format!("{err:#}")), "{err:#}");
+}
+
+#[test]
+fn xlsx_preflight_rejects_excess_sheets_before_calamine() {
+    let mut entries = sample_xlsx_entries();
+    let mut sheets = String::new();
+    for i in 1..=MAX_PAGES + 1 {
+        sheets.push_str(&format!(
+            r#"<sheet name="S{i}" sheetId="{i}" r:id="rId{i}"/>"#
+        ));
+    }
+    let workbook = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>{sheets}</sheets>
+</workbook>"#
+    );
+    for (name, content) in &mut entries {
+        if *name == "xl/workbook.xml" {
+            *content = workbook.as_str();
+        }
+    }
+    let err = extract_office(&build_zip(&entries), "xlsx").unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("workbook exceeds {MAX_PAGES} sheets")),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn xlsx_preflight_rejects_duplicate_worksheet_targets() {
+    let mut entries = sample_xlsx_entries();
+    let dup_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#;
+    for (name, content) in &mut entries {
+        if *name == "xl/_rels/workbook.xml.rels" {
+            *content = dup_rels;
+        }
+    }
+    let err = extract_office(&build_zip(&entries), "xlsx").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("duplicate worksheet target"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn xlsx_with_legitimate_drawing_image_rel_still_extracts() {
+    let mut entries = sample_xlsx_entries();
+    let drawing_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+    entries.push(("xl/drawings/_rels/drawing1.xml.rels", drawing_rels));
+    entries.push(("xl/media/image1.png", "not-a-real-png-but-small"));
+    let ex = extract_office(&build_zip(&entries), "xlsx").unwrap();
+    assert!(ex.pages[0].text.contains("Précision FR"));
+}

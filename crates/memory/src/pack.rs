@@ -456,7 +456,7 @@ fn build_pack(
     if let Some(v) = handoff {
         acc.push_handoff(v)?;
     }
-    let guard = crate::scope::recall_guard(tagged);
+    let guard = crate::scope::recall_guard_with_handoff(tagged, crate::has_handoff_context(c)?);
     for (scope_global, mut filter) in buckets {
         filter.push_str(&guard);
         if fill_pack_bucket(c, &mut acc, p, since, today, scope_global, &filter)? {

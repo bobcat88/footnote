@@ -196,10 +196,53 @@ fn join_safe(container: &str, tail: &str) -> Option<String> {
     }
 }
 
+/// Canonical string key for hashing local filesystem paths.
+///
+/// Unchanged on Unix (case-sensitive). On Windows, normalizes `/` to `\`,
+/// strips `\\?\` (mapping `\\?\UNC\` to `\\`), trims trailing separators
+/// (preserving a bare drive root like `c:\`), and lowercases so equivalent
+/// NTFS paths hash identically across CLI, daemon, hooks, MCP, and Launcher.
+#[must_use]
+pub fn path_hash_key(path: &std::path::Path) -> String {
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy().replace('/', "\\");
+        let unprefixed = if s
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+        {
+            format!(r"\\{}", s.get(8..).unwrap_or_default())
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            s
+        };
+        let trimmed = unprefixed.trim_end_matches('\\');
+        let normalized = if trimmed.len() == 2
+            && trimmed
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            && trimmed.as_bytes().get(1) == Some(&b':')
+        {
+            format!(r"{trimmed}\")
+        } else if trimmed.is_empty() && !unprefixed.is_empty() {
+            r"\".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        normalized.to_lowercase()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        map_with_spec, normalize_path_key, strip_windows_verbatim_drive_str,
+        map_with_spec, normalize_path_key, path_hash_key, strip_windows_verbatim_drive_str,
         strip_windows_verbatim_str,
     };
 
@@ -324,5 +367,22 @@ mod tests {
             map_with_spec("/workspaces/footnote", r"C:\work\repos=/workspaces"),
             "/workspaces/footnote"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_hash_key_normalizes_windows_casing_slashes_and_verbatim() {
+        use std::path::Path;
+        let expected = r"c:\foo\bar";
+        assert_eq!(path_hash_key(Path::new(r"C:\Foo\Bar")), expected);
+        assert_eq!(path_hash_key(Path::new("c:/foo/bar/")), expected);
+        assert_eq!(path_hash_key(Path::new(r"\\?\C:\Foo\Bar")), expected);
+        assert_eq!(
+            path_hash_key(Path::new(r"\\?\UNC\Srv\Share\")),
+            r"\\srv\share"
+        );
+        assert_eq!(path_hash_key(Path::new("//srv/share")), r"\\srv\share");
+        assert_eq!(path_hash_key(Path::new(r"C:\")), r"c:\");
+        assert_eq!(path_hash_key(Path::new("c:/")), r"c:\");
     }
 }

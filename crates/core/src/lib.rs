@@ -17,6 +17,7 @@ pub mod path_map;
 pub mod plugin_verify;
 pub mod routing;
 pub mod state;
+pub use path_map::path_hash_key;
 
 /// Resolve an executable by its path relative to the Windows system directory.
 #[cfg(windows)]

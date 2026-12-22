@@ -124,7 +124,8 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> 
     // counted in pass 1. Unnamed or unreadable names fail closed (inflated).
     let mut actual_total: u64 = 0;
     for i in 0..entry_count {
-        if let Some(Ok(name)) = archive.name_for_index(i)
+        if label != ".xlsx"
+            && let Some(Ok(name)) = archive.name_for_index(i)
             && is_unread_media(&name)
         {
             continue;

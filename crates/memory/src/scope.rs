@@ -44,10 +44,6 @@ pub(crate) fn live_where(scope: ScopeFilter<'_>) -> String {
 
 /// Automatic recall never ranks a handoff, even by explicit tag, anchor or association.
 /// Older stores without the optional tag table can still contain global session notes.
-pub(crate) fn recall_where(scope: ScopeFilter<'_>, tagged: bool) -> String {
-    recall_where_with_handoff(scope, tagged, false)
-}
-
 pub(crate) fn recall_where_with_handoff(
     scope: ScopeFilter<'_>,
     tagged: bool,
@@ -60,13 +56,13 @@ pub(crate) fn recall_where_with_handoff(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn recall_guard(tagged: bool) -> String {
     recall_guard_with_handoff(tagged, false)
 }
 
 /// Like [`recall_guard`], also excluding any row present in `memory_handoff_context` when that table exists (#856).
-/// Callers that do not pass `has_handoff_context(c)?` keep using [`recall_guard`] so pre-#666 databases without the
-/// lazily-created table continue working read-only.
+/// Callers pass `has_handoff_context(c)?` so pre-#666 databases without the lazily-created table continue working read-only.
 pub(crate) fn recall_guard_with_handoff(tagged: bool, has_handoff_context: bool) -> String {
     let mut sql = format!(" AND (m.kind!='session' OR {MEMORY_SCOPE}!='global')");
     if tagged {
@@ -481,6 +477,129 @@ mod tests {
         let _ = crate::active_public_memories(&c, &[keyed_id])?;
         assert!(recall_guard_with_handoff(true, true).contains("memory_handoff_context"));
         assert!(!recall_guard(true).contains("memory_handoff_context"));
+        Ok(())
+    }
+
+    #[test]
+    fn keyed_handoff_context_isolates_remaining_callers_even_when_kind_or_tag_changes() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("handoff932.db"), true)?;
+        let saved = crate::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "proj",
+                "observed_at": "2026-12-22",
+                "text": "Secret branch handoff touching src/secret.rs alpha beta gamma delta.",
+                "tags": ["handoff"],
+                "code": ["src/secret.rs"],
+            }]),
+            &[],
+            "cli",
+            Some("proj"),
+            Some("wt-secret"),
+        )?;
+        let keyed_id = saved["stored"][0]["id"].as_i64().unwrap();
+        let src_id: i64 = c.query_row(
+            "SELECT source_id FROM chunks WHERE id=?1",
+            [keyed_id],
+            |r| r.get(0),
+        )?;
+        // Strip the `handoff` tag AND mutate `kind` to `fact` while keeping `memory_handoff_context`.
+        c.execute(
+            "DELETE FROM memory_tags WHERE source_id=?1 AND tag='handoff'",
+            [src_id],
+        )?;
+        c.execute(
+            "UPDATE memories SET kind='fact' WHERE source_id=?1",
+            [src_id],
+        )?;
+
+        let anchors = vec!["src/secret.rs".to_string()];
+        assert!(crate::anchored(&c, &anchors, 10)?.is_empty());
+        assert!(crate::anchored_in_scope(&c, &anchors, Some("proj"), 10)?.is_empty());
+        let (under_n, under_rows) = crate::anchored_under(&c, "src", Some("proj"), 10)?;
+        assert_eq!(under_n, 0);
+        assert!(under_rows.is_empty());
+        assert!(crate::store_ops::agent_memory_source(&c, keyed_id, Some("proj")).is_err());
+        assert!(!crate::agent_can_read_in_context(
+            &c,
+            keyed_id,
+            Some("proj"),
+            None
+        )?);
+        assert!(crate::agent_can_read_in_context(
+            &c,
+            keyed_id,
+            Some("proj"),
+            Some("wt-secret")
+        )?);
+        let (pack, _) = crate::context_pack(
+            &c,
+            Some("proj"),
+            4000,
+            10,
+            "2026-12-01",
+            "2026-12-22",
+            crate::PackMode::Full,
+        )?;
+        let pack_ids: Vec<i64> = pack["memories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_i64())
+            .collect();
+        assert!(!pack_ids.contains(&keyed_id));
+
+        // Near-duplicate check in `remember` (origin=mcp) must NOT deduplicate against keyed row.
+        let dup_probe = crate::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "fact",
+                "scope": "proj",
+                "observed_at": "2026-12-22",
+                "text": "Secret branch handoff touching src/secret.rs alpha beta gamma delta.",
+            }]),
+            &[],
+            "mcp",
+            Some("proj"),
+            None,
+        )?;
+        assert_eq!(dup_probe["duplicates"].as_u64().unwrap(), 0);
+        assert_eq!(dup_probe["stored"].as_array().unwrap().len(), 1);
+
+        // Rescope must keep the keyed row's `memory_handoff_context` in its path even with kind='fact'.
+        crate::rescope(&mut c, "proj", "proj2")?;
+        let new_path: String =
+            c.query_row("SELECT path FROM sources WHERE id=?1", [src_id], |r| {
+                r.get(0)
+            })?;
+        let expected_path = crate::store_ops::scoped_path(
+            "proj2",
+            "fact",
+            "Secret branch handoff touching src/secret.rs alpha beta gamma delta.",
+            Some("wt-secret"),
+        );
+        assert_eq!(new_path, expected_path);
+
+        // Legacy DB without `memory_handoff_context` must keep working across all callers.
+        c.execute_batch("DROP TABLE memory_handoff_context;")?;
+        assert!(!crate::has_handoff_context(&c)?);
+        let _ = crate::anchored(&c, &anchors, 10)?;
+        let _ = crate::anchored_in_scope(&c, &anchors, Some("proj2"), 10)?;
+        let _ = crate::anchored_under(&c, "src", Some("proj2"), 10)?;
+        let _ = crate::store_ops::agent_memory_source(&c, keyed_id, Some("proj2"))?;
+        let _ = crate::agent_can_read_in_context(&c, keyed_id, Some("proj2"), None)?;
+        let _ = crate::context_pack(
+            &c,
+            Some("proj2"),
+            4000,
+            10,
+            "2026-12-01",
+            "2026-12-22",
+            crate::PackMode::Full,
+        )?;
         Ok(())
     }
 }

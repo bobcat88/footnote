@@ -541,7 +541,7 @@ pub fn endpoint_name(db: &Path) -> String {
             })
         })
         .unwrap_or(absolute);
-    let digest = crate::app::hash(canonical.to_string_lossy().as_bytes());
+    let digest = crate::app::hash(footnote_core::path_hash_key(&canonical).as_bytes());
     format!("footnote-{}", &digest[..16])
 }
 
@@ -1886,6 +1886,16 @@ mod tests {
         assert_eq!(before, endpoint_name(&std::fs::canonicalize(db).unwrap()));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_name_normalizes_windows_casing_slashes_and_verbatim() {
+        let upper = endpoint_name(Path::new(r"C:\Temp\Fn898\Memory.db"));
+        let lower = endpoint_name(Path::new("c:/temp/fn898/memory.db"));
+        let verbatim = endpoint_name(Path::new(r"\\?\C:\Temp\Fn898\memory.db"));
+        assert_eq!(upper, lower);
+        assert_eq!(upper, verbatim);
+    }
+
     #[test]
     fn null_id_error_ends_pipeline_immediately() {
         let token = "a".repeat(64);
@@ -2916,5 +2926,32 @@ mod tests {
             "no new session once exiting"
         );
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn trim_idle_caches_clears_memory_candidate_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = footnote_search::store::open(&dir.path().join("idle-mem.db"), true).unwrap();
+        footnote_memory::remember(
+            &mut footnote_search::store::open(&dir.path().join("idle-mem.db"), true).unwrap(),
+            &serde_json::json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "Idle cache eviction test fact.",
+                "observed_at": "2026-12-22"
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let _ = footnote_memory::candidate_pool(&db, Some("alpha"), &[]).unwrap();
+        assert!(footnote_memory::candidate_cache_len_for_test() > 0);
+        let prev_in_flight = crate::mcp::IN_FLIGHT.swap(0, Ordering::SeqCst);
+        let mut unloaded = None;
+        trim_idle_caches(Some(Duration::from_secs(0)), 0, &mut unloaded);
+        crate::mcp::IN_FLIGHT.store(prev_in_flight, Ordering::SeqCst);
+        assert!(unloaded.is_some());
+        assert_eq!(footnote_memory::candidate_cache_len_for_test(), 0);
     }
 }

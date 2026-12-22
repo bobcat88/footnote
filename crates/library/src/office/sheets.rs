@@ -1,4 +1,7 @@
-use super::{MAX_PAGES, MAX_UTF8_BYTES, MAX_ZIP_TOTAL_BYTES, open_bounded_zip, read_zip_entry};
+use super::{
+    MAX_PAGES, MAX_UTF8_BYTES, MAX_ZIP_TOTAL_BYTES, is_unread_media, open_bounded_zip,
+    read_zip_entry,
+};
 use crate::extract::Page;
 use anyhow::{Context, Result, bail};
 use calamine::{CellType, Data, DataRef, Ods, Range, Reader, ReaderRef, Xls, Xlsx, XlsxError};
@@ -858,10 +861,233 @@ pub(super) fn contain_xls_panic<T>(
     std::panic::catch_unwind(parse).map_err(|_| anyhow::anyhow!("malformed .xls workbook"))?
 }
 
+const MAX_XLSX_DEFINED_NAMES: usize = 4_096;
+
+fn read_zip_entry_ci(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    target: &str,
+) -> Result<Option<String>> {
+    if let Some(xml) = read_zip_entry(archive, target)? {
+        return Ok(Some(xml));
+    }
+    let matched = (0..archive.len()).find_map(|i| {
+        archive
+            .name_for_index(i)
+            .and_then(std::result::Result::ok)
+            .filter(|name| name.eq_ignore_ascii_case(target))
+            .map(std::borrow::Cow::into_owned)
+    });
+    match matched {
+        Some(name) => read_zip_entry(archive, &name),
+        None => Ok(None),
+    }
+}
+
+fn resolve_ooxml_target(base_dir: &str, raw_target: &str) -> Option<String> {
+    let normalized = raw_target.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return None;
+    }
+    let combined = if let Some(abs) = normalized.strip_prefix('/') {
+        abs.to_string()
+    } else if base_dir.is_empty() {
+        normalized
+    } else {
+        format!("{base_dir}/{normalized}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+        } else {
+            parts.push(seg);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn parse_ooxml_rels(xml: &str) -> Result<Vec<(String, String, String, bool)>> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "Relationship" => {
+                let mut id = String::new();
+                let mut rel_type = String::new();
+                let mut target = String::new();
+                let mut external = false;
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    let raw = attr.value.as_ref();
+                    let val = quick_xml::escape::unescape(raw)
+                        .map_or_else(|_| raw.to_string(), std::borrow::Cow::into_owned);
+                    if key.eq_ignore_ascii_case("Id") {
+                        id = val;
+                    } else if key.eq_ignore_ascii_case("Type") {
+                        rel_type = val;
+                    } else if key.eq_ignore_ascii_case("Target") {
+                        target = val;
+                    } else if key.eq_ignore_ascii_case("TargetMode") {
+                        external = val.eq_ignore_ascii_case("external");
+                    }
+                }
+                out.push((id, rel_type, target, external));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => return Err(anyhow::anyhow!("malformed .xlsx relationships XML: {err}")),
+        }
+    }
+    Ok(out)
+}
+
+fn rel_allows_unread_media(rel_type: &str, include_non_sheet_parts: bool) -> bool {
+    const BASE_ALLOWED: [&str; 6] = [
+        "/image",
+        "/thumbnail",
+        "/audio",
+        "/video",
+        "/oleObject",
+        "/printerSettings",
+    ];
+    const EXTRA_ALLOWED: [&str; 5] = ["/drawing", "/vmlDrawing", "/chart", "/theme", "/hyperlink"];
+    BASE_ALLOWED.iter().any(|s| rel_type.ends_with(s))
+        || (include_non_sheet_parts && EXTRA_ALLOWED.iter().any(|s| rel_type.ends_with(s)))
+}
+
+fn ensure_xlsx_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
+    let mut wb_path = "xl/workbook.xml".to_string();
+    if let Some(root_rels_xml) = read_zip_entry_ci(archive, "_rels/.rels")? {
+        for (_id, rel_type, target, external) in parse_ooxml_rels(&root_rels_xml)? {
+            if external {
+                continue;
+            }
+            let Some(resolved) = resolve_ooxml_target("", &target) else {
+                continue;
+            };
+            if rel_type.ends_with("/officeDocument") {
+                if is_unread_media(&resolved) {
+                    bail!(".xlsx workbook target {resolved} points into unread media");
+                }
+                wb_path = resolved;
+            } else if is_unread_media(&resolved) && !rel_allows_unread_media(&rel_type, false) {
+                bail!(".xlsx relationship target {resolved} points into unread media");
+            }
+        }
+    }
+
+    let (base_dir, wb_rels_path) = match wb_path.rsplit_once('/') {
+        Some((dir, file)) => (dir.to_string(), format!("{dir}/_rels/{file}.rels")),
+        None => (String::new(), format!("_rels/{wb_path}.rels")),
+    };
+
+    let mut sheet_rids = std::collections::HashSet::new();
+    if let Some(wb_xml) = read_zip_entry_ci(archive, &wb_path)? {
+        let mut reader = XmlReader::from_str(&wb_xml);
+        let mut sheet_count = 0usize;
+        let mut defined_count = 0usize;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e) | Event::Empty(e)) => match e.local_name().as_ref() {
+                    "sheet" => {
+                        sheet_count = sheet_count.saturating_add(1);
+                        if sheet_count > MAX_PAGES {
+                            bail!("workbook exceeds {MAX_PAGES} sheets");
+                        }
+                        for attr in e.attributes().flatten() {
+                            let key = attr.key.as_ref();
+                            if key == "r:id" || key.ends_with(":id") {
+                                let raw = attr.value.as_ref();
+                                let rid = quick_xml::escape::unescape(raw)
+                                    .map_or_else(|_| raw.to_string(), std::borrow::Cow::into_owned);
+                                if !rid.is_empty() && !sheet_rids.insert(rid) {
+                                    bail!("duplicate worksheet relationship in .xlsx workbook");
+                                }
+                            }
+                        }
+                    }
+                    "definedName" => {
+                        defined_count = defined_count.saturating_add(1);
+                        if defined_count > MAX_XLSX_DEFINED_NAMES {
+                            bail!("workbook exceeds {MAX_XLSX_DEFINED_NAMES} defined names");
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) => break,
+                Ok(_) => {}
+                Err(err) => return Err(anyhow::anyhow!("malformed .xlsx workbook XML: {err}")),
+            }
+        }
+    }
+
+    if let Some(wb_rels_xml) = read_zip_entry_ci(archive, &wb_rels_path)? {
+        let mut seen_targets = std::collections::HashSet::new();
+        for (id, rel_type, target, external) in parse_ooxml_rels(&wb_rels_xml)? {
+            if external {
+                continue;
+            }
+            let Some(resolved) = resolve_ooxml_target(&base_dir, &target) else {
+                if sheet_rids.contains(&id) {
+                    bail!("invalid worksheet target in .xlsx workbook");
+                }
+                continue;
+            };
+            if sheet_rids.contains(&id) {
+                if !seen_targets.insert(resolved.to_ascii_lowercase()) {
+                    bail!("duplicate worksheet target in .xlsx workbook");
+                }
+                if is_unread_media(&resolved) {
+                    bail!("worksheet target {resolved} points into unread media");
+                }
+            } else if is_unread_media(&resolved) && !rel_allows_unread_media(&rel_type, false) {
+                bail!(".xlsx relationship target {resolved} points into unread media");
+            }
+        }
+    }
+
+    let other_rels: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            archive
+                .name_for_index(i)
+                .and_then(std::result::Result::ok)
+                .map(std::borrow::Cow::into_owned)
+        })
+        .filter(|name| {
+            let norm = name.replace('\\', "/");
+            norm.to_ascii_lowercase().ends_with(".rels")
+                && !norm.eq_ignore_ascii_case("_rels/.rels")
+                && !norm.eq_ignore_ascii_case(&wb_rels_path)
+        })
+        .collect();
+    for rels_name in other_rels {
+        let norm = rels_name.replace('\\', "/");
+        let owner_base = norm.rsplit_once("/_rels/").map_or("", |(dir, _)| dir);
+        if let Some(xml) = read_zip_entry(archive, &rels_name)? {
+            for (_id, rel_type, target, external) in parse_ooxml_rels(&xml)? {
+                if external {
+                    continue;
+                }
+                if let Some(resolved) = resolve_ooxml_target(owner_base, &target)
+                    && is_unread_media(&resolved)
+                    && !rel_allows_unread_media(&rel_type, true)
+                {
+                    bail!(".xlsx relationship target {resolved} points into unread media");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<Vec<Page>> {
     match ext {
         "xlsx" => {
-            open_bounded_zip(bytes, ".xlsx")?;
+            let mut archive = open_bounded_zip(bytes, ".xlsx")?;
+            ensure_xlsx_bounds(&mut archive)?;
             let mut wb = Xlsx::new(Cursor::new(bytes)).context("opening .xlsx workbook")?;
             let names = wb.sheet_names();
             if names.len() > MAX_PAGES {

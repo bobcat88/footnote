@@ -17,16 +17,17 @@ use crate::store_ops::{
 
 mod async_embed;
 pub use async_embed::{
-    ASYNC_EMBED_QUEUE_TABLE, AsyncEmbedConfig, AsyncEmbedDrainReport, AsyncEmbedEnqueueReport,
-    AsyncEmbedMode, AsyncEmbedQueueCounts, async_embed_backoff_secs, async_embed_queue_counts,
-    cancel_for_chunks, drain_async_embed_queue, drain_async_embed_queue_for_models,
+    ASYNC_EMBED_PRUNE_BATCH_LIMIT, ASYNC_EMBED_QUEUE_TABLE, ASYNC_EMBED_TERMINAL_RETENTION_SECS,
+    AsyncEmbedConfig, AsyncEmbedDrainReport, AsyncEmbedEnqueueReport, AsyncEmbedMode,
+    AsyncEmbedQueueCounts, async_embed_backoff_secs, async_embed_queue_counts, cancel_for_chunks,
+    drain_async_embed_queue, drain_async_embed_queue_for_models,
     drain_async_embed_queue_with_models, drain_async_embed_queue_with_resolved_models,
     enqueue_async_embeds, ensure_async_embed_queue, has_failed_async_embeds,
     has_failed_async_embeds_for_models, has_pending_async_embeds,
     has_pending_async_embeds_for_models, next_async_embed_wake_at,
     next_async_embed_wake_at_for_models, pending_embedding_chunks, persisted_async_hints,
-    reclaim_stale_inflight, reconcile_missing_async_embeds, requeue_failed_for_models,
-    resolve_drain_models,
+    prune_terminal_async_embed_jobs, reclaim_stale_inflight, reconcile_missing_async_embeds,
+    requeue_failed_for_models, resolve_drain_models,
 };
 use async_embed::{
     cancel_for_chunks_in_tx, enqueue_async_embeds_in_tx, enqueue_error_to_json,
@@ -355,9 +356,10 @@ fn near_duplicate_existing(
     text: &str,
     cache: &mut HashMap<(String, String), Vec<DedupCandidate>>,
 ) -> Result<Option<i64>> {
-    near_duplicate_existing_with_flags(tx, scope, kind, text, cache, None, None)
+    near_duplicate_existing_with_flags(tx, scope, kind, text, cache, None, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn near_duplicate_existing_with_flags(
     tx: &Connection,
     scope: &str,
@@ -366,6 +368,7 @@ fn near_duplicate_existing_with_flags(
     cache: &mut HashMap<(String, String), Vec<DedupCandidate>>,
     known_has_search_fts: Option<bool>,
     known_has_tags: Option<bool>,
+    known_has_handoff_context: Option<bool>,
 ) -> Result<Option<i64>> {
     if scope == "personal" {
         return Ok(None);
@@ -377,12 +380,19 @@ fn near_duplicate_existing_with_flags(
     let mut probe = DedupProbe::new(text, &tokens);
     let key = (scope.to_owned(), kind.to_owned());
     if !cache.contains_key(&key) {
+        let has_hc = match known_has_handoff_context {
+            Some(v) => v,
+            None => has_handoff_context(tx)?,
+        };
         let guard = if kind == "session" {
             let tagged = match known_has_tags {
                 Some(v) => v,
                 None => has_tags(tx)?,
             };
-            crate::scope::recall_guard(tagged)
+            crate::scope::recall_guard_with_handoff(tagged, has_hc)
+        } else if has_hc {
+            " AND NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)"
+                .to_string()
         } else {
             String::new()
         };
@@ -960,6 +970,7 @@ impl<'a> SaveBatch<'a> {
                 &mut self.dedup_candidates,
                 Some(self.has_search_fts),
                 Some(self.has_tags),
+                Some(self.has_handoff_context),
             )?
         {
             self.duplicates += 1;

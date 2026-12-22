@@ -21,6 +21,10 @@ use crate::SUPERSESSION_COSINE_THRESHOLD;
 use crate::metadata::has_table;
 
 pub const ASYNC_EMBED_QUEUE_TABLE: &str = "async_embed_queue";
+/// Retention window for terminal `async_embed_queue` rows (`completed`, `failed`, `cancelled`, `dropped`).
+pub const ASYNC_EMBED_TERMINAL_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+/// Maximum number of expired terminal rows deleted per prune pass.
+pub const ASYNC_EMBED_PRUNE_BATCH_LIMIT: usize = 512;
 
 const ASYNC_EMBED_QUEUE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS async_embed_queue(
@@ -1271,6 +1275,66 @@ where
     drain_async_embed_queue_for_models(c, None, config, now, embed_fn)
 }
 
+fn has_prunable_terminal(c: &Connection, cutoff: i64) -> Result<bool> {
+    let found: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM async_embed_queue
+                 WHERE status IN ('completed', 'failed', 'cancelled', 'dropped')
+                   AND updated_at <= ?1
+             )",
+        )?
+        .query_row([cutoff], |r| r.get(0))?;
+    Ok(found)
+}
+
+fn prune_terminal_in_tx(
+    tx: &Connection,
+    now: i64,
+    retention_secs: i64,
+    limit: usize,
+) -> Result<usize> {
+    if retention_secs <= 0 || limit == 0 || !has_table(tx, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(0);
+    }
+    let cutoff = now.saturating_sub(retention_secs);
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let deleted = tx
+        .prepare_cached(
+            "DELETE FROM async_embed_queue
+             WHERE id IN (
+                 SELECT id FROM async_embed_queue
+                 WHERE status IN ('completed', 'failed', 'cancelled', 'dropped')
+                   AND updated_at <= ?1
+                 ORDER BY updated_at ASC, id ASC
+                 LIMIT ?2
+             )",
+        )?
+        .execute(params![cutoff, limit_i64])?;
+    Ok(deleted)
+}
+
+/// Prune expired terminal rows (`completed`, `failed`, `cancelled`, `dropped`) from
+/// `async_embed_queue` in bounded batches while preserving active and recent rows (#909).
+pub fn prune_terminal_async_embed_jobs(
+    c: &mut Connection,
+    now: i64,
+    retention_secs: i64,
+    limit: usize,
+) -> Result<usize> {
+    if retention_secs <= 0 || limit == 0 || !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(0);
+    }
+    let cutoff = now.saturating_sub(retention_secs);
+    if !has_prunable_terminal(c, cutoff)? {
+        return Ok(0);
+    }
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let deleted = prune_terminal_in_tx(&tx, now, retention_secs, limit)?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
 /// Drain due jobs from `async_embed_queue`, optionally restricted to `allowed_models` (#823).
 /// Jobs for models outside `allowed_models` remain untouched in their current state.
 pub fn drain_async_embed_queue_for_models<F>(
@@ -1294,6 +1358,17 @@ where
         ..AsyncEmbedDrainReport::default()
     };
     if claimed.is_empty() {
+        let cutoff = now.saturating_sub(ASYNC_EMBED_TERMINAL_RETENTION_SECS);
+        if has_prunable_terminal(c, cutoff)? {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            prune_terminal_in_tx(
+                &tx,
+                now,
+                ASYNC_EMBED_TERMINAL_RETENTION_SECS,
+                ASYNC_EMBED_PRUNE_BATCH_LIMIT,
+            )?;
+            tx.commit()?;
+        }
         return Ok(report);
     }
 
@@ -1554,6 +1629,12 @@ where
             }
         }
     }
+    prune_terminal_in_tx(
+        &tx,
+        now,
+        ASYNC_EMBED_TERMINAL_RETENTION_SECS,
+        ASYNC_EMBED_PRUNE_BATCH_LIMIT,
+    )?;
     tx.commit()?;
 
     Ok(report)
