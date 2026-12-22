@@ -11,7 +11,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::super::quant::{
-    blob_i8, dot_kernel, dot_query_vnni_kernel, quantize_query, sum_i8_simd_prefix,
+    blob_i8, dot_kernel, dot_query_vnni_kernel, quantize_query_values, sum_i8_simd_prefix,
     validate_vector_blob,
 };
 use super::super::{chunk_vector_signature, record_signature};
@@ -758,7 +758,7 @@ fn evaluate_queries(
                 q.query_id
             );
         }
-        let (qi, q_scale) = quantize_query(qv);
+        let (qi, q_scale) = quantize_query_values(qv);
         if q_scale == 0.0 {
             bail!("held-out query '{}' has zero norm", q.query_id);
         }

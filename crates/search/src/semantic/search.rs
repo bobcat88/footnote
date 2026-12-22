@@ -697,7 +697,7 @@ fn adaptive_eligible_count(
 fn adaptive_direct_scores(
     c: &Connection,
     recipes: &[ResolvedModel],
-    qvecs: &[Vec<f64>],
+    qvecs: &[Arc<[f32]>],
     within_limit: bool,
     structured: bool,
     eligible: Option<&HashSet<i64>>,
@@ -849,7 +849,7 @@ fn exceeds_scan_limit(c: &Connection, identity: &str, limit: usize) -> Result<bo
 fn dense_scores(
     c: &Connection,
     recipes: &[ResolvedModel],
-    qvecs: &[Vec<f64>],
+    qvecs: &[Arc<[f32]>],
     lex: &FxHashMap<(u8, i64), f64>,
     scan: bool,
     keep: impl Fn(&str, i64) -> bool,
@@ -1387,7 +1387,7 @@ mod tests {
             return; // models are not in a fresh checkout; the root crate's tests cover the CLI path
         }
         let texts = vec!["checkpoint latency and concurrent readers".to_string()];
-        let want: Vec<Vec<f64>> = models
+        let want: Vec<Vec<f32>> = models
             .iter()
             .map(|m| encode(m, &texts, "query").unwrap().vectors.row(0).to_vec())
             .collect();
@@ -2270,7 +2270,7 @@ mod tests {
             params![
                 &id,
                 chunk_vector_signature(heading, text),
-                quantize_vector(&target_vec)
+                quantize(&target_vec)
             ],
         )
         .unwrap();
@@ -2285,7 +2285,7 @@ mod tests {
             .get_or_init(Default::default)
             .lock()
             .unwrap()
-            .push(((id.clone(), "quantum".to_string()), Arc::new(target_vec)));
+            .push(((id.clone(), "quantum".to_string()), Arc::from(target_vec)));
 
         let filters = crate::records::Filters::default();
         let cold = search_resolved(&c, "quantum", 10, &filters, &recipes).unwrap();
@@ -2346,7 +2346,7 @@ mod tests {
                 .get_or_init(Default::default)
                 .lock()
                 .unwrap()
-                .push(((id.clone(), q.to_string()), Arc::new(v)));
+                .push(((id.clone(), q.to_string()), Arc::from(v)));
         };
 
         // 1. EmptySkip, EligibleDirectScan (over limit), and ExactInt8Scan (within limit) do NOT warm RaBitQ.
@@ -2567,11 +2567,10 @@ mod tests {
                     .wrapping_add(1442695040888963407);
                 ((state >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0
             };
-            let mut unit_vec = || -> Vec<f64> {
-                let mut v: Vec<f64> = (0..DIM).map(|_| next_f64()).collect();
+            let mut unit_vec = || -> Vec<f32> {
+                let v: Vec<f64> = (0..DIM).map(|_| next_f64()).collect();
                 let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
-                v.iter_mut().for_each(|x| *x /= norm);
-                v
+                v.into_iter().map(|x| (x / norm) as f32).collect()
             };
 
             let q = unit_vec();
@@ -2585,12 +2584,18 @@ mod tests {
             for i in 0..n {
                 let mut v = unit_vec();
                 // Plant a clear signal so top-k recall/parity comparisons are non-degenerate.
-                let w = ((n - i) as f64 / n as f64) * 0.45;
+                let w = ((n - i) as f32 / n as f32) * 0.45;
                 for (vi, &qi) in v.iter_mut().zip(&q) {
                     *vi = *vi * (1.0 - w) + qi * w;
                 }
-                let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
-                v.iter_mut().for_each(|x| *x /= norm);
+                let norm = v
+                    .iter()
+                    .map(|&x| f64::from(x).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+                    .max(1e-12);
+                v.iter_mut()
+                    .for_each(|x| *x = (f64::from(*x) / norm) as f32);
                 let blob = quantize(&v);
                 scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
                 q_data.extend(blob[4..].iter().map(|&b| b as i8));

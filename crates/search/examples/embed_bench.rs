@@ -1,6 +1,6 @@
 //! Throughput of the GGUF encoder for one worker, one variant per process (#629, #76).
 //!
-//! Default mode benchmarks the shipped `Gguf::load_placed` / `embed_many` path:
+//! Default mode benchmarks the shipped `Gguf::load_placed` / `embed_many_into_vectors` path:
 //! `cargo run --release -p footnote-search --features llama --example embed_bench -- --model <dir> --chunks <chunks.json>
 //!  [--count N] [--stride S] [--seqs B] [--threads T] [--batch-size M] [--kind passage|query] [--vectors out.f32] [--device cpu|gpu] [--probe]`
 //!
@@ -120,22 +120,25 @@ fn main() -> anyhow::Result<()> {
         0
     };
     let t = Instant::now();
-    g.embed(&texts[0])?;
+    g.embed_many_into_vectors(&texts[..1])?;
     let first = t.elapsed().as_secs_f64();
     for w in texts.iter().take(8) {
-        g.embed(w)?;
+        g.embed_many_into_vectors(std::slice::from_ref(w))?;
     }
     let t = Instant::now();
-    let mut out = Vec::with_capacity(texts.len());
+    let mut out = footnote_search::encoder::Vectors::with_capacity(g.dimension(), texts.len());
+    let mut cut = 0;
     for part in texts.chunks(batch_size) {
-        out.extend(g.embed_many(part)?);
+        let batch = g.embed_many_into_vectors(part)?;
+        out.append(&batch.vectors)?;
+        cut += batch.truncated_at_limit;
     }
     let secs = t.elapsed().as_secs_f64();
     if !vectors.is_empty() {
-        let mut bytes = Vec::with_capacity(out.len() * g.dimension * 4);
-        for (v, _) in &out {
+        let mut bytes = Vec::with_capacity(out.len() * g.dimension() * 4);
+        for v in out.rows() {
             for x in v {
-                bytes.extend_from_slice(&(*x as f32).to_le_bytes());
+                bytes.extend_from_slice(&x.to_le_bytes());
             }
         }
         std::fs::write(&vectors, bytes)?;
@@ -147,7 +150,7 @@ fn main() -> anyhow::Result<()> {
             "seqs": seqs, "threads": threads, "load_seconds": load, "device": device_name,
             "probe_seconds": probe_seconds, "first_vector_seconds": first,
             "to_first_vector_seconds": probe_seconds + load + first,
-            "cut": out.iter().filter(|(_, c)| *c).count(),
+            "cut": cut,
             "vram_used_mb": vram_free_before.saturating_sub(vram_free_after) as f64 / (1024.0 * 1024.0),
         })
     );

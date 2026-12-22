@@ -290,9 +290,9 @@ pub fn io_map(db: Option<&Path>, root: &Path, opts: IoMapOptions) -> Result<Valu
         bail!("{}: project folder does not exist", root.display());
     }
     let limit = opts.limit.clamp(1, MAX_IO_LIMIT);
-    let conn = db.filter(|p| p.is_file()).and_then(|p| {
-        Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
-    });
+    let conn = db
+        .filter(|p| p.is_file())
+        .and_then(|p| crate::query::open_read_only(p).ok());
     let indexed = conn.is_some();
 
     let scope = resolve_target(conn.as_ref(), root, opts.target.as_deref())?;

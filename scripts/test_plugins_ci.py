@@ -114,6 +114,7 @@ class PinnedGpuHashTest(unittest.TestCase):
         block = self.job[start : self.index("ConvertTo-Json", start)]
         self.assertEqual(set(re.findall(r"(\w+) = ", block)), fields)
         self.assertIn("files = $companions", block)
+        self.assertIn("abi_version = 2", block)
 
     def test_ci_yaml_parses(self) -> None:
         try:
@@ -205,6 +206,7 @@ class ManifestTest(unittest.TestCase):
             )
         self.assertEqual([e["asset"] for e in data["plugins"]], names)
         self.assertEqual({e["id"] for e in data["plugins"]}, {"gguf-runtime"})
+        self.assertEqual({e["abi_version"] for e in data["plugins"]}, {2})
 
     def test_bad_entries_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

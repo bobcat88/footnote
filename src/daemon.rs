@@ -341,7 +341,7 @@ fn other_daemon_is_published_for(state: &Path, my_pid: u32) -> bool {
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .filter(|v| v["pid"].as_u64() == Some(u64::from(pid)))
         .and_then(|v| v["process_start"].as_u64());
-    record_is_alive(pid, start)
+    start.is_some_and(|start| footnote_core::jobs::process_identity_matches(pid, start))
 }
 
 fn write_startup_record(state: &Path, endpoint: &str) -> Result<()> {
@@ -378,12 +378,13 @@ pub(crate) fn write_startup_record_for(
         "pid": pid,
         "process_start": process_start,
     });
-    crate::atomic::write_bytes_atomic(&state.join("daemon.pid"), pid.to_string().as_bytes())?;
     crate::atomic::write_bytes_atomic(
         &state.join("daemon.identity"),
         &serde_json::to_vec(&identity)?,
     )?;
-    crate::atomic::write_bytes_atomic(&state.join(ENDPOINT_FILE), endpoint.as_bytes())
+    crate::atomic::write_bytes_atomic(&state.join(ENDPOINT_FILE), endpoint.as_bytes())?;
+    // Publish the PID last so a reader that sees it can find its identity and endpoint.
+    crate::atomic::write_bytes_atomic(&state.join("daemon.pid"), pid.to_string().as_bytes())
 }
 
 /// The state-folder file that names the running daemon's endpoint (#258).
@@ -414,9 +415,13 @@ struct DeadlineReader<'a> {
 
 impl<'a> DeadlineReader<'a> {
     fn new(stream: &'a Stream, timeout: Duration) -> Self {
+        Self::until(stream, Instant::now() + timeout)
+    }
+
+    fn until(stream: &'a Stream, deadline: Instant) -> Self {
         Self {
             stream,
-            deadline: Some(Instant::now() + timeout),
+            deadline: Some(deadline),
             first_line_only: false,
         }
     }
@@ -453,8 +458,9 @@ impl<'a> DeadlineReader<'a> {
 
         let Stream::NamedPipe(pipe) = self.stream;
         let handle = pipe.as_handle().as_raw_handle();
+        let mut pause = Duration::from_millis(2);
         loop {
-            let remaining = Self::remaining(deadline)?;
+            Self::remaining(deadline)?;
             let mut avail: u32 = 0;
             // SAFETY: `handle` borrows this stream's live pipe handle for `PeekNamedPipe` and `avail` is stack-allocated.
             let ok = unsafe {
@@ -469,9 +475,12 @@ impl<'a> DeadlineReader<'a> {
             };
             if ok != 0 {
                 if avail > 0 {
-                    return self.stream.read(buf);
+                    // This is the only reader. Read just the bytes already in the pipe.
+                    let len = buf.len().min(avail as usize);
+                    return self.stream.read(&mut buf[..len]);
                 }
-                std::thread::sleep(Duration::from_millis(2).min(remaining));
+                std::thread::sleep(pause.min(Self::remaining(deadline)?));
+                pause = (pause * 2).min(Duration::from_millis(32));
             } else {
                 let err = std::io::Error::last_os_error();
                 if matches!(
@@ -488,6 +497,9 @@ impl<'a> DeadlineReader<'a> {
 
 impl Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let Some(deadline) = self.deadline else {
             return self.stream.read(buf);
         };
@@ -553,6 +565,18 @@ fn name_of(endpoint: &str) -> Result<Name<'static>> {
 #[cfg(windows)]
 fn pipe_sddl(sid: &str) -> String {
     format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
+}
+
+fn spawn_session<F>(
+    session: F,
+    spawn: impl FnOnce(F) -> std::io::Result<std::thread::JoinHandle<()>>,
+) where
+    F: FnOnce() + Send + 'static,
+{
+    if let Err(e) = spawn(session) {
+        // The rejected closure owns the stream and slot, so both drop on error.
+        eprintln!("footnote daemon: could not start a session: {e}");
+    }
 }
 
 /// Run the daemon: accept many concurrent agents, one thread each.
@@ -621,7 +645,10 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     #[cfg(feature = "memory")]
     let shared_for_watcher = Arc::clone(&shared);
     let watched_exe = exe.clone();
-    std::thread::spawn(move || {
+    let (listener_closed, wait_closed) = channel();
+    let stop_accepting = Arc::new(AtomicBool::new(false));
+    let stop_for_watcher = Arc::clone(&stop_accepting);
+    let watcher = std::thread::spawn(move || {
         let mut unloaded = None;
         let started_at = footnote_core::now_secs();
         #[cfg(feature = "memory")]
@@ -659,8 +686,23 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             // An open session keeps the process alive, but unused models and graphs can leave RAM.
             trim_idle_caches(idle, started_at, &mut unloaded);
         }
+        stop_for_watcher.store(true, Ordering::Release);
+        // Wake a blocking accept. Keep the stream open until the listener closes:
+        // a Windows pipe client that disconnects early can be skipped by accept.
+        let wake = connect_endpoint(&endpoint);
+        if wait_closed.recv_timeout(Duration::from_secs(2)).is_err() {
+            eprintln!("footnote daemon: listener did not confirm shutdown");
+            if let Err(e) = &wake {
+                eprintln!("footnote daemon: could not wake the listener: {e:#}");
+            }
+        }
+        drop(wake);
         if let Err(e) = remove_startup_record(&state) {
             eprintln!("footnote daemon: could not clear discovery files: {e:#}");
+        }
+        #[cfg(feature = "code")]
+        if !crate::code_pool::shutdown_background_sync(Duration::from_secs(2)) {
+            eprintln!("footnote daemon: background code sync did not drain before shutdown");
         }
         #[cfg(feature = "memory")]
         {
@@ -671,7 +713,11 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         }
         std::process::exit(0);
     });
-    for connection in listener.incoming() {
+    while !stop_accepting.load(Ordering::Acquire) {
+        let connection = listener.accept();
+        if stop_accepting.load(Ordering::Acquire) {
+            break;
+        }
         let stream = match connection {
             Ok(stream) => stream,
             Err(e) => {
@@ -691,25 +737,32 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         };
         let shared = Arc::clone(&shared);
         let exe = exe.clone();
-        std::thread::spawn(move || {
-            let _slot = slot;
-            let mut reader = BufReader::new(DeadlineReader::handshake(&stream, HANDSHAKE_TIMEOUT));
-            let mut out = &stream;
-            let result =
-                crate::mcp::session_loop_with(&mut reader, &mut out, &shared, true, |meta| {
-                    // A Launcher pipe can span several requests. Let the watcher retire an updated daemon.
-                    !meta.window
-                        || !exe
-                            .as_deref()
-                            .zip(built)
-                            .is_some_and(|(path, stamp)| replaced(path, stamp))
-                });
-            if let Err(e) = result {
-                // A rejected handshake or a dropped agent is routine, not fatal.
-                eprintln!("footnote daemon: session ended: {e:#}");
-            }
-        });
+        spawn_session(
+            move || {
+                let _slot = slot;
+                let mut reader =
+                    BufReader::new(DeadlineReader::handshake(&stream, HANDSHAKE_TIMEOUT));
+                let mut out = &stream;
+                let result =
+                    crate::mcp::session_loop_with(&mut reader, &mut out, &shared, true, |meta| {
+                        // A Launcher pipe can span several requests. Let the watcher retire an updated daemon.
+                        !meta.window
+                            || !exe
+                                .as_deref()
+                                .zip(built)
+                                .is_some_and(|(path, stamp)| replaced(path, stamp))
+                    });
+                if let Err(e) = result {
+                    // A rejected handshake or a dropped agent is routine, not fatal.
+                    eprintln!("footnote daemon: session ended: {e:#}");
+                }
+            },
+            |session| std::thread::Builder::new().spawn(session),
+        );
     }
+    drop(listener);
+    let _ = listener_closed.send(());
+    let _ = watcher.join();
     Ok(())
 }
 
@@ -943,7 +996,16 @@ fn call_many_with_timeout(
     token: &str,
     timeout: Duration,
 ) -> Result<Vec<Result<serde_json::Value>>> {
-    let mut reader = BufReader::new(DeadlineReader::new(stream, timeout));
+    call_many_until(stream, calls, token, Instant::now() + timeout)
+}
+
+fn call_many_until(
+    stream: &Stream,
+    calls: &[(&str, &serde_json::Value)],
+    token: &str,
+    deadline: Instant,
+) -> Result<Vec<Result<serde_json::Value>>> {
+    let mut reader = BufReader::new(DeadlineReader::until(stream, deadline));
     let mut writer = stream;
     call_many_over_rw(
         &mut reader,
@@ -952,6 +1014,56 @@ fn call_many_with_timeout(
         &crate::state::random_hex(32)?,
         calls,
     )
+}
+
+/// A hook probe owns its connection and uses one deadline across the exchange.
+#[cfg(feature = "memory")]
+pub(crate) fn probe_many(
+    stream: &Stream,
+    calls: &[(&str, &serde_json::Value)],
+    deadline: Instant,
+) -> Result<Vec<Result<serde_json::Value>>> {
+    probe_many_with_token(stream, calls, &client_token()?, deadline)
+}
+
+#[cfg(any(feature = "memory", test))]
+fn probe_many_with_token(
+    stream: &Stream,
+    calls: &[(&str, &serde_json::Value)],
+    token: &str,
+    deadline: Instant,
+) -> Result<Vec<Result<serde_json::Value>>> {
+    #[cfg(windows)]
+    {
+        DeadlineReader::remaining(deadline)?;
+        // A full pipe fails the probe instead of blocking its worker on a write.
+        stream.set_nonblocking(true)?;
+    }
+    #[cfg(not(windows))]
+    stream.set_send_timeout(Some(DeadlineReader::remaining(deadline)?))?;
+
+    let result = call_many_until(stream, calls, token, deadline);
+    #[cfg(windows)]
+    {
+        let Stream::NamedPipe(pipe) = stream;
+        // The probe owns this connection and discards unread requests on close.
+        // Otherwise interprocess can keep the handle open while flushing them.
+        pipe.inner().assume_flushed();
+    }
+    result
+}
+
+#[cfg(feature = "memory")]
+pub(crate) fn probe_one(
+    stream: &Stream,
+    tool: &str,
+    arguments: &serde_json::Value,
+    deadline: Instant,
+) -> Result<serde_json::Value> {
+    probe_many(stream, &[(tool, arguments)], deadline)?
+        .into_iter()
+        .next()
+        .context("missing daemon reply")?
 }
 
 fn parse_tool_reply(reply: &serde_json::Value) -> Result<serde_json::Value> {
@@ -1620,7 +1732,7 @@ mod tests {
     }
 
     #[test]
-    fn session_slots_recover_after_limit_and_panic() {
+    fn session_slots_recover_after_limit_panic_and_spawn_failure() {
         let slots: Vec<_> = (0..MAX_SESSIONS - 1)
             .map(|_| SessionGuard::acquire().unwrap())
             .collect();
@@ -1631,6 +1743,21 @@ mod tests {
             panic!("session panic");
         });
         assert!(panic.is_err());
+        let (client, server) = connected_pair("spawn-failure");
+        let slot = SessionGuard::acquire().unwrap();
+        spawn_session(
+            move || {
+                let (_server, _slot) = (server, slot);
+                panic!("rejected session ran");
+            },
+            |_| Err(std::io::Error::other("simulated spawn failure")),
+        );
+        assert_eq!(
+            DeadlineReader::new(&client, Duration::from_secs(2))
+                .read(&mut [0])
+                .unwrap(),
+            0
+        );
         assert!(SessionGuard::acquire().is_some());
         drop(slots);
         assert_eq!(ACTIVE.load(Ordering::SeqCst), 0);
@@ -1691,6 +1818,25 @@ mod tests {
         let wrong = libc::uid_t::MAX;
         verify_peer(&server, &current_owner().unwrap()).unwrap();
         assert!(verify_peer(&server, &wrong).is_err());
+    }
+
+    #[test]
+    fn stalled_probe_closes_even_if_the_server_never_reads() {
+        let (client, server) = connected_pair("probe-deadline");
+        let result = probe_many_with_token(
+            &client,
+            &[("test", &serde_json::Value::Null)],
+            &"a".repeat(64),
+            Instant::now() + Duration::from_millis(100),
+        );
+        let error = result.unwrap_err();
+        let io = error.downcast_ref::<std::io::Error>().unwrap();
+        assert!(matches!(
+            io.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        drop(client);
+        assert!((&server).write_all(b"reply").is_err());
     }
 
     #[test]
@@ -1803,6 +1949,67 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".tmp")
         }));
+    }
+
+    #[test]
+    fn startup_publishes_pid_only_after_identity_and_endpoint() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let endpoint_path = state.join(ENDPOINT_FILE);
+        let pid_path = state.join("daemon.pid");
+        std::fs::create_dir(&endpoint_path).unwrap();
+        assert!(write_startup_record(state, "footnote-test").is_err());
+        assert!(!pid_path.exists());
+        assert!(state.join("daemon.identity").is_file());
+
+        std::fs::remove_dir(&endpoint_path).unwrap();
+        std::fs::create_dir(&pid_path).unwrap();
+        assert!(write_startup_record(state, "footnote-test").is_err());
+        assert_eq!(
+            std::fs::read_to_string(endpoint_path).unwrap(),
+            "footnote-test"
+        );
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn live_non_footnote_pid_without_matching_identity_does_not_block_publication() {
+        use std::process::{Command, Stdio};
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/d", "/c", "set /p answer="]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "read answer"]);
+            command
+        };
+        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let start = footnote_core::jobs::process_start_identity(pid).unwrap();
+        let my_pid = std::process::id();
+        std::fs::write(state.join("daemon.pid"), pid.to_string()).unwrap();
+        let without_identity = other_daemon_is_published_for(state, my_pid);
+        let check_identity = |recorded_pid, recorded_start| {
+            let identity =
+                serde_json::json!({"pid": recorded_pid, "process_start": recorded_start});
+            std::fs::write(state.join("daemon.identity"), identity.to_string()).unwrap();
+            other_daemon_is_published_for(state, my_pid)
+        };
+        let wrong_pid = check_identity(my_pid, start);
+        let wrong_start = check_identity(pid, start ^ 1);
+        let matching = check_identity(pid, start);
+        child.wait().unwrap();
+        assert!(!without_identity);
+        assert!(!wrong_pid);
+        assert!(!wrong_start);
+        assert!(matching);
     }
     use std::io::BufReader;
 

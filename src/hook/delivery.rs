@@ -109,7 +109,9 @@ pub(super) fn record_mcp_shown_in(
     let Ok(_lock) = crate::session_context::lock_file_exclusive(&session_lock_path(&path)) else {
         return;
     };
-    let mut st = load_session_unlocked(&path);
+    let Ok(mut st) = load_session_unlocked(&path) else {
+        return;
+    };
     let mut delivery = match st.delivery.take() {
         Some(d) if d.matches(binding, db) => d,
         _ => match Delivery::new_for_session(binding, db, session) {
@@ -255,7 +257,11 @@ impl SharedDeliverySync {
     ) -> Result<()> {
         let Some((primary, observed_epoch)) = self.bindings.first() else {
             let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
-            let disk = path.exists().then(|| load_session_unlocked(path));
+            let disk = if path.try_exists()? {
+                Some(load_session_unlocked(path)?)
+            } else {
+                None
+            };
             if self.reset {
                 st.reset_epoch = disk.as_ref().map_or(1, |d| d.reset_epoch.saturating_add(1));
                 if let Some(d) = &disk {
@@ -291,7 +297,11 @@ impl SharedDeliverySync {
         };
         if !primary.is_process() {
             let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
-            let mut disk = path.exists().then(|| load_session_unlocked(path));
+            let mut disk = if path.try_exists()? {
+                Some(load_session_unlocked(path)?)
+            } else {
+                None
+            };
             if self.reset {
                 let prev_epoch = disk.as_ref().map_or(0, |s| {
                     s.reset_epoch.max(
@@ -367,7 +377,7 @@ impl SharedDeliverySync {
                     copy.merge_from(delta);
                     copy.set_session(&self.session);
                     if self.reset {
-                        let _ = crate::session_context::reset_process_delivery(dir, b, db, &copy);
+                        crate::session_context::reset_process_delivery(dir, b, db, &copy)?;
                     } else {
                         copy.set_reset_epoch(*observed_epoch);
                         let _ = crate::session_context::save_process_delivery(dir, b, db, &copy);
@@ -377,7 +387,11 @@ impl SharedDeliverySync {
         }
 
         let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
-        let disk = path.exists().then(|| load_session_unlocked(path));
+        let disk = if path.try_exists()? {
+            Some(load_session_unlocked(path)?)
+        } else {
+            None
+        };
         if self.reset {
             st.reset_epoch = disk.as_ref().map_or(1, |d| d.reset_epoch.saturating_add(1));
             if let Some(d) = &disk {
@@ -425,7 +439,11 @@ impl SharedDeliverySync {
         let is_process = primary.is_some_and(|(b, _)| b.is_process());
         let allocated = {
             let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
-            let mut disk = path.exists().then(|| load_session_unlocked(path));
+            let mut disk = if path.try_exists()? {
+                Some(load_session_unlocked(path)?)
+            } else {
+                None
+            };
             let resolved = resolve_turn_state(disk.as_ref(), intent, turn_ceiling, event_cap);
             let disk_epoch = disk.as_ref().map_or(0, |s| s.reset_epoch);
             let disk_file_delivery = if let Some((b, _)) = primary.filter(|(b, _)| !b.is_process())
@@ -793,8 +811,8 @@ fn save_session_with(
     on_new_file: impl FnOnce(&mut Session),
 ) -> Result<()> {
     let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
-    if path.exists() {
-        let disk = load_session_unlocked(path);
+    if path.try_exists()? {
+        let disk = load_session_unlocked(path)?;
         st.delivery = disk.delivery.clone();
         let obs_reset = observed_reset_epoch.unwrap_or(st.reset_epoch);
         if obs_reset < disk.reset_epoch {
@@ -868,16 +886,17 @@ pub(super) fn save_session_ending_turn(
     )
 }
 
-pub(super) fn load_session_unlocked(path: &Path) -> Session {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+pub(super) fn load_session_unlocked(path: &Path) -> Result<Session> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Session::default()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub(super) fn load_session(path: &Path) -> Session {
     let _lock = crate::session_context::lock_file_shared_if_exists(&session_lock_path(path));
-    load_session_unlocked(path)
+    load_session_unlocked(path).unwrap_or_default()
 }
 
 #[cfg(test)]

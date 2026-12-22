@@ -7,8 +7,8 @@
 //! refused; only then are the libraries loaded, by full path, each one's imports before it. Without the runtime, nothing here
 //! loads and the ONNX models work as before.
 //!
-//! The API is the one the compiled-in module had (`Gguf::load`, `inspect`, `embed_many`, `gpu_candidates`), so callers did not
-//! change. The Vulkan module (`<state>/gpu/`, plugin `gpu-vulkan`) is passed to the runtime, verified, in a bulk process that may
+//! Models load on demand and write row-major f32 embeddings through the runtime ABI.
+//! The Vulkan module (`<state>/gpu/`, plugin `gpu-vulkan`) is passed to the runtime, verified, in a bulk process that may
 //! use a GPU.
 #[path = "../../gguf-runtime/src/abi.rs"]
 mod abi;
@@ -819,7 +819,7 @@ pub fn inspect(path: &Path) -> Result<GgufInfo> {
 pub struct Gguf {
     handle: NonNull<c_void>,
     rt: &'static Runtime,
-    pub dimension: usize,
+    dimension: usize,
 }
 
 // SAFETY: the handle is owned by this value alone and used through `&mut self`, one thread at a time; llama.cpp's model is Send
@@ -882,24 +882,26 @@ impl Gguf {
         })
     }
 
-    /// One unit vector per text (`text` already carries its prefix) and whether it was cut at `max_length`.
-    pub fn embed(&mut self, text: &str) -> Result<(Vec<f64>, bool)> {
-        let mut one = self.embed_many(&[text])?;
-        one.pop().context("no embedding")
+    /// Width reported by the runtime for this handle.
+    pub fn dimension(&self) -> usize {
+        self.dimension
     }
 
-    /// One unit vector per text, in order, `seqs` texts per decode (as many as fit the token budget).
-    pub fn embed_many<S: AsRef<str>>(&mut self, texts: &[S]) -> Result<Vec<(Vec<f64>, bool)>> {
+    /// Embed the already-prefixed texts into a single row-major buffer.
+    pub fn embed_many_into_vectors<S: AsRef<str>>(
+        &mut self,
+        texts: &[S],
+    ) -> Result<crate::encoder::Encoded> {
         let n = texts.len();
+        let dim = self.dimension;
         if n == 0 {
-            return Ok(Vec::new());
+            return crate::encoder::Encoded::from_flat(dim, 0, Vec::new(), &[]);
         }
         // A loaded CPU or GPU model is not a licence: a `forbid` rule added after load stops it at once (#722).
         check_runtime_policy_at(footnote_core::config::policy_path())?;
         let ptrs: Vec<*const u8> = texts.iter().map(|t| t.as_ref().as_ptr()).collect();
         let lens: Vec<usize> = texts.iter().map(|t| t.as_ref().len()).collect();
-        let dim = self.dimension;
-        let mut vectors = vec![0f64; n.checked_mul(dim).context("embedding output size")?];
+        let mut vectors = vec![0f32; n.checked_mul(dim).context("embedding output size")?];
         let mut cut = vec![0u8; n];
         let mut err = std::ptr::null_mut();
         // SAFETY: `n` text pointers and lengths that outlive the call, room for `n * dimension` values and `n` flags, and a live
@@ -916,11 +918,7 @@ impl Gguf {
             )
         };
         self.rt.check(code, err)?;
-        Ok(vectors
-            .chunks_exact(dim.max(1))
-            .zip(cut)
-            .map(|(v, c)| (v.to_vec(), c != 0))
-            .collect())
+        crate::encoder::Encoded::from_flat(dim, n, vectors, &cut)
     }
 }
 
@@ -1283,7 +1281,7 @@ mod tests {
             _texts: *const *const u8,
             _lens: *const usize,
             _n: usize,
-            _vectors: *mut f64,
+            _vectors: *mut f32,
             _cut: *mut u8,
             _err: *mut *mut c_char,
         ) -> std::ffi::c_int {

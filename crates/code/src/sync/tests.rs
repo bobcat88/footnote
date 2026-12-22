@@ -1,4 +1,61 @@
 use super::*;
+use rusqlite::OpenFlags;
+
+#[test]
+fn graph_reader_waits_for_a_short_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("graph.db");
+    let (ready, locked) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let c = Connection::open(&db).unwrap();
+            // Exclusive locking mode keeps the rollback-journal writer's commit lock until close.
+            c.execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 BEGIN IMMEDIATE;
+                 CREATE TABLE stamps (mtime INTEGER NOT NULL);
+                 INSERT INTO stamps VALUES (42);
+                 COMMIT;
+                 BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+        });
+        locked.recv().unwrap();
+        let reader = crate::open_reader(&db).unwrap();
+        let timeout: u32 = reader
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(Duration::from_millis(timeout.into()), INLINE_BUSY);
+        let stamp: i64 = reader
+            .query_row("SELECT mtime FROM stamps", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stamp, 42);
+    });
+}
+
+#[test]
+fn replace_db_restores_sidecars_when_rename_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("graph.db");
+    let missing_build = dir.path().join("missing.building");
+    std::fs::write(&db, b"old graph").unwrap();
+    let sidecars = ["graph.db-journal", "graph.db-wal", "graph.db-shm"];
+    for name in sidecars {
+        std::fs::write(dir.path().join(name), name.as_bytes()).unwrap();
+    }
+
+    assert!(crate::replace_db(&missing_build, &db).is_err());
+    assert_eq!(std::fs::read(&db).unwrap(), b"old graph");
+    for name in sidecars {
+        assert_eq!(
+            std::fs::read(dir.path().join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+}
 
 #[test]
 fn iso_utc_formats_known_instants() {

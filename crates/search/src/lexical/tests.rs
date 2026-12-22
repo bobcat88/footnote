@@ -1918,3 +1918,27 @@ fn encrypted_reload_error_recovery_checks_payload_seq_without_duplicating_docs()
     let unique: BTreeSet<i64> = hits.into_iter().collect();
     assert_eq!(unique, BTreeSet::from([1, 2, 3, 4]));
 }
+
+#[cfg(windows)]
+#[test]
+fn swap_in_retries_a_held_destination() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("new.db");
+    let to = dir.path().join("old.db");
+    fs::write(&from, b"new").unwrap();
+    fs::write(&to, b"old").unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&to)
+        .unwrap();
+    assert!(fs::rename(&from, &to).is_err());
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        drop(held);
+    });
+    swap_in_with(&from, &to, |path| fs::remove_dir_all(path)).unwrap();
+    release.join().unwrap();
+    assert_eq!(fs::read(to).unwrap(), b"new");
+}

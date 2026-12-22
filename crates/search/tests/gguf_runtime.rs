@@ -279,24 +279,37 @@ fn a_gguf_model_loads_and_embeds_through_the_installed_runtime() {
         ("tiny-bert-test", "mean", N_EMBD, N_CTX)
     );
     let mut g = llama::Gguf::load(&model, "mean", 64).unwrap();
-    assert_eq!(g.dimension, N_EMBD);
+    assert_eq!(g.dimension(), N_EMBD);
     let texts = ["hello world", "the footnote search model", "hello world"];
-    let out = g.embed_many(&texts).unwrap();
-    assert_eq!(out.len(), 3);
-    for (v, cut) in &out {
+    assert_eq!(llama::RUNTIME_ABI_VERSION, 2);
+    let out = g.embed_many_into_vectors(&texts).unwrap();
+    assert_eq!(out.vectors.len(), 3);
+    assert_eq!(out.truncated_at_limit, 0);
+    for v in out.vectors.rows() {
         assert_eq!(v.len(), N_EMBD);
-        assert!(!cut);
-        let norm: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
         assert!((norm - 1.0).abs() < 1e-6, "{norm}");
     }
-    assert_eq!(out[0].0, out[2].0, "the same text gives the same vector");
-    assert_ne!(out[0].0, out[1].0, "different texts give different vectors");
-    let (one, _) = g.embed("hello world").unwrap();
-    assert_eq!(one, out[0].0);
+    assert_eq!(
+        out.vectors.row(0),
+        out.vectors.row(2),
+        "the same text gives the same vector"
+    );
+    assert_ne!(
+        out.vectors.row(0),
+        out.vectors.row(1),
+        "different texts give different vectors"
+    );
+    let one = g.embed_many_into_vectors(&texts[..1]).unwrap();
+    assert_eq!(one.vectors.row(0), out.vectors.row(0));
     // A long text is cut at max_length and says so.
     let long = "hello ".repeat(200);
-    let (_, cut) = g.embed(&long).unwrap();
-    assert!(cut);
+    let mixed = g
+        .embed_many_into_vectors(&[texts[0], &long, texts[1]])
+        .unwrap();
+    assert_eq!(mixed.truncated_at_limit, 1);
+    assert_eq!(mixed.vectors.row(0), out.vectors.row(0));
+    assert_eq!(mixed.vectors.row(2), out.vectors.row(1));
     // The device list holds the CPU.
     assert!(!llama::gpu_candidates().unwrap().is_empty());
     drop(g);

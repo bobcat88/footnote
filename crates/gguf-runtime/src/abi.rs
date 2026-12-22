@@ -11,7 +11,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 /// The ABI this file describes.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 pub const OK: c_int = 0;
 pub const ERR: c_int = 1;
@@ -69,15 +69,16 @@ pub type LoadFn = unsafe extern "C" fn(
     err: *mut *mut c_char,
 ) -> c_int;
 
-/// `footnote_gguf_embed(model, texts, lens, n, vectors, cut, err)`: one unit vector per text (UTF-8, `lens[i]` bytes, no NUL),
+/// `footnote_gguf_embed_f32(model, texts, lens, n, vectors, cut, err)`: one unit vector per text (UTF-8, `lens[i]` bytes, no NUL),
 /// written to `vectors[i * dimension ..]` (`n * dimension` values), and whether it was cut at `max_len` to `cut[i]`.
-pub const SYM_EMBED: &[u8] = b"footnote_gguf_embed\0";
+/// The output buffers must be initialized and must not alias each other or the inputs. On error, discard both outputs.
+pub const SYM_EMBED: &[u8] = b"footnote_gguf_embed_f32\0";
 pub type EmbedFn = unsafe extern "C" fn(
     model: *mut c_void,
     texts: *const *const u8,
     lens: *const usize,
     n: usize,
-    vectors: *mut f64,
+    vectors: *mut f32,
     cut: *mut u8,
     err: *mut *mut c_char,
 ) -> c_int;

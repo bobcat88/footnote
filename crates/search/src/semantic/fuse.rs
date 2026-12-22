@@ -1102,7 +1102,7 @@ impl Dense {
     #[cfg(test)]
     pub(super) fn scan(
         mats: &[Arc<Matrix>],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
         keep: impl Fn(&str, i64) -> bool,
     ) -> Dense {
@@ -1111,7 +1111,7 @@ impl Dense {
 
     pub(super) fn scan_weighted(
         mats: &[Arc<Matrix>],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
         keep: impl Fn(&str, i64) -> bool,
         z_weights: &[f64],
@@ -1131,7 +1131,7 @@ impl Dense {
     #[cfg(test)]
     pub(super) fn scan_with_dot(
         mats: &[Arc<Matrix>],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
         keep: impl Fn(&str, i64) -> bool,
         dot: fn(&[i8], &[i8]) -> i32,
@@ -1151,7 +1151,7 @@ impl Dense {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_with_options(
         mats: &[Arc<Matrix>],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
         keep: impl Fn(&str, i64) -> bool,
         dot: fn(&[i8], &[i8]) -> i32,
@@ -1173,7 +1173,7 @@ impl Dense {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_with_options_weighted(
         mats: &[Arc<Matrix>],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
         keep: impl Fn(&str, i64) -> bool,
         dot: fn(&[i8], &[i8]) -> i32,
@@ -1215,7 +1215,7 @@ impl Dense {
         };
         let base_keys_sorted = mats.len() > 1 && m0.keys.windows(2).all(|w| w[0] < w[1]);
         for (mi, (m, qv)) in mats.iter().zip(qvecs).enumerate() {
-            let (qi, q_scale) = quantize_query(qv);
+            let (qi, q_scale) = quantize_query(qv.as_ref());
             let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
             let mut v = vec![f32::NAN; n];
             // Sorted unique keys fast-path: O(1) cursor on aligned/shifted layouts, galloping fallback for gaps,
@@ -1329,7 +1329,7 @@ impl Dense {
     pub(super) fn shortlist(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         lex: &FxHashMap<(u8, i64), f64>,
     ) -> Result<Dense> {
         let equal = vec![1.0 / recipes.len().max(1) as f64; recipes.len()];
@@ -1340,7 +1340,7 @@ impl Dense {
     pub(super) fn shortlist_weighted(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
     ) -> Result<Dense> {
@@ -1353,7 +1353,7 @@ impl Dense {
     /// match `scan_weighted` bit-for-bit over the same eligible set.
     pub(super) fn direct_scan_weighted(
         mats: &[Arc<Matrix>],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
         keys: &[(u8, i64)],
         z_weights: &[f64],
@@ -1377,7 +1377,7 @@ impl Dense {
         let dot = dot_kernel();
         let vnni_query_dot = dot_query_vnni_kernel();
         for (mi, (m, qv)) in mats.iter().zip(qvecs).enumerate() {
-            let (qi, q_scale) = quantize_query(qv);
+            let (qi, q_scale) = quantize_query(qv.as_ref());
             let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
             let mut v = vec![f32::NAN; n];
             for (pos, (&key, &i0)) in out_keys.iter().zip(&m0_idx).enumerate() {
@@ -1425,7 +1425,7 @@ impl Dense {
     pub(super) fn direct_fetch_weighted(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         keys: Vec<(u8, i64)>,
         z_weights: &[f64],
     ) -> Result<Dense> {
@@ -1435,7 +1435,7 @@ impl Dense {
     pub(super) fn shortlist_weighted_filtered(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
         keep: &impl Fn(&str, i64) -> bool,
@@ -1455,7 +1455,7 @@ impl Dense {
     pub(super) fn shortlist_weighted_filtered_rabitq(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
         keep: &impl Fn(&str, i64) -> bool,
@@ -1463,7 +1463,7 @@ impl Dense {
     ) -> Result<Dense> {
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
         for (rabitq, qv) in rabitq_indices.iter().zip(qvecs) {
-            keys.extend(rabitq.top_m(qv, super::SHORTLIST, keep)?);
+            keys.extend(rabitq.top_m(qv.as_ref(), super::SHORTLIST, keep)?);
         }
         keys.sort();
         keys.dedup();
@@ -1473,7 +1473,7 @@ impl Dense {
     fn fetch_and_score_keys(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
-        qvecs: &[Vec<f64>],
+        qvecs: &[impl AsRef<[f32]>],
         keys: Vec<(u8, i64)>,
         z_weights: &[f64],
     ) -> Result<Dense> {
@@ -1486,7 +1486,7 @@ impl Dense {
         let dot_fn = dot_kernel();
         let vnni_query_dot = dot_query_vnni_kernel();
         for (mi, ((_, identity, _), qv)) in recipes.iter().zip(qvecs).enumerate() {
-            let (qi, q_scale) = quantize_query(qv);
+            let (qi, q_scale) = quantize_query(qv.as_ref());
             let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
             for (kind_name, range) in [("chunk", 0..chunk_end), ("record", chunk_end..keys.len())] {
                 let active: Vec<usize> = range.filter(|&i| ok[i]).collect();
@@ -1903,14 +1903,14 @@ mod tests {
             c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
                 .unwrap();
         }
-        let unit = |a: f64, b: f64| -> Vec<f64> {
+        let unit = |a: f64, b: f64| -> Vec<f32> {
             let mut v = vec![0.0; DIM];
             v[0] = a;
             v[1] = b;
             let norm = (a * a + b * b).sqrt();
             v[0] /= norm;
             v[1] /= norm;
-            v
+            v.into_iter().map(|x| x as f32).collect()
         };
         struct Entry {
             kind: u8,
@@ -2061,14 +2061,14 @@ mod tests {
         c.execute_batch(MIGRATION).unwrap();
         c.execute("INSERT INTO embedding_models VALUES('m1','{}','h',384)", [])
             .unwrap();
-        let unit = |a: f64, b: f64| -> Vec<f64> {
+        let unit = |a: f64, b: f64| -> Vec<f32> {
             let mut v = vec![0.0; DIM];
             v[0] = a;
             v[1] = b;
             let norm = (a * a + b * b).sqrt();
             v[0] /= norm;
             v[1] /= norm;
-            v
+            v.into_iter().map(|x| x as f32).collect()
         };
         // Chunk 1 is a pure-dense paraphrase (absent from lex); chunks 2 and 3 are in lex.
         for (id, a, b) in [(1, 1.0, 0.0), (2, 0.8, 0.6), (3, 0.2, 0.98)] {
@@ -2110,17 +2110,16 @@ mod tests {
             let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
             bits * 2.0 - 1.0
         };
-        let mut unit_vec = || -> Vec<f64> {
+        let mut unit_vec = || -> Vec<f32> {
             let mut v: Vec<f64> = (0..D).map(|_| next_f64()).collect();
             let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
             for x in &mut v {
                 *x /= norm;
             }
-            v
+            v.into_iter().map(|x| x as f32).collect()
         };
 
         let q = unit_vec();
-        let qf: Vec<f32> = q.iter().map(|&x| x as f32).collect();
 
         let mut keys = Vec::with_capacity(N);
         let mut sigs = SigStore::with_capacity(N);
@@ -2131,23 +2130,18 @@ mod tests {
         for i in 0..N {
             // Mix a planted signal with random noise so top-100 ranks have realistic separation.
             let mut v = unit_vec();
-            let blend = (i as f64) / (N as f64);
+            let blend = i as f32 / N as f32;
             for (vi, &qi) in v.iter_mut().zip(&q) {
                 *vi = *vi * (1.0 - 0.5 * blend) + qi * (0.5 * blend);
             }
-            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
             for x in &mut v {
-                *x /= norm;
+                *x = (f64::from(*x) / norm) as f32;
             }
             let blob = quantize(&v);
             let s = f32::from_le_bytes(blob[..4].try_into().unwrap());
             let row: Vec<i8> = blob[4..].iter().map(|&b| b as i8).collect();
-            let exact: f32 = row
-                .iter()
-                .zip(&qf)
-                .map(|(&b, &x)| b as f32 * x)
-                .sum::<f32>()
-                * s;
+            let exact: f32 = row.iter().zip(&q).map(|(&b, &x)| b as f32 * x).sum::<f32>() * s;
             ref_cos.push(((0u8, i as i64), exact));
             keys.push((0u8, i as i64));
             sigs.push("s");
@@ -2205,16 +2199,15 @@ mod tests {
             let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
             bits * 2.0 - 1.0
         };
-        let mut unit_vec = || -> Vec<f64> {
+        let mut unit_vec = || -> Vec<f32> {
             let mut v: Vec<f64> = (0..D).map(|_| next_f64()).collect();
             let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
             for x in &mut v {
                 *x /= norm;
             }
-            v
+            v.into_iter().map(|x| x as f32).collect()
         };
         let q = unit_vec();
-        let qf: Vec<f32> = q.iter().map(|&x| x as f32).collect();
 
         for &n in &[10_000usize, 50_000usize] {
             let mut keys = Vec::with_capacity(n);
@@ -2245,7 +2238,7 @@ mod tests {
                 for j in 0..n {
                     let row = &mat.q[j * D..(j + 1) * D];
                     ref_out[j] =
-                        row.iter().zip(&qf).map(|(b, x)| *b as f32 * x).sum::<f32>() * mat.scale[j];
+                        row.iter().zip(&q).map(|(b, x)| *b as f32 * x).sum::<f32>() * mat.scale[j];
                 }
                 std::hint::black_box(&ref_out);
             }
@@ -2288,13 +2281,13 @@ mod tests {
             let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
             bits * 2.0 - 1.0
         };
-        let mut unit_vec = |dim: usize| -> Vec<f64> {
+        let mut unit_vec = |dim: usize| -> Vec<f32> {
             let mut v: Vec<f64> = (0..dim).map(|_| next_f64()).collect();
             let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
             for x in &mut v {
                 *x /= norm;
             }
-            v
+            v.into_iter().map(|x| x as f32).collect()
         };
         let assert_dense_bit_exact = |a: &Dense, b: &Dense, label: &str| {
             assert_eq!(a.cos.len(), b.cos.len(), "{label}: cos len");
@@ -2491,13 +2484,13 @@ mod tests {
                     let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
                     bits * 2.0 - 1.0
                 };
-                let mut unit_vec = || -> Vec<f64> {
+                let mut unit_vec = || -> Vec<f32> {
                     let mut v: Vec<f64> = (0..dim).map(|_| next_f64()).collect();
                     let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
                     for x in &mut v {
                         *x /= norm;
                     }
-                    v
+                    v.into_iter().map(|x| x as f32).collect()
                 };
 
                 let q = unit_vec();
@@ -2735,7 +2728,7 @@ mod tests {
     #[test]
     fn scan_cursor_matches_binary_search_for_shifted_omitted_and_sparse_keys() {
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-        let mut unit = |dim: usize| -> Vec<f64> {
+        let mut unit = |dim: usize| -> Vec<f32> {
             let mut v = Vec::with_capacity(dim);
             for _ in 0..dim {
                 rng = rng
@@ -2745,7 +2738,7 @@ mod tests {
             }
             let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
             v.iter_mut().for_each(|x| *x /= norm);
-            v
+            v.into_iter().map(|x| x as f32).collect()
         };
         let dim = 64usize;
         let q1 = unit(dim);

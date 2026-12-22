@@ -250,14 +250,16 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
             .unwrap(),
     );
     // Wait for the daemon to be ready, not for a fixed few seconds: a loaded machine can take far longer to start it.
-    let endpoint = state.join("daemon.endpoint");
+    let pid = state.join("daemon.pid");
     wait_until(std::time::Duration::from_secs(60), || {
-        endpoint.is_file() || daemon.try_wait().unwrap().is_some()
+        pid.is_file() || daemon.try_wait().unwrap().is_some()
     });
     if let Some(status) = daemon.try_wait().unwrap() {
         panic!("daemon exited before publishing endpoint: {status}");
     }
-    assert!(endpoint.is_file(), "daemon did not publish endpoint");
+    assert!(pid.is_file(), "daemon did not publish PID");
+    assert!(state.join("daemon.identity").is_file());
+    assert!(state.join("daemon.endpoint").is_file());
     let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut out = recall(&[]);
     while !answered(&out) && std::time::Instant::now() < ready_by {
@@ -276,10 +278,11 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
         gone = daemon.try_wait().unwrap();
         gone.is_some()
     });
-    if gone.is_none() {
+    let Some(status) = gone else {
         daemon.kill().unwrap();
         panic!("daemon still running after its idle time");
-    }
+    };
+    assert!(status.success(), "daemon exited with {status}");
     for name in ["daemon.pid", "daemon.identity", "daemon.endpoint"] {
         assert!(!state.join(name).exists(), "left {name} after idle exit");
     }

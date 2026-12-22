@@ -9,7 +9,7 @@ use crate::semantic::resident_tests::{cache_db, state_table_only};
 use crate::semantic::search::search;
 use crate::semantic::{
     DIM, chunk_text, chunk_vector_signature, embedding_recipe, helper_hash, identity,
-    old_chunk_signature, quantize_vector, read_snapshot, signatures, unload,
+    old_chunk_signature, read_snapshot, signatures, unload,
 };
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
@@ -543,7 +543,7 @@ fn global_cache_cross_corpus_hit_runs_zero_inference_and_preserves_exact_ranking
             .get_or_init(Default::default)
             .lock()
             .unwrap()
-            .push(((model_id.clone(), q.to_string()), Arc::new(qv)));
+            .push(((model_id.clone(), q.to_string()), Arc::from(qv)));
         let f = crate::records::Filters::default();
         let cold_res = search(&c2_cold, q, 10, &f, std::slice::from_ref(&model)).unwrap();
         let warm_res = search(&c2_warm, q, 10, &f, std::slice::from_ref(&model)).unwrap();
@@ -799,7 +799,8 @@ fn global_cache_never_reads_or_writes_personal_scope_memories() {
 
     // Even if an attacker or coincidental public corpus pre-seeded the cache with identical text,
     // a personal scope chunk must NEVER read from the global cache.
-    let seeded_blob = quantize_vector(&deterministic_vec(&model_id, "seeded", DIM));
+    let seeded_blob =
+        crate::semantic::quant::quantize(&deterministic_vec(&model_id, "seeded", DIM));
     cache
         .put_batch(
             &model_id,
@@ -980,7 +981,13 @@ fn bench_global_embed_cache_77() {
             .collect();
         let v1_blobs: Vec<Vec<u8>> = v1_refs
             .iter()
-            .map(|(h, b)| quantize_vector(&deterministic_vec(&model_id, &chunk_text(h, b), dim)))
+            .map(|(h, b)| {
+                crate::semantic::quant::quantize(&deterministic_vec(
+                    &model_id,
+                    &chunk_text(h, b),
+                    dim,
+                ))
+            })
             .collect();
         let put_pairs: Vec<(&str, &[u8])> = v1_sigs
             .iter()
@@ -1722,16 +1729,19 @@ mod shadow_tests {
                 let id: i64 = r.get(0).unwrap();
                 let h: String = r.get(1).unwrap();
                 let t: String = r.get(2).unwrap();
-                let vec_f64 = if orthogonal_basis {
+                let vector = if orthogonal_basis {
                     unit_basis_vec(dim, (id - 1) as usize, 0.15)
                 } else {
                     deterministic_vec(seed, &format!("{h}\n{t}"), dim)
+                        .into_iter()
+                        .map(f64::from)
+                        .collect()
                 };
                 out.push(ShadowVectorInput {
                     kind: "chunk".to_owned(),
                     id,
                     signature: chunk_vector_signature(&h, &t),
-                    vector: quantize_vector(&vec_f64),
+                    vector: crate::semantic::quant::quantize(&vector),
                 });
                 n_chunks += 1;
             }
@@ -1746,12 +1756,12 @@ mod shadow_tests {
                 let id: i64 = r.get(0).unwrap();
                 let sha: String = r.get(1).unwrap();
                 let rev: i64 = r.get(2).unwrap();
-                let vec_f64 = deterministic_vec(seed, &format!("{sha}:{rev}"), dim);
+                let vector = deterministic_vec(seed, &format!("{sha}:{rev}"), dim);
                 out.push(ShadowVectorInput {
                     kind: "record".to_owned(),
                     id,
                     signature: record_signature(&sha, rev),
-                    vector: quantize_vector(&vec_f64),
+                    vector: crate::semantic::quant::quantize(&vector),
                 });
                 n_records += 1;
             }

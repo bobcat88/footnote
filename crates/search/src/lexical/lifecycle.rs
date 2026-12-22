@@ -66,7 +66,8 @@ pub(super) fn swap_in_with(
     if fs::symlink_metadata(&dst).is_ok() && filesystem::mark_stale(&dst).is_ok() {
         let _ = remove(&dst);
     }
-    fs::rename(from, to).with_context(|| format!("move {} to {}", from.display(), to.display()))?;
+    footnote_core::state::rename_retrying(from, to, std::time::Duration::from_millis(250))
+        .with_context(|| format!("move {} to {}", from.display(), to.display()))?;
     for sidecar in [
         format!("{}-wal", to.display()),
         format!("{}-shm", to.display()),
@@ -78,7 +79,11 @@ pub(super) fn swap_in_with(
     if fs::symlink_metadata(&dst).is_err() {
         if src.is_dir() {
             // lint-ignore: let-underscore-write - best-effort derived index sidecar restore; rebuilt on next open if missing
-            let _ = fs::rename(&src, &dst);
+            let _ = footnote_core::state::rename_retrying(
+                &src,
+                &dst,
+                std::time::Duration::from_millis(250),
+            );
         }
     } else if src.is_dir() {
         let _ = remove(&src);

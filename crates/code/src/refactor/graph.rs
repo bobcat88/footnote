@@ -414,8 +414,9 @@ pub(super) fn load_graph(db: Option<&Path>, root: &Path) -> Result<GraphData> {
     workspace_files.dedup();
 
     if let Some(db_path) = db.filter(|p| p.is_file()) {
-        let c = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .with_context(|| format!("failed to open code graph at {}", db_path.display()))?;
+        let c: Connection =
+            crate::query::open_graph_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .with_context(|| format!("failed to open code graph at {}", db_path.display()))?;
         let mut defs = Vec::new();
         {
             let mut q = c.prepare(

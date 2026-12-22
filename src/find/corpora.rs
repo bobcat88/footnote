@@ -354,19 +354,9 @@ pub fn unregister(state: &Path, dbs: &[PathBuf]) -> Result<()> {
     })
 }
 
-/// Replace `corpora.json` through a temp file named per process and per call, removed again if the replace fails.
-/// Callers hold the lock ([`update_list`]).
+/// Replace `corpora.json` atomically. Callers hold the lock ([`update_list`]).
 pub(super) fn write(state: &Path, list: &[PathBuf]) -> Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = state.join(format!(".{LIST}.{}.{n}.tmp", std::process::id()));
-    crate::state::ensure_private_dir(state)?;
-    let done = std::fs::write(&tmp, serde_json::to_vec_pretty(list)?)
-        .and_then(|()| std::fs::rename(&tmp, state.join(LIST)));
-    if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(done?)
+    crate::atomic::write_bytes_atomic(&state.join(LIST), &serde_json::to_vec_pretty(list)?)
 }
 
 pub(super) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
@@ -997,4 +987,29 @@ pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
         "corpora_dir_locked": dir.locked,
         "corpora_dir_reason": dir.policy_reason,
     }))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn write_retries_a_held_corpora_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LIST);
+    std::fs::write(&path, b"[]").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        drop(held);
+    });
+    let list = [PathBuf::from("test.db")];
+    write(dir.path(), &list).unwrap();
+    release.join().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Vec<PathBuf>>(&std::fs::read(path).unwrap()).unwrap(),
+        list
+    );
 }

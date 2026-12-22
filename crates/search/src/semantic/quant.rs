@@ -2,14 +2,18 @@
 use anyhow::{Result, bail};
 
 /// `[scale: f32 LE][384 x i8]`: a quarter of the memory of f32, the same ranking (bench E10).
-pub(super) fn quantize(v: &[f64]) -> Vec<u8> {
+pub(super) fn quantize(v: &[impl Into<f64> + Copy]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + v.len());
-    quantize_into(v, &mut out);
+    quantize_values(v, &mut out);
     out
 }
 /// [`quantize`], appended to `out`: a batch of vectors shares one buffer.
-pub(super) fn quantize_into(v: &[f64], out: &mut Vec<u8>) {
-    let max = v.iter().fold(0f64, |m, x| m.max(x.abs()));
+pub(super) fn quantize_into(v: &[f32], out: &mut Vec<u8>) {
+    quantize_values(v, out);
+}
+
+fn quantize_values(v: &[impl Into<f64> + Copy], out: &mut Vec<u8>) {
+    let max = v.iter().fold(0f64, |m, &x| m.max(x.into().abs()));
     let (scale, inv_scale) = if max > 0.0 {
         (max / 127.0, 127.0 / max)
     } else {
@@ -18,7 +22,7 @@ pub(super) fn quantize_into(v: &[f64], out: &mut Vec<u8>) {
     out.extend_from_slice(&(scale as f32).to_le_bytes());
     out.extend(
         v.iter()
-            .map(|x| (x * inv_scale).round().clamp(-127.0, 127.0) as i8 as u8),
+            .map(|&x| (x.into() * inv_scale).round().clamp(-127.0, 127.0) as i8 as u8),
     );
 }
 /// Reinterpret the quantized `i8` components (`blob[4..]`) without copying (#207).
@@ -64,15 +68,20 @@ pub fn validate_vector_blob(blob: &[u8], expected_dim: usize) -> Result<f32> {
     check_blob(blob)
 }
 /// Quantize a query vector once to `i8` plus its scale (`max_abs / 127.0`), matching stored row quantization (#672).
-pub(super) fn quantize_query(q: &[f64]) -> (Vec<i8>, f32) {
-    let max = q.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+pub(super) fn quantize_query(q: &[f32]) -> (Vec<i8>, f32) {
+    quantize_query_values(q)
+}
+
+/// The shadow evaluator also accepts caller-supplied f64 vectors.
+pub(super) fn quantize_query_values(q: &[impl Into<f64> + Copy]) -> (Vec<i8>, f32) {
+    let max = q.iter().fold(0.0f64, |m, &x| m.max(x.into().abs()));
     if max == 0.0 {
         return (vec![0i8; q.len()], 0.0);
     }
     let inv = 127.0 / max;
     let qi = q
         .iter()
-        .map(|x| (x * inv).round().clamp(-127.0, 127.0) as i8)
+        .map(|&x| (x.into() * inv).round().clamp(-127.0, 127.0) as i8)
         .collect();
     (qi, (max / 127.0) as f32)
 }
@@ -780,6 +789,132 @@ mod tests {
     use crate::semantic::fuse::Dense;
     use std::sync::Arc;
 
+    fn check_f32_parity(current: &[&[f32]], reference: &[Vec<f64>]) -> f64 {
+        assert_eq!(current.len(), reference.len());
+        let mut min_cosine = 1.0f64;
+        for (&v, old) in current.iter().zip(reference) {
+            assert_eq!(v.len(), old.len());
+            let dot = v
+                .iter()
+                .zip(old)
+                .map(|(&a, b)| f64::from(a) * b)
+                .sum::<f64>();
+            let norm = v.iter().map(|&a| f64::from(a).powi(2)).sum::<f64>();
+            let old_norm = old.iter().map(|b| b * b).sum::<f64>();
+            let cosine = dot / (norm * old_norm).sqrt();
+            assert!(cosine >= 0.999999, "cosine {cosine}");
+            min_cosine = min_cosine.min(cosine);
+            let mut blob = Vec::new();
+            quantize_into(v, &mut blob);
+            assert_eq!(blob_i8(&blob), blob_i8(&quantize(old)), "i8 components");
+            assert_eq!(
+                quantize_query(v).0,
+                quantize_query_values(old).0,
+                "query i8 components"
+            );
+        }
+        min_cosine
+    }
+
+    fn rank_by_int8(documents: &[Vec<u8>], (qi, qs): (Vec<i8>, f32)) -> Vec<usize> {
+        let mut scored: Vec<_> = documents
+            .iter()
+            .enumerate()
+            .map(|(i, blob)| {
+                (
+                    i,
+                    dot_i8(blob_i8(blob), &qi) as f32 * (qs * check_blob(blob).unwrap()),
+                )
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.into_iter().map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn flat_f32_keeps_cosine_int8_components_ranking_and_recipe() {
+        let reference: Vec<Vec<f64>> = [
+            [1.0, 0.51, -0.51, 0.27],
+            [-0.51, 1.0, 0.27, 0.51],
+            [-0.51, -0.51, 1.0, -0.27],
+        ]
+        .iter()
+        .map(|row| {
+            let norm = row.iter().map(|x| x * x).sum::<f64>().sqrt();
+            row.iter().map(|x| x / norm).collect()
+        })
+        .collect();
+        let narrowed: Vec<Vec<f32>> = reference
+            .iter()
+            .map(|row| row.iter().map(|&x| x as f32).collect())
+            .collect();
+        let current: Vec<_> = narrowed.iter().map(Vec::as_slice).collect();
+        check_f32_parity(&current, &reference);
+        let before: Vec<_> = reference.iter().map(|v| quantize(v)).collect();
+        let after: Vec<_> = current.iter().map(|v| quantize(v)).collect();
+        assert_eq!(blob_i8(&after[0]), &[127, 65, -65, 34]);
+        for (&q, old) in current.iter().zip(&reference) {
+            assert_eq!(
+                rank_by_int8(&after, quantize_query(q)),
+                rank_by_int8(&before, quantize_query_values(old)),
+            );
+        }
+        assert_eq!(
+            crate::semantic::embedding_recipe(),
+            "d69ec768e02c6700472d7d8fed979fa67f576b276f939eee792a9d392ecfcccb"
+        );
+    }
+
+    /// The reference file contains pre-ABI-v2 `footnote embed` outputs for the same texts and model
+    /// artifacts. Use an isolated plugin state containing the newly built GGUF runtime.
+    #[cfg(feature = "llama")]
+    #[test]
+    #[ignore = "requires shipped ONNX/GGUF models, ABI v2 runtime, and FOOTNOTE_TEST_F64_GOLDEN"]
+    fn shipped_models_match_f64_golden() {
+        #[derive(serde::Deserialize)]
+        struct Golden {
+            model: std::path::PathBuf,
+            documents: Vec<String>,
+            queries: Vec<String>,
+            document_vectors: Vec<Vec<f64>>,
+            query_vectors: Vec<Vec<f64>>,
+        }
+        let path = std::env::var_os("FOOTNOTE_TEST_F64_GOLDEN").unwrap();
+        let models: Vec<Golden> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for name in ["bekko-a8m", "gte-small", "jina-v5-nano"] {
+            let golden = models.iter().find(|g| g.model.ends_with(name)).unwrap();
+            let mut encoder = crate::encoder::Encoder::load(&golden.model).unwrap();
+            let docs = encoder.encode(&golden.documents, "passage").unwrap();
+            let queries = encoder.encode(&golden.queries, "query").unwrap();
+            let cosine_docs = check_f32_parity(
+                &docs.vectors.rows().collect::<Vec<_>>(),
+                &golden.document_vectors,
+            );
+            let cosine_queries = check_f32_parity(
+                &queries.vectors.rows().collect::<Vec<_>>(),
+                &golden.query_vectors,
+            );
+            let before: Vec<_> = golden
+                .document_vectors
+                .iter()
+                .map(|v| quantize(v))
+                .collect();
+            let after: Vec<_> = docs.vectors.rows().map(quantize).collect();
+            for (q, old) in queries.vectors.rows().zip(&golden.query_vectors) {
+                assert_eq!(
+                    rank_by_int8(&after, quantize_query(q)),
+                    rank_by_int8(&before, quantize_query_values(old)),
+                    "{name}: ranking delta",
+                );
+            }
+            eprintln!(
+                "{name}: min cosine {}, {} rankings matched",
+                cosine_docs.min(cosine_queries),
+                queries.vectors.len()
+            );
+        }
+    }
+
     #[test]
     fn int8_round_trip_keeps_the_cosine_within_a_percent() {
         let mut v: Vec<f64> = (0..DIM)
@@ -955,13 +1090,13 @@ mod tests {
                 let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
                 bits * 2.0 - 1.0
             };
-            let mut unit_vec = || -> Vec<f64> {
+            let mut unit_vec = || -> Vec<f32> {
                 let mut v: Vec<f64> = (0..dim).map(|_| next_f64()).collect();
                 let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
                 for x in &mut v {
                     *x /= norm;
                 }
-                v
+                v.into_iter().map(|x| x as f32).collect()
             };
 
             let q = unit_vec();

@@ -41,7 +41,7 @@ const ONNX_BATCH: usize = 8;
 /// Equal-width vectors in one buffer (`len() * dim()` values): one allocation per batch instead of one per text.
 #[derive(Debug, Default, Clone)]
 pub struct Vectors {
-    data: Vec<f64>,
+    data: Vec<f32>,
     dim: usize,
 }
 impl Vectors {
@@ -60,14 +60,14 @@ impl Vectors {
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
-    pub fn row(&self, i: usize) -> &[f64] {
+    pub fn row(&self, i: usize) -> &[f32] {
         &self.data[i * self.dim..(i + 1) * self.dim]
     }
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = &[f64]> {
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = &[f32]> {
         self.data.chunks_exact(self.dim.max(1))
     }
     /// Append one vector; the first one of a default-made set fixes the width.
-    pub fn push(&mut self, v: &[f64]) -> Result<()> {
+    pub fn push(&mut self, v: &[f32]) -> Result<()> {
         if self.dim == 0 {
             self.dim = v.len();
         }
@@ -97,41 +97,27 @@ pub struct Encoded {
 
 #[cfg(any(feature = "llama", test))]
 impl Encoded {
-    fn with_capacity(dimension: usize, expected: usize) -> Result<Self> {
-        let Some(cap) = (dimension > 0)
-            .then(|| dimension.checked_mul(expected))
-            .flatten()
-        else {
+    /// Adopt the runtime's flat output after checking its shape and components.
+    pub(crate) fn from_flat(
+        dimension: usize,
+        expected: usize,
+        data: Vec<f32>,
+        cut: &[u8],
+    ) -> Result<Self> {
+        if dimension == 0
+            || dimension.checked_mul(expected) != Some(data.len())
+            || cut.len() != expected
+            || data.iter().any(|a| !a.is_finite())
+        {
             bail!("invalid embedding output");
-        };
-        Ok(Encoded {
+        }
+        Ok(Self {
             vectors: Vectors {
-                data: Vec::with_capacity(cap),
+                data,
                 dim: dimension,
             },
-            truncated_at_limit: 0,
+            truncated_at_limit: cut.iter().filter(|&&c| c != 0).count(),
         })
-    }
-
-    fn push_row(&mut self, v: &[f64], cut: bool) -> Result<()> {
-        if v.len() != self.vectors.dim || v.iter().any(|a| !a.is_finite()) {
-            bail!("invalid embedding output");
-        }
-        self.vectors.push(v)?;
-        self.truncated_at_limit += usize::from(cut);
-        Ok(())
-    }
-
-    /// Rows from a GGUF model (vector, cut at `max_length`): exactly `expected` rows, each `dimension` wide and finite.
-    fn from_rows(dimension: usize, expected: usize, rows: &[(Vec<f64>, bool)]) -> Result<Self> {
-        if rows.len() != expected {
-            bail!("invalid embedding output");
-        }
-        let mut out = Self::with_capacity(dimension, rows.len())?;
-        for (v, cut) in rows {
-            out.push_row(v, *cut)?;
-        }
-        Ok(out)
     }
 }
 
@@ -251,7 +237,7 @@ pub fn bulk_threads() -> usize {
 #[cfg(feature = "llama")]
 fn load_cpu(file: &Path, m: &ModelManifest) -> Result<crate::llama::Gguf> {
     let g = crate::llama::Gguf::load(file, &m.pooling, m.max_length)?;
-    if g.dimension != m.dimension {
+    if g.dimension() != m.dimension {
         bail!("unsupported embedding recipe");
     }
     Ok(g)
@@ -293,15 +279,15 @@ impl LlamaSlots {
                     crate::llama::Place::Gpu(d.index),
                 )
                 .map_err(|e| format!("{e:#}"))?;
-                if g.dimension != m.dimension {
+                if g.dimension() != m.dimension {
                     return Err("the GPU model has another embedding width".into());
                 }
                 Ok(g)
             },
         );
         let done = self.gpu.run(|g| {
-            let rows = g.embed_many(texts).map_err(|e| format!("{e:#}"))?;
-            Encoded::from_rows(m.dimension, texts.len(), &rows).map_err(|e| format!("{e:#}"))
+            g.embed_many_into_vectors(texts)
+                .map_err(|e| format!("{e:#}"))
         });
         if done.is_some() {
             // Drop cached CPU weights once the GPU session is active so both copies do not stay in RAM (#687).
@@ -327,8 +313,7 @@ impl LlamaSlots {
             self.cpu = Some(load_cpu(&self.file, m)?);
         }
         let g = self.cpu.as_mut().context("CPU model")?;
-        let rows = g.embed_many(&prefixed)?;
-        let encoded = Encoded::from_rows(m.dimension, prefixed.len(), &rows)?;
+        let encoded = g.embed_many_into_vectors(&prefixed)?;
         if kind == "passage" {
             crate::device::record(format!("CPU ({})", self.why_cpu()));
         }
@@ -698,6 +683,7 @@ fn encode_onnx(
     }
     let mut vectors = Vectors::with_capacity(DIM, texts.len());
     let mut truncated = 0;
+    let mut pooled = [0.0f64; DIM];
     for part in texts.chunks(ONNX_BATCH) {
         let prefixed = with_prefix(prefix, part);
         let tokens = tokenizer
@@ -743,19 +729,23 @@ fn encode_onnx(
         // Mean over real tokens, then L2, in f64 like the Python helper (numpy upcasts f32 * int64).
         for (r, n) in lengths.iter().enumerate() {
             let mask = tokens[r].get_attention_mask();
-            let start = vectors.data.len();
-            vectors.data.resize(start + DIM, 0.0);
-            let v = &mut vectors.data[start..];
+            pooled.fill(0.0);
             for (t, &m) in mask.iter().enumerate().take(len) {
                 if m != 0 {
                     let row = &hidden[(r * len + t) * DIM..][..DIM];
-                    v.iter_mut().zip(row).for_each(|(a, &x)| *a += x as f64);
+                    pooled
+                        .iter_mut()
+                        .zip(row)
+                        .for_each(|(a, &x)| *a += f64::from(x));
                 }
             }
-            v.iter_mut().for_each(|a| *a /= *n as f64);
-            let norm = v.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-12);
-            v.iter_mut().for_each(|a| *a /= norm);
-            if v.iter().any(|a| !a.is_finite()) {
+            pooled.iter_mut().for_each(|a| *a /= *n as f64);
+            let norm = pooled.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-12);
+            let start = vectors.data.len();
+            vectors
+                .data
+                .extend(pooled.iter().map(|a| (a / norm) as f32));
+            if vectors.data[start..].iter().any(|a| !a.is_finite()) {
                 bail!("invalid embedding output");
             }
         }
@@ -923,83 +913,46 @@ mod tests {
     }
 
     #[test]
-    fn from_rows_keeps_order_and_counts_cut_rows() {
-        let rows = vec![
-            (vec![1.0, 2.0, 3.0], false),
-            (vec![4.0, 5.0, 6.0], true),
-            (vec![7.0, 8.0, 9.0], true),
-        ];
-        let encoded = Encoded::from_rows(3, 3, &rows).unwrap();
-        assert_eq!(encoded.vectors.len(), 3);
+    fn from_flat_adopts_the_buffer_and_counts_truncation() {
+        let data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let ptr = data.as_ptr();
+        let encoded = Encoded::from_flat(3, 2, data, &[0, 1]).unwrap();
+        assert_eq!(encoded.vectors.data.as_ptr(), ptr);
         assert_eq!(encoded.vectors.dim(), 3);
-        for (i, (expected, _)) in rows.iter().enumerate() {
-            assert_eq!(encoded.vectors.row(i), expected.as_slice());
-        }
-        assert_eq!(encoded.truncated_at_limit, 2);
-
-        let uncut = vec![(vec![1.0, 2.0, 3.0], false), (vec![4.0, 5.0, 6.0], false)];
-        let encoded_uncut = Encoded::from_rows(3, 2, &uncut).unwrap();
-        assert_eq!(encoded_uncut.truncated_at_limit, 0);
-    }
-
-    #[test]
-    fn from_rows_of_nothing_is_empty() {
-        let encoded = Encoded::from_rows(3, 0, &[]).unwrap();
-        assert!(encoded.vectors.is_empty());
-        assert_eq!(encoded.vectors.len(), 0);
-        assert_eq!(encoded.vectors.dim(), 3);
-        assert_eq!(encoded.truncated_at_limit, 0);
-    }
-
-    #[test]
-    fn from_rows_rejects_a_row_count_mismatch() {
-        let cases = [
-            (2, vec![(vec![1.0, 2.0], false)]),
-            (1, vec![(vec![1.0, 2.0], false), (vec![3.0, 4.0], false)]),
-            (1, vec![]),
-        ];
-        for (expected, rows) in cases {
-            let err = Encoded::from_rows(2, expected, &rows)
-                .err()
+        assert_eq!(encoded.vectors.len(), 2);
+        assert_eq!(encoded.vectors.row(0), &[1.0, 2.0, 3.0]);
+        assert_eq!(encoded.vectors.row(1), &[4.0, 5.0, 6.0]);
+        assert_eq!(encoded.truncated_at_limit, 1);
+        assert_eq!(
+            Encoded::from_flat(3, 1, vec![1.0, 2.0, 3.0], &[0])
                 .unwrap()
-                .to_string();
-            assert_eq!(err, "invalid embedding output");
-        }
+                .truncated_at_limit,
+            0
+        );
+        let empty = Encoded::from_flat(3, 0, vec![], &[]).unwrap();
+        assert!(empty.vectors.is_empty());
+        assert_eq!(empty.vectors.len(), 0);
+        assert_eq!(empty.vectors.dim(), 3);
+        assert_eq!(empty.truncated_at_limit, 0);
     }
 
     #[test]
-    fn from_rows_rejects_a_row_of_another_width() {
-        let bad_rows = [vec![1.0], vec![1.0, 2.0, 3.0], vec![]];
-        for bad in bad_rows {
-            let rows = vec![(vec![1.0, 2.0], false), (bad, false)];
-            let err = Encoded::from_rows(2, 2, &rows).err().unwrap().to_string();
-            assert_eq!(err, "invalid embedding output");
-        }
-    }
-
-    #[test]
-    fn from_rows_rejects_non_finite_values() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let rows = vec![(vec![1.0, 2.0], false), (vec![3.0, bad], false)];
-            let err = Encoded::from_rows(2, 2, &rows).err().unwrap().to_string();
-            assert_eq!(err, "invalid embedding output");
-        }
-    }
-
-    #[test]
-    fn from_rows_rejects_zero_dimension_and_capacity_overflow() {
-        for err in [
-            Encoded::from_rows(0, 1, &[(vec![1.0, 2.0], false)])
-                .err()
-                .unwrap()
-                .to_string(),
-            Encoded::from_rows(0, 0, &[]).err().unwrap().to_string(),
-            Encoded::with_capacity(usize::MAX, 2)
-                .err()
-                .unwrap()
-                .to_string(),
+    fn from_flat_rejects_bad_shape_or_non_finite_values() {
+        for (dim, rows, data, flags) in [
+            (0, 0, vec![], vec![]),
+            (0, 1, vec![1.0, 2.0], vec![0]),
+            (usize::MAX, 2, vec![], vec![0, 1]),
+            (2, 1, vec![1.0, 2.0], vec![]),
+            (2, 1, vec![1.0, 2.0], vec![0, 1]),
+            (2, 1, vec![1.0], vec![0]),
+            (2, 1, vec![1.0, 2.0, 3.0], vec![0]),
+            (2, 1, vec![], vec![0]),
+            (2, 1, vec![1.0, f32::NAN], vec![0]),
+            (2, 1, vec![1.0, f32::INFINITY], vec![0]),
+            (2, 1, vec![1.0, f32::NEG_INFINITY], vec![0]),
         ] {
-            assert_eq!(err, "invalid embedding output");
+            let err = Encoded::from_flat(dim, rows, data, &flags).err().unwrap();
+            assert_eq!(err.to_string(), "invalid embedding output");
         }
     }
 
@@ -1085,8 +1038,15 @@ mod tests {
         for row in encoded.vectors.rows() {
             assert_eq!(row.len(), DIM);
             assert!(row.iter().all(|v| v.is_finite()));
-            let norm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
-            assert!((norm - 1.0).abs() < 1e-9, "unexpected norm {norm}");
+            let norm = row
+                .iter()
+                .map(|&v| f64::from(v).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                (norm - 1.0).abs() < f64::from(f32::EPSILON),
+                "unexpected norm {norm}"
+            );
         }
         assert_eq!(encoded.truncated_at_limit, 1);
     }

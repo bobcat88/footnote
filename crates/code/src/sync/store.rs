@@ -10,7 +10,7 @@ use super::{
 use crate::scip;
 use crate::ts::{self, FactsCache, FileFacts, Seen};
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,25 +31,32 @@ impl GlobalCache {
         }
         match Self::open_once(&path) {
             Ok(g) => Some(g),
-            Err(e) if is_busy(&e) => None,
-            Err(_) => {
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code),
+                    Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+                ) =>
+            {
                 remove_sqlite_files(&path);
                 if footnote_core::no_links(&path).is_err() {
                     return None;
                 }
                 Self::open_once(&path).ok()
             }
+            Err(_) => None,
         }
     }
 
     fn open_once(path: &Path) -> Result<Self> {
-        let c = Connection::open(path)?;
+        let mut c = Connection::open(path)?;
         c.busy_timeout(GLOBAL_CACHE_BUSY)?;
-        c.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
-        let facts_ok = c
+        let facts_ok = tx
             .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
                 r.get::<_, String>(0)
             })
@@ -57,9 +64,9 @@ impl GlobalCache {
             .as_deref()
             == Some(FACTS_VERSION);
         if !facts_ok {
-            c.execute_batch("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros;")?;
+            tx.execute_batch("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros;")?;
         }
-        c.execute_batch(
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS facts(
                lang TEXT NOT NULL, sha TEXT NOT NULL, fp TEXT NOT NULL,
                body BLOB NOT NULL, last_used INTEGER NOT NULL,
@@ -75,14 +82,15 @@ impl GlobalCache {
             "SELECT lang, sha, fp, body, last_used FROM facts LIMIT 0",
             "SELECT sha, body, last_used FROM macros LIMIT 0",
         ] {
-            c.prepare(probe)?;
+            tx.prepare(probe)?;
         }
         if !facts_ok {
-            c.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO meta VALUES('version', ?1)",
                 [FACTS_VERSION],
             )?;
         }
+        tx.commit()?;
         Ok(Self { c })
     }
 
@@ -269,6 +277,85 @@ impl GlobalCache {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_open_upgrades_shared_facts_cache_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.facts-cache");
+        let cache = GlobalCache::open_once(&path).unwrap();
+        cache
+            .c
+            .execute_batch(
+                "UPDATE meta SET value = 'old' WHERE key = 'version';
+             INSERT INTO facts VALUES('rust', 'old', 'fp', X'00', 0);",
+            )
+            .unwrap();
+
+        let workers = 8;
+        let start = std::sync::Barrier::new(workers);
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let (start, path) = (&start, &path);
+                scope.spawn(move || {
+                    start.wait();
+                    let cache = GlobalCache::open_once(path).unwrap();
+                    cache
+                        .c
+                        .execute(
+                            "INSERT INTO facts VALUES('rust', ?1, 'fp', X'01', 0)",
+                            [worker.to_string()],
+                        )
+                        .unwrap();
+                });
+            }
+        });
+
+        let version: String = cache
+            .c
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, FACTS_VERSION);
+        assert!(cache.facts("rust", "old", "fp").is_none());
+        for worker in 0..workers {
+            assert_eq!(
+                cache.facts("rust", &worker.to_string(), "fp"),
+                Some(vec![1])
+            );
+        }
+    }
+
+    #[test]
+    fn failed_shared_cache_upgrade_leaves_old_facts_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        let path = dir.path().join("shared.facts-cache");
+        let cache = GlobalCache::open_once(&path).unwrap();
+        cache
+            .c
+            .execute_batch(
+                "UPDATE meta SET value = 'old' WHERE key = 'version';
+             INSERT INTO facts VALUES('rust', 'old', 'fp', X'01', 0);
+             DROP TABLE macros;
+             CREATE VIEW macros AS SELECT 1;",
+            )
+            .unwrap();
+        drop(cache);
+
+        // DROP TABLE macros fails with SQLITE_ERROR after the facts drop.
+        assert!(GlobalCache::open(&db).is_none());
+        let c = Connection::open(&path).unwrap();
+        let old_body: Vec<u8> = c
+            .query_row("SELECT body FROM facts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(old_body, [1]);
+    }
+}
+
 thread_local! {
     /// Queued `(path, sha, fp)` keys for batched L2 `facts_batch` prefetch on the first L1 miss.
     static PREFETCH_FACTS_KEYS: std::cell::RefCell<Option<Vec<(String, String, String)>>> =
@@ -365,25 +452,26 @@ impl Store {
     }
 
     fn open_once(db: &Path, fresh: bool, busy: Duration) -> Result<Store> {
-        let c = Connection::open(facts_path(db))?;
+        let mut c = Connection::open(facts_path(db))?;
         c.busy_timeout(busy)?;
-        c.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         let version = |key: &str| -> rusqlite::Result<Option<String>> {
-            c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            tx.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
                 .optional()
         };
         let facts_ok = version("version")?.as_deref() == Some(FACTS_VERSION);
         let compiler_ok = version("compiler_version")?.as_deref() == Some(COMPILER_VERSION);
         if !facts_ok {
-            c.execute_batch("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros;")?;
+            tx.execute_batch("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros;")?;
         }
         if !compiler_ok {
-            c.execute_batch("DROP TABLE IF EXISTS compiler;")?;
+            tx.execute_batch("DROP TABLE IF EXISTS compiler;")?;
         }
-        c.execute_batch(
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS facts(path TEXT NOT NULL, sha TEXT NOT NULL, fp TEXT NOT NULL, body BLOB NOT NULL,
                PRIMARY KEY(path, sha, fp));
              CREATE TABLE IF NOT EXISTS macros(path TEXT NOT NULL, sha TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(path, sha));
@@ -396,20 +484,21 @@ impl Store {
             "SELECT path, sha, body FROM macros LIMIT 0",
             "SELECT path, sha, body FROM compiler LIMIT 0",
         ] {
-            c.prepare(probe)?;
+            tx.prepare(probe)?;
         }
         if !facts_ok {
-            c.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO meta VALUES('version', ?1)",
                 [FACTS_VERSION],
             )?;
         }
         if !compiler_ok {
-            c.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO meta VALUES('compiler_version', ?1)",
                 [COMPILER_VERSION],
             )?;
         }
+        tx.commit()?;
         Ok(Store {
             c,
             db: db.to_path_buf(),

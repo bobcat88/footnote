@@ -78,10 +78,14 @@ impl RabitqRotator {
     }
 
     /// Apply the orthogonal rotation `H_N D_2 H_N D_1` to `v`, writing into `buf` (length `padded_dim`).
-    pub(crate) fn rotate_into(&self, v: &[f64], buf: &mut [f64]) {
+    pub(crate) fn rotate_into(&self, v: &[f32], buf: &mut [f64]) {
+        self.rotate_values(v.iter().copied().map(f64::from), buf);
+    }
+
+    fn rotate_values(&self, v: impl ExactSizeIterator<Item = f64>, buf: &mut [f64]) {
         debug_assert_eq!(v.len(), self.dim);
         debug_assert_eq!(buf.len(), self.padded_dim);
-        for (dst, (&src, &s)) in buf.iter_mut().zip(v.iter().zip(&self.signs1)) {
+        for (dst, (src, &s)) in buf.iter_mut().zip(v.zip(&self.signs1)) {
             *dst = src * s;
         }
         for dst in buf[self.dim..].iter_mut() {
@@ -95,7 +99,7 @@ impl RabitqRotator {
     }
 
     /// Convenience wrapper returning a newly allocated rotated vector of length `padded_dim`.
-    pub(crate) fn rotate(&self, v: &[f64]) -> Vec<f64> {
+    pub(crate) fn rotate(&self, v: &[f32]) -> Vec<f64> {
         let mut buf = vec![0.0; self.padded_dim];
         self.rotate_into(v, &mut buf);
         buf
@@ -1289,7 +1293,7 @@ pub(crate) struct RabitqIndex {
 impl RabitqIndex {
     /// Build a `RabitqIndex` from `(key, unit_vector)` pairs.
     #[cfg(test)]
-    pub(crate) fn build_from_vectors(dim: usize, rows: &[((u8, i64), Vec<f64>)]) -> Result<Self> {
+    pub(crate) fn build_from_vectors(dim: usize, rows: &[((u8, i64), Vec<f32>)]) -> Result<Self> {
         if dim == 0 {
             bail!("rabitq dimension must be positive");
         }
@@ -1403,7 +1407,6 @@ impl RabitqIndex {
                                 inv_out: &mut [f32],
                                 bof_slice: &mut [f32]|
              -> Result<()> {
-                let mut f64_buf = vec![0.0; rot.dim()];
                 let mut rot_buf = vec![0.0; rot.padded_dim()];
                 for (i, blob) in blobs_slice.chunks_exact(row_blob_len).enumerate() {
                     let scale = check_blob(blob)? as f64;
@@ -1411,10 +1414,7 @@ impl RabitqIndex {
                     if raw.len() != rot.dim() {
                         bail!("corrupt derived vector; rebuild embeddings");
                     }
-                    for (dst, &src) in f64_buf.iter_mut().zip(raw.iter()) {
-                        *dst = (src as f64) * scale;
-                    }
-                    rot.rotate_into(&f64_buf, &mut rot_buf);
+                    rot.rotate_values(raw.iter().map(|&x| f64::from(x) * scale), &mut rot_buf);
                     let (_, inv_factor, base_over_factor) =
                         encode_rotated_into(&rot_buf, &mut w_slice[i * wpr..(i + 1) * wpr]);
                     inv_out[i] = inv_factor;
@@ -1542,7 +1542,7 @@ impl RabitqIndex {
     /// `(u8, i64)` keys passing `keep`.
     pub(crate) fn top_m(
         &self,
-        query: &[f64],
+        query: &[f32],
         m: usize,
         keep: &impl Fn(&str, i64) -> bool,
     ) -> Result<Vec<(u8, i64)>> {
@@ -1557,7 +1557,7 @@ impl RabitqIndex {
 
     fn top_m_with_options(
         &self,
-        query: &[f64],
+        query: &[f32],
         m: usize,
         keep: &impl Fn(&str, i64) -> bool,
         parallel_threshold: usize,
@@ -1575,7 +1575,7 @@ impl RabitqIndex {
 
     fn top_m_with_kernel(
         &self,
-        query: &[f64],
+        query: &[f32],
         m: usize,
         keep: &impl Fn(&str, i64) -> bool,
         parallel_threshold: usize,
@@ -1783,23 +1783,20 @@ mod tests {
     use rustc_hash::FxHashMap;
     use std::path::PathBuf;
 
-    fn unit_vec(seed: u64, dim: usize) -> Vec<f64> {
+    fn unit_vec(seed: u64, dim: usize) -> Vec<f32> {
         let mut rng = SplitMix64(seed);
-        let mut v: Vec<f64> = (0..dim)
+        let v: Vec<f64> = (0..dim)
             .map(|_| {
                 let u = (rng.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
                 u * 2.0 - 1.0
             })
             .collect();
         let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        for x in &mut v {
-            *x /= norm;
-        }
-        v
+        v.into_iter().map(|x| (x / norm) as f32).collect()
     }
 
-    fn dot(a: &[f64], b: &[f64]) -> f64 {
-        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    fn dot(a: &[impl Into<f64> + Copy], b: &[impl Into<f64> + Copy]) -> f64 {
+        a.iter().zip(b).map(|(&x, &y)| x.into() * y.into()).sum()
     }
 
     #[test]
@@ -1815,8 +1812,14 @@ mod tests {
 
         let norm_a = ra.iter().map(|x| x * x).sum::<f64>().sqrt();
         let norm_b = rb.iter().map(|x| x * x).sum::<f64>().sqrt();
-        assert!((norm_a - 1.0).abs() < 1e-12, "norm_a={norm_a}");
-        assert!((norm_b - 1.0).abs() < 1e-12, "norm_b={norm_b}");
+        assert!(
+            (norm_a - dot(&a, &a).sqrt()).abs() < 1e-12,
+            "norm_a={norm_a}"
+        );
+        assert!(
+            (norm_b - dot(&b, &b).sqrt()).abs() < 1e-12,
+            "norm_b={norm_b}"
+        );
 
         let orig_ip = dot(&a, &b);
         let rot_ip = dot(&ra, &rb);
@@ -1889,14 +1892,14 @@ mod tests {
             // Plant a strong near-duplicate query from a random corpus vector + small noise.
             let target = &rows[(qi * 73) % N].1;
             let noise = unit_vec(50_000 + qi as u64, D);
-            let mut q: Vec<f64> = target
+            let mut q: Vec<f32> = target
                 .iter()
                 .zip(&noise)
                 .map(|(&t, &n)| t * 0.85 + n * 0.15)
                 .collect();
-            let qnorm = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let qnorm = dot(&q, &q).sqrt();
             for x in &mut q {
-                *x /= qnorm;
+                *x = (f64::from(*x) / qnorm) as f32;
             }
 
             let q_rot = idx.rotator.rotate(&q);
@@ -1965,7 +1968,7 @@ mod tests {
 
     #[test]
     fn rabitq_codes_and_rankings_are_deterministic() {
-        let rows: Vec<((u8, i64), Vec<f64>)> = (0..500)
+        let rows: Vec<((u8, i64), Vec<f32>)> = (0..500)
             .map(|i| ((0u8, i + 1), unit_vec(777 + i as u64, 384)))
             .collect();
         let a = RabitqIndex::build_from_vectors(384, &rows).unwrap();
@@ -2017,7 +2020,7 @@ mod tests {
     fn rabitq_precomputed_base_term_and_parallel_top_m_match_sequential() {
         const D: usize = 384;
         const N: usize = 256;
-        let rows: Vec<((u8, i64), Vec<f64>)> = (1..=N)
+        let rows: Vec<((u8, i64), Vec<f32>)> = (1..=N)
             .map(|i| ((0u8, i as i64), unit_vec(i as u64, D)))
             .collect();
         let idx = RabitqIndex::build_from_vectors(D, &rows).unwrap();
@@ -2249,7 +2252,7 @@ mod tests {
                 for x in &mut raw_vec {
                     *x *= inv_norm;
                 }
-                rotator.rotate_into(&raw_vec, &mut rot_buf);
+                rotator.rotate_values(raw_vec.iter().copied(), &mut rot_buf);
                 let (_, inv_factor, base_over_factor) =
                     encode_rotated_into(&rot_buf, &mut words[i * wpr..(i + 1) * wpr]);
                 keys.push((0u8, i as i64 + 1));
@@ -2268,7 +2271,7 @@ mod tests {
                 rotator,
             };
 
-            let queries: Vec<Vec<f64>> = (0..WARMUP + ROUNDS)
+            let queries: Vec<Vec<f32>> = (0..WARMUP + ROUNDS)
                 .map(|qi| unit_vec(0xbeef_0000 + (dim as u64) * 100 + qi as u64, dim))
                 .collect();
 

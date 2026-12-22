@@ -4,6 +4,17 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
 
+#[cfg(feature = "code")]
+use footnote_code::open_reader as open_code_reader;
+
+#[cfg(not(feature = "code"))]
+fn open_code_reader(path: &Path) -> Result<rusqlite::Connection> {
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_millis(200))?;
+    Ok(conn)
+}
+
 pub(super) fn norm_path_key(p: &Path) -> String {
     let s = std::path::absolute(p)
         .unwrap_or_else(|_| p.to_path_buf())
@@ -54,10 +65,7 @@ pub(super) fn find_code_db(
         if !path.extension().is_some_and(|x| x == "db") || footnote_core::no_links(&path).is_err() {
             continue;
         }
-        let Ok(conn) = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        ) else {
+        let Ok(conn) = open_code_reader(&path) else {
             continue;
         };
         let Ok(stored_root) = conn.query_row("SELECT value FROM meta WHERE key='root'", [], |r| {

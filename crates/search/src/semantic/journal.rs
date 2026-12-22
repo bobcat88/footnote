@@ -1224,7 +1224,7 @@ mod tests {
             .get_or_init(Default::default)
             .lock()
             .unwrap()
-            .push(((model_id.clone(), "journal rebuild".into()), Arc::new(q)));
+            .push(((model_id.clone(), "journal rebuild".into()), Arc::from(q)));
         let r_inc = search(
             &inc,
             "journal rebuild",
