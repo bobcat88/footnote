@@ -89,6 +89,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\footnote.exe"; Parameters: "install"; StatusMsg: "Connecting your coding agents..."; Flags: runhidden waituntilterminated; Tasks: agents
+Filename: "{app}\footnote.exe"; Parameters: "update --refresh-plugins"; StatusMsg: "Refreshing installed plugins..."; Flags: runhidden waituntilterminated skipifdoesntexist
 Filename: "{app}\footnote-launcher.exe"; Description: "Open Footnote"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\footnote-launcher.exe"; Parameters: "--tray"; Flags: nowait skipifnotsilent; Tasks: startup
 

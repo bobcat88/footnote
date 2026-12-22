@@ -77,12 +77,19 @@ Without them, search still works by keyword. Other models, licences and language
 ```bash
 footnote update --check      # compare this version with the latest release
 footnote update --download   # Windows: fetch the latest installer into the state folder and verify it
-footnote update --from <new-binary>   # swap in a binary you already have; checked with --version first
+footnote update --from <new-binary>   # swap in a binary you already have; refreshes already-installed plugins unless --no-refresh-plugins
+footnote update --refresh-plugins     # refresh already-installed plugins to this engine's version (never installs new ones)
 footnote rollback            # put back the binary the last update replaced
 ```
 
 The previous program is kept beside the new one so `rollback` works. An update is safe while agents are running, and your
 data is not touched.
+
+When you upgrade (through the Windows installer, the Launcher, or `footnote update --from`), Footnote automatically refreshes
+any optional plugins you already consented to install — stopping running workers before swapping multi-file plugins and
+enforcing the exact same pinned Ed25519 signature, SHA-256, signed manifest, and `policy.json` checks. It never installs
+plugins you did not already have. Once `gguf-runtime` or `onnxruntime` is installed or refreshed, missing memory vectors are
+backfilled automatically in the background without needing a manual `footnote rebuild-embeddings`.
 
 ## Optional GPU module (Windows)
 

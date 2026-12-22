@@ -534,6 +534,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Also build crates/gguf-runtime and place it in the state folder for this machine (local build, unsigned).",
     )
     parser.add_argument(
+        "--no-gguf-runtime",
+        action="store_true",
+        help="Skip auto-rebuilding crates/gguf-runtime even when it is already installed in the state folder.",
+    )
+    parser.add_argument(
         "--launcher",
         action="store_true",
         help="Also rebuild and rotate footnote-launcher.exe via npx tauri build --no-bundle in apps/launcher.",
@@ -546,6 +551,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def should_install_gguf_runtime(
+    explicit: bool,
+    disabled: bool,
+    state_dir: Path | None = None,
+) -> bool:
+    """Auto-rebuild the local GGUF runtime when it is already installed, unless opted out."""
+    if disabled:
+        return False
+    if explicit:
+        return True
+    base = default_state_dir() if state_dir is None else state_dir
+    return (base / "plugins" / "gguf-runtime" / "installed.json").is_file()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     install_dir = args.install_dir if args.install_dir is not None else default_install_dir()
@@ -555,7 +574,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         no_gpu_module=args.no_gpu_module,
     )
     use_gpu_module = features_include_gpu_module(features)
-    env = build_env(os.environ, builds_llama=args.gguf_runtime)
+    build_gguf = should_install_gguf_runtime(args.gguf_runtime, args.no_gguf_runtime)
+    env = build_env(os.environ, builds_llama=build_gguf)
     cargo_cmd = build_cargo_cmd(features)
     exe_name = exe_name_for_platform()
     target_dir = Path(env.get("CARGO_TARGET_DIR") or "target")
@@ -579,7 +599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "install_dir": str(install_dir),
             "target_exe": str(target_exe),
             "expect_gpu_module": use_gpu_module,
-            "gguf_runtime": args.gguf_runtime,
+            "gguf_runtime": build_gguf,
             "launcher": args.launcher,
             "stale_llama_dlls": [str(p) for p in stale_llama_dlls(install_dir)],
         }
@@ -599,7 +619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for moved in set_aside(stale_llama_dlls(install_dir)):
         print(f"Set aside {moved} (llama.cpp is the optional GGUF runtime since #458)")
     verify_installed(installed_exe, expect_gpu_module=use_gpu_module)
-    if args.gguf_runtime:
+    if build_gguf:
         receipt = install_gguf_runtime(installed_exe, runtime_target_dir(env), env)
         if receipt is not None:
             print(f"Placed the GGUF runtime ({receipt})")

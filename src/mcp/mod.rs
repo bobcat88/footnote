@@ -157,6 +157,11 @@ impl Shared {
     }
 
     #[cfg(feature = "memory")]
+    pub(crate) fn schedule_startup_backfill(&self, models: &[PathBuf]) {
+        self.async_embed.schedule_startup_backfill(&self.db, models);
+    }
+
+    #[cfg(feature = "memory")]
     pub(crate) fn shutdown_async_embed(&self) {
         self.async_embed.shutdown();
     }

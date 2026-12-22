@@ -476,26 +476,30 @@ fn uninstall_command(dry_run: bool, memory: bool, lean: bool) -> Result<Value> {
     Ok(json!({"dry_run": dry_run, "memory": mem_out, "lean": lean_out}))
 }
 
-fn update_command(
-    from: &Option<PathBuf>,
-    check: bool,
-    download: bool,
-    refresh_plugins: bool,
-) -> Result<Value> {
-    if check {
-        crate::update::check()
-    } else if download {
-        crate::update::download()
-    } else if refresh_plugins {
-        Ok(crate::plugins::upgrade_installed(
+enum UpdateMode<'a> {
+    Check,
+    Download,
+    RefreshPlugins,
+    From {
+        path: Option<&'a Path>,
+        refresh_plugins: bool,
+    },
+}
+
+fn update_command(mode: UpdateMode<'_>) -> Result<Value> {
+    match mode {
+        UpdateMode::Check => crate::update::check(),
+        UpdateMode::Download => crate::update::download(),
+        UpdateMode::RefreshPlugins => Ok(crate::plugins::refresh_after_update(
             &crate::state::state_dir()?,
-            true,
-        ))
-    } else {
-        crate::update::update(
-            from.as_deref()
-                .ok_or_else(|| anyhow::anyhow!("--from names the new binary"))?,
-        )
+        )),
+        UpdateMode::From {
+            path,
+            refresh_plugins,
+        } => crate::update::update(
+            path.ok_or_else(|| anyhow::anyhow!("--from names the new binary"))?,
+            refresh_plugins,
+        ),
     }
 }
 
@@ -824,7 +828,22 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             check,
             download,
             refresh_plugins,
-        } => update_command(from, *check, *download, *refresh_plugins),
+            no_refresh_plugins,
+        } => {
+            let mode = if *check {
+                UpdateMode::Check
+            } else if *download {
+                UpdateMode::Download
+            } else if *refresh_plugins {
+                UpdateMode::RefreshPlugins
+            } else {
+                UpdateMode::From {
+                    path: from.as_deref(),
+                    refresh_plugins: !no_refresh_plugins,
+                }
+            };
+            update_command(mode)
+        }
         Action::Rollback => crate::update::rollback(),
         Action::Config { action } => config_command(action),
         Action::Gpu { action } => gpu_command(action),
@@ -1691,7 +1710,17 @@ fn plugins_command(action: &Option<PluginsAction>) -> Result<Value> {
             yes,
             from,
             sig,
-        }) => crate::plugins::install(&state, name, *yes, from.as_deref(), sig.as_deref()),
+        }) => {
+            let mut out =
+                crate::plugins::install(&state, name, *yes, from.as_deref(), sig.as_deref())?;
+            #[cfg(feature = "memory")]
+            if out["installed"] == true && matches!(name.as_str(), "gguf-runtime" | "onnxruntime") {
+                out["memory_backfill_started"] =
+                    json!(crate::hook::spawn_memory_backfill_if_needed(&state));
+            }
+            let _ = &mut out;
+            Ok(out)
+        }
         Some(PluginsAction::Remove { name }) => crate::plugins::remove(&state, name),
         Some(PluginsAction::Verify { name }) => crate::plugins::verify(&state, name.as_deref()),
         Some(PluginsAction::Upgrade { yes }) => Ok(crate::plugins::upgrade_installed(&state, *yes)),

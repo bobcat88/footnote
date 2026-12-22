@@ -129,15 +129,60 @@ fn copy_staged(from: &Path, exe: &Path) -> Result<PathBuf> {
 }
 
 /// Replace the running binary with `from`, after checking that `from` is a Footnote binary that runs.
-pub fn update(from: &Path) -> Result<Value> {
+pub fn update(from: &Path, refresh_plugins: bool) -> Result<Value> {
     let exe = std::env::current_exe()?;
-    update_exe(from, &exe, probe_footnote_version)
+    update_exe(from, &exe, probe_footnote_version, |placed, new_version| {
+        refresh_plugins_after_swap(placed, new_version, refresh_plugins)
+    })
+}
+
+fn refresh_plugins_after_swap(exe: &Path, new_version: &str, auto_refresh: bool) -> Value {
+    let Ok(state) = crate::state::state_dir() else {
+        return Value::Null;
+    };
+    let note = crate::plugins::refresh_note(&state, new_version);
+    if note.is_null() || !auto_refresh {
+        return note;
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["update", "--refresh-plugins"])
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => serde_json::from_slice::<Value>(&out.stdout)
+            .unwrap_or_else(|e| {
+                json!({
+                    "error": format!("could not parse plugin refresh output: {e}"),
+                    "note": note["note"],
+                })
+            }),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            json!({
+                "error": if stderr.is_empty() {
+                    format!("plugin refresh exited with {}", out.status)
+                } else {
+                    stderr
+                },
+                "note": note["note"],
+            })
+        }
+        Err(e) => json!({
+            "error": format!("could not start plugin refresh: {e}"),
+            "note": note["note"],
+        }),
+    }
 }
 
 fn update_exe(
     from: &Path,
     exe: &Path,
     probe: impl FnOnce(&Path) -> Result<String>,
+    refresh: impl FnOnce(&Path, &str) -> Value,
 ) -> Result<Value> {
     footnote_core::no_links(from)?;
     footnote_core::no_links(exe)?;
@@ -180,9 +225,7 @@ fn update_exe(
         return Err(e).context("move the new binary into place");
     }
     prune(exe)?;
-    let plugins_refresh = crate::state::state_dir().map_or(Value::Null, |state| {
-        crate::plugins::refresh_note(&state, version.trim_start_matches("footnote "))
-    });
+    let plugins_refresh = refresh(exe, version.trim_start_matches("footnote "));
     Ok(
         json!({"updated": exe, "version": version, "previous": keep, "warning": warning, "plugins_refresh": plugins_refresh, "note": "`footnote rollback` puts the previous binary back; data in the state folder is not touched"}),
     )
@@ -1095,18 +1138,38 @@ mod tests {
         let exe = t.path().join("footnote.exe");
         std::fs::write(&exe, b"old-binary").unwrap();
         let probed = std::cell::Cell::new(false);
-        let err = super::update_exe(&exe, &exe, |_| {
-            probed.set(true);
-            Ok("footnote 9.9.9".to_string())
-        })
+        let err = super::update_exe(
+            &exe,
+            &exe,
+            |_| {
+                probed.set(true);
+                Ok("footnote 9.9.9".to_string())
+            },
+            |_, _| serde_json::Value::Null,
+        )
         .unwrap_err();
         assert!(format!("{err:#}").contains("itself"), "{err:#}");
         assert!(!probed.get(), "probe must not run when from == exe");
 
         let new_bin = t.path().join("new.exe");
         std::fs::write(&new_bin, b"new-binary").unwrap();
-        let out = super::update_exe(&new_bin, &exe, |_| Ok("footnote 9.9.9".to_string())).unwrap();
+        let refreshed = std::cell::RefCell::new(None);
+        let out = super::update_exe(
+            &new_bin,
+            &exe,
+            |_| Ok("footnote 9.9.9".to_string()),
+            |placed, ver| {
+                *refreshed.borrow_mut() = Some((placed.to_path_buf(), ver.to_string()));
+                serde_json::json!({"upgraded": [{"id": "gguf-runtime"}]})
+            },
+        )
+        .unwrap();
         assert_eq!(out["version"], "footnote 9.9.9");
+        assert_eq!(
+            refreshed.into_inner(),
+            Some((exe.clone(), "9.9.9".to_string()))
+        );
+        assert_eq!(out["plugins_refresh"]["upgraded"][0]["id"], "gguf-runtime");
         assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
 
         let rb = super::rollback_exe(&exe).unwrap();

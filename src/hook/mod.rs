@@ -15,7 +15,9 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::daemon::{spawn_background, start_resident_daemon};
+pub(crate) use self::daemon::{
+    spawn_background, spawn_memory_backfill_if_needed, start_resident_daemon,
+};
 pub(crate) use self::delivery::{load_shared_delivery, record_mcp_shown};
 pub(crate) use self::git::{RepoCheck, check_repo, git, git_has_untrusted_filter, project_of};
 
@@ -89,7 +91,32 @@ const SKILL_EDIT: &str = r#"Footnote: you read the skill "{name}" ({path}) and {
 #[cfg(feature = "library")]
 const SKILLS_REVIEW: &str = "Footnote: {n} change(s) an agent made to skill scripts are waiting for the user's review and are not used until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote skills approve <name>` serves one, `footnote skills reject <name>` refuses it).";
 const REVIEW: &str = "Footnote: {n} global preferences that agents saved are waiting for the user's review, and no agent sees them until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote memory-restore <id>` approves one, `footnote forget <id>` rejects it).";
-const KEYWORD_ONLY: &str = "Footnote: recall is keyword only, because the configured model {model} runs through the optional GGUF runtime (llama.cpp), which this installation cannot load, and new memories get no vectors. Tell the user in one line, and that `footnote plugins install gguf-runtime --yes` (in a release build, or a local build with `--features llama`) then `footnote rebuild-embeddings` fixes it.";
+const KEYWORD_ONLY: &str = "Footnote: recall is keyword only, because the configured model {model} runs through the optional GGUF runtime (llama.cpp), which this installation cannot load, and new memories get no vectors. Tell the user in one line, and that `footnote plugins install gguf-runtime --yes` (in a release build, or a local build with `--features llama`) installs it and automatically backfills missing vectors in the background.";
+const KEYWORD_ONLY_OUTDATED: &str = "Footnote: recall is keyword only, because the installed GGUF runtime (llama.cpp) needs updating for this engine to load {model}, and new memories get no vectors. Tell the user in one line, and that `footnote update --refresh-plugins` (or `footnote plugins upgrade --yes`) updates it and automatically backfills missing vectors in the background.";
+
+fn gguf_runtime_installed_on_disk(state: &Path) -> bool {
+    let dir = state.join("plugins").join("gguf-runtime");
+    dir.join("installed.json").is_file()
+        || std::fs::read_dir(&dir).is_ok_and(|mut it| {
+            it.any(|entry| {
+                entry.ok().is_some_and(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("footnote_gguf")
+                })
+            })
+        })
+}
+
+fn keyword_only_notice(state: &Path, model: &Path) -> String {
+    let tmpl = if gguf_runtime_installed_on_disk(state) {
+        KEYWORD_ONLY_OUTDATED
+    } else {
+        KEYWORD_ONLY
+    };
+    tmpl.replace("{model}", &model.display().to_string())
+}
 
 /// The first configured model this installation cannot load (#515): a GGUF model needs the `llama` feature and the optional
 /// GGUF runtime, installed and verified (#458). Without them recall silently ranks by keyword and new memories get no vectors,
@@ -1159,7 +1186,7 @@ fn handle_session_start_with_handoff(
             TurnSection::KeywordOnlyNotice,
             0.94,
             0,
-            KEYWORD_ONLY.replace("{model}", &model.display().to_string()),
+            keyword_only_notice(state, model),
         );
     }
     if !binding && s.lean_rules {
@@ -2228,24 +2255,31 @@ fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
     if !s.enabled || s.models.is_empty() {
         return Ok(());
     }
+    let loadable = crate::mcp::async_embed::loadable_models(state, &s.models);
+    if loadable.is_empty() {
+        return Ok(());
+    }
     let db_path = s.db(state);
     if !db_path.exists() {
         return Ok(());
     }
     if let Ok(ro) = crate::app::open(&db_path, false)
-        && matches!(crate::semantic::needs_rebuild(&ro, &s.models), Ok(false))
+        && matches!(crate::semantic::needs_rebuild(&ro, &loadable), Ok(false))
         && matches!(crate::memory::has_pending_async_embeds(&ro), Ok(false))
+        && matches!(crate::memory::has_failed_async_embeds(&ro), Ok(false))
     {
         return Ok(());
     }
     let mut c = crate::app::open(&db_path, true)?;
+    let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+    crate::memory::requeue_failed_for_models(&mut c, &loadable, now)?;
     if crate::memory::has_pending_async_embeds(&c)? {
-        crate::mcp::async_embed::drain_conn_bounded(&mut c, &s.models)?;
+        crate::mcp::async_embed::drain_conn_bounded(&mut c, &loadable)?;
     }
-    if !crate::semantic::needs_rebuild(&c, &s.models)? {
+    if !crate::semantic::needs_rebuild(&c, &loadable)? {
         return Ok(());
     }
-    crate::semantic::rebuild(&mut c, &s.models)?;
+    crate::semantic::rebuild(&mut c, &loadable)?;
     Ok(())
 }
 

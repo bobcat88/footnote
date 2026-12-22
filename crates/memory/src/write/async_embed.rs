@@ -596,6 +596,62 @@ pub fn has_pending_async_embeds(c: &Connection) -> Result<bool> {
     Ok(exists)
 }
 
+/// Return whether `async_embed_queue` has any terminal `failed` jobs without mutating the DB.
+pub fn has_failed_async_embeds(c: &Connection) -> Result<bool> {
+    if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(false);
+    }
+    let exists: bool = c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM async_embed_queue WHERE status = 'failed')")?
+        .query_row([], |r| r.get(0))?;
+    Ok(exists)
+}
+
+/// Reset terminal `failed` queue jobs for active chunks matching `models` back to `pending`.
+/// Call only on explicit recovery entrypoints (startup, plugin refresh, or `hook embed`),
+/// never inside the retry loop.
+pub fn requeue_failed_for_models(
+    c: &mut Connection,
+    models: &[PathBuf],
+    now: i64,
+) -> Result<usize> {
+    if models.is_empty() || !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(0);
+    }
+    let mut model_ids: Vec<String> = models
+        .iter()
+        .filter_map(|m| semantic::identity(m).ok().map(|(id, _)| id))
+        .collect();
+    model_ids.sort();
+    model_ids.dedup();
+    if model_ids.is_empty() {
+        return Ok(0);
+    }
+    let models_json = serde_json::to_string(&model_ids)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = tx
+        .prepare_cached(
+            "UPDATE async_embed_queue
+             SET status = 'pending',
+                 attempts = 0,
+                 next_retry_at = 0,
+                 started_at = NULL,
+                 last_error = NULL,
+                 updated_at = ?1
+             WHERE status = 'failed'
+               AND model_identity IN (SELECT value FROM json_each(?2))
+               AND chunk_id IN (
+                   SELECT ch.id
+                   FROM chunks ch
+                   JOIN sources s ON s.id = ch.source_id
+                   WHERE s.status = 'indexed'
+               )",
+        )?
+        .execute(params![now, models_json])?;
+    tx.commit()?;
+    Ok(changed)
+}
+
 /// Return queue counts by status without creating `async_embed_queue`.
 pub fn async_embed_queue_counts(c: &Connection) -> Result<AsyncEmbedQueueCounts> {
     if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {

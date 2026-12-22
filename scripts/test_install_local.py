@@ -474,6 +474,38 @@ class TestInstallLocal(unittest.TestCase):
             self.assertEqual(list(dest.glob(".*.replaced-*")), [])
             self.assertEqual(list(dest.glob(".*.tmp")), [])
 
+    def test_should_install_gguf_runtime_auto_detects_and_honors_flags(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            self.assertFalse(install_local.should_install_gguf_runtime(False, False, state))
+            self.assertTrue(install_local.should_install_gguf_runtime(True, False, state))
+            self.assertFalse(install_local.should_install_gguf_runtime(True, True, state))
+
+            receipt = state / "plugins" / "gguf-runtime" / "installed.json"
+            receipt.parent.mkdir(parents=True)
+            receipt.write_text("{}", encoding="utf-8")
+            self.assertTrue(install_local.should_install_gguf_runtime(False, False, state))
+            self.assertFalse(install_local.should_install_gguf_runtime(False, True, state))
+
+            install_dir = Path(tmp) / "install"
+            with mock.patch.dict(os.environ, {"FOOTNOTE_STATE_DIR": str(state)}):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = install_local.main(["--install-dir", str(install_dir), "--dry-run"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(json.loads(buf.getvalue())["gguf_runtime"])
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = install_local.main(
+                        ["--install-dir", str(install_dir), "--no-gguf-runtime", "--dry-run"]
+                    )
+                self.assertEqual(rc2, 0)
+                self.assertFalse(json.loads(buf2.getvalue())["gguf_runtime"])
+
 
 if __name__ == "__main__":
     unittest.main()
