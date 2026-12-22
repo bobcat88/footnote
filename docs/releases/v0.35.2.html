@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.35.2 — Release Gains (Wave 26)</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .strip {
+    background: color-mix(in srgb, var(--info) 9%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--info) 28%, var(--border));
+    border-radius: var(--radius);
+    padding: 8px 14px;
+    font-size: 11px;
+    color: var(--foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 5px 12px;
+  }
+  .strip .muted { color: var(--muted-foreground); }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 6px;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-height: 196px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .pill.info {
+    background: color-mix(in srgb, var(--info) 16%, transparent);
+    color: var(--info);
+  }
+  .bar-track {
+    position: relative;
+    height: 9px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 122px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.8px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 6px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .pillars-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .pillars-grid { grid-template-columns: 1fr; }
+  }
+  .pillar {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .pillar-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 700;
+    font-size: 11.8px;
+    color: var(--foreground);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .pillar ul {
+    margin: 0;
+    padding-left: 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+    font-size: 10.8px;
+    color: var(--muted-foreground);
+  }
+  .pillar li strong { color: var(--foreground); font-weight: 600; }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.8px;
+    min-width: 540px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.8px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    white-space: nowrap;
+  }
+  td.num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- 1. Top KPI strip -->
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">4.84×</div>
+      <div class="kpi-label">Warm Recall @ 10k</div>
+      <div class="kpi-sub">5.39→1.11 ms p50</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">1.12 MiB</div>
+      <div class="kpi-label">Hot Index RAM (#983)</div>
+      <div class="kpi-sub">14.9 ms build · 0 text</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">-121 LOC</div>
+      <div class="kpi-label">Hooks &amp; Run Cleanup</div>
+      <div class="kpi-sub">15 files unified (#942)</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">5</div>
+      <div class="kpi-label">Issues Closed (W26)</div>
+      <div class="kpi-sub">MR !696 · v0.35.2</div>
+    </div>
+  </div>
+
+  <div class="strip">
+    <span><strong>v0.35.1 → v0.35.2:</strong> <code>d80eb28b</code> · 38 files (<code>+4,680 / -897</code>) · Rust tests <code>2,911→2,943</code> (<code>+32</code>) · Enc tests <code>341→352</code> (<code>+11</code>)</span>
+    <span class="muted">Filed release artifact: <code>docs/releases/v0.35.2.html</code> · 65 issues closed on 2026-12-22</span>
+  </div>
+
+  <!-- 2. Side-by-side charts -->
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Warm Recall @ 10k (#983)</h2>
+        <span class="section-meta">recall + tags + anchored</span>
+      </div>
+      <svg viewBox="0 0 326 196" width="100%" height="196" role="img" aria-label="10k memory warm recall latency before and after hot columnar index">
+        <!-- Gridlines: 0 at 10, 6.0 ms at 245 => 39.17 px/ms -->
+        <line x1="10" y1="18" x2="10" y2="176" stroke="var(--border)" stroke-width="1"/>
+        <line x1="68.8" y1="18" x2="68.8" y2="176" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="127.5" y1="18" x2="127.5" y2="176" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="186.3" y1="18" x2="186.3" y2="176" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="245" y1="18" x2="245" y2="176" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <text x="10" y="190" fill="var(--muted-foreground)" font-size="8.8" font-family="var(--font-mono, monospace)">0</text>
+        <text x="61" y="190" fill="var(--muted-foreground)" font-size="8.8" font-family="var(--font-mono, monospace)">1.5</text>
+        <text x="120" y="190" fill="var(--muted-foreground)" font-size="8.8" font-family="var(--font-mono, monospace)">3.0</text>
+        <text x="179" y="190" fill="var(--muted-foreground)" font-size="8.8" font-family="var(--font-mono, monospace)">4.5</text>
+        <text x="235" y="190" fill="var(--muted-foreground)" font-size="8.8" font-family="var(--font-mono, monospace)">6.0 ms</text>
+
+        <!-- p50 -->
+        <text x="10" y="14" fill="var(--foreground)" font-size="10.5" font-weight="600">p50 median latency</text>
+        <rect x="274" y="4" width="42" height="14" rx="7" fill="color-mix(in srgb, var(--success) 16%, transparent)"/>
+        <text x="295" y="14" text-anchor="middle" fill="var(--success)" font-size="9.5" font-weight="700" font-family="var(--font-mono, monospace)">4.84×</text>
+        <rect x="10" y="23" width="211.0" height="14" rx="3" fill="color-mix(in srgb, var(--muted-foreground) 42%, transparent)"/>
+        <text x="226" y="34" fill="var(--muted-foreground)" font-size="9.5" font-family="var(--font-mono, monospace)">5.386 ms</text>
+        <rect x="10" y="41" width="43.6" height="14" rx="3" fill="var(--success)"/>
+        <text x="59" y="52" fill="var(--success)" font-size="9.5" font-weight="700" font-family="var(--font-mono, monospace)">1.113 ms</text>
+
+        <!-- p95 -->
+        <text x="10" y="75" fill="var(--foreground)" font-size="10.5" font-weight="600">p95 tail latency</text>
+        <rect x="274" y="65" width="42" height="14" rx="7" fill="color-mix(in srgb, var(--success) 16%, transparent)"/>
+        <text x="295" y="75" text-anchor="middle" fill="var(--success)" font-size="9.5" font-weight="700" font-family="var(--font-mono, monospace)">4.30×</text>
+        <rect x="10" y="84" width="230.8" height="14" rx="3" fill="color-mix(in srgb, var(--muted-foreground) 42%, transparent)"/>
+        <text x="246" y="95" fill="var(--muted-foreground)" font-size="9.5" font-family="var(--font-mono, monospace)">5.893 ms</text>
+        <rect x="10" y="102" width="53.7" height="14" rx="3" fill="var(--chart-1)"/>
+        <text x="69" y="113" fill="var(--chart-1)" font-size="9.5" font-weight="700" font-family="var(--font-mono, monospace)">1.371 ms</text>
+
+        <!-- mean -->
+        <text x="10" y="136" fill="var(--foreground)" font-size="10.5" font-weight="600">Mean latency</text>
+        <rect x="274" y="126" width="42" height="14" rx="7" fill="color-mix(in srgb, var(--info) 16%, transparent)"/>
+        <text x="295" y="136" text-anchor="middle" fill="var(--info)" font-size="9.5" font-weight="700" font-family="var(--font-mono, monospace)">4.70×</text>
+        <rect x="10" y="145" width="211.1" height="14" rx="3" fill="color-mix(in srgb, var(--muted-foreground) 42%, transparent)"/>
+        <text x="226" y="156" fill="var(--muted-foreground)" font-size="9.5" font-family="var(--font-mono, monospace)">5.390 ms</text>
+        <rect x="10" y="163" width="44.9" height="14" rx="3" fill="var(--info)"/>
+        <text x="60" y="174" fill="var(--info)" font-size="9.5" font-weight="700" font-family="var(--font-mono, monospace)">1.147 ms</text>
+      </svg>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:color-mix(in srgb, var(--muted-foreground) 45%, transparent)"></span>SQLite only</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--success)"></span>Hot index (SoA + CSR)</span>
+        <span class="legend-item">SQLCipher bypassed (fail closed)</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Bounds, Footprint &amp; Code Health</h2>
+        <span class="section-meta">v0.35.1 → v0.35.2</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">robots.txt fetch cap (#886)</span>
+            <span class="speed-nums">8 MiB → 512 KiB <span class="pill">-93.8%</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:6.25%; background:var(--success)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Hot index RAM vs. cap (#983)</span>
+            <span class="speed-nums">1.12 / 32 MiB <span class="pill info">3.5% cap</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:3.5%; background:var(--info)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">robots::matches (#886)</span>
+            <span class="speed-nums">O(P·S) → O(P+S) <span class="pill">linear</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:14%; background:var(--chart-1)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Hot CLI bypass clap (#955)</span>
+            <span class="speed-nums">10 reads + run + mcp <span class="pill info">direct</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:20%; background:var(--chart-2)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Hook/run/path LOC (#942)</span>
+            <span class="speed-nums">+559 / -680 <span class="pill">-121 net</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:82.2%; background:var(--chart-3)"></div>
+          </div>
+        </div>
+      </div>
+      <div class="legend" style="justify-content:space-between; align-items:center;">
+        <span class="legend-item"><span class="swatch" style="background:color-mix(in srgb, var(--muted-foreground) 35%, transparent)"></span>Prior / cap (100%)</span>
+        <span class="legend-item"><code>rust-rules</code> 385 files · 0/0 ratchets</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Architecture Before → After -->
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">How v0.35.2 Works (Before → After)</h2>
+      <span class="section-meta">zero recall or SQLCipher weakening</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Daemon Recall<span>#983</span></div>
+        <div class="pipe-box before">Repeated SQLite json_each joins &amp; temp B-trees across tags/anchors/relations</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Immutable generation-keyed SoA + CSR index (0 raw text, 32 MiB LRU cap, purged on idle, SQLCipher excluded)</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">CLI &amp; Find<span>#955</span></div>
+        <div class="pipe-box before">Full ~60-subcommand clap build on reads/run/mcp · serial corpora/git/code probes · 2× ledger read</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Direct dispatch (clap fallback) · 8-thread corpora/code search · parallel readiness · memoized LiteLLM · 1× ledger</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Safety &amp; Hooks<span>#816 #886 #942</span></div>
+        <div class="pipe-box before">Stale shadow activate risk · 8 MiB backtracking robots · duplicated extractors &amp; secret rules</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Live corpus_gen check &amp; indexed baseline · 512 KiB linear robots · single-source rules/paths (-121 net LOC)</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. Four Plain-English Pillars -->
+  <div class="pillars-grid">
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--success)"></span>4.84× Faster Warm Memory Recall</div>
+      <ul>
+        <li><strong>Hot columnar index (#983):</strong> dense SoA arrays + CSR forward/inverted posting lists cut 10k warm recall + prompt-tags + anchored from <strong>5.39→1.11 ms</strong>.</li>
+        <li><strong>Low memory, zero text:</strong> ~1.12 MiB @ 10k (32 MiB cap), 14.9 ms build, purged on daemon idle via <code>clear_candidate_cache()</code>.</li>
+        <li><strong>Fail-closed isolation:</strong> skips SQLCipher DBs, one-shot CLI calls, and legacy DBs missing triggers.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--info)"></span>Snappier CLI, Readiness &amp; Find</div>
+      <ul>
+        <li><strong>Clap bypass (#955):</strong> all 10 allowlisted <code>WINDOW_READS</code>, hot <code>footnote run</code>, and <code>footnote mcp</code> skip full parser construction.</li>
+        <li><strong>Parallel probes:</strong> folder corpora read <code>jobs::list</code> once (up to 8 threads); readiness runs git queries &amp; scans concurrently; <code>find</code> pools code graphs.</li>
+        <li><strong>Usage speed:</strong> buffer-reusing + memoized LiteLLM lookup, exact <code>(len, mtime)</code> hash skip (low-RAM intact), single <code>lean_ledger</code> read.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--chart-2)"></span>Hardened Crawler &amp; Shadow Swaps</div>
+      <ul>
+        <li><strong>Linear <code>robots.txt</code> (#886):</strong> 512 KiB fetch/parse cap (RFC 9309), 10,000-rule &amp; 4,096 B pattern caps, true <code>O(P+S)</code> wildcard matcher.</li>
+        <li><strong>Safe shadow swaps (#816):</strong> recomputes <code>corpus_generation</code> inside <code>write_tx</code> before activation (rejects same-count in-place edits).</li>
+        <li><strong>Clean baseline scoring (#816):</strong> excludes deleted/non-indexed source vectors when verifying baseline recall &amp; MRR.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--chart-4)"></span>Cleaner Hooks &amp; Single-Source Rules</div>
+      <ul>
+        <li><strong>-121 net LOC (#942):</strong> unified hook extractors, <code>CLI_SECRET_RULES</code>, 2,400 B truncation, TTL dir pruning, and const rewrite tables.</li>
+        <li><strong>Cross-platform paths:</strong> shared verbatim-prefix normalizer in <code>path_map.rs</code> with consolidated UNC tests.</li>
+        <li><strong>Shared transcripts:</strong> Codex/Claude JSONL row structs, exit-code &amp; RFC 3339 parsers, and <code>unwrap_agy_arg_str</code> reused cleanly.</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- 5. Compact Wave 26 Table -->
+  <div class="card" style="padding: 12px 16px;">
+    <div class="section-head" style="margin-bottom:5px;">
+      <h2 class="section-title">Wave 26 Changes in v0.35.2 (MR !696 · Full Gate 5m54s)</h2>
+      <span class="section-meta">2,943 Rust · 352 enc · 366 Py · 182+15 JS · 100 Vitest</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Issue</th>
+            <th>Scope</th>
+            <th>Key Change</th>
+            <th style="text-align:right">Files</th>
+            <th style="text-align:right">Delta</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">#983</td>
+            <td>Memory · Daemon</td>
+            <td>SoA + CSR <code>MemoryHotIndex</code> + 3 extra gen triggers (4.84× @ 10k)</td>
+            <td class="num">9</td>
+            <td class="num">+2,885 / -49</td>
+          </tr>
+          <tr>
+            <td class="mono">#955</td>
+            <td>CLI · Find · Usage</td>
+            <td>Clap bypass, parallel corpora/readiness/find, LiteLLM memo, 1× ledger</td>
+            <td class="num">10</td>
+            <td class="num">+779 / -127</td>
+          </tr>
+          <tr>
+            <td class="mono">#942</td>
+            <td>Hooks · Run · Core</td>
+            <td>Unify extractors, secret/rewrite tables, paths &amp; transcript structs</td>
+            <td class="num">15</td>
+            <td class="num">+559 / -680</td>
+          </tr>
+          <tr>
+            <td class="mono">#886</td>
+            <td>Library · Crawler</td>
+            <td>512 KiB <code>robots.txt</code> cap + rule/pattern caps + O(P+S) matcher</td>
+            <td class="num">2</td>
+            <td class="num">+313 / -40</td>
+          </tr>
+          <tr>
+            <td class="mono">#816</td>
+            <td>Search · Rebuild</td>
+            <td>Re-check <code>corpus_generation</code> on activate + filter baseline vectors</td>
+            <td class="num">2</td>
+            <td class="num">+144 / -1</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 6. Honest measurement footer -->
+  <div class="card footer-card">
+    <span><strong>Measured:</strong> <code>#983</code> release 10k benchmark (p50 5.386→1.113 ms, p95 5.893→1.371 ms, 1.12 MiB RAM, 14.9 ms build) and full-gate counts above.</span>
+    <span><strong>Not run:</strong> <code>perf_bench.py</code> macro run for <code>#955</code>; optional <code>gte-small</code> test skipped.</span>
+  </div>
+
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
