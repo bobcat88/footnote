@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.35.4 — Release Gains (Wave 28)</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .strip {
+    background: color-mix(in srgb, var(--info) 9%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--info) 28%, var(--border));
+    border-radius: var(--radius);
+    padding: 8px 14px;
+    font-size: 11px;
+    color: var(--foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 5px 12px;
+  }
+  .strip .muted { color: var(--muted-foreground); }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 6px;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-height: 196px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .pill.info {
+    background: color-mix(in srgb, var(--info) 16%, transparent);
+    color: var(--info);
+  }
+  .bar-track {
+    position: relative;
+    height: 9px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 122px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.8px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 6px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .pillars-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .pillars-grid { grid-template-columns: 1fr; }
+  }
+  .pillar {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .pillar-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 700;
+    font-size: 11.8px;
+    color: var(--foreground);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .pillar ul {
+    margin: 0;
+    padding-left: 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+    font-size: 10.8px;
+    color: var(--muted-foreground);
+  }
+  .pillar li strong { color: var(--foreground); font-weight: 600; }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.8px;
+    min-width: 540px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.8px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    white-space: nowrap;
+  }
+  td.num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- 1. Top KPI strip -->
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">4 / 4</div>
+      <div class="kpi-label">Quick Wins Closed</div>
+      <div class="kpi-sub">MR !702 · v0.35.4</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">256 MiB</div>
+      <div class="kpi-label">Code Preload Cap</div>
+      <div class="kpi-sub">point fallback · #931</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">0</div>
+      <div class="kpi-label">Cached HMAC Keys</div>
+      <div class="kpi-sub">Zeroizing + no_links</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">+12</div>
+      <div class="kpi-label">New Rust Tests</div>
+      <div class="kpi-sub">2,957→2,969 · +2 enc</div>
+    </div>
+  </div>
+
+  <div class="strip">
+    <span><strong>v0.35.3 → v0.35.4:</strong> <code>5e378ce1</code> · 11 files (<code>+1,786 / -321</code>) · Rust tests <code>2,957→2,969</code> (<code>+12</code>) · Enc tests <code>355→357</code> (<code>+2</code>)</span>
+    <span class="muted">Filed release artifact: <code>docs/releases/v0.35.4.html</code> · Wave 28 (2026-12-24)</span>
+  </div>
+
+  <!-- 2. Side-by-side charts -->
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Test Trajectory (v0.35.1–.4)</h2>
+        <span class="section-meta">zoomed · 0 regressions</span>
+      </div>
+      <svg viewBox="0 0 326 196" width="100%" height="196" role="img" aria-label="Rust and encryption test count trajectory from v0.35.1 to v0.35.4">
+        <!-- Group 1: Rust nextest (2880..2980 over x=54..248 => 194px = 1.94 px/test) -->
+        <text x="8" y="11" fill="var(--foreground)" font-size="10" font-weight="700">Rust nextest passed</text>
+        <text x="318" y="11" text-anchor="end" fill="var(--muted-foreground)" font-size="8.4" font-family="var(--font-mono, monospace)">axis 2,880–2,980</text>
+        <line x1="54" y1="16" x2="54" y2="85" stroke="var(--border)" stroke-width="1"/>
+        <line x1="151" y1="16" x2="151" y2="85" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="248" y1="16" x2="248" y2="85" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <text x="54" y="95" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.1" font-family="var(--font-mono, monospace)">2880</text>
+        <text x="151" y="95" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.1" font-family="var(--font-mono, monospace)">2930</text>
+        <text x="248" y="95" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.1" font-family="var(--font-mono, monospace)">2980</text>
+
+        <text x="8" y="28" fill="var(--muted-foreground)" font-size="9.2" font-family="var(--font-mono, monospace)">v0.35.1</text>
+        <rect x="54" y="19" width="60.1" height="11" rx="3" fill="color-mix(in srgb, var(--muted-foreground) 42%, transparent)"/>
+        <text x="119" y="28" fill="var(--muted-foreground)" font-size="8.9" font-family="var(--font-mono, monospace)">2,911</text>
+
+        <text x="8" y="45" fill="var(--muted-foreground)" font-size="9.2" font-family="var(--font-mono, monospace)">v0.35.2</text>
+        <rect x="54" y="36" width="122.2" height="11" rx="3" fill="var(--info)"/>
+        <text x="181" y="45" fill="var(--info)" font-size="8.9" font-family="var(--font-mono, monospace)">2,943</text>
+        <rect x="280" y="35" width="38" height="13" rx="6.5" fill="color-mix(in srgb, var(--info) 16%, transparent)"/>
+        <text x="299" y="44.5" text-anchor="middle" fill="var(--info)" font-size="8.6" font-weight="700" font-family="var(--font-mono, monospace)">+32</text>
+
+        <text x="8" y="62" fill="var(--muted-foreground)" font-size="9.2" font-family="var(--font-mono, monospace)">v0.35.3</text>
+        <rect x="54" y="53" width="149.4" height="11" rx="3" fill="var(--chart-2)"/>
+        <text x="208" y="62" fill="var(--chart-2)" font-size="8.9" font-family="var(--font-mono, monospace)">2,957</text>
+        <rect x="280" y="52" width="38" height="13" rx="6.5" fill="color-mix(in srgb, var(--info) 16%, transparent)"/>
+        <text x="299" y="61.5" text-anchor="middle" fill="var(--info)" font-size="8.6" font-weight="700" font-family="var(--font-mono, monospace)">+14</text>
+
+        <text x="8" y="79" fill="var(--foreground)" font-size="9.2" font-weight="700" font-family="var(--font-mono, monospace)">v0.35.4</text>
+        <rect x="54" y="70" width="172.7" height="11" rx="3" fill="var(--success)"/>
+        <text x="232" y="79" fill="var(--success)" font-size="8.9" font-weight="700" font-family="var(--font-mono, monospace)">2,969</text>
+        <rect x="280" y="69" width="38" height="13" rx="6.5" fill="color-mix(in srgb, var(--success) 16%, transparent)"/>
+        <text x="299" y="78.5" text-anchor="middle" fill="var(--success)" font-size="8.6" font-weight="700" font-family="var(--font-mono, monospace)">+12</text>
+
+        <!-- Group 2: Encryption nextest (330..360 over x=54..248 => 194px = 6.467 px/test) -->
+        <text x="8" y="112" fill="var(--foreground)" font-size="10" font-weight="700">Encryption nextest passed</text>
+        <text x="318" y="112" text-anchor="end" fill="var(--muted-foreground)" font-size="8.4" font-family="var(--font-mono, monospace)">axis 330–360</text>
+        <line x1="54" y1="117" x2="54" y2="183" stroke="var(--border)" stroke-width="1"/>
+        <line x1="118.7" y1="117" x2="118.7" y2="183" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="183.3" y1="117" x2="183.3" y2="183" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="248" y1="117" x2="248" y2="183" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <text x="54" y="193" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.1" font-family="var(--font-mono, monospace)">330</text>
+        <text x="118.7" y="193" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.1" font-family="var(--font-mono, monospace)">340</text>
+        <text x="183.3" y="193" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.1" font-family="var(--font-mono, monospace)">350</text>
+        <text x="248" y="193" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.1" font-family="var(--font-mono, monospace)">360</text>
+
+        <text x="8" y="129" fill="var(--muted-foreground)" font-size="9.2" font-family="var(--font-mono, monospace)">v0.35.1</text>
+        <rect x="54" y="120" width="71.1" height="11" rx="3" fill="color-mix(in srgb, var(--muted-foreground) 42%, transparent)"/>
+        <text x="130" y="129" fill="var(--muted-foreground)" font-size="8.9" font-family="var(--font-mono, monospace)">341</text>
+
+        <text x="8" y="145" fill="var(--muted-foreground)" font-size="9.2" font-family="var(--font-mono, monospace)">v0.35.2</text>
+        <rect x="54" y="136" width="142.3" height="11" rx="3" fill="var(--info)"/>
+        <text x="201" y="145" fill="var(--info)" font-size="8.9" font-family="var(--font-mono, monospace)">352</text>
+        <rect x="280" y="135" width="38" height="13" rx="6.5" fill="color-mix(in srgb, var(--info) 16%, transparent)"/>
+        <text x="299" y="144.5" text-anchor="middle" fill="var(--info)" font-size="8.6" font-weight="700" font-family="var(--font-mono, monospace)">+11</text>
+
+        <text x="8" y="161" fill="var(--muted-foreground)" font-size="9.2" font-family="var(--font-mono, monospace)">v0.35.3</text>
+        <rect x="54" y="152" width="161.7" height="11" rx="3" fill="var(--chart-2)"/>
+        <text x="221" y="161" fill="var(--chart-2)" font-size="8.9" font-family="var(--font-mono, monospace)">355</text>
+        <rect x="280" y="151" width="38" height="13" rx="6.5" fill="color-mix(in srgb, var(--info) 16%, transparent)"/>
+        <text x="299" y="160.5" text-anchor="middle" fill="var(--info)" font-size="8.6" font-weight="700" font-family="var(--font-mono, monospace)">+3</text>
+
+        <text x="8" y="177" fill="var(--foreground)" font-size="9.2" font-weight="700" font-family="var(--font-mono, monospace)">v0.35.4</text>
+        <rect x="54" y="168" width="174.6" height="11" rx="3" fill="var(--chart-1)"/>
+        <text x="234" y="177" fill="var(--chart-1)" font-size="8.9" font-weight="700" font-family="var(--font-mono, monospace)">357</text>
+        <rect x="280" y="167" width="38" height="13" rx="6.5" fill="color-mix(in srgb, var(--success) 16%, transparent)"/>
+        <text x="299" y="176.5" text-anchor="middle" fill="var(--success)" font-size="8.6" font-weight="700" font-family="var(--font-mono, monospace)">+2</text>
+      </svg>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:var(--success)"></span>v0.35.4 Rust</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--chart-1)"></span>v0.35.4 Encryption</span>
+        <span class="legend-item">6 clippy feature combos clean</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Hardening &amp; Bounds</h2>
+        <span class="section-meta">v0.35.3 → v0.35.4</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Relation tx (#867)</span>
+            <span class="speed-nums">unlocked → IMMEDIATE <span class="pill">atomic</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:100%; background:var(--success)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Hub loads (#867)</span>
+            <span class="speed-nums">O(in_deg) → cap-bound <span class="pill info">lazy batch</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:20%; background:var(--info)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Code preload (#931)</span>
+            <span class="speed-nums">unbounded → 256 MiB <span class="pill info">capped</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:25%; background:var(--chart-1)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Key &amp; bundle (#832)</span>
+            <span class="speed-nums">raw bufs → Zeroizing <span class="pill">hardened</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:100%; background:var(--chart-2)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">TOML parser (#885)</span>
+            <span class="speed-nums">1-line → full forms <span class="pill">+7 tests</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:100%; background:var(--chart-3)"></div>
+          </div>
+        </div>
+      </div>
+      <div class="legend" style="justify-content:space-between; align-items:center;">
+        <span class="legend-item"><span class="swatch" style="background:color-mix(in srgb, var(--muted-foreground) 35%, transparent)"></span>Prior gap / limit</span>
+        <span class="legend-item"><code>rust-rules</code> 385 files · 0/0 ratchets</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Architecture Before → After -->
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">How v0.35.4 Works (Before → After)</h2>
+      <span class="section-meta">zero external crates or format breaks</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Relations<span>#867</span></div>
+        <div class="pipe-box before">Unwrapped writes raced on <code>UNIQUE</code>; hub expansion loaded retired edges past cap</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Savepoint-safe <code>BEGIN IMMEDIATE</code> writes; SQL active filter + lazy cap-bounded endpoint batches</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Code Sync<span>#931</span></div>
+        <div class="pipe-box before"><code>.facts</code> opened without <code>no_links</code>; unbounded raw + parsed preload RSS spikes</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after"><code>no_links</code> in <code>open_with</code> &amp; <code>open_once</code>; 256 MiB preload cap with keyed point-lookup fallback</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Keys &amp; Bundle<span>#832</span></div>
+        <div class="pipe-box before">Cached <code>ring::hmac::Key</code> skipped zeroize; raw key buffers &amp; unguarded signing key read</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Per-call HMAC key + <code>Zeroizing</code> buffers in <code>audit</code>/<code>state</code>/<code>bundle</code> + <code>no_links</code> bounded read</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">TOML MCP<span>#885</span></div>
+        <div class="pipe-box before">Line parser broke multiline <code>args</code>, quoted names, inline/out-of-order <code>env</code>, <code>enabled=false</code></div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Pure-Rust quote-aware scanner supporting multiline arrays, quoted/dotted keys, triple quotes &amp; disabled skip</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. Four Plain-English Pillars -->
+  <div class="pillars-grid">
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--success)"></span>Atomic Relations &amp; Hub Caps (#867)</div>
+      <ul>
+        <li><strong>Race-free writes:</strong> <code>with_immediate_tx</code> wraps <code>add_relation</code>, <code>retire_relation</code>, and <code>restore_relation</code> in <code>BEGIN IMMEDIATE</code> (or <code>SAVEPOINT</code> when nested).</li>
+        <li><strong>Bounded hub fan-out:</strong> <code>expand_recall_with_relations</code> filters <code>lifecycle='active'</code> in SQL and loads endpoints lazily up to per-seed / total caps.</li>
+        <li><strong>Opt-in unchanged:</strong> preserves all <code>#974</code> indexes and allocation ceilings; default recall stays untouched.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--info)"></span>Guarded Code Sync Preload (#931)</div>
+      <ul>
+        <li><strong>Symlink rejection:</strong> <code>footnote_core::no_links</code> runs in both <code>Store::open_with</code> and <code>Store::open_once</code> before opening <code>.facts</code> sidecars.</li>
+        <li><strong>256 MiB RSS ceiling:</strong> <code>load_raw_facts_bounded</code> clears partial buffers on overflow using saturating byte accounting.</li>
+        <li><strong>Exact fallback:</strong> <code>FactsCache::facts</code> and <code>macros</code> serve keyed SQLite point lookups seamlessly when over budget.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--chart-2)"></span>Key Zeroization &amp; Bundle Safety (#832)</div>
+      <ul>
+        <li><strong>No cached HMAC key:</strong> dropped unzeroed <code>ring::hmac::Key</code> from <code>ProviderCache</code> and documented <code>ring</code>'s <code>BlockContext</code> limit.</li>
+        <li><strong>Zeroized key buffers:</strong> wired already-locked <code>zeroize</code> into <code>footnote-core</code>; wrapped raw buffers in <code>audit</code>, <code>state</code>, and <code>bundle</code>.</li>
+        <li><strong>Hardened signing read:</strong> <code>load_signing_key</code> enforces <code>no_links</code>, <code>open_regular_read</code>, and a <code>1,024 B</code> cap with zero temp leaks.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--chart-4)"></span>Full TOML MCP Parser (#885)</div>
+      <ul>
+        <li><strong>Real Codex configs:</strong> parses multiline <code>args = [...]</code> with comments, dotted double-quoted and single-quoted server names.</li>
+        <li><strong>Complete env &amp; enable rules:</strong> merges inline <code>env = { ... }</code> and out-of-order <code>.env</code> subtables; skips <code>enabled = false</code> entries.</li>
+        <li><strong>Zero new crates:</strong> pure-Rust scanner handles <code>"""..."""</code> / <code>'''...'''</code> containing <code>[...]</code> or <code>#</code> comments (+7 unit tests).</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- 5. Compact Wave 28 Table -->
+  <div class="card" style="padding: 12px 16px;">
+    <div class="section-head" style="margin-bottom:5px;">
+      <h2 class="section-title">Wave 28 Changes in v0.35.4 (MR !702 · Full Gate 7m03s)</h2>
+      <span class="section-meta">2,969 Rust · 357 enc · 366 Py · 182+15 JS · 100 Vitest</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Issue</th>
+            <th>Scope</th>
+            <th>Key Change</th>
+            <th style="text-align:right">Files</th>
+            <th style="text-align:right">Outcome</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">#867</td>
+            <td>Memory · Relations</td>
+            <td>Savepoint-safe <code>BEGIN IMMEDIATE</code> writes + cap-bounded hub endpoint loads</td>
+            <td class="num">2</td>
+            <td class="mono" style="text-align:right">Atomic + bounded</td>
+          </tr>
+          <tr>
+            <td class="mono">#931</td>
+            <td>Code · Sync</td>
+            <td><code>no_links</code> guard on <code>.facts</code> + 256 MiB preload budget w/ point fallback</td>
+            <td class="num">1</td>
+            <td class="mono" style="text-align:right">256 MiB cap</td>
+          </tr>
+          <tr>
+            <td class="mono">#832</td>
+            <td>Crypto · Core · Bundle</td>
+            <td>Drop cached <code>hmac::Key</code>, <code>Zeroizing</code> buffers, <code>no_links</code> bounded key read</td>
+            <td class="num">7</td>
+            <td class="mono" style="text-align:right">Hardened</td>
+          </tr>
+          <tr>
+            <td class="mono">#885</td>
+            <td>Audit · TOML</td>
+            <td>Multiline <code>args</code>, quoted names, inline/out-of-order <code>env</code>, <code>enabled=false</code></td>
+            <td class="num">1</td>
+            <td class="mono" style="text-align:right">+7 unit tests</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 6. Honest verification footer -->
+  <div class="card footer-card">
+    <span><strong>Verified:</strong> <code>scripts/check.sh --full</code> (<code>7m03s</code>) + pre-push gate (<code>1m59s</code>), 6 clippy combos, <code>2,969/2,969</code> Rust, <code>357/357</code> enc, <code>366/366</code> Py, <code>0/122</code> lint, <code>182+15</code> JS, <code>100/100</code> Vitest, <code>74+1</code> Launcher Rust, <code>rust-rules</code> 385 files <code>0/0</code>.</span>
+    <span><strong>Skipped / CI:</strong> optional <code>gte-small</code> test, <code>302</code> non-enc tests, <code>2</code> ignored Launcher tests; <code>wsl2-debian-local-linux</code> offline (<code>check-commits.py</code> verified locally).</span>
+  </div>
+
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
