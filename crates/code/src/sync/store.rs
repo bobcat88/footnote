@@ -354,6 +354,96 @@ mod tests {
             .unwrap();
         assert_eq!(old_body, [1]);
     }
+
+    #[test]
+    fn open_rejects_symlinked_facts_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        let target = dir.path().join("target.facts");
+        let store = Store::open(&db, false).unwrap();
+        drop(store);
+        std::fs::rename(facts_path(&db), &target).unwrap();
+
+        let link = facts_path(&db);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        if !linked {
+            return;
+        }
+
+        assert!(Store::open_once(&db, false, STORE_BUSY).is_err());
+        assert!(Store::open(&db, false).is_err());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "open must reject symlink without deleting it"
+        );
+    }
+
+    #[test]
+    fn preload_budget_falls_back_to_keyed_point_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        let facts_a = FileFacts::default();
+        let macros_a = vec![("FLAG_A".to_string(), Some(true))];
+        let macros_b = vec![("FLAG_B".to_string(), Some(false))];
+        {
+            let mut writer = Store::open(&db, false).unwrap();
+            writer.put_facts("src/a.rs", "sha-a", "fp-a", &facts_a);
+            writer.put_macros("src/a.rs", "sha-a", &macros_a);
+            writer.put_macros("src/b.rs", "sha-b", &macros_b);
+            writer
+                .commit(&[
+                    Seen {
+                        path: "src/a.rs".into(),
+                        sha: "sha-a".into(),
+                        size: 1,
+                        mtime: 1,
+                    },
+                    Seen {
+                        path: "src/b.rs".into(),
+                        sha: "sha-b".into(),
+                        size: 1,
+                        mtime: 1,
+                    },
+                ])
+                .unwrap();
+        }
+
+        let expected_facts = serde_json::to_vec(&facts_a).unwrap();
+        let expected_macros_a = serde_json::to_vec(&macros_a).unwrap();
+
+        // Facts themselves exceed the budget (checked via `has_facts` first).
+        let mut store = Store::open(&db, false).unwrap();
+        store.set_preload_budget(1);
+        assert!(store.has_facts("src/a.rs", "sha-a"));
+        assert!(!store.has_facts("src/missing.rs", "sha-m"));
+        let got_facts = store.facts("src/a.rs", "sha-a", "fp-a").unwrap();
+        assert!(store.preload_overflowed);
+        assert!(store.preloaded_facts.is_empty());
+        assert!(store.preloaded_macros.is_empty());
+        assert_eq!(serde_json::to_vec(&got_facts).unwrap(), expected_facts);
+        assert_eq!(store.macros("src/a.rs", "sha-a"), Some(macros_a.clone()));
+        assert_eq!(store.macros("src/b.rs", "sha-b"), Some(macros_b.clone()));
+        assert!(store.facts("src/missing.rs", "sha-m", "fp-m").is_none());
+        assert!(store.macros("src/missing.rs", "sha-m").is_none());
+
+        // Facts fit within the budget, but facts + macros exceed it.
+        let mut store2 = Store::open(&db, false).unwrap();
+        store2.set_preload_budget(expected_facts.len() as u64 + expected_macros_a.len() as u64);
+        assert!(store2.has_facts("src/a.rs", "sha-a"));
+        let got_facts2 = store2.facts("src/a.rs", "sha-a", "fp-a").unwrap();
+        assert!(store2.preload_overflowed);
+        assert!(store2.preloaded_facts.is_empty());
+        assert!(store2.preloaded_macros.is_empty());
+        assert_eq!(serde_json::to_vec(&got_facts2).unwrap(), expected_facts);
+        assert_eq!(store2.macros("src/a.rs", "sha-a"), Some(macros_a));
+        assert_eq!(store2.macros("src/b.rs", "sha-b"), Some(macros_b));
+    }
 }
 
 thread_local! {
@@ -403,6 +493,10 @@ type MacroEntry = Vec<(String, Option<bool>)>;
 type FactEntry = ((String, String, String), FileFacts);
 type RawFactRow = (String, String, String, Vec<u8>);
 
+/// Maximum total raw blob bytes retained in memory when preloading L1 `facts`/`macros` tables.
+/// Above this budget, `Store` skips in-memory preload and falls back to keyed SQLite point lookups.
+const PRELOAD_BYTE_BUDGET: u64 = 256 * 1024 * 1024;
+
 /// Per-file parser facts and compiler documents, in `<graph>.facts`. A cache: a missing or bad row means "read the file".
 pub(crate) struct Store {
     pub(super) c: Connection,
@@ -416,6 +510,8 @@ pub(crate) struct Store {
     known_facts: std::cell::OnceCell<HashSet<(String, String)>>,
     raw_facts: std::cell::RefCell<Option<Vec<RawFactRow>>>,
     raw_facts_loaded: std::cell::Cell<bool>,
+    preload_budget: u64,
+    preload_overflowed: bool,
     preloaded_loaded: bool,
     preloaded_facts: HashMap<(String, String, String), FileFacts>,
     preloaded_macros: HashMap<(String, String), MacroEntry>,
@@ -441,18 +537,22 @@ impl Store {
 
     /// `open`, waiting at most `busy` for another connection that holds the store.
     pub fn open_with(db: &Path, fresh: bool, busy: Duration) -> Result<Store> {
+        let path = facts_path(db);
+        footnote_core::no_links(&path)?;
         match Self::open_once(db, fresh, busy) {
             Ok(s) => Ok(s),
             Err(e) if is_busy(&e) => Err(e),
             Err(_) => {
-                remove_sqlite_files(&facts_path(db));
+                remove_sqlite_files(&path);
                 Self::open_once(db, fresh, busy)
             }
         }
     }
 
     fn open_once(db: &Path, fresh: bool, busy: Duration) -> Result<Store> {
-        let mut c = Connection::open(facts_path(db))?;
+        let path = facts_path(db);
+        footnote_core::no_links(&path)?;
+        let mut c = Connection::open(path)?;
         c.busy_timeout(busy)?;
         c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -510,6 +610,8 @@ impl Store {
             known_facts: std::cell::OnceCell::new(),
             raw_facts: std::cell::RefCell::new(None),
             raw_facts_loaded: std::cell::Cell::new(false),
+            preload_budget: PRELOAD_BYTE_BUDGET,
+            preload_overflowed: false,
             preloaded_loaded: false,
             preloaded_facts: HashMap::new(),
             preloaded_macros: HashMap::new(),
@@ -535,11 +637,18 @@ impl Store {
         self.global.as_mut()
     }
 
-    /// Read raw `facts` rows once so `has_facts` and `ensure_preloaded` share a single table scan.
-    fn load_raw_facts(&self) -> (Vec<RawFactRow>, u64) {
+    #[cfg(test)]
+    pub(super) fn set_preload_budget(&mut self, budget: u64) {
+        self.preload_budget = budget;
+    }
+
+    /// Read raw `facts` rows up to `budget` bytes so `has_facts` and `ensure_preloaded` share a single table scan
+    /// without retaining unbounded raw JSON blobs in memory.
+    fn load_raw_facts_bounded(&self, budget: u64) -> (Vec<RawFactRow>, u64, bool) {
         self.raw_facts_loaded.set(true);
         let mut fact_rows: Vec<RawFactRow> = Vec::new();
         let mut total_bytes: u64 = 0;
+        let mut overflowed = false;
         count_queried(1);
         if let Ok(mut q) = self.c.prepare("SELECT path, sha, fp, body FROM facts")
             && let Ok(rows) = q.query_map([], |r| {
@@ -552,11 +661,16 @@ impl Store {
             })
         {
             for row in rows.flatten() {
-                total_bytes += row.3.len() as u64;
+                total_bytes = total_bytes.saturating_add(row.3.len() as u64);
+                if total_bytes > budget {
+                    overflowed = true;
+                    fact_rows.clear();
+                    break;
+                }
                 fact_rows.push(row);
             }
         }
-        (fact_rows, total_bytes)
+        (fact_rows, total_bytes, overflowed)
     }
 
     fn ensure_preloaded(&mut self) {
@@ -564,13 +678,36 @@ impl Store {
             return;
         }
         self.preloaded_loaded = true;
-        let (mut fact_rows, mut total_bytes) =
-            if let Some(rows) = self.raw_facts.borrow_mut().take() {
-                // Bytes were already accounted for when `has_facts` loaded `raw_facts`.
-                (rows, 0)
-            } else {
-                self.load_raw_facts()
-            };
+        let budget = self.preload_budget;
+        let raw_already_counted = self.raw_facts_loaded.get();
+        let (mut fact_rows, raw_bytes, mut overflowed) = if raw_already_counted {
+            match self.raw_facts.borrow_mut().take() {
+                Some(rows) => {
+                    let bytes: u64 = rows
+                        .iter()
+                        .fold(0u64, |acc, r| acc.saturating_add(r.3.len() as u64));
+                    if bytes > budget {
+                        drop(rows);
+                        (Vec::new(), bytes, true)
+                    } else {
+                        (rows, bytes, false)
+                    }
+                }
+                None => (Vec::new(), 0, true),
+            }
+        } else {
+            self.load_raw_facts_bounded(budget)
+        };
+        if overflowed {
+            self.preload_overflowed = true;
+            drop(fact_rows);
+            if !raw_already_counted {
+                count_bytes_read(raw_bytes);
+            }
+            return;
+        }
+        let mut macro_bytes: u64 = 0;
+        let mut budget_used = raw_bytes;
         count_queried(1);
         if let Ok(mut q) = self.c.prepare("SELECT path, sha, body FROM macros")
             && let Ok(rows) = q.query_map([], |r| {
@@ -582,13 +719,30 @@ impl Store {
             })
         {
             for (p, s, b) in rows.flatten() {
-                total_bytes += b.len() as u64;
+                let len = b.len() as u64;
+                macro_bytes = macro_bytes.saturating_add(len);
+                budget_used = budget_used.saturating_add(len);
+                if budget_used > budget {
+                    overflowed = true;
+                    break;
+                }
                 if let Ok(m) = serde_json::from_slice(&b) {
                     self.preloaded_macros.insert((p, s), m);
                 }
             }
         }
-        count_bytes_read(total_bytes);
+        let newly_read = if raw_already_counted {
+            macro_bytes
+        } else {
+            raw_bytes.saturating_add(macro_bytes)
+        };
+        count_bytes_read(newly_read);
+        if overflowed {
+            self.preload_overflowed = true;
+            self.preloaded_macros.clear();
+            drop(fact_rows);
+            return;
+        }
         if fact_rows.is_empty() {
             return;
         }
@@ -671,27 +825,28 @@ impl Store {
         }
         let set = self.known_facts.get_or_init(|| {
             if !self.raw_facts_loaded.get() && !self.preloaded_loaded {
-                let (rows, bytes) = self.load_raw_facts();
+                let (rows, bytes, overflowed) = self.load_raw_facts_bounded(self.preload_budget);
                 count_bytes_read(bytes);
-                let out: HashSet<(String, String)> = rows
-                    .iter()
-                    .map(|(p, s, _, _)| (p.clone(), s.clone()))
-                    .collect();
-                *self.raw_facts.borrow_mut() = Some(rows);
-                out
-            } else {
-                count_queried(1);
-                let mut out = HashSet::new();
-                if let Ok(mut q) = self.c.prepare("SELECT path, sha FROM facts")
-                    && let Ok(rows) =
-                        q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                {
-                    for (p, s) in rows.flatten() {
-                        out.insert((p, s));
-                    }
+                if !overflowed {
+                    let out: HashSet<(String, String)> = rows
+                        .iter()
+                        .map(|(p, s, _, _)| (p.clone(), s.clone()))
+                        .collect();
+                    *self.raw_facts.borrow_mut() = Some(rows);
+                    return out;
                 }
-                out
             }
+            count_queried(1);
+            let mut out = HashSet::new();
+            if let Ok(mut q) = self.c.prepare("SELECT path, sha FROM facts")
+                && let Ok(rows) =
+                    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (p, s) in rows.flatten() {
+                    out.insert((p, s));
+                }
+            }
+            out
         });
         set.contains(&(path.to_string(), sha.to_string()))
     }
@@ -847,7 +1002,16 @@ impl FactsCache for Store {
     fn facts(&mut self, path: &str, sha: &str, fp: &str) -> Option<FileFacts> {
         if !self.fresh {
             self.ensure_preloaded();
-            if let Some(f) =
+            if self.preload_overflowed {
+                if let Some(b) = self.blob(
+                    "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 AND fp = ?3",
+                    &[path, sha, fp],
+                ) && let Ok(f) = serde_json::from_slice::<FileFacts>(&b)
+                {
+                    count_deserialized(1);
+                    return Some(f);
+                }
+            } else if let Some(f) =
                 self.preloaded_facts
                     .remove(&(path.to_string(), sha.to_string(), fp.to_string()))
             {
@@ -934,7 +1098,15 @@ impl FactsCache for Store {
     fn macros(&mut self, path: &str, sha: &str) -> Option<Vec<(String, Option<bool>)>> {
         if !self.fresh {
             self.ensure_preloaded();
-            if let Some(m) = self
+            if self.preload_overflowed {
+                if let Some(b) = self.blob(
+                    "SELECT body FROM macros WHERE path = ?1 AND sha = ?2",
+                    &[path, sha],
+                ) && let Ok(m) = serde_json::from_slice::<MacroEntry>(&b)
+                {
+                    return Some(m);
+                }
+            } else if let Some(m) = self
                 .preloaded_macros
                 .remove(&(path.to_string(), sha.to_string()))
             {

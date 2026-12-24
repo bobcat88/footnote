@@ -801,3 +801,248 @@ fn relation_queries_use_indexed_lifecycle_and_batched_endpoints() {
         "endpoint_meta_sql had too many correlated subqueries ({corr_count}): {ep_plan:?}"
     );
 }
+
+#[test]
+fn relation_writes_use_immediate_tx_and_savepoint_atomicity() {
+    let (_dir, mut conn1) = open_db();
+    let db_path = _dir.path().join("mem.db");
+    let (_c_rule, rule) = save_mem(
+        &mut conn1,
+        "fact",
+        "atlas",
+        "2026-12-01",
+        "atlas concurrency rule",
+        &[],
+    );
+    let (_c_why, why) = save_mem(
+        &mut conn1,
+        "fact",
+        "atlas",
+        "2026-12-01",
+        "atlas concurrency rationale",
+        &[],
+    );
+    let (_c_exc, exc) = save_mem(
+        &mut conn1,
+        "fact",
+        "atlas",
+        "2026-12-01",
+        "atlas concurrency exception",
+        &[],
+    );
+
+    // Pre-create table once so both connections race on the duplicate check + INSERT.
+    super::ensure_relations_table(&conn1).unwrap();
+    conn1
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let conn2 = footnote_search::store::open(&db_path, true).unwrap();
+    conn2
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier;
+    let p1 = db_path.clone();
+    let p2 = db_path;
+    drop(conn1);
+    drop(conn2);
+
+    let t1 = std::thread::spawn(move || {
+        let c = footnote_search::store::open(&p1, true).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        b1.wait();
+        add_relation(
+            &c,
+            &new_rel(why, rule, RelationKind::Rationale, Some("race")),
+        )
+    });
+    let t2 = std::thread::spawn(move || {
+        let c = footnote_search::store::open(&p2, true).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        b2.wait();
+        add_relation(
+            &c,
+            &new_rel(why, rule, RelationKind::Rationale, Some("race")),
+        )
+    });
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    let oks = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert_eq!(oks, 1, "exactly one concurrent add_relation must succeed");
+    let err_msg = r1.err().or_else(|| r2.err()).unwrap().to_string();
+    assert!(
+        err_msg.contains("already exists"),
+        "expected domain duplicate error under BEGIN IMMEDIATE, got: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("UNIQUE constraint"),
+        "unexpected raw SQLite UNIQUE constraint error: {err_msg}"
+    );
+
+    // Savepoint-safe path when caller already holds an open transaction.
+    let conn = footnote_search::store::open(&(_dir.path().join("mem.db")), true).unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    assert!(!conn.is_autocommit());
+    let created = add_relation(&conn, &new_rel(exc, rule, RelationKind::Exception, None)).unwrap();
+    assert!(!conn.is_autocommit());
+    let retired = retire_relation(&conn, created.id).unwrap();
+    assert_eq!(retired.lifecycle, RelationLifecycle::Retired);
+    let restored = restore_relation(&conn, created.id).unwrap();
+    assert_eq!(restored.lifecycle, RelationLifecycle::Active);
+    // Failing duplicate inside outer tx rolls back only its savepoint.
+    assert!(add_relation(&conn, &new_rel(exc, rule, RelationKind::Exception, None)).is_err());
+    assert!(!conn.is_autocommit());
+    conn.execute_batch("ROLLBACK").unwrap();
+    assert!(conn.is_autocommit());
+    assert_eq!(
+        list_relations(&conn, rule, RelationDirection::Incoming, true)
+            .unwrap()
+            .len(),
+        1,
+        "rolled-back outer transaction must not persist savepoint writes"
+    );
+}
+
+#[test]
+fn hub_expansion_filters_retired_in_sql_and_bounds_endpoint_loads() {
+    assert!(super::active_edges_sql(true).contains("lifecycle = 'active'"));
+    assert!(super::active_edges_sql(false).contains("lifecycle = 'active'"));
+
+    let (_dir, mut conn) = open_db();
+    let (c_hub, hub) = save_mem(
+        &mut conn,
+        "fact",
+        "atlas",
+        "2026-12-01",
+        "atlas central hub rule",
+        &[],
+    );
+    let (c_hub2, hub2) = save_mem(
+        &mut conn,
+        "fact",
+        "atlas",
+        "2026-12-01",
+        "atlas secondary hub rule",
+        &[],
+    );
+
+    // 15 retired incoming edges that must be filtered in SQL.
+    for i in 0..15 {
+        let (_cid, sid) = save_mem(
+            &mut conn,
+            "fact",
+            "atlas",
+            "2026-12-01",
+            &format!("retired edge #{i}"),
+            &[],
+        );
+        let rec = add_relation(&conn, &new_rel(sid, hub, RelationKind::Rationale, None)).unwrap();
+        retire_relation(&conn, rec.id).unwrap();
+    }
+
+    // 25 active rationale edges + 1 exception + 1 replaces (plus 1 forgotten replaces to test refill).
+    for i in 0..25 {
+        let (_cid, sid) = save_mem(
+            &mut conn,
+            "fact",
+            "atlas",
+            "2026-12-01",
+            &format!("active rationale #{i}"),
+            &[],
+        );
+        add_relation(
+            &conn,
+            &NewRelation {
+                from_source_id: sid,
+                to_source_id: hub,
+                relation: RelationKind::Rationale,
+                observed_at: "2026-12-01".to_string(),
+                source_origin: "test".to_string(),
+                evidence_note: None,
+            },
+        )
+        .unwrap();
+    }
+    let (_c_rep, rep) = save_mem(
+        &mut conn,
+        "fact",
+        "atlas",
+        "2026-12-03",
+        "hub replacement",
+        &[],
+    );
+    add_relation(&conn, &new_rel(rep, hub, RelationKind::Replaces, None)).unwrap();
+    let (_c_dead_rep, dead_rep) = save_mem(
+        &mut conn,
+        "fact",
+        "atlas",
+        "2026-12-04",
+        "forgotten replacement",
+        &[],
+    );
+    add_relation(&conn, &new_rel(dead_rep, hub, RelationKind::Replaces, None)).unwrap();
+    conn.execute(
+        "UPDATE sources SET status='forgotten' WHERE id=?1",
+        [dead_rep],
+    )
+    .unwrap();
+    let (_c_exc, exc) = save_mem(
+        &mut conn,
+        "fact",
+        "atlas",
+        "2026-12-02",
+        "hub exception",
+        &[],
+    );
+    add_relation(&conn, &new_rel(exc, hub, RelationKind::Exception, None)).unwrap();
+
+    // 5 active edges on secondary seed; should never be loaded once total cap is hit by seed 1.
+    for i in 0..5 {
+        let (_cid, sid) = save_mem(
+            &mut conn,
+            "fact",
+            "atlas",
+            "2026-12-01",
+            &format!("secondary rationale #{i}"),
+            &[],
+        );
+        add_relation(&conn, &new_rel(sid, hub2, RelationKind::Rationale, None)).unwrap();
+    }
+
+    let baseline = json!({
+        "kind": "memory_recall",
+        "mode": "lexical",
+        "memories": [
+            {"id": c_hub, "kind": "fact", "scope": "atlas", "text": "atlas central hub rule"},
+            {"id": c_hub2, "kind": "fact", "scope": "atlas", "text": "atlas secondary hub rule"},
+        ],
+    });
+    let cfg = RelationRecallConfig {
+        max_expansions_per_seed: 3,
+        max_total_expansions: 3,
+        ..RelationRecallConfig::DEFAULT
+    };
+    let res = expand_recall_with_relations(&conn, baseline, Some("atlas"), &cfg).unwrap();
+
+    assert_eq!(res.added_memories.len(), 3);
+    assert_eq!(res.hops_executed, HARD_MAX_HOPS);
+    let added_sources: Vec<i64> = res
+        .added_memories
+        .iter()
+        .filter_map(|m| m["source_id"].as_i64())
+        .collect();
+    assert_eq!(
+        added_sources[0], rep,
+        "highest-priority live replaces first"
+    );
+    assert_eq!(added_sources[1], exc, "exception second");
+    assert!(
+        !added_sources.contains(&dead_rep),
+        "forgotten edge must be skipped"
+    );
+    assert_eq!(res.skipped_edges, 15 + 1 + 24 + 5);
+}

@@ -201,79 +201,673 @@ fn parse_json_mcp_servers(
     }
 }
 
-fn parse_toml_string(v: &str) -> Option<String> {
-    if let Ok(Value::String(s)) = serde_json::from_str::<Value>(v) {
-        return Some(s);
-    }
-    v.strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .map(str::to_string)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlQuote {
+    None,
+    Basic,
+    Literal,
+    MultilineBasic,
+    MultilineLiteral,
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let (mut in_double, mut in_single, mut escape) = (false, false, false);
-    for (i, ch) in line.char_indices() {
-        if escape {
-            escape = false;
+fn unescape_toml_basic_str(raw: &str, multiline: bool) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
             continue;
         }
-        if in_double {
+        let next = chars.next()?;
+        match next {
+            'b' => out.push('\u{0008}'),
+            't' => out.push('\t'),
+            'n' => out.push('\n'),
+            'f' => out.push('\u{000C}'),
+            'r' => out.push('\r'),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'u' => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    hex.push(chars.next()?);
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            'U' => {
+                let mut hex = String::with_capacity(8);
+                for _ in 0..8 {
+                    hex.push(chars.next()?);
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            '\n' if multiline => {
+                while let Some(&ws) = chars.peek() {
+                    if matches!(ws, ' ' | '\t' | '\r' | '\n') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            '\r' if multiline && chars.peek() == Some(&'\n') => {
+                chars.next();
+                while let Some(&ws) = chars.peek() {
+                    if matches!(ws, ' ' | '\t' | '\r' | '\n') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            ' ' | '\t' if multiline => {
+                // Line-ending backslash with trailing horizontal whitespace.
+                while let Some(&ws) = chars.peek() {
+                    if matches!(ws, ' ' | '\t') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if chars.peek() == Some(&'\r') {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                } else {
+                    return None;
+                }
+                while let Some(&ws) = chars.peek() {
+                    if matches!(ws, ' ' | '\t' | '\r' | '\n') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Find the end of a TOML multiline string starting immediately after the opening `"""` or `'''`.
+/// Returns `(inner_content, remainder_after_closing_delimiter)`.
+fn take_toml_multiline(after_open: &str, quote: char) -> Option<(&str, &str)> {
+    let body = if let Some(s) = after_open.strip_prefix("\r\n") {
+        s
+    } else if let Some(s) = after_open.strip_prefix('\n') {
+        s
+    } else {
+        after_open
+    };
+    let delim = if quote == '"' { "\"\"\"" } else { "'''" };
+    let basic = quote == '"';
+    let mut escape = false;
+    for (i, ch) in body.char_indices() {
+        if basic {
+            if escape {
+                escape = false;
+                continue;
+            }
+            if ch == '\\' {
+                escape = true;
+                continue;
+            }
+        }
+        if ch == quote
+            && let Some(tail) = body.get(i..)
+            && let Some(after_delim) = tail.strip_prefix(delim)
+        {
+            // TOML permits up to 2 extra quote characters immediately before the closing delimiter.
+            let mut extra = 0usize;
+            for c in after_delim.chars().take(2) {
+                if c == quote {
+                    extra += 1;
+                } else {
+                    break;
+                }
+            }
+            let content_end = i.saturating_add(extra);
+            let close_end = content_end.saturating_add(delim.len());
+            return Some((body.get(..content_end)?, body.get(close_end..)?));
+        }
+    }
+    None
+}
+
+fn parse_toml_string_prefix(input: &str) -> Option<(String, &str)> {
+    if let Some(after_open) = input.strip_prefix("\"\"\"") {
+        let (inner, rest) = take_toml_multiline(after_open, '"')?;
+        return Some((unescape_toml_basic_str(inner, true)?, rest));
+    }
+    if let Some(after_open) = input.strip_prefix("'''") {
+        let (inner, rest) = take_toml_multiline(after_open, '\'')?;
+        return Some((inner.to_string(), rest));
+    }
+    if let Some(after_open) = input.strip_prefix('"') {
+        let mut escape = false;
+        for (i, ch) in after_open.char_indices() {
+            if escape {
+                escape = false;
+                continue;
+            }
             if ch == '\\' {
                 escape = true;
             } else if ch == '"' {
-                in_double = false;
+                let inner = after_open.get(..i)?;
+                let rest = after_open.get(i.saturating_add(1)..)?;
+                return Some((unescape_toml_basic_str(inner, false)?, rest));
             }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
+        }
+        return None;
+    }
+    if let Some(after_open) = input.strip_prefix('\'') {
+        let close = after_open.find('\'')?;
+        let inner = after_open.get(..close)?;
+        let rest = after_open.get(close.saturating_add(1)..)?;
+        return Some((inner.to_string(), rest));
+    }
+    None
+}
+
+fn parse_toml_string(v: &str) -> Option<String> {
+    let trimmed = v.trim();
+    let (s, rest) = parse_toml_string_prefix(trimmed)?;
+    rest.trim().is_empty().then_some(s)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn strip_toml_comment(line: &str) -> &str {
+    let mut state = TomlQuote::None;
+    strip_toml_comment_with_state(line, &mut state)
+}
+
+fn strip_toml_comment_with_state<'a>(line: &'a str, state: &mut TomlQuote) -> &'a str {
+    let mut escape = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        match *state {
+            TomlQuote::MultilineBasic => {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' && line.get(i..).is_some_and(|tail| tail.starts_with("\"\"\""))
+                {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    *state = TomlQuote::None;
+                }
             }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return line[..i].trim_end(),
+            TomlQuote::MultilineLiteral => {
+                if ch == '\'' && line.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    *state = TomlQuote::None;
+                }
+            }
+            TomlQuote::Basic => {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    *state = TomlQuote::None;
+                }
+            }
+            TomlQuote::Literal => {
+                if ch == '\'' {
+                    *state = TomlQuote::None;
+                }
+            }
+            TomlQuote::None => match ch {
+                '"' => {
+                    if line.get(i..).is_some_and(|tail| tail.starts_with("\"\"\"")) {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        *state = TomlQuote::MultilineBasic;
+                    } else {
+                        *state = TomlQuote::Basic;
+                    }
+                }
+                '\'' => {
+                    if line.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        *state = TomlQuote::MultilineLiteral;
+                    } else {
+                        *state = TomlQuote::Literal;
+                    }
+                }
+                '#' => return line.get(..i).map_or(line, str::trim_end),
                 _ => {}
-            }
+            },
         }
     }
     line
 }
 
-fn split_toml_array_items(inner: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut in_double, mut in_single, mut escape) = (0, false, false, false);
-    for (i, ch) in inner.char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
+fn skip_toml_ws_and_comments(mut input: &str) -> &str {
+    loop {
+        let trimmed = input.trim_start_matches([' ', '\t', '\r', '\n']);
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            input = match after_hash.find('\n') {
+                Some(nl) => after_hash.get(nl.saturating_add(1)..).unwrap_or(""),
+                None => "",
+            };
         } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                ',' => {
-                    out.push(inner[start..i].trim());
-                    start = i + 1;
+            return trimmed;
+        }
+    }
+}
+
+fn skip_toml_horiz_ws(input: &str) -> &str {
+    input.trim_start_matches([' ', '\t'])
+}
+
+fn parse_toml_key_part(input: &str) -> Option<(String, &str)> {
+    let trimmed = skip_toml_horiz_ws(input);
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+            return None;
+        }
+        return parse_toml_string_prefix(trimmed);
+    }
+    let end = trimmed
+        .char_indices()
+        .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-'))
+        .map_or(trimmed.len(), |(i, _)| i);
+    if end == 0 {
+        return None;
+    }
+    let key = trimmed.get(..end)?.to_string();
+    let rest = trimmed.get(end..)?;
+    Some((key, rest))
+}
+
+fn parse_toml_dotted_key(input: &str) -> Option<(Vec<String>, &str)> {
+    let mut parts = Vec::new();
+    let (first, mut rest) = parse_toml_key_part(input)?;
+    parts.push(first);
+    loop {
+        let after_ws = skip_toml_horiz_ws(rest);
+        let Some(after_dot) = after_ws.strip_prefix('.') else {
+            return Some((parts, after_ws));
+        };
+        let (part, next_rest) = parse_toml_key_part(after_dot)?;
+        parts.push(part);
+        rest = next_rest;
+    }
+}
+
+/// Scans one TOML value starting at `input` (after `=`), respecting quotes, multiline strings,
+/// nested `[...]` arrays, `{...}` inline tables, and `#` comments.
+/// Returns `(value_slice, remainder)`.
+fn scan_toml_value(input: &str) -> (&str, &str) {
+    let mut state = TomlQuote::None;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut escape = false;
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        match state {
+            TomlQuote::MultilineBasic => {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escape = true;
+                } else if ch == '"'
+                    && input
+                        .get(i..)
+                        .is_some_and(|tail| tail.starts_with("\"\"\""))
+                {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::MultilineLiteral => {
+                if ch == '\'' && input.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::Basic => {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::Literal => {
+                if ch == '\'' {
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::None => match ch {
+                '"' => {
+                    if input
+                        .get(i..)
+                        .is_some_and(|tail| tail.starts_with("\"\"\""))
+                    {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        state = TomlQuote::MultilineBasic;
+                    } else {
+                        state = TomlQuote::Basic;
+                    }
+                }
+                '\'' => {
+                    if input.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        state = TomlQuote::MultilineLiteral;
+                    } else {
+                        state = TomlQuote::Literal;
+                    }
+                }
+                '[' => bracket_depth = bracket_depth.saturating_add(1),
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '{' => brace_depth = brace_depth.saturating_add(1),
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                '#' => {
+                    if bracket_depth == 0 && brace_depth == 0 {
+                        let val = input.get(..i).map_or("", str::trim_end);
+                        let rest = input
+                            .get(i..)
+                            .and_then(|t| t.find('\n').and_then(|nl| t.get(nl.saturating_add(1)..)))
+                            .unwrap_or("");
+                        return (val, rest);
+                    }
+                    // Inside a multiline array/inline table, skip the comment to end of line.
+                    for (_, c) in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '\n' if bracket_depth == 0 && brace_depth == 0 => {
+                    let val = input.get(..i).map_or("", str::trim_end);
+                    let rest = input.get(i.saturating_add(1)..).unwrap_or("");
+                    return (val, rest);
                 }
                 _ => {}
-            }
+            },
         }
     }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
+    (input.trim_end(), "")
+}
+
+/// Splits the interior of a TOML array (`[...]`) or inline table (`{...}`) on top-level commas,
+/// respecting nested brackets/braces, all four string quote styles, and `#` comments.
+fn split_toml_top_level(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: usize = 0;
+    let mut state = TomlQuote::None;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut escape = false;
+    let mut chars = inner.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        match state {
+            TomlQuote::MultilineBasic => {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escape = true;
+                } else if ch == '"'
+                    && inner
+                        .get(i..)
+                        .is_some_and(|tail| tail.starts_with("\"\"\""))
+                {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::MultilineLiteral => {
+                if ch == '\'' && inner.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::Basic => {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::Literal => {
+                if ch == '\'' {
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::None => match ch {
+                '"' => {
+                    if inner
+                        .get(i..)
+                        .is_some_and(|tail| tail.starts_with("\"\"\""))
+                    {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        state = TomlQuote::MultilineBasic;
+                    } else {
+                        state = TomlQuote::Basic;
+                    }
+                }
+                '\'' => {
+                    if inner.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        state = TomlQuote::MultilineLiteral;
+                    } else {
+                        state = TomlQuote::Literal;
+                    }
+                }
+                '#' => {
+                    for (_, c) in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '[' => bracket_depth = bracket_depth.saturating_add(1),
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '{' => brace_depth = brace_depth.saturating_add(1),
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                ',' if bracket_depth == 0 && brace_depth == 0 => {
+                    if let Some(seg) = inner.get(start..i) {
+                        let cleaned = strip_toml_item_comments(seg);
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed);
+                        }
+                    }
+                    start = i.saturating_add(1);
+                }
+                _ => {}
+            },
+        }
+    }
+    if let Some(tail) = inner.get(start..) {
+        let cleaned = strip_toml_item_comments(tail);
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed);
+        }
     }
     out
+}
+
+/// Strips leading `# ...` comment lines and trailing `# ...` comment outside strings from a single
+/// TOML array/inline-table item slice while preserving the original subslice.
+fn strip_toml_item_comments(mut seg: &str) -> &str {
+    loop {
+        let trimmed = seg.trim_start_matches([' ', '\t', '\r', '\n']);
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            seg = match after_hash.find('\n') {
+                Some(nl) => after_hash.get(nl.saturating_add(1)..).unwrap_or(""),
+                None => "",
+            };
+        } else {
+            seg = trimmed;
+            break;
+        }
+    }
+    let mut state = TomlQuote::None;
+    let mut escape = false;
+    let mut chars = seg.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        match state {
+            TomlQuote::MultilineBasic => {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' && seg.get(i..).is_some_and(|t| t.starts_with("\"\"\"")) {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::MultilineLiteral => {
+                if ch == '\'' && seg.get(i..).is_some_and(|t| t.starts_with("'''")) {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::Basic => {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::Literal => {
+                if ch == '\'' {
+                    state = TomlQuote::None;
+                }
+            }
+            TomlQuote::None => match ch {
+                '"' => {
+                    if seg.get(i..).is_some_and(|t| t.starts_with("\"\"\"")) {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        state = TomlQuote::MultilineBasic;
+                    } else {
+                        state = TomlQuote::Basic;
+                    }
+                }
+                '\'' => {
+                    if seg.get(i..).is_some_and(|t| t.starts_with("'''")) {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        state = TomlQuote::MultilineLiteral;
+                    } else {
+                        state = TomlQuote::Literal;
+                    }
+                }
+                '#' => return seg.get(..i).map_or(seg, str::trim_end),
+                _ => {}
+            },
+        }
+    }
+    seg
+}
+
+fn parse_toml_string_array(v: &str) -> Option<Vec<String>> {
+    let inner = v.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    for item in split_toml_top_level(inner) {
+        if let Some(s) = parse_toml_string(item) {
+            out.push(s);
+        }
+    }
+    Some(out)
+}
+
+fn parse_toml_inline_env(v: &str) -> Option<Vec<(String, String)>> {
+    let inner = v.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut out = Vec::new();
+    for item in split_toml_top_level(inner) {
+        let Some((keys, after_key)) = parse_toml_dotted_key(item) else {
+            continue;
+        };
+        let Some(after_eq) = skip_toml_horiz_ws(after_key).strip_prefix('=') else {
+            continue;
+        };
+        if keys.len() == 1
+            && let Some(key) = keys.into_iter().next()
+            && let Some(val) = parse_toml_string(after_eq)
+        {
+            out.push((key, val));
+        }
+    }
+    Some(out)
+}
+
+struct TomlMcpServer {
+    name: String,
+    command: Option<String>,
+    has_url: bool,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    enabled: bool,
+}
+
+impl TomlMcpServer {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            command: None,
+            has_url: false,
+            args: Vec::new(),
+            env: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+enum TomlActiveSection {
+    None,
+    Server(usize),
+    Env(usize),
+}
+
+fn skip_to_next_line(input: &str) -> &str {
+    match input.find('\n') {
+        Some(nl) => input.get(nl.saturating_add(1)..).unwrap_or(""),
+        None => "",
+    }
 }
 
 /// Minimal TOML reader for `[mcp_servers.<name>]` sections in `~/.codex/config.toml`.
@@ -287,93 +881,156 @@ fn parse_toml_mcp_servers(path: &Path, agent: &'static str, out: &mut Vec<McpEnt
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
-    let mut current: Option<McpEntry> = None;
-    let mut in_env = false;
-    let flush = |cur: &mut Option<McpEntry>, out: &mut Vec<McpEntry>| {
-        if let Some(mut e) = cur.take() {
-            if e.command.is_some() {
-                e.transport = "stdio";
-            }
-            out.push(e);
+    parse_toml_mcp_servers_str(&raw, path, agent, out);
+}
+
+fn parse_toml_mcp_servers_str(
+    raw: &str,
+    path: &Path,
+    agent: &'static str,
+    out: &mut Vec<McpEntry>,
+) {
+    let mut servers: Vec<TomlMcpServer> = Vec::new();
+    let mut by_name: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut active = TomlActiveSection::None;
+
+    let ensure_server = |name: String,
+                         servers: &mut Vec<TomlMcpServer>,
+                         by_name: &mut std::collections::BTreeMap<String, usize>|
+     -> usize {
+        if let Some(&idx) = by_name.get(&name) {
+            return idx;
         }
+        let idx = servers.len();
+        by_name.insert(name.clone(), idx);
+        servers.push(TomlMcpServer::new(name));
+        idx
     };
-    for line in raw.lines().map(strip_toml_comment).map(str::trim) {
-        if line.is_empty() {
-            continue;
+
+    let mut rest = raw;
+    loop {
+        rest = skip_toml_ws_and_comments(rest);
+        if rest.is_empty() {
+            break;
         }
-        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let section = inner.trim();
-            if let Some(rest) = section.strip_prefix("mcp_servers.") {
-                if let Some((name, sub)) = rest.split_once('.') {
-                    if sub == "env"
-                        && current
-                            .as_ref()
-                            .is_some_and(|e| e.name == name.trim_matches('"'))
-                    {
-                        in_env = true;
-                        continue;
+        if let Some(after_open) = rest.strip_prefix('[') {
+            if after_open.starts_with('[') {
+                active = TomlActiveSection::None;
+                rest = skip_to_next_line(after_open);
+                continue;
+            }
+            let Some((parts, after_key)) = parse_toml_dotted_key(after_open) else {
+                active = TomlActiveSection::None;
+                rest = skip_to_next_line(after_open);
+                continue;
+            };
+            let Some(after_close) = skip_toml_horiz_ws(after_key).strip_prefix(']') else {
+                active = TomlActiveSection::None;
+                rest = skip_to_next_line(after_key);
+                continue;
+            };
+            rest = skip_to_next_line(after_close);
+            if parts.first().map(String::as_str) == Some("mcp_servers") {
+                match parts.as_slice() {
+                    [_, name] => {
+                        let idx = ensure_server(name.clone(), &mut servers, &mut by_name);
+                        active = TomlActiveSection::Server(idx);
                     }
-                    flush(&mut current, out);
-                    in_env = false;
-                } else {
-                    flush(&mut current, out);
-                    in_env = false;
-                    current = Some(McpEntry {
-                        agent,
-                        scope: McpScope::User,
-                        name: rest.trim_matches('"').to_string(),
-                        transport: "unknown",
-                        config_path: path.to_path_buf(),
-                        command: None,
-                        args: Vec::new(),
-                        env: Vec::new(),
-                    });
+                    [_, name, sub] if sub == "env" => {
+                        let idx = ensure_server(name.clone(), &mut servers, &mut by_name);
+                        active = TomlActiveSection::Env(idx);
+                    }
+                    _ => active = TomlActiveSection::None,
                 }
             } else {
-                flush(&mut current, out);
-                in_env = false;
+                active = TomlActiveSection::None;
             }
             continue;
         }
-        let Some(entry) = current.as_mut() else {
+
+        let Some((keys, after_key)) = parse_toml_dotted_key(rest) else {
+            rest = skip_to_next_line(rest);
             continue;
         };
-        let Some((k, v)) = line.split_once('=') else {
+        let Some(after_eq) = skip_toml_horiz_ws(after_key).strip_prefix('=') else {
+            rest = skip_to_next_line(after_key);
             continue;
         };
-        let (k, v) = (k.trim(), v.trim());
-        if in_env {
-            if let Some(s) = parse_toml_string(v) {
-                entry.env.push((k.trim_matches('"').to_string(), s));
-            }
-            continue;
-        }
-        match k {
-            "command" => {
-                if let Some(s) = parse_toml_string(v) {
-                    entry.command = Some(s);
+        let (val_raw, next_rest) = scan_toml_value(skip_toml_horiz_ws(after_eq));
+        rest = next_rest;
+
+        match active {
+            TomlActiveSection::None => {}
+            TomlActiveSection::Env(idx) => {
+                if keys.len() == 1
+                    && let Some(k) = keys.into_iter().next()
+                    && let Some(s) = parse_toml_string(val_raw)
+                    && let Some(server) = servers.get_mut(idx)
+                {
+                    server.env.push((k, s));
                 }
             }
-            "url" => {
-                entry.transport = "http";
-            }
-            "args" => {
-                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(v) {
-                    entry.args = arr
-                        .into_iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect();
-                } else if let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                    entry.args = split_toml_array_items(inner)
-                        .into_iter()
-                        .filter_map(parse_toml_string)
-                        .collect();
+            TomlActiveSection::Server(idx) => {
+                let Some(server) = servers.get_mut(idx) else {
+                    continue;
+                };
+                match keys.as_slice() {
+                    [k] if k == "command" => {
+                        if let Some(s) = parse_toml_string(val_raw) {
+                            server.command = Some(s);
+                        }
+                    }
+                    [k] if k == "url" => {
+                        server.has_url = true;
+                    }
+                    [k] if k == "enabled" => match val_raw.trim() {
+                        "false" => server.enabled = false,
+                        "true" => server.enabled = true,
+                        _ => {}
+                    },
+                    [k] if k == "args" => {
+                        if let Some(arr) = parse_toml_string_array(val_raw) {
+                            server.args = arr;
+                        }
+                    }
+                    [k] if k == "env" => {
+                        if let Some(pairs) = parse_toml_inline_env(val_raw) {
+                            server.env.extend(pairs);
+                        }
+                    }
+                    [prefix, k] if prefix == "env" => {
+                        if let Some(s) = parse_toml_string(val_raw) {
+                            server.env.push((k.clone(), s));
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
         }
     }
-    flush(&mut current, out);
+
+    for server in servers {
+        if !server.enabled {
+            continue;
+        }
+        let transport = if server.command.is_some() {
+            "stdio"
+        } else if server.has_url {
+            "http"
+        } else {
+            "unknown"
+        };
+        out.push(McpEntry {
+            agent,
+            scope: McpScope::User,
+            name: server.name,
+            transport,
+            config_path: path.to_path_buf(),
+            command: server.command,
+            args: server.args,
+            env: server.env,
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -1455,5 +2112,207 @@ mod tests {
         let inside = home.join("sub");
         fs::create_dir_all(&inside).unwrap();
         assert!(canonical_subdir_of_home(inside.as_os_str(), &home).is_some());
+    }
+
+    #[test]
+    fn parse_toml_mcp_servers_handles_multiline_args_and_comments() {
+        let raw = r#"
+[mcp_servers.alpha]
+command = "node"
+args = [
+  "server.js", # entry point
+  '--flag',
+  # full-line comment inside array
+  "--port=8080",
+]
+"#;
+        let mut out = Vec::new();
+        parse_toml_mcp_servers_str(raw, Path::new("config.toml"), "codex", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "alpha");
+        assert_eq!(out[0].transport, "stdio");
+        assert_eq!(out[0].command.as_deref(), Some("node"));
+        assert_eq!(out[0].args, vec!["server.js", "--flag", "--port=8080"]);
+    }
+
+    #[test]
+    fn parse_toml_mcp_servers_handles_quoted_and_dotted_names() {
+        let raw = r#"
+[mcp_servers."my.server"]
+command = "svc-a"
+
+[mcp_servers."my.server".env]
+TOKEN = "abc"
+
+[mcp_servers.'my-server']
+command = "svc-b"
+
+[mcp_servers.'my-server'.env]
+MODE = 'prod'
+"#;
+        let mut out = Vec::new();
+        parse_toml_mcp_servers_str(raw, Path::new("config.toml"), "codex", &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "my.server");
+        assert_eq!(out[0].command.as_deref(), Some("svc-a"));
+        assert_eq!(out[0].env, vec![("TOKEN".into(), "abc".into())]);
+        assert_eq!(out[1].name, "my-server");
+        assert_eq!(out[1].command.as_deref(), Some("svc-b"));
+        assert_eq!(out[1].env, vec![("MODE".into(), "prod".into())]);
+    }
+
+    #[test]
+    fn parse_toml_mcp_servers_handles_out_of_order_env_subtables() {
+        let raw = r#"
+[mcp_servers.late.env]
+BEFORE = "1"
+
+[mcp_servers.other]
+command = "other-cmd"
+
+[mcp_servers.late]
+command = "late-cmd"
+
+[mcp_servers.late.oauth]
+client_id = "ignored"
+
+[mcp_servers.late.env]
+AFTER = "2"
+"#;
+        let mut out = Vec::new();
+        parse_toml_mcp_servers_str(raw, Path::new("config.toml"), "codex", &mut out);
+        assert_eq!(out.len(), 2);
+        let late = out.iter().find(|e| e.name == "late").unwrap();
+        assert_eq!(late.command.as_deref(), Some("late-cmd"));
+        assert_eq!(
+            late.env,
+            vec![("BEFORE".into(), "1".into()), ("AFTER".into(), "2".into())]
+        );
+        let other = out.iter().find(|e| e.name == "other").unwrap();
+        assert_eq!(other.command.as_deref(), Some("other-cmd"));
+        assert!(other.env.is_empty());
+    }
+
+    #[test]
+    fn parse_toml_mcp_servers_handles_inline_env_and_dotted_env() {
+        let raw = r#"
+[mcp_servers.inline]
+command = "bin"
+env = { A = "1", B = 'two', "C.D" = "3", }
+env.EXTRA = "4"
+"#;
+        let mut out = Vec::new();
+        parse_toml_mcp_servers_str(raw, Path::new("config.toml"), "codex", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].env,
+            vec![
+                ("A".into(), "1".into()),
+                ("B".into(), "two".into()),
+                ("C.D".into(), "3".into()),
+                ("EXTRA".into(), "4".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_toml_mcp_servers_skips_disabled_servers() {
+        let raw = r#"
+[mcp_servers.off]
+command = "disabled-cmd"
+enabled = false
+
+[mcp_servers.on]
+command = "enabled-cmd"
+enabled = true
+
+[mcp_servers.env_first.env]
+K = "V"
+
+[mcp_servers.env_first]
+command = "also-off"
+enabled = false
+"#;
+        let mut out = Vec::new();
+        parse_toml_mcp_servers_str(raw, Path::new("config.toml"), "codex", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "on");
+        assert_eq!(out[0].command.as_deref(), Some("enabled-cmd"));
+    }
+
+    #[test]
+    fn parse_toml_mcp_servers_handles_triple_quoted_strings_with_brackets_and_hashes() {
+        let raw = r#"
+[mcp_servers.triple]
+command = "runner"
+args = [
+"""
+[mcp_servers.fake]
+command = "evil"
+# not a comment
+""",
+'''
+[another.fake]
+# still literal \n
+''',
+"after", # real comment
+]
+
+[mcp_servers.triple.env]
+SCRIPT = """
+line1 # keep
+[not.a.table]
+"""
+"#;
+        let mut out = Vec::new();
+        parse_toml_mcp_servers_str(raw, Path::new("config.toml"), "codex", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "triple");
+        assert_eq!(out[0].command.as_deref(), Some("runner"));
+        assert_eq!(out[0].args.len(), 3);
+        assert_eq!(
+            out[0].args[0],
+            "[mcp_servers.fake]\ncommand = \"evil\"\n# not a comment\n"
+        );
+        assert_eq!(out[0].args[1], "[another.fake]\n# still literal \\n\n");
+        assert_eq!(out[0].args[2], "after");
+        assert_eq!(out[0].env.len(), 1);
+        assert_eq!(out[0].env[0].0, "SCRIPT");
+        assert_eq!(out[0].env[0].1, "line1 # keep\n[not.a.table]\n");
+    }
+
+    #[test]
+    fn strip_toml_comment_preserves_hashes_inside_quotes() {
+        assert_eq!(
+            strip_toml_comment(r#"cmd = "a#b" # real comment"#),
+            r#"cmd = "a#b""#
+        );
+        assert_eq!(
+            strip_toml_comment(r#"cmd = 'a#b' # real comment"#),
+            r#"cmd = 'a#b'"#
+        );
+        assert_eq!(
+            strip_toml_comment(r#"s = """a # b""" # trailing"#),
+            r#"s = """a # b""""#
+        );
+        assert_eq!(
+            strip_toml_comment(r#"s = '''a # b''' # trailing"#),
+            r#"s = '''a # b'''"#
+        );
+        let mut state = TomlQuote::None;
+        assert_eq!(
+            strip_toml_comment_with_state(r#"s = """start"#, &mut state),
+            r#"s = """start"#
+        );
+        assert_eq!(state, TomlQuote::MultilineBasic);
+        assert_eq!(
+            strip_toml_comment_with_state(r#"# inside multiline"#, &mut state),
+            r#"# inside multiline"#
+        );
+        assert_eq!(
+            strip_toml_comment_with_state(r#"end""" # after"#, &mut state),
+            r#"end""""#
+        );
+        assert_eq!(state, TomlQuote::None);
     }
 }

@@ -58,27 +58,28 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>> {
             );
         }
     }
-    let mut raw = Vec::new();
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
     file.take(MAX_KEY_BYTES + 1)
         .read_to_end(&mut raw)
         .with_context(|| format!("read MAC key {}", path.display()))?;
     if raw.len() as u64 > MAX_KEY_BYTES {
         bail!("MAC key {} exceeds {MAX_KEY_BYTES} bytes", path.display());
     }
-    let trimmed: Vec<u8> = raw
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    let key = if trimmed.len() == 64 && trimmed.iter().all(u8::is_ascii_hexdigit) {
-        let mut out = Vec::with_capacity(32);
+    let trimmed = zeroize::Zeroizing::new(
+        raw.iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<u8>>(),
+    );
+    let mut key = if trimmed.len() == 64 && trimmed.iter().all(u8::is_ascii_hexdigit) {
+        let mut out = zeroize::Zeroizing::new(Vec::with_capacity(32));
         for pair in trimmed.chunks(2) {
             let s = std::str::from_utf8(pair).context("MAC key hex")?;
             out.push(u8::from_str_radix(s, 16).context("MAC key hex")?);
         }
         out
     } else {
-        raw
+        std::mem::take(&mut raw)
     };
     if key.len() < 32 {
         bail!(
@@ -86,7 +87,7 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>> {
             key.len()
         );
     }
-    Ok(key)
+    Ok(std::mem::take(&mut *key))
 }
 
 /// HMAC-SHA256 (RFC 2104) over `ring`, which hashes keys longer than the 64-byte block first.

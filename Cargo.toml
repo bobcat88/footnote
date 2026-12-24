@@ -104,7 +104,7 @@ default = ["library", "memory", "code"]
 library = ["dep:footnote-library"]
 memory = ["dep:footnote-memory"]
 # Experimental database primitive only; no automatic migration or key management.
-encryption = ["memory", "footnote-memory/encryption", "dep:zeroize"]
+encryption = ["memory", "footnote-memory/encryption"]
 # Footnote Code (docs/CODE-GRAPH-DESIGN.md): the precise pass from compiler indexes (rust-analyzer SCIP). In the free build.
 code = ["dep:footnote-code"]
 # Opt-in timings and failure tracking (crates/core/src/metrics.rs). Off in normal builds: zero cost.
@@ -148,7 +148,7 @@ ignore.workspace = true
 grep-searcher.workspace = true
 grep-regex.workspace = true
 zstd.workspace = true
-zeroize = { workspace = true, optional = true }
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

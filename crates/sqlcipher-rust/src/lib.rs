@@ -229,14 +229,15 @@ unsafe extern "C" fn provider_fips_status(_ctx: *mut c_void) -> c_int {
 struct ProviderCache {
     enc: Option<(Zeroizing<[u8; AES256_KEY_SZ]>, Aes256Enc)>,
     dec: Option<(Zeroizing<[u8; AES256_KEY_SZ]>, Aes256Dec)>,
-    hmac: Option<(c_int, Zeroizing<Vec<u8>>, hmac::Key)>,
+    // `ring::hmac::Key` is intentionally not cached here: its internal `BlockContext`
+    // is not zeroized on drop, so keeping one in `ProviderCache` would retain derived
+    // HMAC key state for the lifetime of the provider context.
 }
 
 impl Drop for ProviderCache {
     fn drop(&mut self) {
         self.enc = None;
         self.dec = None;
-        self.hmac = None;
     }
 }
 
@@ -249,7 +250,6 @@ impl ProviderContext {
         Self(Mutex::new(ProviderCache {
             enc: None,
             dec: None,
-            hmac: None,
         }))
     }
 
@@ -327,7 +327,7 @@ unsafe extern "C" fn provider_random(
 }
 
 unsafe extern "C" fn provider_hmac(
-    ctx: *mut c_void,
+    _ctx: *mut c_void,
     algorithm: c_int,
     hmac_key: *const u8,
     key_sz: c_int,
@@ -372,25 +372,11 @@ unsafe extern "C" fn provider_hmac(
                 Some(slice2)
             };
 
-            // SAFETY: `ctx` is either null or a live `ProviderContext` pointer allocated by `ctx_init`.
-            let mut hmac_ctx = if let Some(provider_ctx) = unsafe { ProviderContext::from_raw(ctx) }
-            {
-                let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((cached_alg, cached_key, cached_hmac)) = &cache.hmac
-                    && *cached_alg == algorithm
-                    && cached_key.as_slice() == key_bytes
-                {
-                    hmac::Context::with_key(cached_hmac)
-                } else {
-                    let key = hmac::Key::new(alg, key_bytes);
-                    let hmac_ctx = hmac::Context::with_key(&key);
-                    cache.hmac = Some((algorithm, Zeroizing::new(key_bytes.to_vec()), key));
-                    hmac_ctx
-                }
-            } else {
-                let key = hmac::Key::new(alg, key_bytes);
-                hmac::Context::with_key(&key)
-            };
+            // Construct `ring::hmac::Key` per call instead of caching it in `ProviderCache`
+            // because `ring::hmac::Key`'s internal `BlockContext` does not zeroize on drop.
+            // Note: temporary HMAC key state inside `ring` itself is still not zeroized on drop.
+            let key = hmac::Key::new(alg, key_bytes);
+            let mut hmac_ctx = hmac::Context::with_key(&key);
             hmac_ctx.update(in1);
             if let Some(in2) = in2 {
                 hmac_ctx.update(in2);
