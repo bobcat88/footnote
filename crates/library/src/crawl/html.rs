@@ -917,6 +917,24 @@ fn is_fence_close(line: &str, fence_char: u8, fence_len: usize) -> bool {
         .all(|b| b == b' ' || b == b'\t')
 }
 
+/// The CommonMark fenced code block, if any, that the lines read so far have left open.
+#[derive(Default)]
+pub(crate) struct Fence(Option<(u8, usize)>);
+
+impl Fence {
+    /// Read the next line: whether it opens, closes or sits inside a fenced block.
+    pub(crate) fn covers(&mut self, line: &str) -> bool {
+        if let Some((ch, len)) = self.0 {
+            if is_fence_close(line, ch, len) {
+                self.0 = None;
+            }
+            return true;
+        }
+        self.0 = parse_fence_open(line);
+        self.0.is_some()
+    }
+}
+
 /// Strip HTML comments outside fenced code blocks in raw Markdown or `llms.txt`.
 pub(super) fn strip_markdown_comments(md: &str) -> (Cow<'_, str>, Vec<String>) {
     if !md.contains("<!--") {
@@ -924,22 +942,13 @@ pub(super) fn strip_markdown_comments(md: &str) -> (Cow<'_, str>, Vec<String>) {
     }
     let mut out = String::with_capacity(md.len());
     let mut hidden = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence = Fence::default();
     let mut in_comment = false;
     let mut comment_buf = String::new();
     for line in md.split_inclusive('\n') {
-        if !in_comment {
-            if let Some((fc, fl)) = fence {
-                if is_fence_close(line, fc, fl) {
-                    fence = None;
-                }
-                out.push_str(line);
-                continue;
-            } else if let Some((fc, fl)) = parse_fence_open(line) {
-                fence = Some((fc, fl));
-                out.push_str(line);
-                continue;
-            }
+        if !in_comment && fence.covers(line) {
+            out.push_str(line);
+            continue;
         }
 
         let mut rest = line;

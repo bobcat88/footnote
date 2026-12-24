@@ -190,6 +190,26 @@ fn entry_size_bytes(model_sha256: &str, content_key: &str, recipe: &str, blob: &
     (model_sha256.len() + content_key.len() + recipe.len() + blob.len() + 64) as u64
 }
 
+/// The vector of one `content_key, recipe, dim, vector, checksum` row when every column has its type and the entry
+/// passes all checks for this model, recipe and dimension.
+fn valid_blob<'r>(
+    row: &'r rusqlite::Row<'_>,
+    model_sha256: &str,
+    recipe: &str,
+    expected_dim: usize,
+) -> Option<&'r [u8]> {
+    let key = row.get_ref(0).ok()?.as_str().ok()?;
+    let row_recipe = row.get_ref(1).ok()?.as_str().ok()?;
+    let row_dim = row.get::<_, i64>(2).ok()?;
+    let blob = row.get_ref(3).ok()?.as_blob().ok()?;
+    let stored_checksum = row.get_ref(4).ok()?.as_blob().ok()?;
+    let valid = row_recipe == recipe
+        && row_dim == expected_dim as i64
+        && stored_checksum == entry_checksum(model_sha256, key, blob).as_slice()
+        && validate_vector_blob(blob, expected_dim).is_ok();
+    valid.then_some(blob)
+}
+
 fn is_corruption_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
@@ -446,34 +466,17 @@ impl EmbedCache {
             )?;
             let mut rows = stmt.query(params![model_sha256, keys_json])?;
             while let Some(row) = rows.next()? {
-                let (Ok(key), Ok(row_recipe), Ok(row_dim), Ok(blob), Ok(stored_checksum)) = (
-                    row.get_ref(0)
-                        .and_then(|value| value.as_str().map_err(Into::into)),
-                    row.get_ref(1)
-                        .and_then(|value| value.as_str().map_err(Into::into)),
-                    row.get::<_, i64>(2),
-                    row.get_ref(3)
-                        .and_then(|value| value.as_blob().map_err(Into::into)),
-                    row.get_ref(4)
-                        .and_then(|value| value.as_blob().map_err(Into::into)),
-                ) else {
-                    out.corrupt += 1;
-                    continue;
-                };
-                let checksum_ok = stored_checksum.len() == 8
-                    && stored_checksum == entry_checksum(model_sha256, key, blob).as_slice();
-                let valid = row_recipe == recipe
-                    && row_dim == expected_dim as i64
-                    && checksum_ok
-                    && validate_vector_blob(blob, expected_dim).is_ok();
-                if valid {
+                let key = row.get_ref(0).ok().and_then(|value| value.as_str().ok());
+                if let Some(blob) = valid_blob(row, model_sha256, recipe, expected_dim)
+                    && let Some(key) = key
+                {
                     if let Some(&idx) = order.get(key) {
                         touched.push(idx);
                     }
                     out.hits.insert(key.to_owned(), blob.to_vec());
                 } else {
                     out.corrupt += 1;
-                    corrupt_keys.push(key.to_owned());
+                    corrupt_keys.extend(key.map(str::to_owned));
                 }
             }
         }
@@ -486,17 +489,23 @@ impl EmbedCache {
             let maintenance = write_tx(&self.conn, |tx| {
                 let (mut seq, mut count, mut total_bytes) = read_meta(tx)?;
                 if !corrupt_keys.is_empty() {
-                    let mut find_bytes = tx.prepare_cached(
-                        "SELECT bytes FROM embed_cache WHERE model_sha256=?1 AND content_key=?2",
+                    let mut recheck = tx.prepare_cached(
+                        "SELECT content_key, recipe, dim, vector, checksum, bytes FROM embed_cache WHERE model_sha256=?1 AND content_key=?2",
                     )?;
                     let mut del = tx.prepare_cached(
                         "DELETE FROM embed_cache WHERE model_sha256=?1 AND content_key=?2",
                     )?;
                     for bad in &corrupt_keys {
-                        if let Some(old_bytes) = find_bytes
-                            .query_row(params![model_sha256, bad], |r| r.get::<_, i64>(0))
+                        // Another connection may have rewritten the row since the unlocked read (#890).
+                        let still_bad = recheck
+                            .query_row(params![model_sha256, bad], |r| {
+                                Ok(valid_blob(r, model_sha256, recipe, expected_dim)
+                                    .is_none()
+                                    .then(|| r.get::<_, i64>(5).unwrap_or(0)))
+                            })
                             .optional()?
-                        {
+                            .flatten();
+                        if let Some(old_bytes) = still_bad {
                             del.execute(params![model_sha256, bad])?;
                             count = count.saturating_sub(1);
                             total_bytes = total_bytes.saturating_sub(old_bytes.max(0) as u64);
