@@ -19,7 +19,8 @@ function Check([string] $what, [bool] $ok) {
 }
 function RunValue { (Get-ItemProperty $runKey -Name Footnote -ErrorAction SilentlyContinue).Footnote }
 function PathEntries { @(((Get-ItemProperty HKCU:\Environment -ErrorAction SilentlyContinue).Path -split ';') | Where-Object { $_ -eq $app }).Count }
-function Launchers { @(Get-Process footnote-launcher -ErrorAction SilentlyContinue) }
+# Only the installed launcher: the sibling below has the same process name.
+function Launchers { @(Get-Process footnote-launcher -ErrorAction SilentlyContinue | Where-Object Path -EQ (Join-Path $app 'footnote-launcher.exe')) }
 # Wait for this process only: Start-Process -Wait would also wait for the launcher the installer starts, which never exits.
 function RunAndWait([string] $exe, [string[]] $arguments) {
     $p = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
@@ -31,6 +32,27 @@ function WaitFor([scriptblock] $condition, [int] $seconds = 30) {
     while ((Get-Date) -lt $deadline) { if (& $condition) { return $true }; Start-Sleep -Milliseconds 500 }
     return [bool](& $condition)
 }
+function Uninstall {
+    # The uninstaller relaunches itself from a temporary copy, so wait for the files to go rather than for the first process.
+    $uninsCode = RunAndWait (Join-Path $app 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    Check "uninstaller exit code 0 (got $uninsCode)" ($uninsCode -eq 0)
+    Check 'program files removed' (WaitFor { -not (Test-Path (Join-Path $app 'footnote.exe')) -and -not (Test-Path (Join-Path $app 'unins000.exe')) } 60)
+    # The PATH entry goes last (post-uninstall step), after the files: wait for the temporary uninstaller (_iu*.tmp) to exit.
+    WaitFor { -not (Get-Process | Where-Object { $_.Path -like '*\_iu*.tmp' }) } 60 | Out-Null
+}
+
+# A footnote-launcher.exe from another folder, which upgrades and uninstall must leave running. It is a copy of ping.exe, since
+# a second real launcher would hand over to the first and exit. The folder name exercises the quoting.
+$siblingDir = Join-Path ([IO.Path]::GetTempPath()) "footnote sibling [1] o'k $PID"
+[IO.Directory]::CreateDirectory($siblingDir) | Out-Null
+$siblingExe = Join-Path $siblingDir 'footnote-launcher.exe'
+[IO.File]::Copy((Join-Path $env:SystemRoot 'System32\PING.EXE'), $siblingExe, $true)
+$start = [Diagnostics.ProcessStartInfo]::new($siblingExe, '-n 3600 127.0.0.1')
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.RedirectStandardOutput = $true
+$sibling = [Diagnostics.Process]::Start($start)
+$sibling.BeginOutputReadLine()
 
 Write-Host "== install $Setup"
 $log = Join-Path ([IO.Path]::GetTempPath()) 'footnote-setup.log'
@@ -92,22 +114,38 @@ foreach ($n in 1..2) {
 }
 $copies = @(Get-ChildItem $app -Filter '*.replaced-*' -File)
 Check "one footnote.exe rollback copy (got $(@($copies | Where-Object Name -like 'footnote.exe.replaced-*').Count))" (@($copies | Where-Object Name -like 'footnote.exe.replaced-*').Count -eq 1)
+Check 'sibling launcher survives the upgrades' (-not $sibling.HasExited)
+Check 'on PATH exactly once after the upgrades' ((PathEntries) -eq 1)
 Check "no other .replaced-* copy left ($(@($copies | Where-Object Name -notlike 'footnote.exe.replaced-*' | ForEach-Object Name) -join ', '))" (@($copies | Where-Object Name -notlike 'footnote.exe.replaced-*').Count -eq 0)
 
 if (-not $KeepInstalled) {
     Write-Host '== uninstall'
-    # The uninstaller relaunches itself from a temporary copy, so wait for the files to go rather than for the first process.
-    $uninsCode = RunAndWait (Join-Path $app 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-    Check "uninstaller exit code 0 (got $uninsCode)" ($uninsCode -eq 0)
-    Check 'program files removed' (WaitFor { -not (Test-Path (Join-Path $app 'footnote.exe')) -and -not (Test-Path (Join-Path $app 'unins000.exe')) } 60)
-    # The PATH entry goes last (post-uninstall step), after the files: wait for the temporary uninstaller (_iu*.tmp) to exit.
-    WaitFor { -not (Get-Process | Where-Object { $_.Path -like '*\_iu*.tmp' }) } 60 | Out-Null
+    Uninstall
     Check 'Start menu shortcut removed' (-not (Test-Path $startMenu))
     Check 'desktop shortcut removed' (-not (Test-Path $desktop))
     Check 'startup entry removed' (-not (RunValue))
     Check 'PATH entry removed' (WaitFor { (PathEntries) -eq 0 } 30)
     Check 'launcher stopped' (WaitFor { (Launchers).Count -eq 0 } 20)
+    Check 'sibling launcher survives the uninstall' (-not $sibling.HasExited)
+
+    Write-Host '== uninstall keeps a PATH entry the installer did not add'
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    $oldPath = $envKey.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+    try {
+        $envKey.SetValue('Path', ((@($oldPath, $app) | Where-Object { $_ }) -join ';'), 'ExpandString')
+        # Naming any task list leaves addtopath (and startup) unchecked.
+        $code = RunAndWait $Setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS="desktopicon"', "/LOG=`"$log`"")
+        Check "install without addtopath exit code 0 (got $code)" ($code -eq 0)
+        Uninstall
+        Check 'pre-existing PATH entry kept' ((PathEntries) -eq 1)
+    } finally {
+        if ($null -eq $oldPath) { $envKey.DeleteValue('Path', $false) } else { $envKey.SetValue('Path', $oldPath, 'ExpandString') }
+        $envKey.Close()
+    }
 }
+
+if (-not $sibling.HasExited) { $sibling.Kill(); $sibling.WaitForExit() }
+Remove-Item -LiteralPath $siblingDir -Recurse -Force -ErrorAction SilentlyContinue
 
 if ($failures.Count) {
     Write-Host "`n$($failures.Count) check(s) failed:"; $failures | ForEach-Object { Write-Host "  - $_" }
