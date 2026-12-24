@@ -5,6 +5,17 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.35.4 - 2026-12-24
+
+[Visual gains report](docs/releases/v0.35.4.html) (Wave 28, MR !702, 4 issues closed).
+
+### Security, Reliability & Hygiene
+
+- **Atomic typed relation writes and bounded hub expansion:** Wrapped `add_relation`, `retire_relation`, and `restore_relation` in savepoint-safe `BEGIN IMMEDIATE` transactions to prevent `UNIQUE` races; kept `#974` indexed `AND lifecycle = 'active'` filtering and bounded `load_endpoint` batches lazily to `max_expansions_per_seed` / `max_total_expansions` while leaving default recall untouched (#867, !702).
+- **`.facts` symlink rejection and 256 MiB code-sync preload budget:** Added `footnote_core::no_links` checks before opening `.facts` sidecars in both `Store::open_with` and `Store::open_once`, and enforced a `256 MiB` `PRELOAD_BYTE_BUDGET` in `Store::ensure_preloaded` with keyed SQLite point-lookup fallback on overflow (#931, !702).
+- **Key-buffer zeroization and hardened bundle signing:** Dropped the unzeroed cached `ring::hmac::Key` from `ProviderCache` (documenting `ring`'s `BlockContext` limit), wired already-locked `zeroize` into `footnote-core`, wrapped raw key buffers in `Zeroizing` across `audit::load_key`, `state::load_or_create_key_at`, and `bundle.rs`, and enforced `no_links` + bounded `open_regular_read` (`1,024 B`) on bundle signing keys (#832, !702).
+- **Complete TOML MCP parser for `audit-prefix`:** Replaced the line-by-line parser with a pure-Rust quote-aware scanner supporting multiline `args = [...]` with comments, double- and single-quoted/dotted server names, out-of-order `[mcp_servers.<name>.env]` subtables, inline `env = { ... }`, `enabled = false` skipping, and triple-quoted multiline strings (#885, !702).
+
 ## 0.35.3 - 2026-12-22
 
 [Visual gains report](docs/releases/v0.35.3.html) (Wave 27, MR !699, 4 issues closed).
