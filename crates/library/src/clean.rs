@@ -11,12 +11,20 @@ const MAX_LINK_NESTING: usize = 32;
 pub fn search_markdown(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
     let mut fence = crate::crawl::Fence::default();
+    let mut container = 0;
     let mut close_bracket = Vec::new();
     let mut bracket_stack = Vec::new();
     let mut close_paren = Vec::new();
     let mut paren_stacks = [Vec::new(), Vec::new()];
     for line in md.lines() {
-        if fence.covers(line) {
+        // A list item or a documentation tab indents its fences four spaces or more: read them from that column, or the
+        // code inside would lose its `[a](b)`.
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if !fence.is_open() {
+            let deep = indent > 3 || line[..indent].contains('\t');
+            container = if deep { indent } else { 0 };
+        }
+        if fence.covers(&line[indent.min(container)..]) {
             out.push_str(line);
         } else if !line.contains("](") {
             if line.contains(COPY_PATH) {
@@ -274,14 +282,14 @@ Use `push_back` then logo.\n\
             "```\n    ```\n[a](b)\n```",
             "~~~ info\n```\n[a](b)\n~~~",
             "   ```\n[a](b)\n   ```",
+            "1. Step\n\n    ```cpp\n    [&](int x)\n    ```",
+            "    ```\n        ```\n    [a](b)\n    ```",
+            "\t```\n\t[a](b)\n\t```",
         ] {
             let md = format!("{kept}\n[c](d)\n");
             assert_eq!(search_markdown(&md), format!("{kept}\nc\n"), "{md:?}");
         }
-        // Not fences: inline backticks, and markers indented more than three spaces.
-        for line in ["``` `x` ```", "    ```", "    ~~~"] {
-            let md = format!("{line}\n[c](d)\n");
-            assert_eq!(search_markdown(&md), format!("{line}\nc\n"), "{md:?}");
-        }
+        // Not a fence: inline backticks.
+        assert_eq!(search_markdown("``` `x` ```\n[c](d)\n"), "``` `x` ```\nc\n");
     }
 }

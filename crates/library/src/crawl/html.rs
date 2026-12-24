@@ -922,6 +922,10 @@ fn is_fence_close(line: &str, fence_char: u8, fence_len: usize) -> bool {
 pub(crate) struct Fence(Option<(u8, usize)>);
 
 impl Fence {
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Read the next line: whether it opens, closes or sits inside a fenced block.
     pub(crate) fn covers(&mut self, line: &str) -> bool {
         if let Some((ch, len)) = self.0 {
