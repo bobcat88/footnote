@@ -586,12 +586,12 @@ pub(crate) enum Action {
     },
     /// Report daily token counts and estimated API cost by agent and model.
     ///
-    /// Reads Claude Code and Codex session files on this computer. Counts only: no prompt or answer text is kept.
+    /// Reads Claude Code, Codex, DeepSeek Harness and Antigravity session files on this computer. Counts only: no prompt or answer text is kept.
     #[command(display_order = 93)]
     Usage {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u16).range(1..=365))]
         days: u16,
-        /// Price one Claude Code or Codex session file instead (tokens per category, list price, per model).
+        /// Price one Claude Code, Codex, DeepSeek Harness or Antigravity session file instead (tokens per category, list price, per model).
         #[arg(long)]
         file: Option<PathBuf>,
         /// Download the latest LiteLLM model price catalog before computing usage.

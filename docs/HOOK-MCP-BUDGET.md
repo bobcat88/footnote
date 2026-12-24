@@ -146,4 +146,4 @@ cargo test --locked --bin footnote replay_154k_session_measures_budget_and_zero_
 | Multi-event host Turn 2 regained allowance (est. tokens) | N/A | `271 B` (`68` est. tok; delivers deferred `PostToolUseFailure` fix) | Full allowance restored |
 | Hook ↔ MCP duplicate full deliveries | Repeated on every Claude Code / Antigravity / daemon MCP call | **`0`** (`already_shown` in MCP; MCP-fetched skipped in hooks) | **−100% repeats** |
 | Cache stability across identical sessions (`#242`) | Non-deterministic `joined_code` dir order | **Byte-identical** (`s1 == s2`, `p1_a == p1_b`, `p2_a == p2_b`, `multi-a == multi-b`) | Verified |
-| `tools/list` serialized schema size | `<= 5,000 B` | **`<= 5,000 B`** (unchanged; zero schema bloat) | Compliant |
+| `tools/list` serialized schema size | `<= 5,000 B` | **`<= 5,000 B`** (unchanged by this work; the cap is now `4,000 B`) | Compliant |

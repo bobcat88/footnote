@@ -135,7 +135,7 @@ For any other MCP host (Cursor, Windsurf, Zed, VS Code, Cline):
 
 ## What it does
 
-Stacking separate MCP servers adds their tool schemas to your agent's context on every turn. **Footnote** packs four local, toggleable (`footnote config`) modules into one Rust binary with an **8-tool, 3,979 B** MCP schema (cap 5,000 B, [`MCP-61`](BENCHMARKS.md)):
+Stacking separate MCP servers adds their tool schemas to your agent's context on every turn. **Footnote** packs four local, toggleable (`footnote config`) modules into one Rust binary with a default MCP tool list of **10 tools, 3,881 B** (cap 4,000 B, enforced by a test):
 
 | Module | What you get |
 |---|---|
@@ -200,7 +200,7 @@ Every result below comes from the verified scorecard in [`BENCHMARKS.md`](BENCHM
 
 1. **Verifiable over magical.** An agent that "remembers" is only trustworthy if it tells you *where* a fact came from and whether the source file changed since indexing.
 2. **Local-first, zero cloud, zero telemetry.** SQLite + Tantivy + local CPU embeddings inside the binary. Your documents are strictly **read-only** for agents; every MCP call is appended to a local HMAC-chained audit log.
-3. **Token sobriety.** Fixed prompt overhead is re-read on every turn. Footnote keeps its MCP `tools/list` under 5 KB, compacts noisy test/build/git output without hiding errors or edit anchors, and triggers session handoffs before huge contexts burn your budget.
+3. **Token sobriety.** Fixed prompt overhead is re-read on every turn. Footnote keeps its MCP `tools/list` under 4,000 bytes, compacts noisy test/build/git output without hiding errors or edit anchors, and triggers session handoffs before huge contexts burn your budget.
 4. **Measured before shipped.** Changes to retrieval, chunking, or compaction only land if they beat a decision rule written down *before* running the benchmark. Failed experiments stay in the log.
 
 ---
@@ -233,7 +233,7 @@ Footnote assumes retrieved text is **untrusted data** that may contain prompt in
 - **Desktop Launcher (`apps/launcher`, Tauri 2):** ships in the Windows installer with the engine ([installer/README.md](installer/README.md)) and builds from source ([apps/launcher/README.md](apps/launcher/README.md)).
 - **macOS prebuilt releases:** not in CI yet (build from source with Cargo).
 - **Managed Windows / App Control:** unsigned local `.exe` builds can be blocked by corporate policies; use the hardened Docker image ([DOCKER.md](DOCKER.md)), MCP server and memory hooks included, or Footnote inside WSL 2 for your Windows agents ([WSL.md](WSL.md)). In Docker and WSL, `footnote personal` (DPAPI) is not available.
-- **Encrypted memory store (`--features encryption`, Windows & Linux):** experimental pure-Rust SQLCipher v4 provider (`footnote-sqlcipher-rust`, zero OpenSSL/Perl/NASM build deps); agent transcripts on disk remain plain text.
+- **Encrypted memory store (`--features encryption`):** experimental pure-Rust SQLCipher v4 provider (`footnote-sqlcipher-rust`, zero OpenSSL/Perl/NASM build deps). `footnote personal` is Windows-only for now; Linux builds the SQLCipher crate only. Agent transcripts on disk remain plain text.
 - **French & English lexical analysis (`footnote_subword_v2`):** strips 13 French elision prefixes before English stemming, outperforming Snowball French dual-stemming on both pure French (`Alloprof FR`) and mixed EN/FR corpora while keeping code identifiers and English bit-exact.
 
 ---

@@ -16,8 +16,8 @@ footnote models recommend --language fr --commercial     # restrict to MIT / Apa
 
 | Licence | Hardware tier | Language | Recommended stack | Latency / footprint | Setup command |
 |---|---|---|---|---|---|
-| **Commercial OK** (`MIT`) | Standard CPU (`≥ 8 GiB` RAM, AVX2) | English, French, or Mixed | **`bekko-a8m` + `gte-small`** *(shipped default)* | `199.2 MB` disk · Search p95 `42 ms` · `137 MB` warm RAM | `footnote models install bekko-a8m gte-small && footnote models use bekko-a8m gte-small` |
-| **Commercial OK** (`MIT`) | Low-RAM / Managed Laptop (`< 8 GiB` RAM or no resident daemon) | English, French, or Mixed | Default pair with `memory.resident = false` (or **lexical-only** with `footnote_subword_v2`) | `~26 MB` unloaded daemon (`0 MB` model RAM if lexical-only, `3.79 ms` p50) | `footnote config set memory.resident false` |
+| **Commercial OK** (`MIT`) | Standard CPU (`≥ 8 GiB` RAM, AVX2) | English, French, or Mixed | **`bekko-a8m` + `gte-small`** *(shipped default)* | `199.2 MB` disk · Search p95 `42 ms` · about `280 MB` warm daemon (Windows, `INF-35`) | `footnote models install bekko-a8m gte-small && footnote models use bekko-a8m gte-small` |
+| **Commercial OK** (`MIT`) | Low-RAM / Managed Laptop (`< 8 GiB` RAM or no resident daemon) | English, French, or Mixed | Default pair with `memory.resident = false` (or **lexical-only** with `footnote_subword_v2`) | No resident daemon (`0 MB` model RAM if lexical-only, `3.79 ms` p50) | `footnote config set memory.resident false` |
 | **Non-commercial only** (`CC-BY-NC-4.0`) | Standard CPU (release build + optional GGUF runtime) | French or Mixed EN/FR | **`jina-v5-nano`** (`Q8_0` GGUF) | `232.9 MB` disk · Search p95 `69 ms` · **+0.103** FR / **+0.083** mix nDCG@10 | `footnote models install jina-v5-nano --yes && footnote models use jina-v5-nano` |
 | **Non-commercial only** (`CC-BY-NC-4.0`) | CPU or Discrete Vulkan GPU (bulk Library indexing) | French or Mixed EN/FR | `jina-v5-nano` + Vulkan GPU | `83.8–85.0 chunks/s` bulk index (`166 MiB` VRAM); queries stay on CPU | `footnote gpu enable` |
 | **Check model card** (GGUF header) | Standard CPU or Vulkan GPU (optional GGUF runtime) | Custom / BYO | Your own embedding `.gguf` (`footnote models import`) | Depends on imported model; auto-detects `jina-v5`, `e5`, `embeddinggemma`, and `qwen3` prefixes | `footnote models import <file.gguf>` |
@@ -63,7 +63,7 @@ Release builds (or builds with `--features llama`), with the optional GGUF runti
 
 ### Low-RAM / Managed Laptops (`memory.resident = false` or Lexical-Only)
 
-- Setting `memory.resident = false` stops keeping the daemon models in RAM between turns (~`26 MB` unloaded vs ~`137 MB` warm with default models, `INF-21`) and respects strict corporate `policy.json` locks (`{"options": {"memory.resident": {"value": false, "reason": "..."}}}`).
+- Setting `memory.resident = false` keeps no resident daemon. With the default models on Windows, that daemon holds about `280 MB` warm and `45 MB` after unloading (`INF-35`). An MCP server that recalls by meaning then loads its own copy (about `280 MB`). The setting respects strict corporate `policy.json` locks (`{"options": {"memory.resident": {"value": false, "reason": "..."}}}`).
 - Adjusting `memory.idle_seconds` (`60`–`86400`, default `1800`) unloads idle encoders sooner.
 - Without downloaded models, Tantivy lexical retrieval (`footnote_subword_v2` + BM25) still provides `3.79 ms` p50 recall (`0.750 any@5` on `MEM-31`) with zero model RAM.
 
@@ -119,7 +119,7 @@ footnote gpu enable                              # optional: discrete Vulkan GPU
 
 ```bash
 footnote config set memory.idle_seconds 300      # unload encoder after 5 min idle
-# OR disable resident RAM completely:
+# OR keep no resident daemon:
 footnote config set memory.resident false
 ```
 
