@@ -1,4 +1,4 @@
-//! `footnote usage`: tokens per day, agent and model, read from the agents' own session files on this computer (Claude Code
+//! `footnote usage`: tokens per day, agent and model, read from the agents' own session files on this computer (Claude Code, DeepSeek Harness, Antigravity
 //! and Codex). Only counts are kept: no prompt or answer text is copied. Files are read incrementally: the new bytes since the
 //! last run, with a guard that starts a file over when it was rewritten.
 use serde_json::Value;
