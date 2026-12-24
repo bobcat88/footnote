@@ -1,3 +1,4 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bot, Brain, ChevronLeft, ChevronRight, Coins, GitCommitHorizontal, Library as LibraryIcon, Maximize2, X } from "lucide-react";
 import { AGENTS, footnote, inApp, num, pollVisible, reportReady, switchTo } from "./data.js";
@@ -110,7 +111,6 @@ export default function Mini({ run = footnote, poll = pollVisible } = {}) {
   };
   const win = useCallback(async (what) => {
     if (!inApp) return what === "full" && switchTo("main");
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
     const w = getCurrentWindow();
     if (what === "close") w.close();
     else switchTo("main", null);

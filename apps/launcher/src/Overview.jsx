@@ -1,10 +1,9 @@
-import { Suspense, lazy, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Brain, Check, CircleAlert, Copy, FolderGit2, GitCommitHorizontal, GitFork, Plug, RefreshCw, Webhook, Wrench } from "lucide-react";
 import ActivityWeek from "./ActivityWeek.jsx";
 import { AGENTS, footnote, mb, num, openCodex, openSupport, shortDate, switchTo } from "./data.js";
 import { Switch, Tip, clip, toast } from "./ui.jsx";
-
-const ProjectCard = lazy(() => import("./ProjectCard.jsx"));
+import ProjectCard from "./ProjectCard.jsx";
 
 export function useUpdatedNote(status) {
   const version = status?.version;
@@ -57,9 +56,7 @@ export function Overview({ status, projects, activity, refresh, go }) {
           <p className="empty">No project yet. A project appears here when an agent starts a session in it.</p>
         ) : (
           <div className="mini-projects">
-            <Suspense fallback={<span className="skel" />}>
-              {recent.map((x) => <ProjectCard key={x.path} p={x} refresh={refresh} />)}
-            </Suspense>
+            {recent.map((x) => <ProjectCard key={x.path} p={x} refresh={refresh} />)}
           </div>
         )}
         <h2 className="section">Agents</h2>

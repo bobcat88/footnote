@@ -109,16 +109,16 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     [loadInbox, refresh],
   );
 
-  const toggleMemo = (id) => {
+  const toggleMemo = useCallback((id) => {
     setOpenMemos((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
-  const decideMemory = async (id, verb) => {
+  const decideMemory = useCallback(async (id, verb) => {
     const key = `mem:${id}`;
     setBusyKey(key);
     try {
@@ -130,7 +130,9 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     } finally {
       setBusyKey(null);
     }
-  };
+  }, [refreshAll]);
+  const approveMemory = useCallback((id) => decideMemory(id, "memory-restore"), [decideMemory]);
+  const rejectMemory = useCallback((id) => decideMemory(id, "forget"), [decideMemory]);
 
   const toggleDiff = (key) => {
     setOpenDiffs((prev) => {
@@ -378,21 +380,14 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                         key={m.id}
                         m={m}
                         open={isOpen}
-                        flip={() => toggleMemo(m.id)}
+                        flip={toggleMemo}
                         review
                         idPrefix="inbox-memo"
                         scope={String(m.scope || "global")}
                         date={m.observed_at || (m.ts ? shortDate(m.ts) : "")}
-                        actions={
-                          <Verdict
-                            what={`memory #${m.id}`}
-                            busy={busyKey === `mem:${m.id}`}
-                            approveTip="Approve: agents may use it"
-                            rejectTip="Reject: forget it"
-                            onApprove={() => decideMemory(m.id, "memory-restore")}
-                            onReject={() => decideMemory(m.id, "forget")}
-                          />
-                        }
+                        busy={busyKey === `mem:${m.id}`}
+                        onApprove={approveMemory}
+                        onRemove={rejectMemory}
                       />
                     );
                   })}

@@ -31,6 +31,8 @@ const READS: &[&[&str]] = &[
     &["docs", "auto"],
     &["options"],
     &["memory", "health", "--last"],
+    &["memory-review"],
+    &["config", "get", "launcher.update_check"],
 ];
 /// A whole exchange, handshake included. A daemon slower than this is as good as absent: the read is spawned instead.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(2_000);
@@ -76,6 +78,8 @@ static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// Separate backoff for slow full `projects` scans so a slow git walk does not pause fast reads (#764).
 static PROJECTS_SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// The same for `memory-review`, whose duplicate scan grows with the memory store.
+static REVIEW_SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// Number of currently running daemon reader threads (released only when each thread exits).
 static IN_FLIGHT_READS: AtomicUsize = AtomicUsize::new(0);
 
@@ -148,10 +152,10 @@ impl Drop for PipeCancelGuard<'_> {
 }
 
 fn skip_slot(args: &[String]) -> &'static AtomicU64 {
-    if args.len() == 1 && args[0] == "projects" {
-        &PROJECTS_SKIP_UNTIL_MS
-    } else {
-        &SKIP_UNTIL_MS
+    match args {
+        [one] if one == "projects" => &PROJECTS_SKIP_UNTIL_MS,
+        [one] if one == "memory-review" => &REVIEW_SKIP_UNTIL_MS,
+        _ => &SKIP_UNTIL_MS,
     }
 }
 
@@ -626,6 +630,9 @@ mod tests {
             s(&["projects", "add", "x"]),
             s(&["jobs", "cancel", "1"]),
             s(&["memory-list"]),
+            s(&["memory-review", "--limit", "200"]),
+            s(&["config", "get", "memory.enabled"]),
+            s(&["config", "set", "launcher.update_check", "false"]),
             s(&[]),
         ] {
             assert_eq!(read(&args), None, "{args:?}");

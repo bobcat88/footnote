@@ -34,5 +34,9 @@ Only one launcher runs at a time: starting it again opens the running one's wind
 
 ## Screenshots without the app
 
-`npx vite build && npx vite preview`, then open `/#/overview?mock=1&state=ok|empty|missing|loading`: invented sample data
-(`src/fixtures.js`) for the QLoop UI gates. Outside the app and without `mock=1`, the page shows "engine not found".
+`npm run build:mock && npx vite preview`, then open `/#/overview?mock=1&state=ok|empty|missing|loading`: invented sample
+data (`src/fixtures.js`) for the QLoop UI gates. `npx vite dev` serves it too. Outside the app and without `mock=1`, the
+page shows "engine not found".
+
+`npm run build`, which `tauri build` runs, leaves the sample data out, so `?mock=1` does nothing there. With
+`TAURI_ENV_PLATFORM` set it stays out even in `build:mock`.
