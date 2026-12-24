@@ -689,6 +689,44 @@ fn is_endpoint_safe_for_scope(ep: &EndpointMeta, allowed_project: Option<&str>) 
     }
 }
 
+fn with_immediate_tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    if c.is_autocommit() {
+        c.execute_batch("BEGIN IMMEDIATE")?;
+        match f(c) {
+            Ok(val) => {
+                if let Err(err) = c.execute_batch("COMMIT") {
+                    let _ = c.execute_batch("ROLLBACK");
+                    return Err(err.into());
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = c.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    } else {
+        c.execute_batch("SAVEPOINT relation_write")?;
+        match f(c) {
+            Ok(val) => {
+                if let Err(err) = c.execute_batch("RELEASE SAVEPOINT relation_write") {
+                    let _ = c.execute_batch(
+                        "ROLLBACK TO SAVEPOINT relation_write; RELEASE SAVEPOINT relation_write",
+                    );
+                    return Err(err.into());
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = c.execute_batch(
+                    "ROLLBACK TO SAVEPOINT relation_write; RELEASE SAVEPOINT relation_write",
+                );
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Insert a new active typed directed relation (`from_source_id -> to_source_id`).
 /// Lazily creates `memory_typed_relations` on first write and fails closed on
 /// invalid provenance, self-loops, missing/non-live/personal/handoff endpoints,
@@ -699,48 +737,50 @@ pub fn add_relation(c: &Connection, req: &NewRelation) -> Result<RelationRecord>
         &req.source_origin,
         req.evidence_note.as_deref(),
     )?;
-    let (from, _to) = validate_same_scope_live_pair(c, req.from_source_id, req.to_source_id)?;
-    ensure_relations_table(c)?;
+    with_immediate_tx(c, |c| {
+        let (from, _to) = validate_same_scope_live_pair(c, req.from_source_id, req.to_source_id)?;
+        ensure_relations_table(c)?;
 
-    let existing: Option<(i64, String)> = c
-        .query_row(
-            "SELECT id, lifecycle FROM memory_typed_relations WHERE from_source_id=?1 AND to_source_id=?2 AND relation=?3",
-            params![req.from_source_id, req.to_source_id, req.relation.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((id, lifecycle)) = existing {
-        bail!(
-            "relation {} -> {} ({}) already exists (id={id}, lifecycle={lifecycle})",
-            req.from_source_id,
-            req.to_source_id,
-            req.relation.as_str()
-        );
-    }
+        let existing: Option<(i64, String)> = c
+            .query_row(
+                "SELECT id, lifecycle FROM memory_typed_relations WHERE from_source_id=?1 AND to_source_id=?2 AND relation=?3",
+                params![req.from_source_id, req.to_source_id, req.relation.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, lifecycle)) = existing {
+            bail!(
+                "relation {} -> {} ({}) already exists (id={id}, lifecycle={lifecycle})",
+                req.from_source_id,
+                req.to_source_id,
+                req.relation.as_str()
+            );
+        }
 
-    c.execute(
-        "INSERT INTO memory_typed_relations(from_source_id, to_source_id, relation, lifecycle, observed_at, source_origin, evidence_note)
-         VALUES(?1, ?2, ?3, 'active', ?4, ?5, ?6)",
-        params![
-            req.from_source_id,
-            req.to_source_id,
-            req.relation.as_str(),
+        c.execute(
+            "INSERT INTO memory_typed_relations(from_source_id, to_source_id, relation, lifecycle, observed_at, source_origin, evidence_note)
+             VALUES(?1, ?2, ?3, 'active', ?4, ?5, ?6)",
+            params![
+                req.from_source_id,
+                req.to_source_id,
+                req.relation.as_str(),
+                observed_at,
+                source_origin,
+                evidence_note,
+            ],
+        )?;
+        let id = c.last_insert_rowid();
+        Ok(RelationRecord {
+            id,
+            from_source_id: req.from_source_id,
+            to_source_id: req.to_source_id,
+            relation: req.relation,
+            lifecycle: RelationLifecycle::Active,
             observed_at,
             source_origin,
             evidence_note,
-        ],
-    )?;
-    let id = c.last_insert_rowid();
-    Ok(RelationRecord {
-        id,
-        from_source_id: req.from_source_id,
-        to_source_id: req.to_source_id,
-        relation: req.relation,
-        lifecycle: RelationLifecycle::Active,
-        observed_at,
-        source_origin,
-        evidence_note,
-        scope: from.scope,
+            scope: from.scope,
+        })
     })
 }
 
@@ -793,61 +833,65 @@ fn read_raw_relation_by_id(c: &Connection, relation_id: i64) -> Result<RawRelati
 
 /// Retire a typed relation edge by id without deleting its provenance record.
 pub fn retire_relation(c: &Connection, relation_id: i64) -> Result<RelationRecord> {
-    let raw = read_raw_relation_by_id(c, relation_id)?;
-    let flags = relation_table_flags(c)?;
-    let eps = load_endpoints_meta(
-        c,
-        &[raw.from_source_id, raw.to_source_id],
-        flags.tags,
-        flags.handoff_ctx,
-    )?;
-    let scope = match (eps.get(&raw.from_source_id), eps.get(&raw.to_source_id)) {
-        (Some(f), Some(t))
-            if f.scope == t.scope && !f.scope.is_empty() && f.scope != "personal" =>
-        {
-            f.scope.clone()
-        }
-        _ => bail!(
-            "cannot retire cross-scope, personal, or missing-endpoint relation {}",
-            raw.id
-        ),
-    };
-    c.execute(
-        "UPDATE memory_typed_relations SET lifecycle='retired' WHERE id=?1",
-        [raw.id],
-    )?;
-    Ok(RelationRecord {
-        id: raw.id,
-        from_source_id: raw.from_source_id,
-        to_source_id: raw.to_source_id,
-        relation: raw.relation,
-        lifecycle: RelationLifecycle::Retired,
-        observed_at: raw.observed_at,
-        source_origin: raw.source_origin,
-        evidence_note: raw.evidence_note,
-        scope,
+    with_immediate_tx(c, |c| {
+        let raw = read_raw_relation_by_id(c, relation_id)?;
+        let flags = relation_table_flags(c)?;
+        let eps = load_endpoints_meta(
+            c,
+            &[raw.from_source_id, raw.to_source_id],
+            flags.tags,
+            flags.handoff_ctx,
+        )?;
+        let scope = match (eps.get(&raw.from_source_id), eps.get(&raw.to_source_id)) {
+            (Some(f), Some(t))
+                if f.scope == t.scope && !f.scope.is_empty() && f.scope != "personal" =>
+            {
+                f.scope.clone()
+            }
+            _ => bail!(
+                "cannot retire cross-scope, personal, or missing-endpoint relation {}",
+                raw.id
+            ),
+        };
+        c.execute(
+            "UPDATE memory_typed_relations SET lifecycle='retired' WHERE id=?1",
+            [raw.id],
+        )?;
+        Ok(RelationRecord {
+            id: raw.id,
+            from_source_id: raw.from_source_id,
+            to_source_id: raw.to_source_id,
+            relation: raw.relation,
+            lifecycle: RelationLifecycle::Retired,
+            observed_at: raw.observed_at,
+            source_origin: raw.source_origin,
+            evidence_note: raw.evidence_note,
+            scope,
+        })
     })
 }
 
 /// Restore a retired typed relation back to `active` after re-validating both
 /// endpoints are still live, public, non-handoff, non-global-session, and same-scope.
 pub fn restore_relation(c: &Connection, relation_id: i64) -> Result<RelationRecord> {
-    let raw = read_raw_relation_by_id(c, relation_id)?;
-    let (from, _to) = validate_same_scope_live_pair(c, raw.from_source_id, raw.to_source_id)?;
-    c.execute(
-        "UPDATE memory_typed_relations SET lifecycle='active' WHERE id=?1",
-        [raw.id],
-    )?;
-    Ok(RelationRecord {
-        id: raw.id,
-        from_source_id: raw.from_source_id,
-        to_source_id: raw.to_source_id,
-        relation: raw.relation,
-        lifecycle: RelationLifecycle::Active,
-        observed_at: raw.observed_at,
-        source_origin: raw.source_origin,
-        evidence_note: raw.evidence_note,
-        scope: from.scope,
+    with_immediate_tx(c, |c| {
+        let raw = read_raw_relation_by_id(c, relation_id)?;
+        let (from, _to) = validate_same_scope_live_pair(c, raw.from_source_id, raw.to_source_id)?;
+        c.execute(
+            "UPDATE memory_typed_relations SET lifecycle='active' WHERE id=?1",
+            [raw.id],
+        )?;
+        Ok(RelationRecord {
+            id: raw.id,
+            from_source_id: raw.from_source_id,
+            to_source_id: raw.to_source_id,
+            relation: raw.relation,
+            lifecycle: RelationLifecycle::Active,
+            observed_at: raw.observed_at,
+            source_origin: raw.source_origin,
+            evidence_note: raw.evidence_note,
+            scope: from.scope,
+        })
     })
 }
 
@@ -1090,13 +1134,11 @@ pub fn expand_recall_with_relations(
     }
 
     let mut edges_by_via: HashMap<i64, Vec<RawActiveEdge>> = HashMap::new();
-    let mut missing_target_ids: Vec<i64> = Vec::new();
     let mut skipped_edges = 0usize;
 
     let read_active = |stmt: &mut rusqlite::CachedStatement<'_>,
                        param: &dyn rusqlite::ToSql,
                        edges_by_via: &mut HashMap<i64, Vec<RawActiveEdge>>,
-                       missing_target_ids: &mut Vec<i64>,
                        skipped_edges: &mut usize|
      -> Result<()> {
         let mut rows = stmt.query([param])?;
@@ -1117,9 +1159,6 @@ pub fn expand_recall_with_relations(
                 *skipped_edges += 1;
                 continue;
             }
-            if !endpoint_cache.contains_key(&from_id) {
-                missing_target_ids.push(from_id);
-            }
             edges_by_via.entry(to_id).or_default().push(RawActiveEdge {
                 edge_id,
                 from_id,
@@ -1138,7 +1177,6 @@ pub fn expand_recall_with_relations(
             &mut active_stmt,
             single_seed,
             &mut edges_by_via,
-            &mut missing_target_ids,
             &mut skipped_edges,
         )?;
         let mut count_stmt = c.prepare_cached(non_active_edges_count_sql(true))?;
@@ -1150,7 +1188,6 @@ pub fn expand_recall_with_relations(
             &mut active_stmt,
             &seeds_json,
             &mut edges_by_via,
-            &mut missing_target_ids,
             &mut skipped_edges,
         )?;
         let mut count_stmt = c.prepare_cached(non_active_edges_count_sql(false))?;
@@ -1158,11 +1195,45 @@ pub fn expand_recall_with_relations(
     };
     skipped_edges += usize::try_from(non_active_skipped).unwrap_or(0);
 
-    if !missing_target_ids.is_empty() {
-        missing_target_ids.sort_unstable();
-        missing_target_ids.dedup();
+    // Deterministic ordering per seed before loading endpoints so hub nodes
+    // only batch-load metadata up to the expansion caps (#867).
+    let mut initial_target_ids: Vec<i64> = Vec::new();
+    let mut initial_budget = config.max_total_expansions;
+    for via_source_id in &safe_seed_ids {
+        let Some(raw_edges) = edges_by_via.get_mut(via_source_id) else {
+            continue;
+        };
+        raw_edges.sort_by(|a, b| {
+            a.relation
+                .priority()
+                .cmp(&b.relation.priority())
+                .then_with(|| b.observed_at.cmp(&a.observed_at))
+                .then_with(|| b.edge_id.cmp(&a.edge_id))
+        });
+        if initial_budget == 0 {
+            continue;
+        }
+        let seed_cap = config.max_expansions_per_seed.min(initial_budget);
+        let mut queued = 0usize;
+        for edge in raw_edges.iter() {
+            if queued >= seed_cap {
+                break;
+            }
+            if !endpoint_cache.contains_key(&edge.from_id)
+                && !baseline_source_set.contains(&edge.from_id)
+            {
+                initial_target_ids.push(edge.from_id);
+                queued += 1;
+            }
+        }
+        initial_budget = initial_budget.saturating_sub(queued);
+    }
+
+    if !initial_target_ids.is_empty() {
+        initial_target_ids.sort_unstable();
+        initial_target_ids.dedup();
         let loaded_targets =
-            load_endpoints_meta_read(c, &missing_target_ids, flags.tags, flags.handoff_ctx)?;
+            load_endpoints_meta_read(c, &initial_target_ids, flags.tags, flags.handoff_ctx)?;
         endpoint_cache.extend(loaded_targets);
     }
 
@@ -1173,30 +1244,59 @@ pub fn expand_recall_with_relations(
     let mut total_added = 0usize;
 
     for via_source_id in safe_seed_ids {
-        let Some(mut raw_edges) = edges_by_via.remove(&via_source_id) else {
+        let Some(raw_edges) = edges_by_via.remove(&via_source_id) else {
             continue;
         };
-        let Some(via_ep) = endpoint_cache.get(&via_source_id) else {
+        if total_added >= config.max_total_expansions {
+            skipped_edges += raw_edges.len();
+            continue;
+        }
+        let Some(via_scope) = endpoint_cache
+            .get(&via_source_id)
+            .map(|ep| ep.scope.clone())
+        else {
             continue;
         };
-
-        // Deterministic ordering: replaces -> exception -> rationale, newest observed_at, highest id.
-        raw_edges.sort_by(|a, b| {
-            a.relation
-                .priority()
-                .cmp(&b.relation.priority())
-                .then_with(|| b.observed_at.cmp(&a.observed_at))
-                .then_with(|| b.edge_id.cmp(&a.edge_id))
-        });
 
         let mut added_for_seed = 0usize;
-        for edge in raw_edges {
+        let total_edges = raw_edges.len();
+        for (idx, edge) in raw_edges.iter().enumerate() {
+            if added_for_seed >= config.max_expansions_per_seed
+                || total_added >= config.max_total_expansions
+            {
+                skipped_edges += total_edges - idx;
+                break;
+            }
+
+            // If an earlier candidate in the top batch was skipped, lazily fetch
+            // only enough uncached endpoints to fill the remaining cap (#867).
+            if !endpoint_cache.contains_key(&edge.from_id) {
+                let needed = (config.max_expansions_per_seed - added_for_seed)
+                    .min(config.max_total_expansions - total_added);
+                let mut refill_ids: Vec<i64> = Vec::with_capacity(needed);
+                for cand in &raw_edges[idx..] {
+                    if refill_ids.len() >= needed {
+                        break;
+                    }
+                    if !endpoint_cache.contains_key(&cand.from_id)
+                        && !refill_ids.contains(&cand.from_id)
+                    {
+                        refill_ids.push(cand.from_id);
+                    }
+                }
+                if !refill_ids.is_empty() {
+                    let loaded =
+                        load_endpoints_meta_read(c, &refill_ids, flags.tags, flags.handoff_ctx)?;
+                    endpoint_cache.extend(loaded);
+                }
+            }
+
             let Some(target_ep) = endpoint_cache.get(&edge.from_id) else {
                 skipped_edges += 1;
                 continue;
             };
             // Fail-closed: enforce live/public/non-handoff/same-scope on raw DB rows too.
-            if !is_endpoint_safe_for_scope(target_ep, project) || target_ep.scope != via_ep.scope {
+            if !is_endpoint_safe_for_scope(target_ep, project) || target_ep.scope != via_scope {
                 skipped_edges += 1;
                 continue;
             }
@@ -1225,19 +1325,12 @@ pub fn expand_recall_with_relations(
                     relation: edge.relation,
                     via_source_id,
                     target_source_id: edge.from_id,
-                    observed_at: edge.observed_at,
-                    source_origin: edge.source_origin,
-                    evidence_note: edge.evidence_note,
+                    observed_at: edge.observed_at.clone(),
+                    source_origin: edge.source_origin.clone(),
+                    evidence_note: edge.evidence_note.clone(),
                     newly_added: false,
                     reason,
                 });
-                continue;
-            }
-
-            if added_for_seed >= config.max_expansions_per_seed
-                || total_added >= config.max_total_expansions
-            {
-                skipped_edges += 1;
                 continue;
             }
 
@@ -1248,9 +1341,9 @@ pub fn expand_recall_with_relations(
                 relation: edge.relation,
                 via_source_id,
                 target_source_id: edge.from_id,
-                observed_at: edge.observed_at,
-                source_origin: edge.source_origin,
-                evidence_note: edge.evidence_note,
+                observed_at: edge.observed_at.clone(),
+                source_origin: edge.source_origin.clone(),
+                evidence_note: edge.evidence_note.clone(),
                 newly_added: true,
                 reason,
             });

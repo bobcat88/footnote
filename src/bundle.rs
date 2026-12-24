@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8] = b"FNBUNDLE1\n";
 const SIG_DOMAIN: &[u8] = b"footnote-bundle-v1\0";
 const MAX_MANIFEST: usize = 64 * 1024;
+/// Largest signing key file read (a hex-encoded Ed25519 PKCS#8 key is under 200 bytes).
+const MAX_SIGNING_KEY_BYTES: u64 = 1024;
 /// Largest bundle a URL install will download (shortcut: one fixed cap; raise it when a real bundle needs it).
 const MAX_DOWNLOAD: u64 = 1 << 30;
 /// Footnote's release verification keys (hex, ed25519), current first; add the next key here before it signs anything.
@@ -121,8 +123,9 @@ fn models_differ(manifest: &str, machine: &[String]) -> bool {
 pub fn keygen(file: &Path) -> Result<Value> {
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
         .map_err(|_| anyhow::anyhow!("no randomness"))?;
+    let encoded = zeroize::Zeroizing::new(hex_lower(pkcs8.as_ref()));
     let mut f = footnote_core::state::create_private_file_new(file)?;
-    if let Err(err) = f.write_all(hex_lower(pkcs8.as_ref()).as_bytes()) {
+    if let Err(err) = f.write_all(encoded.as_bytes()) {
         drop(f);
         let _ = std::fs::remove_file(file);
         return Err(err.into());
@@ -132,6 +135,24 @@ pub fn keygen(file: &Path) -> Result<Value> {
         json!({"private_key_file": file, "public_key": hex_lower(pair.public_key().as_ref()), "key_id": key_id(pair.public_key().as_ref()),
         "note": "keep the private key file out of any repository"}),
     )
+}
+
+/// Load a signing key from `key`, refusing symlinks/reparse points and oversized files.
+fn load_signing_key(key: &Path) -> Result<Ed25519KeyPair> {
+    footnote_core::no_links(key)?;
+    let file = footnote_core::state::open_regular_read(key)?;
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    file.take(MAX_SIGNING_KEY_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("read signing key {}", key.display()))?;
+    ensure!(
+        raw.len() as u64 <= MAX_SIGNING_KEY_BYTES,
+        "signing key {} exceeds {MAX_SIGNING_KEY_BYTES} bytes",
+        key.display()
+    );
+    let pkcs8 = zeroize::Zeroizing::new(unhex(&raw)?);
+    Ed25519KeyPair::from_pkcs8(&pkcs8)
+        .map_err(|_| anyhow::anyhow!("{} is not a signing key from `docs keygen`", key.display()))
 }
 
 /// Record a library version's source licence beside its cache entry; `bundle` refuses without it.
@@ -179,10 +200,7 @@ pub fn bundle(
         "{site} {version} is under {:?}, which does not allow redistribution: no bundle",
         lic.name
     );
-    let pair =
-        Ed25519KeyPair::from_pkcs8(&unhex(&std::fs::read_to_string(key)?)?).map_err(|_| {
-            anyhow::anyhow!("{} is not a signing key from `docs keygen`", key.display())
-        })?;
+    let pair = load_signing_key(key)?;
     let out = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(format!("{site}-{version}.fnbundle")));
@@ -1154,6 +1172,88 @@ mod tests {
             std::fs::read(&existing_out).unwrap(),
             b"keep-existing-bundle"
         );
+
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".bundle-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn bundle_rejects_symlink_or_junction_and_oversized_signing_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let db = docs::cache_db_path(&state, "key-guard", "1.0.0");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let c = crate::app::open(&db, true).unwrap();
+            docs::checkpoint_to_single_file(&c).unwrap();
+        }
+        let lic = Licence {
+            name: "MIT".into(),
+            redistributable: true,
+            url: "https://example.com".into(),
+        };
+        std::fs::write(
+            docs::licence_sidecar(&db),
+            serde_json::to_vec(&lic).unwrap(),
+        )
+        .unwrap();
+
+        let real_dir = tmp.path().join("real-keys");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_key = real_dir.join("signing.key");
+        let _ = keygen(&real_key).unwrap();
+        let link_dir = tmp.path().join("link-keys");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&real_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+        let out_link = tmp.path().join("from-link.fnbundle");
+        assert!(
+            bundle(
+                &state,
+                "key-guard",
+                Some("1.0.0"),
+                &link_dir.join("signing.key"),
+                Some(&out_link),
+            )
+            .is_err(),
+            "signing key behind symlink/junction must be rejected"
+        );
+        assert!(!out_link.exists());
+
+        #[cfg(unix)]
+        {
+            let sym_key = tmp.path().join("sym.key");
+            std::os::unix::fs::symlink(&real_key, &sym_key).unwrap();
+            let out_sym = tmp.path().join("from-sym.fnbundle");
+            assert!(
+                bundle(&state, "key-guard", Some("1.0.0"), &sym_key, Some(&out_sym)).is_err(),
+                "symlinked signing key file must be rejected"
+            );
+            assert!(!out_sym.exists());
+        }
+
+        let big_key = tmp.path().join("oversized.key");
+        std::fs::write(&big_key, vec![b'a'; (MAX_SIGNING_KEY_BYTES + 1) as usize]).unwrap();
+        let out_big = tmp.path().join("from-big.fnbundle");
+        let err = bundle(&state, "key-guard", Some("1.0.0"), &big_key, Some(&out_big))
+            .expect_err("oversized signing key must be rejected")
+            .to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(!out_big.exists());
 
         let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()

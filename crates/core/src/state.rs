@@ -1047,8 +1047,12 @@ fn write_private_lazy<'a>(
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("state");
-    let bytes = make_bytes()?;
-    let temp = write_unique_temp(parent, &format!(".{name}.tmp"), &bytes, true)?;
+    let mut bytes = make_bytes()?;
+    let temp_res = write_unique_temp(parent, &format!(".{name}.tmp"), &bytes, true);
+    if let std::borrow::Cow::Owned(ref mut owned) = bytes {
+        zeroize::Zeroize::zeroize(owned);
+    }
+    let temp = temp_res?;
     let linked = std::fs::hard_link(&temp, path);
     let _ = std::fs::remove_file(&temp);
     match linked {
@@ -1064,7 +1068,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<bool> {
 }
 
 pub fn random_hex(bytes: usize) -> Result<String> {
-    let mut buf = vec![0_u8; bytes];
+    let mut buf = zeroize::Zeroizing::new(vec![0_u8; bytes]);
     getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("OS entropy unavailable: {e}"))?;
     Ok(crate::hex_lower(&buf))
 }
@@ -1076,15 +1080,18 @@ pub fn load_or_create_key() -> Result<PathBuf> {
 
 fn load_or_create_key_at(path: &Path) -> Result<PathBuf> {
     write_private_lazy(path, || {
-        Ok(std::borrow::Cow::Owned(random_hex(32)?.into_bytes()))
+        let mut hex = zeroize::Zeroizing::new(random_hex(32)?);
+        Ok(std::borrow::Cow::Owned(
+            std::mem::take(&mut *hex).into_bytes(),
+        ))
     })?;
-    crate::audit::load_key(path).with_context(|| {
+    let _key = zeroize::Zeroizing::new(crate::audit::load_key(path).with_context(|| {
         // Never overwrite: replacing a key silently invalidates the whole audit chain.
         format!(
             "MAC key {} is malformed; restore it from backup (or delete it together with the audit log to start over)",
             path.display()
         )
-    })?;
+    })?);
     Ok(path.to_path_buf())
 }
 
