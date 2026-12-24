@@ -9,11 +9,18 @@ use super::{
     lock::{acquire_dir_lock, lock_path_of, try_acquire_dir_lock},
 };
 
+/// `<db><suffix>`, the database name kept as it is: a lossy copy of a name that is not Unicode names other files.
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut path = db.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 /// Remove the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
 /// its lock: an index another process holds (a crawl building or moving it) is kept, and so is one whose `<db>.part` is
 /// back once the lock is held. The lock file goes only while this process holds it. Returns whether anything was removed.
 pub fn remove_orphan(part_db: &Path) -> Result<bool> {
-    let dir = PathBuf::from(format!("{}.tantivy", part_db.display()));
+    let dir = sidecar(part_db, ".tantivy");
     let lock_path = lock_path_of(&dir);
     footnote_core::no_links(&dir)?;
     footnote_core::no_links(&lock_path)?;
@@ -51,10 +58,7 @@ pub(super) fn swap_in_with(
     to: &Path,
     remove: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    let (src, dst) = (
-        PathBuf::from(format!("{}.tantivy", from.display())),
-        PathBuf::from(format!("{}.tantivy", to.display())),
-    );
+    let (src, dst) = (sidecar(from, ".tantivy"), sidecar(to, ".tantivy"));
     footnote_core::no_links(&src)?;
     footnote_core::no_links(&dst)?;
     let _dst_lock = acquire_dir_lock(&dst, i64::MAX, None)?;
@@ -68,13 +72,10 @@ pub(super) fn swap_in_with(
     }
     footnote_core::state::rename_retrying(from, to, std::time::Duration::from_millis(250))
         .with_context(|| format!("move {} to {}", from.display(), to.display()))?;
-    for sidecar in [
-        format!("{}-wal", to.display()),
-        format!("{}-shm", to.display()),
-        format!("{}-wal", from.display()),
-        format!("{}-shm", from.display()),
-    ] {
-        let _ = fs::remove_file(sidecar);
+    for db in [to, from] {
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(sidecar(db, suffix));
+        }
     }
     if fs::symlink_metadata(&dst).is_err() {
         if src.is_dir() {
@@ -114,14 +115,13 @@ pub fn sweep_orphans(dir: &Path, min_age: std::time::Duration, dry_run: bool) ->
     let (mut count, mut bytes) = (0, 0);
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
-        let Some(part_db) = path
-            .to_str()
-            .and_then(|p| p.strip_suffix(".tantivy"))
-            .filter(|p| p.ends_with(".part"))
-            .map(PathBuf::from)
-        else {
+        // `<db>.part.tantivy`: each extension comes off without converting the name.
+        let part_db = path.with_extension("");
+        if path.extension().is_none_or(|e| e != "tantivy")
+            || part_db.extension().is_none_or(|e| e != "part")
+        {
             continue;
-        };
+        }
         let old_enough = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -153,7 +153,7 @@ pub(super) fn invalidate_with(
     db_path: &Path,
     remove: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    let dir = PathBuf::from(format!("{}.tantivy", db_path.display()));
+    let dir = sidecar(db_path, ".tantivy");
     let lock_path = lock_path_of(&dir);
     footnote_core::no_links(&dir)?;
     footnote_core::no_links(&lock_path)?;

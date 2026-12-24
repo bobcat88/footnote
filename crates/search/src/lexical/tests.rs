@@ -2082,3 +2082,63 @@ fn swap_in_retries_a_held_destination() {
     release.join().unwrap();
     assert_eq!(fs::read(to).unwrap(), b"new");
 }
+
+/// #910: sidecar paths of a name that is not valid UTF-16 are built and stripped unchanged. A lossy copy of such a name
+/// is the name with U+FFFD, which here is another database whose files must stay.
+#[cfg(windows)]
+#[test]
+fn sidecars_of_an_unpaired_surrogate_name_are_handled_without_lossy_conversion() {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    let t = tempfile::tempdir().unwrap();
+    let wide = |suffix: &str| {
+        let mut units = vec![u16::from(b'a'), 0xD800];
+        units.extend(suffix.encode_utf16());
+        t.path().join(OsString::from_wide(&units))
+    };
+    let lossy = |suffix: &str| t.path().join(format!("a\u{FFFD}{suffix}"));
+    let folder = |d: PathBuf| {
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("data"), vec![0u8; 100]).unwrap();
+        d
+    };
+    let zero = std::time::Duration::ZERO;
+
+    // The database exists: its sidecar stays.
+    fs::write(wide(".db.part"), b"db").unwrap();
+    let orphan = folder(wide(".db.part.tantivy"));
+    assert_eq!(sweep_orphans(t.path(), zero, false), (0, 0));
+    assert!(!remove_orphan(&wide(".db.part")).unwrap());
+    assert!(orphan.exists());
+
+    // The database is gone: its sidecar goes, and the U+FFFD name's stays.
+    fs::remove_file(wide(".db.part")).unwrap();
+    fs::write(lossy(".db.part"), b"other").unwrap();
+    let other = folder(lossy(".db.part.tantivy"));
+    assert_eq!(sweep_orphans(t.path(), zero, false), (1, 100));
+    assert!(!orphan.exists() && other.exists());
+    let orphan = folder(wide(".db.part.tantivy"));
+    assert!(remove_orphan(&wide(".db.part")).unwrap());
+    assert!(!orphan.exists() && other.exists());
+
+    // A swap removes its own -wal/-shm and moves its own index, never the U+FFFD name's.
+    for name in [".db", ".db.part"] {
+        fs::write(wide(name), name).unwrap();
+        for side in ["-wal", "-shm"] {
+            fs::write(wide(&format!("{name}{side}")), b"stale").unwrap();
+            fs::write(lossy(&format!("{name}{side}")), b"keep").unwrap();
+        }
+    }
+    let new_index = folder(wide(".db.part.tantivy"));
+    swap_in(&wide(".db.part"), &wide(".db")).unwrap();
+    assert!(wide(".db.tantivy").is_dir() && !new_index.exists());
+    for name in [".db", ".db.part"] {
+        for side in ["-wal", "-shm"] {
+            assert!(!wide(&format!("{name}{side}")).exists(), "{name}{side}");
+            assert!(lossy(&format!("{name}{side}")).exists(), "{name}{side}");
+        }
+    }
+
+    // Invalidation drops the database's own index.
+    invalidate(&wide(".db")).unwrap();
+    assert!(!wide(".db.tantivy").exists() && other.exists());
+}
