@@ -5,6 +5,14 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.38.2 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.38.2.html) (Wave 38, MR !735; 1 issue closed).
+
+### Performance & Dependencies
+
+- **Replaced `html-to-markdown-rs` with direct DOM-to-Markdown output and converted `json!()` replies to typed structs:** `crates/library/src/crawl/html/markdown.rs` now writes Markdown directly from the first `html5ever` parse instead of re-serializing and re-parsing HTML, dropping `html-to-markdown-rs` (`18.64 s`) plus `astral-html`, `tracing-attributes`, `tracing-core`, `tracing`, `phf_macros`, `html-escape`, `tiny-keccak`, `const-random-macro`, and `const-random` from the build (`448 → 434` clean 4-job `release-check` units, `139.0 → 133.0 s` wall time, `451.4 → 425.5 s` unit sum, `61.6 → 59.8 MB` `release-check` binary, `THIRD-PARTY-NOTICES.md` `631 → 625` crates; `cargo tree -i tracing --locked` empty). Converted `113` production `json!()` calls across `src/mcp/mod.rs` (61), `crates/core/src/config/` (13), and `src/agent_skills/review.rs` (40) to typed `Serialize` structs (`114 → 1`; 35 CLI/MCP runs verified byte-identical). Verified on 39 real documentation pages with intended Markdown cleanups (multi-line code spans kept intact, line-numbered listings fenced, NBSP converted to space, wrapped list indent kept, blank line before blockquote, empty items/links dropped); filed follow-up `#1001` for prose `<section id="navigation">` chrome filtering (#968, !735).
+
 ## 0.38.1 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.38.1.html) (Wave 37, MRs !731 & !732; 2 issues closed).
