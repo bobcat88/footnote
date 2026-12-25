@@ -53,7 +53,8 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>> {
     if !leaf_meta.file_type().is_file() {
         bail!("MAC key {} must be a regular file", path.display());
     }
-    let file = File::open(path).with_context(|| format!("read MAC key {}", path.display()))?;
+    let file = crate::state::open_regular_read(path)
+        .with_context(|| format!("read MAC key {}", path.display()))?;
     let meta = file
         .metadata()
         .with_context(|| format!("stat MAC key {}", path.display()))?;

@@ -12,11 +12,11 @@
 
 use serde_json::{Value, json};
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Instant,
@@ -107,21 +107,36 @@ fn switch_from(
     crate::config::policy_env_user_switch(policy, "memory.metrics", env, user)
 }
 
-static SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+/// Size past which `metrics.jsonl` rotates to `metrics.jsonl.old`.
+pub const MAX_METRICS_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum bytes read from the end of `metrics.jsonl` when building a summary.
+const MAX_SUMMARY_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum duration samples retained per span name (reservoir-sampled past this cap).
+const MAX_SPAN_SAMPLES: usize = 4096;
+/// Maximum distinct span names tracked in `summarize()`.
+const MAX_SPAN_NAMES: usize = 4096;
+/// Maximum unclosed `start` records retained in `summarize()`.
+const MAX_OPEN_ENTRIES: usize = 1024;
 
-fn open_metrics_sink(dir: &Path) -> Option<File> {
-    crate::state::ensure_private_dir(dir).ok()?;
+static SINK: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn write_line_capped(dir: &Path, v: &mut Value, cap: u64) {
+    if crate::state::ensure_private_dir(dir).is_err() {
+        return;
+    }
+    let Some(line) = stamped_line(v) else {
+        return;
+    };
+    let Ok(line) = std::str::from_utf8(&line) else {
+        return;
+    };
     let metrics_path = dir.join("metrics.jsonl");
-    crate::no_links(&metrics_path).ok()?;
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(metrics_path)
-        .ok()
+    // lint-ignore: let-underscore-write - best-effort metrics write; observability must not fail the observed operation
+    let _ = crate::state::append_line_capped(&metrics_path, line, cap);
 }
 
 fn write(mut v: Value) {
-    let sink = SINK.get_or_init(|| {
+    let dir = SINK.get_or_init(|| {
         // Started by `cargo test` without its own state folder: never write into the user's real metrics file.
         if std::env::var_os("CARGO_MANIFEST_DIR").is_some()
             && std::env::var_os("FOOTNOTE_STATE_DIR").is_none()
@@ -129,14 +144,12 @@ fn write(mut v: Value) {
             return None;
         }
         let dir = crate::state::state_dir().ok()?;
-        open_metrics_sink(&dir).map(Mutex::new)
+        crate::state::ensure_private_dir(&dir).ok()?;
+        crate::no_links(&dir.join("metrics.jsonl")).ok()?;
+        Some(dir)
     });
-    if let Some(Ok(mut f)) = sink.as_ref().map(|m| m.lock()) {
-        // One write per line (see state::append_line); observability never breaks the operation it observes.
-        if let Some(line) = stamped_line(&mut v) {
-            // lint-ignore: let-underscore-write - best-effort metrics write; observability must not fail the observed operation
-            let _ = f.write_all(&line);
-        }
+    if let Some(dir) = dir.as_ref() {
+        write_line_capped(dir, &mut v, MAX_METRICS_BYTES);
     }
 }
 
@@ -173,12 +186,8 @@ pub fn timed_in<T>(
     if mode == TimingMode::Disabled {
         return body();
     }
-    let mut sink = open_metrics_sink(dir);
-    let mut put = |mut v: Value| {
-        if let (Some(f), Some(line)) = (sink.as_mut(), stamped_line(&mut v)) {
-            // lint-ignore: let-underscore-write - best-effort metrics write; observability must not fail the observed operation
-            let _ = f.write_all(&line);
-        }
+    let put = |mut v: Value| {
+        write_line_capped(dir, &mut v, MAX_METRICS_BYTES);
     };
     if mode == TimingMode::WithStart {
         put(json!({"start": name}));
@@ -377,68 +386,176 @@ pub fn summary(top: usize) -> anyhow::Result<Value> {
     Ok(summarize(&path, top, unix_ms()))
 }
 
-fn summarize(path: &Path, top: usize, now: u64) -> Value {
-    use std::collections::{BTreeMap, HashMap};
-    use std::io::BufReader;
-    let mut spans: BTreeMap<String, (Vec<f64>, usize)> = BTreeMap::new();
-    let mut open: HashMap<u64, HashMap<String, Vec<u64>>> = HashMap::new();
-    let mut recent = Failing::new(now, FAILING_WINDOW_MS);
-    if let Some(file) = open_metrics_file(path) {
-        // One pass: the step table reads every line, the failure report only the last TAIL_BYTES (lines that start after it).
-        // The read stops at the length seen on the opened handle, so a file that keeps growing cannot be read unboundedly.
-        let len = file.metadata().map_or(0, |m| m.len());
-        let tail_from = len.saturating_sub(TAIL_BYTES);
-        const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
-        let mut reader = BufReader::with_capacity(1 << 16, file.take(len));
-        let (mut line, mut offset, mut valid) = (Vec::new(), 0u64, true);
-        while let Ok(Some(consumed)) =
-            crate::state::read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)
-        {
-            let start = offset + consumed - line.len() as u64;
-            offset += consumed;
-            let text = String::from_utf8_lossy(&line);
-            // A file that is not valid UTF-8 has never produced a step table.
-            valid &= matches!(text, std::borrow::Cow::Borrowed(_));
-            let text = text.strip_suffix('\n').unwrap_or(&text);
-            let text = text.strip_suffix('\r').unwrap_or(text);
-            let Ok(row) = serde_json::from_str::<Row>(text) else {
-                continue;
-            };
-            if (tail_from == 0 || start > tail_from) && text.contains("\"span\"") {
-                recent.add(&row);
-            }
-            let pid = row.pid.u.unwrap_or(0);
-            if let Some(name) = row.start.s.as_deref() {
-                let by_name = open.entry(pid).or_default();
-                if let Some(ts) = by_name.get_mut(name) {
-                    ts.push(row.t.u.unwrap_or(0));
-                } else {
-                    by_name.insert(name.to_string(), vec![row.t.u.unwrap_or(0)]);
-                }
-            } else if let Some(name) = row.span.s.as_deref() {
-                let e = match spans.get_mut(name) {
-                    Some(e) => e,
-                    None => spans.entry(name.to_string()).or_default(),
-                };
-                e.0.push(row.ms.f.unwrap_or(0.0));
-                e.1 += usize::from(!row.ok.b.unwrap_or(true));
-                if let Some(starts) = open.get_mut(&pid).and_then(|m| m.get_mut(name)) {
-                    starts.pop();
-                }
+#[derive(Clone, Copy)]
+struct SummaryLimits {
+    max_bytes: u64,
+    max_span_samples: usize,
+    max_span_names: usize,
+    max_open_entries: usize,
+}
+
+const DEFAULT_SUMMARY_LIMITS: SummaryLimits = SummaryLimits {
+    max_bytes: MAX_SUMMARY_BYTES,
+    max_span_samples: MAX_SPAN_SAMPLES,
+    max_span_names: MAX_SPAN_NAMES,
+    max_open_entries: MAX_OPEN_ENTRIES,
+};
+
+struct SpanStats {
+    samples: Vec<f64>,
+    count: u64,
+    failed: usize,
+    total_ms: f64,
+    max_ms: f64,
+    rng: u64,
+}
+
+impl Default for SpanStats {
+    fn default() -> Self {
+        Self {
+            samples: Vec::new(),
+            count: 0,
+            failed: 0,
+            total_ms: 0.0,
+            max_ms: f64::NEG_INFINITY,
+            rng: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+}
+
+impl SpanStats {
+    fn push(&mut self, ms: f64, ok: bool, max_samples: usize) {
+        if self.count == 0 || ms.total_cmp(&self.max_ms).is_gt() {
+            self.max_ms = ms;
+        }
+        self.count += 1;
+        self.total_ms += ms;
+        self.failed += usize::from(!ok);
+        if max_samples == 0 {
+            return;
+        }
+        if self.samples.len() < max_samples {
+            self.samples.push(ms);
+        } else {
+            // Algorithm R reservoir sampling with deterministic splitmix64 step.
+            self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let j = z % self.count;
+            if j < max_samples as u64 {
+                self.samples[j as usize] = ms;
             }
         }
-        if !valid {
-            spans.clear();
-            open.clear();
+    }
+}
+
+fn summarize(path: &Path, top: usize, now: u64) -> Value {
+    summarize_with_limits(path, top, now, DEFAULT_SUMMARY_LIMITS)
+}
+
+fn summarize_with_limits(path: &Path, top: usize, now: u64, limits: SummaryLimits) -> Value {
+    use std::collections::{BTreeMap, HashMap};
+    use std::io::BufReader;
+    let mut spans: BTreeMap<String, SpanStats> = BTreeMap::new();
+    let mut open: HashMap<u64, HashMap<String, Vec<u64>>> = HashMap::new();
+    let mut open_count = 0usize;
+    let mut recent = Failing::new(now, FAILING_WINDOW_MS);
+    if let Some(mut file) = open_metrics_file(path) {
+        // One pass: the step table reads at most the last `limits.max_bytes`, the failure report only the last TAIL_BYTES
+        // (lines that start after it). Reading stops at the length seen on the opened handle.
+        let len = file.metadata().map_or(0, |m| m.len());
+        let tail_from = len.saturating_sub(TAIL_BYTES);
+        let read_from = len.saturating_sub(limits.max_bytes);
+        let seek_ok = read_from == 0 || file.seek(SeekFrom::Start(read_from)).is_ok();
+        if seek_ok {
+            let read_len = len.saturating_sub(read_from);
+            const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+            let mut reader = BufReader::with_capacity(1 << 16, file.take(read_len));
+            let (mut line, mut offset, mut valid) = (Vec::new(), read_from, true);
+            if read_from > 0 {
+                if let Ok(skipped) = crate::state::discard_until_newline(&mut reader) {
+                    offset += skipped;
+                } else {
+                    offset = len;
+                }
+            }
+            while offset < len
+                && let Ok(Some(consumed)) =
+                    crate::state::read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)
+            {
+                let start = offset + consumed - line.len() as u64;
+                offset += consumed;
+                let text = String::from_utf8_lossy(&line);
+                // A file that is not valid UTF-8 has never produced a step table.
+                valid &= matches!(text, std::borrow::Cow::Borrowed(_));
+                let text = text.strip_suffix('\n').unwrap_or(&text);
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                let Ok(row) = serde_json::from_str::<Row>(text) else {
+                    continue;
+                };
+                if (tail_from == 0 || start > tail_from) && text.contains("\"span\"") {
+                    recent.add(&row);
+                }
+                let pid = row.pid.u.unwrap_or(0);
+                if let Some(name) = row.start.s.as_deref() {
+                    if open_count < limits.max_open_entries {
+                        let by_name = open.entry(pid).or_default();
+                        if let Some(ts) = by_name.get_mut(name) {
+                            ts.push(row.t.u.unwrap_or(0));
+                        } else {
+                            by_name.insert(name.to_string(), vec![row.t.u.unwrap_or(0)]);
+                        }
+                        open_count += 1;
+                    }
+                } else if let Some(name) = row.span.s.as_deref() {
+                    if let Some(e) = spans.get_mut(name) {
+                        e.push(
+                            row.ms.f.unwrap_or(0.0),
+                            row.ok.b.unwrap_or(true),
+                            limits.max_span_samples,
+                        );
+                    } else if spans.len() < limits.max_span_names {
+                        spans.entry(name.to_string()).or_default().push(
+                            row.ms.f.unwrap_or(0.0),
+                            row.ok.b.unwrap_or(true),
+                            limits.max_span_samples,
+                        );
+                    }
+                    if let Some(by_name) = open.get_mut(&pid) {
+                        if let Some(starts) = by_name.get_mut(name) {
+                            if starts.pop().is_some() {
+                                open_count = open_count.saturating_sub(1);
+                            }
+                            if starts.is_empty() {
+                                by_name.remove(name);
+                            }
+                        }
+                        if by_name.is_empty() {
+                            open.remove(&pid);
+                        }
+                    }
+                }
+            }
+            if !valid {
+                spans.clear();
+                open.clear();
+            }
         }
     }
     let pct = |s: &[f64], p: f64| s[((s.len() - 1) as f64 * p).round() as usize];
     let mut rows: Vec<Value> = spans
         .into_iter()
-        .map(|(name, (mut ms, failed))| {
-            ms.sort_by(f64::total_cmp);
-            json!({"step": name, "count": ms.len(), "failed": failed, "p50_ms": pct(&ms, 0.5),
-                "p95_ms": pct(&ms, 0.95), "max_ms": pct(&ms, 1.0), "total_s": (ms.iter().sum::<f64>() / 10.0).round() / 100.0})
+        .map(|(name, mut st)| {
+            st.samples.sort_by(f64::total_cmp);
+            let (p50, p95) = if st.samples.is_empty() {
+                (0.0, 0.0)
+            } else {
+                (pct(&st.samples, 0.5), pct(&st.samples, 0.95))
+            };
+            json!({"step": name, "count": st.count, "failed": st.failed, "p50_ms": p50,
+                "p95_ms": p95, "max_ms": st.max_ms, "total_s": (st.total_ms / 10.0).round() / 100.0})
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -863,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn open_metrics_sink_refuses_links() {
+    fn write_line_capped_refuses_links() {
         let dir = tempfile::tempdir().unwrap();
         let target_dir = dir.path().join("target");
         std::fs::create_dir_all(&target_dir).unwrap();
@@ -886,7 +1003,127 @@ mod tests {
         {
             std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
         }
-        assert!(open_metrics_sink(&link_dir).is_none());
-        assert!(open_metrics_sink(&target_dir).is_some());
+        let mut via_link = json!({"span": "bad", "ms": 1.0, "ok": true});
+        write_line_capped(&link_dir, &mut via_link, MAX_METRICS_BYTES);
+        assert!(!target_dir.join("metrics.jsonl").exists());
+
+        let mut direct = json!({"span": "ok", "ms": 1.0, "ok": true});
+        write_line_capped(&target_dir, &mut direct, MAX_METRICS_BYTES);
+        assert!(target_dir.join("metrics.jsonl").exists());
+    }
+
+    #[test]
+    fn write_line_capped_rotates_past_cap_and_replaces_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metrics.jsonl");
+        let old = dir.path().join("metrics.jsonl.old");
+        let cap = 100;
+        let pad = "p".repeat(80);
+        // Each line is ~145 bytes (> cap 100), so every write after s1 rotates the prior file into .old.
+        for i in 1..=4 {
+            let mut v = json!({"span": format!("s{i}"), "ms": i as f64, "ok": true, "pad": pad});
+            write_line_capped(dir.path(), &mut v, cap);
+        }
+        let active = std::fs::read_to_string(&path).unwrap();
+        let rotated = std::fs::read_to_string(&old).unwrap();
+        assert!(active.contains("\"s4\""), "active={active}");
+        assert!(!active.contains("\"s1\""), "active={active}");
+        assert!(rotated.contains("\"s3\""), "rotated={rotated}");
+        assert!(
+            !rotated.contains("\"s1\""),
+            "second rotation must replace previous .old: {rotated}"
+        );
+    }
+
+    #[test]
+    fn summarize_with_limits_bounds_samples_names_open_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metrics.jsonl");
+        let mut lines = Vec::new();
+        // 100 samples of "hot" with max_ms 999.0 and 50 failures.
+        for i in 0..100u64 {
+            let ms = if i == 99 { 999.0 } else { (i + 1) as f64 };
+            let ok = i % 2 == 0;
+            lines.push(
+                json!({"span": "hot", "ms": ms, "ok": ok, "t": 1000 + i, "pid": 1}).to_string(),
+            );
+        }
+        // 10 distinct extra span names (only a subset should fit under max_span_names = 4).
+        for i in 0..10u64 {
+            lines.push(
+                json!({"span": format!("extra_{i}"), "ms": 1.0, "ok": true, "t": 2000 + i, "pid": 1})
+                    .to_string(),
+            );
+        }
+        // One matched start+span should release its open slot.
+        lines.push(json!({"start": "pair", "t": 3000, "pid": 9}).to_string());
+        lines.push(json!({"span": "pair", "ms": 2.0, "ok": true, "t": 3001, "pid": 9}).to_string());
+        // 10 unclosed starts (only max_open_entries = 3 should be retained).
+        for i in 0..10u64 {
+            lines.push(
+                json!({"start": format!("open_{i}"), "t": 4000 + i, "pid": 10 + i}).to_string(),
+            );
+        }
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        let limits = SummaryLimits {
+            max_bytes: 1024 * 1024,
+            max_span_samples: 16,
+            max_span_names: 4,
+            max_open_entries: 3,
+        };
+        let out = summarize_with_limits(&path, 20, 5000, limits);
+        let steps = out["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 4, "steps must be capped at max_span_names");
+        let hot = steps.iter().find(|s| s["step"] == "hot").unwrap();
+        assert_eq!(hot["count"].as_u64(), Some(100));
+        assert_eq!(hot["failed"].as_u64(), Some(50));
+        assert_eq!(hot["max_ms"].as_f64(), Some(999.0));
+        let expected_total_s = (((1..=99).sum::<u64>() as f64 + 999.0) / 10.0).round() / 100.0;
+        assert_eq!(hot["total_s"].as_f64(), Some(expected_total_s));
+        let unfinished = out["unfinished"].as_array().unwrap();
+        assert_eq!(
+            unfinished.len(),
+            3,
+            "unfinished must be capped at max_open_entries: {unfinished:?}"
+        );
+        assert!(
+            unfinished.iter().all(|u| u["step"] != "pair"),
+            "matched start+span must release its open slot: {unfinished:?}"
+        );
+
+        // Direct check that SpanStats caps its retained sample buffer.
+        let mut st = SpanStats::default();
+        for i in 0..500u64 {
+            st.push(i as f64, i % 5 != 0, 16);
+        }
+        assert_eq!(st.samples.len(), 16);
+        assert_eq!(st.count, 500);
+        assert_eq!(st.failed, 100);
+        assert_eq!(st.max_ms, 499.0);
+
+        // Tail byte cap skips early lines cleanly on a line boundary.
+        let tail_path = dir.path().join("tail.jsonl");
+        let mut tail_lines = vec![row("too_old", 100, true)];
+        tail_lines.extend((0..20).map(|i| row("recent", 200 + i, true)));
+        std::fs::write(&tail_path, tail_lines.join("\n") + "\n").unwrap();
+        let tail_limits = SummaryLimits {
+            max_bytes: 300,
+            max_span_samples: 16,
+            max_span_names: 16,
+            max_open_entries: 16,
+        };
+        let tail_out = summarize_with_limits(&tail_path, 10, 500, tail_limits);
+        let tail_steps = tail_out["steps"].as_array().unwrap();
+        assert!(
+            tail_steps.iter().all(|s| s["step"] == "recent"),
+            "expected only recent steps under max_bytes: {tail_out}"
+        );
+        assert!(
+            tail_steps
+                .iter()
+                .find(|s| s["step"] == "recent")
+                .is_some_and(|s| s["count"].as_u64().unwrap_or(0) > 0)
+        );
     }
 }
