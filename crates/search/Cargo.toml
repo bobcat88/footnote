@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+autotests = false
 
 [features]
 metrics = ["footnote-core/metrics"]
@@ -49,6 +50,12 @@ libc.workspace = true
 [[example]]
 name = "embed_bench"
 required-features = ["llama"]
+
+# One binary per suite: each extra integration target links the whole crate graph again (#938).
+# scripts/check_repo_hygiene.py fails on a test file that no target lists.
+[[test]]
+name = "search_crate_suite"
+path = "tests/search_suite/main.rs"
 
 [lints]
 workspace = true

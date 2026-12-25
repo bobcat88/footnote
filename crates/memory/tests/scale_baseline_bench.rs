@@ -6,12 +6,12 @@
 //! `serde_json`, `tempfile`).
 //!
 //! Fast smoke tests:
-//!   cargo nextest run --locked -p footnote-memory --test scale_baseline_bench
-//!   cargo nextest run --locked -p footnote-memory --features encryption --test scale_baseline_bench
+//!   cargo nextest run --locked -p footnote-memory --test memory_crate_suite scale_baseline_bench::
+//!   cargo nextest run --locked -p footnote-memory --features encryption --test memory_crate_suite scale_baseline_bench::
 //!
 //! Full 10-cell baseline matrix (1k..500k x plaintext/encrypted, subprocess per cell):
 //!   FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked --features encryption \
-//!     -p footnote-memory --test scale_baseline_bench bench_memory_scale_baselines_736 \
+//!     -p footnote-memory --test memory_crate_suite scale_baseline_bench::bench_memory_scale_baselines_736 \
 //!     -- --ignored --nocapture
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1329,7 +1329,7 @@ fn bench_memory_scale_baselines_736() -> Result<()> {
                 let status = Command::new(&exe)
                     .args([
                         "--exact",
-                        "bench_memory_scale_baselines_736",
+                        "scale_baseline_bench::bench_memory_scale_baselines_736",
                         "--ignored",
                         "--nocapture",
                     ])
@@ -1365,7 +1365,7 @@ fn bench_memory_scale_baselines_736() -> Result<()> {
                 "cpu_model": cpu_model,
                 "cpu_cores": cpu_cores,
             },
-            "reproducible_command": "FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked --features encryption -p footnote-memory --test scale_baseline_bench bench_memory_scale_baselines_736 -- --ignored --nocapture",
+            "reproducible_command": "FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked --features encryption -p footnote-memory --test memory_crate_suite scale_baseline_bench::bench_memory_scale_baselines_736 -- --ignored --nocapture",
             "dataset_id": ds.dataset_id,
             "dataset_sha256": ds.sha256,
             "utc_timestamp": utc_timestamp_iso(),

@@ -95,6 +95,7 @@ description = "Local, read-only memory and document retrieval for AI coding agen
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+autotests = false
 
 [lints]
 workspace = true
@@ -151,6 +152,56 @@ grep-searcher.workspace = true
 grep-regex.workspace = true
 zstd.workspace = true
 zeroize.workspace = true
+
+# Test targets are listed so that tests/lean_b.rs builds inside lean_suite only (#938).
+# scripts/check_repo_hygiene.py fails on a test file that no target lists.
+[[test]]
+name = "daemon"
+path = "tests/daemon.rs"
+
+[[test]]
+name = "hook"
+path = "tests/hook.rs"
+
+[[test]]
+name = "mcp"
+path = "tests/mcp.rs"
+
+[[test]]
+name = "personal_cli"
+path = "tests/personal_cli.rs"
+
+[[test]]
+name = "prose_lint"
+path = "tests/prose_lint.rs"
+
+[[test]]
+name = "sqlcipher_rust"
+path = "tests/sqlcipher_rust.rs"
+
+[[test]]
+name = "cli_suite"
+path = "tests/cli_suite/main.rs"
+
+[[test]]
+name = "code_suite"
+path = "tests/code_suite/main.rs"
+
+[[test]]
+name = "docs_suite"
+path = "tests/docs_suite/main.rs"
+
+[[test]]
+name = "lean_suite"
+path = "tests/lean_suite/main.rs"
+
+[[test]]
+name = "memory_suite"
+path = "tests/memory_suite/main.rs"
+
+[[test]]
+name = "search_suite"
+path = "tests/search_suite/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

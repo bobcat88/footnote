@@ -287,7 +287,7 @@ fn spawn_child_op(db_path: &Path, op: &str, target_id: Option<i64>) {
     let mut cmd = Command::new(exe);
     cmd.args([
         "--exact",
-        "candidate_pool_cross_process_invalidation_child",
+        "candidate_cache_738::candidate_pool_cross_process_invalidation_child",
         "--nocapture",
     ])
     .env("FOOTNOTE_738_CHILD_OP", op)

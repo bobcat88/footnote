@@ -89,7 +89,7 @@ fn a_missing_loader_falls_back_to_the_cpu() {
     }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
-            "a_missing_loader_falls_back_to_the_cpu",
+            "gpu_embedding::a_missing_loader_falls_back_to_the_cpu",
             "--exact",
             "--nocapture",
         ])
