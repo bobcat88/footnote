@@ -636,6 +636,208 @@ fn git_search_honors_footnoteignore_for_tracked_and_untracked_files() {
 }
 
 #[test]
+fn git_search_neutralizes_diff_prefix_config_stat_truncation_and_underscore_graph_paths() {
+    const SECRET: &str = "SECRET_1046_TOKEN";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let ignored_deep_dir =
+        "secrets/very/long/deeply/nested/directory/structure/for/production/credentials";
+    let visible_deep_dir =
+        "src/very/long/deeply/nested/directory/structure/for/application/components";
+    let ignored_deep_rel = format!("{ignored_deep_dir}/database_prod.env");
+    let visible_deep_rel = format!("{visible_deep_dir}/visible_widget.rs");
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::create_dir_all(root.join(ignored_deep_dir)).unwrap();
+    std::fs::create_dir_all(root.join(visible_deep_dir)).unwrap();
+    std::fs::create_dir_all(root.join("_")).unwrap();
+
+    std::fs::write(
+        root.join(".footnoteignore"),
+        "secrets/\n_secret.env\n_/nested.env\n__private.env\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/ok.rs"), "// visible_v1\n").unwrap();
+    std::fs::write(root.join("secrets/prod.env"), format!("{SECRET}=v1\n")).unwrap();
+    std::fs::write(root.join(&ignored_deep_rel), format!("{SECRET}=deep1\n")).unwrap();
+    std::fs::write(root.join(&visible_deep_rel), "// deep_visible_v1\n").unwrap();
+    std::fs::write(root.join("_secret.env"), format!("{SECRET}=u1\n")).unwrap();
+    std::fs::write(root.join("_/nested.env"), format!("{SECRET}=u2\n")).unwrap();
+    std::fs::write(root.join("__private.env"), format!("{SECRET}=u3\n")).unwrap();
+    std::fs::write(root.join("_visible.rs"), "// underscore_visible_v1\n").unwrap();
+    std::fs::write(root.join("_/visible.rs"), "// underscore_dir_visible_v1\n").unwrap();
+
+    let git = |args: &[&str]| {
+        let out = footnote_core::git_command(root)
+            .unwrap()
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "add",
+        "src",
+        "secrets",
+        "_",
+        "_secret.env",
+        "__private.env",
+        "_visible.rs",
+    ]);
+    git(&["commit", "-qm", "initial"]);
+
+    // Second commit on a side branch and merge back so `--graph` emits branch/merge prefixes.
+    git(&["checkout", "-qb", "side"]);
+    std::fs::write(root.join("_secret.env"), format!("{SECRET}=u1_side\n")).unwrap();
+    std::fs::write(root.join("_/nested.env"), format!("{SECRET}=u2_side\n")).unwrap();
+    std::fs::write(root.join("__private.env"), format!("{SECRET}=u3_side\n")).unwrap();
+    std::fs::write(root.join("_visible.rs"), "// underscore_visible_side\n").unwrap();
+    std::fs::write(
+        root.join("_/visible.rs"),
+        "// underscore_dir_visible_side\n",
+    )
+    .unwrap();
+    git(&["commit", "-qam", "side underscore changes"]);
+
+    git(&["checkout", "-q", "-"]);
+    std::fs::write(root.join("src/ok.rs"), "// visible_v2\n").unwrap();
+    std::fs::write(root.join("secrets/prod.env"), format!("{SECRET}=v2\n")).unwrap();
+    std::fs::write(root.join("secrets/empty_noprefix.env"), "").unwrap();
+    std::fs::write(root.join(&ignored_deep_rel), format!("{SECRET}=deep2\n")).unwrap();
+    std::fs::write(root.join(&visible_deep_rel), "// deep_visible_v2\n").unwrap();
+    git(&["add", "src", "secrets"]);
+    git(&["commit", "-qm", "main deep changes"]);
+    git(&["merge", "--no-ff", "-qm", "merge side", "side"]);
+
+    // Working-tree edits for `git:diff` and `git:diff --stat`.
+    std::fs::write(root.join("src/ok.rs"), "// visible_v3\n").unwrap();
+    std::fs::write(root.join("secrets/prod.env"), format!("{SECRET}=v3\n")).unwrap();
+    std::fs::write(root.join(&ignored_deep_rel), format!("{SECRET}=deep3\n")).unwrap();
+    std::fs::write(root.join(&visible_deep_rel), "// deep_visible_v3\n").unwrap();
+
+    // 1. P1: diff.mnemonicPrefix=true and/or diff.noprefix=true must never bypass a/ b/ filtering.
+    for (mnemonic, noprefix) in [("true", "false"), ("false", "true"), ("true", "true")] {
+        git(&["config", "diff.mnemonicPrefix", mnemonic]);
+        git(&["config", "diff.noprefix", noprefix]);
+        for (query, expected) in [
+            ("diff", "visible_v3"),
+            ("diff HEAD~2 HEAD~1", "visible_v2"),
+            ("diff HEAD~1 HEAD", "underscore_visible_side"),
+            ("log -p", "visible_v2"),
+            ("show HEAD~1", "visible_v2"),
+        ] {
+            let out = run_git_readonly(root, query).unwrap();
+            assert!(
+                out.contains(expected),
+                "mnemonic={mnemonic} noprefix={noprefix} {query} missing {expected}:\n{out}"
+            );
+            assert!(
+                !out.contains(SECRET)
+                    && !out.contains("prod.env")
+                    && !out.contains("empty_noprefix.env")
+                    && !out.contains("database_prod.env")
+                    && !out.contains("_secret.env")
+                    && !out.contains("_/nested.env")
+                    && !out.contains("__private.env"),
+                "mnemonic={mnemonic} noprefix={noprefix} {query} leaked ignored file:\n{out}"
+            );
+        }
+    }
+
+    // 2. P2: `--stat` must not hide ignored parent directories behind `.../` truncation, even with narrow config.
+    git(&["config", "diff.statNameWidth", "20"]);
+    for query in [
+        "diff --stat",
+        "show --stat HEAD~1",
+        "log --stat",
+        "log --graph --stat",
+    ] {
+        let out = run_git_readonly(root, query).unwrap();
+        assert!(
+            out.contains(&visible_deep_rel),
+            "{query} missing full visible deep path:\n{out}"
+        );
+        assert!(
+            !out.contains("database_prod.env") && !out.contains("secrets/"),
+            "{query} leaked ignored long path:\n{out}"
+        );
+    }
+
+    // Defense-in-depth: pre-truncated `--stat` lines reaching `filter_git_output` drop fail-closed with their summary.
+    let mut ignore = crate::grep::FootnoteIgnore::with_root(root.to_path_buf());
+    let truncated_stat = concat!(
+        " src/ok.rs | 1 +\n",
+        " .../production/credentials/database_prod.env | 1 +\n",
+        " ...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.env | 2 +-\n",
+        " ...cccccccccccccccccccccccccccccccccccccccc.env} | 0\n",
+        " 4 files changed, 3 insertions(+), 1 deletion(-)\n",
+    );
+    let filtered_stat = filter_git_output(root, "diff", &["--stat"], truncated_stat, &mut ignore);
+    assert_eq!(filtered_stat, " src/ok.rs | 1 +\n");
+
+    // 3. P2: `log --graph` must not strip leading `_` from filenames in `--name-only` / `--stat` / `--name-status`.
+    for query in [
+        "log --graph --name-only",
+        "log --graph --oneline --name-only",
+        "log --graph --name-status",
+        "log --graph --stat",
+    ] {
+        let out = run_git_readonly(root, query).unwrap();
+        assert!(
+            out.contains("_visible.rs") && out.contains("_/visible.rs"),
+            "{query} missing visible underscore files:\n{out}"
+        );
+        assert!(
+            !out.contains("_secret.env")
+                && !out.contains("_/nested.env")
+                && !out.contains("__private.env"),
+            "{query} leaked ignored underscore files:\n{out}"
+        );
+    }
+
+    // Defense-in-depth: collapsing graph lines with `_` edges still strip graph tokens without eating filename `_`.
+    let synthetic_name_only = concat!(
+        "| _secret.env\n",
+        "|_/ _secret.env\n",
+        "|_|/ _/nested.env\n",
+        "| ___/ __private.env\n",
+        "  _secret.env\n",
+        "|_/ _visible.rs\n",
+        "  _/visible.rs\n",
+    );
+    let filtered_names = filter_git_output(
+        root,
+        "log",
+        &["--graph", "--name-only"],
+        synthetic_name_only,
+        &mut ignore,
+    );
+    assert_eq!(filtered_names, "|_/ _visible.rs\n  _/visible.rs\n");
+
+    let synthetic_graph_stat = concat!(
+        "|  _secret.env | 1 +\n",
+        "|_/  _visible.rs | 1 +\n",
+        "|  2 files changed, 2 insertions(+)\n",
+    );
+    let filtered_graph_stat = filter_git_output(
+        root,
+        "log",
+        &["--graph", "--stat"],
+        synthetic_graph_stat,
+        &mut ignore,
+    );
+    assert_eq!(filtered_graph_stat, "|_/  _visible.rs | 1 +\n");
+}
+
+#[test]
 fn code_search_stops_early_with_the_same_leading_matches() {
     let dir = tempfile::tempdir().unwrap();
     for i in 0..12 {
