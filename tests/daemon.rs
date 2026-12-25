@@ -168,12 +168,15 @@ fn install_dry_run_and_registers_detected_agents() {
     let out = bin(&state)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
+        .env("FOOTNOTE_INSTALL_SKIP_DAEMON", "1")
         .arg("--db")
         .arg(&db)
         .arg("install")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+    let install_report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(install_report["daemon"]["status"], "skipped");
 
     let codex = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
     assert!(codex.contains("[mcp_servers.footnote]"), "{codex}");
