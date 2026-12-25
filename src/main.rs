@@ -155,6 +155,8 @@ fn tune_daemon_allocator_if_needed() {
 /// MSVC builds link with an 8 MB main-thread stack (build.rs), so the command runs on the main thread (#247).
 #[cfg(all(windows, target_env = "msvc"))]
 fn main() {
+    #[cfg(feature = "mimalloc")]
+    semantic::register_heap_trim_hook(daemon::trim_rust_allocator);
     app::run();
 }
 
@@ -163,6 +165,8 @@ fn main() {
 /// process with its code.
 #[cfg(not(all(windows, target_env = "msvc")))]
 fn main() {
+    #[cfg(feature = "mimalloc")]
+    semantic::register_heap_trim_hook(daemon::trim_rust_allocator);
     if app::try_fast_path() {
         return;
     }

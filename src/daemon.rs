@@ -74,7 +74,7 @@ const BULK_IDLE_DURATION: Duration = Duration::from_secs(30);
 /// Return freed Rust memory to the OS when mimalloc is the allocator (#964). `footnote-search` trims the system heap after
 /// each unload; that call does not reach mimalloc's pages. `mi_collect` covers the calling thread's heap and abandoned
 /// pages; blocks owned by other live threads go back when those threads next allocate or exit.
-fn trim_rust_allocator() {
+pub(crate) fn trim_rust_allocator() {
     #[cfg(feature = "mimalloc")]
     {
         // SAFETY: `void mi_collect(bool force)` is a C function of the mimalloc library linked by the `mimalloc` crate.
