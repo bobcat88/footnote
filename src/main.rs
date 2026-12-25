@@ -160,7 +160,9 @@ fn tune_daemon_allocator_if_needed() {
 #[cfg(all(windows, target_env = "msvc"))]
 fn exit_skipping_crt_destructors() -> ! {
     use std::io::Write;
+    // lint-ignore: let-underscore-write - best-effort flush immediately before ExitProcess
     let _ = std::io::stdout().flush();
+    // lint-ignore: let-underscore-write - best-effort flush immediately before ExitProcess
     let _ = std::io::stderr().flush();
     std::process::exit(0);
 }

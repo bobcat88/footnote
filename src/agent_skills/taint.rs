@@ -207,10 +207,13 @@ pub(crate) fn session_review(
         }
         Err(_) => return Some(SessionReview::Unverified),
     };
-    if lock.lock_shared().is_err() || footnote_core::no_links(&lock_path).is_err() {
+    if lock.lock_shared().is_err() {
         return Some(SessionReview::Unverified);
     }
     let _guard = footnote_core::state::FileUnlockGuard(lock);
+    if footnote_core::no_links(&lock_path).is_err() {
+        return Some(SessionReview::Unverified);
+    }
     let store = match load_sessions(&path) {
         Ok(Some(store)) => store,
         _ => return Some(SessionReview::Unverified),
