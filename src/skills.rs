@@ -899,16 +899,29 @@ pub(crate) fn suggest_with_models(
     }
     let filters = crate::records::Filters::default();
     let cosine_gate = crate::models::calibrated_skill_gate(models);
+    // Read once for every theme; a model that cannot be read leaves them all lexical.
+    let resolved = models
+        .iter()
+        .map(|m| footnote_search::semantic::resolve(m))
+        .collect::<Result<Vec<_>>>()
+        .ok()
+        .filter(|r| !r.is_empty());
     let mut picks: Vec<(f64, Value)> = vec![];
     let muted = mutes(state);
     for (theme, map) in themes_on(state) {
         let db = dir(state).join(format!("{theme}.db"));
         let Ok(hits) = crate::app::reader_pool::open(&db).and_then(|c| {
-            if models.is_empty() {
-                crate::app::search(&c, query, HITS_PER_THEME, &filters)
-            } else {
-                footnote_search::semantic::search(&c, query, HITS_PER_THEME, &filters, models)
-                    .or_else(|_| crate::app::search(&c, query, HITS_PER_THEME, &filters))
+            let lexical = || crate::app::search(&c, query, HITS_PER_THEME, &filters);
+            match &resolved {
+                Some(models) => footnote_search::semantic::search_resolved(
+                    &c,
+                    query,
+                    HITS_PER_THEME,
+                    &filters,
+                    models,
+                )
+                .or_else(|_| lexical()),
+                None => lexical(),
             }
         }) else {
             continue;

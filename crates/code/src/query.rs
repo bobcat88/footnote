@@ -296,9 +296,11 @@ pub fn unresolved_in(c: &Connection, db: &Path, target: &str, limit: usize) -> R
 /// project definitions with the same name, none when the callee lives outside the project. Where an agent falls back to grep.
 pub(crate) fn unresolved_conn(c: &Connection, target: &str, limit: usize) -> Result<Value> {
     let path = target.replace('\\', "/");
+    // One pass over the UNION: the window count is taken before LIMIT, so it is the total. At least one row is asked
+    // for, so a zero limit still learns it.
     let mut q = c
         .prepare(
-            "SELECT path, line, name, caller, candidates FROM (
+            "SELECT path, line, name, caller, candidates, count(*) OVER () FROM (
                 SELECT u.rowid AS rid, f.path AS path, u.line AS line, u.name AS name, coalesce(s.name, '') AS caller, u.candidates AS candidates
                 FROM files f
                 JOIN unresolved u ON u.file_id = f.id
@@ -310,28 +312,22 @@ pub(crate) fn unresolved_conn(c: &Connection, target: &str, limit: usize) -> Res
                 JOIN unresolved u ON u.caller_id = s.id
                 JOIN files f ON f.id = u.file_id
                 WHERE s.name = ?2
-             ) ORDER BY path, line LIMIT ?3",
+             ) ORDER BY path, line, rid LIMIT ?3",
         )
         .context("this graph has no unresolved-call report; run `footnote code-index` again")?;
-    let total: i64 = c.query_row(
-        "SELECT count(*) FROM (
-            SELECT u.rowid FROM files f JOIN unresolved u ON u.file_id = f.id WHERE f.path = ?1
-            UNION
-            SELECT u.rowid FROM symbols s JOIN unresolved u ON u.caller_id = s.id WHERE s.name = ?2
-         )",
-        params![path, target],
-        |r| r.get(0),
-    )?;
-    let calls: Vec<Value> = q
+    let mut total = 0i64;
+    let mut calls: Vec<Value> = q
         .query_map(
-            params![path, target, i64::try_from(limit).unwrap_or(i64::MAX)],
+            params![path, target, i64::try_from(limit.max(1)).unwrap_or(i64::MAX)],
             |r| {
+            total = r.get(5)?;
             let cands: String = r.get(4)?;
             Ok(json!({"path": r.get::<_, String>(0)?, "line": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)?,
                 "in": r.get::<_, String>(3)?,
                 "candidates": cands.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>()}))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    calls.truncate(limit);
     Ok(
         json!({"target": target, "origin": origin(c)?, "total": total, "unresolved": calls,
         "note": "calls the graph could not link; `candidates` are project definitions with that name (grep them), none means the callee is outside the project"}),

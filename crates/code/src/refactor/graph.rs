@@ -1,4 +1,5 @@
 use super::*;
+use std::rc::Rc;
 
 /// Supported source language family for AST parsing and import rewriting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -381,12 +382,113 @@ pub(super) fn validate_identifier(
     Ok(())
 }
 
-/// Graph snapshot loaded read-only from SQLite or parsed in memory when unindexed.
-#[derive(Debug, Default)]
+/// The code graph of one plan: an open read-only SQLite graph, queried only for what the refactor kind needs, or the
+/// in-memory parse of an unindexed project.
+#[derive(Debug)]
 pub(super) struct GraphData {
-    pub(super) defs: Vec<DefEntry>,
-    pub(super) refs: Vec<RefEntry>,
+    source: GraphSource,
     pub(super) files: Vec<String>,
+}
+
+#[derive(Debug)]
+enum GraphSource {
+    Db(Connection),
+    Memory {
+        defs: Vec<DefEntry>,
+        refs: Vec<RefEntry>,
+    },
+}
+
+impl GraphData {
+    /// Definitions called `name` (all a rename can target), by path, line and id.
+    pub(super) fn defs_named(&self, name: &str) -> Result<Vec<DefEntry>> {
+        match &self.source {
+            GraphSource::Db(c) => query_defs(c, "s.name = ?1", name),
+            GraphSource::Memory { defs, .. } => {
+                Ok(defs.iter().filter(|d| d.name == name).cloned().collect())
+            }
+        }
+    }
+
+    /// Definitions in the file `path` (all a move or dissolve checks), by line and id.
+    pub(super) fn defs_in_file(&self, path: &str) -> Result<Vec<DefEntry>> {
+        match &self.source {
+            GraphSource::Db(c) => query_defs(c, "f.path = ?1", path),
+            GraphSource::Memory { defs, .. } => {
+                Ok(defs.iter().filter(|d| d.path == path).cloned().collect())
+            }
+        }
+    }
+
+    /// References to any of `ids`, by path, line and symbol.
+    pub(super) fn refs_to(&self, ids: &[i64]) -> Result<Vec<RefEntry>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.source {
+            GraphSource::Db(c) => query_refs(c, ids),
+            GraphSource::Memory { refs, .. } => Ok(refs
+                .iter()
+                .filter(|r| ids.contains(&r.symbol_id))
+                .cloned()
+                .collect()),
+        }
+    }
+}
+
+fn query_defs(c: &Connection, filter: &str, value: &str) -> Result<Vec<DefEntry>> {
+    let mut q = c.prepare(&format!(
+        "SELECT s.id, s.scip, s.name, s.kind, s.signature, f.path, s.line, s.end_line
+         FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE {filter}
+         ORDER BY f.path, s.line, s.id"
+    ))?;
+    let rows = q.query_map([value], |r| {
+        Ok(DefEntry {
+            id: r.get(0)?,
+            scip: r.get(1)?,
+            name: r.get(2)?,
+            kind: r.get(3)?,
+            signature: r.get(4)?,
+            path: normalize_rel_path(&r.get::<_, String>(5)?).unwrap_or_default(),
+            line: r.get::<_, i64>(6)?.max(1) as usize,
+            end_line: r.get::<_, i64>(7)?.max(1) as usize,
+        })
+    })?;
+    let mut defs = Vec::new();
+    for row in rows {
+        let d = row?;
+        if !d.path.is_empty() {
+            defs.push(d);
+        }
+    }
+    Ok(defs)
+}
+
+fn query_refs(c: &Connection, ids: &[i64]) -> Result<Vec<RefEntry>> {
+    let mut q = c.prepare(
+        "SELECT r.symbol_id, f.path, r.line
+         FROM refs r
+         JOIN files f ON f.id = r.file_id
+         WHERE r.symbol_id IN (SELECT value FROM json_each(?1))
+         ORDER BY f.path, r.line, r.symbol_id",
+    )?;
+    let rows = q.query_map([serde_json::to_string(ids)?], |r| {
+        let raw_path: String = r.get(1)?;
+        Ok(RefEntry {
+            symbol_id: r.get(0)?,
+            path: normalize_rel_path(&raw_path).unwrap_or_default(),
+            line: r.get::<_, i64>(2)?.max(1) as usize,
+        })
+    })?;
+    let mut refs = Vec::new();
+    for row in rows {
+        let rf = row?;
+        if !rf.path.is_empty() {
+            refs.push(rf);
+        }
+    }
+    Ok(refs)
 }
 
 #[derive(Debug, Clone)]
@@ -417,90 +519,38 @@ pub(super) fn load_graph(db: Option<&Path>, root: &Path) -> Result<GraphData> {
         let c: Connection =
             crate::query::open_graph_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .with_context(|| format!("failed to open code graph at {}", db_path.display()))?;
-        let mut defs = Vec::new();
-        {
-            let mut q = c.prepare(
-                "SELECT s.id, s.scip, s.name, s.kind, s.signature, f.path, s.line, s.end_line
-                 FROM symbols s JOIN files f ON f.id = s.file_id
-                 ORDER BY f.path, s.line, s.id",
-            )?;
-            let rows = q.query_map([], |r| {
-                Ok(DefEntry {
-                    id: r.get(0)?,
-                    scip: r.get(1)?,
-                    name: r.get(2)?,
-                    kind: r.get(3)?,
-                    signature: r.get(4)?,
-                    path: normalize_rel_path(&r.get::<_, String>(5)?)
-                        .unwrap_or_else(|_| String::new()),
-                    line: r.get::<_, i64>(6)?.max(1) as usize,
-                    end_line: r.get::<_, i64>(7)?.max(1) as usize,
-                })
-            })?;
-            for row in rows {
-                let d = row?;
-                if !d.path.is_empty() {
-                    defs.push(d);
-                }
-            }
-        }
-        let mut refs = Vec::new();
-        {
-            let mut q = c.prepare(
-                "SELECT r.symbol_id, f.path, r.line
-                 FROM refs r
-                 JOIN files f ON f.id = r.file_id
-                 ORDER BY f.path, r.line, r.symbol_id",
-            )?;
-            let rows = q.query_map([], |r| {
-                let raw_path: String = r.get(1)?;
-                Ok(RefEntry {
-                    symbol_id: r.get(0)?,
-                    path: normalize_rel_path(&raw_path).unwrap_or_default(),
-                    line: r.get::<_, i64>(2)?.max(1) as usize,
-                })
-            })?;
-            for row in rows {
-                let rf = row?;
-                if !rf.path.is_empty() {
-                    refs.push(rf);
-                }
-            }
-        }
         return Ok(GraphData {
-            defs,
-            refs,
+            source: GraphSource::Db(c),
             files: workspace_files,
         });
     }
 
     // Fallback: 100% read-only in-memory tree-sitter graph build when DB is absent.
-    // Enforce MAX_AST_DEPTH before invoking ts::index on untrusted workspace files.
-    let guard = crate::read::GuardCtx::new(root);
-    let mut parsers: HashMap<CodeLang, Parser> = HashMap::new();
-    for rel in &workspace_files {
-        let Some(lang) = CodeLang::from_path(rel) else {
-            continue;
-        };
-        if let Ok(live) = read_live_file_with_guard(&guard, rel) {
-            let parser = match parsers.entry(lang) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let mut parser = Parser::new();
-                    parser
-                        .set_language(&lang.ts_language())
-                        .with_context(|| "failed to configure tree-sitter language")?;
-                    v.insert(parser)
-                }
-            };
-            let _ = parse_tree_with(parser, rel, &live.guarded.text)?;
-        }
-    }
     let project = root.file_name().map_or_else(
         || "project".into(),
         |n| n.to_string_lossy().replace(' ', "_"),
     );
     let (docs, _) = crate::ts::index(root, &project)?;
+    // `ts::index` enforces the same MAX_AST_DEPTH and yields nothing for a file over it, so a file with an occurrence
+    // has passed. Only the others still need parsing here, to report a too-deep one.
+    let passed: HashSet<&str> = docs
+        .iter()
+        .filter(|d| !d.occurrences.is_empty())
+        .map(|d| d.path.as_str())
+        .collect();
+    let guard = crate::read::GuardCtx::new(root);
+    let mut cache = PlanFileCache::default();
+    for rel in &workspace_files {
+        if passed.contains(rel.as_str()) {
+            continue;
+        }
+        let Some(lang) = CodeLang::from_path(rel) else {
+            continue;
+        };
+        if let Ok(live) = read_live_file_with_guard(&guard, rel) {
+            cache.parse_text(lang, rel, &live.guarded.text)?;
+        }
+    }
     let mut symbol_ids: HashMap<String, i64> = HashMap::new();
     let mut defs = Vec::new();
     let mut next_id = 1i64;
@@ -555,8 +605,7 @@ pub(super) fn load_graph(db: Option<&Path>, root: &Path) -> Result<GraphData> {
         }
     }
     Ok(GraphData {
-        defs,
-        refs,
+        source: GraphSource::Memory { defs, refs },
         files: workspace_files,
     })
 }
@@ -747,15 +796,26 @@ pub(super) enum ParseFailure {
 }
 
 pub(super) struct CachedFile {
-    pub(super) live: LiveFile,
+    pub(super) live: Rc<LiveFile>,
     pub(super) tree: std::result::Result<Tree, ParseFailure>,
+}
+
+impl CachedFile {
+    /// The parsed tree, or the error a fresh `parse_tree` of this file would give.
+    pub(super) fn tree(&self) -> Result<&Tree> {
+        match &self.tree {
+            Ok(tree) => Ok(tree),
+            Err(ParseFailure::Depth(path)) => Err(ParseDepthExceeded { path: path.clone() }.into()),
+            Err(ParseFailure::Other(msg)) => Err(anyhow::anyhow!("{msg}")),
+        }
+    }
 }
 
 /// Per-plan cache: each workspace file is read (guarded) and parsed at most once, filled lazily and
 /// shared by the cycle check and the import rewrite. One `Parser` is kept per language.
 #[derive(Default)]
 pub(super) struct PlanFileCache {
-    pub(super) files: HashMap<String, Option<CachedFile>>,
+    pub(super) files: HashMap<String, Option<Rc<CachedFile>>>,
     pub(super) parsers: HashMap<CodeLang, Parser>,
     pub(super) reads: usize,
     pub(super) parses: usize,
@@ -769,15 +829,44 @@ impl PlanFileCache {
         lang: CodeLang,
     ) -> Option<&CachedFile> {
         if !self.files.contains_key(rel) {
-            self.reads += 1;
-            let entry = read_live_file_with_guard(guard, rel).ok().map(|live| {
-                self.parses += 1;
-                let tree = self.parse(lang, &live);
-                CachedFile { live, tree }
-            });
-            self.files.insert(rel.to_string(), entry);
+            // An unreadable file is remembered as `None`.
+            let _ = self.load(guard, rel, lang);
         }
-        self.files.get(rel).and_then(Option::as_ref)
+        self.files.get(rel).and_then(Option::as_deref)
+    }
+
+    /// The cached file as a shared handle, read and parsed on first use; the guard's refusal when it cannot be read.
+    pub(super) fn load(
+        &mut self,
+        guard: &crate::read::GuardCtx<'_>,
+        rel: &str,
+        lang: CodeLang,
+    ) -> std::result::Result<Rc<CachedFile>, RefactorConflict> {
+        if let Some(Some(hit)) = self.files.get(rel) {
+            return Ok(Rc::clone(hit));
+        }
+        self.reads += 1;
+        match read_live_file_with_guard(guard, rel) {
+            Ok(live) => Ok(self.adopt(rel, lang, Rc::new(live))),
+            Err(c) => {
+                self.files.insert(rel.to_string(), None);
+                Err(c)
+            }
+        }
+    }
+
+    /// Cache a file the caller has already read, so later passes neither read nor parse it again.
+    pub(super) fn adopt(
+        &mut self,
+        rel: &str,
+        lang: CodeLang,
+        live: Rc<LiveFile>,
+    ) -> Rc<CachedFile> {
+        self.parses += 1;
+        let tree = self.parse(lang, &live);
+        let file = Rc::new(CachedFile { live, tree });
+        self.files.insert(rel.to_string(), Some(Rc::clone(&file)));
+        file
     }
 
     pub(super) fn parse_text(&mut self, lang: CodeLang, rel: &str, text: &str) -> Result<Tree> {
@@ -881,5 +970,35 @@ mod tests {
             .unwrap();
         assert_eq!(tree.root_node().kind(), "source_file");
         assert_eq!(cache.parsers.len(), 1);
+    }
+
+    #[test]
+    fn unindexed_fallback_reports_a_too_deep_file_in_every_language() {
+        let nest = format!("{}1{}", "(".repeat(600), ")".repeat(600));
+        for (name, body) in [
+            ("deep.rs", format!("pub fn f() -> i32 {{ {nest} }}\n")),
+            ("deep.py", format!("def f():\n    return {nest}\n")),
+            ("deep.ts", format!("export const x = {nest};\n")),
+            ("deep.tsx", format!("export const x = {nest};\n")),
+            ("deep.js", format!("export const x = {nest};\n")),
+            (
+                "Deep.java",
+                format!("class Deep {{ int f() {{ return {nest}; }} }}\n"),
+            ),
+            (
+                "deep.go",
+                format!("package p\nfunc f() int {{ return {nest} }}\n"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(name), body).unwrap();
+            let err = load_graph(None, dir.path()).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<ParseDepthExceeded>()
+                    .map(|d| d.path.as_str()),
+                Some(name),
+                "{err:#}"
+            );
+        }
     }
 }

@@ -315,6 +315,17 @@ fn explain_query_plan_uses_indexes_without_table_scans() {
         outline_plan.join("\n")
     );
 
+    let module_plan =
+        plan("SELECT name, line, end_line FROM symbols WHERE file_id = 1 AND kind = 'module'");
+    assert_no_table_scan("module spans", &module_plan);
+    assert!(
+        module_plan
+            .iter()
+            .any(|l| l.contains("USING COVERING INDEX symbols_module_file")),
+        "module spans should be covered by symbols_module_file:\n{}",
+        module_plan.join("\n")
+    );
+
     let unresolved_plan = plan(
             "SELECT path, line, name, caller, candidates FROM (
                 SELECT u.rowid AS rid, f.path AS path, u.line AS line, u.name AS name, coalesce(s.name, '') AS caller, u.candidates AS candidates
@@ -1501,6 +1512,7 @@ fn enclosing_caller_sweep_matches_linear_scan_on_nested_and_overlapping_spans() 
             "refs_caller",
             "refs_symbol",
             "symbols_file_line",
+            "symbols_module_file",
             "symbols_name",
             "unresolved_caller",
             "unresolved_file",

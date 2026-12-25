@@ -115,12 +115,35 @@ pub(super) fn clean_sql_ident(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// Whether `text` holds a word [`scan_sql_fragment`] reads a table name after; without one it has nothing to tokenize.
+#[expect(
+    clippy::expect_used,
+    reason = "static Aho-Corasick patterns are infallible"
+)]
+fn has_table_clause(text: &str) -> bool {
+    static CLAUSES: OnceLock<AhoCorasick> = OnceLock::new();
+    CLAUSES
+        .get_or_init(|| {
+            AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build([
+                    "CREATE", "ALTER", "DROP", "INSERT", "REPLACE", "UPDATE", "DELETE", "FROM",
+                    "JOIN",
+                ])
+                .expect("static SQL clause patterns")
+        })
+        .is_match(text)
+}
+
 pub(super) fn scan_sql_fragment(
     fragment: &str,
     path: &str,
     line_no: usize,
     collector: &mut Collector,
 ) {
+    if !has_table_clause(fragment) {
+        return;
+    }
     let mut tokens: Vec<&str> = Vec::new();
     for part in fragment.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';')) {
         let mut rest = part;

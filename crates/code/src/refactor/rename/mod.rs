@@ -13,7 +13,9 @@ use self::ast_info::{
     inspect_definition_ast,
 };
 use self::imports::{RenameFileCtx, collect_rename_edits_in_file};
-use super::graph::{PlanFileCache, read_live_file_with_guard, validate_repo_path_with_guard};
+use super::graph::{
+    CachedFile, PlanFileCache, read_live_file_with_guard, validate_repo_path_with_guard,
+};
 use super::{
     BTreeSet, CodeLang, DefEntry, FileAction, FilePlan, GraphData, HashMap, HashSet, LiveFile,
     REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result, Tree,
@@ -21,12 +23,12 @@ use super::{
     rust_module_path, sort_dedup_conflicts, validate_identifier, validate_non_overlapping_edits,
 };
 use std::path::Path;
+use std::rc::Rc;
 
 struct ResolvedRenameTarget {
     def: DefEntry,
     def_lang: CodeLang,
-    def_live: LiveFile,
-    def_tree: Tree,
+    def_file: Rc<CachedFile>,
     def_info: DefAstInfo,
     overload_lines: BTreeSet<usize>,
 }
@@ -153,8 +155,9 @@ fn resolve_rename_target(
     };
 
     // Match definitions in the code graph (prefer non-module items unless only module matches exist).
+    let named = graph.defs_named(&sym_name)?;
     let matching = find_matching_defs(
-        graph,
+        &named,
         &sym_name,
         qualifier.as_deref(),
         file_filter.as_deref(),
@@ -220,24 +223,26 @@ fn resolve_rename_target(
         conflicts.push(c);
         return Ok(None);
     }
-    let def_live = match read_live_file_with_guard(guard, &def.path) {
-        Ok(lf) => lf,
+    let def_file = match plan_cache.load(guard, &def.path, def_lang) {
+        Ok(file) => file,
         Err(c) => {
             conflicts.push(c);
             return Ok(None);
         }
     };
-    let def_tree =
-        plan_cache.parse_text(def_lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
 
     // Inspect definition AST node to determine whether it is a member and its export/visibility state.
-    let def_info = inspect_definition_ast(def_lang, def_tree.root_node(), def_live.bytes(), &def);
+    let def_info = inspect_definition_ast(
+        def_lang,
+        def_file.tree()?.root_node(),
+        def_file.live.bytes(),
+        &def,
+    );
 
     Ok(Some(ResolvedRenameTarget {
         def,
         def_lang,
-        def_live,
-        def_tree,
+        def_file,
         def_info,
         overload_lines,
     }))
@@ -263,11 +268,11 @@ pub(super) fn resolve_overload_group(
     if validate_repo_path_with_guard(guard, root, canon_root, first_path, true).is_err() {
         return Ok(None);
     }
-    let Ok(live) = read_live_file_with_guard(guard, first_path) else {
+    let Ok(file) = plan_cache.load(guard, first_path, lang) else {
         return Ok(None);
     };
-    let tree = plan_cache.parse_text(lang, &live.guarded.rel_path, &live.guarded.text)?;
-    let bytes = live.bytes();
+    let tree = file.tree()?;
+    let bytes = file.live.bytes();
 
     let mut impl_def: Option<DefEntry> = None;
     let mut overload_count = 0usize;
@@ -353,13 +358,8 @@ fn collect_rename_file_plans(
 
     // Collect DB reference lines per file for this symbol_id.
     let mut ref_lines_by_file: HashMap<String, BTreeSet<usize>> = HashMap::new();
-    for r in &graph.refs {
-        if r.symbol_id == def.id {
-            ref_lines_by_file
-                .entry(r.path.clone())
-                .or_default()
-                .insert(r.line);
-        }
+    for r in graph.refs_to(&[def.id])? {
+        ref_lines_by_file.entry(r.path).or_default().insert(r.line);
     }
 
     let mut cross_file_ref_count = ref_lines_by_file.keys().filter(|p| *p != &def.path).count();
@@ -394,7 +394,7 @@ fn collect_rename_file_plans(
 
         let mut owned_live_tree: Option<(LiveFile, Tree)> = None;
         let (live, tree) = if path == def.path {
-            (&resolved.def_live, &resolved.def_tree)
+            (&*resolved.def_file.live, resolved.def_file.tree()?)
         } else {
             if let Err(c) = validate_repo_path_with_guard(guard, root, canon_root, &path, true) {
                 if ref_lines_by_file.contains_key(&path) {
@@ -508,7 +508,7 @@ pub(super) fn cross_package_refs(def_path: &str, plans: &[FilePlan]) -> bool {
 }
 
 pub(super) fn find_matching_defs(
-    graph: &GraphData,
+    defs: &[DefEntry],
     name: &str,
     qualifier: Option<&str>,
     file_filter: Option<&str>,
@@ -517,7 +517,7 @@ pub(super) fn find_matching_defs(
     let mut mods: Vec<DefEntry> = Vec::new();
     let mut seen: HashSet<(String, usize, String)> = HashSet::new();
 
-    for d in &graph.defs {
+    for d in defs {
         if d.name != name {
             continue;
         }

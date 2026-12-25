@@ -16,8 +16,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CRATES = {"footnote", "footnote-code", "footnote-core", "footnote-fellowship", "footnote-library", "footnote-memory", "footnote-search",
-          "footnote-sqlcipher-rust", "footnote-launcher"}
+CRATES = {"footnote", "footnote-code", "footnote-core", "footnote-fellowship", "footnote-library", "footnote-memory", "footnote-prose-lint",
+          "footnote-search", "footnote-sqlcipher-rust", "footnote-launcher"}
 SUBJECT = re.compile(r"^(?P<type>[a-z]+)(\([^)]*\))?(?P<bang>!)?: ")
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
 

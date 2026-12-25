@@ -3,7 +3,6 @@ use super::{
     walk_impact_callers,
 };
 use anyhow::{Context, Result, bail};
-use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -493,6 +492,37 @@ pub(crate) fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<S
     Ok((String::from_utf8_lossy(&out.stdout).into_owned(), untracked))
 }
 
+/// One definition of a changed file.
+#[derive(Clone)]
+struct IndexedSym {
+    id: i64,
+    name: String,
+    kind: String,
+    path: String,
+    line: i64,
+    end_line: i64,
+}
+
+/// Ids or paths bound per `json_each(?1)` lookup.
+const LOOKUP_CHUNK: usize = 500;
+
+/// Run `sql` once per [`LOOKUP_CHUNK`] of `keys`, bound as one JSON array, and hand every row to `row`.
+fn for_each_chunk<T: serde::Serialize>(
+    c: &rusqlite::Connection,
+    sql: &str,
+    keys: &[T],
+    mut row: impl FnMut(&rusqlite::Row) -> rusqlite::Result<()>,
+) -> Result<()> {
+    let mut stmt = c.prepare(sql)?;
+    for chunk in keys.chunks(LOOKUP_CHUNK) {
+        let mut rows = stmt.query([serde_json::to_string(chunk)?])?;
+        while let Some(r) = rows.next()? {
+            row(r)?;
+        }
+    }
+    Ok(())
+}
+
 /// Map parsed diff hunks to enclosing symbols in `db` and compute external callers outside the diff set (#85).
 pub fn impact_from_diff(
     db: &Path,
@@ -504,23 +534,6 @@ pub fn impact_from_diff(
     limit: usize,
 ) -> Result<Value> {
     let c = open_reader(db)?;
-    let mut file_stmt = c.prepare("SELECT id, sha256 FROM files WHERE path = ?1")?;
-    let mut sym_stmt = c.prepare(
-        "SELECT id, name, kind, line, end_line
-         FROM symbols
-         WHERE file_id = ?1 AND kind != 'module'
-         ORDER BY line, end_line, name, id",
-    )?;
-
-    #[derive(Clone)]
-    struct IndexedSym {
-        id: i64,
-        name: String,
-        kind: String,
-        path: String,
-        line: i64,
-        end_line: i64,
-    }
 
     let mut changed_files_json = Vec::new();
     let mut changed_syms: Vec<IndexedSym> = Vec::new();
@@ -531,41 +544,76 @@ pub fn impact_from_diff(
     let racy_from = guard
         .as_ref()
         .and_then(|_| crate::sync::stamps_racy_from(&c));
-    let mut stamp_stmt = if racy_from.is_some() {
-        Some(c.prepare("SELECT size, mtime, sha256 FROM stamps WHERE path = ?1")?)
-    } else {
-        None
-    };
-    for df in diff_files {
-        let path = df.path.replace('\\', "/");
+    let paths: Vec<String> = diff_files
+        .iter()
+        .map(|d| d.path.replace('\\', "/"))
+        .collect();
+    let mut file_rows: HashMap<String, (i64, String)> = HashMap::new();
+    for_each_chunk(
+        &c,
+        "SELECT path, id, sha256 FROM files WHERE path IN (SELECT value FROM json_each(?1))",
+        &paths,
+        |r| {
+            file_rows.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+            Ok(())
+        },
+    )?;
+    let file_ids: Vec<i64> = file_rows.values().map(|row| row.0).collect();
+    let mut syms_by_file: HashMap<i64, Vec<IndexedSym>> = HashMap::new();
+    for_each_chunk(
+        &c,
+        "SELECT file_id, id, name, kind, line, end_line
+         FROM symbols
+         WHERE file_id IN (SELECT value FROM json_each(?1)) AND kind != 'module'
+         ORDER BY file_id, line, end_line, name, id",
+        &file_ids,
+        |r| {
+            syms_by_file.entry(r.get(0)?).or_default().push(IndexedSym {
+                id: r.get(1)?,
+                name: r.get(2)?,
+                kind: r.get(3)?,
+                path: String::new(),
+                line: r.get(4)?,
+                end_line: r.get(5)?,
+            });
+            Ok(())
+        },
+    )?;
+    // A stamp that cannot be read only means the file is hashed again.
+    let mut stamps: HashMap<String, (i64, i64, String)> = HashMap::new();
+    if racy_from.is_some() {
+        for_each_chunk(
+            &c,
+            "SELECT path, size, mtime, sha256 FROM stamps WHERE path IN (SELECT value FROM json_each(?1))",
+            &paths,
+            |r| {
+                if let (Ok(path), Ok(size), Ok(mtime), Ok(sha)) =
+                    (r.get(0), r.get(1), r.get(2), r.get(3))
+                {
+                    stamps.insert(path, (size, mtime, sha));
+                }
+                Ok(())
+            },
+        )?;
+    }
+    for (df, path) in diff_files.iter().zip(paths.iter().cloned()) {
         let hunks_json: Vec<[i64; 2]> = df
             .hunks
             .iter()
             .map(|h| hunk_display_range(*h, df.status))
             .collect();
-        let file_row: Option<(i64, String)> = file_stmt
-            .query_row([&path], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
+        let file_row = file_rows.get(&path);
         let mut file_matched: Vec<IndexedSym> = Vec::new();
         if let Some((file_id, indexed_sha)) = file_row {
-            let stamp_fresh = if let (Some(r), Some(racy), Some(stmt)) =
-                (root, racy_from, stamp_stmt.as_mut())
+            let stamp_fresh = if let (Some(r), Some(racy)) = (root, racy_from)
                 && indexed_sha.len() == 64
-                && let Ok(Some((size, mtime, sha))) = stmt
-                    .query_row([&path], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    })
-                    .optional()
+                && let Some((size, mtime, sha)) = stamps.get(&path)
                 && sha == indexed_sha
                 && let Ok(m) = std::fs::metadata(r.join(&path))
             {
                 let cur_size = i64::try_from(m.len()).unwrap_or(i64::MAX);
                 let cur_mtime = crate::ts::mtime_ns(&m);
-                cur_size == size && cur_mtime == mtime && cur_mtime < racy
+                cur_size == *size && cur_mtime == *mtime && cur_mtime < racy
             } else {
                 false
             };
@@ -577,7 +625,7 @@ pub fn impact_from_diff(
                     .filter(|_| indexed_sha.len() == 64)
                     .map(|g| g.read(&path))
             };
-            let changed = matches!(&disk, Some(Ok(now)) if now.sha256 != indexed_sha);
+            let changed = matches!(&disk, Some(Ok(now)) if now.sha256 != *indexed_sha);
             // A deleted file is its diff status's to report. One the guarded read refuses (a link, over the size cap, not
             // text, outside the root) cannot be vouched for: stale, though nothing says its lines moved.
             let unverified = matches!(disk, Some(Err(reason)) if reason != GuardReason::Missing);
@@ -590,18 +638,10 @@ pub fn impact_from_diff(
             // When the graph was indexed before uncommitted working-tree edits, its line numbers match the old side of the diff.
             let use_old_ranges =
                 df.status == DiffStatus::Deleted || (df.status == DiffStatus::Modified && changed);
-            let syms: Vec<IndexedSym> = sym_stmt
-                .query_map([file_id], |r| {
-                    Ok(IndexedSym {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        kind: r.get(2)?,
-                        path: path.clone(),
-                        line: r.get(3)?,
-                        end_line: r.get(4)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?;
+            let mut syms = syms_by_file.get(file_id).cloned().unwrap_or_default();
+            for sym in &mut syms {
+                sym.path.clone_from(&path);
+            }
             let spans: Vec<(i64, i64)> = syms.iter().map(|s| (s.line, s.end_line)).collect();
             let mut matched_ids: HashSet<i64> = HashSet::new();
             for h in &df.hunks {

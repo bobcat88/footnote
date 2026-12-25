@@ -389,6 +389,13 @@ fn extract_rust_bridges(
     py_funcs: &mut Vec<PyFuncDef>,
     tauri_cmds: &mut Vec<TauriCmdDef>,
 ) {
+    // Only these attributes arm a bridge; a file with none needs no comment strip.
+    if !["pymodule", "pyfunction", "tauri::command"]
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return;
+    }
     let stripped = strip_comments_preserve_lines(text, CommentStyle::C);
     let mut pending_pymodule = false;
     let mut pending_pyfunction = false;
@@ -554,6 +561,9 @@ fn extract_attr_name(line: &str) -> Option<String> {
 }
 
 fn extract_python_imports(text: &str, path: &str, block: &str, out: &mut Vec<PyImport>) {
+    if !text.contains("import") {
+        return;
+    }
     let stripped = strip_comments_preserve_lines(text, CommentStyle::Python);
     let mut buf = String::new();
     let mut start_line = 1usize;
@@ -648,6 +658,9 @@ fn extract_python_imports(text: &str, path: &str, block: &str, out: &mut Vec<PyI
 }
 
 fn extract_tauri_invokes(text: &str, path: &str, block: &str, out: &mut Vec<TauriInvoke>) {
+    if !text.contains("invoke") {
+        return;
+    }
     let stripped = strip_comments_preserve_lines(text, CommentStyle::C);
     let bytes = stripped.as_bytes();
     let needle = "invoke";

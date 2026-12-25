@@ -727,10 +727,22 @@ fn collect_code_slice(
         return ("missing_index", Vec::new());
     }
 
-    // One read-only open for every outline and lookup below; `pack` reads only their `symbols`.
-    let Ok(graph) = footnote_code::open_reader(&code_db) else {
-        return ("no_matches", Vec::new()); // as when every per-call open failed
-    };
+    // One pooled read-only connection for every outline and lookup; the MCP server keeps it between packs.
+    crate::code_pool::global_pool()
+        .with_conn(&code_db, |graph| {
+            Ok(code_slice_from(graph, files, task_symbols, task_tokens))
+        })
+        // As when every per-call open failed.
+        .unwrap_or(("no_matches", Vec::new()))
+}
+
+#[cfg(feature = "code")]
+fn code_slice_from(
+    graph: &rusqlite::Connection,
+    files: &mut [FileSummary],
+    task_symbols: &[(Option<String>, String)],
+    task_tokens: &BTreeSet<String>,
+) -> (&'static str, Vec<CodeSymbolSlice>) {
     let target_paths: BTreeSet<String> = files.iter().map(|f| f.path.clone()).collect();
     let mut candidate_syms: Vec<(Option<String>, String, bool)> = Vec::new();
     let mut seen_names: BTreeSet<(Option<String>, String)> = BTreeSet::new();
@@ -745,7 +757,7 @@ fn collect_code_slice(
 
     // 2. Enrich target files with outlines and harvest top symbols for graph lookup.
     for f in files.iter_mut() {
-        let Ok(outline) = footnote_code::outline_in(&graph, &f.path) else {
+        let Ok(outline) = footnote_code::outline_in(graph, &f.path) else {
             continue;
         };
         let syms = outline["symbols"].as_array().cloned().unwrap_or_default();
@@ -785,7 +797,7 @@ fn collect_code_slice(
         if slices.len() >= MAX_CODE_SYMBOLS * 2 {
             break;
         }
-        let Ok(v) = footnote_code::lookup_in(&graph, &sym_name, 6) else {
+        let Ok(v) = footnote_code::lookup_in(graph, &sym_name, 6) else {
             continue;
         };
         for s in v["symbols"].as_array().into_iter().flatten() {
@@ -1042,7 +1054,8 @@ fn collect_memories(
     // 2. Project-scoped locked decisions, gotchas, binding rules, and task-relevant fixes.
     // Query scoped memories directly (no discarded `count(*)` / `GROUP BY` from `list`, and no
     // 60/120 cap on `locked`/`binding` rules).
-    for row in fetch_scoped_pack_memories(&conn, &effective_scope) {
+    // An anchored memory is already in at a tier this step cannot improve, so it is not loaded again.
+    for row in fetch_scoped_pack_memories(&conn, &effective_scope, |id| by_id.contains_key(&id)) {
         let Some(mut item) = build_item(&row, 4, "decision") else {
             continue;
         };
@@ -1078,12 +1091,12 @@ fn collect_memories(
             only: Some(allowed_ids),
             ..Default::default()
         };
-        if let Ok(search_out) = crate::app::search(&conn, task, 16, &filters) {
-            let hit_ids: Vec<i64> = search_out["results"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|h| h["id"].as_i64())
+        // Ids only: the rows are loaded once, below.
+        if let Ok(found) = filters.lexical_recall(&conn, task, 16) {
+            let hit_ids: Vec<i64> = found
+                .hits
+                .iter()
+                .map(|h| h.id)
                 .filter(|id| !by_id.contains_key(id))
                 .collect();
             for row in fetch_active_public_memories(&conn, &hit_ids) {
@@ -1131,7 +1144,11 @@ fn has_memory_tags_table(conn: &rusqlite::Connection) -> bool {
 }
 
 #[cfg(feature = "memory")]
-fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str) -> Vec<Value> {
+fn fetch_scoped_pack_memories(
+    conn: &rusqlite::Connection,
+    effective_scope: &str,
+    loaded: impl Fn(i64) -> bool,
+) -> Vec<Value> {
     let mut scopes = vec![("global", 60i64)];
     if effective_scope != "global" && effective_scope != "personal" {
         scopes.push((effective_scope, 120i64));
@@ -1147,8 +1164,16 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
         ""
     };
 
+    // Only a fix or a tagged rule can be kept. The test runs outside the recency window, which stays the newest
+    // `?2` of all kinds.
+    let tagged_rule = if has_tags {
+        " OR EXISTS(SELECT 1 FROM memory_tags et WHERE et.source_id = r.source_id \
+         AND et.tag IN ('locked', 'binding', 'decision', 'gotcha'))"
+    } else {
+        ""
+    };
     let recent_sql = format!(
-        "SELECT c.id
+        "SELECT r.id FROM (SELECT c.id AS id, m.kind AS kind, s.id AS source_id
          FROM memories m
          CROSS JOIN sources s ON s.id = m.source_id
          CROSS JOIN chunks c ON c.source_id = s.id
@@ -1157,7 +1182,8 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
            AND {scope_expr} = ?1
            AND (m.kind != 'session' OR {scope_expr} != 'global'){handoff_guard}
          ORDER BY m.observed_at DESC, c.id DESC
-         LIMIT ?2"
+         LIMIT ?2) r
+         WHERE r.kind = 'fix'{tagged_rule}"
     );
     if let Ok(mut stmt) = conn.prepare_cached(&recent_sql) {
         for &(sc, lim) in &scopes {
@@ -1186,7 +1212,8 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
         }
     }
 
-    fetch_active_public_memories(conn, &seen_ids.into_iter().collect::<Vec<_>>())
+    let ids: Vec<i64> = seen_ids.into_iter().filter(|&id| !loaded(id)).collect();
+    fetch_active_public_memories(conn, &ids)
 }
 
 #[cfg(feature = "memory")]
@@ -2090,7 +2117,7 @@ mod tests {
             "cli",
         )
         .unwrap();
-        assert!(fetch_scoped_pack_memories(&c, "alpha").is_empty());
+        assert!(fetch_scoped_pack_memories(&c, "alpha", |_| false).is_empty());
     }
 
     #[cfg(feature = "memory")]
@@ -2214,7 +2241,7 @@ mod tests {
         conn.execute_batch("ALTER TABLE memory_origin RENAME COLUMN origin TO origin_gone")
             .unwrap();
 
-        let scoped = fetch_scoped_pack_memories(&conn, "proj");
+        let scoped = fetch_scoped_pack_memories(&conn, "proj", |_| false);
         assert!(
             scoped.iter().any(|r| r["text"] == "binding pack rule"),
             "tier-2 binding row must survive a failed tag/origin lookup, got {scoped:?}"

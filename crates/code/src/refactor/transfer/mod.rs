@@ -7,6 +7,7 @@ pub(super) use rewrite::{node_text_edit, quoted_js_text_edit};
 
 use self::rewrite::{
     prepare_dissolved_body, remove_self_dissolved_rust_refs, rewrite_moved_file_contents,
+    rewrite_moved_tree_contents,
 };
 use self::rust_mods::{
     check_rust_cross_boundary_visibility, has_rust_child_modules, plan_rust_mod_updates_on_move,
@@ -25,6 +26,7 @@ use super::{
     blocked_plan, collect_file_declarations, validate_non_overlapping_edits,
 };
 use std::path::Path;
+use std::rc::Rc;
 
 pub(super) struct TransferContext {
     pub(super) crates: Vec<RustCrate>,
@@ -320,6 +322,10 @@ pub(super) fn plan_move(
         ));
     }
 
+    // The source file is already read: cache it so the module checks below neither read nor parse it again.
+    let from_live = Rc::new(from_live);
+    let mut plan_cache = PlanFileCache::default();
+    let from_file = from_lang.map(|lang| plan_cache.adopt(&from_norm, lang, Rc::clone(&from_live)));
     let mut ctx = validate_transfer_module_graph(
         &guard,
         root,
@@ -331,7 +337,7 @@ pub(super) fn plan_move(
             from_live: &from_live,
             is_dissolve: false,
         },
-        PlanFileCache::default(),
+        plan_cache,
         &mut conflicts,
     )?;
     if !conflicts.is_empty() {
@@ -345,15 +351,28 @@ pub(super) fn plan_move(
     }
 
     // Stage 3: Rewrite moved file contents, parent Rust `mod` declarations, and workspace imports.
-    let moved_content = rewrite_moved_file_contents(
-        from_lang,
-        &from_live.guarded.text,
-        &from_norm,
-        &to_norm,
-        ctx.old_mod.as_ref(),
-        ctx.new_mod.as_ref(),
-        &mut conflicts,
-    )?;
+    let parsed = from_file.as_ref().and_then(|f| f.tree.as_ref().ok());
+    let moved_content = match (from_lang, parsed) {
+        (Some(lang), Some(tree)) => rewrite_moved_tree_contents(
+            lang,
+            tree,
+            &from_live.guarded.text,
+            &from_norm,
+            &to_norm,
+            ctx.old_mod.as_ref(),
+            ctx.new_mod.as_ref(),
+            &mut conflicts,
+        ),
+        _ => rewrite_moved_file_contents(
+            from_lang,
+            &from_live.guarded.text,
+            &from_norm,
+            &to_norm,
+            ctx.old_mod.as_ref(),
+            ctx.new_mod.as_ref(),
+            &mut conflicts,
+        )?,
+    };
 
     let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
     let mut shas: HashMap<String, String> = HashMap::new();
@@ -496,11 +515,11 @@ pub(super) fn plan_dissolve(
         }
     };
 
-    let lang = match (
+    let (lang, to_lang) = match (
         CodeLang::from_path(&from_norm),
         CodeLang::from_path(&to_norm),
     ) {
-        (Some(fl), Some(tl)) if fl.same_family(tl) => fl,
+        (Some(fl), Some(tl)) if fl.same_family(tl) => (fl, tl),
         _ => {
             conflicts.push(RefactorConflict::at(
                 "unsupported_language",
@@ -517,9 +536,19 @@ pub(super) fn plan_dissolve(
             ));
         }
     };
-    let from_tree =
-        plan_cache.parse_text(lang, &from_live.guarded.rel_path, &from_live.guarded.text)?;
-    let to_tree = plan_cache.parse_text(lang, &to_live.guarded.rel_path, &to_live.guarded.text)?;
+    let from_live = Rc::new(from_live);
+    let to_live = Rc::new(to_live);
+    let from_file = plan_cache.adopt(&from_norm, lang, Rc::clone(&from_live));
+    let to_file = plan_cache.adopt(&to_norm, to_lang, Rc::clone(&to_live));
+    let from_tree = from_file.tree()?;
+    // The dissolve reads the destination with the source's grammar; the cache keeps each file under its own.
+    let reparsed = (to_lang != lang)
+        .then(|| plan_cache.parse_text(lang, &to_live.guarded.rel_path, &to_live.guarded.text))
+        .transpose()?;
+    let to_tree = match &reparsed {
+        Some(tree) => tree,
+        None => to_file.tree()?,
+    };
 
     // Stage 2: Check symbol collisions, child modules, Rust visibility, and import cycles.
     check_dissolve_name_collisions(
@@ -527,8 +556,8 @@ pub(super) fn plan_dissolve(
             lang,
             from_norm: &from_norm,
             to_norm: &to_norm,
-            from_tree: &from_tree,
-            to_tree: &to_tree,
+            from_tree,
+            to_tree,
             from_bytes: from_live.bytes(),
             to_bytes: to_live.bytes(),
         },
@@ -581,7 +610,7 @@ pub(super) fn plan_dissolve(
         && lang == CodeLang::Rust
     {
         remove_self_dissolved_rust_refs(
-            &to_tree,
+            to_tree,
             to_live.bytes(),
             om,
             ctx.new_mod.as_ref(),
@@ -593,7 +622,7 @@ pub(super) fn plan_dissolve(
     append_dissolved_body_edit(
         &DissolveBodyCtx {
             lang,
-            from_tree: &from_tree,
+            from_tree,
             from_live: &from_live,
             from_norm: &from_norm,
             to_norm: &to_norm,

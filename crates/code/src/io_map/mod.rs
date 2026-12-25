@@ -513,11 +513,11 @@ fn resolve_target(
                     ranges: None,
                 });
             }
-            let prefix_like = format!("{norm}/%");
+            // `0` is the byte after `/`: the range is every path under `norm/`, read from the path index.
             let has_prefix: bool = c
                 .query_row(
-                    "SELECT 1 FROM files WHERE path LIKE ?1 LIMIT 1",
-                    [&prefix_like],
+                    "SELECT 1 FROM files WHERE path > ?1 AND path < ?2 LIMIT 1",
+                    [format!("{norm}/"), format!("{norm}0")],
                     |_| Ok(true),
                 )
                 .optional()

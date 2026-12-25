@@ -330,7 +330,7 @@ impl Binding {
 
     #[must_use]
     pub(crate) fn key(&self, db: &Path) -> Option<[u8; 32]> {
-        let db = db.canonicalize().ok()?;
+        let db = canonical_db(db)?;
         let mut hash = Sha256::new();
         let mut feed = |field: &[u8]| {
             hash.update((field.len() as u64).to_le_bytes());
@@ -373,6 +373,23 @@ impl Binding {
         let lock_name = format!("{stem}.lock");
         Some((stem, json_name, lock_name))
     }
+}
+
+/// `db.canonicalize()`, remembered for the last database: one hook asks for the same key on every binding and write.
+/// A failure is not remembered.
+fn canonical_db(db: &Path) -> Option<PathBuf> {
+    static LAST: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((asked, found)) = last.as_ref()
+        && asked == db
+    {
+        return Some(found.clone());
+    }
+    let found = db.canonicalize().ok()?;
+    *last = Some((db.to_path_buf(), found.clone()));
+    Some(found)
 }
 
 fn valid_session(session: &str) -> bool {
@@ -743,7 +760,7 @@ pub(crate) fn save_process_delivery(
         }
     };
     if wrote {
-        prune_stale_process_files(dir, &stem);
+        prune_process_files_if_due(dir, &stem);
     }
     Ok(())
 }
@@ -756,7 +773,7 @@ pub(crate) fn reset_process_delivery(
     db: &Path,
     delivery: &Delivery,
 ) -> Result<()> {
-    let Some((stem, filename, lock_filename)) = binding.process_filenames(db) else {
+    let Some((_, filename, lock_filename)) = binding.process_filenames(db) else {
         return Ok(());
     };
     if !delivery.matches(binding, db) {
@@ -793,7 +810,6 @@ pub(crate) fn reset_process_delivery(
         };
         write_process_delivery_unlocked(dir, &path, &fresh)?;
     }
-    prune_stale_process_files(dir, &stem);
     Ok(())
 }
 
@@ -828,7 +844,7 @@ pub(crate) fn update_process_delivery(
         }
     };
     if wrote {
-        prune_stale_process_files(dir, &stem);
+        prune_process_files_if_due(dir, &stem);
     }
     Ok(())
 }
@@ -885,6 +901,36 @@ fn remove_stale_pair(json_path: &Path, lock_path: &Path, remove_json: bool, now:
         }
     } else if remove_json && is_stale_regular_file(json_path, now) {
         let _ = fs::remove_file(json_path);
+    }
+}
+
+const PRUNE_STAMP: &str = ".proc-prune.stamp";
+
+/// Prune now and remember when, whatever the stamp says: `SessionStart`, once after all its bindings are reset.
+pub(crate) fn prune_process_files(dir: &Path) {
+    // Every file just reset is fresh, so no stem needs keeping.
+    prune_stale_process_files(dir, "");
+    stamp_prune(&dir.join(PRUNE_STAMP));
+}
+
+fn stamp_prune(stamp: &Path) {
+    if footnote_core::no_links(stamp).is_ok() {
+        // lint-ignore: let-underscore-write - a lost stamp only makes the next write prune again
+        let _ = fs::write(stamp, b"");
+    }
+}
+
+/// `prune_stale_process_files`, at most once per `PROCESS_FILE_TTL`: it lists the whole directory.
+fn prune_process_files_if_due(dir: &Path, keep_stem: &str) {
+    let stamp = dir.join(PRUNE_STAMP);
+    let recent = fs::symlink_metadata(&stamp)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+        .is_some_and(|age| age < PROCESS_FILE_TTL);
+    if !recent {
+        prune_stale_process_files(dir, keep_stem);
+        stamp_prune(&stamp);
     }
 }
 
@@ -1083,15 +1129,30 @@ mod proc_os {
         ))
     }
 
-    pub(super) fn current_parent_process() -> Option<ProcessIdentity> {
-        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that requires no closing.
-        let ppid = parent_pid_of_handle(unsafe { GetCurrentProcess() })?;
-        inspect_pid(ppid).map(|(id, _, _)| id)
+    type Inspected = (ProcessIdentity, Option<u32>, Option<String>);
+
+    /// Our parent as first inspected: its identity, parent and image name cannot change while we run.
+    static PARENT: std::sync::OnceLock<Option<Inspected>> = std::sync::OnceLock::new();
+
+    fn parent() -> Option<&'static Inspected> {
+        PARENT
+            .get_or_init(|| {
+                // SAFETY: `GetCurrentProcess` returns a pseudo-handle that requires no closing.
+                inspect_pid(parent_pid_of_handle(unsafe { GetCurrentProcess() })?)
+            })
+            .as_ref()
     }
 
-    pub(super) fn hook_shell_grandparent(parent: ProcessIdentity) -> Option<ProcessIdentity> {
-        let (verified, gppid, exe) = inspect_pid(parent.pid)?;
-        if verified.start_time != parent.start_time {
+    pub(super) fn current_parent_process() -> Option<ProcessIdentity> {
+        parent().map(|(id, _, _)| *id)
+    }
+
+    pub(super) fn hook_shell_grandparent(of: ProcessIdentity) -> Option<ProcessIdentity> {
+        let (verified, gppid, exe) = match parent().filter(|(id, _, _)| id.pid == of.pid) {
+            Some(known) => known.clone(),
+            None => inspect_pid(of.pid)?,
+        };
+        if verified.start_time != of.start_time {
             return None;
         }
         if !exe.as_deref().is_some_and(is_transient_shell_name) {
@@ -1122,12 +1183,26 @@ mod proc_os {
         (start_time > 0).then_some((comm, ppid, start_time))
     }
 
+    /// Our parent's `stat` as first read, with its PID.
+    static PARENT: std::sync::OnceLock<(u32, (String, u32, u64))> = std::sync::OnceLock::new();
+
+    fn stat_of(pid: u32) -> Option<(String, u32, u64)> {
+        if let Some((known, stat)) = PARENT.get()
+            && *known == pid
+        {
+            return Some(stat.clone());
+        }
+        parse_proc_stat(&pid.to_string())
+    }
+
     pub(super) fn current_parent_process() -> Option<ProcessIdentity> {
         let (_, ppid, _) = parse_proc_stat("self")?;
         if ppid <= 1 {
             return None;
         }
-        let (_, _, start_time) = parse_proc_stat(&ppid.to_string())?;
+        let stat = stat_of(ppid)?;
+        let start_time = stat.2;
+        let _ = PARENT.set((ppid, stat));
         Some(ProcessIdentity {
             pid: ppid,
             start_time,
@@ -1135,7 +1210,7 @@ mod proc_os {
     }
 
     pub(super) fn hook_shell_grandparent(parent: ProcessIdentity) -> Option<ProcessIdentity> {
-        let (comm, gppid, start_time) = parse_proc_stat(&parent.pid.to_string())?;
+        let (comm, gppid, start_time) = stat_of(parent.pid)?;
         if start_time != parent.start_time || gppid <= 1 || !is_transient_shell_name(&comm) {
             return None;
         }

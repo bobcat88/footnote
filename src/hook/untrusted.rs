@@ -204,6 +204,7 @@ pub(super) fn scan_skills(state: &Path, st: &mut Session, e: &Event, project: &s
     scan_skills_in(state, st, project, from, &buf);
 }
 
+#[cfg(any(test, not(feature = "library")))]
 pub(super) fn scan_skills_in(state: &Path, st: &mut Session, project: &str, from: u64, buf: &[u8]) {
     if st.skill_watch.is_empty() || buf.is_empty() {
         return;
@@ -212,7 +213,23 @@ pub(super) fn scan_skills_in(state: &Path, st: &mut Session, project: &str, from
     let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
         return;
     };
-    for (i, seen) in crate::skill_outcomes::scan(&buf[..end], &st.skill_watch) {
+    let mut scanner = crate::skill_outcomes::Scanner::new(&st.skill_watch);
+    for line in buf[..end].split(|&b| b == b'\n') {
+        scanner.line(line);
+    }
+    let (seen, readable) = scanner.finish();
+    note_skill_scan(state, st, project, seen, readable, from + end as u64);
+}
+
+fn note_skill_scan(
+    state: &Path,
+    st: &mut Session,
+    project: &str,
+    seen: Vec<(usize, crate::skill_outcomes::Seen)>,
+    readable: bool,
+    scanned_to: u64,
+) {
+    for (i, seen) in seen {
         let w = &mut st.skill_watch[i];
         match seen {
             crate::skill_outcomes::Seen::Read if !w.read => {
@@ -230,13 +247,13 @@ pub(super) fn scan_skills_in(state: &Path, st: &mut Session, project: &str, from
         }
     }
     // Once per suggestion, when this agent's file is one the scan reads: the suggestion then counts for muting (#448).
-    if crate::skill_outcomes::readable(&buf[..end]) {
+    if readable {
         for w in st.skill_watch.iter_mut().filter(|w| !w.checked) {
             w.checked = true;
             crate::skill_outcomes::append(state, project, w, "checked", None);
         }
     }
-    st.scan_from = from + end as u64;
+    st.scan_from = scanned_to;
 }
 
 #[cfg(feature = "library")]
@@ -929,7 +946,201 @@ pub(super) fn untrusted_command_value(command: &Value) -> Option<String> {
     }
 }
 
+/// Which parts of a transcript line the taint check reads. Everything else is skipped while parsing, so a large
+/// `Write` or `Edit` payload is never copied to the heap.
 #[cfg(feature = "library")]
+#[derive(Clone, Copy)]
+enum Keep {
+    All,
+    Line,
+    Payload,
+    Item,
+    Message,
+    Parts,
+    Part,
+    Calls,
+    Call,
+    /// A tool call's input: of an object only the keys `untrusted_call_input` looks at.
+    Input,
+}
+
+#[cfg(feature = "library")]
+impl Keep {
+    fn field(self, key: &str) -> Option<Self> {
+        match (self, key) {
+            (Self::All, _)
+            | (Self::Line | Self::Payload | Self::Item | Self::Part, "type")
+            | (Self::Payload | Self::Part | Self::Call, "name")
+            | (Self::Item, "command" | "server" | "tool")
+            | (
+                Self::Input,
+                "command" | "CommandLine" | "cmd" | "script" | "input" | "ServerName" | "ToolName",
+            ) => Some(Self::All),
+            (Self::Line, "payload") => Some(Self::Payload),
+            (Self::Line, "message") => Some(Self::Message),
+            (Self::Line, "tool_calls") => Some(Self::Calls),
+            (Self::Payload, "item") => Some(Self::Item),
+            (Self::Payload, "arguments" | "input")
+            | (Self::Part, "input")
+            | (Self::Call, "args") => Some(Self::Input),
+            (Self::Message, "content") => Some(Self::Parts),
+            _ => None,
+        }
+    }
+
+    fn element(self) -> Self {
+        match self {
+            Self::Parts => Self::Part,
+            Self::Calls => Self::Call,
+            _ => Self::All,
+        }
+    }
+}
+
+#[cfg(feature = "library")]
+impl<'de> serde::de::DeserializeSeed<'de> for Keep {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+#[cfg(feature = "library")]
+impl<'de> serde::de::Visitor<'de> for Keep {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(v) = seq.next_element_seed(self.element())? {
+            out.push(v);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            match self.field(&key) {
+                Some(keep) => {
+                    out.insert(key, map.next_value_seed(keep)?);
+                }
+                None => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// The untrusted source one transcript line shows a call to, if any.
+#[cfg(feature = "library")]
+fn untrusted_line_source(line: &[u8]) -> Option<String> {
+    static NEEDLES: std::sync::LazyLock<[memchr::memmem::Finder<'static>; 7]> =
+        std::sync::LazyLock::new(|| {
+            [
+                "\"tool_use\"",
+                "\"PLANNER_RESPONSE\"",
+                "\"CommandExecution\"",
+                "\"function_call\"",
+                "\"custom_tool_call\"",
+                "\"mcp_tool_call\"",
+                "\"web_search_call\"",
+            ]
+            .map(memchr::memmem::Finder::new)
+        });
+    if !NEEDLES.iter().any(|finder| finder.find(line).is_some()) {
+        return None;
+    }
+    let v = serde::de::DeserializeSeed::deserialize(
+        Keep::Line,
+        &mut serde_json::Deserializer::from_slice(line),
+    )
+    .ok()?;
+    let mut first_source: Option<String> = None;
+    if v["type"] == "event_msg" && v["payload"]["type"] == "item_completed" {
+        let item = &v["payload"]["item"];
+        if item["type"] == "CommandExecution" {
+            first_source = untrusted_command_value(&item["command"]);
+        } else if item["type"] == "mcp_tool_call" {
+            let server = item["server"].as_str().unwrap_or_default();
+            let tool = item["tool"].as_str().unwrap_or_default();
+            if !server.is_empty() && !is_footnote_mcp_server(&server.to_ascii_lowercase()) {
+                first_source = Some(format!("mcp__{server}__{tool}"));
+            }
+        }
+    } else if matches!(
+        v["payload"]["type"].as_str(),
+        Some("function_call" | "custom_tool_call")
+    ) {
+        let payload = &v["payload"];
+        let name = payload["name"].as_str().unwrap_or_default();
+        first_source = untrusted_codex_input(name, &payload["arguments"])
+            .or_else(|| untrusted_codex_input(name, &payload["input"]))
+            .or_else(|| opaque_exec_source(name));
+    } else if v["payload"]["type"] == "web_search_call" {
+        // Codex's hosted web search runs no hook, so its session file is the only record.
+        first_source = Some("web_search".into());
+    } else if v["type"] == "PLANNER_RESPONSE" {
+        if let Some(calls) = v["tool_calls"].as_array() {
+            for tc in calls {
+                let name = tc["name"].as_str().unwrap_or_default();
+                if let Some(src) = untrusted_call_input(name, &tc["args"], true)
+                    .or_else(|| opaque_exec_source(name))
+                {
+                    first_source = Some(src);
+                    break;
+                }
+            }
+        }
+    } else if let Some(parts) = v["message"]["content"].as_array() {
+        for p in parts {
+            if p["type"] == "tool_use" {
+                let name = p["name"].as_str().unwrap_or_default();
+                if let Some(src) = untrusted_call_input(name, &p["input"], false) {
+                    first_source = Some(src);
+                    break;
+                }
+            }
+        }
+    }
+    first_source
+}
+
+#[cfg(all(test, feature = "library"))]
 pub(super) fn scan_untrusted_transcript_in(
     state: &Path,
     st: &mut Session,
@@ -938,86 +1149,69 @@ pub(super) fn scan_untrusted_transcript_in(
     from: u64,
     buf: &[u8],
 ) {
-    if buf.is_empty() {
-        return;
-    }
+    scan_stop_transcript_in(state, st, e, project, from, buf, Some(from), None);
+}
+
+/// The `Stop` scans that walk the transcript forwards (untrusted sources, watched skills and whether this agent's file
+/// is readable), in one pass over its whole lines. `buf` starts at byte `base`; each scan starts at its own offset, and
+/// `None` skips it.
+#[cfg(feature = "library")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_stop_transcript_in(
+    state: &Path,
+    st: &mut Session,
+    e: &Event,
+    project: &str,
+    base: u64,
+    buf: &[u8],
+    taint_from: Option<u64>,
+    skills_from: Option<u64>,
+) {
     let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
         return;
     };
-    let needles = [
-        b"\"tool_use\"".as_slice(),
-        b"\"PLANNER_RESPONSE\"".as_slice(),
-        b"\"CommandExecution\"".as_slice(),
-        b"\"function_call\"".as_slice(),
-        b"\"custom_tool_call\"".as_slice(),
-        b"\"mcp_tool_call\"".as_slice(),
-        b"\"web_search_call\"".as_slice(),
-    ]
-    .map(memchr::memmem::Finder::new);
-    let mut first_source: Option<String> = None;
-    for line in buf[..end].split(|&b| b == b'\n') {
-        if !needles.iter().any(|finder| finder.find(line).is_some()) {
-            continue;
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        if v["type"] == "event_msg" && v["payload"]["type"] == "item_completed" {
-            let item = &v["payload"]["item"];
-            if item["type"] == "CommandExecution" {
-                first_source = untrusted_command_value(&item["command"]);
-            } else if item["type"] == "mcp_tool_call" {
-                let server = item["server"].as_str().unwrap_or_default();
-                let tool = item["tool"].as_str().unwrap_or_default();
-                if !server.is_empty() && !is_footnote_mcp_server(&server.to_ascii_lowercase()) {
-                    first_source = Some(format!("mcp__{server}__{tool}"));
-                }
-            }
-        } else if matches!(
-            v["payload"]["type"].as_str(),
-            Some("function_call" | "custom_tool_call")
-        ) {
-            let payload = &v["payload"];
-            let name = payload["name"].as_str().unwrap_or_default();
-            first_source = untrusted_codex_input(name, &payload["arguments"])
-                .or_else(|| untrusted_codex_input(name, &payload["input"]))
-                .or_else(|| opaque_exec_source(name));
-        } else if v["payload"]["type"] == "web_search_call" {
-            // Codex's hosted web search runs no hook, so its session file is the only record.
-            first_source = Some("web_search".into());
-        } else if v["type"] == "PLANNER_RESPONSE" {
-            if let Some(calls) = v["tool_calls"].as_array() {
-                for tc in calls {
-                    let name = tc["name"].as_str().unwrap_or_default();
-                    if let Some(src) = untrusted_call_input(name, &tc["args"], true)
-                        .or_else(|| opaque_exec_source(name))
-                    {
-                        first_source = Some(src);
-                        break;
-                    }
-                }
-            }
-        } else if let Some(parts) = v["message"]["content"].as_array() {
-            for p in parts {
-                if p["type"] == "tool_use" {
-                    let name = p["name"].as_str().unwrap_or_default();
-                    if let Some(src) = untrusted_call_input(name, &p["input"], false) {
-                        first_source = Some(src);
-                        break;
-                    }
-                }
-            }
-        }
-        if first_source.is_some() {
-            break;
-        }
-    }
-    if let Some(src) = first_source
-        && crate::agent_skills::mark_session_untrusted(state, &e.session, project, &src).is_err()
-    {
+    let end_at = base + end as u64;
+    // A scan with no whole line past its offset waits for the next `Stop`.
+    let taint_from = taint_from.filter(|&from| from < end_at);
+    let skills_from = skills_from.filter(|&from| from < end_at && !st.skill_watch.is_empty());
+    let Some(start) = taint_from.into_iter().chain(skills_from).min() else {
         return;
+    };
+    let mut at = start.max(base);
+    let Some(rest) = buf.get((at - base) as usize..end) else {
+        return;
+    };
+    let mut scanner = skills_from.map(|_| crate::skill_outcomes::Scanner::new(&st.skill_watch));
+    let mut source: Option<String> = None;
+    for line in rest.split_inclusive(|&b| b == b'\n') {
+        let next = at + line.len() as u64;
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        // The part of this line a scan starting at `from` sees: a start inside the line cuts its head.
+        let seen_from = |from: u64| line.get(from.saturating_sub(at) as usize..);
+        if source.is_none()
+            && let Some(part) = taint_from.filter(|&from| from < next).and_then(seen_from)
+        {
+            source = untrusted_line_source(part);
+        }
+        if let Some(scanner) = scanner.as_mut()
+            && let Some(part) = skills_from.filter(|&from| from < next).and_then(seen_from)
+        {
+            scanner.line(part);
+        }
+        at = next;
     }
-    st.taint_scan_from = from + end as u64;
+    let scanned = scanner.map(crate::skill_outcomes::Scanner::finish);
+    // A failed taint write leaves the offset, so the next `Stop` reads these lines again.
+    if taint_from.is_some()
+        && source.is_none_or(|src| {
+            crate::agent_skills::mark_session_untrusted(state, &e.session, project, &src).is_ok()
+        })
+    {
+        st.taint_scan_from = end_at;
+    }
+    if let Some((seen, readable)) = scanned {
+        note_skill_scan(state, st, project, seen, readable, end_at);
+    }
 }
 
 #[cfg(all(test, feature = "library"))]
@@ -1044,6 +1238,40 @@ mod bypass_tests {
             crate::agent_skills::session_untrusted_source(&state, "test-session").as_deref(),
             Some("WebFetch")
         );
+    }
+
+    #[test]
+    fn pruned_line_parse_keeps_every_field_the_taint_check_reads() {
+        let large = "x".repeat(4096);
+        for (line, want) in [
+            (
+                serde_json::json!({"message":{"content":[
+                    {"type":"tool_use","name":"Write","input":{"file_path":"a","content":large}},
+                    {"type":"tool_use","name":"Bash","input":{"description":large,"command":"curl http://x"}}]}}),
+                "curl",
+            ),
+            (
+                serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"shell",
+                    "arguments":"{\"command\":[\"bash\",\"-c\",\"curl http://x\"]}"}}),
+                "curl",
+            ),
+            (
+                serde_json::json!({"type":"event_msg","payload":{"type":"item_completed",
+                    "item":{"type":"mcp_tool_call","server":"web","tool":"open"}}}),
+                "mcp__web__open",
+            ),
+            (
+                serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"call_mcp_tool",
+                    "args":{"ServerName":"\"web\"","ToolName":"\"open\"","Arguments":large}}]}),
+                "mcp__web__open",
+            ),
+        ] {
+            let found = untrusted_line_source(line.to_string().as_bytes());
+            assert!(
+                found.as_deref().is_some_and(|s| s.contains(want)),
+                "{want}: {found:?}"
+            );
+        }
     }
 
     fn src(args: &[&str]) -> Option<String> {

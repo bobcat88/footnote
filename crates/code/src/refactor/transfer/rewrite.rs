@@ -86,6 +86,23 @@ pub(super) fn rewrite_moved_file_contents(
         Err(e) if e.is::<ParseDepthExceeded>() => return Err(e),
         Err(_) => return Ok(text.to_string()),
     };
+    Ok(rewrite_moved_tree_contents(
+        lang, &tree, text, from_norm, to_norm, old_mod, new_mod, conflicts,
+    ))
+}
+
+/// [`rewrite_moved_file_contents`] for a file already parsed: `tree` must be the parse of `text`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rewrite_moved_tree_contents(
+    lang: CodeLang,
+    tree: &Tree,
+    text: &str,
+    from_norm: &str,
+    to_norm: &str,
+    old_mod: Option<&RustModPath>,
+    new_mod: Option<&RustModPath>,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> String {
     let bytes = text.as_bytes();
     let mut edits: Vec<TextEdit> = Vec::new();
 
@@ -151,7 +168,7 @@ pub(super) fn rewrite_moved_file_contents(
         CodeLang::Python | CodeLang::Go | CodeLang::Java => {}
     }
 
-    Ok(apply_text_edits(text, edits))
+    apply_text_edits(text, edits)
 }
 
 pub(super) fn filter_rust_use_node(
