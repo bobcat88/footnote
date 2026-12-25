@@ -21,19 +21,28 @@ const SCRUBBED_AGENT_HOME_VARS: &[&str] =
 ///
 /// Sets `FOOTNOTE_STATE_DIR` to `state`, points `FOOTNOTE_POLICY_FILE` at a
 /// non-existent sentinel inside `state` so host `/etc/footnote/policy.json` or
-/// `%ProgramData%/footnote/policy.json` cannot leak into tests, and scrubs
-/// `GIT_*` and agent config-home environment variables inherited from hooks,
-/// worktree shells, or the host environment.
+/// `%ProgramData%/footnote/policy.json` cannot leak into tests, sets
+/// `FOOTNOTE_INSTALL_SKIP_DAEMON=1` so `install` calls cannot mutate host
+/// scheduled tasks or services, and scrubs `GIT_*` and agent config-home
+/// environment variables inherited from hooks, worktree shells, or the host
+/// environment.
 #[allow(dead_code)]
 pub fn cli_cmd(state: &Path) -> assert_cmd::Command {
     cli_cmd_for(assert_cmd::cargo::cargo_bin!("footnote"), state)
 }
 
+/// Build an isolated `assert_cmd::Command` for an arbitrary `footnote` binary
+/// path.
+///
+/// Applies the same isolation as [`cli_cmd`]: sets `FOOTNOTE_STATE_DIR`,
+/// `FOOTNOTE_POLICY_FILE`, and `FOOTNOTE_INSTALL_SKIP_DAEMON=1`, and scrubs
+/// `GIT_*` and agent config-home environment variables.
 #[allow(dead_code)]
 pub fn cli_cmd_for(exe: impl AsRef<std::ffi::OsStr>, state: &Path) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::new(exe);
     cmd.env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"));
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("FOOTNOTE_INSTALL_SKIP_DAEMON", "1");
     for (var, _) in std::env::vars_os() {
         if var
             .to_string_lossy()
@@ -71,11 +80,16 @@ pub fn std_cmd(state: &Path) -> Command {
 
 /// Build an isolated `std::process::Command` for an arbitrary `footnote`
 /// binary path (for example, a copied executable in binary-replacement tests).
+///
+/// Applies the same isolation as [`cli_cmd`]: sets `FOOTNOTE_STATE_DIR`,
+/// `FOOTNOTE_POLICY_FILE`, and `FOOTNOTE_INSTALL_SKIP_DAEMON=1`, and scrubs
+/// `GIT_*` and agent config-home environment variables.
 #[allow(dead_code)]
 pub fn std_cmd_for(exe: &Path, state: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"));
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("FOOTNOTE_INSTALL_SKIP_DAEMON", "1");
     for (var, _) in std::env::vars_os() {
         if var
             .to_string_lossy()

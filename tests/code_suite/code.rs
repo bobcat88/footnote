@@ -18,6 +18,16 @@ fn run(state: &Path, args: &[&str], autosync: bool) -> Value {
     if !autosync {
         cmd.env("FOOTNOTE_CODE_AUTOSYNC", "0");
     }
+    // Plain `code-index` without `--deep` or `--precise-upgrade` is parser-only in this
+    // helper; forcing `FOOTNOTE_CODE_PARSER=1` prevents `index_fast` from spawning a detached
+    // background `--precise-upgrade` child that can hold handles in `TempDir` on Windows and
+    // leave `.tmp*` directories behind after the test exits.
+    if args.first().copied() == Some("code-index")
+        && !args.contains(&"--deep")
+        && !args.contains(&"--precise-upgrade")
+    {
+        cmd.env("FOOTNOTE_CODE_PARSER", "1");
+    }
     let out = cmd
         .env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
@@ -641,6 +651,7 @@ fn impact_walks_callers_level_by_level_and_lists_tests_apart() {
     let run = |args: &[&str]| -> serde_json::Value {
         let out = crate::common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
+            .env("FOOTNOTE_CODE_PARSER", "1")
             .env("PATH", dir.path().join("empty"))
             .args(args)
             .output()
@@ -761,6 +772,7 @@ fn unresolved_calls_are_reported_and_guesses_stay_apart() {
         let mut c = crate::common::cli_cmd(state);
         c.env("FOOTNOTE_STATE_DIR", state)
             .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
+            .env("FOOTNOTE_CODE_PARSER", "1")
             .env("PATH", dir.path().join("empty"))
             .args(args);
         if guesses {
@@ -1698,6 +1710,7 @@ export async function triggerSync() {
     let run = |args: &[&str]| -> Value {
         let out = crate::common::cli_cmd(&state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .env("FOOTNOTE_CODE_PARSER", "1")
             .env("PATH", dir.path().join("empty"))
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -1942,6 +1955,7 @@ mod tests {
     let ts_state = dir.path().join("ts_state");
     let ts_idx_out = crate::common::cli_cmd(&ts_state)
         .env("FOOTNOTE_POLICY_FILE", ts_state.join("no-policy.json"))
+        .env("FOOTNOTE_CODE_PARSER", "1")
         .env("PATH", dir.path().join("empty"))
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
