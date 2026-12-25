@@ -1,6 +1,6 @@
 //! The option catalogue: every key with its default, allowed values, gain and cost.
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
 /// Default handoff lifetime in hours (`memory.handoff_ttl_hours`).
@@ -57,12 +57,12 @@ fn option(key: &'static str, default: Value, gain: &'static str, cost: &'static 
 }
 
 fn bool_opt(key: &'static str, on: bool, gain: &'static str, cost: &'static str) -> OptionSpec {
-    option(key, json!(on), gain, cost)
+    option(key, on.into(), gain, cost)
 }
 
 /// A directory path; the empty default means Footnote's own location.
 fn dir_opt(key: &'static str, gain: &'static str, cost: &'static str) -> OptionSpec {
-    option(key, json!(""), gain, cost)
+    option(key, "".into(), gain, cost)
 }
 
 /// `range` is inclusive.
@@ -75,7 +75,7 @@ fn int_opt(
 ) -> OptionSpec {
     OptionSpec {
         range: Some(range),
-        ..option(key, json!(default), gain, cost)
+        ..option(key, default.into(), gain, cost)
     }
 }
 
@@ -88,7 +88,7 @@ fn choice_opt(
 ) -> OptionSpec {
     OptionSpec {
         choices: Some(choices),
-        ..option(key, json!(default), gain, cost)
+        ..option(key, default.into(), gain, cost)
     }
 }
 
