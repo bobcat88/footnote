@@ -2,7 +2,7 @@
 edition = "2024"
 rust-version = "1.88.0"
 name = "libsqlite3-sys"
-version = "0.40.0"
+version = "0.41.0"
 authors = ["The rusqlite developers"]
 build = "build.rs"
 links = "sqlite3"
@@ -26,7 +26,7 @@ bundled-sqlcipher = [
     "bundled",
     "dep:sqlcipher-src",
 ]
-# Pure-Rust SQLCipher 4.20 custom crypto provider (ADR 0003, #104).
+# Pure-Rust SQLCipher 4.22 custom crypto provider (ADR 0003, #104).
 bundled-sqlcipher-custom = [
     "bundled-sqlcipher",
     "dep:footnote-sqlcipher-rust",
@@ -36,6 +36,7 @@ bundled-sqlcipher-custom = [
 bundled-sqlcipher-vendored-openssl = [
     "bundled-sqlcipher-custom",
 ]
+bundled-wasm = []
 bundled-windows = [
     "cc",
     "bundled_bindings",
@@ -51,6 +52,7 @@ preupdate_hook = []
 session = []
 sqlcipher = []
 unlock_notify = []
+wasm-bindgen = []
 wasm32-wasi-vfs = []
 with-asan = []
 
@@ -67,5 +69,5 @@ version = "1.2.27"
 optional = true
 
 [build-dependencies.sqlcipher-src]
-version = "=420.0.0"
+version = "=422.0.0"
 optional = true

@@ -1,6 +1,6 @@
 #![cfg(feature = "encryption")]
 
-//! End-to-end SQLCipher 4.20 + `crates/sqlcipher-rust` wire-format KAT, cross-interop,
+//! End-to-end SQLCipher 4.22 + `crates/sqlcipher-rust` wire-format KAT, cross-interop,
 //! tamper-detection, and `#22`/`#23` (`copy_encrypted` + `footnote-recovery-v1`) tests.
 
 use aes::Aes256;
@@ -65,7 +65,7 @@ fn sqlcipher_uses_pure_rust_provider_with_expected_v4_metadata() {
         .pragma_query_value(None, "cipher_version", |r| r.get(0))
         .unwrap();
     assert!(
-        version.starts_with("4.20."),
+        version.starts_with("4.22."),
         "unexpected SQLCipher version: {version}"
     );
 

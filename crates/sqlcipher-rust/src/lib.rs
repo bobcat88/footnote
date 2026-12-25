@@ -56,7 +56,7 @@ const PROVIDER_NAME: &CStr = c"footnote-rust-crypto";
 const CIPHER_NAME: &CStr = c"aes-256-cbc";
 const PROVIDER_VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
-/// Exact C ABI layout of `struct sqlcipher_provider` in SQLCipher 4.20.0 (`sqlcipher.h`).
+/// Exact C ABI layout of `struct sqlcipher_provider` in SQLCipher 4.22.0 (`sqlcipher.h`).
 #[repr(C)]
 pub struct SqlcipherProvider {
     pub init: Option<unsafe extern "C" fn() -> c_int>,

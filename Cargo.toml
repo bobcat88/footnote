@@ -30,7 +30,7 @@ aes = { version = "0.9", features = ["zeroize"] }
 cbc = { version = "0.2", default-features = false, features = ["zeroize"] }
 anyhow = "1"
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
-rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Audit MAC comparison, already locked through zip.
@@ -226,7 +226,7 @@ cbc.workspace = true
 interprocess.workspace = true
 
 # Workspace patch for libsqlite3-sys 0.40.0 until upstream ships `bundled-sqlcipher-custom` (ADR 0003, #104).
-# Plain builds compile SQLite 3.54.1 without SQLITE_HAS_CODEC; `--features encryption` compiles SQLCipher 4.20.0
+# Plain builds compile SQLite 3.55.0 without SQLITE_HAS_CODEC; `--features encryption` compiles SQLCipher 4.22.0
 # with `-DSQLCIPHER_CRYPTO_CUSTOM=footnote_rust_crypto_setup` (zero OpenSSL, Perl, or NASM).
 [patch.crates-io]
 libsqlite3-sys = { path = "crates/sqlcipher-rust/libsqlite3-sys-patch" }
