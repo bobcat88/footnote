@@ -9,13 +9,21 @@ and the embedding helper check before every use.
 """
 import hashlib
 import json
+import os
 import re
-import shutil
 import sys
+import tempfile
 from pathlib import Path
+import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+CHUNK_BYTES = 1024 * 1024
+MAX_ARTIFACT_BYTES = {
+    "tokenizer.json": 64 * 1024 * 1024,
+    "model.onnx": 512 * 1024 * 1024,
+}
 CANDIDATES = {
     # Default pair (benchmark protocol v1, see BENCHMARKS.md): a multilingual model and an English one, blended 50/50.
     "bekko-a8m": {
@@ -50,9 +58,101 @@ CANDIDATES = {
 }
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        scheme = urllib.parse.urlsplit(resolved).scheme.lower()
+        if scheme != "https":
+            raise urllib.error.URLError(f"refusing non-HTTPS redirect to {scheme or 'unknown'}://")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _build_https_opener():
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPSHandler(),
+        _HttpsOnlyRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.UnknownHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_HTTPS_OPENER = _build_https_opener()
+
+
+def _open_https(url, timeout=120):
+    if urllib.parse.urlsplit(url).scheme.lower() != "https":
+        raise urllib.error.URLError(f"refusing non-HTTPS URL: {url}")
+    return _HTTPS_OPENER.open(url, timeout=timeout)
+
+
+def _reject_symlink(target, label):
+    if target.is_symlink():
+        raise SystemExit(f"{label}: refusing symlink {target}")
+
+
 def _sha256(path):
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _download_to_temp(url, destination, max_bytes, label):
+    with _open_https(url, timeout=120) as resp:
+        headers = getattr(resp, "headers", None)
+        if headers is not None:
+            raw_len = headers.get("Content-Length")
+            if raw_len is not None:
+                try:
+                    announced = int(raw_len)
+                except ValueError:
+                    announced = None
+                if announced is not None and announced > max_bytes:
+                    raise SystemExit(
+                        f"{label}: announced Content-Length {announced} exceeds cap of {max_bytes} bytes"
+                    )
+        fd, tmp_name = tempfile.mkstemp(prefix=".download-", suffix=".partial", dir=destination)
+        tmp_path = Path(tmp_name)
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with os.fdopen(fd, "wb") as out:
+                fd = None
+                while True:
+                    chunk = resp.read(CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise SystemExit(f"{label}: download exceeded cap of {max_bytes} bytes")
+                    hasher.update(chunk)
+                    out.write(chunk)
+            return tmp_path, hasher.hexdigest(), total
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
+def _write_atomic_text(destination, target, text, label):
+    _reject_symlink(target, label)
+    fd, tmp_name = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=destination)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+            fd = None
+            out.write(text)
+        _reject_symlink(target, label)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def provision(name):
@@ -61,31 +161,43 @@ def provision(name):
         if not re.fullmatch(r"[0-9a-f]{64}", r["sha256"].get(local, "")):
             raise SystemExit(f"{name}/{local}: no pinned sha256 in CANDIDATES; refusing to provision unverified files")
     destination = ROOT / "artifacts/models" / name
+    for part in (ROOT / "artifacts", ROOT / "artifacts/models", destination):
+        _reject_symlink(part, name)
     destination.mkdir(parents=True, exist_ok=True)
+    _reject_symlink(destination, name)
     artifacts = {}
     for remote, local in [("tokenizer.json", "tokenizer.json"), (r["onnx"], "model.onnx")]:
         path = destination / local
+        _reject_symlink(path, f"{name}/{local}")
         url = f"https://huggingface.co/{r['repo']}/resolve/{r['revision']}/{remote}"
         pinned = r["sha256"].get(local)
+        max_bytes = MAX_ARTIFACT_BYTES[local]
         if not path.exists():
-            partial = path.with_suffix(".partial")
-            with urllib.request.urlopen(url, timeout=120) as resp, open(partial, "wb") as out:
-                shutil.copyfileobj(resp, out)
-            digest = _sha256(partial)
-            if pinned and digest != pinned:  # verify before the file can reach the live path
-                partial.unlink()
-                raise SystemExit(f"{name}/{local}: sha256 {digest} does not match the pinned {pinned}; file removed")
-            partial.replace(path)
+            tmp_path, digest, size = _download_to_temp(url, destination, max_bytes, f"{name}/{local}")
+            try:
+                if pinned and digest != pinned:  # verify before the file can reach the live path
+                    raise SystemExit(f"{name}/{local}: sha256 {digest} does not match the pinned {pinned}; file removed")
+                _reject_symlink(path, f"{name}/{local}")
+                os.replace(tmp_path, path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
         else:
             digest = _sha256(path)
             if pinned and digest != pinned:
                 path.unlink()
                 raise SystemExit(f"{name}/{local}: sha256 {digest} does not match the pinned {pinned}; file removed")
-        artifacts[local] = {"sha256": digest, "bytes": path.stat().st_size, "url": url}
+            size = path.stat().st_size
+        artifacts[local] = {"sha256": digest, "bytes": size, "url": url}
     manifest = {"repository": r["repo"], "revision": r["revision"], "files": artifacts, "pooling": "attention-mask-mean-l2",
                 "query_prefix": r["query_prefix"], "passage_prefix": r["passage_prefix"], "max_length": r["max_length"],
                 "pad_token": r["pad_token"], "dimension": 384, "quantization": r["quantization"]}
-    (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _write_atomic_text(
+        destination,
+        destination / "manifest.json",
+        json.dumps(manifest, indent=2) + "\n",
+        f"{name}/manifest.json",
+    )
     print(json.dumps({"name": name, "path": destination.as_posix(), "manifest": manifest}))
 
 
