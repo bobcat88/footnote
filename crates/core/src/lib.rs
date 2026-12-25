@@ -182,15 +182,31 @@ pub fn resolve_on_path_with_shallow(
         if is_excluded_dir(&dir) {
             continue;
         }
+        let Ok(canon_dir) = dir.canonicalize() else {
+            continue;
+        };
         for name in &names {
-            let Ok(program) = dir.join(name).canonicalize() else {
+            let candidate = canon_dir.join(name);
+            let Ok(canonical) = candidate.canonicalize() else {
                 continue;
             };
-            // Check source ancestors too: a directory under cwd can link out of it.
-            if is_excluded_program(&program) || !is_executable_file(&program) {
+            // Check source ancestors and final target: a link outside an excluded dir can point inside it,
+            // and a script path with `%` or a shadowed `.exe` must fail whether checked on the link or target.
+            if is_excluded_program(&canonical)
+                || !is_executable_file(&canonical)
+                || !is_executable_file(&candidate)
+            {
                 continue;
             }
-            return Some(program);
+            // Keep the link's filename for multicall proxies (e.g. rustup's `rust-analyzer -> rustup`),
+            // which dispatch on argv[0]; for regular files return the canonical path (exact on-disk casing).
+            if candidate
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Some(candidate);
+            }
+            return Some(canonical);
         }
     }
     None
@@ -1334,6 +1350,68 @@ mod helper_env_tests {
                 &[],
             ),
             Some(nested.join("git.exe").canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn resolve_on_path_preserves_multicall_symlink_name_while_rejecting_excluded_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        let excluded = temp.path().join("repo");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&excluded).unwrap();
+
+        #[cfg(windows)]
+        let (target_name, proxy_name, bad_name) = ("rustup.exe", "rust-analyzer.exe", "evil.exe");
+        #[cfg(not(windows))]
+        let (target_name, proxy_name, bad_name) = ("rustup", "rust-analyzer", "evil");
+
+        let real_target = bin.join(target_name);
+        let excluded_target = excluded.join(bad_name);
+        std::fs::write(&real_target, b"").unwrap();
+        std::fs::write(&excluded_target, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&real_target, perms.clone()).unwrap();
+            std::fs::set_permissions(&excluded_target, perms).unwrap();
+        }
+
+        let proxy_link = bin.join(proxy_name);
+        let bad_link = bin.join(bad_name);
+        #[cfg(windows)]
+        let mk_link = |src: &std::path::Path, dst: &std::path::Path| {
+            std::os::windows::fs::symlink_file(src, dst)
+        };
+        #[cfg(unix)]
+        let mk_link =
+            |src: &std::path::Path, dst: &std::path::Path| std::os::unix::fs::symlink(src, dst);
+        if let Err(err) = mk_link(&real_target, &proxy_link) {
+            #[cfg(windows)]
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(1314)
+            {
+                eprintln!("symlinks require Developer Mode or elevation on Windows: {err}");
+                return;
+            }
+            panic!("failed to create proxy symlink: {err}");
+        }
+        mk_link(&excluded_target, &bad_link).unwrap();
+
+        let path = std::env::join_paths([&bin]).unwrap();
+        #[cfg(windows)]
+        let pathext = Some(std::ffi::OsStr::new(".exe"));
+        #[cfg(not(windows))]
+        let pathext = None;
+
+        assert_eq!(
+            crate::resolve_on_path("rust-analyzer", &path, pathext, &[&excluded]),
+            Some(bin.canonicalize().unwrap().join(proxy_name))
+        );
+        assert_eq!(
+            crate::resolve_on_path("evil", &path, pathext, &[&excluded]),
+            None
         );
     }
 
