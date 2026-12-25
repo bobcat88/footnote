@@ -70,7 +70,7 @@ pub(super) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "memories": {"type": "array", "items": {
+                    "memories": {"type": "array", "maxItems": 50, "items": {
                         "type": "object",
                         "properties": {
                             "text": {"type": "string"},

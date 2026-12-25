@@ -238,7 +238,9 @@ pub(crate) enum Action {
     Stats,
     #[cfg(feature = "memory")]
     #[command(display_order = 52)]
-    /// Store agent memories read as a JSON array on stdin (agent memory database only).
+    /// Store 1 to 50 agent memories read as a JSON array on stdin (at most 512 KiB; agent memory database only).
+    ///
+    /// For bulk loads, send batches of 50 without `--model`, then run `rebuild-embeddings` once.
     Remember {
         /// Local embedding model directory; repeat for an ensemble. Without it, new memories are lexical-only until rebuild-embeddings.
         #[arg(long)]

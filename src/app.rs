@@ -1094,12 +1094,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
         Action::Stats => stats(&c),
         #[cfg(feature = "memory")]
         Action::Remember { model, project } => {
-            let mut input = String::new();
-            std::io::Read::read_to_string(
-                &mut std::io::Read::take(std::io::stdin(), 512 * 1024),
-                &mut input,
-            )?;
-            let items: Value = serde_json::from_str(&input)?;
+            let items = parse_remember_stdin(std::io::stdin())?;
             let context = if items
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|m| m["kind"] == "session"))
@@ -1679,13 +1674,24 @@ fn docs_embed(state: &Path, model: &[PathBuf], skip: &[String], dbs: &[PathBuf])
 #[cfg(feature = "library")]
 const MAX_REVISE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Largest `remember` stdin payload: 512 KiB (#1052).
+#[cfg(feature = "memory")]
+const MAX_REMEMBER_BYTES: u64 = 512 * 1024;
+
 /// Read at most `max` bytes of UTF-8; longer input is refused, never cut short.
-#[cfg(feature = "library")]
+#[cfg(any(feature = "library", feature = "memory"))]
 fn read_capped(reader: impl std::io::Read, max: u64) -> Result<String> {
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(reader, max + 1), &mut bytes)?;
     anyhow::ensure!(bytes.len() as u64 <= max, "stdin exceeds {max} bytes");
     Ok(String::from_utf8(bytes)?)
+}
+
+/// Read and parse `remember` JSON from stdin, refusing payloads above [`MAX_REMEMBER_BYTES`].
+#[cfg(feature = "memory")]
+fn parse_remember_stdin(reader: impl std::io::Read) -> Result<Value> {
+    let input = read_capped(reader, MAX_REMEMBER_BYTES)?;
+    Ok(serde_json::from_str(&input)?)
 }
 
 #[cfg(feature = "library")]
@@ -3242,6 +3248,38 @@ mod stdin_and_embed_tests {
                 "{err:#}"
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "memory"))]
+mod remember_stdin_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_remember_stdin_fails_with_size_limit_error() {
+        let prefix = r#"[{"text":""#;
+        let suffix = r#"","kind":"fact","scope":"proj","observed_at":"2026-12-25"}]"#;
+        let max = MAX_REMEMBER_BYTES as usize;
+        let exact_pad = max - prefix.len() - suffix.len();
+
+        let exact = format!("{prefix}{}{suffix}", "a".repeat(exact_pad));
+        assert_eq!(exact.len(), max);
+        let parsed = parse_remember_stdin(exact.as_bytes()).expect("exact 512 KiB payload passes");
+        assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+
+        let oversized = format!("{prefix}{}{suffix}", "a".repeat(exact_pad + 1));
+        assert_eq!(oversized.len(), max + 1);
+        let err = parse_remember_stdin(oversized.as_bytes())
+            .expect_err("payload over 512 KiB must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("exceeds 524288 bytes"),
+            "expected explicit size-limit error, got: {msg}"
+        );
+        assert!(
+            !msg.contains("EOF") && !msg.contains("expected"),
+            "must not report a JSON truncation parse error: {msg}"
+        );
     }
 }
 
