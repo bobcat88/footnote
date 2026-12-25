@@ -110,6 +110,7 @@ fn tool_definitions_stay_within_byte_budget() {
     );
 }
 
+#[cfg(feature = "memory")]
 #[test]
 fn remember_scope_hint_names_project() {
     let tools = tool_definitions();
