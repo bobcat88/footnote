@@ -11,6 +11,7 @@ use super::{
     ConditionKind, baseline_truncate, extract_conditions, render_with_provenance,
     retrieve_source_excerpt,
 };
+use crate::eval_harness::{pct_or_100, round2};
 use serde_json::{Value, json};
 
 /// Frozen evaluation budget mirroring compact memory snippet caps.
@@ -199,18 +200,6 @@ impl EvalReport {
                 "meets_preregistered_rule": self.verdict.meets_preregistered_rule,
             },
         })
-    }
-}
-
-fn round2(val: f64) -> f64 {
-    (val * 100.0).round() / 100.0
-}
-
-fn pct(num: usize, den: usize) -> f64 {
-    if den == 0 {
-        100.0
-    } else {
-        (num as f64) * 100.0 / (den as f64)
     }
 }
 
@@ -1176,8 +1165,8 @@ pub fn evaluate_split(split: EvalSplit, cases: &[EvalCase]) -> SplitMetrics {
         .iter()
         .enumerate()
         .map(|(i, &kind)| {
-            let b_pct = pct(cat_base[i], cat_total[i]);
-            let p_pct = pct(cat_prov[i], cat_total[i]);
+            let b_pct = pct_or_100(cat_base[i], cat_total[i]);
+            let p_pct = pct_or_100(cat_prov[i], cat_total[i]);
             CategoryMetrics {
                 kind,
                 total: cat_total[i],
@@ -1190,16 +1179,16 @@ pub fn evaluate_split(split: EvalSplit, cases: &[EvalCase]) -> SplitMetrics {
         })
         .collect();
 
-    let b_surv_pct = pct(baseline_survived, total_expected);
-    let p_surv_pct = pct(provenance_survived, total_expected);
-    let dec_base_pct = pct(dec_base_ok, case_count);
-    let dec_prov_pct = pct(dec_prov_ok, case_count);
+    let b_surv_pct = pct_or_100(baseline_survived, total_expected);
+    let p_surv_pct = pct_or_100(provenance_survived, total_expected);
+    let dec_base_pct = pct_or_100(dec_base_ok, case_count);
+    let dec_prov_pct = pct_or_100(dec_prov_ok, case_count);
     let false_rate_pct = if distractor_count == 0 {
         0.0
     } else {
-        pct(distractor_false_cases, distractor_count)
+        pct_or_100(distractor_false_cases, distractor_count)
     };
-    let retrieval_pct = pct(prov_checks_passed, prov_checks_total);
+    let retrieval_pct = pct_or_100(prov_checks_passed, prov_checks_total);
 
     SplitMetrics {
         split,

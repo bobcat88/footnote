@@ -1,14 +1,13 @@
 //! Writing memories: near-duplicate checks, remember, backfill, forget and restore.
 
 use super::{
-    ANCHORS, Connection, Context, HashMap, HashSet, KINDS, MAX_ANCHORS, MAX_BATCH, MAX_TEXT,
-    MEMORY_SCOPE, MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
-    SUPERSESSION_COSINE_THRESHOLD, Value, anchor_list, attach_possible_supersedes, bail, date,
-    end_of_day, expired_sessions, extract_text_anchors, field, has_files, has_handoff_context,
-    has_tags, json, lexical, live_memory_source, memory_source, mentions_project,
-    metadata::has_table, normalize_scope, now_secs, params, parse_days, project_scope, reindex,
-    retire, retire_status, semantic, sensitive_content_reason, source_status, tag_list,
-    undo_merges,
+    Connection, Context, HashMap, HashSet, KINDS, MAX_ANCHORS, MAX_BATCH, MAX_TEXT, MEMORY_SCOPE,
+    MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result, SUPERSESSION_COSINE_THRESHOLD,
+    Value, anchor_list, attach_possible_supersedes, bail, date, end_of_day, expired_sessions,
+    extract_text_anchors, field, has_files, has_handoff_context, has_tags, json, lexical,
+    live_memory_source, memory_source, mentions_project, metadata::has_table, normalize_scope,
+    now_secs, params, parse_days, project_scope, reindex, retire, retire_status, semantic,
+    sensitive_content_reason, source_status, tag_list, undo_merges,
 };
 use crate::metadata::{EXTERNAL_ORIGIN, META_TAGS_SQL};
 use crate::store_ops::{
@@ -638,7 +637,7 @@ pub fn remember(
 /// Like `remember`, with the caller's current project for save-time scope routing (#692):
 /// a global session or a global memory naming `current_project` is stored in that project.
 /// MCP handoffs require `remember_in_context` and a workspace key.
-pub fn remember_in_project(
+pub(crate) fn remember_in_project(
     c: &mut Connection,
     items: &Value,
     models: &[PathBuf],
@@ -1456,9 +1455,10 @@ pub(super) fn record_fix_recurrences_checked(
 }
 
 /// Idempotently backfill `memory_anchors` from active (non-forgotten, non-superseded) memory texts (#512).
+#[cfg(test)]
 pub fn backfill_anchors(c: &mut Connection) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(ANCHORS)?;
+    tx.execute_batch(crate::ANCHORS)?;
 
     let mut already_anchored: HashSet<i64> = {
         let mut s = tx.prepare("SELECT DISTINCT source_id FROM memory_anchors")?;

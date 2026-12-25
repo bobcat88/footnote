@@ -150,6 +150,8 @@ pub mod abstention;
 pub mod adaptive_depth;
 mod anchored;
 mod dates;
+#[cfg(test)]
+mod eval_harness;
 mod experiment;
 mod health;
 mod hot_index;

@@ -13,6 +13,7 @@ use super::{
     DepthPolicyConfig, DepthPolicyMode, DepthPolicyResult, DepthSignalSource, ExpansionReason,
     HARD_MAX_EXPANSIONS, recall_with_adaptive_depth,
 };
+use crate::eval_harness::{lookup_id, pct_or_zero, round2, round4, seed_corpus};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -52,16 +53,7 @@ pub const PREREGISTERED_RULE: PreregisteredRule = PreregisteredRule {
     max_expansions_per_query: HARD_MAX_EXPANSIONS,
 };
 
-#[derive(Debug, Clone, Copy)]
-pub struct MemorySpec {
-    pub id_tag: &'static str,
-    pub kind: &'static str,
-    pub scope: &'static str,
-    pub observed_at: &'static str,
-    pub session: Option<&'static str>,
-    pub tags: &'static [&'static str],
-    pub text: &'static str,
-}
+pub type MemorySpec = crate::eval_harness::MemorySpec<Option<&'static str>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptCategory {
@@ -792,22 +784,6 @@ impl EvalReport {
     }
 }
 
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
-}
-
-fn round4(x: f64) -> f64 {
-    (x * 10_000.0).round() / 10_000.0
-}
-
-fn pct(num: usize, den: usize) -> f64 {
-    if den == 0 {
-        0.0
-    } else {
-        (num as f64 * 100.0) / den as f64
-    }
-}
-
 fn mean_usize(total: usize, count: usize) -> f64 {
     if count == 0 {
         0.0
@@ -872,46 +848,6 @@ pub fn check_preregistered_rule(
         expansions_bounded_le_1,
         meets_preregistered_rule,
     }
-}
-
-fn seed_corpus(conn: &mut Connection, corpus: &[MemorySpec]) -> Result<Vec<(&'static str, i64)>> {
-    let batch: Vec<Value> = corpus
-        .iter()
-        .map(|spec| {
-            json!({
-                "kind": spec.kind,
-                "scope": spec.scope,
-                "text": spec.text,
-                "observed_at": spec.observed_at,
-                "session": spec.session,
-                "tags": spec.tags,
-            })
-        })
-        .collect();
-    let out = crate::remember(conn, &Value::Array(batch), &[], "eval-739")?;
-    let stored = out["stored"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing stored array in remember output: {out}"))?;
-    anyhow::ensure!(
-        stored.len() == corpus.len(),
-        "expected {} stored rows, got {}: {out}",
-        corpus.len(),
-        stored.len()
-    );
-    corpus
-        .iter()
-        .zip(stored)
-        .map(|(spec, item)| {
-            let id = item["id"].as_i64().ok_or_else(|| {
-                anyhow::anyhow!("failed to extract stored id for {}: {item}", spec.id_tag)
-            })?;
-            Ok((spec.id_tag, id))
-        })
-        .collect()
-}
-
-fn lookup_id(map: &[(&'static str, i64)], tag: &str) -> Option<i64> {
-    map.iter().find(|(k, _)| *k == tag).map(|(_, id)| *id)
 }
 
 fn run_mode(
@@ -1034,11 +970,11 @@ fn run_mode(
         answerable_count,
         unanswerable_count,
         answerable_hits,
-        answerable_recall_success_pct: pct(answerable_hits, answerable_count),
+        answerable_recall_success_pct: pct_or_zero(answerable_hits, answerable_count),
         total_recall_calls,
         total_expansions,
         max_expansions_observed,
-        expansion_frequency_pct: pct(total_expansions, prompts.len()),
+        expansion_frequency_pct: pct_or_zero(total_expansions, prompts.len()),
         total_requested_depth,
         mean_requested_depth: mean_usize(total_requested_depth, prompts.len()),
         total_memories_fetched,
@@ -1071,7 +1007,7 @@ fn run_mode(
 pub fn run_eval(db_path: &Path, cfg: &DepthPolicyConfig) -> Result<EvalReport> {
     cfg.validate()?;
     let mut conn = footnote_search::store::open(db_path, true)?;
-    let id_map = seed_corpus(&mut conn, FROZEN_CORPUS)?;
+    let id_map = seed_corpus(&mut conn, FROZEN_CORPUS, "eval-739")?;
 
     // Warm one throwaway query so cold SQLite page loads do not skew timing asymmetry.
     let _ = crate::recall(

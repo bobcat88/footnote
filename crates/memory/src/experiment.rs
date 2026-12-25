@@ -50,7 +50,7 @@ pub struct NewExperiment<'a> {
 }
 
 /// Ensure the `experiments` table exists (idempotent; called on first write).
-pub fn ensure_experiments_table(c: &Connection) -> Result<()> {
+fn ensure_experiments_table(c: &Connection) -> Result<()> {
     if has_table(c, "experiments")? {
         return Ok(());
     }
@@ -387,6 +387,7 @@ fn find_by_id(
 }
 
 /// Compare the `last_n` experiments against a `baseline` (`"best"` or a numeric experiment ID).
+#[cfg(test)]
 pub fn compare_experiments(
     c: &Connection,
     project: Option<&str>,

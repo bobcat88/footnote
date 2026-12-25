@@ -16,8 +16,8 @@
 //! threshold tuning.
 
 use super::{IntentRankingConfig, IntentRankingMode, QueryIntent, recall_with_intent};
+use crate::eval_harness::{lookup_id, pct_or_zero, round2, round4, seed_corpus};
 use anyhow::Result;
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
@@ -63,17 +63,7 @@ impl PreregisteredRule {
     }
 }
 
-/// One memory seeded into the fresh evaluation database.
-#[derive(Debug, Clone, Copy)]
-pub struct MemorySpec {
-    pub id_tag: &'static str,
-    pub text: &'static str,
-    pub kind: &'static str,
-    pub scope: &'static str,
-    pub observed_at: &'static str,
-    pub session: &'static str,
-    pub tags: &'static [&'static str],
-}
+pub use crate::eval_harness::MemorySpec;
 
 /// One held-out prompt paired against the unchanged recall engine.
 #[derive(Debug, Clone, Copy)]
@@ -902,22 +892,6 @@ impl EvalReport {
     }
 }
 
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
-fn round4(v: f64) -> f64 {
-    (v * 10_000.0).round() / 10_000.0
-}
-
-fn pct(num: usize, den: usize) -> f64 {
-    if den == 0 {
-        0.0
-    } else {
-        (num as f64 / den as f64) * 100.0
-    }
-}
-
 fn reciprocal_rank(rank: Option<usize>) -> f64 {
     rank.map_or(0.0, |r| 1.0 / (r as f64 + 1.0))
 }
@@ -929,46 +903,6 @@ fn p95_us(samples: &mut [u64]) -> u64 {
     samples.sort_unstable();
     let idx = ((samples.len() - 1) as f64 * 0.95).ceil() as usize;
     samples[idx.min(samples.len() - 1)]
-}
-
-fn seed_corpus(conn: &mut Connection, corpus: &[MemorySpec]) -> Result<Vec<(&'static str, i64)>> {
-    let batch: Vec<Value> = corpus
-        .iter()
-        .map(|spec| {
-            json!({
-                "kind": spec.kind,
-                "scope": spec.scope,
-                "text": spec.text,
-                "observed_at": spec.observed_at,
-                "session": spec.session,
-                "tags": spec.tags,
-            })
-        })
-        .collect();
-    let out = crate::remember(conn, &Value::Array(batch), &[], "eval-741")?;
-    let stored = out["stored"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing stored array in remember output: {out}"))?;
-    anyhow::ensure!(
-        stored.len() == corpus.len(),
-        "expected {} stored rows, got {}: {out}",
-        corpus.len(),
-        stored.len()
-    );
-    corpus
-        .iter()
-        .zip(stored)
-        .map(|(spec, item)| {
-            let id = item["id"].as_i64().ok_or_else(|| {
-                anyhow::anyhow!("failed to extract stored id for {}: {item}", spec.id_tag)
-            })?;
-            Ok((spec.id_tag, id))
-        })
-        .collect()
-}
-
-fn lookup_id(map: &[(&'static str, i64)], tag: &str) -> Option<i64> {
-    map.iter().find(|(k, _)| *k == tag).map(|(_, id)| *id)
 }
 
 fn find_rank(memories: &[Value], target_id: Option<i64>) -> Option<usize> {
@@ -1021,18 +955,18 @@ fn compute_bucket_metrics(bucket: &'static str, traces: &[&PromptTrace]) -> Buck
     let reranked_count = traces.iter().filter(|t| t.reranked).count();
     let passthrough_count = total.saturating_sub(reranked_count);
 
-    let baseline_hit_at_1_pct = pct(b_h1, total);
-    let intent_hit_at_1_pct = pct(i_h1, total);
-    let baseline_hit_at_3_pct = pct(b_h3, total);
-    let intent_hit_at_3_pct = pct(i_h3, total);
-    let baseline_hit_at_5_pct = pct(b_h5, total);
-    let intent_hit_at_5_pct = pct(i_h5, total);
+    let baseline_hit_at_1_pct = pct_or_zero(b_h1, total);
+    let intent_hit_at_1_pct = pct_or_zero(i_h1, total);
+    let baseline_hit_at_3_pct = pct_or_zero(b_h3, total);
+    let intent_hit_at_3_pct = pct_or_zero(i_h3, total);
+    let baseline_hit_at_5_pct = pct_or_zero(b_h5, total);
+    let intent_hit_at_5_pct = pct_or_zero(i_h5, total);
 
     BucketMetrics {
         bucket,
         total,
         classified_correct,
-        classifier_accuracy_pct: pct(classified_correct, total),
+        classifier_accuracy_pct: pct_or_zero(classified_correct, total),
         baseline_mrr,
         intent_mrr,
         mrr_delta: intent_mrr - baseline_mrr,
@@ -1088,7 +1022,7 @@ pub fn check_preregistered_rule(
     let neutral_passthrough_pct = per_intent
         .iter()
         .find(|b| b.bucket == "neutral")
-        .map_or(0.0, |b| pct(b.passthrough_count, b.total));
+        .map_or(0.0, |b| pct_or_zero(b.passthrough_count, b.total));
 
     let overall_mrr_gain_met = overall.mrr_delta + 1e-9 >= rule.min_overall_mrr_gain;
     let overall_hit_at_1_gain_met =
@@ -1135,7 +1069,7 @@ pub fn check_preregistered_rule(
 pub fn run_eval(db_path: &Path, cfg: &IntentRankingConfig) -> Result<EvalReport> {
     cfg.validate()?;
     let mut conn = footnote_search::store::open(db_path, true)?;
-    let id_map = seed_corpus(&mut conn, FROZEN_CORPUS)?;
+    let id_map = seed_corpus(&mut conn, FROZEN_CORPUS, "eval-741")?;
 
     // Warm one throwaway query so cold SQLite page loads do not skew timing asymmetry.
     let _ = crate::recall(

@@ -73,14 +73,9 @@ fn handoff(
         .transpose()?)
 }
 
-/// Retire the project's handoffs once one has been delivered: a handoff serves one next session, and older ones are
-/// stale. Status `recalled`, so `restore` brings one back. Returns how many were retired.
-pub fn consume_handoffs(c: &mut Connection, project: &str, delivered_id: i64) -> Result<usize> {
-    consume_handoffs_for_worktree(c, project, None, delivered_id)
-}
-
-/// Like [`consume_handoffs`], scoped to `(project, branch_or_worktree)` (#666) so consuming a
-/// handoff in one branch/worktree never retires handoffs belonging to another branch/worktree.
+/// Retire the handoffs of `(project, branch_or_worktree)` (#666) once one has been delivered: a handoff serves one
+/// next session, and older ones are stale. Consuming in one branch/worktree never retires another's handoffs.
+/// Status `recalled`, so `restore` brings one back. Returns how many were retired.
 pub fn consume_handoffs_for_worktree(
     c: &mut Connection,
     project: &str,
