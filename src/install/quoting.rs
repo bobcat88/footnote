@@ -518,7 +518,7 @@ pub(super) fn shell_word(path: &Path, warnings: &mut Vec<String>) -> Result<Stri
     Ok(sh_quote(&p))
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 pub(super) fn norm_win_dir(s: &str) -> &str {
     let t = s.trim();
     if t.len() > 3 {
@@ -528,7 +528,7 @@ pub(super) fn norm_win_dir(s: &str) -> &str {
     }
 }
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 pub(super) fn merge_windows_path_entries(existing: &str, dir: &str) -> Option<String> {
     let target = norm_win_dir(dir);
     let already = existing
