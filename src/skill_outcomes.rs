@@ -58,14 +58,17 @@ struct AgyKindProbe<'a> {
 /// Whether a slice of a session file is one `scan` can read (Claude Code JSONL, Codex rollout with shell commands, or
 /// Antigravity ACP `PLANNER_RESPONSE` transcript): only then does a suggestion without a logged read mean the agent
 /// skipped the skill (#448). Other agents' files never count against a skill.
+#[cfg(test)]
 pub fn readable(chunk: &[u8]) -> bool {
-    chunk.split(|&b| b == b'\n').any(|l| {
-        (has(l, b"\"type\":\"assistant\"") && has(l, b"\"message\":{"))
-            || (has(l, CODEX_COMMAND) && has(l, b"\"item_completed\""))
-            || (has(l, b"\"PLANNER_RESPONSE\"")
-                && serde_json::from_slice::<AgyKindProbe<'_>>(l)
-                    .is_ok_and(|v| v.kind.as_deref() == Some("PLANNER_RESPONSE")))
-    })
+    chunk.split(|&b| b == b'\n').any(readable_line)
+}
+
+fn readable_line(l: &[u8]) -> bool {
+    (has(l, b"\"type\":\"assistant\"") && has(l, b"\"message\":{"))
+        || (has(l, CODEX_COMMAND) && has(l, b"\"item_completed\""))
+        || (has(l, b"\"PLANNER_RESPONSE\"")
+            && serde_json::from_slice::<AgyKindProbe<'_>>(l)
+                .is_ok_and(|v| v.kind.as_deref() == Some("PLANNER_RESPONSE")))
 }
 
 /// What a watched skill went through, in session-file order.
@@ -600,17 +603,45 @@ fn scan_claude_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanS
 /// Reads and script runs of the watched skills in a slice of a session file (Claude Code JSONL, Codex rollout, or
 /// Antigravity ACP `transcript.jsonl`), as `(watch index, what)`. Only tool names, the read path, the command and the
 /// result's error flag or exit code are looked at; nothing is kept.
+#[cfg(test)]
 pub fn scan(chunk: &[u8], watches: &[Watch]) -> Vec<(usize, Seen)> {
-    let keys: Vec<Key> = watches.iter().map(keys).collect();
-    let mut st = ScanState::new(watches);
+    let mut scanner = Scanner::new(watches);
     for line in chunk.split(|&b| b == b'\n') {
-        if !scan_codex_line(line, watches, &keys, &mut st)
-            && !scan_agy_line(line, watches, &keys, &mut st)
-        {
-            scan_claude_line(line, watches, &keys, &mut st);
+        scanner.line(line);
+    }
+    scanner.finish().0
+}
+
+/// `scan` and `readable` fed one line at a time, so a caller already walking the file needs no second pass.
+pub(crate) struct Scanner<'a> {
+    watches: &'a [Watch],
+    keys: Vec<Key>,
+    st: ScanState,
+    readable: bool,
+}
+
+impl<'a> Scanner<'a> {
+    pub(crate) fn new(watches: &'a [Watch]) -> Self {
+        Self {
+            watches,
+            keys: watches.iter().map(keys).collect(),
+            st: ScanState::new(watches),
+            readable: false,
         }
     }
-    st.out
+
+    pub(crate) fn line(&mut self, line: &[u8]) {
+        let (watches, keys, st) = (self.watches, &self.keys, &mut self.st);
+        if !scan_codex_line(line, watches, keys, st) && !scan_agy_line(line, watches, keys, st) {
+            scan_claude_line(line, watches, keys, st);
+        }
+        self.readable = self.readable || readable_line(line);
+    }
+
+    /// What the lines showed, and whether any of them was one `scan` can read.
+    pub(crate) fn finish(self) -> (Vec<(usize, Seen)>, bool) {
+        (self.st.out, self.readable)
+    }
 }
 
 fn append_inner(

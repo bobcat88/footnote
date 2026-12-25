@@ -1723,7 +1723,7 @@ fn dispatch(
             let id = int_arg(args, "id")?;
             let mut conn = memory_db(db)?;
             let report = crate::memory::forget_for_agent(&mut conn, id, session_project)?;
-            log_mcp_activity(db, &conn, "forget", None, session_meta, vec![id]);
+            log_mcp_activity(db, &conn, "forget", None, session_meta, vec![id], false);
             Ok(report)
         }
         #[cfg(all(feature = "memory", feature = "library"))]
@@ -1883,7 +1883,7 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
         #[cfg(feature = "memory")]
         if is_mem && is_chunk_hit {
             let logged_id = hit["id"].as_i64().unwrap_or(req_id);
-            log_mcp_activity(db, &c, "get", None, session_meta, vec![logged_id]);
+            log_mcp_activity(db, &c, "get", None, session_meta, vec![logged_id], true);
             if let Some(binding) = session_meta.context_binding.as_ref() {
                 record_shown_hits(db, &c, binding, [&hit]);
             }
@@ -1914,7 +1914,7 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
             .filter_map(|(h, _)| h["id"].as_i64())
             .collect();
         if !ids.is_empty() {
-            log_mcp_activity(db, &c, "get", None, session_meta, ids);
+            log_mcp_activity(db, &c, "get", None, session_meta, ids, true);
         }
         if let Some(binding) = session_meta.context_binding.as_ref() {
             let chunk_hits = hits
@@ -2584,6 +2584,8 @@ fn log_mcp_activity(
     project: Option<&str>,
     session_meta: &SessionMeta,
     ids: Vec<i64>,
+    // Every id already passed a public-only read on this connection (recall candidates, `public_chunk`).
+    verified_public: bool,
 ) {
     if ids.is_empty() {
         return;
@@ -2601,10 +2603,14 @@ fn log_mcp_activity(
     if !on {
         return;
     }
-    let Ok(private) = footnote_search::store::personal_chunk_ids(conn) else {
-        return;
+    let ids = if verified_public {
+        ids
+    } else {
+        let Ok(private) = footnote_search::store::personal_chunk_ids(conn) else {
+            return;
+        };
+        ids.into_iter().filter(|id| !private.contains(id)).collect()
     };
-    let ids: Vec<i64> = ids.into_iter().filter(|id| !private.contains(id)).collect();
     if ids.is_empty() {
         return;
     }
@@ -2655,7 +2661,26 @@ fn memory_db(db: &Path) -> Result<Connection> {
 }
 
 /// `model`: one local embedding directory, or an array of up to three (an ensemble, blended equally).
+#[cfg(feature = "memory")]
 fn model_args(db: &Path, args: &Value) -> Result<Vec<PathBuf>> {
+    let mut reader = None;
+    model_list(args)?
+        .iter()
+        .map(|m| trusted_model(db, m, None, &mut reader).map(|(path, _)| path))
+        .collect()
+}
+
+/// `model_args` for a caller that already reads `db` through `c`: no second reader, and what the trust check resolved
+/// is kept for the search.
+fn model_args_with_conn(c: &Connection, db: &Path, args: &Value) -> Result<Vec<app::SearchModel>> {
+    let mut reader = None;
+    model_list(args)?
+        .iter()
+        .map(|m| trusted_model(db, m, Some(c), &mut reader))
+        .collect()
+}
+
+fn model_list(args: &Value) -> Result<Vec<String>> {
     let list: Vec<String> = match &args["model"] {
         Value::String(s) => vec![s.clone()],
         Value::Array(a) => a
@@ -2676,10 +2701,7 @@ fn model_args(db: &Path, args: &Value) -> Result<Vec<PathBuf>> {
     {
         bail!("`model` takes 1 to 3 directories of at most {MAX_FILTER} bytes");
     }
-    let mut reader = None;
-    list.iter()
-        .map(|m| trusted_model(db, m, &mut reader))
-        .collect()
+    Ok(list)
 }
 
 /// A model folder an MCP client may name: an installed model (by name or by its folder under the models folder), or a
@@ -2689,8 +2711,9 @@ fn model_args(db: &Path, args: &Value) -> Result<Vec<PathBuf>> {
 fn trusted_model(
     db: &Path,
     given: &str,
+    conn: Option<&Connection>,
     reader: &mut Option<app::reader_pool::Reader>,
-) -> Result<PathBuf> {
+) -> Result<app::SearchModel> {
     let models = crate::models::models_dir(&crate::state::state_dir()?);
     let is_name = !given.contains(['/', '\\']) && given != "." && given != "..";
     let path = if is_name {
@@ -2703,16 +2726,21 @@ fn trusted_model(
         _ => false,
     };
     if inside {
-        return Ok(path);
+        return Ok((path, None));
     }
     if db.exists() {
         // One reader for the whole model list, opened only when a folder is outside the models folder.
-        let c = match reader {
+        let c: &Connection = match conn {
             Some(c) => c,
-            None => reader.insert(read_db(db)?),
+            None => match reader {
+                Some(c) => c,
+                None => reader.insert(read_db(db)?),
+            },
         };
-        if !crate::semantic::embedded_with(c, [path.clone()]).is_empty() {
-            return Ok(path);
+        if let Ok(model) = crate::semantic::resolve(&path)
+            && !crate::semantic::embedded_among(c, std::slice::from_ref(&model)).is_empty()
+        {
+            return Ok((path, Some(model)));
         }
     }
     bail!(
@@ -2785,7 +2813,7 @@ fn recall_with_conn(
     let given = if args["model"].is_null() {
         vec![]
     } else {
-        model_args(db, args)?
+        model_args_with_conn(&c, db, args)?
     };
     // A missing model or a build without llama.cpp degrades recall to lexical instead of stopping it (#511).
     let plain = || -> Result<Value> {
@@ -2802,15 +2830,22 @@ fn recall_with_conn(
         ));
         Ok(v)
     };
-    #[allow(unused_mut)]
-    let mut out = match app::search_models(&c, mode.as_deref(), given) {
-        Ok(models) if models.is_empty() => plain()?,
-        Ok(models) => if overfetch {
-            crate::semantic::search_with_cap(&c, &query, fetch_limit, &filters, &models)
-        } else {
-            crate::semantic::search(&c, &query, fetch_limit, &filters, &models)
+    let hybrid = |models: Vec<app::SearchModel>| -> Result<Value> {
+        // The capped over-fetch search takes folders only; its identity reads are cached (#960).
+        if overfetch {
+            let paths: Vec<PathBuf> = models.into_iter().map(|(path, _)| path).collect();
+            return crate::semantic::search_with_cap(&c, &query, fetch_limit, &filters, &paths);
         }
-        .or_else(lexical)?,
+        let models = models
+            .into_iter()
+            .map(|(path, known)| known.map_or_else(|| crate::semantic::resolve(&path), Ok))
+            .collect::<Result<Vec<_>>>()?;
+        crate::semantic::search_resolved(&c, &query, fetch_limit, &filters, &models)
+    };
+    #[allow(unused_mut)]
+    let mut out = match app::search_models_resolved(&c, mode.as_deref(), given) {
+        Ok(models) if models.is_empty() => plain()?,
+        Ok(models) => hybrid(models).or_else(lexical)?,
         Err(e) if mode.as_deref() == Some("hybrid") => lexical(e)?,
         Err(e) => return Err(e),
     };
@@ -2839,6 +2874,7 @@ fn recall_with_conn(
             recall_project.as_deref(),
             session_meta,
             ids,
+            true,
         );
     }
     #[cfg(not(feature = "memory"))]
@@ -2858,40 +2894,82 @@ pub(crate) fn merge_anchored(
     crate::memory::merge_anchored_memories(c, v, anchored, tags, per_session, limit)
 }
 
+/// Recall with the memories anchored at `anchors` ahead. When those alone fill `limit`, nothing ranked could be
+/// shown, so the search is skipped.
+#[cfg(feature = "memory")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recall_around_anchors(
+    c: &Connection,
+    query: &str,
+    project: &str,
+    limit: usize,
+    models: &[PathBuf],
+    tags: &[String],
+    anchors: &[String],
+    per_session: Option<usize>,
+) -> Result<Value> {
+    let anchored = if anchors.is_empty() {
+        Vec::new()
+    } else {
+        crate::memory::anchored_in_scope(c, anchors, Some(project), limit)?
+    };
+    let full = if anchored.len() >= limit && limit > 0 {
+        let mut probe = json!({"memories": []});
+        merge_anchored(c, &mut probe, anchored.clone(), tags, per_session, limit)?;
+        probe["memories"].as_array().map_or(0, Vec::len) >= limit
+    } else {
+        false
+    };
+    let mut v = crate::memory::recall_with_options(
+        c,
+        query,
+        Some(project),
+        if full { 0 } else { limit },
+        models,
+        tags,
+        crate::memory::RecallOptions {
+            per_session,
+            ..Default::default()
+        },
+    )?;
+    if full && models.is_empty() {
+        // The mode a keyword ranking reports, so a skipped one reads the same.
+        v["mode"] = json!("lexical_fts5");
+    }
+    merge_anchored(c, &mut v, anchored, tags, per_session, limit)?;
+    Ok(v)
+}
+
 #[cfg(feature = "memory")]
 fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let query = query_arg(args)?;
     let limit = limit_arg(args, 3)?;
     let per_session = per_session_arg(args)?;
     let project = optional_text(args, "project", MAX_FILTER)?.unwrap_or_default();
-    let models = if args["model"].is_null() {
-        Vec::new()
-    } else {
-        model_args(db, args)?
-    };
     let anchors = anchors_arg(args)?;
     let c = read_db(db)?;
+    let models: Vec<PathBuf> = if args["model"].is_null() {
+        Vec::new()
+    } else {
+        model_args_with_conn(&c, db, args)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    };
     let mut tags = tags_arg(args)?;
     if tags.is_empty() && args["infer_tags"] == true {
         tags = crate::memory::prompt_tags(&c, &query, Some(&project))?;
     }
-    let mut v = crate::memory::recall_with_options(
+    recall_around_anchors(
         &c,
         &query,
-        Some(&project),
+        &project,
         limit,
         &models,
         &tags,
-        crate::memory::RecallOptions {
-            per_session,
-            ..Default::default()
-        },
-    )?;
-    if !anchors.is_empty() {
-        let anchored = crate::memory::anchored_in_scope(&c, &anchors, Some(&project), limit)?;
-        merge_anchored(&c, &mut v, anchored, &tags, per_session, limit)?;
-    }
-    Ok(v)
+        &anchors,
+        per_session,
+    )
 }
 
 #[cfg(all(feature = "memory", feature = "library"))]
@@ -3346,6 +3424,7 @@ mod policy_fail_closed_tests {
                     Some("proj"),
                     &meta,
                     vec![1],
+                    false,
                 );
                 assert!(!state.join("memory-hook").join("activity.jsonl").exists());
             }

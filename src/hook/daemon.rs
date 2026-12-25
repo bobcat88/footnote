@@ -71,6 +71,11 @@ pub(super) fn skills_suggest_args(
     project: &str,
     seen: &[String],
 ) -> Value {
+    skills_args(s, bound_skills_query(prompt), project, seen)
+}
+
+#[cfg(any(test, feature = "library"))]
+fn skills_args(s: &Settings, query: String, project: &str, seen: &[String]) -> Value {
     let seen: Vec<&str> = seen
         .iter()
         .map(String::as_str)
@@ -78,7 +83,7 @@ pub(super) fn skills_suggest_args(
         .take(MAX_DAEMON_SEEN)
         .collect();
     json!({
-        "query": bound_skills_query(prompt),
+        "query": query,
         "project": bound_utf8_bytes(project, MAX_DAEMON_FILTER_BYTES),
         "seen": seen,
         "model": s.models,
@@ -402,15 +407,48 @@ pub(super) fn embed_in_background_with_exe(
     {
         return Ok(());
     }
-    if let Ok(ro) = crate::app::open(db, false)
-        && matches!(crate::semantic::needs_rebuild(&ro, &s.models), Ok(false))
-        && matches!(crate::memory::has_pending_async_embeds(&ro), Ok(false))
-        && matches!(crate::memory::has_failed_async_embeds(&ro), Ok(false))
+    embed_if_behind(
+        db,
+        &s.models,
+        crate::app::open(db, false).ok().as_ref(),
+        exe,
+    )
+}
+
+/// Spawns `footnote hook embed` unless `ro` shows that `models` have every vector and nothing waits in the queue.
+/// Without a readable database the worker is spawned.
+pub(super) fn embed_if_behind(
+    db: &Path,
+    models: &[PathBuf],
+    ro: Option<&rusqlite::Connection>,
+    exe: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
+    debug_assert!(db.exists() && !models.is_empty());
+    if let Some(ro) = ro
+        && matches!(crate::semantic::needs_rebuild(ro, models), Ok(false))
+        && matches!(has_queued_embeds(ro), Ok(false))
     {
         return Ok(());
     }
     spawn_background(Command::new(exe()?).args(["hook", "embed"]))?;
     Ok(())
+}
+
+/// `has_pending_async_embeds` or `has_failed_async_embeds`, in one query.
+fn has_queued_embeds(c: &rusqlite::Connection) -> Result<bool> {
+    let table: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='async_embed_queue')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !table {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM async_embed_queue WHERE status IN ('pending', 'in_progress', 'failed'))",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 /// Spawn `footnote hook embed` in the background when configured loadable memory models have
@@ -483,12 +521,7 @@ pub(super) fn recall_local(
     } else {
         vec![]
     };
-    let mut v = crate::memory::recall(&c, query, Some(project), limit, &[], &tags)?;
-    if !anchors.is_empty() {
-        let anchored = crate::memory::anchored_in_scope(&c, anchors, Some(project), limit)?;
-        crate::mcp::merge_anchored(&c, &mut v, anchored, &tags, None, limit)?;
-    }
-    Ok(v)
+    crate::mcp::recall_around_anchors(&c, query, project, limit, &[], &tags, anchors, None)
 }
 
 pub(super) fn spawn_resident_daemon(s: &Settings, db: &Path) -> Result<()> {
@@ -703,7 +736,21 @@ pub(super) fn recall_and_skills_pipelined_with(
     start_daemon: impl FnOnce(),
 ) -> Result<(Value, Vec<Value>)> {
     let r_args = recall_args(s, project, recall_query, anchors, recall_limit);
-    let s_args = skills_suggest_args(s, prompt, project, seen);
+    // A long prompt with no request wrapper bounds to the recall query, already built from the same text.
+    let trimmed = prompt.trim();
+    let reuse = trimmed.len() > MAX_DAEMON_QUERY_BYTES
+        && trimmed == prompt
+        && extract_user_request(trimmed).is_none();
+    let s_args = skills_args(
+        s,
+        if reuse {
+            bound_utf8_bytes(recall_query, MAX_DAEMON_QUERY_BYTES).to_string()
+        } else {
+            bound_skills_query(prompt)
+        },
+        project,
+        seen,
+    );
     let bp = backoff_path(state, db);
     let (daemon_recall, daemon_skills) = match probe_daemon_with_backoff(
         db,

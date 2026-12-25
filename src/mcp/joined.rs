@@ -267,9 +267,14 @@ pub(super) fn joined_memory(
         tags_arg(args)?
     };
     let project = Some(project.unwrap_or_default());
-    let candidate_ids = crate::memory::candidates(conn, project, &tags)?;
     let anchor_keys = extract_query_anchors(query);
     let mut hits = crate::memory::anchored_in_scope(conn, &anchor_keys, project, limit)?;
+    // Only the tag filter and the search need the candidate set, so anchors that fill the answer never build it.
+    let candidate_ids = if tags.is_empty() && hits.len() >= limit {
+        Default::default()
+    } else {
+        crate::memory::candidates(conn, project, &tags)?
+    };
     if !tags.is_empty() {
         hits.retain(|h| {
             h["id"]

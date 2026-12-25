@@ -2653,7 +2653,31 @@ pub fn search_models(
     mode: Option<&str>,
     model: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
-    let installed = || -> Vec<PathBuf> {
+    let given = model.into_iter().map(|path| (path, None)).collect();
+    Ok(search_models_resolved(c, mode, given)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+/// A model folder to search with, and its identity when choosing it already read one.
+pub(crate) type SearchModel = (PathBuf, Option<crate::semantic::ResolvedModel>);
+
+/// `search_models`, keeping what each folder resolved to, so the search does not read its manifest again.
+pub(crate) fn search_models_resolved(
+    c: &rusqlite::Connection,
+    mode: Option<&str>,
+    model: Vec<SearchModel>,
+) -> Result<Vec<SearchModel>> {
+    // `embedded_with` (first three folders whose vectors the database holds), keeping the identities.
+    let embedded = |dirs: &mut dyn Iterator<Item = PathBuf>| -> Vec<SearchModel> {
+        dirs.filter_map(|d| crate::semantic::resolve(&d).ok())
+            .filter(|m| !crate::semantic::embedded_among(c, std::slice::from_ref(m)).is_empty())
+            .take(3)
+            .map(|m| (m.0.clone(), Some(m)))
+            .collect()
+    };
+    let installed = || -> Vec<SearchModel> {
         // A memory database is searched with the models Memory is configured with (`footnote models use`, as the hook does),
         // not with every installed model that once gave it vectors: in the daemon each one stays in RAM (#517).
         #[cfg(feature = "memory")]
@@ -2661,9 +2685,8 @@ pub fn search_models(
             let configured = crate::state::state_dir()
                 .and_then(|s| crate::models::in_use(&s))
                 .unwrap_or_default();
-            return crate::semantic::embedded_with(
-                c,
-                configured
+            return embedded(
+                &mut configured
                     .into_iter()
                     .map(PathBuf::from)
                     .filter(|p| p.join("manifest.json").is_file()),
@@ -2679,7 +2702,7 @@ pub fn search_models(
             .filter(|p| p.join("manifest.json").is_file())
             .collect();
         dirs.sort();
-        crate::semantic::embedded_with(c, dirs)
+        embedded(&mut dirs.into_iter())
     };
     match (mode, model.is_empty()) {
         (Some("lexical"), false) => bail!("--model requires --mode hybrid"),

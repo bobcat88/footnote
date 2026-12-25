@@ -213,10 +213,12 @@ impl SharedDeliverySync {
         // Process-bound fallback: merge any MCP/hook deliveries for this hook session.
         let mut bindings = Vec::with_capacity(raw_bindings.len());
         for b in raw_bindings {
-            let existing = crate::session_context::load_process_delivery(dir, &b, db);
+            // A reset drops what is on disk and reads its epoch under the writer's lock.
+            let existing = (!reset)
+                .then(|| crate::session_context::load_process_delivery(dir, &b, db))
+                .flatten();
             let observed_epoch = existing.as_ref().map_or(0, Delivery::reset_epoch);
-            if !reset
-                && let Some(existing) = existing
+            if let Some(existing) = existing
                 && existing.belongs_to_hook_session(session)
             {
                 for id in existing.shown_ids() {
@@ -238,6 +240,18 @@ impl SharedDeliverySync {
             delta,
             session: session.to_string(),
             reset,
+            clear_delivery: false,
+        }
+    }
+
+    /// A commit for a prompt with no memory to deliver: it keeps the turn accounting without looking up the agent
+    /// process or reading its delivery records, and leaves the session's delivery as it is on disk.
+    pub(super) fn deferred(session: &str) -> Self {
+        Self {
+            bindings: Vec::new(),
+            delta: None,
+            session: session.to_string(),
+            reset: false,
             clear_delivery: false,
         }
     }
@@ -384,6 +398,9 @@ impl SharedDeliverySync {
                     }
                 }
             }
+        }
+        if self.reset && self.delta.is_some() {
+            crate::session_context::prune_process_files(dir);
         }
 
         let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;

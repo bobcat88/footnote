@@ -28,7 +28,7 @@ use self::budget::{
     extract_task_signals, is_micro_prompt, passes_floors, recall_relevance_prob,
     render_lean_rules_for, startup_memory_score,
 };
-use self::daemon::{embed_in_background, follow_up_hits, recall};
+use self::daemon::{embed_if_behind, embed_in_background, follow_up_hits, recall};
 #[cfg(feature = "library")]
 use self::daemon::{recall_and_skills_pipelined, suggest_skills};
 use self::delivery::{
@@ -44,12 +44,14 @@ pub(crate) use self::git::{handoff_context_of, handoff_key};
 use self::post_tool::code_sync_after_tool_with_settings;
 use self::post_tool::{BRANCH_CUE_LIMIT, collect_branch_cue_candidates, handle_post_tool_failure};
 use self::pre_tool::handle_pre_tool_use;
+#[cfg(not(feature = "library"))]
+use self::untrusted::scan_skills_in;
 use self::untrusted::{
     bounded_scan_from, idle_handoff_minutes_hit, read_transcript_from, read_transcript_tail_bytes,
-    scan_skills_in, transcript_model, transcript_model_in, transcript_tail_in,
+    transcript_model, transcript_model_in, transcript_tail_in,
 };
 #[cfg(feature = "library")]
-use self::untrusted::{scan_untrusted_transcript_in, watch_skills};
+use self::untrusted::{scan_stop_transcript_in, watch_skills};
 #[cfg(feature = "code")]
 use self::workspace::{
     WORKSPACE_CAPABILITIES_SCORE, probe_cold_workspace_orientation_with_repo,
@@ -975,14 +977,13 @@ fn handle_event_with_env(
                 .get_or_insert_with(Default::default)
                 .start(&e.transcript, &e.cwd);
         }
-        Some(SharedDeliverySync::open(
-            &dir,
-            &mut st,
-            e,
-            &project,
-            &db,
-            e.name == "SessionStart",
-        ))
+        Some(
+            if e.name == "SessionStart" || prompt_needs_delivery(e, &st, repo, &db) {
+                SharedDeliverySync::open(&dir, &mut st, e, &project, &db, e.name == "SessionStart")
+            } else {
+                SharedDeliverySync::deferred(&e.session)
+            },
+        )
     } else {
         None
     };
@@ -1165,8 +1166,25 @@ fn handle_session_start_with_handoff(
     if !matches!(project, "" | "global" | "personal") {
         let _ = crate::projects::seen(state, project, &main_root, agent_of(e));
     }
-    if let Err(err) = embed_in_background(s, db).context("embed spawn") {
-        log_hook_error(state, &err);
+    // One read-only open and one look at the GGUF runtime serve the whole start.
+    let mut ro = db.exists().then(|| crate::app::open(db, false));
+    let gguf = s.models.iter().find(|m| m.join("model.gguf").exists());
+    let gguf_ready = gguf.is_some() && footnote_search::gguf_runtime_ready();
+    let loadable: Vec<std::path::PathBuf> = s
+        .models
+        .iter()
+        .filter(|m| {
+            m.join("manifest.json").is_file() && (gguf_ready || !m.join("model.gguf").exists())
+        })
+        .cloned()
+        .collect();
+    if ro.is_some() && !loadable.is_empty() {
+        let conn = ro.as_ref().and_then(|c| c.as_ref().ok());
+        if let Err(err) = embed_if_behind(db, &loadable, conn, || Ok(std::env::current_exe()?))
+            .context("embed spawn")
+        {
+            log_hook_error(state, &err);
+        }
     }
     // Best effort: a cleaning that cannot start must not cost the agent its memory pack.
     let _ = crate::clean::start_if_due(state, s.clean_days);
@@ -1200,8 +1218,9 @@ fn handle_session_start_with_handoff(
         branch_or_worktree.as_deref(),
         thread.is_none(),
         &mut alloc,
+        ro.take(),
     )?;
-    if let Some(model) = unloadable_model(&s.models) {
+    if let Some(model) = gguf.filter(|_| !gguf_ready) {
         alloc.push_block(
             TurnSection::KeywordOnlyNotice,
             0.94,
@@ -1354,6 +1373,7 @@ fn push_startup_pack(
     branch_or_worktree: Option<&str>,
     workspace_only_handoff: bool,
     alloc: &mut TurnAllocator,
+    ro: Option<Result<rusqlite::Connection>>,
 ) -> Result<(Option<i64>, bool)> {
     let HookEnv {
         state,
@@ -1367,8 +1387,8 @@ fn push_startup_pack(
     } = env;
     let mut delivered_handoff: Option<i64> = None;
     let mut had_branch_candidates = false;
-    if db.exists() {
-        let conn = crate::app::open(db, false)?;
+    if let Some(conn) = ro {
+        let conn = conn?;
         use crate::memory::PackMode;
         let (mode, max_chars) = if binding {
             (PackMode::Binding, 800)
@@ -1683,28 +1703,40 @@ fn handle_prompt_submit_with_model(
     Ok(context(e, allocated.text))
 }
 
+/// Whether this prompt can push a memory: a new turn that recalls, or a branch switched since the last prompt. Only
+/// then does the hook need to know what the session was already shown.
+fn prompt_needs_delivery(e: &Event, st: &Session, repo: &Repo, db: &Path) -> bool {
+    let prompt = e.prompt.trim();
+    let slash = prompt.starts_with('/');
+    let recalls = !prompt.is_empty()
+        && !slash
+        && !is_micro_prompt(prompt)
+        && !(e.name == "PreInvocation" && pre_invocation_same_turn(e, st, &prompt_hash(&e.prompt)));
+    db.exists()
+        && (recalls
+            || !slash
+                && matches!(repo, Repo::Read(facts)
+                    if st.branch_hash.as_deref().is_some_and(|prev| prev != facts.branch_context_hash())))
+}
+
+fn pre_invocation_same_turn(e: &Event, st: &Session, hash: &str) -> bool {
+    let hash_seen = !hash.is_empty() && st.turn_prompt_hash.as_deref() == Some(hash);
+    match e.turn_key.as_deref() {
+        Some(k) => st.turn_key.as_deref() == Some(k) || (st.turn_key.is_none() && hash_seen),
+        None => hash.is_empty() || hash_seen,
+    }
+}
+
 /// Whether this prompt event belongs to the turn already counted, recording the prompt hash that marks a new one.
 fn prompt_same_turn(e: &Event, st: &mut Session, db: &Path) -> bool {
     let trimmed_prompt = e.prompt.trim();
     let h = prompt_hash(&e.prompt);
     if e.name == "PreInvocation" {
-        if let Some(ref k) = e.turn_key {
-            if st.turn_key.as_deref() == Some(k.as_str())
-                || (st.turn_key.is_none()
-                    && !h.is_empty()
-                    && st.turn_prompt_hash.as_deref() == Some(h.as_str()))
-            {
-                true
-            } else {
-                st.turn_prompt_hash = (!h.is_empty()).then_some(h);
-                false
-            }
-        } else if h.is_empty() || st.turn_prompt_hash.as_deref() == Some(h.as_str()) {
-            true
-        } else {
-            st.turn_prompt_hash = Some(h);
-            false
+        let same = pre_invocation_same_turn(e, st, &h);
+        if !same {
+            st.turn_prompt_hash = (!h.is_empty()).then_some(h);
         }
+        same
     } else {
         if !h.is_empty() && !trimmed_prompt.starts_with('/') && db.exists() {
             // Record the prompt hash so an immediately following `PreInvocation` on the
@@ -2088,13 +2120,18 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
 
     #[cfg(feature = "library")]
     if let Some((len, base_from, ref buf)) = transcript_buf {
-        let f = bounded_scan_from(len, st.taint_scan_from);
-        if f < len
-            && let Some(slice) = buf.get((f - base_from) as usize..)
-        {
-            scan_untrusted_transcript_in(state, st, e, project, f, slice);
-        }
+        scan_stop_transcript_in(
+            state,
+            st,
+            e,
+            project,
+            base_from,
+            buf,
+            Some(bounded_scan_from(len, st.taint_scan_from)),
+            need_skills.then(|| bounded_scan_from(len, st.scan_from)),
+        );
     }
+    #[cfg(not(feature = "library"))]
     if need_skills && let Some((_, base_from, ref buf)) = transcript_buf {
         let len = base_from + buf.len() as u64;
         let f = bounded_scan_from(len, st.scan_from);
