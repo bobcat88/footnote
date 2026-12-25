@@ -5,6 +5,32 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.37.0 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.37.0.html) (Wave 34, MR !722; 10 issues closed).
+
+### Added
+
+- **Opt-in ambient prose-lint hook for Markdown docs:** Added in-process `PostToolUse` hook backed by `footnote-prose-lint`, controlled by `memory.prose_lint` and `memory.prose_lint_against` (both default `false`). Triggers strictly on `README.md`, `CHANGELOG.md`, and `docs/**/*.md` (excluding source code, `skills/`, `SKILL.md`, hidden dirs, symlinks, out-of-root paths, and files over `512 KiB`), stays silent on clean docs and non-doc edits (`0` bytes / `0` tokens), caps `error`/`warn` output at 5 `line:col` spans with revision verbs (`advise` silent), and supports optional `--against` fact-drop checks via in-memory pre-edit snapshots or `git cat-file blob HEAD:<path>`. Measured debug latency: non-doc `9 µs` p50, clean doc `1.47 ms` p50, dirty doc `2.66 ms` p95. Documented in `docs/PROSE-LINT-HOOK.md` (#986, !722).
+
+### Performance
+
+- **Leaner dense search, row-by-row blend, and clean plaintext `Verified` reuse:** Replaced `1.2 MB` `f64` blend scratch with a row-by-row `200 KB` `f32` pass (`-83%` at 50k), switched direct scan to sorted cursors without `Box<str>`, moved hot row filters to `FxHashSet` with `u8` kinds and top-`2*POOL` selection, and cached clean plaintext `Verified` state across connections (bypassing encrypted, unknown, dirty, in-progress, or altered/missing-trigger DBs). Measured 50k×384d exact scan: all rows `1.02–1.14 → 0.68–0.81 ms` (`-31%`), 1% filtered `1.38–1.48 → 1.03–1.08 ms` (`-26%`), single-thread `1.11–1.34 → 0.58–0.62 ms` (`~2×`), with identical `fr_en_memory_eval_v1` quality (`any@1 0.8417`, `ndcg@10 0.8882`, `mrr@10 0.8880`, `0` leaks) (#949, !722).
+- **`AhoCorasick` secret/exit scans and zero-alloc text extraction:** Merged `VENDOR_PREFIXES` into `secret_prefix_automaton()`, added lazy ASCII-CI `OnceLock<AhoCorasick>` prefilters and stack arrays in `sensitive.rs` (preserving Turkish `İ` and accented French markers), returned `Cow<'_, str>` from `strip_urls`, capped anchor extraction at `MAX_AUTO_ANCHORS` (16), skipped duplicate exit-code passes, and hoisted `has_handoff_context` out of `rescope` loops. Steady-state allocations on the 60 KB log fixture: `extract_text_anchors` `3,264 → 82` (`-97.5%`), `extract_error_signatures` `59 → 47`, `sensitive_content_reason` and `extract_exit_code_from_text` `0` allocs (#979, !722).
+- **Batched merge, feedback, sweep, and recurrence queries:** Pre-loaded consolidation proposal data with `project_scope` indexes and `INSERT OR IGNORE`, cut `plan_merge` to 4 queries, drove `recurrences()` from `memory_recurrences` with packed guard counts, seeked scope indexes and deferred text/tag loads in `sweep.rs` (`94,731 → 2,947` symbol-rename allocations vs reference), and grouped `clean::merge` clusters by sorted stem IDs (#978, !722).
+- **Indexed startup pack, lock-free empty health check, and batched MCP lookups:** Added read-only pre-check in `memory_health` (skipping `BEGIN IMMEDIATE` when nothing is expired while re-checking inside the transaction otherwise), added partial covering indexes `memory_sessions_by_obs` and `memory_scope_norm_kind_obs`, stopped compact binding buckets once the budget is spent, skipped oversized text reads, and batched `shown_hits` (`json_each`) and `recent_records` (`get_batch`) (#975, !722).
+- **Fewer SQLCipher restore KDFs and leaner maintenance reads:** `restore_new_with` stages `copy_encrypted` in a private ACL'd sibling dir before `prepare_new_store` (`3 → 2` KDFs, keeping fail-before-abandon and zeroization), `fix_help` and `review` deserialize borrowed `activity.jsonl` structs while preserving bounded lossy reads, `clean::db` coalesces 3 `sqlite_master` checks into 1, and `clean::anchors` builds its path-miss map lazily once per sweep (#980, !722).
+- **Release idle GGUF GPU bulk sessions:** Tracks `gpu_last_used` on `LlamaSlots` and resets idle `Slot::On` sessions back to `Slot::Untried` in `Encoder::drop_idle_bulk` while preserving `Slot::Off` (#817, !722).
+
+### Fixed
+
+- **Aligned recall guard across SQL and hot index plus exact provenance spans:** Updated `feature_members_sql` and `session_members_sql` to `recall_where_with_handoff` via cached `side_tables(c)?`, added `self.recall_ok(row, true)` in `MemoryHotIndex::members` to preserve parity and exclude hidden handoffs from `df`, and replaced substring checks in `provenance` with exact byte-span visibility and footer inclusion checks (#869, !722).
+
+### Refactored
+
+- **Centralized CLI dispatch and split `pack`/`stack`:** Replaced dual action matches in `src/app.rs` with `classify()` and family handlers (preserving `#955` clap bypass and `#971` `only_set: None`), split rendering into `src/pack/render.rs` and manifest parsing into `src/stack/manifest.rs`, and shared a borrowed metadata view in `src/usage/parsers.rs` (#943, !722).
+- **Shared Python script helpers and split `backlog_rank.py`:** Added `scripts/_common.py` (reused across 14 scripts while preserving `footnote-prose-lint` release entries) and split `backlog_rank.py` (`2,113 → 375` lines facade across 6 focused modules) with identical CLI behavior (#948, !722).
+
 ## 0.36.2 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.36.2.html) (Wave 33, MR !718; 7 issues closed).
