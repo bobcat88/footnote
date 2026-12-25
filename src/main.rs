@@ -94,6 +94,12 @@ use footnote_memory as memory;
 use footnote_search::lexical;
 use footnote_search::{records, semantic};
 
+/// Opt-in allocator (#964). `footnote-memory`'s counting allocator is compiled only into that crate's own tests, so the two
+/// never meet in one binary.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Whether the top-level CLI subcommand starts a long-lived resident daemon or MCP server.
 #[cfg_attr(all(windows, target_env = "msvc"), allow(dead_code))]
 fn is_daemon_or_mcp_command<I, S>(args: I) -> bool
