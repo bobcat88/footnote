@@ -1,7 +1,11 @@
-use super::{MAX_CHARS, MAX_PAGES, MAX_UTF8_BYTES, open_bounded_zip, read_zip_entry};
+use super::{
+    BoundedZip, MAX_CHARS, MAX_PAGES, MAX_UTF8_BYTES, MAX_ZIP_TOTAL_BYTES, open_bounded_zip,
+    read_zip_entry,
+};
 use crate::extract::Page;
 use anyhow::{Result, bail};
 use quick_xml::{Reader as XmlReader, events::Event};
+use std::collections::HashSet;
 
 pub(super) fn heading_level_from_style(style: &str) -> Option<usize> {
     let lower = style.trim().to_ascii_lowercase();
@@ -354,7 +358,7 @@ pub(super) fn normalize_pptx_target(target: &str) -> Result<String> {
         }
     }
     let normalized = parts.join("/");
-    if !normalized.starts_with("ppt/") || !normalized.ends_with(".xml") {
+    if !normalized.starts_with("ppt/notesSlides/") || !normalized.ends_with(".xml") {
         bail!("invalid pptx relationship target: {target}");
     }
     Ok(normalized)
@@ -386,6 +390,23 @@ pub(super) fn resolve_pptx_notes_target(rels_xml: &str) -> Result<Option<String>
     Ok(None)
 }
 
+/// Reads a pptx part and counts its bytes against one deck-wide budget, so no
+/// repeated read can take the parsed XML past the archive's total limit.
+pub(super) fn read_pptx_part(
+    archive: &mut BoundedZip<'_>,
+    name: &str,
+    read_bytes: &mut u64,
+) -> Result<Option<String>> {
+    let Some(xml) = read_zip_entry(archive, name)? else {
+        return Ok(None);
+    };
+    *read_bytes = read_bytes.saturating_add(xml.len() as u64);
+    if *read_bytes > MAX_ZIP_TOTAL_BYTES {
+        bail!(".pptx parsed XML exceeds {MAX_ZIP_TOTAL_BYTES} bytes");
+    }
+    Ok(Some(xml))
+}
+
 pub(super) fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
     let mut archive = open_bounded_zip(bytes, ".pptx")?;
     let mut slides: Vec<(u32, String)> = Vec::new();
@@ -408,30 +429,31 @@ pub(super) fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
 
     let mut pages = Vec::with_capacity(slides.len());
     let mut total = 0usize;
+    let mut read_bytes = 0u64;
+    let mut seen_notes: HashSet<String> = HashSet::new();
     for (num, suffix) in slides {
         let path = format!("ppt/slides/slide{suffix}.xml");
-        let Some(xml) = read_zip_entry(&mut archive, &path)? else {
+        let Some(xml) = read_pptx_part(&mut archive, &path, &mut read_bytes)? else {
             continue;
         };
         let mut text = parse_pptx_xml(&xml, true)?;
         let rels_path = format!("ppt/slides/_rels/slide{suffix}.xml.rels");
-        let notes_xml = match read_zip_entry(&mut archive, &rels_path)? {
-            Some(rels_xml) => match resolve_pptx_notes_target(&rels_xml)? {
-                Some(path) => read_zip_entry(&mut archive, &path)?,
-                None => None,
-            },
-            None => match read_zip_entry(
-                &mut archive,
-                &format!("ppt/notesSlides/notesSlide{suffix}.xml"),
-            )? {
-                None if suffix != num.to_string() => read_zip_entry(
-                    &mut archive,
-                    &format!("ppt/notesSlides/notesSlide{num}.xml"),
-                )?,
-                notes => notes,
-            },
+        let notes_path = match read_pptx_part(&mut archive, &rels_path, &mut read_bytes)? {
+            Some(rels_xml) => resolve_pptx_notes_target(&rels_xml)?,
+            None => {
+                let by_suffix = format!("ppt/notesSlides/notesSlide{suffix}.xml");
+                Some(if archive.archive.index_for_name(&by_suffix).is_some() {
+                    by_suffix
+                } else {
+                    format!("ppt/notesSlides/notesSlide{num}.xml")
+                })
+            }
         };
-        if let Some(notes_xml) = notes_xml {
+        // A notes slide belongs to one slide: an alias is skipped, never read again.
+        if let Some(path) = notes_path
+            && seen_notes.insert(path.clone())
+            && let Some(notes_xml) = read_pptx_part(&mut archive, &path, &mut read_bytes)?
+        {
             let notes = parse_pptx_xml(&notes_xml, false)?;
             if !notes.trim().is_empty() {
                 text.push_str("\n[Notes]\n");
