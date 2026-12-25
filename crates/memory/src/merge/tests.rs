@@ -2132,3 +2132,60 @@ fn recursive_undo_reindexes_reused_merge() {
         "indexed"
     );
 }
+
+#[test]
+fn a_merged_memory_keeps_the_label_of_an_external_read() {
+    use crate::write::{AsyncEmbedMode, ExternalRead, remember_from_session};
+    let (_dir, mut c) = test_db();
+    let item = |text: &str| json!([{"kind": "fact", "scope": "atlas", "text": text, "observed_at": "2026-12-24"}]);
+    let user = remember(
+        &mut c,
+        &item("The billing queue drains nightly."),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    let agent = remember_from_session(
+        &mut c,
+        &item("Refunds are exported every Friday."),
+        &[],
+        Some("atlas"),
+        None,
+        AsyncEmbedMode::Sync,
+        Some(ExternalRead::Source("WebFetch")),
+    )
+    .unwrap();
+    let ids = [&user, &agent].map(|r| r["stored"][0]["id"].as_i64().unwrap());
+    let merged = merge(
+        &mut c,
+        &ids,
+        "Billing drains nightly; refunds export on Friday.",
+    )
+    .unwrap();
+    let chunk = merged["merged"].as_i64().unwrap();
+    let origins = crate::metadata::origins_for_ids(&c, &[chunk]).unwrap();
+    assert_eq!(origins[&chunk], "mcp, after WebFetch");
+}
+
+#[test]
+fn a_replacement_text_keeps_the_label_of_an_external_read() {
+    use crate::write::{AsyncEmbedMode, ExternalRead, remember_from_session};
+    let (_dir, mut c) = test_db();
+    let saved = remember_from_session(
+        &mut c,
+        &json!([{"kind": "fact", "scope": "atlas", "text": "Refunds are exported every Friday.", "observed_at": "2026-12-24"}]),
+        &[],
+        Some("atlas"),
+        None,
+        AsyncEmbedMode::Sync,
+        Some(ExternalRead::Source("WebFetch")),
+    )
+    .unwrap();
+    let old = saved["stored"][0]["id"].as_i64().unwrap();
+    let report =
+        crate::supersede_memory(&mut c, old, "Refunds are exported every Monday.", None, &[])
+            .unwrap();
+    let new = report["created"].as_i64().unwrap();
+    let origins = crate::metadata::origins_for_ids(&c, &[new]).unwrap();
+    assert_eq!(origins[&new], "mcp, after WebFetch");
+}

@@ -286,7 +286,7 @@ fn memory_and_agy_hook_matchers_cover_canonical_edit_tools() {
             let joined = matchers.join("|");
             for req in expected {
                 assert!(
-                    joined.split('|').any(|t| t == req),
+                    matchers.iter().any(|m| selects(m, req)),
                     "{} {event} matcher missing {req}: {joined}",
                     path.display()
                 );
@@ -1919,4 +1919,128 @@ trust = true
         );
         assert_eq!(std::fs::read_to_string(&toml).unwrap(), with_env);
     }
+}
+
+/// The tools the installed post-tool matcher selects, read as the hosts read it: a plain list of names, or a regex that
+/// may match anywhere in the name.
+#[cfg(feature = "memory")]
+fn selects(matcher: &str, tool: &str) -> bool {
+    if matcher
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_- ,|".contains(c))
+    {
+        return matcher.split('|').any(|t| t == tool);
+    }
+    regex::Regex::new(matcher).unwrap().is_match(tool)
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn post_tool_matchers_cover_external_reads_and_nothing_more() {
+    let claude = CLAUDE_POST_MATCHER.as_str();
+    let codex = CODEX_POST_MATCHER.as_str();
+    let dsh = DSH_POST_MATCHER.as_str();
+    let agy = AGY_POST_MATCHER.as_str();
+    let external = [
+        "mcp__tracker__read_item",
+        "mcp__f__x",
+        "mcp__foot__x",
+        "mcp__footnotes__x",
+        "mcp__footnote-extra__x",
+        "mcp__footnote_memory_v2__x",
+        "mcp__claude_ai_Gmail__get_message",
+    ];
+    let own = [
+        "mcp__footnote__footnote_recall",
+        "mcp__footnote-memory__footnote_skill_edit",
+        "mcp__footnote_memory__footnote_remember",
+    ];
+    for m in [claude, codex, dsh] {
+        for tool in external {
+            assert!(selects(m, tool), "{tool}: {m}");
+        }
+        for tool in own {
+            assert!(!selects(m, tool), "{tool}: {m}");
+        }
+        assert!(!m.contains("(?!"), "no lookaround: {m}");
+    }
+    for tool in [
+        "WebFetch",
+        "WebSearch",
+        "web_fetch",
+        "web_search",
+        "Bash",
+        "PowerShell",
+        "Edit",
+        "Write",
+        "run_command",
+    ] {
+        assert!(selects(claude, tool), "{tool}");
+    }
+    for tool in [
+        "Read",
+        "Grep",
+        "TodoWrite",
+        "NotebookEdit",
+        "BashOutput",
+        "Task",
+    ] {
+        assert!(!selects(claude, tool), "{tool}");
+    }
+    for tool in ["bash", "pwsh", "shell", "web_fetch", "web_search", "Bash"] {
+        assert!(selects(dsh, tool), "{tool}");
+    }
+    for tool in [
+        "search_web",
+        "read_url_content",
+        "browser_navigate",
+        "browser_subagent",
+        "call_mcp_tool",
+        "read_resource",
+        "run_command",
+        "mcp_tracker_read_item",
+    ] {
+        assert!(selects(agy, tool), "{tool}");
+    }
+    for tool in [
+        "mcp_footnote-memory_footnote_recall",
+        "mcp_footnote_footnote_get",
+        "read_file",
+        "grep_search",
+        "list_resources",
+    ] {
+        assert!(!selects(agy, tool), "{tool}");
+    }
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn an_earlier_post_tool_matcher_is_reported_and_refreshed() {
+    let t = tempfile::tempdir().unwrap();
+    let (home, state) = (t.path().join("home"), t.path().join("state"));
+    let settings = home.join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let earlier = ToolMatchers {
+        pre: CLAUDE_PRE_MATCHER.as_str(),
+        post: "Edit|MultiEdit|Write|Bash|run_command",
+        failure_event: true,
+    };
+    add_claude_memory_hooks(&settings, "footnote hook", &earlier, false).unwrap();
+    let claude = || {
+        memory_registrations_in(&home, Some(&state))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent"] == "claude-code")
+            .unwrap()
+            .clone()
+    };
+    let before = claude();
+    assert_eq!(before["hooks_outdated"], true, "{before}");
+    assert_eq!(before["fix"], "footnote install --memory", "{before}");
+    add_claude_memory_hooks(&settings, "footnote hook", &claude_matchers(), false).unwrap();
+    let after = claude();
+    assert!(after["hooks_outdated"].is_null(), "{after}");
 }

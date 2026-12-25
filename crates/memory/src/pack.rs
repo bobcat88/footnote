@@ -17,7 +17,17 @@ pub fn pending(c: &Connection) -> Result<Vec<Value>> {
         "{} ORDER BY c.id",
         rows_where("s.status='pending'")
     ))?;
-    Ok(s.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+    let mut rows: Vec<Value> = s.query_map([], row)?.collect::<rusqlite::Result<_>>()?;
+    // The reviewer sees who proposed each one, and after reading what.
+    Hydrated::load(
+        c,
+        &rows
+            .iter()
+            .filter_map(|r| r["id"].as_i64())
+            .collect::<Vec<_>>(),
+    )?
+    .attach_origins(&mut rows);
+    Ok(rows)
 }
 
 pub fn public_pending_count(c: &Connection) -> Result<i64> {

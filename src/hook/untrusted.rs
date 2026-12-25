@@ -843,6 +843,19 @@ pub(super) fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<Str
 /// A `command` array is an argv for a shell tool.
 #[cfg(feature = "library")]
 fn untrusted_call_input(tool: &str, input: &Value, agy: bool) -> Option<String> {
+    // Antigravity reaches a server it did not load eagerly through these, and names it in the arguments.
+    if matches!(tool, "call_mcp_tool" | "read_resource") {
+        let arg = |key: &str| {
+            input[key]
+                .as_str()
+                .map(|v| unwrap_agy_arg_str(v).to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let server = arg("ServerName").unwrap_or_else(|| "unknown".into());
+        let name = arg("ToolName").unwrap_or_else(|| tool.into());
+        return (!is_footnote_mcp_server(&server.to_ascii_lowercase()))
+            .then(|| format!("mcp__{server}__{name}"));
+    }
     let classify = |command: &Value| match command {
         Value::Array(_) if is_shell_tool(tool) => untrusted_command_value(command),
         _ if agy => {
@@ -869,9 +882,17 @@ fn untrusted_call_input(tool: &str, input: &Value, agy: bool) -> Option<String> 
 
 #[cfg(feature = "library")]
 pub(super) fn untrusted_source_in_event(event: &Value) -> Option<String> {
-    let tool = hook_tool_name(event);
-    untrusted_call_input(tool, hook_tool_input_value(event), false)
-        .or_else(|| opaque_exec_source(tool))
+    let mut tool = std::borrow::Cow::Borrowed(hook_tool_name(event));
+    // Grok sends its own names: `<server>__<tool>` for MCP, and another name for its shell.
+    if event["hookEventName"].is_string() && event["workspaceRoot"].is_string() {
+        if tool == "run_terminal_command" {
+            tool = "bash".into();
+        } else if tool.contains("__") && !tool.starts_with("mcp__") {
+            tool = format!("mcp__{tool}").into();
+        }
+    }
+    untrusted_call_input(&tool, hook_tool_input_value(event), false)
+        .or_else(|| opaque_exec_source(&tool))
 }
 
 #[cfg(feature = "library")]
@@ -930,6 +951,7 @@ pub(super) fn scan_untrusted_transcript_in(
         b"\"function_call\"".as_slice(),
         b"\"custom_tool_call\"".as_slice(),
         b"\"mcp_tool_call\"".as_slice(),
+        b"\"web_search_call\"".as_slice(),
     ]
     .map(memchr::memmem::Finder::new);
     let mut first_source: Option<String> = None;
@@ -960,6 +982,9 @@ pub(super) fn scan_untrusted_transcript_in(
             first_source = untrusted_codex_input(name, &payload["arguments"])
                 .or_else(|| untrusted_codex_input(name, &payload["input"]))
                 .or_else(|| opaque_exec_source(name));
+        } else if v["payload"]["type"] == "web_search_call" {
+            // Codex's hosted web search runs no hook, so its session file is the only record.
+            first_source = Some("web_search".into());
         } else if v["type"] == "PLANNER_RESPONSE" {
             if let Some(calls) = v["tool_calls"].as_array() {
                 for tc in calls {

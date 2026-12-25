@@ -297,18 +297,27 @@ pub(super) fn related_now(
             })
             .unwrap_or_default()
             .into_iter()
-            .map(|h| json!({"id": h["id"], "text": text(&h["text"], 300), "match": "anchor"}))
+            .map(|h| {
+                let mut item =
+                    json!({"id": h["id"], "text": text(&h["text"], 300), "match": "anchor"});
+                footnote_memory::carry_external_origin(&h, &mut item);
+                item
+            })
             .collect();
         if hits.len() < limit {
-            for h in c
+            let mut found = c
                 .as_ref()
                 .and_then(|c| words_in(c, true).ok())
-                .unwrap_or_default()
-            {
+                .unwrap_or_default();
+            if let Some(c) = c.as_ref() {
+                footnote_memory::label_external(c, &mut found);
+            }
+            for h in found {
                 if hits.len() < limit && !hits.iter().any(|x| x["id"] == h["id"]) {
-                    hits.push(
-                        json!({"id": h["id"], "text": text(&h["text"], 300), "match": "text"}),
-                    );
+                    let mut item =
+                        json!({"id": h["id"], "text": text(&h["text"], 300), "match": "text"});
+                    footnote_memory::carry_external_origin(&h, &mut item);
+                    hits.push(item);
                 }
             }
         }
@@ -370,7 +379,11 @@ pub fn add_block_memories(map: &mut Value, root: &Path) {
             {
                 let recent: Vec<Value> = recent
                     .into_iter()
-                    .map(|m| json!({"id": m["id"], "kind": m["kind"], "observed_at": m["observed_at"], "text": text(&m["text"], 300)}))
+                    .map(|m| {
+                        let mut item = json!({"id": m["id"], "kind": m["kind"], "observed_at": m["observed_at"], "text": text(&m["text"], 300)});
+                        footnote_memory::carry_external_origin(&m, &mut item);
+                        item
+                    })
                     .collect();
                 b["memories"] = json!({"count": count, "recent": recent});
             }
@@ -607,9 +620,18 @@ pub(super) fn memory(
         }
         // The whole memory database, every project's scope, as the MCP recall tool searches it: someone searching from the
         // launcher wants all their memories, not only the global ones the hook adds to a project's prompt.
-        let results: Vec<Value> = search_db(&db, query, limit, models, true, None)?.into_iter().map(|h| json!({
-            "id": h["id"], "title": text(&h["text"], 300), "detail": text(&h["heading"], 120),
-        })).collect();
+        let mut found = search_db(&db, query, limit, models, true, None)?;
+        footnote_memory::label_external(&*crate::app::reader_pool::open(&db)?, &mut found);
+        let results: Vec<Value> = found
+            .into_iter()
+            .map(|h| {
+                let mut detail = text(&h["heading"], 120);
+                if let Some(origin) = footnote_memory::external_origin(&h["origin"]) {
+                    detail = format!("{detail} · {origin}");
+                }
+                json!({"id": h["id"], "title": text(&h["text"], 300), "detail": detail})
+            })
+            .collect();
         FindTiming::add(&timing.memory_search_us, t_mem);
         Ok(
             json!({"state": if results.is_empty() { "nothing_found" } else { "ok" }, "results": results}),

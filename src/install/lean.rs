@@ -99,8 +99,7 @@ pub(super) fn add_agy_hooks(path: &Path, command: &str, dry_run: bool) -> Result
         crate::run::AGY_EDIT_TOOLS,
         &["run_command", "create_issue", ".*create_issue"],
     ]);
-    let post_matcher =
-        crate::run::join_tool_matcher(&[crate::run::AGY_EDIT_TOOLS, &["run_command"]]);
+    let post_matcher = super::memory::AGY_POST_MATCHER.as_str();
     let desired = json!({
         "SessionStart": [{"type": "command", "command": command, "timeout": 15}],
         "PreInvocation": [{"type": "command", "command": command, "timeout": 10}],

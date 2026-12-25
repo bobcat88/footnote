@@ -84,6 +84,40 @@ fn has_tags_and_origins(c: &Connection) -> Result<(bool, bool)> {
 /// own table, created on first write, so older databases need no migration and simply show no origin.
 pub(crate) const ORIGINS: &str = "CREATE TABLE IF NOT EXISTS memory_origin(source_id INTEGER PRIMARY KEY REFERENCES sources(id),origin TEXT NOT NULL)";
 
+/// How an `mcp` origin continues when the writing session read external content or could not be verified (#988):
+/// `mcp, after <source>` or `mcp, unverified`.
+pub(crate) const EXTERNAL_ORIGIN: &str = "mcp, ";
+
+/// The origin of a memory that must be shown with its label, from a row's `origin` field.
+pub fn external_origin(origin: &Value) -> Option<&str> {
+    origin.as_str().filter(|o| o.starts_with(EXTERNAL_ORIGIN))
+}
+
+/// Copy the label of a hydrated memory row into a smaller row built from it; other origins stay out.
+pub fn carry_external_origin(from: &Value, into: &mut Value) {
+    if let Some(origin) = external_origin(&from["origin"]) {
+        into["origin"] = json!(origin);
+    }
+}
+
+/// Set `origin` on the search hits (keyed by chunk id) that must be shown with their label. Search hits come from the
+/// corpus reader, which knows no origin. A failed lookup leaves the rows as they are.
+pub fn label_external(c: &Connection, hits: &mut [Value]) {
+    let ids: Vec<i64> = hits.iter().filter_map(|h| h["id"].as_i64()).collect();
+    let Ok(origins) = origins_for_ids(c, &ids) else {
+        return;
+    };
+    for hit in hits {
+        if let Some(origin) = hit["id"]
+            .as_i64()
+            .and_then(|id| origins.get(&id))
+            .filter(|o| o.starts_with(EXTERNAL_ORIGIN))
+        {
+            hit["origin"] = json!(origin);
+        }
+    }
+}
+
 pub(crate) trait JsonKey {
     fn write_json(&self, out: &mut String) -> Result<()>;
 }
@@ -305,6 +339,14 @@ impl Hydrated {
             "origin": self.origins.get(&id).cloned(),
             "text": text,
         })
+    }
+
+    /// Add `origin` to rows that already hold their `id`.
+    pub(crate) fn attach_origins(&self, rows: &mut [Value]) {
+        for row in rows {
+            let id = row["id"].as_i64().unwrap_or(0);
+            row["origin"] = json!(self.origins.get(&id).cloned());
+        }
     }
 
     /// Add `tags` and `origin` to a row that already holds its `id`.

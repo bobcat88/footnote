@@ -41,6 +41,8 @@ pub use self::review::{change_with_provenance, pending};
 pub use self::taint::mark_session_untrusted;
 #[cfg(all(test, feature = "memory"))]
 pub use self::taint::session_untrusted_source;
+#[cfg(any(test, feature = "memory"))]
+pub(crate) use self::taint::{SessionReview, session_review};
 use self::trials::all;
 #[cfg(feature = "memory")]
 pub(crate) use self::trials::end_trials_with_rows;
@@ -53,10 +55,7 @@ use self::lint::{
 #[cfg(test)]
 use self::review::{line_diff, meta_path};
 #[cfg(test)]
-use self::taint::{
-    MAX_TAINTED_SESSIONS, SessionReview, TAINT_FILE, TAINT_TTL_SECS, mark_session_untrusted_at,
-    session_review,
-};
+use self::taint::{MAX_TAINTED_SESSIONS, TAINT_FILE, TAINT_TTL_SECS, mark_session_untrusted_at};
 #[cfg(test)]
 use self::trials::end_trials;
 

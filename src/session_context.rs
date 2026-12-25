@@ -1281,6 +1281,163 @@ pub(crate) fn hook_shell_grandparent(parent: ProcessIdentity) -> Option<ProcessI
     proc_os::hook_shell_grandparent(parent)
 }
 
+/// Shells between an agent and a process it starts: Claude Code on Windows runs a hook through three.
+const MAX_SHELLS: usize = 6;
+/// Records kept of which session each agent process is in: their number, and their age since the last change.
+const MAX_AGENT_SESSIONS: usize = 256;
+const AGENT_SESSION_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const AGENT_SESSIONS_DIR: &str = "agent-sessions";
+
+/// The agent behind this process: its nearest ancestor that is not a shell. A hook and the MCP server of one agent find
+/// the same one, and two agents never do. The start time keeps a reused process ID apart.
+#[must_use]
+pub(crate) fn agent_process() -> Option<ProcessIdentity> {
+    let mut process = current_parent_process()?;
+    for _ in 0..MAX_SHELLS {
+        let Some(above) = hook_shell_grandparent(process) else {
+            return Some(process);
+        };
+        // A parent is older than its child; otherwise its ID was reused. macOS start times are only fingerprints.
+        if cfg!(any(windows, target_os = "linux")) && above.start_time > process.start_time {
+            return None;
+        }
+        process = above;
+    }
+    None
+}
+
+/// The session an agent process is in, as its hooks last reported it.
+#[derive(Deserialize, Serialize)]
+struct AgentSession {
+    #[serde(flatten)]
+    process: ProcessIdentity,
+    session: String,
+    /// The process has run another session without saying that it replaced this one, so it may hold several at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
+}
+
+/// What the record of an agent process says about its session.
+#[cfg(any(test, feature = "library"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    Session(String),
+    /// Unreadable, not this process's, or a process with several sessions: no session ID can be trusted for it.
+    Unsure,
+}
+
+fn agent_session_path(state: &Path, process: ProcessIdentity) -> PathBuf {
+    state
+        .join(AGENT_SESSIONS_DIR)
+        .join(format!("agent-{}-{}.json", process.pid, process.start_time))
+}
+
+/// The record of `process`: `None` when there is none.
+fn read_agent_session(path: &Path, process: ProcessIdentity) -> Option<Result<AgentSession, ()>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(Err(())),
+        Ok(_) => {}
+    }
+    let record = footnote_core::no_links(path)
+        .and_then(|()| footnote_core::bounded_read(path))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<AgentSession>(&bytes).ok())
+        .filter(|record| record.process == process);
+    Some(record.ok_or(()))
+}
+
+/// Which session `process` is in, read when something is saved so that `/clear` and a resume are seen.
+#[cfg(any(test, feature = "library"))]
+#[must_use]
+pub(crate) fn recorded_session(state: &Path, process: ProcessIdentity) -> Option<Recorded> {
+    let path = agent_session_path(state, process);
+    let _lock = lock_file_shared_if_exists(&state.join(AGENT_SESSIONS_DIR).join(".lock"));
+    Some(match read_agent_session(&path, process)? {
+        Ok(record) if !record.shared => Recorded::Session(record.session),
+        _ => Recorded::Unsure,
+    })
+}
+
+/// Record that `process` is in `session`. `replaces` says the host announced that this session took the place of the
+/// previous one, which only a host running one conversation per process can mean. Writes only when the record changes.
+pub(crate) fn note_agent_session(
+    state: &Path,
+    process: ProcessIdentity,
+    session: &str,
+    replaces: bool,
+) -> Result<()> {
+    let path = agent_session_path(state, process);
+    let settled = |record: &AgentSession| record.shared || record.session == session;
+    if matches!(read_agent_session(&path, process), Some(Ok(record)) if settled(&record)) {
+        return Ok(());
+    }
+    let written = write_agent_session(state, process, session, replaces);
+    if written.is_err() {
+        // What is left may name a session that is over: no record is safer than that one.
+        let _ = fs::remove_file(&path);
+    }
+    written
+}
+
+fn write_agent_session(
+    state: &Path,
+    process: ProcessIdentity,
+    session: &str,
+    replaces: bool,
+) -> Result<()> {
+    let path = agent_session_path(state, process);
+    let settled = |record: &AgentSession| record.shared || record.session == session;
+    let dir = state.join(AGENT_SESSIONS_DIR);
+    footnote_core::state::ensure_private_dir(&dir)?;
+    let _lock = lock_file_exclusive(&dir.join(".lock"))?;
+    let previous = read_agent_session(&path, process);
+    let new = previous.is_none();
+    let shared = match previous {
+        Some(Ok(record)) if settled(&record) => return Ok(()),
+        Some(Ok(_)) => !replaces,
+        // A damaged record may have been a shared one.
+        Some(Err(())) => !replaces,
+        None => false,
+    };
+    let record = AgentSession {
+        process,
+        session: session.to_string(),
+        shared,
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(&mut temp, &record)?;
+    persist_temp(temp, &path)?;
+    if new {
+        prune_agent_sessions(&dir, &path);
+    }
+    Ok(())
+}
+
+/// Remove records past their age, then the oldest ones past their number.
+fn prune_agent_sessions(dir: &Path, keep: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut records: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path != keep && path.extension().is_some_and(|x| x == "json"))
+        .filter_map(|path| Some((fs::symlink_metadata(&path).ok()?.modified().ok()?, path)))
+        .collect();
+    records.sort();
+    let over = (records.len() + 1).saturating_sub(MAX_AGENT_SESSIONS);
+    for (index, (modified, path)) in records.into_iter().enumerate() {
+        let old = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > AGENT_SESSION_TTL);
+        if index < over || old {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2015,5 +2172,63 @@ mod prune_race_tests {
         remove_stale_pair(&json, &lock, true, SystemTime::now());
         assert!(json.exists());
         assert!(lock.exists());
+    }
+
+    #[test]
+    fn a_reused_process_id_does_not_find_an_earlier_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ProcessIdentity {
+            pid: 4242,
+            start_time: 10,
+        };
+        let later = ProcessIdentity {
+            pid: 4242,
+            start_time: 20,
+        };
+        note_agent_session(dir.path(), first, "s-first", false).unwrap();
+        assert_eq!(
+            recorded_session(dir.path(), first),
+            Some(Recorded::Session("s-first".into()))
+        );
+        assert_eq!(recorded_session(dir.path(), later), None);
+    }
+
+    #[test]
+    fn agent_records_are_written_on_change_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let process = ProcessIdentity {
+            pid: 1,
+            start_time: 1,
+        };
+        note_agent_session(state, process, "s-one", false).unwrap();
+        let path = agent_session_path(state, process);
+        let old = SystemTime::now() - AGENT_SESSION_TTL - Duration::from_secs(60);
+        let age = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        age(&path);
+        note_agent_session(state, process, "s-one", false).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old);
+        // The next new record drops the old one, and then the oldest past the cap.
+        for pid in 0..=MAX_AGENT_SESSIONS as u32 {
+            let other = ProcessIdentity {
+                pid: pid + 10,
+                start_time: 1,
+            };
+            note_agent_session(state, other, "s", false).unwrap();
+        }
+        assert!(!path.exists());
+        let records = fs::read_dir(state.join(AGENT_SESSIONS_DIR))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .count();
+        assert_eq!(records, MAX_AGENT_SESSIONS);
     }
 }

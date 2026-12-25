@@ -10,10 +10,12 @@ use super::{
     retire, retire_status, semantic, sensitive_content_reason, source_status, tag_list,
     undo_merges,
 };
+use crate::metadata::{EXTERNAL_ORIGIN, META_TAGS_SQL};
 use crate::store_ops::{
     MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables,
     write_memory_tx_with_chunk,
 };
+use rusqlite::OptionalExtension;
 
 mod async_embed;
 pub use async_embed::{
@@ -36,6 +38,81 @@ use async_embed::{
 
 #[cfg(test)]
 mod tests;
+
+/// What the trust check found about an agent session that saves memories (#988): it read external content from this
+/// source, or its trust cannot be verified. Its standing rules and replacements wait for the user's review, and
+/// everything it saves keeps the label in its origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalRead<'a> {
+    Source(&'a str),
+    Unverified,
+}
+
+/// Longest source name kept in a label: it is repeated wherever the memory reaches a session.
+const MAX_LABEL_SOURCE: usize = 32;
+
+/// Whether memory `source` is stored as a session note with no tag that guards it or makes it a rule. Such notes are
+/// replaced all the time, so one may replace another after an external read. Anything unknown is not one.
+fn is_plain_session_note(tx: &Connection, source: i64) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(&format!(
+            "SELECT m.kind='session' AND NOT EXISTS(SELECT 1 FROM memory_tags t
+                 WHERE t.source_id=m.source_id AND t.tag IN ({META_TAGS_SQL}))
+             FROM memories m WHERE m.source_id=?1"
+        ))?
+        .query_row([source], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// `ExternalRead`, cleaned for storage and display.
+struct External {
+    source: Option<String>,
+    origin: String,
+}
+
+impl External {
+    fn new(read: ExternalRead<'_>) -> Self {
+        // A tool name is outside text: keep the characters of one, so it cannot add lines or close the memory's header.
+        let source = match read {
+            ExternalRead::Unverified => None,
+            ExternalRead::Source(raw) => {
+                let kept: String = raw
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || " ,_-.:/".contains(*c))
+                    .take(MAX_LABEL_SOURCE)
+                    .collect();
+                let kept = kept.trim();
+                Some(if kept.is_empty() {
+                    "external_tool".to_owned()
+                } else {
+                    kept.to_owned()
+                })
+            }
+        };
+        let origin = match &source {
+            Some(source) => format!("{EXTERNAL_ORIGIN}after {source}"),
+            None => format!("{EXTERNAL_ORIGIN}unverified"),
+        };
+        Self { source, origin }
+    }
+
+    /// The tool reply for `held` memories waiting because of this.
+    fn note(&self, held: usize) -> String {
+        let subject = if held == 1 {
+            "This memory waits".to_owned()
+        } else {
+            format!("{held} memories wait")
+        };
+        let why = match &self.source {
+            Some(source) => format!("the session read untrusted content ({source})"),
+            None => "the session could not be verified and a recent session may have read external content".to_owned(),
+        };
+        format!(
+            "{subject} for the user's review because {why}: tell the user in one line that `footnote memory-review` lists what waits."
+        )
+    }
+}
 
 fn is_combining_diacritic(c: char) -> bool {
     matches!(
@@ -591,6 +668,30 @@ pub fn remember_in_context(
     )
 }
 
+/// `remember` over MCP for a session whose trust check found `external`: a preference, a `binding` memory or a
+/// replacement (other than one plain session note for another) waits for the user's review, and every saved memory keeps the label in its origin (#988).
+/// With `external` = `None` it is [`remember_with_embed_mode`] with origin `mcp`.
+pub fn remember_from_session(
+    c: &mut Connection,
+    items: &Value,
+    models: &[PathBuf],
+    current_project: Option<&str>,
+    handoff_context: Option<&str>,
+    mode: AsyncEmbedMode,
+    external: Option<ExternalRead<'_>>,
+) -> Result<Value> {
+    remember_inner(
+        c,
+        items,
+        models,
+        "mcp",
+        current_project,
+        handoff_context,
+        mode,
+        external.map(External::new),
+    )
+}
+
 /// Like `remember_in_context`, selecting synchronous (`AsyncEmbedMode::Sync`, the default) or
 /// opt-in durable async embedding queue (`AsyncEmbedMode::OptInAsync`, #735).
 ///
@@ -608,6 +709,29 @@ pub fn remember_with_embed_mode(
     handoff_context: Option<&str>,
     mode: AsyncEmbedMode,
 ) -> Result<Value> {
+    remember_inner(
+        c,
+        items,
+        models,
+        origin,
+        current_project,
+        handoff_context,
+        mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remember_inner(
+    c: &mut Connection,
+    items: &Value,
+    models: &[PathBuf],
+    origin: &str,
+    current_project: Option<&str>,
+    handoff_context: Option<&str>,
+    mode: AsyncEmbedMode,
+    external: Option<External>,
+) -> Result<Value> {
     let items = items
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= MAX_BATCH)
@@ -623,6 +747,7 @@ pub fn remember_with_embed_mode(
     let mut tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure_write_tables(&tx)?;
     let mut batch = SaveBatch::after_ensure_write_tables(&tx, origin, handoff_context)?;
+    batch.external = external;
     // Each item is checked against the rows the items before it wrote, as if they were saved one by one.
     for m in items {
         let item = parse_remember_item_with_flags(
@@ -846,6 +971,10 @@ fn parse_remember_item_with_flags<'a>(
 pub(crate) struct SaveBatch<'a> {
     origin: &'a str,
     handoff_context: Option<&'a str>,
+    /// Set only for an MCP caller whose trust check found something.
+    external: Option<External>,
+    /// Saved memories waiting for review because of `external`.
+    held_external: usize,
     ttl: MemoryTtl,
     saved_now: i64,
     has_search_fts: bool,
@@ -908,6 +1037,8 @@ impl<'a> SaveBatch<'a> {
         Self {
             origin,
             handoff_context: handoff_context.map(str::trim).filter(|s| !s.is_empty()),
+            external: None,
+            held_external: 0,
             ttl: ttl_for(tx),
             saved_now: now_secs(),
             has_search_fts,
@@ -994,7 +1125,7 @@ impl<'a> SaveBatch<'a> {
                 text,
                 tags: &tags,
                 anchors: &anchors,
-                origin,
+                origin: self.external.as_ref().map_or(origin, |e| &e.origin),
                 saved_at: self.saved_now,
                 revive: !personal_proposal,
                 recurrence: RecurrenceState::Keep,
@@ -1010,7 +1141,16 @@ impl<'a> SaveBatch<'a> {
         } else {
             None
         };
-        let pending = personal_proposal
+        // A standing rule, or a replacement of a memory in use, from a session that read external content.
+        let held_external = self.external.is_some()
+            && (kind == "preference"
+                || tags.contains(&"binding")
+                || match supersedes {
+                    Some(old) => !(kind == "session" && is_plain_session_note(tx, old)?),
+                    None => false,
+                });
+        let pending = held_external
+            || personal_proposal
             || sensitive_reason.is_some()
             || (origin == "mcp" && supersedes_guarded)
             || (origin == "mcp"
@@ -1051,6 +1191,13 @@ impl<'a> SaveBatch<'a> {
         }
         if pending {
             row["pending_review"] = json!(true);
+        }
+        if held_external && let Some(external) = &self.external {
+            self.held_external += 1;
+            row["review_reason"] = json!(match external.source {
+                Some(_) => "untrusted_content",
+                None => "unverified_session",
+            });
         }
         if let Some(reason) = sensitive_reason {
             self.quarantined += 1;
@@ -1164,6 +1311,8 @@ pub(crate) fn post_commit_enrich_with_mode(
         fix_sessions,
         exclude_ids,
         indexed_changed,
+        external,
+        held_external,
         ..
     } = batch;
     let lexical_index = if indexed_changed {
@@ -1236,6 +1385,15 @@ pub(crate) fn post_commit_enrich_with_mode(
         report["note"] = json!(
             "Agent-proposed user/global preferences, binding preferences and personal memories wait for user review in `footnote memory-review`."
         );
+    }
+    if let Some(external) = external.filter(|_| held_external > 0) {
+        let mut note = external.note(held_external);
+        if quarantined != 0
+            && let Some(other) = report["note"].as_str()
+        {
+            note = format!("{note} {other}");
+        }
+        report["note"] = json!(note);
     }
     report["lexical_index"] = json!(lexical_index);
     if let Some(emb) = embeddings_report {

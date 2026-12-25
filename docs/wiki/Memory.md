@@ -95,6 +95,14 @@ footnote memory-rescope --id 354 --to user
   `footnote memory-restore <id>`, or reject them with `footnote forget <id>`. A preference can steer an agent in
   every project, so an agent that read hostile text cannot make one stick without you. From 5 pending, the next session
   start asks the agent to tell you.
+- **After external content.** When the saving session read a web page or another external tool, any preference, any
+  `binding` memory and any replacement waits for your review too, except a session note replacing an ordinary session
+  note. Its other memories are saved at once, marked
+  `mcp, after <source>` so you and the next agent can tell. `mcp, unverified` means the session could not be checked.
+  Footnote's hooks tell the memory server which session is asking, `/clear` included in Claude Code. In an app that
+  runs several conversations in one process, you see `unverified` when any recent session read external content.
+  Forgetting a memory is not held: `footnote memory-restore <id>` brings it back.
+  After an update, run `footnote install --memory` if `footnote status` shows `hooks_outdated`.
 - **Binding preferences.** In the compact start-up pack a preference needs the `binding` tag. Use
   `footnote memory-tag <id> --add binding` on one you want in every session.
 - **The Launcher** shows the same reviews in its Review Inbox: see [Launcher](Launcher.md).

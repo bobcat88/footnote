@@ -2330,13 +2330,15 @@ fn code_cross_links(
         let briefs: Vec<Value> = mems
             .into_iter()
             .map(|m| {
-                json!({
+                let mut brief = json!({
                     "id": m["id"],
                     "kind": m["kind"],
                     "scope": m["scope"],
                     "observed_at": m["observed_at"],
                     "text": truncate_chars(m["text"].as_str().unwrap_or(""), 200),
-                })
+                });
+                crate::memory::carry_external_origin(&m, &mut brief);
+                brief
             })
             .collect();
         (ids, briefs)

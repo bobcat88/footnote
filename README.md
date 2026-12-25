@@ -107,6 +107,8 @@ Near-duplicate project memories can be merged (`footnote memory-clean --merge --
 
 Save personal memories with `"scope":"personal"`. Pages and prompts outside the local personal view omit these records. Open that view with `footnote memory-list --project personal`; review agent proposals with `footnote memory-review`. [Memory scope and access details](SECURITY.md#personal-scope)
 
+When an agent's session has read external content, the preferences and replacements it saves wait for your review, and its other memories are labelled with the source. [Memories saved after external reads](SECURITY.md#memories-saved-after-external-reads)
+
 ### Agent skill layer
 
 Footnote tracks suggested skill reads and script runs passively at `Stop` (zero tokens, across Claude Code, Codex CLI, and Antigravity transcripts; inspect with `footnote skills stats`) and stops suggesting a skill after 10 checked suggestions without a read (`footnote skills unmute` resets it). When you opt in to `memory.skill_rewrite` (off by default — `footnote options` prints its warning; in [BENCHMARKS.md](BENCHMARKS.md) one follow-up fix turn added 3 model calls: ~3× context in cache reads, ~2k cache-write tokens, and ~1k output tokens), agents gain `footnote_skill_edit` to adapt copies under `<state>/skills/agent/` with full revision history while leaving curated skills untouched:

@@ -163,7 +163,7 @@ pub(super) fn mark_session_untrusted_at(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum SessionReview {
+pub(crate) enum SessionReview {
     Untrusted(String),
     Unverified,
 }
@@ -177,7 +177,7 @@ pub fn session_untrusted_source(state: &Path, session_id: &str) -> Option<String
 }
 
 // Check session records across scopes, including when the proposing session is unknown.
-pub(super) fn session_review(
+pub(crate) fn session_review(
     state: &Path,
     session_id: Option<&str>,
     now_secs: u64,

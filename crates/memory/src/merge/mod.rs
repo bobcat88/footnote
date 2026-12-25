@@ -229,6 +229,19 @@ pub(super) fn merge_in_tx(
     let plan = plan_merge(tx, ids)?;
     ensure_write_tables(tx)?;
     tx.execute_batch(MERGES)?;
+    // A merged memory keeps the label of any source an agent saved after an external read (#988).
+    let mut external_origin: Option<String> = None;
+    for source in &plan.sources {
+        let origin: Option<String> = tx
+            .query_row(
+                "SELECT origin FROM memory_origin WHERE source_id=?1",
+                [source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        external_origin =
+            external_origin.or(origin.filter(|o| o.starts_with(crate::metadata::EXTERNAL_ORIGIN)));
+    }
     // New, or revived after an undone merge or a forget. A live memory with the same text is no obstacle when it is one
     // of the sources: the others fold into it (#629). Any other live twin means nothing to merge into.
     let written = write_memory_tx(
@@ -305,6 +318,12 @@ pub(super) fn merge_in_tx(
             id
         }
     };
+    if let Some(origin) = &external_origin {
+        tx.execute(
+            "INSERT OR REPLACE INTO memory_origin VALUES(?1,?2)",
+            params![id, origin],
+        )?;
+    }
     if is_new_or_revived {
         // A newly created or revived source must not retain stale superseded ancestors from a prior life.
         tx.execute("DELETE FROM memory_merges WHERE merged_id=?1", [id])?;

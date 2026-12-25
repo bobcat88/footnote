@@ -284,6 +284,9 @@ pub(crate) struct SessionMeta {
     pub(crate) context_binding: Option<crate::session_context::Binding>,
     #[cfg(feature = "memory")]
     handoff_thread: Option<String>,
+    /// The agent this server works for, found by the process the agent started: the daemon cannot see it.
+    #[cfg(feature = "memory")]
+    pub(crate) agent_process: Option<crate::session_context::ProcessIdentity>,
     /// The desktop window's connection (#258): the only kind that may call `footnote/read`. Set by the handshake alone,
     /// and the agents' `footnote mcp` proxy never asks for it, so an agent's session cannot reach those reads.
     pub(crate) window: bool,
@@ -349,6 +352,22 @@ impl SessionMeta {
         self.root.as_ref().map(std::slice::from_ref)
     }
 
+    /// The session asking, resolved now so that `/clear` and a resume are seen: what the hooks of this agent process
+    /// recorded, else the ID the server was started with. `None` is unverified.
+    #[cfg(all(feature = "memory", feature = "library"))]
+    #[must_use]
+    fn session_in(&self, state: &Path) -> Option<String> {
+        use crate::session_context::{Recorded, recorded_session};
+        match self
+            .agent_process
+            .and_then(|process| recorded_session(state, process))
+        {
+            Some(Recorded::Session(session)) => Some(session),
+            Some(Recorded::Unsure) => None,
+            None => self.session.clone(),
+        }
+    }
+
     #[cfg(feature = "memory")]
     #[must_use]
     fn handoff_context(&self) -> Option<String> {
@@ -395,6 +414,8 @@ pub(crate) fn local_session_meta() -> SessionMeta {
         context_binding,
         #[cfg(feature = "memory")]
         handoff_thread: crate::session_context::Binding::conversation_id_from_env(),
+        #[cfg(feature = "memory")]
+        agent_process: crate::session_context::agent_process(),
         window: false,
         internal: false,
     }
@@ -610,6 +631,8 @@ fn server_handshake_meta<R: BufRead, W: Write>(
                 !s.is_empty() && s.chars().count() <= 256 && !s.chars().any(char::is_control)
             })
             .map(str::to_owned),
+        #[cfg(feature = "memory")]
+        agent_process: serde_json::from_value(auth["agent_process"].clone()).ok(),
         window: role == Some("window"),
         internal: matches!(role, Some("internal" | "window")),
     };
@@ -660,6 +683,10 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
         .filter(|r| r.len() <= MAX_ROOT_BYTES)
     {
         auth["root"] = json!(root);
+    }
+    #[cfg(feature = "memory")]
+    if let Some(process) = meta.agent_process {
+        auth["agent_process"] = json!(process);
     }
     if let Some(agent) = meta.agent.as_deref() {
         auth["agent"] = json!(agent);
@@ -1346,7 +1373,7 @@ fn resolve_skill_provenance(
             .or_else(|| from_last("agent"))
             .or_else(|| session_meta.client_agent.clone()),
         model: session_meta.model.clone().or_else(|| from_last("model")),
-        session: session_meta.session.clone(),
+        session: session_meta.session_in(state),
     }
     .normalized()
 }
@@ -1678,14 +1705,28 @@ fn dispatch(
             };
             let handoff_context = session_meta.handoff_context();
             let mode = crate::memory::AsyncEmbedMode::for_mcp_from_env();
-            let report = crate::memory::remember_with_embed_mode(
+            #[cfg(feature = "library")]
+            let review = session_external_read(session_meta);
+            #[cfg(feature = "library")]
+            let external = review.as_ref().map(|review| match review {
+                crate::agent_skills::SessionReview::Untrusted(source) => {
+                    crate::memory::ExternalRead::Source(source)
+                }
+                crate::agent_skills::SessionReview::Unverified => {
+                    crate::memory::ExternalRead::Unverified
+                }
+            });
+            // A build without Library records no external reads.
+            #[cfg(not(feature = "library"))]
+            let external = None;
+            let report = crate::memory::remember_from_session(
                 &mut memory_db(db)?,
                 &args["memories"],
                 &models,
-                "mcp",
                 session_project,
                 handoff_context.as_deref(),
                 mode,
+                external,
             )?;
             if mode == crate::memory::AsyncEmbedMode::OptInAsync
                 && !models.is_empty()
@@ -1738,10 +1779,31 @@ fn dispatch(
     }
 }
 
+/// What the calling session read from outside, by the same trust check its skill edits get (#988). Without a state
+/// folder to read, the session is unverified.
+#[cfg(all(feature = "memory", feature = "library"))]
+fn session_external_read(session_meta: &SessionMeta) -> Option<crate::agent_skills::SessionReview> {
+    let Ok(state) = crate::state::state_dir() else {
+        return Some(crate::agent_skills::SessionReview::Unverified);
+    };
+    crate::agent_skills::session_review(
+        &state,
+        session_meta.session_in(&state).as_deref(),
+        footnote_core::now_secs(),
+    )
+}
+
 /// `footnote_recall` on one product; marks and records the memories it shows (#60, #526).
 fn recall_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     #[allow(unused_mut, unused_variables)]
     let (mut results, conn, is_mem) = recall_with_conn(db, args, session_meta)?;
+    #[cfg(feature = "memory")]
+    if is_mem
+        && let Some(c) = conn.as_ref()
+        && let Some(hits) = results["results"].as_array_mut()
+    {
+        crate::memory::label_external(c, hits);
+    }
     #[cfg(feature = "memory")]
     if let Some(binding) = session_meta.context_binding.as_ref() {
         let effective_project = args["project"]
@@ -1800,6 +1862,10 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
             )?;
             let is_chunk = hit["resolved_kind"] == "chunk";
             #[cfg(feature = "memory")]
+            if is_chunk {
+                crate::memory::label_external(&c, std::slice::from_mut(&mut hit));
+            }
+            #[cfg(feature = "memory")]
             if is_chunk && let Some(delivery) = &delivery {
                 delivery.mark(&mut hit);
             }
@@ -1819,6 +1885,10 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
             }
             #[allow(unused_mut)]
             let mut hit = chunk_by_id(&c, id)?;
+            #[cfg(feature = "memory")]
+            if is_mem {
+                crate::memory::label_external(&c, std::slice::from_mut(&mut hit));
+            }
             #[cfg(feature = "memory")]
             if let Some(delivery) = &delivery {
                 delivery.mark(&mut hit);
@@ -3067,6 +3137,7 @@ fn joined_memory(
         }
     }
 
+    crate::memory::label_external(conn, &mut hits);
     let chunk_ids: Vec<i64> = hits.iter().filter_map(|h| h["id"].as_i64()).collect();
     let mut anchor_map = anchors_for_chunk_ids(conn, &chunk_ids);
     let mut complete_delivered = Vec::new();
@@ -3110,6 +3181,10 @@ fn joined_memory(
                     h["scope"].as_str().unwrap_or("global"),
                     h["observed_at"].as_str().unwrap_or("")
                 )
+            };
+            let detail = match crate::memory::external_origin(&h["origin"]) {
+                Some(origin) => format!("{detail} · {origin}"),
+                None => detail,
             };
             json!({
                 "id": id,
@@ -3378,7 +3453,12 @@ fn compact_unless_verbose(v: Value, args: &Value) -> Value {
         let path = h["path"].as_str().unwrap_or_default();
         // Memories: the heading is `kind · scope · date`. Documents keep where to cite and whether the file changed since.
         let head = if path.starts_with("memory:") || path.is_empty() {
-            format!("{id} · {heading}")
+            #[cfg(feature = "memory")]
+            let label = crate::memory::external_origin(&h["origin"])
+                .map_or_else(String::new, |o| format!(" · {o}"));
+            #[cfg(not(feature = "memory"))]
+            let label = "";
+            format!("{id} · {heading}{label}")
         } else {
             let at = h["url"].as_str().unwrap_or(path);
             let line = h["line"]
