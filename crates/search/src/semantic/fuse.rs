@@ -1150,7 +1150,7 @@ impl Dense {
                 }
                 let (mut count, mut sum) = (0usize, 0.0f64);
                 for (i, &c) in per_model.iter().enumerate() {
-                    if !c.is_nan() && ok(i) {
+                    if c.is_finite() && ok(i) {
                         count += 1;
                         sum += c as f64;
                     }
@@ -1159,7 +1159,7 @@ impl Dense {
                 let mean = sum / n;
                 let mut var_sum = 0.0f64;
                 for (i, &c) in per_model.iter().enumerate() {
-                    if !c.is_nan() && ok(i) {
+                    if c.is_finite() && ok(i) {
                         let d = c as f64 - mean;
                         var_sum += d * d;
                     }
@@ -1193,8 +1193,10 @@ impl Dense {
                 }
                 ci += c as f64 * inv_models; // NaN stays NaN
             }
-            z.push(zi as f32);
-            *first_cos = ci as f32;
+            // An infinite cosine gets no score either: NaN is what every reader of `z` and `cos` skips.
+            let finite = zi.is_finite() && ci.is_finite();
+            z.push(if finite { zi as f32 } else { f32::NAN });
+            *first_cos = if finite { ci as f32 } else { f32::NAN };
         }
         Dense {
             meta,
@@ -1757,12 +1759,12 @@ pub(super) fn fuse(cands: &[Cand], pool: usize, alpha: f64) -> Vec<(usize, f64)>
     let mut lex: Vec<(usize, f64)> = cands
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.lex.filter(|l| *l > 0.0).map(|l| (i, l)))
+        .filter_map(|(i, c)| c.lex.filter(|l| l.is_finite() && *l > 0.0).map(|l| (i, l)))
         .collect();
     let mut den: Vec<(usize, f64)> = cands
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.dense.map(|d| (i, d)))
+        .filter_map(|(i, c)| c.dense.filter(|d| d.is_finite()).map(|d| (i, d)))
         .collect();
     top_sorted(&mut lex, pool, order);
     top_sorted(&mut den, pool, order);
@@ -1890,6 +1892,39 @@ mod tests {
         }
         out.sort_by(order);
         out
+    }
+
+    #[test]
+    fn non_finite_cosines_do_not_poison_the_finite_rows() {
+        let meta = |len: usize| {
+            DenseMeta::Owned(Box::new(OwnedMeta {
+                keys: (0..len).map(|i| (0, i as i64)).collect(),
+                sigs: vec!["".into(); len],
+            }))
+        };
+        let clean = Dense::blend(meta(2), vec![vec![0.2, 0.8]]);
+        let got = Dense::blend(
+            meta(5),
+            vec![vec![0.2, 0.8, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]],
+        );
+        assert_eq!(got.z[..2], clean.z[..]);
+        assert_eq!(got.cos[..2], clean.cos[..]);
+        assert!(got.z[..2].iter().all(|z| z.is_finite()));
+        assert!(got.z[2..].iter().chain(&got.cos[2..]).all(|x| x.is_nan()));
+    }
+
+    #[test]
+    fn fuse_ignores_non_finite_scores() {
+        let c = [
+            cand(0, 1, Some(2.0), Some(0.5)),
+            cand(0, 2, Some(1.0), Some(-0.5)),
+            cand(0, 3, Some(f64::INFINITY), Some(f64::NAN)),
+            cand(0, 4, Some(f64::NAN), Some(f64::INFINITY)),
+        ];
+        let got = fuse(&c, 10, 0.5);
+        assert_eq!(got, fuse(&c[..2], 10, 0.5));
+        assert!(got.iter().all(|x| x.1.is_finite()));
+        assert!(fuse(&c[2..], 10, 0.5).is_empty());
     }
 
     #[test]

@@ -174,7 +174,7 @@ impl RabitqCode {
 fn encode_rotated_into(o: &[f64], words_out: &mut [u64]) -> (f32, f32, f32) {
     words_out.fill(0);
     let norm_sq: f64 = o.iter().map(|&x| x * x).sum();
-    if norm_sq <= 0.0 {
+    if !(norm_sq.is_finite() && norm_sq > 0.0) {
         return (0.0, 0.0, 0.0);
     }
     let inv_norm = 1.0 / norm_sq.sqrt();
@@ -238,7 +238,7 @@ struct QuantizedQuery {
 impl QuantizedQuery {
     fn from_rotated(q: &[f64]) -> Option<Self> {
         let norm_sq: f64 = q.iter().map(|&x| x * x).sum();
-        if norm_sq <= 0.0 {
+        if !(norm_sq.is_finite() && norm_sq > 0.0) {
             return None;
         }
         let inv_norm = 1.0 / norm_sq.sqrt();
@@ -1815,6 +1815,18 @@ mod tests {
 
     fn dot(a: &[impl Into<f64> + Copy], b: &[impl Into<f64> + Copy]) -> f64 {
         a.iter().zip(b).map(|(&x, &y)| x.into() * y.into()).sum()
+    }
+
+    #[test]
+    fn non_finite_vectors_are_not_quantized() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut v = vec![0.5f64; 128];
+            v[7] = bad;
+            assert!(QuantizedQuery::from_rotated(&v).is_none(), "{bad}");
+            let code = RabitqCode::from_rotated(&v);
+            assert_eq!(code.o_bar_dot_o, 0.0, "{bad}");
+            assert!(code.words.iter().all(|&w| w == 0), "{bad}");
+        }
     }
 
     #[test]

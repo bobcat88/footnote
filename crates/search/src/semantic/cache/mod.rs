@@ -83,9 +83,22 @@ pub(super) fn next_tick() -> u64 {
 pub(super) static NEXT_CONN_TOKEN: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1);
 
+/// Whether `c` has a write under way on its main database (or its state cannot be read). What it reads then may be rolled
+/// back, and a rollback moves none of [`ConnStateKey`]'s counters back, so nothing read in that state may be cached.
+fn write_under_way(c: &Connection) -> bool {
+    !matches!(
+        c.transaction_state(Some(rusqlite::MAIN_DB)),
+        Ok(TransactionState::None | TransactionState::Read)
+    )
+}
+
 /// Per-connection token (`PRAGMA analysis_limit`), `PRAGMA data_version`, and `total_changes()` so
 /// unchanged connections skip aggregate table scans while multi-connection and same-connection writes invalidate cleanly (#208).
+/// Refused while a write is under way, so no caller can remember an uncommitted state (#1036).
 pub(super) fn conn_state_key(c: &Connection) -> Result<ConnStateKey> {
+    if write_under_way(c) {
+        bail!("write under way: connection state is not cacheable");
+    }
     let mut token: i64 = c.pragma_query_value(None, "analysis_limit", |r| r.get(0))?;
     if token <= 0 {
         let next =
@@ -150,7 +163,7 @@ impl<S, V> ConnScopedCache<S, V> {
     }
     /// The value for `key` on `c`: cached while `c`'s connection state was seen before, or while `state()` still equals the state
     /// it was built from (this connection state is then remembered too); otherwise `build` it and cache it. A database without a
-    /// path (in memory) is never cached.
+    /// path (in memory) is never cached; while `c` has a write under way the cache is neither read nor written.
     pub(super) fn get_or_build(
         &self,
         c: &Connection,
@@ -162,7 +175,7 @@ impl<S, V> ConnScopedCache<S, V> {
         S: Clone + PartialEq,
         V: Clone,
     {
-        let conn_check = if key.0.is_empty() {
+        let conn_check = if key.0.is_empty() || write_under_way(c) {
             None
         } else {
             let check = conn_state_key(c)?;
@@ -185,7 +198,7 @@ impl<S, V> ConnScopedCache<S, V> {
             return Ok((entry.value.clone(), entry.state.clone()));
         }
         let value = build(&state)?;
-        if !key.0.is_empty() {
+        if conn_check.is_some() {
             let check = conn_state_key(c)?;
             let mut map = self.lock()?;
             if !map.contains_key(&key) {
@@ -211,7 +224,7 @@ impl<S, V> ConnScopedCache<S, V> {
         key: &MatrixKey,
         read: impl FnOnce(&S) -> R,
     ) -> Result<Option<R>> {
-        if key.0.is_empty() {
+        if key.0.is_empty() || write_under_way(c) {
             return Ok(None);
         }
         let check = conn_state_key(c)?;
@@ -665,12 +678,8 @@ fn clean_triggers_intact(c: &Connection) -> Result<bool> {
 /// database file, no write under way in this connection (a rollback would let a generation be used twice), all of
 /// [`CLEAN_TRIGGERS`], and a clean embedding state for the current recipe. Any error counts as `None`.
 fn clean_generation(c: &Connection, identity: &str) -> Option<CleanGeneration> {
-    let reading = matches!(
-        c.transaction_state(Some(rusqlite::MAIN_DB)),
-        Ok(TransactionState::None | TransactionState::Read)
-    );
     if c.path().is_none_or(str::is_empty)
-        || !reading
+        || write_under_way(c)
         || !is_plaintext(c)
         || !clean_triggers_intact(c).unwrap_or(false)
     {
@@ -1061,5 +1070,86 @@ mod clean_generation_tests {
         k.verified(&c);
         let other = crate::store::open_encrypted(&db, false, &key).unwrap();
         assert_eq!(k.verified(&other).1, 1, "the full corpus state is read");
+    }
+}
+
+#[cfg(test)]
+mod write_txn_tests {
+    use super::*;
+    use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
+    use crate::semantic::embed_cache_tests::{
+        make_fake_encoder, make_synthetic_model, seed_doc_chunks,
+    };
+    use crate::semantic::rebuild::{CacheTarget, rebuild_batches_with_encoder};
+    use crate::semantic::{DIM, identity, unload};
+    use std::sync::atomic::AtomicUsize;
+
+    type Seen = (Vec<(u8, i64)>, Vec<bool>, HashSet<i64>, usize);
+
+    /// What the three caches answer to `c`.
+    fn read(c: &Connection, id: &str) -> Seen {
+        let (m, fp) = matrix_with_fp(c, id).unwrap();
+        let v = verified_with_fp(c, id, &m, Some(fp)).unwrap();
+        let rabitq = rabitq_index(c, id).unwrap().len();
+        (m.keys.clone(), v.current.clone(), v.chunks.clone(), rabitq)
+    }
+
+    /// Warm the caches, write in a transaction, read inside it, roll back: the next reads must be the first ones.
+    fn rolled_back(name: &str, writes: &[&str]) {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), name, DIM);
+        let (id, _) = identity(&model).unwrap();
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        let mut c = seed_doc_chunks(
+            &t.path().join("txn.db"),
+            &[("H0", "First body."), ("H1", "Second body.")],
+        );
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut make_fake_encoder(Arc::new(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(1,'fact','alpha','2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        for sql in writes {
+            let before = read(&c, &id);
+            assert_eq!(before.3, 2, "{sql}");
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+            assert_eq!(c.execute(sql, []).unwrap(), 1, "{sql}");
+            let inside = read(&c, &id);
+            assert_ne!(inside, before, "the transaction sees its own write: {sql}");
+            assert_eq!(warm_vector_count(&c, &id).unwrap(), None, "{sql}");
+            assert_eq!(warm_rabitq_count(&c, &id).unwrap(), None, "{sql}");
+            assert!(conn_state_key(&c).is_err(), "{sql}");
+            c.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(read(&c, &id), before, "after rollback: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_rolled_back_embedding_write_leaves_no_cached_snapshot() {
+        rolled_back("txn-vectors", &["DELETE FROM embeddings WHERE id=2"]);
+    }
+
+    #[test]
+    fn a_rolled_back_scope_or_status_write_leaves_no_cached_snapshot() {
+        rolled_back(
+            "txn-scope",
+            &[
+                "UPDATE memories SET scope='personal'",
+                "UPDATE sources SET status='deleted' WHERE id=2",
+            ],
+        );
     }
 }
