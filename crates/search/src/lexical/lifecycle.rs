@@ -170,7 +170,7 @@ pub(super) fn invalidate_with(
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) =>
+            ) || footnote_core::state::is_windows_sharing_or_lock_error(&e) =>
         {
             Ok(())
         }

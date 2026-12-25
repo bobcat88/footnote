@@ -345,7 +345,7 @@ fn encrypted_personal_databases_never_hold_a_hot_index() {
     clear_candidate_cache();
 }
 
-/// Release benchmark: `cargo test --release -p footnote-memory --test hot_index_983 -- --ignored --nocapture`.
+/// Release benchmark: `cargo test --release -p footnote-memory --test memory_crate_suite hot_index_983:: -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual release benchmark for #983"]
 fn bench_warm_recall_983() {

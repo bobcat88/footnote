@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 use footnote_core::hash;
 use serde_json::{Value, json};
 
+#[cfg(test)]
 pub mod eval;
 
 #[cfg(test)]

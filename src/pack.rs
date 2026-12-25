@@ -784,7 +784,7 @@ fn code_slice_from(
         if slices.len() >= MAX_CODE_SYMBOLS * 2 {
             break;
         }
-        let Ok(v) = footnote_code::lookup_in(graph, &sym_name, 6) else {
+        let Ok(v) = footnote_code::lookup_in_without_guesses(graph, &sym_name, 6) else {
             continue;
         };
         for s in v["symbols"].as_array().into_iter().flatten() {
@@ -857,7 +857,7 @@ fn code_slice_from(
 
 #[cfg(feature = "code")]
 fn format_edges(edges: Option<&Vec<Value>>, with_line: bool) -> Vec<String> {
-    // Preserve incoming cross-file-first edge order from `lookup_in` while deduplicating labels.
+    // Preserve incoming cross-file-first edge order from `lookup_in_without_guesses` while deduplicating labels.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut formatted: Vec<String> = Vec::new();
     for e in edges.into_iter().flatten() {

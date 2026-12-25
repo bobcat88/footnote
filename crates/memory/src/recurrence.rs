@@ -35,6 +35,7 @@ pub enum GuardrailState {
     Broken { sessions: usize },
 }
 
+#[cfg(test)]
 fn live_fix_source(c: &Connection, chunk_id: i64) -> Result<Option<i64>> {
     let row: Option<(i64, String, String)> = c
         .prepare_cached(
@@ -54,6 +55,7 @@ fn live_fix_source(c: &Connection, chunk_id: i64) -> Result<Option<i64>> {
 
 /// Record a recurrence of a live `kind = 'fix'` memory in `session_id` for `signal`.
 /// Returns the distinct session count for that memory, or `0` if not a live fix or `session_id` is empty.
+#[cfg(test)]
 pub fn record_recurrence(
     c: &mut Connection,
     chunk_id: i64,
@@ -75,6 +77,7 @@ pub fn record_recurrence(
     Ok(count)
 }
 
+#[cfg(test)]
 fn record_recurrence_in(
     c: &Connection,
     chunk_id: i64,
@@ -147,9 +150,9 @@ fn live_fix_sources(c: &Connection, chunk_ids: &[i64]) -> Result<HashMap<i64, i6
 }
 
 /// Record many recurrences in one write transaction (one commit instead of one per hit, DDL at most once).
-/// Same rows as calling [`record_recurrence`] for each hit: hits with an empty session, or that are not a
+/// Hits with an empty session, or that are not a
 /// live fix, are skipped. A hit that fails does not discard the others: the rest are committed and the
-/// first error is returned, which is what a caller looping over `record_recurrence` and ignoring errors left.
+/// first error is returned, which is what a caller recording one hit at a time and ignoring errors would leave.
 pub fn record_recurrences(c: &mut Connection, hits: &[RecurrenceHit<'_>]) -> Result<()> {
     let mut chunk_ids: Vec<i64> = hits
         .iter()

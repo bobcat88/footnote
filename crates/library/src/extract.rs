@@ -458,26 +458,57 @@ fn finalize_extraction(mut result: Extraction) -> Result<Extraction> {
     Ok(result)
 }
 
-fn extract_one_shot(python: &Path, dir: &Path, source: &Path) -> Result<Extraction> {
-    let output = dir.join("output.json");
-    let mut cmd = Command::new(python);
-    cmd.args(["-I", "-c", HELPER])
-        .arg(source)
-        .stdout(fs::File::create(&output).context(TransientExtraction)?)
+/// Runs a prepared child with a deadline and an output cap, and returns its stdout. Not starting is transient; timeout,
+/// crash and oversized output are plain (non-transient) errors: the file is judged, the parent keeps running.
+fn run_bounded_child(
+    mut cmd: Command,
+    output: &Path,
+    timeout: Duration,
+    max_output: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdin(Stdio::null());
-    // Untrusted documents are parsed here: never hand the agent's credentials on.
-    footnote_core::helper_env(&mut cmd);
-    let mut child = cmd.spawn().context(TransientExtraction)?;
-    let Some(status) = child.wait_timeout(EXTRACT_TIMEOUT)? else {
+        .stdout(fs::File::create(output).context(TransientExtraction)?);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning {label}"))
+        .context(TransientExtraction)?;
+    let Some(status) = child.wait_timeout(timeout)? else {
         child.kill()?;
         child.wait()?;
-        bail!("extractor timed out");
+        bail!("{label} timed out");
     };
-    if !status.success() || fs::metadata(&output)?.len() > MAX_OUTPUT_BYTES as u64 {
-        bail!("extractor failed or exceeded output limit");
+    if !status.success() {
+        bail!("{label} crashed or failed ({status})");
     }
-    let raw = fs::read(output)?;
+    if fs::metadata(output)?.len() > max_output {
+        bail!("{label} exceeded output limit");
+    }
+    Ok(fs::read(output)?)
+}
+
+/// Writes `bytes` to `snapshot.<ext>` in a fresh scratch folder, which lives as long as the returned guard.
+fn write_snapshot(bytes: &[u8], ext: &str) -> Result<(tempfile::TempDir, PathBuf)> {
+    let scratch = footnote_core::scratch_dir().context(TransientExtraction)?;
+    let dir = tempfile::tempdir_in(scratch).context(TransientExtraction)?;
+    let source = dir.path().join(format!("snapshot.{ext}"));
+    fs::write(&source, bytes).context(TransientExtraction)?;
+    Ok((dir, source))
+}
+
+fn extract_one_shot(python: &Path, dir: &Path, source: &Path) -> Result<Extraction> {
+    let mut cmd = Command::new(python);
+    cmd.args(["-I", "-c", HELPER]).arg(source);
+    // Untrusted documents are parsed here: never hand the agent's credentials on.
+    footnote_core::helper_env(&mut cmd);
+    let raw = run_bounded_child(
+        cmd,
+        &dir.join("output.json"),
+        EXTRACT_TIMEOUT,
+        MAX_OUTPUT_BYTES as u64,
+        "extractor",
+    )?;
     let result: Extraction = serde_json::from_slice(&raw)?;
     reject_missing_import(&String::from_utf8_lossy(&raw))?;
     finalize_extraction(result)
@@ -585,33 +616,15 @@ pub fn serve_pdf_extractor(input: impl BufRead, mut output: impl Write) -> std::
     Ok(())
 }
 
-/// Runs a prepared child with a deadline and an output cap, then parses its envelope. Timeout, crash, oversized or
-/// malformed output are plain (non-transient) errors: the file is judged, the parent keeps running.
+/// [`run_bounded_child`] for `pdf-extract`, whose stdout is one envelope; malformed output is non-transient too.
 fn run_pdf_child(
-    mut cmd: Command,
+    cmd: Command,
     output: &Path,
     timeout: Duration,
     max_output: u64,
 ) -> Result<PdfEnvelope> {
-    cmd.stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(fs::File::create(output).context(TransientExtraction)?);
-    let mut child = cmd
-        .spawn()
-        .context("spawning PDF extractor")
-        .map_err(|e| e.context(TransientExtraction))?;
-    let Some(status) = child.wait_timeout(timeout)? else {
-        child.kill()?;
-        child.wait()?;
-        bail!("PDF extractor timed out");
-    };
-    if !status.success() {
-        bail!("PDF extractor crashed or failed ({status})");
-    }
-    if fs::metadata(output)?.len() > max_output {
-        bail!("PDF extractor exceeded output limit");
-    }
-    serde_json::from_slice(&fs::read(output)?).context("malformed PDF extractor output")
+    let raw = run_bounded_child(cmd, output, timeout, max_output, "PDF extractor")?;
+    serde_json::from_slice(&raw).context("malformed PDF extractor output")
 }
 
 fn pdf_child_command(exe: &Path) -> Command {
@@ -670,10 +683,7 @@ fn extract_pdf_with_fallback(
     run_pdf: impl FnOnce(&Path, &Path) -> Result<crate::pdf::PdfOutcome>,
     run_helper: impl FnOnce(&Path, &Path) -> Result<Extraction>,
 ) -> Result<Extraction> {
-    let scratch = footnote_core::scratch_dir().context(TransientExtraction)?;
-    let dir = tempfile::tempdir_in(scratch).context(TransientExtraction)?;
-    let source = dir.path().join("snapshot.pdf");
-    fs::write(&source, bytes).context(TransientExtraction)?;
+    let (dir, source) = write_snapshot(bytes, "pdf")?;
     if let crate::pdf::PdfOutcome::Extracted(extraction) = run_pdf(dir.path(), &source)? {
         return Ok(extraction);
     }
@@ -710,10 +720,7 @@ pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
 }
 
 fn extract_with_helper(bytes: &[u8], ext: &str) -> Result<Extraction> {
-    let scratch = footnote_core::scratch_dir().context(TransientExtraction)?;
-    let dir = tempfile::tempdir_in(scratch).context(TransientExtraction)?;
-    let source = dir.path().join(format!("snapshot.{ext}"));
-    fs::write(&source, bytes).context(TransientExtraction)?;
+    let (dir, source) = write_snapshot(bytes, ext)?;
     let python = python_interpreter().context(TransientExtraction)?;
     extract_with_python(&python, dir.path(), &source, EXTRACT_TIMEOUT)
 }

@@ -15,6 +15,58 @@ const MAX_SCAN: u64 = 2 * 1024 * 1024;
 const MAX_PENDING: usize = 16;
 const MAX_FILES: usize = 12;
 
+static FIX_NEEDLES: std::sync::LazyLock<[memchr::memmem::Finder<'static>; 4]> =
+    std::sync::LazyLock::new(|| {
+        [
+            "\"CommandExecution\"",
+            "\"FileChange\"",
+            "\"tool_use\"",
+            "\"tool_result\"",
+        ]
+        .map(memchr::memmem::Finder::new)
+    });
+
+/// Streaming line scanner for [`Capture`], allowing `Stop` to fold fix-recovery tracking into its single forward pass
+/// over the transcript buffer.
+pub(crate) struct SliceScanner {
+    scan_from: u64,
+    cwd: PathBuf,
+    root: PathBuf,
+    running: HashMap<String, Action>,
+    dirs: HashMap<String, bool>,
+    scan: Scan,
+    recoveries: Vec<i64>,
+}
+
+impl SliceScanner {
+    pub(crate) const fn scan_from(&self) -> u64 {
+        self.scan_from
+    }
+
+    pub(crate) fn line(&mut self, capture: &mut Capture, line: &[u8]) {
+        if !FIX_NEEDLES.iter().any(|needle| needle.find(line).is_some()) {
+            return;
+        }
+        capture.process_line(
+            line,
+            &self.cwd,
+            &self.root,
+            &mut self.running,
+            &mut self.dirs,
+            &mut self.scan,
+            &mut self.recoveries,
+        );
+    }
+
+    pub(crate) fn finish(mut self, capture: &mut Capture) -> Scan {
+        if self.running.len() > 256 {
+            self.running.clear();
+        }
+        capture.running = self.running;
+        self.scan
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Capture {
     source: String,
@@ -292,14 +344,14 @@ impl Capture {
         (from < len).then_some(from)
     }
 
-    pub(crate) fn scan_slice(
+    pub(crate) fn begin_slice(
         &mut self,
         transcript: &str,
         cwd: &str,
         len: u64,
         base_from: u64,
         buf: &[u8],
-    ) -> Scan {
+    ) -> Option<SliceScanner> {
         self.sync(transcript, cwd, len);
         let bounded = len - self.offset > MAX_SCAN;
         let from = if bounded {
@@ -310,14 +362,33 @@ impl Capture {
             self.offset
         };
         if from >= len || from < base_from {
-            return Scan::default();
+            return None;
         }
         let start = (from - base_from) as usize;
-        let Some(bytes) = buf.get(start..) else {
-            return Scan::default();
+        let bytes = buf.get(start..)?;
+        let end = bytes.iter().rposition(|&byte| byte == b'\n')? + 1;
+        self.offset = from + end as u64;
+        let scan_from = if bounded {
+            // The first line might start in the middle of a tool event.
+            let first = bytes[..end].iter().position(|&byte| byte == b'\n')?;
+            from + (first + 1) as u64
+        } else {
+            from
         };
-        self.process_bytes(cwd, from, bounded, bytes)
-            .unwrap_or_default()
+        let cwd = fs::canonicalize(cwd).ok()?;
+        let root = checkout_of(&cwd)?.to_path_buf();
+        Some(SliceScanner {
+            scan_from,
+            cwd,
+            root,
+            running: std::mem::take(&mut self.running),
+            dirs: HashMap::new(),
+            scan: Scan {
+                gap: bounded,
+                ..Scan::default()
+            },
+            recoveries: Vec::new(),
+        })
     }
 
     #[cfg(test)]
@@ -343,6 +414,7 @@ impl Capture {
         self.process_bytes(cwd, from, bounded, &bytes)
     }
 
+    #[cfg(test)]
     fn process_bytes(&mut self, cwd: &str, from: u64, bounded: bool, bytes: &[u8]) -> Option<Scan> {
         let end = bytes.iter().rposition(|&byte| byte == b'\n')? + 1;
         self.offset = from + end as u64;
@@ -361,10 +433,12 @@ impl Capture {
         Some(scan)
     }
 
+    #[cfg(test)]
     fn events(&mut self, bytes: &[u8], cwd: &Path, root: &Path) -> Scan {
         self.events_into(bytes, cwd, root, &mut Vec::new())
     }
 
+    #[cfg(test)]
     fn events_into(
         &mut self,
         bytes: &[u8],
@@ -374,17 +448,10 @@ impl Capture {
     ) -> Scan {
         let mut running = std::mem::take(&mut self.running);
         let mut scan = Scan::default();
-        let needles = [
-            "\"CommandExecution\"",
-            "\"FileChange\"",
-            "\"tool_use\"",
-            "\"tool_result\"",
-        ]
-        .map(memchr::memmem::Finder::new);
         // Every call of a session names the same few directories: resolve each once per scan.
         let mut dirs = HashMap::new();
         for line in bytes.split(|&byte| byte == b'\n') {
-            if !needles.iter().any(|needle| needle.find(line).is_some()) {
+            if !FIX_NEEDLES.iter().any(|needle| needle.find(line).is_some()) {
                 continue;
             }
             self.process_line(
@@ -599,19 +666,12 @@ pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64
     let mut running = HashMap::new();
     let mut dirs = HashMap::new();
     let mut recoveries = Vec::new();
-    let needles = [
-        "\"CommandExecution\"",
-        "\"FileChange\"",
-        "\"tool_use\"",
-        "\"tool_result\"",
-    ]
-    .map(memchr::memmem::Finder::new);
     let _ = crate::usage::stream_transcript_tail_lines(
         transcript,
         MAX_RECOVERY_BYTES,
         crate::usage::MAX_LINE_BYTES,
         |line| {
-            if !needles.iter().any(|needle| needle.find(line).is_some()) {
+            if !FIX_NEEDLES.iter().any(|needle| needle.find(line).is_some()) {
                 return;
             }
             let mut scan = Scan::default();

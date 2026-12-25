@@ -218,16 +218,7 @@ pub fn pick_with_exploration(
     if req.host == Host::Advisory || req.tier == Tier::Reasoning {
         return keep(incumbent);
     }
-    if req.flags.security || req.flags.destructive || req.flags.review {
-        return keep(incumbent);
-    }
-    if req
-        .flags
-        .pinned
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|m| !m.is_empty())
-    {
+    if req.flags.has_floor() || req.flags.trimmed_pin().is_some() {
         return keep(incumbent);
     }
     let Some(class) = task_class.and_then(norm_class) else {

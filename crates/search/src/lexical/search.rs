@@ -349,28 +349,27 @@ pub(super) fn tail_hits(
     let has_sources = open
         .has_sources
         .unwrap_or_else(|| super::build::has_sources_table(c));
-    let sql = if has_sources {
-        "SELECT c.id,c.heading,c.text,COALESCE(s.path,'') FROM chunks c LEFT JOIN sources s ON s.id=c.source_id WHERE c.id>?1 AND c.id<=?2 ORDER BY c.id"
-    } else {
-        "SELECT id,heading,text,'' FROM chunks WHERE id>?1 AND id<=?2 ORDER BY id"
-    };
+    let has_title = super::build::has_title_column(c);
+    let sql = super::build::chunks_range_sql(has_sources, has_title);
     let mut statement = c.prepare_cached(sql)?;
     let mut rows = statement.query([open.built_seq, seq])?;
     let mut urls = crate::store::Urls::new();
     let mut tail = Vec::new();
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let heading: String = row.get(1)?;
-        let body: String = row.get(2)?;
-        let path: String = row.get(3)?;
+        let title = row.get_ref(1)?.as_str()?;
+        let heading = row.get_ref(2)?.as_str()?;
+        let body = row.get_ref(3)?.as_str()?;
+        let path = row.get_ref(4)?.as_str()?;
         let slug = if path.is_empty() {
             String::new()
         } else {
-            crate::store::source_url(&path, &mut urls)
+            crate::store::source_url(path, &mut urls)
                 .map(|url| super::build::url_slug(&url))
                 .unwrap_or_default()
         };
-        tail.push((id, tokens(&format!("{heading}\n{body}")), tokens(&slug)));
+        let indexed = super::build::indexed_body(title, heading, body);
+        tail.push((id, tokens(&indexed), tokens(&slug)));
     }
     let docs = searcher.total_num_docs()? + tail.len() as u64;
     let mut stats = Vec::new();

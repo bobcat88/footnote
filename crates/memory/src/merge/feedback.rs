@@ -230,12 +230,12 @@ impl FeedbackCounts {
     }
 
     #[must_use]
-    pub fn negative_retire(self) -> usize {
+    fn negative_retire(self) -> usize {
         self.not_useful.saturating_add(self.stale)
     }
 
     #[must_use]
-    pub fn negative_total(self) -> usize {
+    fn negative_total(self) -> usize {
         self.not_useful
             .saturating_add(self.stale)
             .saturating_add(self.duplicate)

@@ -15,6 +15,7 @@ import json
 import posixpath
 import re
 import sys
+import tomllib
 import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
@@ -313,6 +314,34 @@ def find_misplaced_tests(files: list[str], root: Path | None = None) -> list[str
     return out
 
 
+def find_undeclared_tests(files: list[str], root: Path) -> list[str]:
+    """Test files that no target builds, in packages that set `autotests = false` (#938)."""
+    tracked = {f.replace("\\", "/") for f in files}
+    out: list[str] = []
+    for manifest in sorted(f for f in tracked if posixpath.basename(f) == "Cargo.toml"):
+        if not (root / manifest).is_file():
+            continue
+        data = tomllib.loads((root / manifest).read_text(encoding="utf-8"))
+        if data.get("package", {}).get("autotests", True):
+            continue
+        base = posixpath.dirname(manifest)
+        tests = posixpath.join(base, "tests")
+        built = {posixpath.join(base, t["path"]) for t in data.get("test", []) if "path" in t}
+        for main in sorted(built):
+            if (root / main).is_file():
+                text = (root / main).read_text(encoding="utf-8")
+                for included in re.findall(r'^#\[path = "([^"]+)"\]', text, re.M):
+                    built.add(posixpath.normpath(posixpath.join(posixpath.dirname(main), included)))
+        for path in sorted(tracked):
+            parent = posixpath.dirname(path)
+            is_target = (parent == tests and path.endswith(".rs")) or (
+                posixpath.dirname(parent) == tests and posixpath.basename(path) == "main.rs"
+            )
+            if is_target and path not in built:
+                out.append(f"{path}:1: {manifest} sets autotests = false and no [[test]] or suite module builds this file")
+    return out
+
+
 def analyze_files(
     files: list[str],
     bench_budget: int = DEFAULT_BENCH_BUDGET,
@@ -355,6 +384,8 @@ def analyze_files(
     bench_over_budget = max(0, bench_count - bench_budget)
     broken_doc_links = find_broken_doc_links(files, root=root) if root is not None else []
     misplaced_tests = find_misplaced_tests(files, root=root)
+    if root is not None:
+        misplaced_tests += find_undeclared_tests(files, root)
 
     ordered_counts = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 

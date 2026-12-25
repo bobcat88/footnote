@@ -32,7 +32,16 @@ pub use routing_explore::{
 };
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
+
+/// `text` in lower case, borrowed when it already is ASCII lower case.
+pub(crate) fn lowercase(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    }
+}
 
 /// Capability a task needs, ordered cheapest to strongest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -212,6 +221,23 @@ pub struct TaskFlags {
     pub pinned: Option<String>,
 }
 
+impl TaskFlags {
+    /// Whether a guardrail floor (security, destructive, review) applies.
+    #[must_use]
+    pub const fn has_floor(&self) -> bool {
+        self.security || self.destructive || self.review
+    }
+
+    /// The pinned model, trimmed; a blank pin is none.
+    #[must_use]
+    pub fn trimmed_pin(&self) -> Option<&str> {
+        self.pinned
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    }
+}
+
 /// Inputs to [`pick`].
 #[derive(Clone, Debug)]
 pub struct PickRequest<'a> {
@@ -255,13 +281,7 @@ pub fn pick(req: &PickRequest) -> Pick {
             "advisory host: it governs its own model, no override".into(),
         );
     }
-    if let Some(model) = req
-        .flags
-        .pinned
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
+    if let Some(model) = req.flags.trimmed_pin() {
         return done(Some(model.to_string()), "pinned by the user".into());
     }
     let n = route.ladder.len();
@@ -281,7 +301,7 @@ pub fn pick(req: &PickRequest) -> Pick {
     .iter()
     .filter_map(|(on, name)| on.then_some(*name))
     .collect();
-    if !floors.is_empty() {
+    if req.flags.has_floor() {
         bar = bar.max(1).min(n - 1);
     }
     let model = route.ladder[bar].clone();

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+#[cfg(test)]
 pub mod eval;
 
 #[cfg(test)]

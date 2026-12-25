@@ -2,6 +2,7 @@
 
 use super::freshness::{count_bytes_read, count_queried};
 use anyhow::Result;
+use footnote_core::state::{FileUnlockGuard, open_lock_file};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -56,30 +57,17 @@ fn open_lock_at(path: &Path) -> Result<std::fs::File> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    Ok(std::fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?)
+    open_lock_file(path)
 }
 
-/// A held graph lock. Dropping it unlocks the file explicitly, then closes it: on Unix the lock belongs to the open file
-/// description, so a closed handle alone leaves it held for as long as any process that inherited a copy of the descriptor
-/// (a `git` another thread is spawning, between fork and exec) still has one; an explicit unlock ends it at once.
-pub(crate) struct GraphLock(std::fs::File);
-
-impl Drop for GraphLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
+/// A held graph lock, unlocked explicitly on drop.
+pub(crate) type GraphLock = FileUnlockGuard;
 
 /// Wait for the graph's lock: held for the whole of a build or sync, released when the guard is dropped (or the process ends).
 pub(crate) fn lock(db: &Path) -> Result<GraphLock> {
     let f = open_lock_at(&lock_path(db))?;
     f.lock()?;
-    Ok(GraphLock(f))
+    Ok(FileUnlockGuard(f))
 }
 
 /// The graph's lock when nobody holds it, `None` while a build or sync runs.
@@ -107,7 +95,7 @@ pub(crate) fn try_lock_precise(db: &Path) -> Result<Option<GraphLock>> {
 fn try_lock_at(path: &Path) -> Result<Option<GraphLock>> {
     let f = open_lock_at(path)?;
     match f.try_lock() {
-        Ok(()) => Ok(Some(GraphLock(f))),
+        Ok(()) => Ok(Some(FileUnlockGuard(f))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }

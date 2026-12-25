@@ -78,8 +78,11 @@ def body_json():
 m = None
 if host not in ("api.github.com", "uploads.github.com"):
     finish(599)
-if method == "GET" and path == "/repos/bobcat88/footnote/releases?per_page=100":
-    finish(200, st["releases"])
+m = re.fullmatch(r"/repos/bobcat88/footnote/releases\?per_page=100&page=(\d+)", path)
+if method == "GET" and m:
+    page = int(m.group(1))
+    start = (page - 1) * 100
+    finish(200, st["releases"][start:start + 100])
 if method == "GET" and path == "/repos/bobcat88/footnote/releases/latest":
     rel = next((r for r in st["releases"] if r["tag_name"] == st.get("latest")), None)
     finish(200 if rel else 404, rel)
@@ -161,6 +164,13 @@ def asset(aid, name, state="uploaded"):
     return {"id": aid, "name": name, "state": state}
 
 
+def filler_releases(count, start_id=1000):
+    return [
+        {"id": start_id + i, "tag_name": f"v0.0.{i}", "draft": False, "prerelease": False, "upload_url": "", "assets": []}
+        for i in range(count)
+    ]
+
+
 @unittest.skipUnless(tools_available() or REQUIRE_TOOLS, "needs sh and jq")
 class GithubReleaseJob(unittest.TestCase):
     def run_job(self, releases, lose_uploads=()):
@@ -205,7 +215,7 @@ class GithubReleaseJob(unittest.TestCase):
         proc, final = self.run_job([old_release()])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.steps(final), [
-            "GET /releases?per_page=100",
+            "GET /releases?per_page=100&page=1",
             "POST /releases",
             "POST /releases/50/assets?name=" + SETUP,
             "POST /releases/50/assets?name=" + SHA,
@@ -236,7 +246,7 @@ class GithubReleaseJob(unittest.TestCase):
         proc, final = self.run_job([draft(7, [asset(70, SETUP)]), old_release()])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.steps(final), [
-            "GET /releases?per_page=100",
+            "GET /releases?per_page=100&page=1",
             "POST /releases/7/assets?name=" + SHA,
             "POST /releases/7/assets?name=" + SIG,
             "GET /releases/7",
@@ -251,7 +261,7 @@ class GithubReleaseJob(unittest.TestCase):
         proc, final = self.run_job([draft(7, [asset(70, SETUP), asset(71, SHA, "starter")]), old_release()])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.steps(final)[:3], [
-            "GET /releases?per_page=100",
+            "GET /releases?per_page=100&page=1",
             "DELETE /releases/assets/71",
             "POST /releases/7/assets?name=" + SHA,
         ])
@@ -272,6 +282,42 @@ class GithubReleaseJob(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("POST /releases", self.steps(final))
         self.assertEqual(final["latest"], TAG)
+
+    def test_paginates_to_find_draft_on_later_page(self):
+        releases = filler_releases(105) + [draft(7, [asset(70, SETUP)]), old_release()]
+        proc, final = self.run_job(releases)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.steps(final), [
+            "GET /releases?per_page=100&page=1",
+            "GET /releases?per_page=100&page=2",
+            "POST /releases/7/assets?name=" + SHA,
+            "POST /releases/7/assets?name=" + SIG,
+            "GET /releases/7",
+            "PATCH /releases/7",
+            "GET /releases/latest",
+        ])
+        self.assertEqual([r["id"] for r in final["releases"] if r["tag_name"] == TAG], [7])
+        self.assertEqual(final["latest"], TAG)
+
+    def test_paginates_past_exact_full_page_before_creating_draft(self):
+        proc, final = self.run_job(filler_releases(100))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.steps(final)[:3], [
+            "GET /releases?per_page=100&page=1",
+            "GET /releases?per_page=100&page=2",
+            "POST /releases",
+        ])
+        self.assertEqual(final["latest"], TAG)
+
+    def test_stops_paginating_when_tag_found_on_first_full_page(self):
+        releases = [draft(7, [asset(70, SETUP)])] + filler_releases(150)
+        proc, final = self.run_job(releases)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.steps(final)[:2], [
+            "GET /releases?per_page=100&page=1",
+            "POST /releases/7/assets?name=" + SHA,
+        ])
+        self.assertNotIn("GET /releases?per_page=100&page=2", self.steps(final))
 
 
 class JobText(unittest.TestCase):

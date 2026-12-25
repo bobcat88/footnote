@@ -1369,8 +1369,9 @@ fn an_index_of_the_previous_schema_is_rebuilt() {
     let dir = t.path().join("k.db.tantivy");
     let meta = fs::read_to_string(dir.join(META)).unwrap();
     let now = format!("\"schema\":{SCHEMA_VERSION}");
+    let prev = format!("\"schema\":{}", SCHEMA_VERSION - 1);
     assert!(meta.contains(&now), "{meta}");
-    fs::write(dir.join(META), meta.replace(&now, "\"schema\":2")).unwrap();
+    fs::write(dir.join(META), meta.replace(&now, &prev)).unwrap();
     assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
     sync(&c).unwrap();
     assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
@@ -2141,4 +2142,244 @@ fn sidecars_of_an_unpaired_surrogate_name_are_handled_without_lossy_conversion()
     // Invalidation drops the database's own index.
     invalidate(&wide(".db")).unwrap();
     assert!(!wide(".db.tantivy").exists() && other.exists());
+}
+
+#[test]
+fn tantivy_and_fts5_align_chunks_title_across_intro_sections_and_wal_tail() {
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("title_parity.db");
+    let c = crate::store::open(&db_path, true).unwrap();
+    assert_eq!(sync(&c).unwrap(), Some(0));
+
+    c.execute(
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','guide.md','h1',1,'indexed','md')",
+        [],
+    )
+    .unwrap();
+    let doc = format!(
+        "PreludeNote {}\n\n# QuasarGuide\nMainSection {}\n\n## SubOrbit\nSectionDetails\n",
+        "prelude ".repeat(110),
+        "mainline ".repeat(110),
+    );
+    crate::store::text_chunks(&c, 1, &doc, None).unwrap();
+    let guide_ids: Vec<i64> = c
+        .prepare("SELECT id FROM chunks WHERE source_id=1 ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(guide_ids.len(), 3);
+    let intro_id = guide_ids[0];
+    let intro_heading: String = c
+        .query_row("SELECT heading FROM chunks WHERE id=?1", [intro_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(intro_heading, "");
+
+    crate::store::add_chunk(
+        &c,
+        1,
+        "ManualChapter",
+        None,
+        500,
+        "direct payload body",
+        "DirectBanner",
+    )
+    .unwrap();
+    let direct_id = c.last_insert_rowid();
+
+    // Two level > 1 style chunks with identical body: title == prefix vs title == "" must score identically.
+    crate::store::add_chunk(
+        &c,
+        1,
+        "NebulaToken > Core",
+        None,
+        600,
+        "shared parity filler words",
+        "NebulaToken",
+    )
+    .unwrap();
+    let nebula_with_title = c.last_insert_rowid();
+    crate::store::add_chunk(
+        &c,
+        1,
+        "NebulaToken > Core",
+        None,
+        601,
+        "shared parity filler words",
+        "",
+    )
+    .unwrap();
+    let nebula_without_title = c.last_insert_rowid();
+
+    // Keep chunks in the un-flushed WAL tail first to verify `search::tail_hits` parity.
+    assert_eq!(maybe_sync(&c).unwrap(), Some(0));
+    assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
+
+    let fts_ids = |q: &str| -> BTreeSet<i64> {
+        let expr = crate::store::match_expr(q);
+        c.prepare("SELECT rowid FROM search_fts WHERE search_fts MATCH ?1")
+            .unwrap()
+            .query_map([expr], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+
+    for (query, expected_contains) in [
+        ("QuasarGuide", intro_id),
+        ("DirectBanner", direct_id),
+        ("ManualChapter", direct_id),
+    ] {
+        let fts = fts_ids(query);
+        assert!(fts.contains(&expected_contains), "fts {query}: {fts:?}");
+        let tail: BTreeSet<i64> = top_ids(&c, query, 10)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            tail, fts,
+            "Tantivy WAL tail must match FTS5 for query {query:?}"
+        );
+    }
+
+    let tail_nebula = top_hits(&c, "NebulaToken", 10).unwrap().unwrap();
+    let tail_s1 = tail_nebula
+        .iter()
+        .find(|(id, _)| *id == nebula_with_title)
+        .unwrap()
+        .1;
+    let tail_s2 = tail_nebula
+        .iter()
+        .find(|(id, _)| *id == nebula_without_title)
+        .unwrap()
+        .1;
+    assert!(
+        (tail_s1 - tail_s2).abs() < 1e-6,
+        "WAL tail must not double-count title: with={tail_s1}, without={tail_s2}"
+    );
+
+    // Flush to committed Tantivy segments and re-verify full Tantivy <-> FTS5 parity.
+    assert!(sync(&c).unwrap().is_some());
+    assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+
+    for query in ["QuasarGuide", "DirectBanner", "ManualChapter", "SubOrbit"] {
+        let fts = fts_ids(query);
+        let tantivy: BTreeSet<i64> = top_ids(&c, query, 10)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            tantivy, fts,
+            "Committed Tantivy index must match FTS5 for query {query:?}"
+        );
+    }
+    assert!(
+        top_ids(&c, "QuasarGuide", 10)
+            .unwrap()
+            .unwrap()
+            .contains(&intro_id)
+    );
+
+    let synced_nebula = top_hits(&c, "NebulaToken", 10).unwrap().unwrap();
+    let synced_s1 = synced_nebula
+        .iter()
+        .find(|(id, _)| *id == nebula_with_title)
+        .unwrap()
+        .1;
+    let synced_s2 = synced_nebula
+        .iter()
+        .find(|(id, _)| *id == nebula_without_title)
+        .unwrap()
+        .1;
+    assert!(
+        (synced_s1 - synced_s2).abs() < 1e-6,
+        "Committed Tantivy index must not double-count title: with={synced_s1}, without={synced_s2}"
+    );
+}
+
+#[test]
+fn v5_database_without_chunks_title_column_indexes_and_searches_cleanly() {
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("v5_no_title.db");
+    {
+        let c = Connection::open(&db_path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+             CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+             CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+             CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL,revision INTEGER NOT NULL,validation TEXT);
+             CREATE TABLE record_history(record_id INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(record_id,revision));
+             CREATE VIRTUAL TABLE records_fts USING fts5(body,tokenize='unicode61 remove_diacritics 2');
+             CREATE TABLE memories(source_id INTEGER PRIMARY KEY REFERENCES sources(id),kind TEXT NOT NULL,scope TEXT NOT NULL,observed_at TEXT NOT NULL);
+             INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','a.md','h1',1,'indexed','md');
+             INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'LegacyHeading',NULL,1,'legacy v5 body token');
+             INSERT INTO search_fts(rowid,text,heading) VALUES(1,'legacy v5 body token','LegacyHeading');
+             PRAGMA user_version=5;",
+        )
+        .unwrap();
+    }
+    let ro = crate::store::open(&db_path, false).unwrap();
+    assert_eq!(top_ids(&ro, "LegacyHeading", 5).unwrap(), Some(vec![1]));
+    assert_eq!(top_ids(&ro, "token", 5).unwrap(), Some(vec![1]));
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_tantivy_and_fts5_align_chunks_title() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("enc_title_parity.db");
+    let key = [0x55u8; 32];
+    let c = crate::store::open_encrypted(&db_path, true, &key).unwrap();
+    c.execute(
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','a.md','h1',1,'indexed','md')",
+        [],
+    )
+    .unwrap();
+    crate::store::add_chunk(&c, 1, "", None, 1, "encrypted intro body", "cipherintro").unwrap();
+    crate::store::add_chunk(
+        &c,
+        1,
+        "Sub",
+        None,
+        2,
+        "encrypted section body",
+        "vaultdirect",
+    )
+    .unwrap();
+    crate::store::add_chunk(
+        &c,
+        1,
+        "prismnested > Child",
+        None,
+        3,
+        "same encrypted body",
+        "prismnested",
+    )
+    .unwrap();
+    crate::store::add_chunk(
+        &c,
+        1,
+        "prismnested > Child",
+        None,
+        4,
+        "same encrypted body",
+        "",
+    )
+    .unwrap();
+
+    assert_eq!(top_ids(&c, "cipherintro", 5).unwrap(), Some(vec![1]));
+    assert_eq!(top_ids(&c, "vaultdirect", 5).unwrap(), Some(vec![2]));
+    let nested = top_hits(&c, "prismnested", 5).unwrap().unwrap();
+    let s3 = nested.iter().find(|(id, _)| *id == 3).unwrap().1;
+    let s4 = nested.iter().find(|(id, _)| *id == 4).unwrap().1;
+    assert!(
+        (s3 - s4).abs() < 1e-6,
+        "encrypted Tantivy must not double-count title: s3={s3}, s4={s4}"
+    );
 }

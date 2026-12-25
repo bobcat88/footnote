@@ -38,7 +38,10 @@ mod tools;
 use args::bounded_strings;
 #[cfg(feature = "memory")]
 use args::{anchors_arg, tags_arg};
-use args::{enum_arg, filters_arg, int_arg, limit_arg, optional_text, per_session_arg, query_arg};
+use args::{
+    enum_arg, filters_arg, int_arg, limit_arg, optional_bool, optional_text, per_session_arg,
+    query_arg,
+};
 #[cfg(feature = "code")]
 use code::{code_tool, joined_code};
 #[cfg(all(test, feature = "memory"))]
@@ -1813,12 +1816,15 @@ fn recall_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Va
 fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     let session_project = session_meta.project.as_deref();
     let allow = session_meta.evidence_allowlist();
+    let full = optional_bool(args, "full")?;
+    #[cfg(not(feature = "memory"))]
+    let _ = full;
     let c = read_db(db)?;
     let record = enum_arg(args, "kind", &["chunk", "record"], "chunk")? == "record";
     let is_mem = is_memory_store(db, &c)?;
     #[cfg(feature = "memory")]
     let delivery = if is_mem
-        && args["full"] != true
+        && !full
         && let Some(binding) = session_meta.context_binding.as_ref()
     {
         crate::hook::load_shared_delivery(db, binding, None)
@@ -2059,10 +2065,10 @@ fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
     if in_projects {
         return true;
     }
-    // `app::code_db` keys on `std::path::absolute` (no Windows `\\?\` prefix), so check ancestors of the absolute path.
+    // `app::code_db_in` keys on `std::path::absolute` (no Windows `\\?\` prefix), so check ancestors of the absolute path.
     if std::path::absolute(root).is_ok_and(|abs| {
         abs.ancestors()
-            .any(|dir| app::code_db(dir).is_ok_and(|db| db.is_file()))
+            .any(|dir| app::code_db_in(state, dir).is_ok_and(|db| db.is_file()))
     }) {
         return true;
     }
@@ -2454,9 +2460,7 @@ fn indirect_edit_memories(
 fn is_configured_memory_db(db: &Path) -> bool {
     #[cfg(feature = "memory")]
     {
-        crate::state::state_dir()
-            .and_then(|s| crate::status::memory_db(&s))
-            .is_ok_and(|mem| std::path::absolute(db).ok() == std::path::absolute(&mem).ok())
+        crate::state::state_dir().is_ok_and(|state| crate::activity::is_state_db(&state, db))
     }
     #[cfg(not(feature = "memory"))]
     {
@@ -2598,10 +2602,7 @@ fn log_mcp_activity(
     let Ok(state) = crate::state::state_dir() else {
         return;
     };
-    let is_state_db = std::env::var_os("FOOTNOTE_STATE_DIR").is_some()
-        || crate::status::memory_db(&state)
-            .is_ok_and(|mem| std::path::absolute(db).ok() == std::path::absolute(&mem).ok());
-    if !is_state_db {
+    if !crate::activity::is_state_db(&state, db) {
         return;
     }
     let on = footnote_core::config::policy_bool_switch(&state, "memory.activity", true);
@@ -2836,16 +2837,15 @@ fn recall_with_conn(
         Ok(v)
     };
     let hybrid = |models: Vec<app::SearchModel>| -> Result<Value> {
-        // The capped over-fetch search takes folders only; its identity reads are cached (#960).
-        if overfetch {
-            let paths: Vec<PathBuf> = models.into_iter().map(|(path, _)| path).collect();
-            return crate::semantic::search_with_cap(&c, &query, fetch_limit, &filters, &paths);
-        }
         let models = models
             .into_iter()
             .map(|(path, known)| known.map_or_else(|| crate::semantic::resolve(&path), Ok))
             .collect::<Result<Vec<_>>>()?;
-        crate::semantic::search_resolved(&c, &query, fetch_limit, &filters, &models)
+        if overfetch {
+            crate::semantic::search_resolved_with_cap(&c, &query, fetch_limit, &filters, &models)
+        } else {
+            crate::semantic::search_resolved(&c, &query, fetch_limit, &filters, &models)
+        }
     };
     #[allow(unused_mut)]
     let mut out = match app::search_models_resolved(&c, mode.as_deref(), given) {
@@ -2913,6 +2913,34 @@ pub(crate) fn recall_around_anchors(
     anchors: &[String],
     per_session: Option<usize>,
 ) -> Result<Value> {
+    let resolved = models
+        .iter()
+        .map(|path| crate::semantic::resolve(path))
+        .collect::<Result<Vec<_>>>()?;
+    recall_around_anchors_resolved(
+        c,
+        query,
+        project,
+        limit,
+        &resolved,
+        tags,
+        anchors,
+        per_session,
+    )
+}
+
+#[cfg(feature = "memory")]
+#[allow(clippy::too_many_arguments)]
+fn recall_around_anchors_resolved(
+    c: &Connection,
+    query: &str,
+    project: &str,
+    limit: usize,
+    models: &[crate::semantic::ResolvedModel],
+    tags: &[String],
+    anchors: &[String],
+    per_session: Option<usize>,
+) -> Result<Value> {
     let anchored = if anchors.is_empty() {
         Vec::new()
     } else {
@@ -2925,7 +2953,7 @@ pub(crate) fn recall_around_anchors(
     } else {
         false
     };
-    let mut v = crate::memory::recall_with_options(
+    let mut v = crate::memory::recall_with_options_resolved(
         c,
         query,
         Some(project),
@@ -2953,19 +2981,19 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let project = optional_text(args, "project", MAX_FILTER)?.unwrap_or_default();
     let anchors = anchors_arg(args)?;
     let c = read_db(db)?;
-    let models: Vec<PathBuf> = if args["model"].is_null() {
+    let models: Vec<crate::semantic::ResolvedModel> = if args["model"].is_null() {
         Vec::new()
     } else {
         model_args_with_conn(&c, db, args)?
             .into_iter()
-            .map(|(path, _)| path)
-            .collect()
+            .map(|(path, known)| known.map_or_else(|| crate::semantic::resolve(&path), Ok))
+            .collect::<Result<Vec<_>>>()?
     };
     let mut tags = tags_arg(args)?;
     if tags.is_empty() && args["infer_tags"] == true {
         tags = crate::memory::prompt_tags(&c, &query, Some(&project))?;
     }
-    recall_around_anchors(
+    recall_around_anchors_resolved(
         &c,
         &query,
         &project,

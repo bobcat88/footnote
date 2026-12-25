@@ -8,7 +8,7 @@
 //! `plan_present`, `context_tokens`, and optional Code Graph `blast_radius`) to classify a task into
 //! [`Tier::Mechanical`], [`Tier::Executor`], or [`Tier::Reasoning`].
 
-use crate::{Classification, Tier};
+use crate::{Classification, Tier, lowercase};
 use serde::{Deserialize, Serialize};
 
 /// Structural shape of a task, used alongside the task text to classify difficulty.
@@ -162,13 +162,7 @@ pub fn classify_text(task: &str) -> DetailedClassification {
 /// Classify a task deterministically from its text and structural shape. Pure, zero-network, zero-LLM.
 pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassification {
     let trimmed = task.trim();
-    let lower: std::borrow::Cow<'_, str> = if trimmed.is_empty() {
-        std::borrow::Cow::Borrowed("")
-    } else if trimmed.is_ascii() && !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        std::borrow::Cow::Borrowed(trimmed)
-    } else {
-        std::borrow::Cow::Owned(trimmed.to_lowercase())
-    };
+    let lower = lowercase(trimmed);
     let words: Vec<&str> = if lower.is_empty() {
         Vec::new()
     } else {
@@ -213,66 +207,54 @@ pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassificat
     let mut reasoning_reason: Option<String> = None;
     let mut executor_floor_reason: Option<String> = None;
 
-    if let Some(radius) = shape.blast_radius {
-        if radius >= BLAST_RADIUS_REASONING {
-            signals.push(format!("blast_radius_reasoning:{radius}"));
-            reasoning_reason.get_or_insert_with(|| {
-                format!("high blast radius ({radius} >= {BLAST_RADIUS_REASONING})")
-            });
-        } else if radius >= BLAST_RADIUS_EXECUTOR {
-            signals.push(format!("blast_radius_executor:{radius}"));
-            executor_floor_reason.get_or_insert_with(|| {
-                format!("moderate blast radius ({radius} >= {BLAST_RADIUS_EXECUTOR})")
-            });
-        }
-    }
-
-    if shape.context_tokens >= CONTEXT_TOKENS_REASONING {
-        signals.push(format!("context_tokens_reasoning:{}", shape.context_tokens));
-        reasoning_reason.get_or_insert_with(|| {
-            format!(
-                "large context ({} >= {CONTEXT_TOKENS_REASONING} tokens)",
-                shape.context_tokens
-            )
-        });
-    } else if shape.context_tokens >= CONTEXT_TOKENS_EXECUTOR {
-        signals.push(format!("context_tokens_executor:{}", shape.context_tokens));
-        executor_floor_reason.get_or_insert_with(|| {
-            format!(
-                "moderate context ({} >= {CONTEXT_TOKENS_EXECUTOR} tokens)",
-                shape.context_tokens
-            )
-        });
-    }
-
-    if shape.named_paths >= NAMED_PATHS_REASONING {
-        signals.push(format!("named_paths_reasoning:{}", shape.named_paths));
-        reasoning_reason.get_or_insert_with(|| {
-            format!(
-                "many named paths ({} >= {NAMED_PATHS_REASONING})",
-                shape.named_paths
-            )
-        });
-    } else if shape.named_paths >= NAMED_PATHS_EXECUTOR {
-        signals.push(format!("named_paths_executor:{}", shape.named_paths));
-        executor_floor_reason.get_or_insert_with(|| {
-            format!(
-                "multiple named paths ({} >= {NAMED_PATHS_EXECUTOR})",
-                shape.named_paths
-            )
-        });
-    }
-
-    if effective_tools >= TOOLS_REASONING {
-        signals.push(format!("tools_reasoning:{effective_tools}"));
-        reasoning_reason.get_or_insert_with(|| {
-            format!("broad tool mix ({effective_tools} >= {TOOLS_REASONING})")
-        });
-    } else if effective_tools >= TOOLS_EXECUTOR {
-        signals.push(format!("tools_executor:{effective_tools}"));
-        executor_floor_reason.get_or_insert_with(|| {
-            format!("multi-tool task ({effective_tools} >= {TOOLS_EXECUTOR})")
-        });
+    // (signal, value, `Reasoning` threshold, `Executor` threshold, their reasons, unit)
+    for (signal, value, reasoning, executor, high, moderate, unit) in [
+        (
+            "blast_radius",
+            shape.blast_radius.unwrap_or(0),
+            BLAST_RADIUS_REASONING,
+            BLAST_RADIUS_EXECUTOR,
+            "high blast radius",
+            "moderate blast radius",
+            "",
+        ),
+        (
+            "context_tokens",
+            shape.context_tokens,
+            CONTEXT_TOKENS_REASONING,
+            CONTEXT_TOKENS_EXECUTOR,
+            "large context",
+            "moderate context",
+            " tokens",
+        ),
+        (
+            "named_paths",
+            shape.named_paths,
+            NAMED_PATHS_REASONING,
+            NAMED_PATHS_EXECUTOR,
+            "many named paths",
+            "multiple named paths",
+            "",
+        ),
+        (
+            "tools",
+            effective_tools,
+            TOOLS_REASONING,
+            TOOLS_EXECUTOR,
+            "broad tool mix",
+            "multi-tool task",
+            "",
+        ),
+    ] {
+        let (tier, reason, text, bar) = if value >= reasoning {
+            ("reasoning", &mut reasoning_reason, high, reasoning)
+        } else if value >= executor {
+            ("executor", &mut executor_floor_reason, moderate, executor)
+        } else {
+            continue;
+        };
+        signals.push(format!("{signal}_{tier}:{value}"));
+        reason.get_or_insert_with(|| format!("{text} ({value} >= {bar}{unit})"));
     }
 
     if shape.plan_present {

@@ -507,19 +507,9 @@ pub(super) fn reread_cache_file(state: &Path, conv_id: &str) -> PathBuf {
         .join(format!("{}.json", &conv_hash[..16]))
 }
 
-pub(super) fn lock_reread_cache(dir: &Path, path: &Path) -> Option<fs::File> {
+pub(super) fn lock_reread_cache(dir: &Path, path: &Path) -> Option<RunFileLock> {
     crate::state::ensure_private_dir(dir).ok()?;
-    let lock_path = path.with_extension("lock");
-    footnote_core::no_links(&lock_path).ok()?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .ok()?;
-    file.lock().ok()?;
-    Some(file)
+    lock_run_file_exclusive(&path.with_extension("lock"))
 }
 
 pub(super) fn load_reread_cache(path: &Path) -> AgyReadCache {
@@ -1175,61 +1165,11 @@ pub fn run_lean_hook() {
 }
 
 /// Advisory lock guard for `src/run` state and log files.
-/// Explicitly unlocks on `Drop` so Linux `flock` locks never leak across `fork()`.
-pub(super) struct RunFileLock {
-    file: fs::File,
-}
+pub(super) use crate::atomic::FileLock as RunFileLock;
 
-impl Drop for RunFileLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-fn open_run_lock_file(lock_path: &Path) -> Option<RunFileLock> {
-    footnote_core::no_links(lock_path).ok()?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
-        .ok()?;
-    file.lock().ok()?;
-    Some(RunFileLock { file })
-}
-
-/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
-#[cfg(unix)]
+/// [`crate::atomic::lock_file_exclusive`], or `None` when the lock cannot be taken.
 pub(super) fn lock_run_file_exclusive(lock_path: &Path) -> Option<RunFileLock> {
-    use std::os::unix::fs::MetadataExt;
-    loop {
-        let guard = open_run_lock_file(lock_path)?;
-        footnote_core::no_links(lock_path).ok()?;
-        let Ok(path_meta) = fs::symlink_metadata(lock_path) else {
-            continue;
-        };
-        if !path_meta.is_file() {
-            return None;
-        }
-        let fd_meta = guard.file.metadata().ok()?;
-        if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() {
-            let _ = guard.file.set_modified(std::time::SystemTime::now());
-            return Some(guard);
-        }
-    }
-}
-
-/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
-#[cfg(not(unix))]
-pub(super) fn lock_run_file_exclusive(lock_path: &Path) -> Option<RunFileLock> {
-    let guard = open_run_lock_file(lock_path)?;
-    let path_meta = fs::symlink_metadata(lock_path).ok()?;
-    if !path_meta.is_file() {
-        return None;
-    }
-    let _ = guard.file.set_modified(std::time::SystemTime::now());
-    Some(guard)
+    crate::atomic::lock_file_exclusive(lock_path).ok()
 }
 
 pub(crate) const LEAN_HOOK_LOG: &str = "lean-hooks.jsonl";

@@ -27,6 +27,7 @@ PARSER_MODULES: frozenset[str] = frozenset(
     {
         "crates/code/src/scip.rs",
         "crates/library/src/pdf.rs",
+        "crates/library/src/pdf/precheck.rs",
         "crates/library/src/office/mod.rs",
         "crates/library/src/office/ooxml.rs",
         "crates/library/src/office/sheets.rs",

@@ -17,6 +17,7 @@ use super::{
     NewRelation, RelationKind, RelationMode, RelationRecallConfig, add_relation,
     recall_with_relations, retire_relation,
 };
+use crate::eval_harness::{pct_or_zero, round2};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -831,18 +832,6 @@ pub fn check_preregistered_rule(
     }
 }
 
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
-fn pct(num: usize, den: usize) -> f64 {
-    if den == 0 {
-        0.0
-    } else {
-        (num as f64) * 100.0 / (den as f64)
-    }
-}
-
 fn p95(samples: &mut [u128]) -> u128 {
     if samples.is_empty() {
         return 0;
@@ -1114,10 +1103,10 @@ pub fn run_eval(db_path: &Path, config: &RelationRecallConfig) -> Result<EvalRep
         total_tasks: FROZEN_TASKS.len(),
         relation_tasks: base_rel_total,
         relation_task_successes: base_rel_success,
-        relation_task_success_pct: pct(base_rel_success, base_rel_total),
+        relation_task_success_pct: pct_or_zero(base_rel_success, base_rel_total),
         returned_total: base_ret_total,
         returned_relevant: base_ret_rel,
-        precision_pct: pct(base_ret_rel, base_ret_total),
+        precision_pct: pct_or_zero(base_ret_rel, base_ret_total),
         added_total: 0,
         added_relevant: 0,
         expansion_precision_pct: 0.0,
@@ -1127,13 +1116,13 @@ pub fn run_eval(db_path: &Path, config: &RelationRecallConfig) -> Result<EvalRep
         total_tasks: FROZEN_TASKS.len(),
         relation_tasks: exp_rel_total,
         relation_task_successes: exp_rel_success,
-        relation_task_success_pct: pct(exp_rel_success, exp_rel_total),
+        relation_task_success_pct: pct_or_zero(exp_rel_success, exp_rel_total),
         returned_total: exp_ret_total,
         returned_relevant: exp_ret_rel,
-        precision_pct: pct(exp_ret_rel, exp_ret_total),
+        precision_pct: pct_or_zero(exp_ret_rel, exp_ret_total),
         added_total: exp_added_total,
         added_relevant: exp_added_rel,
-        expansion_precision_pct: pct(exp_added_rel, exp_added_total),
+        expansion_precision_pct: pct_or_zero(exp_added_rel, exp_added_total),
         explained_successes: exp_explained,
     };
 
@@ -1146,8 +1135,8 @@ pub fn run_eval(db_path: &Path, config: &RelationRecallConfig) -> Result<EvalRep
     .into_iter()
     .map(|cat| {
         let (total, bs, es) = cat_counts.get(&cat).copied().unwrap_or((0, 0, 0));
-        let bp = pct(bs, total);
-        let ep = pct(es, total);
+        let bp = pct_or_zero(bs, total);
+        let ep = pct_or_zero(es, total);
         CategoryBreakdown {
             category: cat,
             total,

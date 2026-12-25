@@ -378,7 +378,19 @@ pub fn search_with_cap(
         .iter()
         .map(|m| resolve(m))
         .collect::<Result<Vec<_>>>()?;
-    search_resolved_with_max(c, q, limit, crate::MAX_INTERNAL_LIMIT, f, &models)
+    search_resolved_with_cap(c, q, limit, f, &models)
+}
+
+/// [`search_with_cap`] with models already resolved by the caller (`resolve`), avoiding per-request manifest reads
+/// on over-fetch paths such as `per_session` diversity filtering.
+pub fn search_resolved_with_cap(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    f: &crate::records::Filters,
+    recipes: &[ResolvedModel],
+) -> Result<Value> {
+    search_resolved_with_max(c, q, limit, crate::MAX_INTERNAL_LIMIT, f, recipes)
 }
 
 /// `search` with models resolved by the caller (`resolve`), so a request over many databases reads each model's files once.
@@ -491,7 +503,18 @@ impl crate::records::Filters {
             .iter()
             .map(|m| resolve(m))
             .collect::<Result<Vec<_>>>()?;
-        recall_resolved(c, q, limit, self, &models, StrategyMode::from_env())
+        self.hybrid_recall_resolved(c, q, limit, &models)
+    }
+
+    /// [`Self::hybrid_recall`] with models already resolved by the caller (`resolve`).
+    pub fn hybrid_recall_resolved(
+        &self,
+        c: &Connection,
+        q: &str,
+        limit: usize,
+        recipes: &[ResolvedModel],
+    ) -> Result<RecallCandidates> {
+        recall_resolved(c, q, limit, self, recipes, StrategyMode::from_env())
     }
 }
 
@@ -1757,6 +1780,64 @@ mod tests {
             assert_eq!(typed.mode, "hybrid_cc");
             assert_eq!(typed.hits, expected, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn search_resolved_with_cap_and_hybrid_recall_resolved_match_path_paths_without_identity_reads()
+    {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 30);
+        let filters = crate::records::Filters::default();
+        let reads = || IDENTITY_READS.with(std::cell::Cell::get);
+
+        let resolved = [resolve(&model).unwrap()];
+        let before_by_path = reads();
+        let expected_search =
+            search_with_cap(&c, "alpha", 30, &filters, std::slice::from_ref(&model)).unwrap();
+        let expected_recall = filters
+            .hybrid_recall(&c, "alpha", 30, std::slice::from_ref(&model))
+            .unwrap();
+        assert_eq!(
+            reads() - before_by_path,
+            2,
+            "path-based over-fetch reads identity once per call"
+        );
+
+        let before_resolved = reads();
+        let actual_search = search_resolved_with_cap(&c, "alpha", 30, &filters, &resolved).unwrap();
+        let actual_recall = filters
+            .hybrid_recall_resolved(&c, "alpha", 30, &resolved)
+            .unwrap();
+        assert_eq!(
+            reads() - before_resolved,
+            0,
+            "resolved over-fetch must read zero model manifests from disk"
+        );
+
+        assert_eq!(actual_search["results"], expected_search["results"]);
+        assert_eq!(actual_search["strategy"], expected_search["strategy"]);
+        assert_eq!(ids(&actual_search).len(), 30);
+        assert_eq!(actual_recall, expected_recall);
+        assert_eq!(actual_recall.hits.len(), 30);
+
+        // Regular search_resolved still rejects > 20, while *_with_cap and hybrid_recall_resolved reject > MAX_INTERNAL_LIMIT.
+        assert!(search_resolved(&c, "alpha", 30, &filters, &resolved).is_err());
+        assert!(
+            search_resolved_with_cap(
+                &c,
+                "alpha",
+                crate::MAX_INTERNAL_LIMIT + 1,
+                &filters,
+                &resolved,
+            )
+            .is_err()
+        );
+        assert!(
+            filters
+                .hybrid_recall_resolved(&c, "alpha", crate::MAX_INTERNAL_LIMIT + 1, &resolved)
+                .is_err()
+        );
     }
 
     /// `embedded_among` picks what `embedded_with` picks (a folder that cannot be read is left out by both), from identities

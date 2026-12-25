@@ -15,6 +15,7 @@ use super::{
     AbstentionMode, CalibrationConfig, ConfidenceBand, ConfidenceSignalSource,
     HARD_MAX_RESCUE_ATTEMPTS, RescueOutcome, recall_with_abstention,
 };
+use crate::eval_harness::{lookup_id, pct_or_zero, round2, round4, seed_corpus};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -50,17 +51,7 @@ impl PreregisteredRule {
     }
 }
 
-/// One memory seeded into the fresh evaluation database.
-#[derive(Debug, Clone, Copy)]
-pub struct MemorySpec {
-    pub id_tag: &'static str,
-    pub text: &'static str,
-    pub kind: &'static str,
-    pub scope: &'static str,
-    pub observed_at: &'static str,
-    pub session: &'static str,
-    pub tags: &'static [&'static str],
-}
+pub use crate::eval_harness::MemorySpec;
 
 /// Category of a held-out paired prompt for transparent breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -768,22 +759,6 @@ impl EvalReport {
     }
 }
 
-fn round2(val: f64) -> f64 {
-    (val * 100.0).round() / 100.0
-}
-
-fn round4(val: f64) -> f64 {
-    (val * 10_000.0).round() / 10_000.0
-}
-
-fn pct(num: usize, den: usize) -> f64 {
-    if den == 0 {
-        0.0
-    } else {
-        (num as f64) * 100.0 / (den as f64)
-    }
-}
-
 fn p95_us(samples: &mut [u64]) -> u64 {
     if samples.is_empty() {
         return 0;
@@ -823,46 +798,6 @@ pub fn check_preregistered_rule(
         rescue_attempts_bounded_le_1,
         meets_preregistered_rule,
     }
-}
-
-fn seed_corpus(conn: &mut Connection, corpus: &[MemorySpec]) -> Result<Vec<(&'static str, i64)>> {
-    let batch: Vec<Value> = corpus
-        .iter()
-        .map(|spec| {
-            json!({
-                "kind": spec.kind,
-                "scope": spec.scope,
-                "text": spec.text,
-                "observed_at": spec.observed_at,
-                "session": spec.session,
-                "tags": spec.tags,
-            })
-        })
-        .collect();
-    let out = crate::remember(conn, &Value::Array(batch), &[], "eval-746")?;
-    let stored = out["stored"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing stored array in remember output: {out}"))?;
-    anyhow::ensure!(
-        stored.len() == corpus.len(),
-        "expected {} stored rows, got {}: {out}",
-        corpus.len(),
-        stored.len()
-    );
-    corpus
-        .iter()
-        .zip(stored)
-        .map(|(spec, item)| {
-            let id = item["id"].as_i64().ok_or_else(|| {
-                anyhow::anyhow!("failed to extract stored id for {}: {item}", spec.id_tag)
-            })?;
-            Ok((spec.id_tag, id))
-        })
-        .collect()
-}
-
-fn lookup_id(map: &[(&'static str, i64)], tag: &str) -> Option<i64> {
-    map.iter().find(|(k, _)| *k == tag).map(|(_, id)| *id)
 }
 
 fn run_mode(
@@ -967,14 +902,14 @@ fn run_mode(
         answerable_count,
         unanswerable_count,
         answerable_hits,
-        answerable_recall_success_pct: pct(answerable_hits, answerable_count),
+        answerable_recall_success_pct: pct_or_zero(answerable_hits, answerable_count),
         irrelevant_injections,
-        irrelevant_injection_rate_pct: pct(irrelevant_injections, unanswerable_count),
+        irrelevant_injection_rate_pct: pct_or_zero(irrelevant_injections, unanswerable_count),
         band_high,
         band_uncertain,
         band_low,
         rescue_attempts_total,
-        rescue_frequency_pct: pct(rescue_attempts_total, prompts.len()),
+        rescue_frequency_pct: pct_or_zero(rescue_attempts_total, prompts.len()),
         rescue_succeeded,
         rescue_failed_abstain,
         rescue_unavailable,
@@ -996,7 +931,7 @@ fn run_mode(
 pub fn run_eval(db_path: &Path, cfg: &CalibrationConfig) -> Result<EvalReport> {
     cfg.validate()?;
     let mut conn = footnote_search::store::open(db_path, true)?;
-    let id_map = seed_corpus(&mut conn, FROZEN_CORPUS)?;
+    let id_map = seed_corpus(&mut conn, FROZEN_CORPUS, "eval-746")?;
 
     // Warm one throwaway query so cold SQLite page loads don't skew timing asymmetry.
     let _ = crate::recall(

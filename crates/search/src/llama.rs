@@ -296,10 +296,6 @@ pub fn verify_runtime(state: &Path) -> Result<VerifiedRuntime> {
     verify_runtime_for(state, env!("CARGO_PKG_VERSION"), host_has)
 }
 
-#[cfg(test)]
-fn is_stray_lib_name(name: &str, dll_suffix: &str, is_unix: bool) -> bool {
-    footnote_core::plugin_verify::is_shared_lib_name(name, dll_suffix, is_unix)
-}
 fn check_runtime_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
     footnote_core::plugin_verify::check_plugin_policy_at(policy_file, RUNTIME_PLUGIN_ID)
         .map_err(|e| anyhow!("plugin {RUNTIME_PLUGIN_ID} is refused: {e}"))
@@ -1067,6 +1063,7 @@ impl Gguf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use footnote_core::plugin_verify::is_shared_lib_name;
 
     fn all(f: &[Feat]) -> impl Fn(Feat) -> bool + '_ {
         move |x| f.contains(&x)
@@ -1402,11 +1399,11 @@ mod tests {
 
     #[test]
     fn verify_runtime_for_rejects_stray_so_on_macos_and_uppercase_dll() {
-        assert!(is_stray_lib_name("libggml-cpu-evil.so", ".dylib", true));
-        assert!(is_stray_lib_name("libggml-cpu-evil.so.0", ".dylib", true));
-        assert!(is_stray_lib_name("libggml-cpu-evil.dylib", ".dylib", true));
-        assert!(is_stray_lib_name("ggml-cpu-evil.DLL", ".dll", false));
-        assert!(!is_stray_lib_name("installed.json", ".dylib", true));
+        assert!(is_shared_lib_name("libggml-cpu-evil.so", ".dylib", true));
+        assert!(is_shared_lib_name("libggml-cpu-evil.so.0", ".dylib", true));
+        assert!(is_shared_lib_name("libggml-cpu-evil.dylib", ".dylib", true));
+        assert!(is_shared_lib_name("ggml-cpu-evil.DLL", ".dll", false));
+        assert!(!is_shared_lib_name("installed.json", ".dylib", true));
     }
 
     #[test]

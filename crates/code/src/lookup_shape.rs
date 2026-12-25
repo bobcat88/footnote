@@ -176,9 +176,18 @@ pub(crate) fn full_hit(
     edges: SymbolEdges,
     limit: usize,
 ) -> Result<Value> {
+    full_hit_with_guesses(c, def, edges, limit, true)
+}
+
+/// Like [`full_hit`], optionally skipping the `guesses` table query when the caller does not read `guessed_callers`.
+pub(crate) fn full_hit_with_guesses(
+    c: &Connection,
+    def: &Def,
+    edges: SymbolEdges,
+    limit: usize,
+    include_guesses: bool,
+) -> Result<Value> {
     let references = ref_count(c, def.id)?;
-    // Lower-tier guesses (graphs built with FOOTNOTE_CODE_GUESSES=1 only): listed apart, each with its rule.
-    let guessed = crate::edges_rule(c, def.id, limit);
     let shown_callers = edges.callers.len();
     let shown_callees = edges.callees.len();
     let mut hit = json!({"name": def.name, "kind": def.kind, "signature": def.signature, "path": def.path,
@@ -197,8 +206,12 @@ pub(crate) fn full_hit(
         shown_callees,
         edges.total_callees,
     );
-    if !guessed.is_empty() {
-        hit["guessed_callers"] = json!(guessed);
+    if include_guesses {
+        // Lower-tier guesses (graphs built with FOOTNOTE_CODE_GUESSES=1 only): listed apart, each with its rule.
+        let guessed = crate::edges_rule(c, def.id, limit);
+        if !guessed.is_empty() {
+            hit["guessed_callers"] = json!(guessed);
+        }
     }
     Ok(hit)
 }

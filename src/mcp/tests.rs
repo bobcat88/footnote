@@ -2970,3 +2970,49 @@ fn agent_mcp_session_cannot_call_internal_rpcs() {
         }
     }
 }
+
+#[test]
+fn an_all_products_recall_refuses_filters_it_cannot_apply() {
+    for key in [
+        "mode",
+        "technology",
+        "tested_version",
+        "status",
+        "per_source",
+        "per_session",
+        "model",
+    ] {
+        let mut args = json!({"query": "q", "all": true});
+        args[key] = json!("x");
+        let err = joined_recall_response(Path::new("unused.db"), &args, &SessionMeta::default())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("`{key}` is not supported with all=true")
+        );
+    }
+}
+
+#[test]
+fn get_refuses_a_full_that_is_not_a_boolean() {
+    let err = get_tool(
+        Path::new("unused.db"),
+        &json!({"id": 1, "full": "yes"}),
+        &SessionMeta::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "`full` must be a boolean");
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn known_project_looks_up_the_code_graph_in_the_given_state() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo) = (t.path().join("state"), t.path().join("repo"));
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(!known_project(&state, &repo));
+    let db = app::code_db_in(&state, &repo).unwrap();
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, b"graph").unwrap();
+    assert!(known_project(&state, &repo));
+}

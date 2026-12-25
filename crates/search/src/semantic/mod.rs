@@ -31,7 +31,7 @@ pub use self::rebuild::{
 };
 pub use self::search::{
     ResolvedModel, embedded_among, embedded_with, resolve, search, search_resolved,
-    search_with_cap, similar_chunks,
+    search_resolved_with_cap, search_with_cap, similar_chunks,
 };
 
 macro_rules! embedding_generation_sql {

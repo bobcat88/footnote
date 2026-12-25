@@ -28,7 +28,8 @@
 //!
 //! Among the rungs that pass 4 and 5, the cheapest cost per resolved task wins; a tie goes to the lower rung.
 
-use crate::{Host, Pick, PickRequest, Tier, pick};
+use crate::{Host, Pick, PickRequest, Tier, lowercase, pick};
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 
 /// Priced samples a `(task_class, model)` pair needs before the estimator may use it.
@@ -83,87 +84,36 @@ pub struct Estimator {
 }
 
 /// Task classes compare case-insensitively and trimmed; blank means no class.
-pub(crate) fn norm_class(class: &str) -> Option<String> {
-    let c = class.trim().to_lowercase();
-    (!c.is_empty()).then_some(c)
-}
-
-fn norm_class_cow(class: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let c = class.trim();
-    if c.is_empty() {
-        return None;
-    }
-    if c.is_ascii() && !c.bytes().any(|b| b.is_ascii_uppercase()) {
-        Some(std::borrow::Cow::Borrowed(c))
-    } else {
-        Some(std::borrow::Cow::Owned(c.to_lowercase()))
-    }
+pub(crate) fn norm_class(class: &str) -> Option<Cow<'_, str>> {
+    let class = class.trim();
+    (!class.is_empty()).then(|| lowercase(class))
 }
 
 impl Estimator {
     /// Fold borrowed samples into per-pair statistics. Malformed samples (no class, no model, unusable cost) are skipped.
     pub fn from_samples<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> Self {
-        Self::fold_samples(samples.into_iter().map(|s| {
-            (
-                s.task_class.as_str(),
-                s.model.as_str(),
-                s.cost_usd,
-                s.retries,
-                s.escalations,
-                s.resolved,
-            )
-        }))
+        Self::fold(samples)
     }
 
     /// Fold owned samples into per-pair statistics without requiring a slice of borrowed samples.
     pub fn from_samples_owned(samples: impl IntoIterator<Item = Sample>) -> Self {
-        let mut acc: BTreeMap<String, BTreeMap<String, Acc>> = BTreeMap::new();
-        for s in samples {
-            Self::push_acc(
-                &mut acc,
-                &s.task_class,
-                &s.model,
-                s.cost_usd,
-                s.retries,
-                s.escalations,
-                s.resolved,
-            );
+        Self::fold(samples)
+    }
+
+    fn fold<S: Borrow<Sample>>(samples: impl IntoIterator<Item = S>) -> Self {
+        let mut acc = BTreeMap::new();
+        for sample in samples {
+            Self::push_acc(&mut acc, sample.borrow());
         }
         Self::finish_acc(acc)
     }
 
-    fn fold_samples<'a>(
-        samples: impl IntoIterator<Item = (&'a str, &'a str, Option<f64>, u32, u32, bool)>,
-    ) -> Self {
-        let mut acc: BTreeMap<String, BTreeMap<String, Acc>> = BTreeMap::new();
-        for (task_class, model, cost_usd, retries, escalations, resolved) in samples {
-            Self::push_acc(
-                &mut acc,
-                task_class,
-                model,
-                cost_usd,
-                retries,
-                escalations,
-                resolved,
-            );
-        }
-        Self::finish_acc(acc)
-    }
-
-    fn push_acc(
-        acc: &mut BTreeMap<String, BTreeMap<String, Acc>>,
-        task_class: &str,
-        model: &str,
-        cost_usd: Option<f64>,
-        retries: u32,
-        escalations: u32,
-        resolved: bool,
-    ) {
-        let model = model.trim();
-        let (Some(class), false) = (norm_class_cow(task_class), model.is_empty()) else {
+    fn push_acc(acc: &mut BTreeMap<String, BTreeMap<String, Acc>>, sample: &Sample) {
+        let model = sample.model.trim();
+        let (Some(class), false) = (norm_class(&sample.task_class), model.is_empty()) else {
             return;
         };
-        let Some(cost) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) else {
+        let Some(cost) = sample.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) else {
             return;
         };
         let by_model = if let Some(m) = acc.get_mut(class.as_ref()) {
@@ -178,8 +128,8 @@ impl Estimator {
         };
         a.samples += 1;
         a.cost += cost;
-        a.retries += u64::from(retries);
-        a.resolved += usize::from(resolved && escalations == 0);
+        a.retries += u64::from(sample.retries);
+        a.resolved += usize::from(sample.resolved && sample.escalations == 0);
     }
 
     fn finish_acc(acc: BTreeMap<String, BTreeMap<String, Acc>>) -> Self {
@@ -224,7 +174,7 @@ impl Estimator {
         if model.is_empty() {
             return None;
         }
-        let class = norm_class_cow(task_class)?;
+        let class = norm_class(task_class)?;
         self.pairs.get(class.as_ref())?.get(model)
     }
 }
@@ -261,20 +211,17 @@ pub fn pick_with_estimator(
         pick,
         basis: Basis::Layer1,
     };
-    let flags = req.flags;
-    let floor = flags.security || flags.destructive || flags.review;
-    let pinned = flags
-        .pinned
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|m| !m.is_empty());
     let (Some(class), Some(base_model)) = (
         task_class.and_then(norm_class),
         layer1.model.as_deref().map(str::trim),
     ) else {
         return keep(layer1);
     };
-    if floor || pinned || req.tier == Tier::Reasoning || req.host == Host::Advisory {
+    if req.flags.has_floor()
+        || req.flags.trimmed_pin().is_some()
+        || req.tier == Tier::Reasoning
+        || req.host == Host::Advisory
+    {
         return keep(layer1);
     }
     let Some(base) = estimator

@@ -58,42 +58,6 @@ pub(super) fn ensure_text_budget(bytes: usize, chars: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn push_para_str(
-    para_buf: &mut String,
-    budget_bytes: &mut usize,
-    budget_chars: &mut usize,
-    text: &str,
-) -> Result<()> {
-    let bytes = budget_bytes.saturating_add(text.len());
-    let count = if text.is_ascii() {
-        text.len()
-    } else {
-        text.chars().count()
-    };
-    let chars = budget_chars.saturating_add(count);
-    ensure_text_budget(bytes, chars)?;
-    para_buf.push_str(text);
-    *budget_bytes = bytes;
-    *budget_chars = chars;
-    Ok(())
-}
-
-pub(super) fn push_para_char(
-    para_buf: &mut String,
-    budget_bytes: &mut usize,
-    budget_chars: &mut usize,
-    ch: char,
-) -> Result<()> {
-    let len = ch.len_utf8();
-    let bytes = budget_bytes.saturating_add(len);
-    let chars = budget_chars.saturating_add(1);
-    ensure_text_budget(bytes, chars)?;
-    para_buf.push(ch);
-    *budget_bytes = bytes;
-    *budget_chars = chars;
-    Ok(())
-}
-
 pub(super) fn extract_docx(bytes: &[u8]) -> Result<Vec<Page>> {
     let mut archive = open_bounded_zip(bytes, ".docx")?;
     let Some(xml) = read_zip_entry(&mut archive, "word/document.xml")? else {
@@ -184,12 +148,30 @@ pub(super) struct OoxmlWriter {
 }
 
 impl OoxmlWriter {
-    fn add_synthetic(&mut self, text: &str) -> Result<()> {
+    /// Counts `text` against the budget; nothing is counted when it does not fit.
+    fn charge(&mut self, text: &str) -> Result<()> {
+        let count = if text.is_ascii() {
+            text.len()
+        } else {
+            text.chars().count()
+        };
         let bytes = self.budget_bytes.saturating_add(text.len());
-        let chars = self.budget_chars.saturating_add(text.chars().count());
+        let chars = self.budget_chars.saturating_add(count);
         ensure_text_budget(bytes, chars)?;
         self.budget_bytes = bytes;
         self.budget_chars = chars;
+        Ok(())
+    }
+
+    /// Appends to the open paragraph; text outside any paragraph is dropped, uncounted.
+    fn push_para(&mut self, text: &str) -> Result<()> {
+        if self.para_stack.is_empty() {
+            return Ok(());
+        }
+        self.charge(text)?;
+        if let Some(frame) = self.para_stack.last_mut() {
+            frame.buf.push_str(text);
+        }
         Ok(())
     }
 }
@@ -221,36 +203,9 @@ pub(super) fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                             writer.shape_heading_lvl = lvl;
                         }
                     }
-                    "tab" if docx && !writer.para_stack.is_empty() => {
-                        if let Some(frame) = writer.para_stack.last_mut() {
-                            push_para_char(
-                                &mut frame.buf,
-                                &mut writer.budget_bytes,
-                                &mut writer.budget_chars,
-                                '\t',
-                            )?;
-                        }
-                    }
-                    "br" if !writer.para_stack.is_empty() => {
-                        if let Some(frame) = writer.para_stack.last_mut() {
-                            push_para_char(
-                                &mut frame.buf,
-                                &mut writer.budget_bytes,
-                                &mut writer.budget_chars,
-                                '\n',
-                            )?;
-                        }
-                    }
-                    "cr" if docx && !writer.para_stack.is_empty() => {
-                        if let Some(frame) = writer.para_stack.last_mut() {
-                            push_para_char(
-                                &mut frame.buf,
-                                &mut writer.budget_bytes,
-                                &mut writer.budget_chars,
-                                '\n',
-                            )?;
-                        }
-                    }
+                    "tab" if docx => writer.push_para("\t")?,
+                    "br" => writer.push_para("\n")?,
+                    "cr" if docx => writer.push_para("\n")?,
                     "sp" if !docx && is_start => {
                         writer.in_shape = true;
                         writer.shape_heading_lvl = None;
@@ -281,26 +236,10 @@ pub(super) fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                     _ => {}
                 }
             }
-            Ok(Event::Text(e)) if writer.in_text => {
-                if let Some(frame) = writer.para_stack.last_mut() {
-                    push_para_str(
-                        &mut frame.buf,
-                        &mut writer.budget_bytes,
-                        &mut writer.budget_chars,
-                        e.as_ref(),
-                    )?;
-                }
-            }
+            Ok(Event::Text(e)) if writer.in_text => writer.push_para(e.as_ref())?,
             Ok(Event::GeneralRef(e)) if writer.in_text => {
-                if let Some(ch) = resolve_general_ref(&e)
-                    && let Some(frame) = writer.para_stack.last_mut()
-                {
-                    push_para_char(
-                        &mut frame.buf,
-                        &mut writer.budget_bytes,
-                        &mut writer.budget_chars,
-                        ch,
-                    )?;
+                if let Some(ch) = resolve_general_ref(&e) {
+                    writer.push_para(ch.encode_utf8(&mut [0; 4]))?;
                 }
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
@@ -328,7 +267,7 @@ pub(super) fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                             };
                             if frame.in_cell {
                                 if !writer.cell_buf.is_empty() {
-                                    writer.add_synthetic(" ")?;
+                                    writer.charge(" ")?;
                                     writer.cell_buf.push(' ');
                                 }
                                 writer.cell_buf.push_str(trimmed);
@@ -337,17 +276,17 @@ pub(super) fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                             {
                                 writer.shape_emitted_heading = true;
                                 for _ in 0..lvl {
-                                    writer.add_synthetic("#")?;
+                                    writer.charge("#")?;
                                     writer.out.push('#');
                                 }
-                                writer.add_synthetic(" ")?;
+                                writer.charge(" ")?;
                                 writer.out.push(' ');
                                 writer.out.push_str(trimmed);
-                                writer.add_synthetic("\n")?;
+                                writer.charge("\n")?;
                                 writer.out.push('\n');
                             } else {
                                 writer.out.push_str(trimmed);
-                                writer.add_synthetic("\n")?;
+                                writer.charge("\n")?;
                                 writer.out.push('\n');
                             }
                         }
@@ -357,7 +296,7 @@ pub(super) fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                 "tc" if writer.in_table == 1 && writer.in_cell => {
                     writer.in_cell = false;
                     if writer.row_has_cells {
-                        writer.add_synthetic(" | ")?;
+                        writer.charge(" | ")?;
                         writer.row_buf.push_str(" | ");
                     }
                     let cell = writer.cell_buf.trim();
@@ -371,7 +310,7 @@ pub(super) fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                     writer.in_row = false;
                     if writer.row_has_text {
                         writer.out.push_str(&writer.row_buf);
-                        writer.add_synthetic("\n")?;
+                        writer.charge("\n")?;
                         writer.out.push('\n');
                     }
                     writer.row_buf.clear();

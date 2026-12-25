@@ -133,6 +133,19 @@ timed() {
   return "$status"
 }
 
+# The Launcher is its own workspace: when CARGO_TARGET_DIR is exported (T3 worktrees, CI), its clippy and its tests share
+# `<dir>-launcher`, apart from the root build.
+launcher_cargo() {
+  (
+    if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+      tdir="${CARGO_TARGET_DIR%/}"
+      tdir="${tdir%\\}"
+      export CARGO_TARGET_DIR="${tdir}-launcher"
+    fi
+    "$@"
+  )
+}
+
 USE_NEXTEST=0
 if [[ -z ${FOOTNOTE_USE_CARGO_TEST:-} ]] && cargo nextest --version >/dev/null 2>&1; then
   USE_NEXTEST=1
@@ -213,7 +226,7 @@ if [[ $MODE == "fast" ]]; then
       fi
     fi
     cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
-    cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+    launcher_cargo cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
   fi
   if [[ -n $CHANGED_PACKAGES ]]; then
     cargo fmt --all --check
@@ -241,7 +254,7 @@ fi
 
 if [[ $MODE == "launcher-only" ]]; then
   cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
-  cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+  launcher_cargo cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
   if command -v node >/dev/null 2>&1; then
     run_launcher_js_checks
   else
@@ -251,11 +264,11 @@ if [[ $MODE == "launcher-only" ]]; then
   mkdir -p apps/launcher/dist
   case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
-      cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+      launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
       ;;
     Linux*)
       if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
-        cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+        launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
       else
         GATE_SKIPPED=1
       fi
@@ -276,7 +289,7 @@ fi
 cargo fmt --all --check
 if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
   cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
-  cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+  launcher_cargo cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
 fi
 # The optional GGUF runtime (#458) is outside the workspace: its formatting is checked here; building it needs CMake and a C++
 # toolchain, so its clippy and tests run where it is built (crates/gguf-runtime/Cargo.toml, CI release jobs).
@@ -343,12 +356,6 @@ trap cleanup_aux EXIT
 if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
   aux_log="$(mktemp)"
   (
-    # Isolate Tauri's target dir if CARGO_TARGET_DIR is exported (e.g. T3 worktrees or CI).
-    if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
-      tdir="${CARGO_TARGET_DIR%/}"
-      tdir="${tdir%\\}"
-      export CARGO_TARGET_DIR="${tdir}-launcher"
-    fi
     if command -v node >/dev/null 2>&1; then
       run_launcher_js_checks
     elif launcher_changed; then
@@ -363,11 +370,11 @@ if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
     mkdir -p apps/launcher/dist
     case "$(uname -s)" in
       MINGW*|MSYS*|CYGWIN*)
-        cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+        launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
         ;;
       Linux*)
         if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
-          cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+          launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
         else
           touch "$aux_log.skipped"
         fi
@@ -387,7 +394,7 @@ if [[ $USE_NEXTEST -eq 1 ]]; then
   fi
   if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
     # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption binaries.
-    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote-memory -p footnote --features encryption --lib --test encrypted_store --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (binary(encrypted_store) | test(sqlcipher) | test(encrypt))) | package(footnote-memory) | package(footnote)'
+    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote-memory -p footnote --features encryption --lib --test search_crate_suite --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (test(/^encrypted_store::/) | test(sqlcipher) | test(encrypt))) | package(footnote-memory) | package(footnote)'
   fi
 else
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
@@ -399,7 +406,7 @@ else
   fi
   if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
     # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption tests.
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test encrypted_store
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test search_crate_suite -- encrypted_store::
     cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::chunk_tests::
     cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::existing_encrypted_
     cargo_retry timed cargo test --locked --no-fail-fast -p footnote-memory --features encryption --lib

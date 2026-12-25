@@ -58,6 +58,27 @@ pub struct QuarantinedPage {
     pub reason: String,
 }
 
+impl QuarantinedPage {
+    pub(super) fn new(url: &Url, validators: Validators, reason: &str) -> Self {
+        Self {
+            url: url.as_str().to_string(),
+            sha256: validators.hash,
+            fetched_at: validators.fetched_at,
+            reason: reason.to_string(),
+        }
+    }
+}
+
+/// Content types worth indexing; anything else is not a page.
+pub(super) fn is_indexable_content_type(kind: &str) -> bool {
+    kind.contains("html") || kind.contains("markdown") || kind.contains("text/plain")
+}
+
+/// False for an empty main content: probably rendered by JavaScript.
+pub(super) fn has_enough_text(text: &str) -> bool {
+    text.trim().len() >= 50
+}
+
 pub(super) struct FetchedPage {
     pub(super) body: String,
     pub(super) last: Url,

@@ -867,9 +867,18 @@ github:release:
 
       # Draft first, published last (#362): releases/latest names a release the moment it is published, so a release
       # published before its installer is up would send a v0.14.0 install to a release without it. A draft is not
-      # returned by releases/tags/<tag>, so look for the tag in the release list: that also finds the draft of a
+      # returned by releases/tags/<tag>, so paginate the release list: that also finds the draft of a
       # run that was interrupted, which is finished here instead of duplicated.
-      gh "${API}/releases?per_page=100" | jq -c --arg t "$CI_COMMIT_TAG" '[.[] | select(.tag_name == $t)] | first // empty' > existing.json
+      : > existing.json
+      page=1
+      while :; do
+        gh "${API}/releases?per_page=100&page=${page}" > releases-page.json
+        jq -c --arg t "$CI_COMMIT_TAG" '[.[] | select(.tag_name == $t)] | first // empty' releases-page.json > existing.json
+        if [ -s existing.json ]; then break; fi
+        count="$(jq 'if type == "array" then length else error("expected JSON array") end' releases-page.json)"
+        if [ "$count" -lt 100 ]; then break; fi
+        page=$((page + 1))
+      done
       if [ ! -s existing.json ]; then
         { printf 'Footnote is developed on GitLab: %s. This GitHub repository is a read-only mirror; open issues and merge requests on GitLab.\n\n' "$CI_PROJECT_URL"
           cat notes.md; } > body.md
@@ -955,8 +964,7 @@ install-smoke:windows:
       optional: true
       artifacts: false
   timeout: 40m
-  variables:
-    GIT_STRATEGY: none
+  # Checked out only for scripts/sign_release.py; everything is downloaded anonymously, as a user would (no CI_JOB_TOKEN header).
   rules:
     - if: $CI_COMMIT_TAG
       when: manual
@@ -967,14 +975,40 @@ install-smoke:windows:
   script:
     - |
       $ErrorActionPreference = 'Stop'
+      $ProgressPreference = 'SilentlyContinue'
+      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       Start-Service docker
       $work = Join-Path $env:CI_PROJECT_DIR 'smoke'
       New-Item -ItemType Directory -Force $work | Out-Null
+      $base = 'https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads'
+      $installer = Join-Path $work 'footnote-installer.ps1'
+      Invoke-WebRequest -UseBasicParsing -Uri "$base/footnote-installer.ps1" -OutFile $installer
+      Invoke-WebRequest -UseBasicParsing -Uri "$base/footnote-installer.ps1.sha256" -OutFile "$installer.sha256"
+      Invoke-WebRequest -UseBasicParsing -Uri "$base/footnote-installer.ps1.sig" -OutFile "$installer.sig"
+      $latest = Invoke-RestMethod -UseBasicParsing -Uri 'https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases/permalink/latest'
+      $tag = [string]$latest.tag_name
+      if (-not $tag) { throw 'latest release has no tag_name' }
+      $shaParts = (Get-Content -Raw "$installer.sha256").Trim() -split '\s+', 2
+      $expectedHash = $shaParts[0].ToLower()
+      if ($expectedHash -notmatch '^[0-9a-f]{64}$') { throw "unexpected SHA-256 in footnote-installer.ps1.sha256: $expectedHash" }
+      if ($shaParts.Count -eq 2 -and $shaParts[1].TrimStart('*') -ne 'footnote-installer.ps1') { throw "unexpected file name in footnote-installer.ps1.sha256: $($shaParts[1])" }
+      $actualHash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+      if ($actualHash -ne $expectedHash) { throw "footnote-installer.ps1 SHA-256 mismatch: expected $expectedHash, got $actualHash" }
+      $python = Get-Command python, python3 -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\Microsoft\WindowsApps\*' } | Select-Object -First 1
+      if (-not $python) { throw 'python is required to verify footnote-installer.ps1.sig' }
+      if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
+        $gitOpenSsl = Join-Path $env:ProgramFiles 'Git\usr\bin'
+        if (Test-Path (Join-Path $gitOpenSsl 'openssl.exe')) {
+          $env:PATH = "$gitOpenSsl;$env:PATH"
+        }
+      }
+      & $python.Source scripts/sign_release.py --verify --pubkey $env:RELEASE_PUBLIC_KEY --version $tag --file $installer
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
       $script = @'
       $ErrorActionPreference = 'Stop'
       $ProgressPreference = 'SilentlyContinue'
       # Without the runtime the engine cannot start (VCRUNTIME140.dll); record it, to keep the README's prerequisite honest.
-      irm https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.ps1 | iex
+      & C:\w\footnote-installer.ps1
       $exe = Join-Path $env:USERPROFILE '.cargo\bin\footnote.exe'
       $p = Start-Process $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
       Write-Host "without the Visual C++ runtime: exit $($p.ExitCode)"

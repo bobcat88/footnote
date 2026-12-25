@@ -66,9 +66,7 @@ pub fn is_valid_sha256(hex: &str) -> bool {
 /// Path to the SHA-256 sidecar recorded beside a plugin library: `path` with `.sha256` appended.
 #[must_use]
 pub fn hash_sidecar_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".sha256");
-    PathBuf::from(name)
+    crate::with_suffix(path, ".sha256")
 }
 
 /// Read the SHA-256 sidecar beside `path` when it has no symlink segments, is a regular file,
@@ -105,9 +103,7 @@ pub fn write_hash_sidecar(path: &Path, sha256: &str) -> Result<()> {
 /// Remove `path`'s `.sha256` sidecar and any half-written `.part` copy of it (best effort).
 pub fn remove_hash_sidecar(path: &Path) {
     let sidecar = hash_sidecar_path(path);
-    let mut part = sidecar.as_os_str().to_owned();
-    part.push(".part");
-    let _ = std::fs::remove_file(PathBuf::from(part));
+    let _ = std::fs::remove_file(crate::with_suffix(&sidecar, ".part"));
     let _ = std::fs::remove_file(sidecar);
 }
 
@@ -196,11 +192,10 @@ pub fn read_receipt(state: &Path, plugin_id: &str) -> Result<PluginReceipt> {
     ensure!(meta.is_file(), "{} is not a regular file", path.display());
 
     let mut bytes = Vec::new();
-    file.take(MAX_RECEIPT_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
+    let whole = crate::read_capped(file, MAX_RECEIPT_BYTES, &mut bytes)
         .with_context(|| format!("could not read {}", path.display()))?;
     ensure!(
-        bytes.len() as u64 <= MAX_RECEIPT_BYTES,
+        whole,
         "{} is larger than {MAX_RECEIPT_BYTES} bytes",
         path.display()
     );
@@ -412,7 +407,6 @@ impl Drop for PreloadedLibrary {
 /// without searching CWD or `PATH`, and dropping the guard releases our extra reference count.
 #[cfg(windows)]
 pub fn preload_library_restricted(path: &Path) -> Result<PreloadedLibrary> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Diagnostics::Debug::{
         GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
     };
@@ -425,13 +419,8 @@ pub fn preload_library_restricted(path: &Path) -> Result<PreloadedLibrary> {
         "refused to load non-absolute library path: {}",
         path.display()
     );
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    ensure!(
-        !wide.contains(&0),
-        "library path contains a NUL byte: {}",
-        path.display()
-    );
-    wide.push(0);
+    let wide = crate::state::to_wide_os(path.as_os_str())
+        .with_context(|| format!("library path {}", path.display()))?;
 
     // SAFETY: `wide` is a NUL-terminated absolute UTF-16 path; flags are documented
     // `LOAD_LIBRARY_SEARCH_*` constants; thread error mode is restored after the call.

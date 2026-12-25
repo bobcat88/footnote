@@ -145,29 +145,14 @@ fn policy_json(rule: &Result<Option<PluginPolicyRule>>) -> Value {
 
 // --- Locks ----------------------------------------------------------------------------------------------------------------
 
-/// An exclusive lock on a file, released on drop.
-#[derive(Debug)]
-pub(crate) struct FileLock(pub(crate) std::fs::File);
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        // Explicitly unlock before closing so Linux `flock(2)` releases the shared open file description immediately even
-        // if a concurrently forked child still holds a duplicated fd.
-        let _ = self.0.unlock();
-    }
-}
+pub(crate) use footnote_core::state::FileUnlockGuard as FileLock;
 
 /// Take the lock at `path` without waiting; `busy` is the error when someone else holds it.
 pub(crate) fn lock_file(path: &Path, busy: &'static str) -> Result<FileLock> {
-    footnote_core::no_links(path)?;
     if let Some(dir) = path.parent() {
         crate::state::ensure_private_dir(dir)?;
     }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
+    let lock = footnote_core::state::open_lock_file(path)?;
     lock.try_lock().context(busy)?;
     Ok(FileLock(lock))
 }

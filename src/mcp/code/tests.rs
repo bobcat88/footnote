@@ -1442,3 +1442,20 @@ fn joined_code_filters_graphs_without_memory_feature() {
         assert_eq!(empty["results"], json!([]), "project={bad_proj:?}: {empty}");
     }
 }
+
+#[test]
+fn a_batch_refuses_the_arguments_a_single_target_refuses() {
+    let t = tempfile::tempdir().unwrap();
+    let batch = ["a".to_string()];
+    let number = |_: &str, _: u64, default: u64| Ok(default as usize);
+    let run = |op: &str, args: serde_json::Value| {
+        code_batch(t.path(), op, &batch, &args, &number)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(run("impact", json!({"base": "main"})).contains("`base` applies only to diff impact"));
+    assert_eq!(
+        run("symbol", json!({"body": true, "targeted": true})),
+        "use only one of `body` and `targeted`"
+    );
+}

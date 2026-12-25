@@ -9,6 +9,16 @@ use std::path::Path;
 /// Recalls listed in `recent`, newest first.
 const RECENT: usize = 20;
 
+/// Whether `db` is the memory database configured in `state`. A path that cannot be made absolute never matches.
+pub(crate) fn is_state_db(state: &Path, db: &Path) -> bool {
+    crate::status::memory_db(state).is_ok_and(|mem| {
+        matches!(
+            (std::path::absolute(db), std::path::absolute(mem)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    })
+}
+
 /// Record a memory save (`t` in ms and `n` live memories stored) in `<state>/memory-hook/activity.jsonl` so
 /// `footnote activity` can report saves per hour (#635). Skipped for ad-hoc `--db` databases outside the state folder.
 pub(crate) fn log_save(db: &Path, report: &Value) {
@@ -23,10 +33,7 @@ pub(crate) fn log_save(db: &Path, report: &Value) {
     let Ok(state) = crate::state::state_dir() else {
         return;
     };
-    let is_state_db = std::env::var_os("FOOTNOTE_STATE_DIR").is_some()
-        || crate::status::memory_db(&state)
-            .is_ok_and(|mem| std::path::absolute(db).ok() == std::path::absolute(&mem).ok());
-    if !is_state_db {
+    if !is_state_db(&state, db) {
         return;
     }
     let on = footnote_core::config::policy_bool_switch(&state, "memory.activity", true);
@@ -332,6 +339,17 @@ pub(super) fn activity_in(
 #[cfg(test)]
 mod w4b_activity_tests {
     use super::*;
+
+    #[test]
+    fn only_the_configured_memory_db_counts_as_the_state_db() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        assert!(is_state_db(state, &state.join("memory.db")));
+        assert!(!is_state_db(state, &state.join("adhoc.db")));
+        // Two paths that both fail to resolve are not equal.
+        std::fs::write(state.join("memory.json"), r#"{"db":""}"#).unwrap();
+        assert!(!is_state_db(state, Path::new("")));
+    }
 
     #[test]
     fn activity_aligns_hours_and_by_day_in_utc_when_local_date_differs() {

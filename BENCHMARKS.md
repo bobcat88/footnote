@@ -177,10 +177,10 @@ python scripts/ram_bench.py --engine target/release/footnote.exe --runs 3 --json
 FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture
 
 # INF-33: Pure-Rust Model2Vec retrieval & throughput spike (#52, requires datasets + HF potion models)
-FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search --test model2vec_bench bench_model2vec_52 -- --ignored --nocapture
+FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search --test search_crate_suite model2vec_bench::bench_model2vec_52 -- --ignored --nocapture
 
 # LIB-45: French and bilingual lexical stemming pre-registered A/B (#79, requires datasets + local models)
-FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search --test bilingual_stemming_bench bench_preregistered_ab_79 -- --ignored --nocapture
+FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search --test search_crate_suite bilingual_stemming_bench::bench_preregistered_ab_79 -- --ignored --nocapture
 
 # INF-32: Global content-addressed embedding cache throughput & doc-upgrade reuse
 FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_global_embed_cache_77 -- --ignored --nocapture
@@ -208,7 +208,7 @@ python bench/compare.py <receipt-a.json> <receipt-b.json>
 FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-library bench_pdf_extraction -- --ignored --nocapture
 
 # LEAN-B: Lean B rule invariants, exclusions, and TurnAllocator coexistence (#45)
-cargo test --locked --test lean_b
+cargo test --locked --test lean_suite lean_b::
 
 # HOOK-BUDGET: Deterministic replay of unified TurnAllocator + shared shown-log (#60, #242)
 cargo test --locked --bin footnote replay_154k_session_measures_budget_and_zero_repeats_deterministically -- --nocapture

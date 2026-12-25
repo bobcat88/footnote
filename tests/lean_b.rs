@@ -6,7 +6,7 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
-mod common;
+use crate::common;
 
 const SESSION_START_BUDGET_BYTES: usize = 3_400;
 /// #613: rendered Lean B bytes per level on main before the diet; the digest must stay at least 30% smaller.

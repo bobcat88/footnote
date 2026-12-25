@@ -1,7 +1,11 @@
 //! Whole-file writes of state files: a reader or another writer never sees half of one. In every build, so `usage` (any
-//! product) and Memory's `clean` and `projects` share it.
+//! product) and Memory's `clean` and `projects` share it. The advisory locks that guard those files live here too.
 use anyhow::Result;
+use footnote_core::state::{
+    FileUnlockGuard, is_windows_sharing_or_lock_error, open_lock_file, retry_windows_sharing,
+};
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 /// Write `bytes` to a state file whole: no link anywhere on the path, a private folder, a temporary file beside it, then an
 /// atomic persist (retried while Windows reports a sharing violation).
@@ -32,39 +36,101 @@ fn persist_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     persist_temp(tmp, path)
 }
 
-/// Atomically persist a temporary file onto `path`, retrying transient Windows sharing denials
-/// (access denied, or sharing violation 32) with a doubling backoff: 5 ms up to 100 ms per sleep,
-/// about 1 s in total.
-#[cfg(windows)]
-pub(crate) fn persist_temp(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    use std::time::Duration;
-    const BUDGET: Duration = Duration::from_secs(1);
-    let mut delay = Duration::from_millis(5);
-    let mut waited = Duration::ZERO;
+/// Atomically persist a temporary file onto `path`, retrying transient Windows sharing denials (access denied, sharing
+/// violation 32 or lock violation 33) for about 1 s in total. A failure is a `tempfile::PersistError` holding the file.
+pub(crate) fn persist_temp(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    let mut unplaced = Some(temp);
+    let placed = retry_windows_sharing(
+        Duration::from_secs(1),
+        || {
+            let Some(temp) = unplaced.take() else {
+                return Err(std::io::Error::other("no temporary file to persist"));
+            };
+            temp.persist(path).map(drop).map_err(|failed| {
+                unplaced = Some(failed.file);
+                failed.error
+            })
+        },
+        is_windows_sharing_or_lock_error,
+    );
+    placed.map_err(|error| match unplaced {
+        Some(file) => tempfile::PersistError { error, file }.into(),
+        None => error.into(),
+    })
+}
+
+/// A held advisory lock, unlocked explicitly on drop.
+pub(crate) type FileLock = FileUnlockGuard;
+
+fn open_locked(lock_path: &Path) -> Result<FileLock> {
+    let file = open_lock_file(lock_path)?;
+    file.lock()?;
+    Ok(FileUnlockGuard(file))
+}
+
+/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
+#[cfg(unix)]
+pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
+    use std::os::unix::fs::MetadataExt;
     loop {
-        match temp.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(err)
-                if (err.error.kind() == std::io::ErrorKind::PermissionDenied
-                    || err.error.raw_os_error() == Some(32))
-                    && waited < BUDGET =>
-            {
-                temp = err.file;
-                let pause = delay.min(BUDGET - waited);
-                std::thread::sleep(pause);
-                waited += pause;
-                delay = (delay * 2).min(Duration::from_millis(100));
-            }
-            Err(err) => return Err(err.into()),
+        let guard = open_locked(lock_path)?;
+        footnote_core::no_links(lock_path)?;
+        let Ok(path_meta) = std::fs::symlink_metadata(lock_path) else {
+            continue;
+        };
+        if !path_meta.is_file() {
+            anyhow::bail!("lock path must be a regular file");
+        }
+        let fd_meta = guard.0.metadata()?;
+        if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() {
+            let _ = guard.0.set_modified(SystemTime::now());
+            return Ok(guard);
         }
     }
 }
 
-/// Atomically persist a temporary file onto `path`.
-#[cfg(not(windows))]
-pub(crate) fn persist_temp(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    temp.persist(path)?;
-    Ok(())
+/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
+#[cfg(not(unix))]
+pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
+    let guard = open_locked(lock_path)?;
+    if !std::fs::symlink_metadata(lock_path)?.is_file() {
+        anyhow::bail!("lock path must be a regular file");
+    }
+    let _ = guard.0.set_modified(SystemTime::now());
+    Ok(guard)
+}
+
+/// Acquire a shared blocking lock on `lock_path` when the lock file already exists.
+/// Prevents readers on Windows from racing with atomic `persist` replacements without creating
+/// orphan lock files on read-only lookups.
+#[cfg(feature = "memory")]
+pub(crate) fn lock_file_shared_if_exists(lock_path: &Path) -> Option<FileLock> {
+    if footnote_core::no_links(lock_path).is_err() {
+        return None;
+    }
+    let file = std::fs::File::open(lock_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.lock_shared().ok()?;
+    Some(FileUnlockGuard(file))
+}
+
+fn nonlink_meta(path: &Path) -> Option<std::fs::Metadata> {
+    footnote_core::no_links_leaf_meta(path)
+        .ok()?
+        .ok()
+        .filter(|m| !footnote_core::is_link_meta(m))
+}
+
+/// Whether `path` is a regular file with no link anywhere on it.
+pub(crate) fn is_real_nonlink_file(path: &Path) -> bool {
+    nonlink_meta(path).is_some_and(|m| m.is_file())
+}
+
+/// Whether `path` is a folder with no link anywhere on it.
+pub(crate) fn is_real_nonlink_dir(path: &Path) -> bool {
+    nonlink_meta(path).is_some_and(|m| m.is_dir())
 }
 
 #[cfg(test)]
@@ -87,5 +153,55 @@ mod tests {
             .filter(|n| n != "taken")
             .collect();
         assert!(left.is_empty(), "{left:?} left by: {err:#}");
+    }
+
+    /// A failure past the retry budget still hands the temporary file back, so callers can name and remove it.
+    #[test]
+    fn a_failed_persist_returns_the_temporary_file_in_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("inside"), "").unwrap();
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let temp_path = temp.path().to_path_buf();
+        let err = persist_temp(temp, &taken).unwrap_err();
+        let failed = err.downcast::<tempfile::PersistError>().unwrap();
+        assert_eq!(failed.file.path(), temp_path);
+        assert!(temp_path.exists());
+    }
+
+    /// #944: a byte-range lock on the destination (`ERROR_LOCK_VIOLATION`, 33) counts as transient, as 32 does.
+    #[cfg(windows)]
+    #[test]
+    fn lock_violations_are_retried_like_sharing_violations() {
+        for code in [5, 32, 33] {
+            let mut calls = 0;
+            let done = retry_windows_sharing(
+                Duration::from_secs(1),
+                || {
+                    calls += 1;
+                    if calls == 1 {
+                        Err(std::io::Error::from_raw_os_error(code))
+                    } else {
+                        Ok(())
+                    }
+                },
+                is_windows_sharing_or_lock_error,
+            );
+            assert!(done.is_ok(), "{code}");
+            assert_eq!(calls, 2, "{code}");
+        }
+    }
+
+    #[test]
+    fn an_exclusive_lock_is_free_again_once_its_guard_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.lock");
+        let guard = lock_file_exclusive(&path).unwrap();
+        let other = open_lock_file(&path).unwrap();
+        assert!(other.try_lock().is_err());
+        drop(guard);
+        other.try_lock().unwrap();
+        assert!(lock_file_exclusive(dir.path()).is_err(), "a folder");
     }
 }

@@ -597,82 +597,9 @@ impl Delivery {
     }
 }
 
-/// Advisory lock guard for a binding lock file.
-/// Explicitly unlocks on `Drop` so Linux `flock` locks never leak across `fork()`.
-pub(crate) struct FileLock {
-    file: fs::File,
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-fn open_lock_file(lock_path: &Path) -> Result<FileLock> {
-    footnote_core::no_links(lock_path)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    file.lock()?;
-    Ok(FileLock { file })
-}
-
-/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
-#[cfg(unix)]
-pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
-    use std::os::unix::fs::MetadataExt;
-    loop {
-        let guard = open_lock_file(lock_path)?;
-        footnote_core::no_links(lock_path)?;
-        let Ok(path_meta) = fs::symlink_metadata(lock_path) else {
-            continue;
-        };
-        if !path_meta.is_file() {
-            anyhow::bail!("lock path must be a regular file");
-        }
-        let fd_meta = guard.file.metadata()?;
-        if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() {
-            let _ = guard.file.set_modified(SystemTime::now());
-            return Ok(guard);
-        }
-    }
-}
-
-/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
-#[cfg(not(unix))]
-pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
-    let guard = open_lock_file(lock_path)?;
-    let path_meta = fs::symlink_metadata(lock_path)?;
-    if !path_meta.is_file() {
-        anyhow::bail!("lock path must be a regular file");
-    }
-    let _ = guard.file.set_modified(SystemTime::now());
-    Ok(guard)
-}
-
-/// Acquire a shared blocking lock on `lock_path` when the lock file already exists.
-/// Prevents readers on Windows from racing with atomic `persist` replacements without creating
-/// orphan lock files on read-only lookups.
-pub(crate) fn lock_file_shared_if_exists(lock_path: &Path) -> Option<FileLock> {
-    if footnote_core::no_links(lock_path).is_err() {
-        return None;
-    }
-    let file = fs::OpenOptions::new().read(true).open(lock_path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    file.lock_shared().ok()?;
-    Some(FileLock { file })
-}
-
-/// Atomically persist a temporary file onto `path`; see [`crate::atomic::persist_temp`].
-pub(crate) fn persist_temp(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    crate::atomic::persist_temp(temp, path)
-}
+pub(crate) use crate::atomic::{
+    FileLock, lock_file_exclusive, lock_file_shared_if_exists, persist_temp,
+};
 
 fn read_process_delivery_unlocked(path: &Path, binding: &Binding, db: &Path) -> Option<Delivery> {
     if footnote_core::no_links(path).is_err() {
@@ -871,7 +798,7 @@ fn try_lock_existing(lock_path: &Path) -> Option<FileLock> {
         .open(lock_path)
         .ok()?;
     file.try_lock().ok()?;
-    Some(FileLock { file })
+    Some(footnote_core::state::FileUnlockGuard(file))
 }
 
 fn remove_stale_pair(json_path: &Path, lock_path: &Path, remove_json: bool, now: SystemTime) {

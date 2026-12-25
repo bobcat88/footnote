@@ -38,7 +38,8 @@ pub use lifecycle::{invalidate, remove_orphan, swap_in, sweep_orphans};
 use lock::{acquire_dir_lock, is_locked_in_process, lock_path_of, try_acquire_dir_lock};
 
 // 3: `id` is a fast field only; it was also stored and never read back from the store (#220).
-const SCHEMA_VERSION: u64 = 3;
+// 4: `body` indexes canonical non-duplicated `(chunks.title, chunks.heading)` matching FTS5 v6 (#819).
+const SCHEMA_VERSION: u64 = 4;
 const META: &str = "footnote.json";
 
 #[derive(Clone, Copy, PartialEq, Eq)]

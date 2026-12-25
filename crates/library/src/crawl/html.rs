@@ -8,112 +8,33 @@ use std::{
     collections::HashSet,
 };
 
-#[cfg(test)]
-pub(super) const TEMPLATE_CLOSE: &[u8] = b"</template>";
-
-#[cfg(test)]
-pub(super) fn opens_template(tag: &[u8]) -> bool {
-    tag.get(1..9)
-        .is_some_and(|name| name.eq_ignore_ascii_case(b"template"))
-        && tag
-            .get(9)
-            .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+/// `s` without `prefix`, compared ignoring ASCII case.
+fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = s.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 
-#[cfg(test)]
-pub(super) fn template_end(html: &str, mut cursor: usize) -> Option<usize> {
-    let mut depth = 1;
-    while let Some(offset) = html[cursor..].find('<') {
-        let start = cursor + offset;
-        let tag = &html[start..];
-        cursor = start + 1;
-        if let Some(comment) = tag.strip_prefix("<!--") {
-            cursor = start + 4 + comment.find("-->")? + 3;
-        } else if tag
-            .as_bytes()
-            .get(..TEMPLATE_CLOSE.len())
-            .is_some_and(|close| close.eq_ignore_ascii_case(TEMPLATE_CLOSE))
-        {
-            depth -= 1;
-            if depth == 0 {
-                return Some(start);
-            }
-        } else if opens_template(tag.as_bytes()) {
-            depth += 1;
-        }
-    }
-    None
+/// `s` without `suffix`, compared ignoring ASCII case.
+fn strip_ascii_ci_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let (head, tail) = s.split_at_checked(s.len().checked_sub(suffix.len())?)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(head)
 }
 
-/// Strip HTML comments (`<!-- ... -->`) and `<template ...>...</template>` blocks before DOM parsing so neither
-/// leaks into extracted Markdown, returning their inner content for quarantine inspection.
-#[cfg(test)]
-pub(super) fn strip_html_comments_and_templates(html: &str) -> (String, Vec<String>) {
-    let mut out = String::with_capacity(html.len());
-    let mut hidden = Vec::new();
-    let mut i = 0usize;
-    let bytes = html.as_bytes();
-    let mut no_more_tag_ends = false;
-    while i < bytes.len() {
-        let Some(lt_rel) = html[i..].find('<') else {
-            out.push_str(&html[i..]);
-            break;
-        };
-        if lt_rel > 0 {
-            out.push_str(&html[i..i + lt_rel]);
-            i += lt_rel;
-        }
-        if html[i..].starts_with("<!--") {
-            let body_start = i + 4;
-            if let Some(end_rel) = html[body_start..].find("-->") {
-                let inner = html[body_start..body_start + end_rel].trim();
-                if !inner.is_empty() {
-                    hidden.push(inner.to_string());
-                }
-                i = body_start + end_rel + 3;
-            } else {
-                let inner = html[body_start..].trim();
-                if !inner.is_empty() {
-                    hidden.push(inner.to_string());
-                }
-                break;
-            }
-            continue;
-        }
-        if !no_more_tag_ends && opens_template(&bytes[i..]) {
-            if let Some(open_end) = html[i..].find('>') {
-                let content_start = i + open_end + 1;
-                let close = template_end(html, content_start);
-                let inner = html[content_start..close.unwrap_or(bytes.len())].trim();
-                if !inner.is_empty() {
-                    hidden.push(inner.to_string());
-                }
-                i = close.map_or(bytes.len(), |end| end + TEMPLATE_CLOSE.len());
-                continue;
-            }
-            no_more_tag_ends = true;
-        }
-        let next_lt = html[i + 1..].find('<').map_or(bytes.len(), |r| i + 1 + r);
-        out.push_str(&html[i..next_lt]);
-        i = next_lt;
-    }
-    (out, hidden)
+/// The number of a CSS value, without the first of `units` it ends with.
+fn parse_css_number(val: &str, units: &[&str]) -> Option<f32> {
+    let val = val.trim();
+    let number = units
+        .iter()
+        .find_map(|unit| strip_ascii_ci_suffix(val, unit))
+        .map_or(val, str::trim);
+    number.parse().ok()
 }
 
 pub(super) fn parse_zero_dim(val: &str) -> bool {
-    let mut s = val.trim();
-    for unit in [
+    const UNITS: [&str; 12] = [
         "px", "em", "rem", "pt", "pc", "ex", "ch", "vw", "vh", "vmin", "vmax", "%",
-    ] {
-        if s.len() >= unit.len()
-            && s.get(s.len() - unit.len()..)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(unit))
-        {
-            s = s.get(..s.len() - unit.len()).unwrap_or_default().trim();
-            break;
-        }
-    }
-    s.parse::<f32>().is_ok_and(|n| n == 0.0)
+    ];
+    parse_css_number(val, &UNITS).is_some_and(|n| n == 0.0)
 }
 
 pub(super) fn without_ascii_whitespace(val: &str) -> Cow<'_, str> {
@@ -157,20 +78,9 @@ pub(super) fn is_zero_alpha_color(val: &str) -> bool {
         }
         return false;
     }
-    let fn_inner = compact
-        .get(..5)
-        .filter(|prefix| {
-            prefix.eq_ignore_ascii_case("rgba(") || prefix.eq_ignore_ascii_case("hsla(")
-        })
-        .map(|_| &compact[5..])
-        .or_else(|| {
-            compact
-                .get(..4)
-                .filter(|prefix| {
-                    prefix.eq_ignore_ascii_case("rgb(") || prefix.eq_ignore_ascii_case("hsl(")
-                })
-                .map(|_| &compact[4..])
-        })
+    let fn_inner = ["rgba(", "hsla(", "rgb(", "hsl("]
+        .iter()
+        .find_map(|name| strip_ascii_ci_prefix(&compact, name))
         .and_then(|r| r.strip_suffix(')'));
     if let Some(inner) = fn_inner {
         if let Some((_, alpha)) = inner.rsplit_once('/') {
@@ -243,11 +153,7 @@ fn is_zero_scale_transform(val: &str) -> bool {
 
 pub(super) fn is_rect_zero_clip(val: &str) -> bool {
     let compact = without_ascii_whitespace(val);
-    let Some(inner) = compact
-        .get(..5)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("rect("))
-        .map(|_| &compact[5..])
-        .and_then(|r| r.strip_suffix(')'))
+    let Some(inner) = strip_ascii_ci_prefix(&compact, "rect(").and_then(|r| r.strip_suffix(')'))
     else {
         return false;
     };
@@ -256,17 +162,7 @@ pub(super) fn is_rect_zero_clip(val: &str) -> bool {
 }
 
 pub(super) fn is_large_negative_offset(val: &str) -> bool {
-    let mut s = val.trim();
-    for unit in ["px", "em", "rem", "pt", "vw", "vh", "%"] {
-        if s.len() >= unit.len()
-            && s.get(s.len() - unit.len()..)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(unit))
-        {
-            s = s.get(..s.len() - unit.len()).unwrap_or_default().trim();
-            break;
-        }
-    }
-    s.parse::<f32>().is_ok_and(|n| n <= -1000.0)
+    parse_css_number(val, &["px", "em", "rem", "pt", "vw", "vh", "%"]).is_some_and(|n| n <= -1000.0)
 }
 
 pub(super) fn is_hidden_inline_style(style: &str) -> bool {
@@ -276,14 +172,8 @@ pub(super) fn is_hidden_inline_style(style: &str) -> bool {
             continue;
         };
         let prop = raw_prop.trim();
-        let mut val = raw_val.trim();
-        if val.len() >= 10
-            && val
-                .get(val.len() - 10..)
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case("!important"))
-        {
-            val = val.get(..val.len() - 10).unwrap_or_default().trim_end();
-        }
+        let val = raw_val.trim();
+        let val = strip_ascii_ci_suffix(val, "!important").map_or(val, str::trim_end);
         let hidden = if prop.eq_ignore_ascii_case("display") {
             val.eq_ignore_ascii_case("none")
         } else if prop.eq_ignore_ascii_case("visibility") {

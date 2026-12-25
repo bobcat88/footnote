@@ -158,6 +158,7 @@ pub fn file_dependents_in(c: &Connection, path: &str, limit: usize) -> Result<Ve
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LookupMode {
     Full,
+    FullWithoutGuesses,
     Targeted,
     Summary,
 }
@@ -213,6 +214,12 @@ pub fn lookup_in(c: &Connection, name: &str, limit: usize) -> Result<Value> {
     lookup_conn(c, name, limit, LookupMode::Full, false)
 }
 
+/// Like [`lookup_in`], skipping the `guesses` table query (`guessed_callers` is omitted): for callers such as
+/// `footnote pack` that only consume exact callers, callees, and reference counts.
+pub fn lookup_in_without_guesses(c: &Connection, name: &str, limit: usize) -> Result<Value> {
+    lookup_conn(c, name, limit, LookupMode::FullWithoutGuesses, false)
+}
+
 pub(crate) fn lookup_conn(
     c: &Connection,
     name: &str,
@@ -249,10 +256,13 @@ pub(crate) fn lookup_conn(
                 .iter()
                 .filter_map(|v| v["path"].as_str().map(str::to_string)),
         );
-        found.push(if mode == LookupMode::Targeted {
-            lookup_shape::targeted_hit(&def, &edges)
-        } else {
-            lookup_shape::full_hit(c, &def, edges, limit)?
+        found.push(match mode {
+            LookupMode::Targeted => lookup_shape::targeted_hit(&def, &edges),
+            LookupMode::Full => lookup_shape::full_hit(c, &def, edges, limit)?,
+            LookupMode::FullWithoutGuesses => {
+                lookup_shape::full_hit_with_guesses(c, &def, edges, limit, false)?
+            }
+            LookupMode::Summary => unreachable!("summary returns above"),
         });
     }
     let mut stale = Vec::new();
@@ -895,5 +905,78 @@ mod tests {
         assert_eq!(pragma("temp_store"), 2);
         assert_eq!(pragma("cache_size"), -16000);
         assert_eq!(pragma("mmap_size"), MMAP_BYTES);
+    }
+
+    #[test]
+    fn lookup_in_without_guesses_skips_guesses_query_and_preserves_other_fields() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta(key, value) VALUES ('root', '/repo'), ('origin', 'parser');
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/a.rs', 'h1'),
+                (2, 'src/b.rs', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_target', 'target_fn', 'function', 'fn target_fn()', 1, 1, 5),
+                (2, 's_caller', 'caller_fn', 'function', 'fn caller_fn()', 2, 1, 4),
+                (3, 's_callee', 'callee_fn', 'function', 'fn callee_fn()', 1, 7, 9);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (1, 2, 2, 2, 'parser'),
+                (3, 1, 3, 1, 'parser');
+            INSERT INTO guesses(symbol_id, file_id, line, caller_id, rule) VALUES
+                (1, 2, 3, 2, 'guess_member_unique');
+            ",
+        )
+        .unwrap();
+
+        let with_guesses = lookup_in(&c, "target_fn", 6).unwrap();
+        assert_eq!(
+            with_guesses["symbols"][0]["guessed_callers"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let guess_queries = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&guess_queries);
+        c.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |e: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = e
+                    && sql.contains("guesses")
+                {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )
+        .unwrap();
+        let without_guesses = lookup_in_without_guesses(&c, "target_fn", 6).unwrap();
+        c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+
+        assert_eq!(
+            guess_queries.load(Ordering::Relaxed),
+            0,
+            "lookup_in_without_guesses must never query the guesses table"
+        );
+        assert!(
+            without_guesses["symbols"][0]
+                .get("guessed_callers")
+                .is_none()
+        );
+
+        let mut expected = with_guesses;
+        expected["symbols"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("guessed_callers");
+        assert_eq!(without_guesses, expected);
     }
 }

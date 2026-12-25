@@ -1,4 +1,5 @@
 use super::*;
+use crate::atomic::{is_real_nonlink_dir, is_real_nonlink_file};
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -62,18 +63,6 @@ pub(super) fn git_status_is_machine_format(command: &[String]) -> bool {
                     && !a.starts_with("-u")
                     && a.contains(['s', 'z']))
         })
-}
-
-pub(super) fn is_real_nonlink_file(path: &Path) -> bool {
-    footnote_core::no_links(path).is_ok()
-        && std::fs::symlink_metadata(path)
-            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_file())
-}
-
-pub(super) fn is_real_nonlink_dir(path: &Path) -> bool {
-    footnote_core::no_links(path).is_ok()
-        && std::fs::symlink_metadata(path)
-            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_dir())
 }
 
 /// Suggest `PYTHONPATH=src` on failing non-stdin Python runs whose missing top-level module lives under `cwd/src/`.
