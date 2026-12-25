@@ -50,6 +50,9 @@ fn settings_file(state: &Path, product: &str) -> PathBuf {
 
 const MAX_CONFIG_CACHE: usize = 64;
 
+/// A file modified this recently is not cached: a second write could share its timestamp (as in `crate::stamped`).
+const RACY: std::time::Duration = std::time::Duration::from_millis(50);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub exists: bool,
@@ -62,12 +65,16 @@ pub struct FileStamp {
     ctime_ns: i128,
     #[cfg(windows)]
     creation_time: u64,
+    /// Younger than [`RACY`], or dated in the future, when stamped. Decided then and not in `is_cacheable`, which also
+    /// runs after the read: a slow read would age the stamp past a write it missed. Cached stamps always hold `false`.
+    racy: bool,
 }
 
 impl FileStamp {
+    /// Whether a value read after this stamp may be cached: the file is missing, or its mtime is known and not racy.
     #[must_use]
     pub fn is_cacheable(&self) -> bool {
-        !self.exists || self.modified.is_some()
+        !self.exists || (self.modified.is_some() && !self.racy)
     }
 
     #[must_use]
@@ -76,17 +83,24 @@ impl FileStamp {
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]
         use std::os::windows::fs::MetadataExt;
+        let modified = meta.modified().ok();
+        let racy = modified.is_some_and(|m| {
+            std::time::SystemTime::now()
+                .duration_since(m)
+                .map_or(true, |age| age < RACY)
+        });
         Self {
             exists: true,
             is_file: meta.is_file(),
             len: meta.len(),
-            modified: meta.modified().ok(),
+            modified,
             #[cfg(unix)]
             ino: meta.ino(),
             #[cfg(unix)]
             ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
             #[cfg(windows)]
             creation_time: meta.creation_time(),
+            racy,
         }
     }
 
@@ -103,6 +117,7 @@ impl FileStamp {
             ctime_ns: 0,
             #[cfg(windows)]
             creation_time: 0,
+            racy: false,
         }
     }
 

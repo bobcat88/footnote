@@ -364,6 +364,22 @@ fn product_settings_cache_reflects_user_and_policy_edits_immediately() {
     assert!(policy_at(Some(policy_path)).unwrap().is_empty());
 }
 
+fn set_mtime(path: &std::path::Path, mtime: std::time::SystemTime) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+/// Date `path` well past the racy window, so the next read is cached.
+fn age(path: &std::path::Path) -> std::time::SystemTime {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    set_mtime(path, old);
+    old
+}
+
 /// `product_settings_arc` against a policy file only this test reads. With the shared system path, parallel tests
 /// that miss a cold policy cache each store their own `Arc`, which breaks `ptr_eq` between two calls (#989).
 fn private_policy_settings(
@@ -378,6 +394,7 @@ fn product_settings_arc_is_shared_until_a_source_file_changes() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
     std::fs::write(state.join("memory.json"), r#"{"every_turns": 3}"#).unwrap();
+    age(&state.join("memory.json"));
 
     let a = private_policy_settings(state, "memory").unwrap();
     let b = private_policy_settings(state, "memory").unwrap();
@@ -462,6 +479,7 @@ fn warm_user_cache_still_refuses_a_file_turned_into_a_link() {
     let state = temp.path();
     let path = super::settings_file(state, "memory");
     std::fs::write(&path, r#"{"metrics": true}"#).unwrap();
+    age(&path);
     let warm = private_policy_settings(state, "memory").unwrap();
     assert!(std::sync::Arc::ptr_eq(
         &warm,
@@ -488,6 +506,7 @@ fn policy_arc_cache_hit_is_shared_and_edit_replaces_it() {
         r#"{"options":{"memory.resident":{"value":false,"reason":"x"}}}"#,
     )
     .unwrap();
+    age(&path);
     let a = super::policy_at_arc(Some(path.clone())).unwrap();
     let b = super::policy_at_arc(Some(path.clone())).unwrap();
     assert!(std::sync::Arc::ptr_eq(&a, &b));
@@ -508,28 +527,117 @@ fn failed_policy_parse_evicts_the_cached_rule() {
     let valid = r#"{"options":{"memory.resident":{"value":false,"reason":"x"}}}"#;
     let invalid = "x".repeat(valid.len());
     std::fs::write(&path, valid).unwrap();
-    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(super::policy_at_arc(Some(path.clone())).is_ok());
+    let mtime = age(&path);
+    let cached = super::policy_at_arc(Some(path.clone())).unwrap();
+    let warm = super::policy_at_arc(Some(path.clone())).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&cached, &warm));
 
     // Same length, so only the mtime tells the files apart.
     std::fs::write(&path, &invalid).unwrap();
-    let bump = mtime + std::time::Duration::from_secs(5);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(bump)
-        .unwrap();
+    set_mtime(&path, mtime + std::time::Duration::from_secs(5));
     assert!(super::policy_at_arc(Some(path.clone())).is_err());
 
     // The invalid file now carries the stamp of the cached valid one. The error must not be masked.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(mtime)
-        .unwrap();
+    set_mtime(&path, mtime);
     assert!(super::policy_at_arc(Some(path)).is_err());
+}
+
+const POLICY_A: &str = r#"{"options":{"memory.recall_limit":{"value":3}}}"#;
+const POLICY_B: &str = r#"{"options":{"memory.recall_limit":{"value":4}}}"#;
+const USER_A: &str = r#"{"every_turns": 3}"#;
+const USER_B: &str = r#"{"every_turns": 4}"#;
+
+fn policy_limit(state: &std::path::Path) -> u64 {
+    let policy = super::policy_at_arc(Some(state.join("policy.json"))).unwrap();
+    policy["memory.recall_limit"]["value"].as_u64().unwrap()
+}
+
+fn user_turns(state: &std::path::Path) -> u64 {
+    let user = super::read_user_arc(state, "memory").unwrap();
+    user["every_turns"].as_u64().unwrap()
+}
+
+/// Read `first` dated `mtime()`, then overwrite it in place with `second`, same length and same mtime. Returns what the
+/// second read saw. A run too slow to do the first read within the racy window of a fresh `mtime` starts again.
+fn reread_after_same_stamp_write(
+    file: &str,
+    [first, second]: [&str; 2],
+    mtime: fn() -> std::time::SystemTime,
+    read: fn(&std::path::Path) -> u64,
+) -> u64 {
+    assert_eq!(first.len(), second.len());
+    for _ in 0..100 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file);
+        std::fs::write(&path, first).unwrap();
+        let stamped = mtime();
+        set_mtime(&path, stamped);
+        assert_eq!(read(dir.path()), 3);
+        if stamped.elapsed().is_ok_and(|age| age >= super::RACY) {
+            continue;
+        }
+        std::fs::write(&path, second).unwrap();
+        set_mtime(&path, stamped);
+        return read(dir.path());
+    }
+    panic!("no first read finished within the racy window");
+}
+
+#[test]
+fn same_tick_equal_length_writes_are_never_served_stale() {
+    let now: fn() -> std::time::SystemTime = std::time::SystemTime::now;
+    let future: fn() -> std::time::SystemTime =
+        || std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+    for (what, mtime) in [("now", now), ("future", future)] {
+        let policy =
+            reread_after_same_stamp_write("policy.json", [POLICY_A, POLICY_B], mtime, policy_limit);
+        assert_eq!(policy, 4, "policy.json dated {what}");
+        let user =
+            reread_after_same_stamp_write("memory.json", [USER_A, USER_B], mtime, user_turns);
+        assert_eq!(user, 4, "memory.json dated {what}");
+    }
+}
+
+#[test]
+fn files_older_than_the_racy_window_are_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let policy = state.join("policy.json");
+    let user = state.join("memory.json");
+    std::fs::write(&policy, POLICY_A).unwrap();
+    std::fs::write(&user, USER_A).unwrap();
+    age(&policy);
+    age(&user);
+    let p = super::policy_at_arc(Some(policy.clone())).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &p,
+        &super::policy_at_arc(Some(policy)).unwrap()
+    ));
+    let u = super::read_user_arc(state, "memory").unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &u,
+        &super::read_user_arc(state, "memory").unwrap()
+    ));
+}
+
+/// A read slower than the racy window must not turn a racy stamp into a cacheable one.
+#[test]
+fn a_racy_stamp_stays_uncacheable_after_a_slow_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.json");
+    std::fs::write(&path, USER_A).unwrap();
+    // A stalled run can age one stamp past the window, so try again a bounded number of times.
+    let stamp = (0..100)
+        .map(|_| {
+            set_mtime(&path, std::time::SystemTime::now());
+            super::file_stamp(&path).unwrap()
+        })
+        .find(|stamp| !stamp.is_cacheable())
+        .expect("a file dated now is racy");
+    std::thread::sleep(super::RACY * 3);
+    assert!(!stamp.is_cacheable());
+    assert!(super::file_stamp(&path).unwrap().is_cacheable());
+    assert!(super::FileStamp::missing().is_cacheable());
 }
 
 #[test]
@@ -861,6 +969,7 @@ fn warm_cache_hits_return_identical_settings_and_reject_links() {
     std::fs::create_dir_all(&state).unwrap();
     let settings_path = super::settings_file(&state, "memory");
     std::fs::write(&settings_path, r#"{"metrics": true}"#).unwrap();
+    age(&settings_path);
 
     let first = super::product_settings(&state, "memory").unwrap();
     let second = super::product_settings(&state, "memory").unwrap();
