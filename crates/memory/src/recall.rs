@@ -4,8 +4,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Connection, HashMap, HashSet, MemoryMeta, PathBuf, Result, ScopeFilter, Value, anchors_for_ids,
-    bail, hydrate_chunked, json, live_where, metadata_for_ids, normalize_scope, parse_days,
-    records, tag,
+    bail, hydrate_chunked, json, live_where, normalize_scope, parse_days, records, side_tables,
+    tag,
 };
 
 use smallvec::SmallVec;
@@ -771,6 +771,9 @@ pub(crate) struct PushStats {
     pub(crate) edges_loaded: u32,
 }
 
+/// Tags and metadata a caller of [`PushGraph::load`] already holds.
+type Known<'a> = (&'a HashMap<i64, Vec<String>>, &'a HashMap<i64, MemoryMeta>);
+
 /// The part of the memory graph a push has loaded so far, built on demand from the candidate pool (no cache across recalls).
 struct PushGraph<'a> {
     c: &'a Connection,
@@ -788,12 +791,7 @@ struct PushGraph<'a> {
 
 impl PushGraph<'_> {
     /// Load the neighbours of `ids` (sorted, none loaded yet). `tags` and `meta` stand in for queries when the caller already has them.
-    fn load(
-        &mut self,
-        ids: &[i64],
-        tags: Option<&HashMap<i64, Vec<String>>>,
-        meta: Option<&HashMap<i64, MemoryMeta>>,
-    ) -> Result<()> {
+    fn load(&mut self, ids: &[i64], known: Option<Known<'_>>) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -801,25 +799,17 @@ impl PushGraph<'_> {
             Some(hot) => hot.anchors_for_ids(ids),
             None => anchors_for_ids(self.c, ids)?,
         };
-        let loaded_tags;
-        let tags = if let Some(t) = tags {
-            t
+        let loaded;
+        let (tags, meta) = if let Some(known) = known {
+            known
         } else {
-            loaded_tags = match &self.hot {
-                Some(hot) => hot.tags_for_ids(ids),
-                None => crate::metadata::tags_for_ids(self.c, ids)?,
+            loaded = match &self.hot {
+                Some(hot) => (hot.metadata_for_ids(ids), hot.tags_for_ids(ids)),
+                None => {
+                    crate::metadata::metadata_and_tags_for_ids(self.c, ids, side_tables(self.c)?)?
+                }
             };
-            &loaded_tags
-        };
-        let loaded_meta;
-        let meta = if let Some(m) = meta {
-            m
-        } else {
-            loaded_meta = match &self.hot {
-                Some(hot) => hot.metadata_for_ids(ids),
-                None => metadata_for_ids(self.c, ids)?,
-            };
-            &loaded_meta
+            (&loaded.1, &loaded.0)
         };
 
         let mut node_features: Vec<(i64, std::collections::BTreeSet<(FeatureKind, String)>)> =
@@ -944,7 +934,7 @@ pub(crate) fn forward_push_neighbors(
     // Round 0: expand the seeds (best first, within the node budget) without crediting them any mass.
     let mut seed_ids: SmallVec<[i64; 8]> = seeds.iter().map(|s| s.id).take(max_nodes).collect();
     seed_ids.sort_unstable();
-    graph.load(&seed_ids, Some(tags_map), Some(meta_map))?;
+    graph.load(&seed_ids, Some((tags_map, meta_map)))?;
 
     let mut residual: Vec<BTreeMap<i64, f64>> = vec![BTreeMap::new(); seeds.len()];
     let mut mass: Vec<BTreeMap<i64, f64>> = vec![BTreeMap::new(); seeds.len()];
@@ -984,7 +974,7 @@ pub(crate) fn forward_push_neighbors(
             }
             let mut batch: SmallVec<[i64; 16]> = unloaded.into_iter().map(|(u, _)| u).collect();
             batch.sort_unstable();
-            graph.load(&batch, None, None)?;
+            graph.load(&batch, None)?;
         }
         graph.stats.rounds = graph.stats.rounds.saturating_add(1);
 
@@ -1450,8 +1440,8 @@ fn prune_neighbor_ids(
     cfg: &ActivationConfig,
     floor: PruneFloor,
     narrow_threshold: usize,
+    tagged: bool,
 ) -> Result<Vec<i64>> {
-    let tagged = crate::metadata::has_tags(c)?;
     let matching_tags = if tagged && cfg.w_tag > 0.0 && !q_tok.is_empty() {
         find_matching_tags(c, q_tok)?
     } else {
@@ -1569,6 +1559,7 @@ fn rank_recall_candidates(
     is_hybrid: bool,
     prune_threshold: usize,
 ) -> Result<(Value, Option<PushStats>)> {
+    let tables = side_tables(c)?;
     let cfg = options.activation;
     let t_ref_days = t_ref.and_then(parse_days);
     let query_lower = query.to_lowercase();
@@ -1582,8 +1573,7 @@ fn rank_recall_candidates(
         .map(|(rank_idx, hit)| (rank_idx, hit.id, hit))
         .collect();
     let hit_ids: Vec<i64> = raw_hits.iter().map(|(_, id, _)| *id).collect();
-    let meta_map = metadata_for_ids(c, &hit_ids)?;
-    let hit_tags = crate::metadata::tags_for_ids(c, &hit_ids)?;
+    let (meta_map, hit_tags) = crate::metadata::metadata_and_tags_for_ids(c, &hit_ids, tables)?;
     let ctx = ScoreCtx {
         q_tok: &q_tok,
         t_ref_days,
@@ -1682,6 +1672,7 @@ fn rank_recall_candidates(
                 &cfg,
                 floor,
                 prune_threshold,
+                tables.tags(),
             )?
         } else {
             new_ids
@@ -1690,14 +1681,8 @@ fn rank_recall_candidates(
         new_ids
     };
 
-    let (neighbor_meta, neighbor_tags) = if kept_ids.is_empty() {
-        (HashMap::new(), HashMap::new())
-    } else {
-        (
-            metadata_for_ids(c, &kept_ids)?,
-            crate::metadata::tags_for_ids(c, &kept_ids)?,
-        )
-    };
+    let (neighbor_meta, neighbor_tags) =
+        crate::metadata::metadata_and_tags_for_ids(c, &kept_ids, tables)?;
 
     scored.reserve(kept_ids.len());
     for id in kept_ids {
@@ -1865,6 +1850,49 @@ pub fn merge_anchored_memories(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recall_reads_sqlite_master_at_most_once() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.db");
+        let mut w = footnote_search::store::open(&path, true).unwrap();
+        crate::write::remember(
+            &mut w,
+            &json!([
+                {"kind": "fix", "scope": "alpha", "text": "fix alpha crash in the parser", "observed_at": "2026-12-01", "tags": ["rust", "locked"], "code": ["src/main.rs"]},
+                {"kind": "fact", "scope": "alpha", "text": "the parser lives in alpha", "observed_at": "2026-12-01", "tags": ["rust"]},
+                {"kind": "fact", "scope": "alpha", "text": "unrelated neighbor about builds", "observed_at": "2026-12-01", "tags": ["rust"], "code": ["src/main.rs"]}
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        drop(w);
+        // A fresh connection, so nothing is cached for it yet: the first recall is the costly one.
+        let mut c = footnote_search::store::open(&path, false).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = reads.clone();
+        c.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |e: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = e
+                    && sql.contains("sqlite_master")
+                {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )
+        .unwrap();
+        let tags = ["rust".to_string()];
+        let out = recall(&c, "rust parser crash", Some("alpha"), 5, &[], &tags).unwrap();
+        c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+        assert!(!out["memories"].as_array().unwrap().is_empty(), "{out}");
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(reads <= 1, "{reads} sqlite_master reads in one recall");
+    }
 
     #[test]
     fn recall_rejects_limit_above_max_internal_limit() {
@@ -2583,6 +2611,7 @@ mod tests {
             &ActivationConfig::DEFAULT,
             PruneFloor::Strict(0.75),
             0,
+            true,
         )
         .unwrap();
         assert!(
@@ -2599,6 +2628,7 @@ mod tests {
             &ActivationConfig::DEFAULT,
             PruneFloor::Strict(0.20),
             0,
+            true,
         )
         .unwrap();
         assert!(

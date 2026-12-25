@@ -64,45 +64,54 @@ fn normalized_words(s: &str) -> String {
 
 /// Lowercased alphanumeric words joined by one space and padded with a space on each side
 /// (`" foo bar "`; `"  "` when there is no word). `ascii_only` keeps only ASCII letters and digits.
-/// ASCII input takes one pass and one allocation; other input keeps the Unicode lowercasing.
+/// One pass and one allocation, except for text holding `Σ`, whose lowercase depends on its place in the word.
 fn normalize_padded(s: &str, ascii_only: bool) -> String {
     if s.is_ascii() {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push(' ');
+        let mut out = Vec::with_capacity(s.len() + 2);
+        out.push(b' ');
         let mut gap = false;
         for b in s.bytes() {
             if b.is_ascii_alphanumeric() {
                 if gap && out.len() > 1 {
-                    out.push(' ');
+                    out.push(b' ');
                 }
                 gap = false;
-                out.push(b.to_ascii_lowercase() as char);
+                out.push(b.to_ascii_lowercase());
             } else {
                 gap = true;
             }
         }
-        out.push(' ');
-        return out;
+        out.push(b' ');
+        // Only ASCII bytes were pushed.
+        return String::from_utf8(out).unwrap_or_default();
     }
-    let words: String = s
-        .to_lowercase()
-        .chars()
-        .map(|ch| {
-            if if ascii_only {
-                ch.is_ascii_alphanumeric()
-            } else {
-                ch.is_alphanumeric()
-            } {
-                ch
-            } else {
-                ' '
+    // A lowercased character takes at most half as many bytes again as its capital.
+    let mut out = String::with_capacity(s.len() + s.len() / 2 + 2);
+    out.push(' ');
+    let mut gap = false;
+    let mut push = |ch: char| {
+        let keep = if ascii_only {
+            ch.is_ascii_alphanumeric()
+        } else {
+            ch.is_alphanumeric()
+        };
+        if keep {
+            if gap && out.len() > 1 {
+                out.push(' ');
             }
-        })
-        .collect();
-    format!(
-        " {} ",
-        words.split_whitespace().collect::<Vec<_>>().join(" ")
-    )
+            gap = false;
+            out.push(ch);
+        } else {
+            gap = true;
+        }
+    };
+    if s.contains('Σ') {
+        s.to_lowercase().chars().for_each(&mut push);
+    } else {
+        s.chars().flat_map(char::to_lowercase).for_each(&mut push);
+    }
+    out.push(' ');
+    out
 }
 
 /// Whether `text` names `project` as a whole word or phrase (case-insensitive, `-`/`_` normalized to spaces).
@@ -216,6 +225,22 @@ mod normalize_padded_parity {
     }
 
     #[test]
+    fn non_ascii_text_takes_one_allocation() {
+        for s in ["Ünïcode Café, déjà-vu!", "İİİİ ȺȺȺȺ Ⱦ", "日本語 テスト 123"]
+        {
+            for ascii_only in [false, true] {
+                let (_, allocs) = crate::test_alloc::count_allocs(|| {
+                    std::hint::black_box(super::normalize_padded(s, ascii_only))
+                });
+                assert!(
+                    allocs <= 1,
+                    "{s:?} ascii_only={ascii_only}: {allocs} allocations"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn matches_the_old_pipeline() {
         let cases = [
             "",
@@ -240,6 +265,8 @@ mod normalize_padded_parity {
             "a\u{0301}b",
             "ǅ ǈ ß ẞ",
             "x\u{00a0}y\u{2003}z",
+            "Ⱥ Ⱦ İİ ẞ ΑΣ. Σ",
+            "ȺȺȺȺȺȺȺȺ",
         ];
         for s in cases {
             for ascii_only in [false, true] {
