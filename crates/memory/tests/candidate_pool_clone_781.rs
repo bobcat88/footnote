@@ -62,6 +62,7 @@ fn seed_scope_db(path: &std::path::Path, count: usize) -> rusqlite::Connection {
 #[test]
 #[ignore = "manual release benchmark for #781"]
 fn bench_candidate_pool_clone_781() {
+    let _cache = crate::cache_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let cases = [(10_000usize, 500usize), (50_000, 200), (100_000, 100)];
 
