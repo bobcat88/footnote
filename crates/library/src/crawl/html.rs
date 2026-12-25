@@ -8,6 +8,8 @@ use std::{
     collections::HashSet,
 };
 
+mod markdown;
+
 /// `s` without `prefix`, compared ignoring ASCII case.
 fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let (head, tail) = s.split_at_checked(prefix.len())?;
@@ -611,9 +613,13 @@ fn should_skip_serialized_element(name: &QualName, attrs: &[Attribute]) -> bool 
         )
 }
 
-fn serialize_clean_html(nodes: &[HtmlNode], id: usize, out: &mut String) {
+/// Write the visible HTML of `id` to `out`, stopping once it holds more than `limit` bytes.
+fn serialize_clean_html(nodes: &[HtmlNode], id: usize, limit: usize, out: &mut String) {
     let mut stack = vec![SerializeOp::Enter(id)];
     while let Some(op) = stack.pop() {
+        if out.len() > limit {
+            return;
+        }
         match op {
             SerializeOp::Close(tag) => push_close_tag(out, tag),
             SerializeOp::Enter(cur) => match &nodes[cur].data {
@@ -640,25 +646,27 @@ fn serialize_clean_html(nodes: &[HtmlNode], id: usize, out: &mut String) {
     }
 }
 
-/// Remove HTML comments, `<template>`, `[hidden]`, `[aria-hidden="true"]`, and CSS-hidden elements, and
-/// isolate the page's main landmark (`main, [role=main]`) in one DOM parse, returning
-/// `(selected_clean_html, extracted_hidden_segments)`.
+/// The visible HTML that becomes Markdown, and the hidden segments: what the sanitizer tests read.
 #[cfg(test)]
 pub(super) fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
     let (source, hidden, _) = strip_hidden_html_links(html);
     (source, hidden)
 }
 
-enum WalkOp<'a> {
-    Enter {
-        id: usize,
-        /// Inside markup a reader does not see.
-        hidden: bool,
-        /// Inside a subtree the clean HTML drops.
-        dropped: bool,
-    },
-    Close(&'a str),
-    MainEnd,
+#[cfg(test)]
+fn strip_hidden_html_links(html: &str) -> (String, Vec<String>, Vec<String>) {
+    let page = parse_page(html);
+    let mut source = String::new();
+    serialize_clean_html(&page.nodes, page.root, usize::MAX, &mut source);
+    (source, page.hidden, page.hrefs)
+}
+
+struct WalkItem {
+    id: usize,
+    /// Inside markup a reader does not see.
+    hidden: bool,
+    /// Inside a subtree the Markdown leaves out.
+    dropped: bool,
 }
 
 fn push_hidden_text(nodes: &[HtmlNode], id: usize, buf: &mut String, hidden: &mut Vec<String>) {
@@ -689,47 +697,39 @@ fn push_close_tag(out: &mut String, tag: &str) {
     out.push('>');
 }
 
-/// Like [`strip_hidden_html`], plus the `<a href>` values a reader sees in the whole document (navigation included):
-/// not in comments, templates, scripts or hidden markup, with entities already decoded.
-///
-/// One DOM walk collects the hidden text and the links and writes the clean HTML; on reaching the main landmark it
-/// restarts the output there and stops writing when the landmark ends.
-pub(super) fn strip_hidden_html_links(html: &str) -> (String, Vec<String>, Vec<String>) {
+struct Page {
+    nodes: Vec<HtmlNode>,
+    /// The main landmark (`main, [role=main]`), or the document when it has none to speak of.
+    root: usize,
+    /// HTML comments, and the text of `<template>`, `[hidden]`, `[aria-hidden="true"]` and CSS-hidden elements.
+    hidden: Vec<String>,
+    /// The `<a href>` values a reader sees in the whole document (navigation included): not in comments, templates,
+    /// scripts or hidden markup, with entities already decoded.
+    hrefs: Vec<String>,
+}
+
+/// Parse a page and, in one DOM walk, collect its hidden text and its links and find its main landmark.
+fn parse_page(html: &str) -> Page {
     let nodes = html5ever::parse_document(HtmlSink::default(), Default::default()).one(html);
     let (mut hidden, mut hrefs) = (Vec::new(), Vec::new());
     let mut text_buf = String::new();
-    let mut out = String::with_capacity(html.len());
-    let mut emit = true;
-    // The first visible main landmark, and whether `out` holds just that landmark.
+    // The first visible main landmark.
     let mut first_main = None;
-    let mut main_in_out = false;
-    let mut stack = vec![WalkOp::Enter {
+    let mut stack = vec![WalkItem {
         id: 0,
         hidden: false,
         dropped: false,
     }];
-    while let Some(op) = stack.pop() {
-        let (cur, cur_hidden, dropped) = match op {
-            WalkOp::Enter {
-                id,
-                hidden,
-                dropped,
-            } => (id, hidden, dropped),
-            WalkOp::Close(tag) => {
-                if emit {
-                    push_close_tag(&mut out, tag);
-                }
-                continue;
-            }
-            WalkOp::MainEnd => {
-                emit = false;
-                continue;
-            }
-        };
+    while let Some(WalkItem {
+        id: cur,
+        hidden: cur_hidden,
+        dropped,
+    }) = stack.pop()
+    {
         match &nodes[cur].data {
             HtmlNodeData::Document => {
                 for_each_child_rev(&nodes, cur, |id| {
-                    stack.push(WalkOp::Enter {
+                    stack.push(WalkItem {
                         id,
                         hidden: cur_hidden,
                         dropped,
@@ -756,70 +756,50 @@ pub(super) fn strip_hidden_html_links(html: &str) -> (String, Vec<String>, Vec<S
                     }
                 } else if !cur_hidden && first_main.is_none() && is_main_landmark(name, attrs) {
                     first_main = Some(cur);
-                    if !dropped_here {
-                        out.clear();
-                        main_in_out = true;
-                        stack.push(WalkOp::MainEnd);
-                    }
                 }
-                if !dropped_here {
-                    if tag == "a"
-                        && let Some(href) = attrs.iter().find(|a| &*a.name.local == "href")
-                    {
-                        hrefs.push(href.value.to_string());
-                    }
-                    if emit {
-                        push_open_tag(&mut out, tag, attrs);
-                    }
-                }
-                let void = is_void_html_element(tag);
-                if !dropped_here && !void {
-                    stack.push(WalkOp::Close(tag));
+                if !dropped_here
+                    && tag == "a"
+                    && let Some(href) = attrs.iter().find(|a| &*a.name.local == "href")
+                {
+                    hrefs.push(href.value.to_string());
                 }
                 let child_hidden = cur_hidden || hidden_here;
+                let child_dropped = dropped_here || is_void_html_element(tag);
                 for_each_child_rev(&nodes, cur, |id| {
-                    stack.push(WalkOp::Enter {
+                    stack.push(WalkItem {
                         id,
                         hidden: child_hidden,
-                        dropped: dropped_here || void,
+                        dropped: child_dropped,
                     });
                 });
                 if let Some(tc) = *template_contents {
                     if !cur_hidden && !hidden_here {
                         push_hidden_text(&nodes, tc, &mut text_buf, &mut hidden);
                     }
-                    stack.push(WalkOp::Enter {
+                    stack.push(WalkItem {
                         id: tc,
                         hidden: true,
                         dropped: true,
                     });
                 }
             }
-            HtmlNodeData::Text(text) => {
-                hidden.extend(extract_unicode_tags(text));
-                if emit && !dropped {
-                    push_escaped_text(&mut out, text);
-                }
-            }
+            HtmlNodeData::Text(text) => hidden.extend(extract_unicode_tags(text)),
             HtmlNodeData::Other => {}
         }
     }
     // A main landmark of 100 bytes or less is not the page: fall back to the whole document.
-    let source = match first_main {
-        Some(_) if main_in_out && out.len() <= 100 => {
-            let mut doc = String::with_capacity(html.len());
-            serialize_clean_html(&nodes, 0, &mut doc);
-            doc
-        }
-        // The landmark sits inside dropped markup, so the walk never wrote it on its own.
-        Some(main_id) if !main_in_out => {
-            let mut main = String::new();
-            serialize_clean_html(&nodes, main_id, &mut main);
-            if main.len() > 100 { main } else { out }
-        }
-        _ => out,
-    };
-    (source, hidden, hrefs)
+    const MIN_MAIN_BYTES: usize = 100;
+    let root = first_main.filter(|main| {
+        let mut html = String::new();
+        serialize_clean_html(&nodes, *main, MIN_MAIN_BYTES, &mut html);
+        html.len() > MIN_MAIN_BYTES
+    });
+    Page {
+        root: root.unwrap_or(0),
+        nodes,
+        hidden,
+        hrefs,
+    }
 }
 
 fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
@@ -1046,7 +1026,7 @@ fn sanitize_cow_to_owned(s: Cow<'_, str>) -> String {
 
 /// Main content as Markdown: isolate the page's main landmark (`main`, `role=main`) when present so site-wide
 /// navigation, sidebars, and `<div class="footer">` copyright blocks never displace or pollute short pages, strip
-/// hidden markup/CSS/invisible Unicode, then convert with `html-to-markdown-rs` (preserving `# H1` titles, Sphinx
+/// hidden markup/CSS/invisible Unicode, then write Markdown from the same DOM (preserving `# H1` titles, Sphinx
 /// `<pre>` code fences, and compact GFM tables). Not `article`: on Tailwind's pages the first one is a demo card.
 #[cfg(test)]
 pub(super) fn markdown_with_hidden(html: &str, url: &Url) -> (String, Vec<String>) {
@@ -1056,28 +1036,9 @@ pub(super) fn markdown_with_hidden(html: &str, url: &Url) -> (String, Vec<String
 
 pub(super) fn markdown_hidden_links(html: &str, _url: &Url) -> (String, Vec<String>, Vec<String>) {
     let mut hidden = extract_unicode_tags(html);
-    let (source, mut html_hidden, hrefs) = strip_hidden_html_links(html);
-    hidden.append(&mut html_hidden);
-    let opts = html_to_markdown_rs::options::ConversionOptions {
-        heading_style: html_to_markdown_rs::options::HeadingStyle::Atx,
-        code_block_style: html_to_markdown_rs::options::CodeBlockStyle::Backticks,
-        compact_tables: true,
-        extract_metadata: false,
-        // Scripts, styles, `noscript`, SVG and templates never reach the converter: the clean HTML drops them.
-        strip_tags: vec!["nav".into(), "footer".into()],
-        preprocessing: html_to_markdown_rs::options::PreprocessingOptions {
-            enabled: true,
-            preset: html_to_markdown_rs::options::PreprocessingPreset::Aggressive,
-            remove_navigation: true,
-            remove_forms: true,
-        },
-        ..Default::default()
-    };
-    // shortcut: the converter reparses HTML and takes owned options until it can reuse the sanitized DOM and borrow options.
-    let md = html_to_markdown_rs::convert(&source, opts)
-        .ok()
-        .and_then(|r| r.content)
-        .unwrap_or_default();
+    let mut page = parse_page(html);
+    hidden.append(&mut page.hidden);
+    let md = markdown::to_markdown(&page.nodes, page.root);
     let (stripped, mut md_hidden) = strip_markdown_comments(&md);
     hidden.append(&mut md_hidden);
     let owned = match stripped {
@@ -1085,7 +1046,7 @@ pub(super) fn markdown_hidden_links(html: &str, _url: &Url) -> (String, Vec<Stri
         Cow::Owned(s) => s,
     };
     let clean_md = sanitize_cow_to_owned(Cow::Owned(owned));
-    (clean_md, hidden, hrefs)
+    (clean_md, hidden, page.hrefs)
 }
 
 #[cfg(test)]

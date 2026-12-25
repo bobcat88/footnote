@@ -5,7 +5,8 @@
 //! Policy shape: `{"options": {"memory.resident": {"value": false, "reason": "no resident processes on managed laptops"}}}`.
 use crate::cache::BoundedCache;
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -200,10 +201,28 @@ pub fn product_settings(state: &Path, product: &str) -> Result<Value> {
     product_settings_arc(state, product).map(|v| (*v).clone())
 }
 
-/// One option as `footnote options` and `footnote config get` report it: the policy's value, else the user's, else
-/// the default. `user` is the settings map of the option's own product.
-#[must_use]
-fn effective(o: &OptionSpec, policy: &Map<String, Value>, user: &Map<String, Value>) -> Value {
+/// One option as `footnote options` and `footnote config get` report it.
+#[derive(Serialize)]
+struct OptionReport<'a> {
+    key: &'static str,
+    value: Value,
+    source: &'static str,
+    locked: bool,
+    reason: Value,
+    default: &'a Value,
+    range: Option<(u64, u64)>,
+    gain: &'static str,
+    cost: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choices: Option<&'static [&'static str]>,
+}
+
+/// The policy's value, else the user's, else the default. `user` is the settings map of the option's own product.
+fn report<'a>(
+    o: &'a OptionSpec,
+    policy: &Map<String, Value>,
+    user: &Map<String, Value>,
+) -> OptionReport<'a> {
     let name = o.key.split_once('.').map_or(o.key, |(_, name)| name);
     let (value, source, reason) = match policy.get(o.key) {
         Some(f) => (f["value"].clone(), "policy", f["reason"].clone()),
@@ -212,21 +231,24 @@ fn effective(o: &OptionSpec, policy: &Map<String, Value>, user: &Map<String, Val
             None => (o.default.clone(), "default", Value::Null),
         },
     };
-    let mut entry = json!({
-        "key": o.key,
-        "value": value,
-        "source": source,
-        "locked": source == "policy",
-        "reason": reason,
-        "default": o.default,
-        "range": o.range,
-        "gain": o.gain,
-        "cost": o.cost,
-    });
-    if let Some(choices) = o.choices {
-        entry["choices"] = json!(choices);
+    OptionReport {
+        key: o.key,
+        value,
+        source,
+        locked: source == "policy",
+        reason,
+        default: &o.default,
+        range: o.range,
+        gain: o.gain,
+        cost: o.cost,
+        choices: o.choices,
     }
-    entry
+}
+
+/// `report` as its readers get it.
+#[cfg(test)]
+fn effective(o: &OptionSpec, policy: &Map<String, Value>, user: &Map<String, Value>) -> Value {
+    serde_json::to_value(report(o, policy, user)).unwrap()
 }
 
 /// `footnote options`: every option with its value, where the value comes from, gain and cost.
@@ -240,9 +262,17 @@ pub fn options(state: &Path) -> Result<Value> {
         if !users.contains_key(product) {
             users.insert(product, read_user_arc(state, product)?);
         }
-        out.push(effective(o, &policy, &users[product]));
+        out.push(report(o, &policy, &users[product]));
     }
-    Ok(json!({"options": out, "policy_file": policy_path()}))
+    #[derive(Serialize)]
+    struct Options<'a> {
+        options: Vec<OptionReport<'a>>,
+        policy_file: Option<PathBuf>,
+    }
+    Ok(serde_json::to_value(Options {
+        options: out,
+        policy_file: policy_path(),
+    })?)
 }
 
 /// One shared empty map for a missing user settings file, so `MERGED_CACHE` sees the same `Arc` on every call.
@@ -299,29 +329,34 @@ fn read_user_arc(state: &Path, product: &str) -> Result<Arc<Map<String, Value>>>
 pub fn set(state: &Path, key: &str, raw: &str) -> Result<Value> {
     let o = required_spec(key)?;
     refuse_if_forced(key)?;
-    let value = if let Some(choices) = o.choices {
+    let value: Value = if let Some(choices) = o.choices {
         if choices.contains(&raw) {
-            json!(raw)
+            raw.into()
         } else {
             bail!("`{key}` takes one of: {}", choices.join(", "));
         }
     } else if let Some((lo, hi)) = o.range {
         match raw.parse::<u64>() {
-            Ok(n) if (lo..=hi).contains(&n) => json!(n),
+            Ok(n) if (lo..=hi).contains(&n) => n.into(),
             _ => bail!("`{key}` takes a whole number from {lo} to {hi}"),
         }
     } else if o.default.is_string() {
-        json!(validate_dir_option(key, raw)?)
+        validate_dir_option(key, raw)?.into()
     } else {
         match raw {
-            "true" | "on" => json!(true),
-            "false" | "off" => json!(false),
+            "true" | "on" => true.into(),
+            "false" | "off" => false.into(),
             _ => bail!("`{key}` takes true or false"),
         }
     };
     let (product, name) = key.split_once('.').unwrap_or(("", key));
     write_value(state, product, name, value.clone())?;
-    Ok(json!({"key": key, "value": value}))
+    #[derive(Serialize)]
+    struct Saved<'a> {
+        key: &'a str,
+        value: Value,
+    }
+    Ok(serde_json::to_value(Saved { key, value })?)
 }
 
 /// Write one setting of a product's file (also used for values outside the catalogue, such as the model list), unless the
@@ -375,5 +410,5 @@ pub fn get(state: &Path, key: Option<&str>) -> Result<Value> {
     let policy = policy_arc()?;
     let (product, _) = o.key.split_once('.').unwrap_or(("", o.key));
     let user = read_user_arc(state, product)?;
-    Ok(effective(o, &policy, &user))
+    Ok(serde_json::to_value(report(o, &policy, &user))?)
 }
