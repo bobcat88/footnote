@@ -2837,16 +2837,15 @@ fn recall_with_conn(
         Ok(v)
     };
     let hybrid = |models: Vec<app::SearchModel>| -> Result<Value> {
-        // The capped over-fetch search takes folders only; its identity reads are cached (#960).
-        if overfetch {
-            let paths: Vec<PathBuf> = models.into_iter().map(|(path, _)| path).collect();
-            return crate::semantic::search_with_cap(&c, &query, fetch_limit, &filters, &paths);
-        }
         let models = models
             .into_iter()
             .map(|(path, known)| known.map_or_else(|| crate::semantic::resolve(&path), Ok))
             .collect::<Result<Vec<_>>>()?;
-        crate::semantic::search_resolved(&c, &query, fetch_limit, &filters, &models)
+        if overfetch {
+            crate::semantic::search_resolved_with_cap(&c, &query, fetch_limit, &filters, &models)
+        } else {
+            crate::semantic::search_resolved(&c, &query, fetch_limit, &filters, &models)
+        }
     };
     #[allow(unused_mut)]
     let mut out = match app::search_models_resolved(&c, mode.as_deref(), given) {
@@ -2914,6 +2913,34 @@ pub(crate) fn recall_around_anchors(
     anchors: &[String],
     per_session: Option<usize>,
 ) -> Result<Value> {
+    let resolved = models
+        .iter()
+        .map(|path| crate::semantic::resolve(path))
+        .collect::<Result<Vec<_>>>()?;
+    recall_around_anchors_resolved(
+        c,
+        query,
+        project,
+        limit,
+        &resolved,
+        tags,
+        anchors,
+        per_session,
+    )
+}
+
+#[cfg(feature = "memory")]
+#[allow(clippy::too_many_arguments)]
+fn recall_around_anchors_resolved(
+    c: &Connection,
+    query: &str,
+    project: &str,
+    limit: usize,
+    models: &[crate::semantic::ResolvedModel],
+    tags: &[String],
+    anchors: &[String],
+    per_session: Option<usize>,
+) -> Result<Value> {
     let anchored = if anchors.is_empty() {
         Vec::new()
     } else {
@@ -2926,7 +2953,7 @@ pub(crate) fn recall_around_anchors(
     } else {
         false
     };
-    let mut v = crate::memory::recall_with_options(
+    let mut v = crate::memory::recall_with_options_resolved(
         c,
         query,
         Some(project),
@@ -2954,19 +2981,19 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let project = optional_text(args, "project", MAX_FILTER)?.unwrap_or_default();
     let anchors = anchors_arg(args)?;
     let c = read_db(db)?;
-    let models: Vec<PathBuf> = if args["model"].is_null() {
+    let models: Vec<crate::semantic::ResolvedModel> = if args["model"].is_null() {
         Vec::new()
     } else {
         model_args_with_conn(&c, db, args)?
             .into_iter()
-            .map(|(path, _)| path)
-            .collect()
+            .map(|(path, known)| known.map_or_else(|| crate::semantic::resolve(&path), Ok))
+            .collect::<Result<Vec<_>>>()?
     };
     let mut tags = tags_arg(args)?;
     if tags.is_empty() && args["infer_tags"] == true {
         tags = crate::memory::prompt_tags(&c, &query, Some(&project))?;
     }
-    recall_around_anchors(
+    recall_around_anchors_resolved(
         &c,
         &query,
         &project,
