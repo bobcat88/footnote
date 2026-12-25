@@ -5,6 +5,35 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.37.1 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.37.1.html) (Wave 35, MR !725; 9 issues closed, 1 referenced).
+
+### Performance
+
+- **Skip `pack` `guesses` SQL, resolve models once on overfetch/recall, and fuse `Stop` transcript scan:** Added `lookup_in_without_guesses` so `pack` runs zero `guesses` queries, added and wired `search_resolved_with_cap`, `Filters::hybrid_recall_resolved`, and `recall_with_options_resolved` in `src/mcp/mod.rs` (`0` `IDENTITY_READS`), and fused `fix_capture` into `scan_stop_transcript_in` using borrowed `TaintLine` / `TailLine` structs (#997, !725).
+
+### Fixed
+
+- **Canonical `chunks.title` indexing across FTS5, Tantivy, and WAL tail:** Unified `(title, heading)` handling across SQL view/triggers (atomic in-place v6 upgrade keeping `SCHEMA = 6`), Tantivy builder, WAL `tail_hits`, and encrypted DBs; bumped Tantivy `SCHEMA_VERSION` from `3` to `4` so existing indexes rebuild automatically (#819, !725).
+- **Tighter MCP, app, stdin, and activity-log validation:** Added `is_state_db()` so ad-hoc `--db` runs no longer touch `activity.jsonl` when `FOOTNOTE_STATE_DIR` is set, capped `skills revise` stdin at `16 MiB`, surfaced `docs embed --skip` errors, and refused invalid/dropped batch, recall, get, and route arguments (#870, !725).
+- **Serialized Windows keystore access and exact Win32 diagnostics:** Added `Local\Footnote.WindowsKeystore.v1` named mutex, bounded retry (6 attempts / 310 ms max) for transient contention/sharing/RPC errors, and decimal + hex Win32/HRESULT failure messages (`20/20` runs + 8-process stress passed; issue kept open pending 10× full-gate soak) (Refs #992, !725).
+
+### CI & Tests
+
+- **Consolidated integration test binaries (`38 → 27` workspace binaries):** Merged `footnote-memory` (`6 → 1` `memory_crate_suite`), `footnote-search` (`6 → 1` `search_crate_suite`), and root lean (`2 → 1` `lean_suite`), added an unbuilt-test guard to `scripts/check_repo_hygiene.py`, and updated `--test` commands across 6 docs files (#938, !725).
+- **Verified Windows smoke installer signature and paginated GitHub releases:** `install-smoke:windows` now downloads and verifies `.sha256` and Ed25519 `.sig` on the runner host before running the installer (`docs/gitlab-ci.hosted-backup.yml` kept in exact parity), and `github:release` paginates `${API}/releases` until found or exhausted (`10/10` `jq` tests) (#854, !725).
+
+### Refactored
+
+- **Gated 5 memory `eval.rs` harnesses behind `#[cfg(test)]`:** Moved `abstention`, `adaptive_depth`, `intent`, `provenance`, and `relations` eval harnesses plus `backfill_anchors`, `compare_experiments`, and `record_recurrence` behind `#[cfg(test)]`, extracted `eval_harness.rs`, and deleted 0-caller `consume_handoffs` (`-118` net LOC; all 5 golden JSONs intact) (#939, !725).
+- **Split `pdf.rs` and deduped library extract/HTML/Office helpers:** Split `pdf.rs` (`3,478 → 764` lines) into `pdf/precheck.rs` (registered in `PARSER_MODULES`) and `pdf/tests.rs`, removed the dead HTML template stripper, and unified Office/crawl helpers (`-198` net LOC) (#946, !725).
+- **Split `crates/core` monoliths and unified locks/retry/`BoundedCache`:** Split `config`, `state`, `audit`, and `routing` into focused submodules, exported `FileUnlockGuard`/`open_lock_file`/`BoundedCache`, added Windows error 33 retry in `atomic.rs`, and updated moved ADR 0012 links (`42` files, `-38` net LOC) (#944, !725).
+
+### Docs
+
+- **Re-exported architecture overview diagram:** Updated `docs/architecture/footnote-overview.png` via `likec4 1.62.0` (`5762×4904`) to display `10 tools, <4 KB` with all 15 boxes and 18 arrows verified intact (#991, !725).
+
 ## 0.37.0 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.37.0.html) (Wave 34, MR !722; 10 issues closed).
