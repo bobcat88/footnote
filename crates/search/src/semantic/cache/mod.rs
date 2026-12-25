@@ -1,9 +1,11 @@
 //! Connection-scoped caches: resident vector matrices and the per-corpus-state check of their rows.
 use super::quant::check_blob;
 use super::rebuild::{has_embedding_state_table, is_embedding_state_clean, rebuild_fingerprint};
-use super::{chunk_signature_matches, chunk_text, helper_hash, record_signature};
+#[cfg(test)]
+use super::record_signature;
+use super::{chunk_signature_matches, chunk_text, helper_hash, record_signature_matches};
 use anyhow::{Result, bail};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionState};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -26,18 +28,31 @@ pub(super) struct Matrix {
     pub(super) scale: Vec<f32>,
     pub(super) q: Vec<i8>,
 }
+impl Matrix {
+    /// Whether `keys` is strictly ascending, as every matrix loaded from SQLite is, so lookups in key order can walk a
+    /// cursor. Checked on the first call only: a matrix is not changed once it is scanned.
+    pub(super) fn keys_sorted(&self) -> bool {
+        *self
+            .sigs
+            .keys_sorted
+            .get_or_init(|| self.keys.windows(2).all(|w| w[0] < w[1]))
+    }
+}
 /// Row signatures of a [`Matrix`] in one string buffer plus end offsets: one allocation instead of one `Arc<str>` per row.
 /// Signatures are arbitrary strings (hex digests, `sha:revision`), so this stores them verbatim; `store[i]` is row `i`'s text.
 #[derive(Default)]
 pub(super) struct SigStore {
     pub(super) text: String,
     pub(super) ends: Vec<usize>,
+    /// Memo of [`Matrix::keys_sorted`], kept with the rows it describes.
+    keys_sorted: OnceLock<bool>,
 }
 impl SigStore {
     pub(super) fn with_capacity(rows: usize) -> Self {
         SigStore {
             text: String::new(),
             ends: Vec::with_capacity(rows),
+            keys_sorted: OnceLock::new(),
         }
     }
     pub(super) fn push(&mut self, sig: &str) {
@@ -164,6 +179,7 @@ impl<S, V> ConnScopedCache<S, V> {
             && let Some(entry) = self.lock()?.get_mut(&key)
             && entry.state == state
         {
+            entry.state = state; // equal, but it may carry a newer shortcut (`VerifiedState::clean`)
             record_conn_check(&mut entry.conn_checks, check);
             entry.used = next_tick();
             return Ok((entry.value.clone(), entry.state.clone()));
@@ -205,6 +221,14 @@ impl<S, V> ConnScopedCache<S, V> {
                 read(&e.state)
             })
         }))
+    }
+    /// What `read` finds in the state `key` was built from, whatever connection asks.
+    fn read_state<R>(
+        &self,
+        key: &MatrixKey,
+        read: impl FnOnce(&S) -> Option<R>,
+    ) -> Result<Option<R>> {
+        Ok(self.lock()?.get(key).and_then(|e| read(&e.state)))
     }
     /// Whether `check` is a connection state recorded for `key`; a present entry counts as used either way.
     pub(super) fn knows(&self, key: &MatrixKey, check: &ConnStateKey) -> Result<bool> {
@@ -477,7 +501,14 @@ pub(super) struct Verified {
 /// revisions, private memories. Every change to a chunk, a source, a record or a memory's scope moves one of them (sources and
 /// records bump `revision`, chunks are re-created with new ids), so the cached check is dropped exactly when it could be wrong.
 pub(super) type CorpusState = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+#[cfg(test)]
+thread_local! {
+    /// Full corpus-state reads by this thread, so a test can show a fresh connection to a clean database runs none.
+    static CORPUS_STATE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
+    #[cfg(test)]
+    CORPUS_STATE_READS.with(|n| n.set(n.get() + 1));
     let base: (i64, i64, i64, i64, i64, i64, i64) = c.query_row(
         &format!(
             "SELECT (SELECT count(*) FROM chunks),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0),(SELECT count(*) FROM sources),(SELECT COALESCE(sum(revision),0) FROM sources),(SELECT count(*) FROM records),(SELECT COALESCE(sum(revision),0) FROM records),(SELECT count(*) FROM memories m WHERE NOT ({}))",
@@ -523,7 +554,186 @@ pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
         dirty,
     ))
 }
-pub(super) static VERIFIED: ConnScopedCache<(EmbeddingFingerprint, CorpusState), Arc<Verified>> =
+/// The triggers that make [`CleanGeneration`] move with everything a [`Verified`] depends on: their name, what fires them, and
+/// the update they must hold. The `trg_cand_gen_*` ones belong to `footnote-memory` (`CANDIDATE_GEN_BASE`), the others to
+/// `EMBEDDING_STATE_SCHEMA`. If a definition changes there, this list stops matching and only the shortcut is lost.
+const CLEAN_TRIGGERS: [(&str, &str, &str); 19] = {
+    const GEN: &str = "gen=gen+1";
+    const DIRTY: &str = "UPDATE embedding_state SET dirty=dirty+1";
+    [
+        ("trg_cand_gen_mem_ins", "INSERT ON memories", GEN),
+        (
+            "trg_cand_gen_mem_upd",
+            "UPDATE OF scope,observed_at,kind,source_id ON memories",
+            GEN,
+        ),
+        ("trg_cand_gen_mem_del", "DELETE ON memories", GEN),
+        ("trg_cand_gen_src_ins", "INSERT ON sources", GEN),
+        ("trg_cand_gen_src_upd", "UPDATE OF status ON sources", GEN),
+        ("trg_cand_gen_src_del", "DELETE ON sources", GEN),
+        ("trg_cand_gen_chk_ins", "INSERT ON chunks", GEN),
+        ("trg_cand_gen_chk_upd", "UPDATE OF source_id ON chunks", GEN),
+        ("trg_cand_gen_chk_del", "DELETE ON chunks", GEN),
+        ("embedding_generation_i", "INSERT ON embeddings", GEN),
+        (
+            "embedding_generation_u",
+            "UPDATE OF signature,vector ON embeddings",
+            GEN,
+        ),
+        ("embedding_generation_d", "DELETE ON embeddings", GEN),
+        (
+            "embedding_state_dirty_chunks_u",
+            "UPDATE OF heading,text,source_id ON chunks",
+            DIRTY,
+        ),
+        ("embedding_state_dirty_chunks_d", "DELETE ON chunks", DIRTY),
+        (
+            "embedding_state_dirty_sources_u",
+            "UPDATE OF status,sha256,revision ON sources",
+            DIRTY,
+        ),
+        (
+            "embedding_state_dirty_records_u",
+            "UPDATE OF payload_sha256,revision,payload ON records",
+            DIRTY,
+        ),
+        (
+            "embedding_state_dirty_records_d",
+            "DELETE ON records",
+            DIRTY,
+        ),
+        (
+            "embedding_state_dirty_embeddings_u",
+            "UPDATE OF signature,vector ON embeddings",
+            DIRTY,
+        ),
+        (
+            "embedding_state_dirty_embeddings_d",
+            "DELETE ON embeddings",
+            DIRTY,
+        ),
+    ]
+};
+
+/// A cheap stand-in for [`CorpusState`] on a plaintext database whose vectors are clean (`embedding_state.dirty` is 0): equal
+/// values mean the same [`Verified`]. `memory_candidate_generation` moves with chunks, sources and memories, but not with a
+/// chunk's text or with records, so the clean flag covers changed text and records, and the record count covers new ones.
+/// `schema_version` moves when a trigger is dropped and put back. The embeddings' own generation is in the fingerprint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CleanGeneration {
+    schema_version: i64,
+    memory_generation: i64,
+    memory_instance: i64,
+    chunk_seq: i64,
+    record_count: i64,
+    record_revisions: i64,
+}
+
+/// Whether `c` is known to be a plaintext database. Fails closed: an unreadable cipher state counts as encrypted.
+fn is_plaintext(c: &Connection) -> bool {
+    #[cfg(feature = "encryption")]
+    {
+        c.pragma_query_value(None, "cipher_status", |r| r.get::<_, String>(0))
+            .is_ok_and(|status| status == "0")
+    }
+    #[cfg(not(feature = "encryption"))]
+    {
+        let _ = c;
+        true
+    }
+}
+
+fn clean_triggers_intact(c: &Connection) -> Result<bool> {
+    let mut stmt = c.prepare_cached("SELECT name,sql FROM sqlite_master WHERE type='trigger'")?;
+    let mut rows = stmt.query([])?;
+    let mut intact = 0usize;
+    while let Some(r) = rows.next()? {
+        let name = r.get_ref(0)?.as_str()?;
+        let Some((_, event, action)) = CLEAN_TRIGGERS.iter().find(|t| t.0 == name) else {
+            continue;
+        };
+        let words: Vec<&str> = r.get_ref(1)?.as_str()?.split_whitespace().collect();
+        let sql = words.join(" ");
+        // `BEGIN` right after the event: no `WHEN` clause narrows it.
+        intact +=
+            usize::from(sql.contains(&format!("AFTER {event} BEGIN ")) && sql.contains(action));
+    }
+    Ok(intact == CLEAN_TRIGGERS.len())
+}
+
+/// The clean generation of `identity` in `c`, or `None` (use [`corpus_state`]) unless every condition holds: a plaintext
+/// database file, no write under way in this connection (a rollback would let a generation be used twice), all of
+/// [`CLEAN_TRIGGERS`], and a clean embedding state for the current recipe. Any error counts as `None`.
+fn clean_generation(c: &Connection, identity: &str) -> Option<CleanGeneration> {
+    let reading = matches!(
+        c.transaction_state(Some(rusqlite::MAIN_DB)),
+        Ok(TransactionState::None | TransactionState::Read)
+    );
+    if c.path().is_none_or(str::is_empty)
+        || !reading
+        || !is_plaintext(c)
+        || !clean_triggers_intact(c).unwrap_or(false)
+    {
+        return None;
+    }
+    let schema_version = c
+        .pragma_query_value(None, "schema_version", |r| r.get(0))
+        .ok()?;
+    // No row (or any error) is `None`.
+    c.prepare_cached(
+        "SELECT g.gen,g.instance_id,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0),r.n,r.revisions
+         FROM memory_candidate_generation g,(SELECT count(*) n,COALESCE(sum(revision),0) revisions FROM records) r
+         WHERE g.id=1 AND EXISTS(SELECT 1 FROM embedding_state WHERE model=?1 AND helper_sha256=?2 AND dirty=0)",
+    )
+    .ok()?
+    .query_row([identity, &helper_hash().ok()?], |r| {
+        Ok(CleanGeneration {
+            schema_version,
+            memory_generation: r.get(0)?,
+            memory_instance: r.get(1)?,
+            chunk_seq: r.get(2)?,
+            record_count: r.get(3)?,
+            record_revisions: r.get(4)?,
+        })
+    })
+    .ok()
+}
+
+/// The database state a [`Verified`] was built from.
+#[derive(Clone, Copy)]
+pub(super) struct VerifiedState {
+    embeddings: EmbeddingFingerprint,
+    corpus: CorpusState,
+    /// Set when `corpus` was read from a clean plaintext database: a new connection that finds the same value takes `corpus`
+    /// from here instead of scanning the tables.
+    clean: Option<CleanGeneration>,
+}
+/// `clean` is a shortcut to `corpus`, not part of the state.
+impl PartialEq for VerifiedState {
+    fn eq(&self, other: &Self) -> bool {
+        self.embeddings == other.embeddings && self.corpus == other.corpus
+    }
+}
+fn verified_state(
+    c: &Connection,
+    key: &MatrixKey,
+    embeddings: EmbeddingFingerprint,
+) -> Result<VerifiedState> {
+    let clean = clean_generation(c, &key.2);
+    if clean.is_some()
+        && let Some(known) = VERIFIED.read_state(key, |s| {
+            (s.clean == clean && s.embeddings == embeddings).then_some(*s)
+        })?
+    {
+        return Ok(known);
+    }
+    Ok(VerifiedState {
+        embeddings,
+        corpus: corpus_state(c)?,
+        clean,
+    })
+}
+pub(super) static VERIFIED: ConnScopedCache<VerifiedState, Arc<Verified>> =
     ConnScopedCache::new(MAX_VERIFIED, "vector cache poisoned");
 
 pub(super) fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
@@ -552,7 +762,7 @@ pub(super) fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
         let id: i64 = r.get(0)?;
         v.records.insert(id);
         if let Ok(i) = m.keys.binary_search(&(1, id)) {
-            v.current[i] = m.sigs[i] == *record_signature(r.get_ref(1)?.as_str()?, r.get(2)?);
+            v.current[i] = record_signature_matches(&m.sigs[i], r.get_ref(1)?.as_str()?, r.get(2)?);
         }
     }
     Ok(v)
@@ -629,15 +839,16 @@ pub(super) fn verified_with_fp(
     m: &Matrix,
     fp: Option<EmbeddingFingerprint>,
 ) -> Result<Arc<Verified>> {
+    let key = matrix_key(c, identity)?;
     let (v, _) = VERIFIED.get_or_build(
         c,
-        matrix_key(c, identity)?,
+        key.clone(),
         || {
             let emb_fp = match fp {
                 Some(f) => f,
                 None => embedding_fingerprint(c, identity)?,
             };
-            Ok((emb_fp, corpus_state(c)?))
+            verified_state(c, &key, emb_fp)
         },
         |_| {
             Ok(Arc::new(crate::metrics::timed!("search.verify", {
@@ -649,4 +860,206 @@ pub(super) fn verified_with_fp(
         },
     )?;
     Ok(v)
+}
+
+#[cfg(test)]
+mod clean_generation_tests {
+    use super::*;
+    use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
+    use crate::semantic::embed_cache_tests::{
+        make_fake_encoder, make_synthetic_model, seed_doc_chunks,
+    };
+    use crate::semantic::rebuild::{CacheTarget, rebuild_batches_with_encoder};
+    use crate::semantic::{DIM, identity, unload};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+
+    /// The generation schema `footnote-memory` installs, read from its source: this crate cannot depend on it, and a changed
+    /// trigger there must fail here instead of quietly turning the shortcut off.
+    fn memory_generation_schema() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../memory/src/metadata.rs");
+        let source = std::fs::read_to_string(path).unwrap();
+        let (_, rest) = source
+            .split_once("const CANDIDATE_GEN_BASE: &str = \"\\")
+            .unwrap();
+        rest.split_once("\";").unwrap().0.to_string()
+    }
+
+    struct Corpus {
+        dir: tempfile::TempDir,
+        model: PathBuf,
+        id: String,
+    }
+    impl Corpus {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let model = make_synthetic_model(dir.path(), "m1", DIM);
+            let id = identity(&model).unwrap().0;
+            Corpus { dir, model, id }
+        }
+        fn rebuild(&self, c: &mut Connection) {
+            let cache = EmbedCache::open(
+                &self.dir.path().join(CACHE_FILENAME),
+                CacheConfig::default(),
+            )
+            .unwrap();
+            rebuild_batches_with_encoder(
+                c,
+                std::slice::from_ref(&self.model),
+                CacheTarget::Explicit(&cache),
+                &mut |_, _| true,
+                usize::MAX,
+                &mut make_fake_encoder(Arc::new(AtomicUsize::new(0))),
+            )
+            .unwrap();
+        }
+        /// What `c` finds verified (checked against a full `verify`), and how many corpus-state reads it took.
+        fn verified(&self, c: &Connection) -> (Arc<Verified>, u64) {
+            let m = matrix(c, &self.id).unwrap();
+            let before = CORPUS_STATE_READS.with(std::cell::Cell::get);
+            let v = verified(c, &self.id, &m).unwrap();
+            let reads = CORPUS_STATE_READS.with(std::cell::Cell::get) - before;
+            let full = verify(c, &m).unwrap();
+            assert_eq!(v.current, full.current);
+            assert_eq!(v.chunks, full.chunks);
+            assert_eq!(v.records, full.records);
+            (v, reads)
+        }
+    }
+
+    const DOCS: [(&str, &str); 3] = [
+        ("H0", "First chunk body text."),
+        ("H1", "Second chunk body text."),
+        ("H2", "Third chunk body text."),
+    ];
+
+    #[test]
+    fn a_new_connection_to_a_clean_database_reuses_the_check_without_a_corpus_scan() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let k = Corpus::new();
+        let db = k.dir.path().join("clean.db");
+        let mut c = seed_doc_chunks(&db, &DOCS);
+        c.execute_batch(&memory_generation_schema()).unwrap();
+        k.rebuild(&mut c);
+        assert!(clean_generation(&c, &k.id).is_some());
+        let (v, reads) = k.verified(&c);
+        assert_eq!(reads, 1);
+        let open = || crate::store::open(&db, false).unwrap();
+        let (again, reads) = k.verified(&open());
+        assert!(Arc::ptr_eq(&v, &again));
+        assert_eq!(reads, 0, "a new connection takes the known corpus state");
+
+        // Every change a check depends on is seen by a new connection, also the ones only one of the two flags covers.
+        let mut last = v;
+        for sql in [
+            "UPDATE chunks SET text='mutated' WHERE id=1",
+            "UPDATE sources SET status='deleted' WHERE id=2",
+            "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES('fp1','{}','sha','validated',1)",
+            "UPDATE records SET payload_sha256='sha2',revision=revision+1",
+            "DELETE FROM records",
+            "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(3,'fact','personal','2026-01-01')",
+            "UPDATE memories SET scope='alpha'",
+            "UPDATE embeddings SET signature='x' WHERE id=3",
+        ] {
+            c.execute(sql, []).unwrap();
+            let (now, _) = k.verified(&open());
+            assert!(!Arc::ptr_eq(&last, &now), "stale after {sql}");
+            // Clean again, so the next change starts from a value the shortcut could wrongly reuse.
+            k.rebuild(&mut c);
+            assert!(clean_generation(&c, &k.id).is_some(), "{sql}");
+            last = k.verified(&open()).0;
+            let (warm, reads) = k.verified(&open());
+            assert!(Arc::ptr_eq(&last, &warm) && reads == 0, "{sql}");
+        }
+
+        // An unrelated move of the generation keeps the check; the connection after it is fast again.
+        c.execute("UPDATE memory_candidate_generation SET gen=gen+1", [])
+            .unwrap();
+        let (same, reads) = k.verified(&open());
+        assert!(Arc::ptr_eq(&last, &same) && reads == 1);
+        assert_eq!(k.verified(&open()).1, 0);
+    }
+
+    #[test]
+    fn the_clean_generation_fails_closed() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let k = Corpus::new();
+        let db = k.dir.path().join("closed.db");
+        let mut c = seed_doc_chunks(&db, &DOCS);
+        k.rebuild(&mut c);
+        assert!(clean_generation(&c, &k.id).is_none(), "no memory triggers");
+        c.execute_batch(&memory_generation_schema()).unwrap();
+        let clean = clean_generation(&c, &k.id);
+        assert!(clean.is_some());
+        assert!(clean_generation(&c, "other").is_none(), "per model");
+
+        // Each trigger is required: missing, narrowed by `WHEN`, or without its update.
+        for (name, event, action) in CLEAN_TRIGGERS {
+            let sql: String = c
+                .query_row("SELECT sql FROM sqlite_master WHERE name=?1", [name], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let drop = format!("DROP TRIGGER {name}");
+            c.execute_batch(&drop).unwrap();
+            assert!(clean_generation(&c, &k.id).is_none(), "{name} missing");
+            for body in [
+                format!("WHEN 0 BEGIN SELECT 1 /* {action} */; END"),
+                "BEGIN SELECT 1; END".to_string(),
+            ] {
+                c.execute_batch(&format!("CREATE TRIGGER {name} AFTER {event} {body}"))
+                    .unwrap();
+                assert!(clean_generation(&c, &k.id).is_none(), "{name}: {body}");
+                c.execute_batch(&drop).unwrap();
+            }
+            c.execute_batch(&sql).unwrap();
+            let back = clean_generation(&c, &k.id);
+            assert!(back.is_some(), "{name} restored");
+            assert!(back != clean, "writes may have been missed without {name}");
+        }
+
+        // A rolled back write would hand its generation to the next one.
+        c.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(clean_generation(&c, &k.id).is_none(), "write under way");
+        c.execute_batch("ROLLBACK").unwrap();
+        assert!(clean_generation(&c, &k.id).is_some());
+
+        c.execute("UPDATE embedding_state SET dirty=1", []).unwrap();
+        assert!(clean_generation(&c, &k.id).is_none(), "dirty");
+        c.execute("UPDATE embedding_state SET dirty=0,helper_sha256='old'", [])
+            .unwrap();
+        assert!(clean_generation(&c, &k.id).is_none(), "another recipe");
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn an_encrypted_database_never_takes_the_clean_shortcut() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let k = Corpus::new();
+        let db = k.dir.path().join("enc.db");
+        let key = [7u8; 32];
+        let mut c = crate::store::open_encrypted(&db, true, &key).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','a.md','h',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&c, 1, "H", None, 1, "Encrypted body.", "H").unwrap();
+        c.execute_batch(&memory_generation_schema()).unwrap();
+        k.rebuild(&mut c);
+        // Everything but the encryption would allow it.
+        assert!(clean_triggers_intact(&c).unwrap());
+        let dirty: i64 = c
+            .query_row("SELECT dirty FROM embedding_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dirty, 0);
+        assert!(!is_plaintext(&c));
+        assert!(clean_generation(&c, &k.id).is_none());
+        k.verified(&c);
+        let other = crate::store::open_encrypted(&db, false, &key).unwrap();
+        assert_eq!(k.verified(&other).1, 1, "the full corpus state is read");
+    }
 }

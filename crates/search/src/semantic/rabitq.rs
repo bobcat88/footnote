@@ -1538,13 +1538,41 @@ impl RabitqIndex {
             + self.base_over_o_bar_dot_o.len() * std::mem::size_of::<f32>()
     }
 
-    /// Score all rows against `query` using runtime-dispatched POPCNT and return the top `m`
-    /// `(u8, i64)` keys passing `keep`.
+    /// Whether `other` indexes the same rows in the same order, so one keep mask serves both.
+    pub(crate) fn same_rows(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
+
+    /// Fill `mask` with `keep(kind, id)` for every row (`kind`: 0 chunk, 1 record).
+    pub(crate) fn keep_mask_into(&self, keep: &impl Fn(u8, i64) -> bool, mask: &mut Vec<bool>) {
+        mask.clear();
+        mask.extend(self.keys.iter().map(|&(kind, id)| keep(kind, id)));
+    }
+
+    /// Score the rows `mask` keeps against `query` using runtime-dispatched POPCNT and return the top `m` keys.
+    pub(crate) fn top_m_masked(
+        &self,
+        query: &[f32],
+        m: usize,
+        mask: &[bool],
+    ) -> Result<Vec<(u8, i64)>> {
+        self.top_m_masked_with_kernel(
+            query,
+            m,
+            mask,
+            super::PARALLEL_SCAN_THRESHOLD,
+            super::PARALLEL_SCAN_MAX_THREADS,
+            rabitq_score_kernel(),
+        )
+    }
+
+    /// The top `m` keys passing `keep`.
+    #[cfg(test)]
     pub(crate) fn top_m(
         &self,
         query: &[f32],
         m: usize,
-        keep: &impl Fn(&str, i64) -> bool,
+        keep: &impl Fn(u8, i64) -> bool,
     ) -> Result<Vec<(u8, i64)>> {
         self.top_m_with_options(
             query,
@@ -1555,11 +1583,12 @@ impl RabitqIndex {
         )
     }
 
+    #[cfg(test)]
     fn top_m_with_options(
         &self,
         query: &[f32],
         m: usize,
-        keep: &impl Fn(&str, i64) -> bool,
+        keep: &impl Fn(u8, i64) -> bool,
         parallel_threshold: usize,
         max_threads: usize,
     ) -> Result<Vec<(u8, i64)>> {
@@ -1573,15 +1602,40 @@ impl RabitqIndex {
         )
     }
 
+    #[cfg(test)]
     fn top_m_with_kernel(
         &self,
         query: &[f32],
         m: usize,
-        keep: &impl Fn(&str, i64) -> bool,
+        keep: &impl Fn(u8, i64) -> bool,
         parallel_threshold: usize,
         max_threads: usize,
         score_block: RabitqScoreBlockFn,
     ) -> Result<Vec<(u8, i64)>> {
+        let mut mask = Vec::new();
+        self.keep_mask_into(keep, &mut mask);
+        self.top_m_masked_with_kernel(
+            query,
+            m,
+            &mask,
+            parallel_threshold,
+            max_threads,
+            score_block,
+        )
+    }
+
+    fn top_m_masked_with_kernel(
+        &self,
+        query: &[f32],
+        m: usize,
+        keep_mask: &[bool],
+        parallel_threshold: usize,
+        max_threads: usize,
+        score_block: RabitqScoreBlockFn,
+    ) -> Result<Vec<(u8, i64)>> {
+        if keep_mask.len() != self.keys.len() {
+            bail!("keep mask does not cover the RaBitQ index");
+        }
         if self.keys.is_empty() || m == 0 {
             return Ok(Vec::new());
         }
@@ -1633,52 +1687,51 @@ impl RabitqIndex {
         };
 
         let wpr = self.words_per_row;
-        let heap = if threads > 1 {
-            let keep_mask: Vec<bool> = self
-                .keys
-                .iter()
-                .map(|&(kind, id)| keep(if kind == 1 { "record" } else { "chunk" }, id))
-                .collect();
-            let score_masked = |keys: &[(u8, i64)],
-                                inv_factors: &[f32],
-                                bases: &[f32],
-                                words: &[u64],
-                                mask: &[bool]|
-             -> std::collections::BinaryHeap<Entry> {
-                let mut heap = std::collections::BinaryHeap::with_capacity(m.min(keys.len()));
-                let mut scores_buf = [0.0f32; SCORE_BLOCK];
-                let mut pos = 0usize;
-                while pos < keys.len() {
-                    let take = SCORE_BLOCK.min(keys.len() - pos);
-                    let m_slice = &mask[pos..pos + take];
-                    score_block(
-                        &qq,
-                        &words[pos * wpr..(pos + take) * wpr],
-                        &inv_factors[pos..pos + take],
-                        &bases[pos..pos + take],
-                        m_slice,
-                        &mut scores_buf[..take],
-                    );
-                    for i in 0..take {
-                        if !m_slice[i] {
-                            continue;
-                        }
-                        let entry = Entry {
-                            key: keys[pos + i],
-                            est: scores_buf[i],
-                        };
-                        if heap.len() < m {
-                            heap.push(entry);
-                        } else if let Some(mut worst) = heap.peek_mut()
-                            && entry < *worst
-                        {
-                            *worst = entry;
-                        }
-                    }
+        let score_masked = |keys: &[(u8, i64)],
+                            inv_factors: &[f32],
+                            bases: &[f32],
+                            words: &[u64],
+                            mask: &[bool]|
+         -> std::collections::BinaryHeap<Entry> {
+            let mut heap = std::collections::BinaryHeap::with_capacity(m.min(keys.len()));
+            let mut scores_buf = [0.0f32; SCORE_BLOCK];
+            let mut pos = 0usize;
+            while pos < keys.len() {
+                let take = SCORE_BLOCK.min(keys.len() - pos);
+                let m_slice = &mask[pos..pos + take];
+                if !m_slice.contains(&true) {
                     pos += take;
+                    continue;
                 }
-                heap
-            };
+                score_block(
+                    &qq,
+                    &words[pos * wpr..(pos + take) * wpr],
+                    &inv_factors[pos..pos + take],
+                    &bases[pos..pos + take],
+                    m_slice,
+                    &mut scores_buf[..take],
+                );
+                for i in 0..take {
+                    if !m_slice[i] {
+                        continue;
+                    }
+                    let entry = Entry {
+                        key: keys[pos + i],
+                        est: scores_buf[i],
+                    };
+                    if heap.len() < m {
+                        heap.push(entry);
+                    } else if let Some(mut worst) = heap.peek_mut()
+                        && entry < *worst
+                    {
+                        *worst = entry;
+                    }
+                }
+                pos += take;
+            }
+            heap
+        };
+        let heap = if threads > 1 {
             let chunk_size = self.keys.len().div_ceil(threads);
             std::thread::scope(|s| -> Result<std::collections::BinaryHeap<Entry>> {
                 let mut handles = Vec::with_capacity(threads);
@@ -1686,7 +1739,7 @@ impl RabitqIndex {
                 let mut inv_rest = self.inv_o_bar_dot_o.as_slice();
                 let mut b_rest = self.base_over_o_bar_dot_o.as_slice();
                 let mut w_rest = self.words.as_slice();
-                let mut m_rest = keep_mask.as_slice();
+                let mut m_rest = keep_mask;
                 let mut local_heap = None;
                 while !k_rest.is_empty() {
                     let take = chunk_size.min(k_rest.len());
@@ -1725,48 +1778,13 @@ impl RabitqIndex {
                 Ok(merged)
             })?
         } else {
-            let mut heap = std::collections::BinaryHeap::with_capacity(m.min(self.keys.len()));
-            let mut mask_buf = [false; SCORE_BLOCK];
-            let mut scores_buf = [0.0f32; SCORE_BLOCK];
-            let mut pos = 0usize;
-            while pos < self.keys.len() {
-                let take = SCORE_BLOCK.min(self.keys.len() - pos);
-                let mut any = false;
-                for i in 0..take {
-                    let (kind, id) = self.keys[pos + i];
-                    let ok = keep(if kind == 1 { "record" } else { "chunk" }, id);
-                    mask_buf[i] = ok;
-                    any |= ok;
-                }
-                if any {
-                    score_block(
-                        &qq,
-                        &self.words[pos * wpr..(pos + take) * wpr],
-                        &self.inv_o_bar_dot_o[pos..pos + take],
-                        &self.base_over_o_bar_dot_o[pos..pos + take],
-                        &mask_buf[..take],
-                        &mut scores_buf[..take],
-                    );
-                    for i in 0..take {
-                        if !mask_buf[i] {
-                            continue;
-                        }
-                        let entry = Entry {
-                            key: self.keys[pos + i],
-                            est: scores_buf[i],
-                        };
-                        if heap.len() < m {
-                            heap.push(entry);
-                        } else if let Some(mut worst) = heap.peek_mut()
-                            && entry < *worst
-                        {
-                            *worst = entry;
-                        }
-                    }
-                }
-                pos += take;
-            }
-            heap
+            score_masked(
+                &self.keys,
+                &self.inv_o_bar_dot_o,
+                &self.base_over_o_bar_dot_o,
+                &self.words,
+                keep_mask,
+            )
         };
 
         Ok(heap.into_sorted_vec().into_iter().map(|e| e.key).collect())
