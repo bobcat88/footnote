@@ -5,11 +5,38 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
-## [Unreleased]
+## 0.40.0 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.40.0.html) (Wave 41, MR !744; 13 issues closed).
+
+### Added
+
+- **Read-only plugin, runtime, and model directory overrides:** Added `FOOTNOTE_RUNTIME_DIR` (state-shaped root for `plugins/` and `gpu/`), `FOOTNOTE_PLUGINS_DIR` (precedence over `FOOTNOTE_RUNTIME_DIR/plugins`, plus `no_links`-checked sibling `../gpu`), and `FOOTNOTE_MODELS_DIR` with absolute non-UNC path validation, full `no_links`/policy/receipt/SHA-256 verification, and read-only mutation refusals across `plugins` and `models` (`models use` stays allowed). Updated `scripts/perf_bench.py`, `scripts/ram_bench.py`, and `docs/OPERATIONS.md` (#1047, !744).
+- **`--strict-hybrid` and dense vector usage metadata:** Added `--strict-hybrid` to `footnote search` (rejecting `--mode lexical`, empty auto-selected models, or any individual model with zero live vectors) and exposed `dense_strategy`, `with_vectors`, and `lexical_fallback` across hybrid search and memory recall JSON output (#1048, !744).
+- **Multi-DB JSONL `footnote search --batch -` mode:** Added a bounded 64 KiB line reader, `#[serde(deny_unknown_fields)]` request schema, read-only non-encrypted DB enforcement, canonicalized model paths for resident encoder pooling across databases, `#1048` `strict_hybrid` support, 256,000-byte reply cap, and structured `{"error", "line"}` responses exiting `1` on any failure (#1049, !744).
+
+### Performance
+
+- **Split eager Launcher CSS, lazy-loaded `elkjs`, and fixed `Plugins.jsx` cancel-restart race:** Replaced monolithic stylesheets with `base.css`, window styles (`mini.css`, `palette.css`, `shell.css`), and lazy screen CSS (`index-*.css`: `124.19 → 16.52 kB`, `-86.7%`), dynamically imported `elkjs` so `elk-worker.min.js` (`1.44 MB`) loads only for `CodeMap`, and replaced `cancelledRef` with monotonic `downloadTokenRef` plus `confirmUpgrade` `cancelled` cleanup and `CodeMap` retry clearing (#1044, !744).
+
+### Security & Hardening
+
+- **Neutralized git diff prefix overrides, `--stat` truncation, and `log --graph` leading `_`:** Forced `-c diff.mnemonicPrefix=false -c diff.noprefix=false` and `--src-prefix=a/ --dst-prefix=b/`, widened `--stat` and dropped truncated `...` lines fail-closed, and preserved leading `_` filenames in `strip_graph` (#1046, !744).
+- **Persisted agent-skills taint eviction watermark & bounded review/lock I/O:** Stored `evicted_through_unix` in `.tainted-sessions.json` so absent known sessions remain `Unverified` within `TAINT_TTL_SECS`, replaced unbounded `fs::read` in `review.rs` with `bounded_read`, and switched lock/file opens to `open_lock_file`/`open_regular_read` + `FileUnlockGuard` (#1058, !744).
+- **Added `CodeGraphPool` generation guard & hardened readiness/`read_cap`/atomic opens:** Prevented `evict`/`clear` races from re-inserting stale handles, and switched bare opens across `readiness/{git,ctx,graph}.rs`, `read_cap.rs`, and `atomic.rs` to `open_regular_read` with bounded reads and `no_links` (#1060, !744).
+- **Enabled `cipher_memory_security` & verified `temp_store == 2` on keyed opens:** Enabled and checked `PRAGMA cipher_memory_security = ON` and `PRAGMA temp_store = MEMORY` (via `PRAGMA compile_options`) before `c.key(...)` in `keyed_connection` and reused helpers in `copy_encrypted` (#1061, !744).
+
+### Fixed
+
+- **Normalized Windows extended paths for Tantivy & reported excluded index entries:** Added `\\?\` / `\\?\UNC\` normalization across Tantivy staging/build/meta/open paths while keeping `dir_of` unprefixed, emitted count-only `excluded_entries` (never pushing to `problems.skipped`) with a diagnostic `warning` only when `indexed + unchanged == 0 && excluded_entries > 0`, and preserved both in `src/find/corpora.rs` (#1051, !744).
+- **Skipped MSVC CRT static destructors on exit & capped `remember` stdin explicitly:** Added `exit_skipping_crt_destructors()` flushing stdout/stderr and calling `std::process::exit(0)` on MSVC so CRT destructors do not race statically linked ONNX Runtime workers, replaced silent `Read::take` with explicit 512 KiB `read_capped` error reporting, documented `1..=50` `MAX_BATCH`, and added `maxItems: 50` to `footnote_remember`'s MCP schema (#1052, !744).
+- **Hook `quick_git_timeout` test floor, saturating token sums, and read-only failure DB:** Routed `branch_changed_anchors` timeouts through `pub(super) quick_git_timeout` (`5_000 ms` `cfg!(test)` floor, unchanged release budgets), switched transcript token sums to `.saturating_add(...)` with `LazyLock` `MODEL_NEEDLE`, and opened `memory.db` read-only in `handle_post_tool_failure` unless recording a surfaced fix (#1009, !744).
+- **Released Unix `flock` locks via `FileUnlockGuard` in daemon:** Eliminated child-fd lock inheritance flakes in `is_running_probes_lock_without_opening_daemon_session` (`0/200` failures in WSL parallel soak) (#1025, !744).
+- **Fixed oversized MCP reply envelope, bounded project reads & respawned dead embed workers:** Checked `message["result"]["content"].is_array()` before returning `tool_envelope` (returning `-32000` otherwise), hardened `recorded_project_roots` and `db_change_counter`, and respawned panicked/finished `AsyncEmbedDrainer` workers (#1032, !744).
 
 ### Changed
 
-- **Mandatory `ffmpeg` motion inspection in `review-ui-quality`:** Added `ffmpeg`/`ffprobe` prerequisite, `tools/motion_sheet.py` contact-sheet command, Gate G7 multi-frame motion inspection rule (never animated WebP/GIF frame 0 alone), and `live` vs `simulated` provenance guidance in `skills/review-ui-quality/SKILL.md` and `skills/review-ui-quality/references/capture.md`.
+- **Mandatory `ffmpeg` motion inspection in `review-ui-quality`:** Added `ffmpeg`/`ffprobe` prerequisite, `tools/motion_sheet.py` contact-sheet command, Gate G7 multi-frame motion inspection rule (never animated WebP/GIF frame 0 alone), and `live` vs `simulated` provenance guidance in `skills/review-ui-quality/SKILL.md` and `skills/review-ui-quality/references/capture.md` (`a48d4abe`).
 
 ## 0.39.0 - 2026-12-25
 
