@@ -17,6 +17,8 @@ mod impact_memory;
 #[cfg(feature = "code")]
 mod index_offer;
 
+mod prose_lint;
+
 mod tool;
 
 /// For tests that run git under the hook's deadline: long enough to hold while other builds load the machine (#342).

@@ -1,4 +1,3 @@
-#[cfg(feature = "code")]
 use super::pre_tool::is_edit_tool;
 #[cfg(feature = "library")]
 use super::untrusted::untrusted_source_in_event;
@@ -803,6 +802,9 @@ pub(super) fn handle_post_tool_failure(
         return Ok(None);
     }
     let tool = hook_tool_name(event);
+    if is_edit_tool(tool) {
+        return super::prose_lint::handle_post_tool_edit(s, e, event);
+    }
     if !is_shell_tool(tool) {
         return Ok(None);
     }

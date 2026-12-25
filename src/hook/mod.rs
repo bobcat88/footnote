@@ -8,6 +8,7 @@ mod impact_memory;
 pub(crate) mod index_offer;
 mod post_tool;
 mod pre_tool;
+mod prose_lint;
 mod shell;
 mod untrusted;
 mod workspace;
@@ -263,6 +264,10 @@ struct Settings {
     lean_rules: bool,
     /// Reply prose level when `lean_rules` is on: `"off"`, `"lite"`, `"full"`, or `"ultra"` (#45 / #239).
     lean_prose: String,
+    /// Opt-in ambient `footnote prose-lint` check after Markdown doc edits (#986); off by default.
+    prose_lint: bool,
+    /// Optional `--against` check (pre-edit snapshot or git HEAD) when `prose_lint` is on (#986); off by default.
+    prose_lint_against: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -297,6 +302,8 @@ impl Default for Settings {
             subagent_context: "full".into(),
             lean_rules: false,
             lean_prose: "lite".into(),
+            prose_lint: false,
+            prose_lint_against: false,
         }
     }
 }
