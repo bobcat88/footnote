@@ -2194,7 +2194,7 @@ fn crawl_refuses_to_start_when_robots_is_unreachable() {
 }
 
 #[test]
-fn fetch_new_fetches_nothing_when_robots_is_unreachable() {
+fn discovery_fetches_nothing_when_robots_is_unreachable() {
     let down = raw(
         "503 Service Unavailable",
         "Retry-After: 1\r\n",
@@ -2203,9 +2203,15 @@ fn fetch_new_fetches_nothing_when_robots_is_unreachable() {
     );
     let (port, _, pages) = robots_site(vec![down]);
     let scope = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
-    let seeds: VecDeque<Url> = [scope.join("a").unwrap()].into();
-    let (found, _) = Client::default().fetch_new(&scope, &HashSet::new(), seeds, 3, false, true);
+    let seeds = vec![scope.join("a").unwrap()];
+    let client = Client::default();
+    let (found, _) = client.find_new(scope.as_str(), &HashSet::new(), seeds, 3);
     assert_eq!(found.len(), 0);
+    assert!(
+        client
+            .fetch_on_miss(scope.as_str(), "a", &HashSet::new(), 3)
+            .is_empty()
+    );
     assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -3121,4 +3127,73 @@ fn fetch_new_runs_side_by_side_only_without_a_crawl_delay() {
             assert!((2..=4).contains(&peak), "{peak}");
         }
     }
+}
+
+#[test]
+fn find_new_and_fetch_on_miss_request_robots_txt_once_and_apply_it() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen);
+    thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let path = String::from_utf8_lossy(&buf[..n])
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            seen_srv.lock().unwrap().push(path.clone());
+            let reply = match path.as_str() {
+                "/robots.txt" => raw(
+                    "200 OK",
+                    "",
+                    "text/plain",
+                    "User-agent: *\nDisallow: /docs/private\n",
+                ),
+                "/sitemap.xml" => raw(
+                    "200 OK",
+                    "",
+                    "application/xml",
+                    &format!(
+                        "<urlset><url><loc>http://127.0.0.1:{port}/docs/private-guide</loc></url>\
+                         <url><loc>http://127.0.0.1:{port}/docs/guide</loc></url></urlset>"
+                    ),
+                ),
+                "/docs/guide" => raw(
+                    "200 OK",
+                    "",
+                    "text/html",
+                    &format!(
+                        "<html><body><main><h1>Guide</h1><p>{}</p></main></body></html>",
+                        "Guide text that exceeds the fifty character minimum. ".repeat(3)
+                    ),
+                ),
+                _ => raw("404 Not Found", "", "text/plain", ""),
+            };
+            let _ = c.write_all(reply.as_bytes());
+        }
+    });
+
+    let client = Client::default();
+    let scope = format!("http://127.0.0.1:{port}/docs/");
+    let check = |found: Vec<client::Found>, call: &str| {
+        let paths: Vec<&str> = found.iter().map(|f| f.url.path()).collect();
+        assert_eq!(paths, ["/docs/guide"], "{call}");
+        let requests = std::mem::take(&mut *seen.lock().unwrap());
+        let robots = requests.iter().filter(|p| *p == "/robots.txt").count();
+        assert_eq!(robots, 1, "{call}: {requests:?}");
+        assert!(
+            !requests.iter().any(|p| p.starts_with("/docs/private")),
+            "{call}: {requests:?}"
+        );
+    };
+    let (found, _) = client.find_new(&scope, &HashSet::new(), Vec::new(), 3);
+    check(found, "find_new");
+    let found = client.fetch_on_miss(&scope, "guide", &HashSet::new(), 3);
+    check(found, "fetch_on_miss");
 }
