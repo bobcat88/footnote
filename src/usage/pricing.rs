@@ -196,6 +196,7 @@ pub(super) mod http_fallback {
                 TlsConfig::builder()
                     .provider(TlsProvider::Rustls)
                     .root_certs(RootCerts::PlatformVerifier)
+                    .unversioned_rustls_crypto_provider(crate::models::ring_provider())
                     .build(),
             )
             .timeout_global(Some(timeout))
@@ -625,6 +626,23 @@ pub(super) fn request(model: &str, mut t: Tokens) -> Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The provider is set by hand (`ureq/rustls-no-provider`); without it ureq panics on the first HTTPS connection.
+    #[cfg(not(feature = "library"))]
+    #[test]
+    fn prices_fallback_client_starts_a_tls_handshake() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut first = [0u8; 1];
+            listener.accept().unwrap().0.read_exact(&mut first).unwrap();
+            first[0]
+        });
+        let agent = http_fallback::pinned_agent_with_loopback(PRICES_TIMEOUT, "footnote", true);
+        assert!(agent.get(&url).call().is_err());
+        assert_eq!(server.join().unwrap(), 0x16, "a TLS handshake record");
+    }
 
     #[test]
     fn parse_litellm_models_rejects_scaled_overflow_prices() {

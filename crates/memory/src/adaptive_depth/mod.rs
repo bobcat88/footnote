@@ -14,6 +14,7 @@
 //! ranks once and slices both depths from that pass (#973). The recorded requested depth, row
 //! count and recall call count stay logical: they count what the policy asked for.
 
+use crate::{is_en_stopword, round4};
 use anyhow::{Result, bail};
 use rusqlite::Connection;
 use rustc_hash::FxHashSet;
@@ -328,48 +329,6 @@ pub struct DepthPolicyResult {
     pub recall_mode: String,
 }
 
-fn round4(x: f64) -> f64 {
-    (x * 10_000.0).round() / 10_000.0
-}
-
-fn is_stopword(w: &str) -> bool {
-    matches!(
-        w,
-        "a" | "an"
-            | "and"
-            | "are"
-            | "as"
-            | "at"
-            | "be"
-            | "by"
-            | "can"
-            | "do"
-            | "does"
-            | "for"
-            | "from"
-            | "how"
-            | "in"
-            | "is"
-            | "it"
-            | "of"
-            | "on"
-            | "or"
-            | "that"
-            | "the"
-            | "this"
-            | "to"
-            | "was"
-            | "were"
-            | "what"
-            | "when"
-            | "where"
-            | "which"
-            | "who"
-            | "why"
-            | "with"
-    )
-}
-
 /// Append `s` to `buf`, lowercased exactly as [`str::to_lowercase`] does.
 fn push_lowercase(buf: &mut String, s: &str) {
     if s.is_ascii() {
@@ -403,7 +362,7 @@ fn content_tokens(lowered: &str) -> Vec<&str> {
     let mut seen = FxHashSet::default();
     lowered
         .split(' ')
-        .filter(|tok| tok.len() >= 2 && !is_stopword(tok) && seen.insert(*tok))
+        .filter(|tok| tok.len() >= 2 && !is_en_stopword(tok) && seen.insert(*tok))
         .collect()
 }
 

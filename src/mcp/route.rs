@@ -43,7 +43,7 @@ pub(super) fn route_tool_in(
         task.len()
     );
 
-    let cls = footnote_fellowship::classify(task);
+    let cls = footnote_core::routing::classify(task);
     let tier = match optional_text(args, "tier", 32)?.as_deref() {
         Some("mechanical") => Tier::Mechanical,
         Some("executor") => Tier::Executor,

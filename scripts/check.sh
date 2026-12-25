@@ -57,11 +57,12 @@ GATE_SKIPPED=0
 if [[ -n $PYL ]]; then
   "$PYL" scripts/check_network_boundary.py
   "$PYL" scripts/check_crate_layering.py
+  "$PYL" scripts/check_dep_duplicates.py
   "$PYL" scripts/lint_rust_rules.py
   "$PYL" scripts/lint_python_rules.py
 else
   GATE_SKIPPED=1
-  printf '%s\n' 'python not found: skipped the agent lint rules (network boundary, crate layering, Rust and Python rules)' >&2
+  printf '%s\n' 'python not found: skipped the agent lint rules (network boundary, crate layering, duplicate versions, Rust and Python rules)' >&2
 fi
 
 MODE="full"

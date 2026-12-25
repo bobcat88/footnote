@@ -345,6 +345,15 @@ pub fn list(state: &Path) -> Result<Value> {
     )
 }
 
+/// The rustls crypto provider of the engine's own HTTPS clients: ring, the only one compiled in (`footnote-library` sets its own).
+#[expect(
+    deprecated,
+    reason = "rustls wants post-quantum key exchange, which needs aws-lc-rs; ring is our only provider"
+)]
+pub(crate) fn ring_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn agent_config_with(https_only: bool) -> ureq::config::Config {
     use std::time::Duration;
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -353,6 +362,7 @@ fn agent_config_with(https_only: bool) -> ureq::config::Config {
             TlsConfig::builder()
                 .provider(TlsProvider::Rustls)
                 .root_certs(RootCerts::PlatformVerifier) // OS roots via rustls-platform-verifier, so company TLS proxies work (as in crawl.rs)
+                .unversioned_rustls_crypto_provider(ring_provider())
                 .build(),
         )
         .https_only(https_only)
@@ -1636,6 +1646,11 @@ mod tests {
             cfg.tls_config().root_certs(),
             ureq::tls::RootCerts::PlatformVerifier
         ));
+        assert!(
+            cfg.tls_config()
+                .unversioned_rustls_crypto_provider()
+                .is_some()
+        );
         assert!(cfg.https_only());
         assert_eq!(cfg.max_redirects(), 5);
         assert_eq!(cfg.timeouts().connect, Some(Duration::from_secs(15)));
@@ -1648,6 +1663,22 @@ mod tests {
             .call()
             .unwrap_err();
         assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err:?}");
+    }
+
+    /// The provider is set by hand (`ureq/rustls-no-provider`); without it ureq panics on the first HTTPS connection.
+    #[test]
+    fn model_http_client_starts_a_tls_handshake() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut first = [0u8; 1];
+            listener.accept().unwrap().0.read_exact(&mut first).unwrap();
+            first[0]
+        });
+        let agent = super::agent();
+        assert!(agent.get(&url).call().is_err());
+        assert_eq!(server.join().unwrap(), 0x16, "a TLS handshake record");
     }
 
     #[test]
