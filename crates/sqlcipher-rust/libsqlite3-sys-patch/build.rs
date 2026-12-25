@@ -28,7 +28,7 @@ fn main() {
         feature = "bundled-sqlcipher"
     )))]
     compile_error!(
-        "Footnote's libsqlite3-sys workspace patch only supports bundled SQLite 3.54.1 and bundled-sqlcipher-custom"
+        "Footnote's libsqlite3-sys workspace patch only supports bundled SQLite 3.55.0 and bundled-sqlcipher-custom"
     );
 
     #[cfg(all(

@@ -323,7 +323,7 @@ pub(super) fn apply_retirements<'a>(
                     if matches!(
                         e.downcast_ref::<rusqlite::Error>(),
                         Some(rusqlite::Error::SqliteFailure(code, Some(message)))
-                            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+                            if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
                                 && message == INELIGIBLE
                     ) => {}
                 Err(e) => return Err(e),
