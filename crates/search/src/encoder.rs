@@ -404,7 +404,9 @@ fn resolve_ort_dylib_with_override_policy(
         return Ok(path);
     }
 
-    let lib_path = state.join("plugins").join(ORT_PLUGIN_ID).join(ORT_ASSET);
+    let lib_path = footnote_core::state::plugins_dir(state)
+        .join(ORT_PLUGIN_ID)
+        .join(ORT_ASSET);
     verify_ort_plugin_at(state, &lib_path, policy_file).with_context(|| {
         format!(
             "ONNX Runtime plugin is not installed or failed verification; run `footnote plugins install {ORT_PLUGIN_ID} --yes`"
@@ -1407,5 +1409,105 @@ mod tests {
             why.contains("model artifact hash mismatch: model.gguf"),
             "expected hash mismatch, got: {why}"
         );
+    }
+
+    #[test]
+    fn resolve_ort_dylib_honors_plugins_override_and_refuses_links_and_tampering() {
+        const CHILD: &str = "FOOTNOTE_ORT_OVERRIDE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let tmp = tempfile::tempdir().unwrap();
+            let empty_state = tmp.path().join("empty-state");
+            std::fs::create_dir_all(&empty_state).unwrap();
+            let missing_policy = Some(tmp.path().join("no-policy.json"));
+            match mode.as_str() {
+                "valid" => {
+                    let got = resolve_ort_dylib_with_override_policy(
+                        &empty_state,
+                        missing_policy,
+                        None,
+                        false,
+                    )
+                    .expect("verified ORT plugin in FOOTNOTE_PLUGINS_DIR must resolve");
+                    assert_eq!(
+                        got,
+                        footnote_core::state::plugins_dir(&empty_state)
+                            .join(ORT_PLUGIN_ID)
+                            .join(ORT_ASSET)
+                    );
+                }
+                "refused" => {
+                    assert!(
+                        resolve_ort_dylib_with_override_policy(
+                            &empty_state,
+                            missing_policy,
+                            None,
+                            false
+                        )
+                        .is_err()
+                    );
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path().join("shared-plugins");
+        let ort_dir = plugins.join(ORT_PLUGIN_ID);
+        std::fs::create_dir_all(&ort_dir).unwrap();
+        let lib = ort_dir.join(ORT_ASSET);
+        let payload = b"fake-ort-dylib";
+        std::fs::write(&lib, payload).unwrap();
+        let receipt = serde_json::json!({
+            "id": ORT_PLUGIN_ID,
+            "version": env!("CARGO_PKG_VERSION"),
+            "abi_version": ORT_ABI_VERSION,
+            "platform": footnote_core::plugin_verify::current_platform(),
+            "sha256": footnote_core::hash(payload),
+        });
+        std::fs::write(ort_dir.join("installed.json"), receipt.to_string()).unwrap();
+
+        let run_child = |mode: &str, dir: &Path| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "encoder::tests::resolve_ort_dylib_honors_plugins_override_and_refuses_links_and_tampering",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("FOOTNOTE_PLUGINS_DIR", dir)
+                .env_remove("FOOTNOTE_RUNTIME_DIR")
+                .env_remove("FOOTNOTE_MODELS_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_child("valid", &plugins);
+
+        let link_plugins = tmp.path().join("link-plugins");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_plugins)
+                .arg(&plugins)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&plugins, &link_plugins).unwrap();
+        }
+        run_child("refused", &link_plugins);
+
+        std::fs::write(&lib, b"tampered-ort-dylib").unwrap();
+        run_child("refused", &plugins);
     }
 }

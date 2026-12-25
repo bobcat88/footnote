@@ -50,10 +50,12 @@ BASE_SEED_MEMORIES = (
 
 
 def build_bench_env(state_dir, base_env=None, embed_device=None):
-    """Strip inherited FOOTNOTE_* vars and pin FOOTNOTE_EMBED_DEVICE=cpu unless explicitly overridden."""
+    """Strip inherited FOOTNOTE_* vars (including runtime/plugins/models overrides) and pin FOOTNOTE_EMBED_DEVICE=cpu unless explicitly overridden."""
     src = os.environ if base_env is None else base_env
     inherited_device = src.get("FOOTNOTE_EMBED_DEVICE")
-    env = {k: v for k, v in src.items() if not k.startswith("FOOTNOTE_")}
+    env = {k: v for k, v in src.items() if not k.upper().startswith("FOOTNOTE_")}
+    for key in ("FOOTNOTE_RUNTIME_DIR", "FOOTNOTE_PLUGINS_DIR", "FOOTNOTE_MODELS_DIR"):
+        env.pop(key, None)
     env["FOOTNOTE_STATE_DIR"] = str(state_dir)
     env["FOOTNOTE_NO_LIVE_FETCH"] = "1"
     env["FOOTNOTE_EMBED_DEVICE"] = embed_device or inherited_device or "cpu"

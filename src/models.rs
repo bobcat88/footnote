@@ -269,7 +269,25 @@ fn recipe(name: &str) -> Result<&'static Recipe> {
 }
 
 pub fn models_dir(state: &Path) -> PathBuf {
-    state.join("models")
+    footnote_core::state::models_dir(state)
+}
+
+fn ensure_models_writable() -> Result<()> {
+    ensure_models_writable_with(|k| std::env::var_os(k))
+}
+
+fn ensure_models_writable_with<F>(get_env: F) -> Result<()>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    if footnote_core::state::models_override_with(get_env).is_some() {
+        bail!(
+            "model changes are disabled while {} is set (read-only override); unset {} to install, import, or remove models",
+            footnote_core::state::ENV_MODELS_DIR,
+            footnote_core::state::ENV_MODELS_DIR,
+        );
+    }
+    Ok(())
 }
 
 /// Models the memory hook uses (memory.json `models`), as written there.
@@ -289,12 +307,21 @@ fn same_model(path: &str, dir: &Path) -> bool {
 }
 
 pub fn list(state: &Path) -> Result<Value> {
+    let models_root = models_dir(state);
+    if footnote_core::state::models_override().is_some() {
+        footnote_core::no_links(&models_root)
+            .with_context(|| format!("{} failed symlink check", models_root.display()))?;
+    }
     let used = in_use(state)?;
     let rows: Vec<Value> = RECIPES
         .iter()
         .map(|r| {
-            let dir = models_dir(state).join(r.name);
-            let installed = dir.join("manifest.json").exists();
+            let dir = models_root.join(r.name);
+            let manifest = dir.join("manifest.json");
+            let installed = footnote_core::no_links_leaf_meta(&manifest)
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|m| m.is_file());
             let bytes: u64 = ["model.onnx", "tokenizer.json", "model.gguf"]
                 .iter()
                 .filter_map(|f| fs::metadata(dir.join(f)).ok())
@@ -308,7 +335,7 @@ pub fn list(state: &Path) -> Result<Value> {
         .collect();
     // Models imported from a GGUF file (#556): any other folder of the models folder with a manifest.
     let mut rows = rows;
-    for dir in fs::read_dir(models_dir(state))
+    for dir in fs::read_dir(&models_root)
         .into_iter()
         .flatten()
         .flatten()
@@ -318,7 +345,12 @@ pub fn list(state: &Path) -> Result<Value> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if !dir.join("manifest.json").exists() || recipe(&name).is_ok() {
+        let manifest = dir.join("manifest.json");
+        let valid_manifest = footnote_core::no_links_leaf_meta(&manifest)
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|m| m.is_file());
+        if !valid_manifest || recipe(&name).is_ok() {
             continue;
         }
         let bytes = fs::metadata(dir.join("model.gguf")).map_or(0, |m| m.len());
@@ -340,7 +372,7 @@ pub fn list(state: &Path) -> Result<Value> {
         })
         .collect();
     Ok(
-        json!({"models": rows, "memory_uses_from_elsewhere": elsewhere, "folder": models_dir(state), "llama": cfg!(feature = "llama"),
+        json!({"models": rows, "memory_uses_from_elsewhere": elsewhere, "folder": models_root, "llama": cfg!(feature = "llama"),
             "gguf_runtime": gguf_runtime_json(state)}),
     )
 }
@@ -747,6 +779,7 @@ fn gguf_runtime_offer(state: &Path, name: &str, yes: bool) -> Result<Option<Valu
 }
 
 pub fn install(state: &Path, names: &[String], yes: bool) -> Result<Value> {
+    ensure_models_writable()?;
     // A GGUF model needs the GGUF runtime: ask once, before anything is downloaded.
     for name in names {
         let r = recipe(name)?;
@@ -795,6 +828,9 @@ pub fn install(state: &Path, names: &[String], yes: bool) -> Result<Value> {
 
 /// Hundreds of MB that must never reach a repository, even if the state folder ends up inside a synced git folder.
 fn ignore_models(state: &Path) -> Result<()> {
+    if footnote_core::state::models_override().is_some() {
+        return Ok(());
+    }
     let models = models_dir(state);
     footnote_core::no_links(&models)?;
     let ignore = models.join(".gitignore");
@@ -875,7 +911,9 @@ pub fn use_models(state: &Path, names: &[String]) -> Result<Value> {
             "unknown model `{name}`; `footnote models list` shows them"
         );
         let dir = models_dir(state).join(name);
-        if !dir.join("manifest.json").exists() {
+        let manifest = dir.join("manifest.json");
+        footnote_core::no_links(&manifest)?;
+        if !manifest.exists() {
             bail!("`{name}` is not installed; run `footnote models install {name}` first");
         }
         // #515: configuring a model this build cannot load leaves recall on keywords and new memories without vectors.
@@ -984,6 +1022,7 @@ fn family(names: &[&str]) -> Option<&'static Family> {
 /// Copy a GGUF embedding model into the models folder with a manifest, so `models use` can pick it (#556). The original file
 /// stays where it is. Refused, with the reason, by a build without llama.cpp and for a file that is not an embedding model.
 pub fn import(state: &Path, file: &Path) -> Result<Value> {
+    ensure_models_writable()?;
     ensure!(
         cfg!(feature = "llama"),
         "this build of Footnote has no llama.cpp, so it cannot run a GGUF model; install a release build (or build with `--features llama`) first"
@@ -1013,6 +1052,7 @@ fn import_checked(
     file: &Path,
     load: &dyn Fn(&Path) -> Result<Option<usize>>,
 ) -> Result<Value> {
+    ensure_models_writable()?;
     ensure!(
         file.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf")),
@@ -1126,6 +1166,7 @@ fn imported_facts(dir: &Path) -> Value {
 }
 
 pub fn remove(state: &Path, name: &str) -> Result<Value> {
+    ensure_models_writable()?;
     ensure!(
         recipe(name).is_ok() || valid_name(name),
         "unknown model `{name}`; `footnote models list` shows them"
@@ -2224,5 +2265,134 @@ mod tests {
                 .any(|v| v == "jina-v5-nano"),
             "{rec_fr}"
         );
+    }
+
+    #[test]
+    fn models_dir_override_supports_list_and_use_refuses_mutations_and_links() {
+        const CHILD: &str = "FOOTNOTE_MODELS_OVERRIDE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let tmp = tempfile::tempdir().unwrap();
+            let empty_state = tmp.path().join("empty-state");
+            std::fs::create_dir_all(&empty_state).unwrap();
+            let override_dir =
+                std::path::PathBuf::from(std::env::var_os("FOOTNOTE_MODELS_DIR").unwrap());
+
+            match mode.as_str() {
+                "valid" => {
+                    assert_eq!(super::models_dir(&empty_state), override_dir);
+
+                    // `list` discovers models from FOOTNOTE_MODELS_DIR.
+                    let listed = super::list(&empty_state).unwrap();
+                    assert_eq!(
+                        listed["folder"].as_str().map(Path::new),
+                        Some(override_dir.as_path())
+                    );
+                    assert!(
+                        listed["models"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|m| m["name"] == "gte-small" && m["installed"] == true),
+                        "{listed}"
+                    );
+
+                    // `use_models` stays allowed (writes memory.json in state, nothing in override dir).
+                    let used = super::use_models(&empty_state, &["gte-small".into()]).unwrap();
+                    assert_eq!(used["memory_models"].as_array().unwrap().len(), 1, "{used}");
+                    assert!(empty_state.join("memory.json").is_file());
+
+                    // `ignore_models` never writes `.gitignore` into the override directory.
+                    super::ignore_models(&empty_state).unwrap();
+                    assert!(!override_dir.join(".gitignore").exists());
+
+                    // `install`, `import_checked`, and `remove` fail closed.
+                    let install_err = super::install(&empty_state, &["gte-small".into()], true)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(install_err.contains("FOOTNOTE_MODELS_DIR"), "{install_err}");
+
+                    let dummy_gguf = tmp.path().join("demo.gguf");
+                    std::fs::write(&dummy_gguf, b"not-used").unwrap();
+                    let import_err =
+                        super::import_checked(&empty_state, &dummy_gguf, &|_| Ok(None))
+                            .unwrap_err()
+                            .to_string();
+                    assert!(import_err.contains("FOOTNOTE_MODELS_DIR"), "{import_err}");
+
+                    let remove_err = super::remove(&empty_state, "gte-small")
+                        .unwrap_err()
+                        .to_string();
+                    assert!(remove_err.contains("FOOTNOTE_MODELS_DIR"), "{remove_err}");
+                    assert!(
+                        override_dir
+                            .join("gte-small")
+                            .join("manifest.json")
+                            .is_file()
+                    );
+                }
+                "linked" => {
+                    let list_err = super::list(&empty_state).unwrap_err().to_string();
+                    assert!(
+                        list_err.contains("symlink") || list_err.contains("reparse"),
+                        "expected link refusal from list, got: {list_err}"
+                    );
+                    let use_err = super::use_models(&empty_state, &["gte-small".into()])
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        use_err.contains("symlink") || use_err.contains("reparse"),
+                        "expected link refusal from use_models, got: {use_err}"
+                    );
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let models = tmp.path().join("shared-models");
+        let gte = models.join("gte-small");
+        std::fs::create_dir_all(&gte).unwrap();
+        std::fs::write(gte.join("manifest.json"), "{}").unwrap();
+
+        let run_child = |mode: &str, dir: &Path| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "models::tests::models_dir_override_supports_list_and_use_refuses_mutations_and_links",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("FOOTNOTE_MODELS_DIR", dir)
+                .env_remove("FOOTNOTE_RUNTIME_DIR")
+                .env_remove("FOOTNOTE_PLUGINS_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_child("valid", &models);
+
+        let link_models = tmp.path().join("link-models");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_models)
+                .arg(&models)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&models, &link_models).unwrap();
+        }
+        run_child("linked", &link_models);
     }
 }

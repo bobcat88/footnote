@@ -569,14 +569,25 @@ pub(super) fn filter_git_output(
             let mut last_graph_end = 0;
             let mut i = 0;
             while i < bytes.len() {
-                match bytes[i] {
-                    b'*' | b'|' | b'/' | b'\\' | b'_' => {
-                        i += 1;
-                        last_graph_end = i;
-                    }
-                    b' ' => i += 1,
-                    _ => break,
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
                 }
+                let start = i;
+                while i < bytes.len() && bytes[i] != b' ' {
+                    i += 1;
+                }
+                if start == i {
+                    break;
+                }
+                let tok = &bytes[start..i];
+                let is_graph_tok = tok
+                    .iter()
+                    .all(|&b| matches!(b, b'*' | b'|' | b'/' | b'\\' | b'_'))
+                    && tok.iter().any(|&b| matches!(b, b'*' | b'|' | b'/' | b'\\'));
+                if !is_graph_tok {
+                    break;
+                }
+                last_graph_end = i;
             }
             if last_graph_end == 0 {
                 return s;
@@ -706,10 +717,13 @@ pub(super) fn filter_git_output(
                 && let Some((left, _)) = logical.split_once(" | ")
             {
                 let cleaned = left.trim();
-                let cleaned = cleaned.strip_prefix(".../").unwrap_or(cleaned);
-                if expand_git_rename(cleaned)
-                    .iter()
-                    .any(|p| is_git_path_ignored(ignore, canon_root, p, false))
+                let unquoted = unquote_git_path(cleaned);
+                let is_truncated = |p: &str| p.starts_with("...") || p.contains("/.../");
+                if is_truncated(cleaned)
+                    || is_truncated(&unquoted)
+                    || expand_git_rename(cleaned).iter().any(|p| {
+                        is_truncated(p) || is_git_path_ignored(ignore, canon_root, p, false)
+                    })
                 {
                     dropped_stat = true;
                     continue;
@@ -1102,10 +1116,26 @@ pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<Stri
             bail!("git:{sub} refused in repository with custom git filter.* driver");
         }
     }
-    let mut git_args = vec!["--no-pager", sub];
+    let mut git_args = vec!["--no-pager"];
+    if matches!(sub, "diff" | "show" | "log") {
+        git_args.extend([
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+        ]);
+    }
+    git_args.push(sub);
     if matches!(sub, "diff" | "show" | "log") {
         git_args.push("--no-ext-diff");
         git_args.push("--no-textconv");
+        git_args.push("--src-prefix=a/");
+        git_args.push("--dst-prefix=b/");
+        if before_separator(&tokens[1..]).contains(&"--stat") {
+            git_args.push("--stat-width=8192");
+            git_args.push("--stat-name-width=8100");
+            git_args.push("--stat-graph-width=40");
+        }
     }
     if matches!(sub, "show" | "log") && prints_patch(sub, &tokens[1..]) {
         // Overrides a custom `format.pretty` from git config; a preset in the query still wins.

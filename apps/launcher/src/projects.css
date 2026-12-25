@@ -1,0 +1,37 @@
+/* Projects screen and ProjectCard. */
+
+.proj-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.proj { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; min-width: 0;
+  transition: border-color 200ms var(--ease-out), box-shadow 220ms var(--ease-out); }
+.proj:hover { box-shadow: var(--obj-shadow-hover); }
+.proj-head { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.proj-name { font: 600 var(--t-brand) / 1.3 var(--f-title); color: var(--text); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0; }
+.proj-when { margin-left: auto; color: var(--dim); font-size: var(--t-xs); white-space: nowrap; }
+.proj .path-pill { align-self: flex-start; margin-left: -2px; }
+.proj.gone { opacity: 0.72; }
+.stats-end { margin-left: auto; }
+.stat.ignore { opacity: 0.6; transition: opacity var(--fast) var(--ease), color var(--fast) var(--ease), border-color var(--fast) var(--ease); }
+.proj:hover .stat.ignore, .stat.ignore:focus-visible { opacity: 1; }
+button.stat.ignore:hover:not(:disabled) { color: var(--warn); border-color: var(--warn); }
+button.stat.ignore:hover:not(:disabled) .stat-ic { color: var(--warn); }
+.ignored { display: grid; gap: 8px; }
+.ignored .help-link { justify-self: start; }
+.ignored-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.ignored-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 2px 2px 10px; font-size: var(--t-s); color: var(--mute); }
+
+/* Projects hero: Index, then Add project (same size, the accent filled). */
+.hero-actions { display: grid; gap: 8px; align-self: center; }
+.hero-actions .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 32px; }
+.btn.add-project {
+  color: var(--acc-ink);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--acc), var(--white) 16%) 0%, var(--acc) 55%, color-mix(in srgb, var(--acc), var(--black) 10%) 100%);
+  border-color: color-mix(in srgb, var(--acc), var(--black) 22%);
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px 0 var(--glow-white-45),
+    inset 0 -2px 3px var(--scrim-16),
+    0 1px 2px var(--scrim-32),
+    0 10px 26px -10px color-mix(in srgb, var(--acc) 70%, transparent);
+}
+.btn.add-project:hover { color: var(--acc-ink); filter: brightness(1.08); }

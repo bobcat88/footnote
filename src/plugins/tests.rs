@@ -2755,3 +2755,212 @@ fn refresh_after_update_skips_worker_restart_when_policy_forbids() {
         "{out}"
     );
 }
+
+#[test]
+fn ensure_plugins_writable_refuses_valid_overrides_and_allows_unset_or_invalid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("shared");
+    assert!(ensure_plugins_writable_with(|_| None).is_ok());
+    assert!(
+        ensure_plugins_writable_with(|k| match k {
+            "FOOTNOTE_PLUGINS_DIR" | "FOOTNOTE_RUNTIME_DIR" => Some(std::ffi::OsString::new()),
+            _ => None,
+        })
+        .is_ok()
+    );
+    assert!(
+        ensure_plugins_writable_with(|k| match k {
+            "FOOTNOTE_PLUGINS_DIR" => Some(std::ffi::OsString::from("relative/plugins")),
+            _ => None,
+        })
+        .is_ok()
+    );
+
+    let err_plugins = ensure_plugins_writable_with(|k| match k {
+        "FOOTNOTE_PLUGINS_DIR" => Some(dir.as_os_str().to_os_string()),
+        _ => None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_plugins.contains("FOOTNOTE_PLUGINS_DIR"),
+        "{err_plugins}"
+    );
+
+    let err_runtime = ensure_plugins_writable_with(|k| match k {
+        "FOOTNOTE_RUNTIME_DIR" => Some(dir.as_os_str().to_os_string()),
+        _ => None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_runtime.contains("FOOTNOTE_RUNTIME_DIR"),
+        "{err_runtime}"
+    );
+}
+
+#[test]
+fn plugins_read_only_override_allows_verify_without_writes_and_refuses_mutations() {
+    const CHILD: &str = "FOOTNOTE_PLUGINS_RO_OVERRIDE_CHILD";
+    if let Ok(expected_var) = std::env::var(CHILD) {
+        let f = Fixture::new();
+        let state = f.state();
+        std::fs::create_dir_all(&state).unwrap();
+        let spec = test_spec("0.17.0");
+        let newer = test_spec("0.18.0");
+
+        // Read-only listing and verification succeed from the override directory without modifying receipt.
+        let before = std::fs::read(receipt_path(&state, spec.id)).unwrap();
+        let listed = list_with(&state, std::slice::from_ref(&spec), Some(f.policy()));
+        assert_eq!(listed["plugins"][0]["installed"], true, "{listed}");
+        assert_eq!(listed["plugins"][0]["verified"], true, "{listed}");
+        let verified = verify_spec(&state, &spec, Some(f.policy())).unwrap();
+        assert_eq!(verified.verified_at, 42);
+        let after = std::fs::read(receipt_path(&state, spec.id)).unwrap();
+        assert_eq!(
+            before, after,
+            "verify_spec must not rewrite verified_at in a read-only override directory"
+        );
+
+        // Mutating operations fail closed and mention the active env var.
+        let lock_err = change_lock(&state, &spec).err().unwrap().to_string();
+        assert!(lock_err.contains(&expected_var), "{lock_err}");
+
+        let install_err = install_with(
+            &state,
+            &spec,
+            true,
+            None,
+            None,
+            "https://example.invalid/release",
+            &f.ctx(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(install_err.contains(&expected_var), "{install_err}");
+
+        let remove_err = remove_spec(&state, &spec).unwrap_err().to_string();
+        assert!(remove_err.contains(&expected_var), "{remove_err}");
+
+        let restarts = std::cell::Cell::new(0);
+        let installs = std::cell::Cell::new(0);
+        let backfills = std::cell::Cell::new(0);
+        let refresh = refresh_after_update_with(
+            &state,
+            std::slice::from_ref(&newer),
+            Some(f.policy()),
+            |_| true,
+            |_| {
+                restarts.set(restarts.get() + 1);
+                Ok(json!({"stopped": 1}))
+            },
+            |_| {
+                installs.set(installs.get() + 1);
+                Ok(json!({"ok": true}))
+            },
+            |_| {
+                backfills.set(backfills.get() + 1);
+                true
+            },
+        );
+        assert_eq!(
+            restarts.get(),
+            0,
+            "must not restart workers on read-only override"
+        );
+        assert_eq!(
+            installs.get(),
+            0,
+            "must not run installer on read-only override"
+        );
+        assert_eq!(
+            backfills.get(),
+            0,
+            "must not trigger backfill on read-only override"
+        );
+        assert_eq!(refresh["read_only"], true, "{refresh}");
+        assert!(
+            refresh["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&expected_var),
+            "{refresh}"
+        );
+        assert_eq!(refresh["failed"][0]["id"], newer.id, "{refresh}");
+
+        let upgrade = upgrade_installed_with(
+            &state,
+            std::slice::from_ref(&newer),
+            false,
+            Some(f.policy()),
+            |_| panic!("upgrade installer must not run on read-only override"),
+        );
+        assert_eq!(upgrade["read_only"], true, "{upgrade}");
+        assert!(
+            upgrade["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&expected_var),
+            "{upgrade}"
+        );
+        assert!(
+            !state.join("plugins-change.lock").exists(),
+            "read-only refusal must not create lock files in state"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rt_root = tmp.path().join("shared-runtime");
+    let pdir = rt_root.join("plugins").join("test-plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+    let bin = pdir.join("test-plugin.bin");
+    let payload = b"verified-plugin-bytes";
+    std::fs::write(&bin, payload).unwrap();
+    let receipt = Receipt {
+        id: "test-plugin".to_string(),
+        name: "Test plugin".to_string(),
+        platform: current_platform().to_string(),
+        version: "0.17.0".to_string(),
+        abi_version: ABI_VERSION,
+        sha256: footnote_core::hash(payload),
+        size_bytes: payload.len() as u64,
+        source: "test".to_string(),
+        path: bin,
+        installed_at: 42,
+        verified_at: 42,
+        signature_key_id: None,
+        manifest_verified: true,
+        files: vec![],
+    };
+    std::fs::write(
+        pdir.join("installed.json"),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    for (var, val) in [
+        ("FOOTNOTE_PLUGINS_DIR", rt_root.join("plugins")),
+        ("FOOTNOTE_RUNTIME_DIR", rt_root.clone()),
+    ] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "plugins::tests::plugins_read_only_override_allows_verify_without_writes_and_refuses_mutations",
+                "--nocapture",
+            ])
+            .env(CHILD, var)
+            .env_remove("FOOTNOTE_RUNTIME_DIR")
+            .env_remove("FOOTNOTE_PLUGINS_DIR")
+            .env_remove("FOOTNOTE_MODELS_DIR")
+            .env(var, &val)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "var={var} failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

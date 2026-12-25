@@ -483,10 +483,13 @@ pub struct RecallCandidate {
     pub dense_cosine: Option<f64>,
 }
 
-/// Ranked chunks, best first, and the `mode` a search over the same query would report.
+/// Ranked chunks, best first, and the `mode` and dense-usage metadata a search over the same query would report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecallCandidates {
     pub mode: &'static str,
+    pub dense_strategy: Option<&'static str>,
+    pub with_vectors: usize,
+    pub lexical_fallback: bool,
     pub hits: Vec<RecallCandidate>,
 }
 impl Filters {

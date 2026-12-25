@@ -1,3 +1,4 @@
+import "./palette.css";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,

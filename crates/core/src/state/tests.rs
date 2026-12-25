@@ -896,4 +896,172 @@ mod write_private_tests {
             "make_file_private must reject path through link"
         );
     }
+
+    #[test]
+    fn override_dirs_fallback_precedence_and_sibling_gpu() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let rt = tmp.path().join("shared-runtime");
+        let plugins_named = tmp.path().join("other").join("plugins");
+        let plugins_custom = tmp.path().join("custom-plugins");
+        let models = tmp.path().join("shared-models");
+
+        // Unset or empty falls back cleanly to <state>/*.
+        let empty_env = |k: &str| match k {
+            ENV_RUNTIME_DIR | ENV_PLUGINS_DIR | ENV_MODELS_DIR => Some(std::ffi::OsString::new()),
+            _ => None,
+        };
+        assert_eq!(runtime_dir_with(empty_env), None);
+        assert_eq!(plugins_dir_with(&state, empty_env), state.join("plugins"));
+        assert_eq!(gpu_dir_with(&state, empty_env), state.join("gpu"));
+        assert_eq!(models_dir_with(&state, empty_env), state.join("models"));
+        assert!(active_plugins_override_vars_with(empty_env).is_empty());
+
+        // FOOTNOTE_RUNTIME_DIR covers both plugins/ and gpu/.
+        let rt_env = |k: &str| match k {
+            ENV_RUNTIME_DIR => Some(rt.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(runtime_dir_with(rt_env), Some(rt.clone()));
+        assert_eq!(plugins_dir_with(&state, rt_env), rt.join("plugins"));
+        assert_eq!(gpu_dir_with(&state, rt_env), rt.join("gpu"));
+        assert_eq!(models_dir_with(&state, rt_env), state.join("models"));
+        assert_eq!(
+            active_plugins_override_vars_with(rt_env),
+            vec![ENV_RUNTIME_DIR]
+        );
+
+        // FOOTNOTE_PLUGINS_DIR takes precedence over FOOTNOTE_RUNTIME_DIR/plugins, while gpu stays on FOOTNOTE_RUNTIME_DIR/gpu.
+        let both_env = |k: &str| match k {
+            ENV_RUNTIME_DIR => Some(rt.as_os_str().to_os_string()),
+            ENV_PLUGINS_DIR => Some(plugins_named.as_os_str().to_os_string()),
+            ENV_MODELS_DIR => Some(models.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(plugins_dir_with(&state, both_env), plugins_named);
+        assert_eq!(gpu_dir_with(&state, both_env), rt.join("gpu"));
+        assert_eq!(models_dir_with(&state, both_env), models);
+        assert_eq!(
+            active_plugins_override_vars_with(both_env),
+            vec![ENV_PLUGINS_DIR, ENV_RUNTIME_DIR]
+        );
+
+        // When FOOTNOTE_RUNTIME_DIR is unset and FOOTNOTE_PLUGINS_DIR ends in `plugins`, gpu resolves sibling `../gpu`.
+        let plugins_only_named = |k: &str| match k {
+            ENV_PLUGINS_DIR => Some(plugins_named.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(plugins_dir_with(&state, plugins_only_named), plugins_named);
+        assert_eq!(
+            gpu_dir_with(&state, plugins_only_named),
+            tmp.path().join("other").join("gpu")
+        );
+
+        // When FOOTNOTE_PLUGINS_DIR has another folder name, gpu stays on <state>/gpu.
+        let plugins_only_custom = |k: &str| match k {
+            ENV_PLUGINS_DIR => Some(plugins_custom.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(
+            plugins_dir_with(&state, plugins_only_custom),
+            plugins_custom
+        );
+        assert_eq!(gpu_dir_with(&state, plugins_only_custom), state.join("gpu"));
+    }
+
+    #[test]
+    fn override_dirs_ignore_relative_parent_traversal_and_unc_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let valid_rt = tmp.path().join("valid-runtime");
+
+        let invalid_values = [
+            "relative/plugins",
+            "./plugins",
+            "../plugins",
+            r"\\server\share\plugins",
+            "//server/share/plugins",
+            r"\\?\UNC\server\share\plugins",
+            r"\\.\C:\plugins",
+            r"\??\C:\plugins",
+            "bad\0path",
+        ];
+        for bad in invalid_values {
+            let env = |k: &str| match k {
+                ENV_RUNTIME_DIR | ENV_PLUGINS_DIR | ENV_MODELS_DIR => {
+                    Some(std::ffi::OsString::from(bad))
+                }
+                _ => None,
+            };
+            assert_eq!(
+                runtime_dir_with(env),
+                None,
+                "invalid runtime override must be ignored: {bad:?}"
+            );
+            assert_eq!(
+                plugins_dir_with(&state, env),
+                state.join("plugins"),
+                "invalid plugins override must fall back: {bad:?}"
+            );
+            assert_eq!(
+                gpu_dir_with(&state, env),
+                state.join("gpu"),
+                "invalid gpu override must fall back: {bad:?}"
+            );
+            assert_eq!(
+                models_dir_with(&state, env),
+                state.join("models"),
+                "invalid models override must fall back: {bad:?}"
+            );
+            assert!(active_plugins_override_vars_with(env).is_empty());
+        }
+
+        // Absolute path containing `..` is also rejected.
+        let with_parent = tmp.path().join("a").join("..").join("plugins");
+        let parent_env = |k: &str| match k {
+            ENV_PLUGINS_DIR => Some(with_parent.as_os_str().to_os_string()),
+            ENV_RUNTIME_DIR => Some(valid_rt.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(
+            plugins_dir_with(&state, parent_env),
+            valid_rt.join("plugins"),
+            "invalid FOOTNOTE_PLUGINS_DIR should be ignored so valid FOOTNOTE_RUNTIME_DIR still applies"
+        );
+    }
+
+    #[test]
+    fn gpu_sibling_override_refuses_linked_plugins_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let real_plugins = tmp.path().join("real-plugins");
+        let link_root = tmp.path().join("link-root");
+        std::fs::create_dir_all(&real_plugins).unwrap();
+        std::fs::create_dir_all(&link_root).unwrap();
+        std::fs::create_dir_all(link_root.join("gpu")).unwrap();
+        let link_plugins = link_root.join("plugins");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_plugins)
+                .arg(&real_plugins)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_plugins, &link_plugins).unwrap();
+        }
+        let env = |k: &str| match k {
+            ENV_PLUGINS_DIR => Some(link_plugins.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(
+            gpu_dir_with(&state, env),
+            state.join("gpu"),
+            "sibling ../gpu must not resolve from a linked FOOTNOTE_PLUGINS_DIR"
+        );
+    }
 }

@@ -172,13 +172,36 @@ pub(crate) enum Action {
     /// Search a corpus with lexical or hybrid retrieval.
     #[command(display_order = 31)]
     Search {
-        query: String,
+        #[arg(required_unless_present = "batch")]
+        query: Option<String>,
+        /// Read JSONL search requests from stdin (`-`), reusing loaded embedding models across databases
+        #[arg(
+            long,
+            value_name = "SRC",
+            value_parser = ["-"],
+            conflicts_with_all = [
+                "query",
+                "mode",
+                "model",
+                "strict_hybrid",
+                "limit",
+                "technology",
+                "project",
+                "tested_version",
+                "status",
+                "per_source",
+            ]
+        )]
+        batch: Option<String>,
         /// Default: hybrid when the corpus has vectors from models installed in Footnote's models folder, otherwise lexical
         #[arg(long, value_parser = ["lexical", "hybrid"])]
         mode: Option<String>,
         /// Local embedding model directory, hybrid mode only; repeat for an ensemble (default: the corpus's installed models)
         #[arg(long)]
         model: Vec<PathBuf>,
+        /// Fail unless every requested embedding model has live vectors in the database
+        #[arg(long)]
+        strict_hybrid: bool,
         #[arg(long, default_value_t = 8)]
         limit: usize,
         #[arg(long)]
@@ -235,7 +258,9 @@ pub(crate) enum Action {
     Stats,
     #[cfg(feature = "memory")]
     #[command(display_order = 52)]
-    /// Store agent memories read as a JSON array on stdin (agent memory database only).
+    /// Store 1 to 50 agent memories read as a JSON array on stdin (at most 512 KiB; agent memory database only).
+    ///
+    /// For bulk loads, send batches of 50 without `--model`, then run `rebuild-embeddings` once.
     Remember {
         /// Local embedding model directory; repeat for an ensemble. Without it, new memories are lexical-only until rebuild-embeddings.
         #[arg(long)]

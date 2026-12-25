@@ -4,7 +4,6 @@ use anyhow::{Result, bail};
 use ignore::WalkBuilder;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -150,7 +149,7 @@ impl Ctx {
     fn load_text_uncached(&self, rel: &str) -> Option<Rc<str>> {
         let abs = self.abs(rel)?;
         let pre = std::fs::symlink_metadata(&abs).ok()?;
-        if !pre.is_file() {
+        if !pre.is_file() || footnote_core::is_link_meta(&pre) {
             return None;
         }
         if self.reads.get() >= MAX_READS {
@@ -158,10 +157,7 @@ impl Ctx {
             return None;
         }
         self.reads.set(self.reads.get() + 1);
-        let file = File::open(&abs).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
+        let file = footnote_core::state::open_regular_read(&abs).ok()?;
         let mut buf = Vec::new();
         file.take(MAX_FILE_BYTES).read_to_end(&mut buf).ok()?;
         if buf.contains(&0) {
@@ -1126,4 +1122,37 @@ pub(super) fn manifest_dep_line(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_text_uncached_reads_regular_files_and_rejects_links_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "outside").unwrap();
+        std::fs::write(dir.path().join("ok.txt"), "hello world").unwrap();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+
+        let link_dir = dir.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(outside.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let ctx = Ctx::open(dir.path()).unwrap();
+        assert_eq!(ctx.read_text("ok.txt").as_deref(), Some("hello world"));
+        assert_eq!(ctx.read_text("subdir"), None);
+        assert_eq!(ctx.read_text("linked/secret.txt"), None);
+    }
 }

@@ -462,7 +462,12 @@ struct Answer {
 }
 
 impl Answer {
+    const fn lexical_fallback(&self) -> bool {
+        !self.skipped && self.with_vectors == 0
+    }
+
     fn into_json(self) -> Result<Value> {
+        let lexical_fallback = self.lexical_fallback();
         let mut fresh = crate::store::FreshnessCache::new();
         let mut results = Vec::with_capacity(self.hits.len());
         for hit in self.hits {
@@ -480,7 +485,9 @@ impl Answer {
         }
         let mut out = json!({
             "mode":"hybrid_cc","results":results,"records":self.records,"trust":crate::store::TRUST,
-            "strategy":self.strategy,"candidates":self.candidates,"with_vectors":self.with_vectors
+            "strategy":self.strategy,"dense_strategy":self.strategy,
+            "candidates":self.candidates,"with_vectors":self.with_vectors,
+            "lexical_fallback":lexical_fallback
         });
         if let Some(decision) = self.decision {
             out["strategy_decision"] = decision;
@@ -490,6 +497,23 @@ impl Answer {
 }
 
 impl crate::records::Filters {
+    /// Like [`crate::semantic::search`], failing when any requested model has zero live vectors in `c` (#1048).
+    pub fn hybrid_search_strict(
+        &self,
+        c: &Connection,
+        q: &str,
+        limit: usize,
+        models: &[PathBuf],
+    ) -> Result<Value> {
+        check_request(q, limit, models.len())?;
+        let recipes = models
+            .iter()
+            .map(|m| resolve(m))
+            .collect::<Result<Vec<_>>>()?;
+        require_live_vectors(c, &recipes)?;
+        search_resolved(c, q, limit, self, &recipes)
+    }
+
     /// The chunks a hybrid search with these filters would return, in the same order, without building the hit maps (#971).
     pub fn hybrid_recall(
         &self,
@@ -536,6 +560,9 @@ fn recall_resolved(
         mode,
         scan_limit(),
     )?;
+    let dense_strategy = Some(answer.strategy);
+    let with_vectors = answer.with_vectors;
+    let lexical_fallback = answer.lexical_fallback();
     let hits = answer
         .hits
         .into_iter()
@@ -548,6 +575,9 @@ fn recall_resolved(
         .collect();
     Ok(RecallCandidates {
         mode: "hybrid_cc",
+        dense_strategy,
+        with_vectors,
+        lexical_fallback,
         hits,
     })
 }
@@ -850,6 +880,9 @@ fn adaptive_total_vectors<'a>(
 }
 
 fn has_live_rabitq_vectors(c: &Connection, identity: &str) -> Result<bool> {
+    if !crate::store::table_exists(c, "embeddings").unwrap_or(false) {
+        return Ok(false);
+    }
     let has_corpus_tables = crate::store::table_exists(c, "chunks").unwrap_or(false)
         && crate::store::table_exists(c, "sources").unwrap_or(false)
         && crate::store::table_exists(c, "records").unwrap_or(false);
@@ -859,6 +892,23 @@ fn has_live_rabitq_vectors(c: &Connection, identity: &str) -> Result<bool> {
         "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1)"
     };
     Ok(c.query_row(sql, [identity], |r| r.get(0))?)
+}
+
+/// Refuse strict hybrid search unless every requested model holds at least one live vector in `c` (#1048).
+fn require_live_vectors(c: &Connection, recipes: &[ResolvedModel]) -> Result<()> {
+    if recipes.is_empty() {
+        bail!("strict hybrid search requires at least one embedding model");
+    }
+    for (path, identity, _) in recipes {
+        if !has_live_rabitq_vectors(c, identity)? {
+            bail!(
+                "strict hybrid search requires live vectors for model {}, but found 0; run `footnote rebuild-embeddings --model {}`",
+                path.display(),
+                path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Warm RaBitQ for every model when `Adaptive` exceeds `scan_limit` with a cold cache (#814).
@@ -2549,9 +2599,182 @@ mod tests {
         assert!(!legacy["results"].as_array().unwrap().is_empty());
         assert!(!legacy["records"].as_array().unwrap().is_empty());
         assert_eq!(adaptive["strategy_decision"]["reason"], "vectors_empty");
+        assert_eq!(adaptive["dense_strategy"], "empty_skip");
         assert_eq!(adaptive["with_vectors"], 0);
+        assert_eq!(adaptive["lexical_fallback"], true);
+        assert_eq!(legacy["dense_strategy"], "full_dense_scan");
+        assert_eq!(legacy["with_vectors"], 0);
+        assert_eq!(legacy["lexical_fallback"], true);
         assert_eq!(adaptive["results"], legacy["results"]);
         assert_eq!(adaptive["records"], legacy["records"]);
+    }
+
+    #[test]
+    fn strict_hybrid_rejects_missing_deleted_orphan_and_mixed_ensemble_vectors() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model_a) = corpus(t.path(), 3);
+        let filters = crate::records::Filters::default();
+
+        // 1. Populated DB succeeds under strict hybrid and exposes non-fallback metadata.
+        let ok = filters
+            .hybrid_search_strict(&c, "alpha", 5, std::slice::from_ref(&model_a))
+            .unwrap();
+        assert_eq!(ok["mode"], "hybrid_cc");
+        assert_eq!(ok["strategy"], "exact_int8_scan");
+        assert_eq!(ok["dense_strategy"], "exact_int8_scan");
+        assert_eq!(ok["lexical_fallback"], false);
+        assert!(ok["with_vectors"].as_u64().unwrap() > 0);
+
+        // 2. Mixed 2-model ensemble: model_a has live vectors, model_b was never embedded.
+        let model_b = t.path().join("model_b");
+        std::fs::create_dir(&model_b).unwrap();
+        std::fs::write(
+            model_b.join("manifest.json"),
+            br#"{"runtime":"onnx","dimension":384,"pooling":"mean"}"#,
+        )
+        .unwrap();
+        let (id_b, manifest_b) = identity(&model_b).unwrap();
+        let err = filters
+            .hybrid_search_strict(&c, "alpha", 5, &[model_a.clone(), model_b.clone()])
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&model_b.display().to_string()) && msg.contains("found 0"),
+            "mixed ensemble error should name the empty model: {msg}"
+        );
+
+        // 3. Mixed 2-model ensemble: model_b has an embedding_models row, still 0 embeddings rows.
+        c.execute(
+            "INSERT INTO embedding_models VALUES(?1,?2,?3,?4)",
+            params![id_b, manifest_b, helper_hash().unwrap(), DIM as i64],
+        )
+        .unwrap();
+        let err = filters
+            .hybrid_search_strict(&c, "alpha", 5, &[model_a.clone(), model_b.clone()])
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&model_b.display().to_string()) && msg.contains("found 0"),
+            "registered model with zero vectors must fail strict hybrid: {msg}"
+        );
+
+        // 4. Vectors belonging only to superseded sources are not live vectors.
+        c.execute("UPDATE sources SET status='superseded'", [])
+            .unwrap();
+        let err = filters
+            .hybrid_search_strict(&c, "alpha", 5, std::slice::from_ref(&model_a))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&model_a.display().to_string()),
+            "orphan-only vectors must fail strict hybrid: {err:#}"
+        );
+
+        // 5. Restoring indexed status then deleting all embeddings rows fails strict hybrid,
+        // while non-strict hybrid still falls back to lexical with explicit metadata.
+        c.execute("UPDATE sources SET status='indexed'", [])
+            .unwrap();
+        c.execute("DELETE FROM embeddings", []).unwrap();
+        let err = filters
+            .hybrid_search_strict(&c, "alpha", 5, std::slice::from_ref(&model_a))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&model_a.display().to_string()),
+            "deleted vectors must fail strict hybrid: {err:#}"
+        );
+        let fallback = search(&c, "alpha", 5, &filters, std::slice::from_ref(&model_a)).unwrap();
+        assert_eq!(fallback["mode"], "hybrid_cc");
+        assert_eq!(fallback["dense_strategy"], "empty_skip");
+        assert_eq!(fallback["with_vectors"], 0);
+        assert_eq!(fallback["lexical_fallback"], true);
+        assert!(!fallback["results"].as_array().unwrap().is_empty());
+
+        // 6. Never-embedded DB (no embedding_models row) fails strict hybrid naming the model.
+        let fresh_db = crate::store::open(&t.path().join("fresh.db"), true).unwrap();
+        let err = filters
+            .hybrid_search_strict(&fresh_db, "alpha", 5, std::slice::from_ref(&model_a))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&model_a.display().to_string()),
+            "never-embedded DB must fail strict hybrid naming the model: {err:#}"
+        );
+    }
+
+    #[test]
+    fn hybrid_json_and_recall_expose_dense_usage_across_populated_empty_and_skipped() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 4);
+        let recipes = [resolve(&model).unwrap()];
+        let filters = crate::records::Filters::default();
+
+        // Populated DB: both Adaptive and LegacyThreshold report dense vectors and no fallback.
+        for (mode, expected_strategy) in [
+            (StrategyMode::Adaptive, "exact_int8_scan"),
+            (StrategyMode::LegacyThreshold, "full_dense_scan"),
+        ] {
+            let json =
+                search_resolved_with_mode(&c, "alpha", 10, 20, &filters, &recipes, mode).unwrap();
+            assert_eq!(json["dense_strategy"], expected_strategy, "{mode:?}");
+            assert_eq!(json["lexical_fallback"], false, "{mode:?}");
+            assert!(json["with_vectors"].as_u64().unwrap() > 0, "{mode:?}");
+
+            let recall = recall_resolved(&c, "alpha", 10, &filters, &recipes, mode).unwrap();
+            assert_eq!(recall.mode, "hybrid_cc", "{mode:?}");
+            assert_eq!(recall.dense_strategy, Some(expected_strategy), "{mode:?}");
+            assert!(!recall.lexical_fallback, "{mode:?}");
+            assert!(recall.with_vectors > 0, "{mode:?}");
+        }
+
+        // Empty eligible set skips before scoring: not a lexical fallback.
+        let empty_eligible = crate::records::Filters {
+            only: Some(HashSet::new()),
+            ..Default::default()
+        };
+        let skipped = search_resolved_with_mode(
+            &c,
+            "alpha",
+            10,
+            20,
+            &empty_eligible,
+            &recipes,
+            StrategyMode::Adaptive,
+        )
+        .unwrap();
+        assert_eq!(skipped["dense_strategy"], "empty_skip");
+        assert_eq!(skipped["with_vectors"], 0);
+        assert_eq!(skipped["lexical_fallback"], false);
+        let skipped_recall = recall_resolved(
+            &c,
+            "alpha",
+            10,
+            &empty_eligible,
+            &recipes,
+            StrategyMode::Adaptive,
+        )
+        .unwrap();
+        assert_eq!(skipped_recall.dense_strategy, Some("empty_skip"));
+        assert_eq!(skipped_recall.with_vectors, 0);
+        assert!(!skipped_recall.lexical_fallback);
+
+        // Zero stored vectors: both Adaptive and LegacyThreshold report lexical_fallback == true.
+        c.execute("DELETE FROM embeddings", []).unwrap();
+        for (mode, expected_strategy) in [
+            (StrategyMode::Adaptive, "empty_skip"),
+            (StrategyMode::LegacyThreshold, "full_dense_scan"),
+        ] {
+            let json =
+                search_resolved_with_mode(&c, "alpha", 10, 20, &filters, &recipes, mode).unwrap();
+            assert_eq!(json["dense_strategy"], expected_strategy, "{mode:?}");
+            assert_eq!(json["with_vectors"], 0, "{mode:?}");
+            assert_eq!(json["lexical_fallback"], true, "{mode:?}");
+
+            let recall = recall_resolved(&c, "alpha", 10, &filters, &recipes, mode).unwrap();
+            assert_eq!(recall.mode, "hybrid_cc", "{mode:?}");
+            assert_eq!(recall.dense_strategy, Some(expected_strategy), "{mode:?}");
+            assert_eq!(recall.with_vectors, 0, "{mode:?}");
+            assert!(recall.lexical_fallback, "{mode:?}");
+        }
     }
 
     /// #814: on a cold cache over `FOOTNOTE_SCAN_LIMIT`, default `Adaptive` mode warms RaBitQ,

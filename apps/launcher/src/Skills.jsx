@@ -1,3 +1,4 @@
+import "./skills.css";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { RefreshCw } from "lucide-react";
 import { footnote, footnoteFresh, num, openReceipt, openSkillFolder, shortDate } from "./data.js";

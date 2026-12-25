@@ -316,8 +316,12 @@ fn served(
     let lock_path = history(state, scope, stem).join(SKILL_LOCK);
     let _lock = footnote_core::no_links(&lock_path)
         .ok()
-        .and_then(|()| fs::OpenOptions::new().read(true).open(&lock_path).ok())
-        .and_then(|f| f.lock_shared().ok().map(|_| f));
+        .and_then(|()| footnote_core::state::open_regular_read(&lock_path).ok())
+        .and_then(|f| {
+            f.lock_shared()
+                .ok()
+                .map(|()| footnote_core::state::FileUnlockGuard(f))
+        });
     footnote_core::no_links(md)?;
     let meta = read_json(meta_file).context("unreadable skill.json")?;
     let (Some(rev), Some(name)) = (meta["revision"].as_u64(), meta["name"].as_str()) else {
@@ -339,43 +343,33 @@ pub(super) fn reindex_skill(state: &Path, name: &str, scope: &str, is_live: bool
     let dir = root(state);
     footnote_core::state::ensure_private_dir(&dir)?;
     let lock_path = dir.join(".reindex.lock");
-    footnote_core::no_links(&lock_path)?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
+    let lock = footnote_core::state::open_lock_file(&lock_path)?;
     lock.lock()?;
+    let _guard = footnote_core::state::FileUnlockGuard(lock);
     footnote_core::no_links(&lock_path)?;
-    let built = (|| -> Result<()> {
-        let stem = crate::skills::file_stem(name);
-        let key = doc_key(scope, &stem);
-        let docs = dir.join(".docs");
-        let done = if is_live {
-            let md = live(state, scope, &stem).join("SKILL.md");
-            match fs::read_to_string(&md)
-                .ok()
-                .as_deref()
-                .and_then(crate::skills::front_matter)
-            {
-                Some((_, desc)) => {
-                    let entry =
-                        json!({"name": name, "path": md, "description": desc, "scope": scope});
-                    crate::skills::upsert_theme_doc(state, THEME, &docs, &key, &entry)?
-                }
-                None => crate::skills::remove_theme_doc(state, THEME, &docs, &key)?,
+    let stem = crate::skills::file_stem(name);
+    let key = doc_key(scope, &stem);
+    let docs = dir.join(".docs");
+    let done = if is_live {
+        let md = live(state, scope, &stem).join("SKILL.md");
+        match fs::read_to_string(&md)
+            .ok()
+            .as_deref()
+            .and_then(crate::skills::front_matter)
+        {
+            Some((_, desc)) => {
+                let entry = json!({"name": name, "path": md, "description": desc, "scope": scope});
+                crate::skills::upsert_theme_doc(state, THEME, &docs, &key, &entry)?
             }
-        } else {
-            crate::skills::remove_theme_doc(state, THEME, &docs, &key)?
-        };
-        if !done {
-            reindex_locked(state)?;
+            None => crate::skills::remove_theme_doc(state, THEME, &docs, &key)?,
         }
-        Ok(())
-    })();
-    lock.unlock()?;
-    built
+    } else {
+        crate::skills::remove_theme_doc(state, THEME, &docs, &key)?
+    };
+    if !done {
+        reindex_locked(state)?;
+    }
+    Ok(())
 }
 
 pub(super) fn reindex_locked(state: &Path) -> Result<()> {

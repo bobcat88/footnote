@@ -167,6 +167,7 @@ fn failed_load_is_retried_and_a_new_hash_reloads() {
 
 #[test]
 fn query_vector_gates_drop_to_zero_after_completion() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     let prefix = "test-query-gate-cleanup";
     for i in 0..105 {
         let q = format!("{prefix}-q-{i}");

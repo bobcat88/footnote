@@ -252,7 +252,9 @@ class Sandbox:
         return d
 
     def env(self, state: Path, extra: dict | None = None, drop: tuple[str, ...] = ()) -> dict:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("FOOTNOTE_")}
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("FOOTNOTE_")}
+        for key in ("FOOTNOTE_RUNTIME_DIR", "FOOTNOTE_PLUGINS_DIR", "FOOTNOTE_MODELS_DIR"):
+            env.pop(key, None)
         # Belt and braces: if the state override were ever ignored, files land in the sandbox.
         env.update(LOCALAPPDATA=str(self.home / "local"), APPDATA=str(self.home / "roaming"),
                    XDG_STATE_HOME=str(self.home / "xdg"), XDG_CONFIG_HOME=str(self.home / "xdg"))

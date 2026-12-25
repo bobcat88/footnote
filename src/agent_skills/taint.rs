@@ -1,7 +1,7 @@
 //! Session taint tracking for agent skill reviews (#445).
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::fs;
 use std::path::Path;
 
 use super::{Provenance, root};
@@ -12,23 +12,29 @@ pub(super) const TAINT_TTL_SECS: u64 = 7 * 86_400;
 pub(super) const MAX_TAINTED_SESSIONS: usize = 200;
 pub(super) const MAX_SOURCE_LEN: usize = 120;
 
-fn load_sessions(path: &Path) -> Result<Option<Map<String, Value>>> {
+#[derive(Default, Deserialize, Serialize)]
+struct TaintStore {
+    sessions: Map<String, Value>,
+    #[serde(default)]
+    evicted_through_unix: u64,
+}
+
+fn load_sessions(path: &Path) -> Result<Option<TaintStore>> {
     match footnote_core::no_links_leaf_meta(path)? {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
         Ok(_) => {}
     }
-    let records: Value = serde_json::from_slice(&footnote_core::bounded_read(path)?)?;
-    let sessions = records["sessions"]
-        .as_object()
+    let store: TaintStore = serde_json::from_slice(&footnote_core::bounded_read(path)?)
         .context("invalid session trust records")?;
     ensure!(
-        sessions
+        store
+            .sessions
             .values()
             .all(|v| v["at_unix"].as_u64().is_some() && v["source"].as_str().is_some()),
         "invalid session trust record"
     );
-    Ok(Some(sessions.clone()))
+    Ok(Some(store))
 }
 
 pub(super) fn clean_taint_source(raw: &str) -> String {
@@ -99,36 +105,37 @@ pub(super) fn mark_session_untrusted_at(
     let dir = root(state);
     footnote_core::state::ensure_private_dir(&dir)?;
     let lock_path = dir.join(TAINT_LOCK);
-    footnote_core::no_links(&lock_path)?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
+    let lock = footnote_core::state::open_lock_file(&lock_path)?;
     lock.lock()?;
+    let _guard = footnote_core::state::FileUnlockGuard(lock);
     // A link swapped in during the wait must not redirect the writes below.
     footnote_core::no_links(&lock_path)?;
     let path = dir.join(TAINT_FILE);
-    let mut sessions = load_sessions(&path)?.unwrap_or_default();
-    sessions.retain(|_, v| {
+    let mut store = load_sessions(&path)?.unwrap_or_default();
+    store.sessions.retain(|_, v| {
         v["at_unix"]
             .as_u64()
             .is_some_and(|at| now_secs.saturating_sub(at) <= TAINT_TTL_SECS)
     });
+    if store.evicted_through_unix > 0
+        && now_secs.saturating_sub(store.evicted_through_unix) > TAINT_TTL_SECS
+    {
+        store.evicted_through_unix = 0;
+    }
     let clean_src = clean_taint_source(source);
     let merged = merge_taint_sources(
-        sessions.get(&sid).and_then(|v| v["source"].as_str()),
+        store.sessions.get(&sid).and_then(|v| v["source"].as_str()),
         &clean_src,
     );
     let scope_val = Provenance::clean(Some(scope)).unwrap_or_else(|| "global".into());
-    let next_seq = sessions
+    let next_seq = store
+        .sessions
         .values()
         .filter_map(|v| v["seq"].as_u64())
         .max()
         .unwrap_or(0)
         .saturating_add(1);
-    sessions.insert(
+    store.sessions.insert(
         sid,
         json!({
             "source": merged,
@@ -137,8 +144,9 @@ pub(super) fn mark_session_untrusted_at(
             "seq": next_seq,
         }),
     );
-    if sessions.len() > MAX_TAINTED_SESSIONS {
-        let mut by_age: Vec<(u64, u64, String)> = sessions
+    if store.sessions.len() > MAX_TAINTED_SESSIONS {
+        let mut by_age: Vec<(u64, u64, String)> = store
+            .sessions
             .iter()
             .map(|(k, v)| {
                 (
@@ -149,14 +157,14 @@ pub(super) fn mark_session_untrusted_at(
             })
             .collect();
         by_age.sort();
-        let drop_n = sessions.len() - MAX_TAINTED_SESSIONS;
-        for (_, _, k) in by_age.into_iter().take(drop_n) {
-            sessions.remove(&k);
+        let drop_n = store.sessions.len() - MAX_TAINTED_SESSIONS;
+        for (at_unix, _, k) in by_age.into_iter().take(drop_n) {
+            store.evicted_through_unix = store.evicted_through_unix.max(at_unix);
+            store.sessions.remove(&k);
         }
     }
-    let bytes = serde_json::to_vec_pretty(&json!({"sessions": sessions}))?;
+    let bytes = serde_json::to_vec_pretty(&store)?;
     crate::atomic::write_bytes_atomic(&path, &bytes)?;
-    lock.unlock()?;
     Ok(())
 }
 
@@ -186,9 +194,12 @@ pub(crate) fn session_review(
     if footnote_core::no_links(&lock_path).is_err() {
         return Some(SessionReview::Unverified);
     }
-    let lock = match fs::OpenOptions::new().read(true).open(&lock_path) {
+    let lock = match footnote_core::state::open_regular_read(&lock_path) {
         Ok(lock) => lock,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
             return match load_sessions(&path) {
                 Ok(None) => None,
                 _ => Some(SessionReview::Unverified),
@@ -196,11 +207,15 @@ pub(crate) fn session_review(
         }
         Err(_) => return Some(SessionReview::Unverified),
     };
-    if lock.lock_shared().is_err() || footnote_core::no_links(&lock_path).is_err() {
+    if lock.lock_shared().is_err() {
         return Some(SessionReview::Unverified);
     }
-    let sessions = match load_sessions(&path) {
-        Ok(Some(sessions)) => sessions,
+    let _guard = footnote_core::state::FileUnlockGuard(lock);
+    if footnote_core::no_links(&lock_path).is_err() {
+        return Some(SessionReview::Unverified);
+    }
+    let store = match load_sessions(&path) {
+        Ok(Some(store)) => store,
         _ => return Some(SessionReview::Unverified),
     };
     let recent = |entry: &Value| {
@@ -208,15 +223,17 @@ pub(crate) fn session_review(
             .as_u64()
             .is_some_and(|at| now_secs.saturating_sub(at) <= TAINT_TTL_SECS)
     };
+    let watermark_active = store.evicted_through_unix > 0
+        && now_secs.saturating_sub(store.evicted_through_unix) <= TAINT_TTL_SECS;
     if let Some(sid) = Provenance::clean(session_id) {
-        let entry = sessions.get(&sid).filter(|entry| recent(entry))?;
-        Some(SessionReview::Untrusted(clean_taint_source(
-            entry["source"].as_str()?,
-        )))
+        if let Some(entry) = store.sessions.get(&sid).filter(|entry| recent(entry)) {
+            return Some(SessionReview::Untrusted(clean_taint_source(
+                entry["source"].as_str()?,
+            )));
+        }
+        watermark_active.then_some(SessionReview::Unverified)
     } else {
-        sessions
-            .values()
-            .any(recent)
+        (store.sessions.values().any(recent) || watermark_active)
             .then_some(SessionReview::Unverified)
     }
 }

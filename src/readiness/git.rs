@@ -1,7 +1,6 @@
 //! Isolated, read-only local git inspection and `.git` gitfile validation for `footnote readiness`.
 
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -130,10 +129,10 @@ fn validate_git_entry(root: &Path) -> GitEntryState {
     if !meta.is_file() || meta.len() > GITFILE_MAX_BYTES {
         return GitEntryState::Invalid;
     }
-    let Ok(file) = File::open(&git_entry) else {
+    let Ok(file) = footnote_core::state::open_regular_read(&git_entry) else {
         return GitEntryState::Invalid;
     };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
+    if !file.metadata().is_ok_and(|m| m.len() <= GITFILE_MAX_BYTES) {
         return GitEntryState::Invalid;
     }
     let mut buf = Vec::new();
@@ -181,19 +180,39 @@ fn validate_git_entry(root: &Path) -> GitEntryState {
 
 /// A linked worktree's git dir may name its shared dir in `<gitdir>/commondir`: refuse UNC/device paths and links there too (#766).
 fn commondir_is_safe(gitdir: &Path) -> bool {
-    let file = gitdir.join("commondir");
-    let meta = match std::fs::symlink_metadata(&file) {
+    let path = gitdir.join("commondir");
+    if footnote_core::no_links(&path).is_err() {
+        return false;
+    }
+    let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
     if !meta.is_file() || meta.len() > GITFILE_MAX_BYTES || footnote_core::is_link_meta(&meta) {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(&file) else {
+    let Ok(file) = footnote_core::state::open_regular_read(&path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.len() <= GITFILE_MAX_BYTES) {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if file
+        .take(GITFILE_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > GITFILE_MAX_BYTES || buf.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
         return false;
     };
     let raw = text.lines().next().unwrap_or("").trim();
-    if raw.is_empty() || raw.contains('\0') || is_unc_or_device_path(raw) {
+    if raw.is_empty() || is_unc_or_device_path(raw) {
         return false;
     }
     let target = gitdir.join(raw);
@@ -351,5 +370,100 @@ pub(super) fn load_git_facts(root: &Path) -> GitFacts {
         tracked_build_dirs,
         tracked_secrets,
         commits,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+    }
+
+    #[test]
+    fn commondir_is_safe_enforces_no_links_and_bounded_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path().join("common");
+        let gitdir = dir.path().join("wt-git");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+
+        // Absent commondir is allowed.
+        assert!(commondir_is_safe(&gitdir));
+
+        // Valid regular commondir pointing to a real directory is allowed.
+        std::fs::write(gitdir.join("commondir"), "../common\n").unwrap();
+        assert!(commondir_is_safe(&gitdir));
+
+        // Linked gitdir ancestor is rejected even if commondir exists.
+        let linked_gitdir = dir.path().join("linked-git");
+        make_dir_link(&gitdir, &linked_gitdir);
+        assert!(!commondir_is_safe(&linked_gitdir));
+
+        // Oversized commondir (> GITFILE_MAX_BYTES) is rejected.
+        let huge = format!("../common\n{}", " ".repeat(GITFILE_MAX_BYTES as usize));
+        std::fs::write(gitdir.join("commondir"), huge).unwrap();
+        assert!(!commondir_is_safe(&gitdir));
+
+        // NUL byte in commondir is rejected.
+        std::fs::write(gitdir.join("commondir"), b"../common\n\0").unwrap();
+        assert!(!commondir_is_safe(&gitdir));
+
+        // Non-file commondir (directory) is rejected.
+        std::fs::remove_file(gitdir.join("commondir")).unwrap();
+        std::fs::create_dir(gitdir.join("commondir")).unwrap();
+        assert!(!commondir_is_safe(&gitdir));
+    }
+
+    #[test]
+    fn validate_git_entry_opens_regular_gitfile_and_rejects_oversized_or_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let real_git = dir.path().join("real-git");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&real_git).unwrap();
+
+        assert!(matches!(validate_git_entry(&repo), GitEntryState::Absent));
+
+        std::fs::write(
+            repo.join(".git"),
+            format!("gitdir: {}\n", real_git.display()),
+        )
+        .unwrap();
+        assert!(matches!(validate_git_entry(&repo), GitEntryState::Valid));
+
+        // Oversized gitfile is rejected.
+        let huge = format!(
+            "gitdir: {}\n{}",
+            real_git.display(),
+            " ".repeat(GITFILE_MAX_BYTES as usize)
+        );
+        std::fs::write(repo.join(".git"), huge).unwrap();
+        assert!(matches!(validate_git_entry(&repo), GitEntryState::Invalid));
+
+        // Linked repo root rejects `.git`.
+        std::fs::write(
+            repo.join(".git"),
+            format!("gitdir: {}\n", real_git.display()),
+        )
+        .unwrap();
+        let linked_repo = dir.path().join("linked-repo");
+        make_dir_link(&repo, &linked_repo);
+        assert!(matches!(
+            validate_git_entry(&linked_repo),
+            GitEntryState::Invalid
+        ));
     }
 }

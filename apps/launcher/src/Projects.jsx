@@ -1,3 +1,4 @@
+import "./projects.css";
 import { useState } from "react";
 import { Brain, Eye, GitCommitHorizontal, GitFork } from "lucide-react";
 import AddProject from "./AddProject.jsx";

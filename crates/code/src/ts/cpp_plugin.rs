@@ -79,11 +79,10 @@ pub fn is_cpp_extension(ext: &str) -> bool {
         .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
-/// Default install path for the `lang-cpp` plugin inside `state`.
+/// Install path for the `lang-cpp` plugin (honoring `FOOTNOTE_PLUGINS_DIR` / `FOOTNOTE_RUNTIME_DIR`).
 #[must_use]
 pub fn plugin_path_in(state: &Path) -> PathBuf {
-    state
-        .join("plugins")
+    footnote_core::state::plugins_dir(state)
         .join(LANG_CPP_PLUGIN_ID)
         .join(LANG_CPP_ASSET)
 }
@@ -597,5 +596,92 @@ mod tests {
         fs::write(root.join("node_modules/pkg/ignored.cpp"), "int x;\n").unwrap();
         fs::write(root.join(".hidden/secret.hpp"), "struct S {};\n").unwrap();
         assert_eq!(detect_cpp_sources(root), 1);
+    }
+
+    #[test]
+    fn cpp_plugin_honors_plugins_override_and_refuses_links_and_tampering() {
+        const CHILD: &str = "FOOTNOTE_CPP_OVERRIDE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let tmp = tempdir().unwrap();
+            let empty_state = tmp.path().join("empty-state");
+            fs::create_dir_all(&empty_state).unwrap();
+            let missing_policy = Some(tmp.path().join("no-policy.json"));
+            let lib_path = plugin_path_in(&empty_state);
+            match mode.as_str() {
+                "valid" => {
+                    assert!(
+                        verify_cpp_plugin_at(&empty_state, &lib_path, missing_policy).is_ok(),
+                        "verified lang-cpp in FOOTNOTE_PLUGINS_DIR must pass"
+                    );
+                }
+                "refused" => {
+                    assert!(
+                        verify_cpp_plugin_at(&empty_state, &lib_path, missing_policy).is_err(),
+                        "linked or tampered lang-cpp override must fail"
+                    );
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let tmp = tempdir().unwrap();
+        let plugins = tmp.path().join("shared-plugins");
+        let cpp_dir = plugins.join(LANG_CPP_PLUGIN_ID);
+        fs::create_dir_all(&cpp_dir).unwrap();
+        let lib = cpp_dir.join(LANG_CPP_ASSET);
+        let payload = b"fake-cpp-plugin";
+        fs::write(&lib, payload).unwrap();
+        let receipt = serde_json::json!({
+            "id": LANG_CPP_PLUGIN_ID,
+            "version": env!("CARGO_PKG_VERSION"),
+            "abi_version": LANG_CPP_ABI_VERSION,
+            "platform": footnote_core::plugin_verify::current_platform(),
+            "sha256": footnote_core::hash(payload),
+        });
+        fs::write(cpp_dir.join("installed.json"), receipt.to_string()).unwrap();
+
+        let run_child = |mode: &str, dir: &Path| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ts::cpp_plugin::tests::cpp_plugin_honors_plugins_override_and_refuses_links_and_tampering",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("FOOTNOTE_PLUGINS_DIR", dir)
+                .env_remove("FOOTNOTE_RUNTIME_DIR")
+                .env_remove("FOOTNOTE_MODELS_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_child("valid", &plugins);
+
+        let link_plugins = tmp.path().join("link-plugins");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_plugins)
+                .arg(&plugins)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&plugins, &link_plugins).unwrap();
+        }
+        run_child("refused", &link_plugins);
+
+        fs::write(&lib, b"tampered-cpp-plugin").unwrap();
+        run_child("refused", &plugins);
     }
 }

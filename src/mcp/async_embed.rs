@@ -103,7 +103,38 @@ impl AsyncEmbedDrainer {
             return;
         }
         let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = guard.as_ref() {
+        let mut merged_models = Vec::new();
+        let mut merged_backfill = backfill;
+        if guard
+            .as_ref()
+            .is_some_and(|h| h.join.as_ref().is_none_or(JoinHandle::is_finished))
+            && let Some(mut dead) = guard.take()
+        {
+            let was_shutdown = {
+                let (lock, _) = &*dead.shared;
+                let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                merged_models.extend(state.models.iter().cloned());
+                merged_backfill |= state.backfill;
+                state.shutdown
+            };
+            if let Some(join) = dead.join.take() {
+                match join.join() {
+                    Ok(()) => {
+                        if !was_shutdown {
+                            eprintln!(
+                                "footnote: async memory embed drainer exited unexpectedly; respawning"
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        eprintln!("footnote: async memory embed drainer panicked; respawning");
+                    }
+                }
+            }
+            if was_shutdown {
+                return;
+            }
+        } else if let Some(handle) = guard.as_ref() {
             let (lock, cvar) = &*handle.shared;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
@@ -120,11 +151,16 @@ impl AsyncEmbedDrainer {
             return;
         }
 
+        for model in models {
+            if !merged_models.contains(model) {
+                merged_models.push(model.clone());
+            }
+        }
         let shared = Arc::new((
             Mutex::new(DrainerState {
-                models: models.to_vec(),
+                models: merged_models,
                 dirty: true,
-                backfill,
+                backfill: merged_backfill,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -993,5 +1029,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!((st_b2.as_str(), att_b2, err_b2), ("pending", 0, None));
+    }
+
+    #[test]
+    fn schedule_respawns_after_worker_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let fake_model = write_named_fake_model(dir.path(), "respawn-model");
+        let prior_model = write_named_fake_model(dir.path(), "prior-model");
+
+        let mut conn = crate::app::open(&db, true).unwrap();
+        crate::memory::remember_with_embed_mode(
+            &mut conn,
+            &json!([{"kind": "fact", "scope": "demo", "text": "respawn drain probe", "observed_at": "2026-12-25"}]),
+            std::slice::from_ref(&fake_model),
+            "mcp",
+            Some("demo"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        drop(conn);
+
+        let drainer = AsyncEmbedDrainer::new();
+        let panicked = std::thread::spawn(|| panic!("simulated async embed worker panic"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !panicked.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(panicked.is_finished(), "panicking thread did not finish");
+
+        *drainer.worker.lock().unwrap() = Some(WorkerHandle {
+            shared: Arc::new((
+                Mutex::new(DrainerState {
+                    models: vec![prior_model.clone()],
+                    dirty: false,
+                    backfill: false,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            join: Some(panicked),
+        });
+
+        drainer.schedule(&db, std::slice::from_ref(&fake_model));
+        {
+            let guard = drainer.worker.lock().unwrap();
+            let handle = guard
+                .as_ref()
+                .expect("expected a respawned worker handle after panic");
+            let state = handle.shared.0.lock().unwrap();
+            assert!(state.models.contains(&prior_model));
+            assert!(state.models.contains(&fake_model));
+        }
+        drainer.shutdown();
+
+        let conn = crate::app::open(&db, false).unwrap();
+        let (attempts, err): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT attempts, last_error FROM async_embed_queue LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(attempts >= 1, "expected respawned worker to drain queue");
+        assert!(
+            err.unwrap_or_default()
+                .contains("unsupported embedding runtime: unsupported-test-runtime")
+        );
     }
 }

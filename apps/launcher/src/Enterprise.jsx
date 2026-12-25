@@ -1,3 +1,4 @@
+import "./enterprise.css";
 import { useEffect, useRef, useState } from "react";
 
 // Planned Footnote Enterprise modules (separate private commercial repository).

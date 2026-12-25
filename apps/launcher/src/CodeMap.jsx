@@ -17,8 +17,6 @@ import {
   X,
 } from "lucide-react";
 import "./codemap.css";
-import ELK from "elkjs/lib/elk-api.js";
-import ElkWorker from "elkjs/lib/elk-worker.min.js?worker";
 import {
   constellationNeighbors,
   layoutConstellation,
@@ -282,7 +280,55 @@ export const IO_ICONS = {
   tables: Database,
   routes: Route,
 };
-const createElk = () => new ELK({ workerFactory: () => new ElkWorker() });
+let elkBundlePromise = null;
+function loadElkBundle() {
+  if (!elkBundlePromise) {
+    elkBundlePromise = Promise.all([
+      import("elkjs/lib/elk-api.js"),
+      import("elkjs/lib/elk-worker.min.js?worker"),
+    ])
+      .then(([elkMod, workerMod]) => ({
+        ELK: elkMod.default ?? elkMod,
+        ElkWorker: workerMod.default ?? workerMod,
+      }))
+      .catch((err) => {
+        elkBundlePromise = null;
+        throw err;
+      });
+  }
+  return elkBundlePromise;
+}
+
+const createElk = () => {
+  let instance = null;
+  let terminated = false;
+  let pending = null;
+  return {
+    async layout(graph) {
+      if (terminated) throw new Error("Layout engine terminated");
+      if (!instance) {
+        pending ??= loadElkBundle()
+          .then(({ ELK, ElkWorker }) => {
+            if (terminated) return null;
+            instance = new ELK({ workerFactory: () => new ElkWorker() });
+            return instance;
+          })
+          .catch((err) => {
+            pending = null;
+            throw err;
+          });
+        await pending;
+      }
+      if (terminated || !instance) throw new Error("Layout engine terminated");
+      return instance.layout(graph);
+    },
+    terminateWorker() {
+      terminated = true;
+      instance?.terminateWorker?.();
+      instance = null;
+    },
+  };
+};
 
 export default function CodeMap({
   root,

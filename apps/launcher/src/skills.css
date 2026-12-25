@@ -1,0 +1,107 @@
+/* Skills screen (#457, #472, #59): review workbench, diff viewer, and sync control. */
+
+.skills { gap: 24px; }
+.skills > * { width: 100%; max-width: 1480px; }
+.skills .group { display: flex; flex-direction: column; gap: 10px; }
+.skills .heading { font: 600 18px / 24px var(--f-title); letter-spacing: -0.01em; color: var(--text);
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0; }
+.skills .heading:focus-visible { outline: 2px solid var(--acc); outline-offset: 3px; border-radius: var(--r-6); }
+.skills .heading .note { font: 400 var(--t-m) / 20px var(--f-ui); color: var(--mute); }
+.skills .count { font: 600 var(--t-s) / 20px var(--f-ui); color: var(--text); background: var(--raise); border-radius: var(--r-7);
+  padding: 0 8px; min-width: 24px; text-align: center; font-variant-numeric: tabular-nums; }
+.skills .copy, .skills .empty, .change, .change p, .skills-detail-reason { font-size: var(--t-ui); line-height: 20px; }
+.skills .copy { color: var(--mute); max-width: 60ch; }
+.skills .copy.cost { color: var(--text); }
+.skills .copy strong { color: var(--text); font-weight: 500; }
+.skills code { font-size: var(--t-s); color: var(--text); white-space: nowrap; }
+.skills .empty { padding: 12px 16px; max-width: 760px; }
+.skills .empty span { display: block; max-width: 60ch; }
+.skills .setting .toggle, .skills .setting .locked { margin-left: 0; }
+.skills-prereq { padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--line)); background: var(--raise);
+  border-radius: var(--r-ctl); display: flex; flex-direction: column; gap: 6px; max-width: 68ch; }
+.skills-themes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.theme-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--r-7); font-size: var(--t-xs);
+  color: var(--text); background: var(--raise); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.skills-sync-wrap { margin-left: auto; }
+.skills .btn { font-size: var(--t-m); padding: 4px 12px; }
+.skills .btn:active:not(:disabled) { background: var(--line2); color: var(--text); transform: translateY(1px); }
+
+.skills-split { display: grid; grid-template-columns: minmax(380px, 470px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.changes { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.skills:not(.is-wide) .changes { max-width: 760px; }
+.change { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-card); padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 6px; color: var(--mute); min-width: 0;
+  transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease), background-color var(--fast) var(--ease); }
+.change.surface { background: var(--obj-bg); border-color: var(--obj-border); }
+.change.skel-card { height: 156px; }
+.skills.is-wide .change { cursor: pointer; }
+.skills.is-wide .change:hover { border-color: var(--line2); }
+.change.is-selected { border-color: color-mix(in srgb, var(--acc) 55%, var(--line));
+  box-shadow: inset 3px 0 0 var(--acc), var(--obj-shadow-soft); }
+.change.is-busy, .skills-detail.is-busy { border-color: color-mix(in srgb, var(--acc) 50%, var(--line)); }
+.change .head { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; }
+.change .head .name, .skills-detail-title .name {
+  font: 500 var(--t-m) / 18px var(--f-mono); color: var(--text); overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--raise) 85%, transparent);
+  border: 1px solid var(--line); border-radius: var(--r-7); padding: 2px 8px;
+}
+.change .head .meta, .skills-detail-title .meta { font-size: var(--t-s); color: var(--dim); }
+.prov { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; font-size: var(--t-s); line-height: 18px; color: var(--mute); }
+.prov strong { color: var(--text); font-weight: 500; }
+.prov-chip { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: var(--r-6);
+  border: 1px solid var(--line); background: color-mix(in srgb, var(--bg) 55%, transparent);
+  color: var(--mute); font-size: var(--t-xs); line-height: 16px; }
+.prov-date { color: var(--dim); }
+.change .reason, .skills-detail-reason { color: var(--text); max-width: 60ch; }
+.change .files { font-size: var(--t-s); line-height: 18px; color: var(--dim); }
+.change .files code { font-size: var(--t-s); color: var(--mute); }
+.busy-status { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-s); font-weight: 500; color: var(--acc); white-space: nowrap; }
+
+.skills-detail { position: sticky; top: 0; display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; min-width: 0; }
+.skills-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap;
+  padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.skills-detail-id { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.skills-detail-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px;
+  font: 600 var(--t-brand) / 22px var(--f-title); color: var(--text); margin: 0; }
+.skills-detail-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.diff { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.diff figure { border: 1px solid var(--line); border-radius: var(--r-ctl); overflow: hidden; }
+.diff figcaption { padding: 5px 12px; background: var(--raise); border-bottom: 1px solid var(--line); font-size: var(--t-s); color: var(--mute); }
+.diff figure > p { padding: 8px 12px; }
+.diff pre { margin: 0; padding: 4px 0; line-height: 20px; color: var(--mute); font-variant-ligatures: none; }
+.diff pre > span:not(.sr-only) { display: grid; grid-template-columns: 4ch 5ch 2ch minmax(0, 1fr); padding-right: 12px; }
+.diff pre .t { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff pre i { padding-right: 1ch; text-align: right; font-style: normal; color: var(--mute); user-select: none; }
+.diff pre i + i { margin-right: 1ch; border-right: 1px solid var(--line); }
+.diff pre b { font-weight: 400; color: var(--dim); }
+.diff .add { background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--text); }
+.diff .add b { color: var(--ok); }
+.diff .del { background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--text); }
+.diff .del b { color: var(--warn); }
+.diff .fold { color: var(--dim); font-style: italic; }
+.diff pre > span.fold { padding-right: 0; }
+.diff .fold button { grid-column: 1 / -1; text-align: left; padding: 0 0 0 calc(9ch + 1px); color: var(--mute); font: inherit;
+  font-style: normal; background: color-mix(in srgb, var(--raise) 60%, transparent); border-radius: 0; }
+.diff .fold button:hover { color: var(--text); background: var(--raise); }
+.diff .fold .t { grid-column: 4; }
+
+.stat.skills-sync-stat { gap: 6px; padding-right: 10px; cursor: pointer; font-variant-numeric: tabular-nums;
+  transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), scale 220ms var(--spring); }
+.stat.skills-sync-stat .stat-ic { transition: color var(--fast) var(--ease), background-color var(--fast) var(--ease), scale 260ms var(--spring); }
+.skills-sync-ic { transition: rotate 320ms var(--spring); }
+button.stat.skills-sync-stat:hover:not(:disabled),
+button.stat.skills-sync-stat:focus-visible { border-color: var(--acc); color: var(--text); }
+button.stat.skills-sync-stat:hover:not(:disabled) .stat-ic,
+button.stat.skills-sync-stat:focus-visible .stat-ic { color: var(--acc-ink); background: var(--acc); scale: 1.06; }
+button.stat.skills-sync-stat:hover:not(:disabled) .skills-sync-ic,
+button.stat.skills-sync-stat:focus-visible .skills-sync-ic { rotate: 180deg; }
+button.stat.skills-sync-stat:active:not(:disabled) { scale: 0.96; }
+button.stat.skills-sync-stat.busy .skills-sync-ic { animation: spin 750ms linear infinite; }
+
+@container viewport (min-width: 960px) {
+  .skills .setting-body { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skills-sync-stat .stat-ic, .skills-sync-ic { transition: none !important; animation: none !important; scale: 1 !important; rotate: 0deg !important; }
+}

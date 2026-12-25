@@ -1,0 +1,94 @@
+/* Code screen (graph cards, symbol/impact split view, layers strata, DiffImpact, DeadCandidates). */
+
+.split { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; flex: none; align-items: start; }
+.split:not(:has(> .panel)) { grid-template-columns: 1fr; }
+.map, .ego { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-card); padding: 14px;
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.map figcaption, .ego figcaption { font-size: var(--t-s); }
+.map svg { align-self: center; }
+.ego { background: none; border: 0; padding: 0; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-card); padding: 14px;
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.panel .title { font: 600 var(--t-brand) var(--f-title); color: var(--text); overflow-wrap: anywhere; }
+.panel .title.mono { font: 500 var(--t-ui) var(--f-mono); }
+.panel .section { margin-top: 6px; }
+.sig { color: var(--text); overflow-wrap: anywhere; }
+.link { fill: none; stroke: var(--line2); }
+.link.on { stroke: var(--acc); stroke-opacity: 0.55; }
+.arrowhead { fill: var(--dim); }
+.block rect { fill: var(--bg); stroke: var(--line2); }
+.block.on rect { fill: var(--raise); stroke: var(--acc); }
+.block text { font: var(--t-s) var(--f-mono); fill: var(--mute); }
+.block .name, .block.on text { fill: var(--text); }
+.block .meta { font-size: var(--t-xs); fill: var(--dim); }
+g.block[role="button"] { cursor: pointer; }
+g.block[role="button"]:focus-visible rect { stroke: var(--acc); stroke-width: 2; }
+
+/* Symbol impact SVG text labels (Code.jsx Radius). */
+.zone-t { font: 600 var(--t-xs) var(--f-mono); fill: var(--mute); letter-spacing: 0.06em; text-transform: uppercase; }
+.link-t { font: var(--t-xs) var(--f-mono); fill: var(--mute); }
+
+/* Layers tab: the map read top to bottom (Strata direction, in launcher tokens). */
+.layers { display: grid; gap: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-card); padding: 4px 18px 14px; }
+.stratum { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 8px 24px; padding: 16px 0; border-bottom: 1px solid var(--rule); }
+.stratum .cells { display: flex; flex-wrap: wrap; gap: 10px; }
+.stratum .cell { display: grid; gap: 2px; min-width: 190px; padding: 10px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-ctl); }
+.stratum .cell .dimmed { font-size: var(--t-s); }
+.stratum .mems { font: 600 var(--t-xs) var(--f-ui); color: var(--warn); }
+.stratum .down { grid-column: 2; list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 6px 18px;
+  font: var(--t-s) var(--f-mono); color: var(--mute); }
+.stratum .down b { color: var(--text); font-weight: 500; }
+.stratum .down i { display: inline-block; height: 5px; margin-left: 6px; border-radius: var(--r-2); background: var(--line2); vertical-align: middle; }
+.stratum .down .heavy, .stratum .down .heavy b { color: var(--acc); }
+.stratum .down .heavy i { background: var(--acc); }
+.layers > .dimmed { padding-top: 12px; font-size: var(--t-s); }
+
+/* Impact list (DiffImpact.jsx). */
+.plain.impact li { align-items: baseline; gap: 8px; }
+.plain.impact .lvl { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--r-6); background: var(--raise);
+  font: 600 var(--t-xs) var(--f-mono); color: var(--text); }
+
+/* Registered graph cards (23 Nov 2026) */
+.graph-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 16px; }
+.graph-card { position: relative; isolation: isolate; display: grid; gap: 16px; padding: 18px 20px 16px; text-align: left; color: var(--mute);
+  font: inherit; cursor: pointer; border: 1px solid var(--obj-border); border-radius: var(--r-card);
+  transition: border-color 220ms var(--ease-out), translate 280ms var(--spring), box-shadow 280ms var(--ease-out);
+  animation: gc-rise 320ms var(--ease-out) backwards; animation-delay: calc(var(--i, 0) * 45ms); }
+@keyframes gc-rise { from { opacity: .35; translate: 0 10px; } }
+.graph-card::before, .graph-card::after { content: ""; position: absolute; inset: 0; border-radius: inherit; corner-shape: inherit; pointer-events: none;
+  opacity: 0; transition: opacity 220ms var(--ease-out); z-index: -1; }
+.graph-card::before { inset: -1px; padding: 1px; background: radial-gradient(240px circle at var(--x, 50%) var(--y, 0), var(--acc), transparent 65%);
+  -webkit-mask: linear-gradient(var(--black) 0 0) content-box, linear-gradient(var(--black) 0 0); -webkit-mask-composite: xor; mask-composite: exclude; z-index: 1; }
+.graph-card::after { background: radial-gradient(320px circle at var(--x, 50%) var(--y, 0), color-mix(in srgb, var(--acc) 9%, transparent), transparent 70%); }
+.graph-card:hover { translate: 0 -2px; border-color: color-mix(in srgb, var(--acc) 22%, var(--line)); box-shadow: var(--obj-shadow-hover); }
+.graph-card:hover::before, .graph-card:hover::after, .graph-card:focus-visible::after { opacity: 1; }
+.graph-card:active { translate: 0 0; transition-duration: 120ms; }
+.graph-card:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.gc-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+.gc-glyph { display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--r-10); color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 12%, transparent); border: 1px solid color-mix(in srgb, var(--acc) 24%, transparent); }
+.gc-id { display: grid; gap: 2px; min-width: 0; }
+.gc-id b { color: var(--text); font: 600 16px / 1.25 var(--f-title); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gc-id .path { font-size: var(--t-xs); color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gc-go { color: var(--dim); transition: translate 280ms var(--spring), color 220ms var(--ease-out); }
+.graph-card:hover .gc-go { color: var(--acc); translate: 3px 0; }
+.gc-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-top: 14px; border-top: 1px solid var(--line); }
+.gc-kpis > span { display: grid; gap: 4px; padding: 0 10px; border-left: 1px solid var(--line); min-width: 0; }
+.gc-kpis > span:first-child { padding-left: 0; border-left: 0; }
+.gc-kpis > span:last-child { padding-right: 0; }
+.gc-kpis b { color: var(--text); font: 600 19px / 1.1 var(--f-title); font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gc-kpis small { display: inline-flex; align-items: center; gap: 5px; color: var(--dim); font: var(--t-xs) var(--f-ui); white-space: nowrap; }
+.gc-kpis small svg { flex: none; }
+.back-btn { display: inline-flex; align-items: center; gap: 4px; }
+
+@container viewport (max-width: 960px) {
+  .split { grid-template-columns: 1fr; }
+}
+@supports (corner-shape: squircle) {
+  .gc-glyph { corner-shape: squircle; border-radius: var(--r-ctl); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .graph-card { animation: none; }
+  .graph-card:hover, .graph-card:hover .gc-go { translate: none; }
+}

@@ -2383,3 +2383,117 @@ fn encrypted_tantivy_and_fts5_align_chunks_title() {
         "encrypted Tantivy must not double-count title: s3={s3}, s4={s4}"
     );
 }
+
+#[test]
+fn extended_path_normalizes_without_double_prefix() {
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            filesystem::extended(Path::new(r"C:\foo\bar.tantivy")).unwrap(),
+            PathBuf::from(r"\\?\C:\foo\bar.tantivy")
+        );
+        assert_eq!(
+            filesystem::extended(Path::new(r"\\?\C:\foo\bar.tantivy")).unwrap(),
+            PathBuf::from(r"\\?\C:\foo\bar.tantivy")
+        );
+        assert_eq!(
+            filesystem::extended(Path::new(r"\\?\UNC\server\share\idx.tantivy")).unwrap(),
+            PathBuf::from(r"\\?\UNC\server\share\idx.tantivy")
+        );
+        assert_eq!(
+            filesystem::extended(Path::new(r"\\.\C:\foo\bar.tantivy")).unwrap(),
+            PathBuf::from(r"\\.\C:\foo\bar.tantivy")
+        );
+        assert_eq!(
+            filesystem::extended(Path::new(r"\\server\share\dir\idx.tantivy")).unwrap(),
+            PathBuf::from(r"\\?\UNC\server\share\dir\idx.tantivy")
+        );
+        assert_eq!(
+            filesystem::extended(Path::new(r"\\server\share\")).unwrap(),
+            PathBuf::from(r"\\?\UNC\server\share\")
+        );
+        assert_eq!(
+            filesystem::extended(Path::new(r"C:\a\b\..\c\nonexistent.tantivy")).unwrap(),
+            PathBuf::from(r"\\?\C:\a\c\nonexistent.tantivy")
+        );
+        let rel = filesystem::extended(Path::new("nonexistent_dir/sub.tantivy")).unwrap();
+        let rel_str = rel.to_string_lossy();
+        assert!(rel_str.starts_with(r"\\?\"), "got {rel_str}");
+        assert!(
+            rel_str.ends_with(r"\nonexistent_dir\sub.tantivy"),
+            "got {rel_str}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            filesystem::extended(Path::new("/tmp/nonexistent/a.tantivy")).unwrap(),
+            PathBuf::from("/tmp/nonexistent/a.tantivy")
+        );
+        assert_eq!(
+            filesystem::extended(Path::new("relative/a.tantivy")).unwrap(),
+            PathBuf::from("relative/a.tantivy")
+        );
+        assert_eq!(
+            filesystem::extended(Path::new(r"\\?\C:\foo\bar")).unwrap(),
+            PathBuf::from(r"\\?\C:\foo\bar")
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_long_path_above_max_path_builds_reopens_and_queries() {
+    let _g = exclusive_cache();
+    let t = tempfile::tempdir().unwrap();
+    let mut deep = t.path().to_path_buf();
+    const TARGET_DB_LEN: usize = 244;
+    let db_name = "long_lexical.db";
+    let mut remaining = TARGET_DB_LEN.saturating_sub(deep.as_os_str().len() + 1 + db_name.len());
+    let mut seg = 0_usize;
+    while remaining > 4 {
+        let take = remaining.min(48);
+        let part = format!("s{seg:02}_{}", "a".repeat(take - 4));
+        deep.push(part);
+        remaining = remaining.saturating_sub(take + 1);
+        seg += 1;
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let db_path = deep.join(db_name);
+    let db_len = db_path.as_os_str().len();
+    assert!(db_len < 260, "SQLite db path must be < 260, got {db_len}");
+
+    let c = crate::store::open(&db_path, true).unwrap();
+    let dir = dir_of(&c).unwrap();
+    let lock_len = dir.join(".tantivy-writer.lock").as_os_str().len();
+    let meta_len = dir.join(META).as_os_str().len();
+    assert!(
+        lock_len > 260 && meta_len > 260,
+        "expected derived paths > 260 (db={db_len}, lock={lock_len}, meta={meta_len})"
+    );
+
+    c.execute(
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','a.md','h1',1,'indexed','md')",
+        [],
+    )
+    .unwrap();
+    crate::store::add_chunk(&c, 1, "LongPath", None, 1, "hyperion signal alpha", "").unwrap();
+
+    // 1. Fresh staging build + publish + open.
+    assert_eq!(sync(&c).unwrap(), Some(1));
+    assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+    assert_eq!(top_ids(&c, "hyperion", 5).unwrap(), Some(vec![1]));
+
+    // 2. Evict cache so the next search exercises disk reopen (`Index::open_in_dir` + meta stamps).
+    unload();
+    assert_eq!(top_ids(&c, "hyperion", 5).unwrap(), Some(vec![1]));
+
+    // 3. Append a new chunk and sync (incremental commit + `write_built`).
+    crate::store::add_chunk(&c, 1, "LongPath", None, 2, "zephyr beacon beta", "").unwrap();
+    assert_eq!(sync(&c).unwrap(), Some(2));
+    assert_eq!(top_ids(&c, "zephyr", 5).unwrap(), Some(vec![2]));
+
+    // Clean up long derived dir cleanly before TempDir drops.
+    unload();
+    filesystem::remove_index(&dir).unwrap();
+}

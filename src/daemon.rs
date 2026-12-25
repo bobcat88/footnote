@@ -10,6 +10,7 @@
 //! one warm corpus shared by Claude Code, Codex and Gemini at the same time.
 use crate::mcp::{Shared, session_loop};
 use anyhow::{Context, Result};
+use footnote_core::state::FileUnlockGuard;
 #[cfg(not(windows))]
 use interprocess::local_socket::GenericFilePath;
 #[cfg(windows)]
@@ -300,7 +301,7 @@ fn live_instance_records_inner(
 
 // Several corpora may share a state directory. Serialize publication and cleanup
 // so an older daemon cannot remove a newer daemon's discovery files.
-fn records_lock(state: &Path) -> Result<std::fs::File> {
+fn records_lock(state: &Path) -> Result<FileUnlockGuard> {
     let path = state.join("daemon.records.lock");
     footnote_core::no_links(&path)?;
     let lock = std::fs::OpenOptions::new()
@@ -309,7 +310,7 @@ fn records_lock(state: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(&path)?;
     lock.lock()?;
-    Ok(lock)
+    Ok(FileUnlockGuard(lock))
 }
 
 fn remove_startup_record(state: &Path) -> Result<()> {
@@ -842,7 +843,7 @@ fn check_startup_backfill(shared: &Shared, state: &Path) {
 
 /// Hold the corpus's daemon lock for the life of the process: `None` when another daemon holds it. The OS drops the lock
 /// when the process ends, however it ends.
-fn lock_single_instance(endpoint: &str) -> Result<Option<std::fs::File>> {
+fn lock_single_instance(endpoint: &str) -> Result<Option<FileUnlockGuard>> {
     let state = crate::state::state_dir()?;
     crate::state::ensure_private_dir(&state)?;
     let file = std::fs::OpenOptions::new()
@@ -851,7 +852,7 @@ fn lock_single_instance(endpoint: &str) -> Result<Option<std::fs::File>> {
         .write(true)
         .open(state.join(format!("{endpoint}.lock")))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(FileUnlockGuard(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
@@ -928,10 +929,14 @@ pub fn is_running(state: &Path, db: &Path) -> bool {
     let Ok(file) = std::fs::File::open(lock_path) else {
         return false;
     };
-    matches!(
-        file.try_lock_shared(),
-        Err(std::fs::TryLockError::WouldBlock)
-    )
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _guard = FileUnlockGuard(file);
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
 }
 
 /// Connect to this corpus's daemon. Never spawns anything itself; `proxy` and the memory hook start one when none
@@ -2767,6 +2772,9 @@ mod tests {
             .open(&lock_path)
             .unwrap();
         lock.try_lock().unwrap();
+        // Unlock explicitly on drop: on Unix a concurrently forked child briefly inherits the fd
+        // until `execve()`, keeping a `flock(2)` lock alive across plain `close(2)` (#1025).
+        let lock = FileUnlockGuard(lock);
         assert!(is_running(state, &db), "held lock means running");
 
         drop(lock);

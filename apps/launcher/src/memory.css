@@ -1,0 +1,60 @@
+/* Memory browser, expandable memo rows, and Memory health card (#312). */
+
+.mem-list { gap: 8px; }
+.mem-row { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-card); padding: 10px 14px; gap: 6px; }
+.mem-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mem-actions { margin-left: auto; display: inline-flex; gap: 6px; }
+.mem-text { color: var(--text); font-size: var(--t-m); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mem-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+.review-list .mem-row { border-left: 2px solid var(--acc); }
+
+/* Expandable memos */
+.memos { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; interpolate-size: allow-keywords; }
+.memo { padding: 0; min-width: 0; }
+.memo.surface { background: var(--obj-bg-soft); box-shadow: var(--obj-shadow-soft); }
+.memo-head { display: grid; grid-template-columns: 16px 48px 26px minmax(0, 1fr) minmax(0, 160px) 72px 28px; align-items: center;
+  gap: 10px; padding: 6px 8px 6px 12px; cursor: pointer; }
+.memo-id { font: var(--t-xs) var(--f-mono); color: var(--acc); }
+.memo-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-m); text-align: left;
+  padding: 2px 0; border-radius: var(--r-4); }
+.memo-head:hover .memo-name { color: var(--acc); }
+.memo-date { font: var(--t-xs) var(--f-mono); color: var(--dim); text-align: right; white-space: nowrap; }
+.memo-scope { justify-self: start; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kind-ic { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: var(--r-7); color: var(--kc, var(--acc));
+  background: color-mix(in srgb, var(--kc, var(--acc)) 15%, transparent); }
+.kind-ic.preference { --kc: var(--c2); }
+.kind-ic.fact { --kc: var(--c1); }
+.kind-ic.fix { --kc: var(--c4); }
+.kind-ic.session { --kc: var(--c3); }
+.memo-body { height: 0; overflow: hidden; }
+.memo[data-open="true"] .memo-body { height: auto; }
+.memo-body > div { padding: 2px 14px 12px 102px; display: grid; gap: 8px; }
+.memo-text { color: var(--text); font-size: var(--t-m); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 92ch; }
+.memo-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--dim); font-size: var(--t-xs); align-items: center; }
+.memo-chev { color: var(--dim); transition: rotate 300ms var(--ease-out); }
+.memo[data-open="true"] .memo-chev { rotate: 90deg; color: var(--acc); }
+.memo.review .memo-head { grid-template-columns: 16px 48px 26px minmax(0, 1fr) minmax(0, 160px) 72px auto; }
+.memo.review { box-shadow: inset 3px 0 0 var(--acc), var(--obj-shadow-soft); }
+.memo-actions { display: flex; gap: 6px; }
+
+/* Memory health card (#312) */
+.mh { margin: 0 0 12px; }
+.mh .title h2 { display: inline-flex; align-items: center; gap: 8px; }
+.mh .mh-run { margin-left: auto; display: inline-flex; }
+.mh-last { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mh-line { display: flex; align-items: center; gap: 6px; color: var(--text); overflow-wrap: anywhere; }
+.mh-line.is-error { color: var(--warn); }
+.mh-fields { display: flex; flex-wrap: wrap; gap: 12px 32px; }
+.mh-field { display: flex; flex-direction: column; gap: 4px; min-width: 200px; }
+.mh-label { color: var(--mute); font-size: var(--t-s); }
+.mh-input { display: inline-flex; align-items: center; gap: 8px; }
+.mh-input .input { flex: none; width: 88px; text-align: right; font-variant-numeric: tabular-nums; }
+.mh-input .input[aria-invalid="true"] { border-color: var(--warn); }
+.mh-unit { color: var(--mute); font-size: var(--t-s); }
+
+@supports (corner-shape: squircle) {
+  .kind-ic { corner-shape: squircle; border-radius: var(--r-ctl); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .memo-body { transition: none; }
+}

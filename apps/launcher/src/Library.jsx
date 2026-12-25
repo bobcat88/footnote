@@ -1,3 +1,4 @@
+import "./library.css";
 import { useEffect, useId, useRef, useState } from "react";
 import { BookOpen, Cpu, Globe } from "lucide-react";
 import { cancelInstall, footnote, footnoteFresh, invalidateCache, mb, num, pollVisible, restartApp } from "./data.js";

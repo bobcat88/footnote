@@ -140,9 +140,13 @@ fn load_pdfium_with<T>(
         };
     }
 
-    // 2..4. Ordered local discovery: <state>/plugins/pdfium/ -> <state>/modules/pdfium/ -> .venv/.../pypdfium2_raw/.
+    // 2..4. Ordered local discovery: <plugins>/pdfium/ -> <state>/modules/pdfium/ -> .venv/.../pypdfium2_raw/.
     let candidates = discovery_candidates(state, exe, python, lib_name);
-    let plugin_candidate = state.map(|s| s.join("plugins").join(PDFIUM_PLUGIN_ID).join(lib_name));
+    let plugin_candidate = state.map(|s| {
+        footnote_core::state::plugins_dir(s)
+            .join(PDFIUM_PLUGIN_ID)
+            .join(lib_name)
+    });
     for path in candidates {
         if plugin_candidate.as_deref() == Some(path.as_path())
             && let Some(state_dir) = state
@@ -272,10 +276,7 @@ fn verify_plugin_pdfium_cached_at(
     check_plugin_policy_at(policy_file.clone(), PDFIUM_PLUGIN_ID)
         .map_err(VerifyPluginError::Policy)?;
     let meta = checked_regular_file(lib_path).map_err(VerifyPluginError::Other)?;
-    let receipt_path = state
-        .join("plugins")
-        .join(PDFIUM_PLUGIN_ID)
-        .join("installed.json");
+    let receipt_path = footnote_core::plugin_verify::receipt_path(state, PDFIUM_PLUGIN_ID);
     const MAX_RECEIPT_BYTES: u64 = 65_536;
     let receipt_bytes = checked_regular_file(&receipt_path)
         .ok()
@@ -362,10 +363,14 @@ fn discovery_candidates(
         }
     };
 
-    // Priority 2: <state>/plugins/pdfium/<libname> (signed #388 plugin)
-    // Priority 3: <state>/modules/pdfium/<libname> (manual/legacy module path)
+    // Priority 2: <plugins>/pdfium/<libname> (signed #388 plugin; honors FOOTNOTE_PLUGINS_DIR / FOOTNOTE_RUNTIME_DIR)
+    // Priority 3: <state>/modules/pdfium/<libname> (manual/legacy module path on writable state)
     if let Some(state) = state_dir {
-        push_unique(state.join("plugins").join(PDFIUM_PLUGIN_ID).join(lib_name));
+        push_unique(
+            footnote_core::state::plugins_dir(state)
+                .join(PDFIUM_PLUGIN_ID)
+                .join(lib_name),
+        );
         push_unique(state.join("modules").join("pdfium").join(lib_name));
     }
 
@@ -761,4 +766,114 @@ fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
 
     let extraction = Extraction::from_pages(pages, PDF_EXTRACTOR)?;
     Ok(PdfOutcome::Extracted(extraction))
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    #[test]
+    fn pdfium_discovery_and_verify_honor_plugins_override_and_refuse_links() {
+        const CHILD: &str = "FOOTNOTE_PDFIUM_OVERRIDE_CHILD";
+        let lib_name = OsStr::new("pdfium.testlib");
+        if let Ok(mode) = std::env::var(CHILD) {
+            let tmp = tempfile::tempdir().unwrap();
+            let empty_state = tmp.path().join("empty-state");
+            fs::create_dir_all(&empty_state).unwrap();
+            let missing_policy = Some(tmp.path().join("no-policy.json"));
+            let mut bound = Vec::new();
+            let got = load_pdfium_with(
+                missing_policy,
+                None,
+                Some(&empty_state),
+                None,
+                None,
+                lib_name,
+                false,
+                |p| {
+                    bound.push(p.to_path_buf());
+                    p.is_file().then(|| p.to_path_buf())
+                },
+                || None,
+            );
+            match mode.as_str() {
+                "valid" => {
+                    let expected = footnote_core::state::plugins_dir(&empty_state)
+                        .join(PDFIUM_PLUGIN_ID)
+                        .join(lib_name);
+                    assert_eq!(got, Some(expected));
+                    let candidates = discovery_candidates(Some(&empty_state), None, None, lib_name);
+                    assert!(
+                        candidates
+                            .contains(&empty_state.join("modules").join("pdfium").join(lib_name)),
+                        "modules/pdfium must remain on writable state"
+                    );
+                }
+                "refused" => {
+                    assert_eq!(got, None, "linked or tampered override must not bind");
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path().join("shared-plugins");
+        let pdf_dir = plugins.join(PDFIUM_PLUGIN_ID);
+        fs::create_dir_all(&pdf_dir).unwrap();
+        let lib = pdf_dir.join(lib_name);
+        let payload = b"fake-pdfium-lib";
+        fs::write(&lib, payload).unwrap();
+        let receipt = serde_json::json!({
+            "id": PDFIUM_PLUGIN_ID,
+            "version": env!("CARGO_PKG_VERSION"),
+            "abi_version": PDFIUM_ABI_VERSION,
+            "platform": footnote_core::plugin_verify::current_platform(),
+            "sha256": footnote_core::hash(payload),
+        });
+        fs::write(pdf_dir.join("installed.json"), receipt.to_string()).unwrap();
+
+        let run_child = |mode: &str, dir: &Path| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pdf::override_tests::pdfium_discovery_and_verify_honor_plugins_override_and_refuse_links",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("FOOTNOTE_PLUGINS_DIR", dir)
+                .env_remove("FOOTNOTE_RUNTIME_DIR")
+                .env_remove("FOOTNOTE_MODELS_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_child("valid", &plugins);
+
+        let link_plugins = tmp.path().join("link-plugins");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_plugins)
+                .arg(&plugins)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&plugins, &link_plugins).unwrap();
+        }
+        run_child("refused", &link_plugins);
+
+        fs::write(&lib, b"tampered-pdfium-lib").unwrap();
+        run_child("refused", &plugins);
+    }
 }

@@ -45,9 +45,10 @@ fn keyed_connection(path: &Path, flags: OpenFlags, key: &[u8; 32]) -> Result<Con
     if cipher.is_empty() {
         bail!("SQLCipher is unavailable");
     }
+    enable_cipher_memory_security(&c)?;
+    protect_temporary_storage(&c)?;
     let raw_key = sqlcipher_raw_key(key);
     c.key(Some(rusqlite::MAIN_DB), raw_key.as_bytes(), false)?;
-    protect_temporary_storage(&c)?;
     let cipher_active: String = c.pragma_query_value(None, "cipher_status", |r| r.get(0))?;
     if cipher_active != "1" {
         bail!("SQLCipher encryption is not active");
@@ -60,21 +61,39 @@ fn keyed_connection(path: &Path, flags: OpenFlags, key: &[u8; 32]) -> Result<Con
 }
 
 #[cfg(feature = "encryption")]
+fn enable_cipher_memory_security(c: &Connection) -> Result<()> {
+    c.pragma_update(None, "cipher_memory_security", "ON")?;
+    let mem_security: String =
+        c.pragma_query_value(None, "cipher_memory_security", |r| r.get(0))?;
+    if mem_security != "1" {
+        bail!("SQLCipher memory security is not active");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "encryption")]
 fn protect_temporary_storage(c: &Connection) -> Result<()> {
-    let compile_options: Option<String> =
-        c.query_row("SELECT sqlite_compileoption_get(0)", [], |r| r.get(0))?;
-    if compile_options.is_none() {
+    let mut saw_compile_options = false;
+    let mut forced_disk = false;
+    c.pragma_query(None, "compile_options", |r| {
+        let opt: String = r.get(0)?;
+        saw_compile_options = true;
+        if opt.eq_ignore_ascii_case("TEMP_STORE=0") {
+            forced_disk = true;
+        }
+        Ok(())
+    })?;
+    if !saw_compile_options {
         bail!("cannot verify SQLite temporary-storage configuration");
     }
-    let forced_disk: bool = c.query_row(
-        "SELECT sqlite_compileoption_used('TEMP_STORE=0')",
-        [],
-        |r| r.get(0),
-    )?;
     if forced_disk {
         bail!("SQLite is configured to force temporary files to disk");
     }
     c.pragma_update(None, "temp_store", "MEMORY")?;
+    let temp_store: i64 = c.pragma_query_value(None, "temp_store", |r| r.get(0))?;
+    if temp_store != 2 {
+        bail!("SQLite temporary storage is not set to MEMORY (temp_store={temp_store})");
+    }
     Ok(())
 }
 
@@ -121,12 +140,7 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
     )?;
     protect_temporary_storage(&c)?;
     c.busy_timeout(BUSY)?;
-    c.pragma_update(None, "cipher_memory_security", "ON")?;
-    let mem_security: String =
-        c.pragma_query_value(None, "cipher_memory_security", |r| r.get(0))?;
-    if mem_security != "1" {
-        bail!("SQLCipher memory security is not active");
-    }
+    enable_cipher_memory_security(&c)?;
     let raw_key = sqlcipher_raw_key(key);
     // Key main via sqlite3_key_v2 so ATTACH inherits the key without binding it as a SQL parameter.
     c.key(Some(rusqlite::MAIN_DB), raw_key.as_bytes(), false)?;
@@ -187,4 +201,53 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
     drop(verify);
     temp.persist_noclobber(output).map_err(|e| e.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{open_encrypted, open_encrypted_existing};
+    use anyhow::Result;
+    use rusqlite::Connection;
+
+    fn assert_keyed_security_pragmas(c: &Connection) -> Result<()> {
+        let mem_security: String =
+            c.pragma_query_value(None, "cipher_memory_security", |r| r.get(0))?;
+        assert_eq!(mem_security, "1");
+        let temp_store: i64 = c.pragma_query_value(None, "temp_store", |r| r.get(0))?;
+        assert_eq!(temp_store, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn open_encrypted_enables_memory_security_and_memory_temp_store() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store.db");
+        let key = [0x5au8; 32];
+
+        let rw = open_encrypted(&path, true, &key)?;
+        assert_keyed_security_pragmas(&rw)?;
+        drop(rw);
+
+        let ro = open_encrypted(&path, false, &key)?;
+        assert_keyed_security_pragmas(&ro)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_encrypted_existing_enables_memory_security_and_memory_temp_store() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store.db");
+        let key = [0x3cu8; 32];
+
+        let init = open_encrypted(&path, true, &key)?;
+        drop(init);
+
+        let rw = open_encrypted_existing(&path, true, &key)?;
+        assert_keyed_security_pragmas(&rw)?;
+        drop(rw);
+
+        let ro = open_encrypted_existing(&path, false, &key)?;
+        assert_keyed_security_pragmas(&ro)?;
+        Ok(())
+    }
 }

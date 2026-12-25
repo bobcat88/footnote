@@ -39,11 +39,14 @@ pub const fn current_platform() -> &'static str {
     }
 }
 
-/// Path to a plugin's install receipt: `<state>/plugins/<plugin_id>/installed.json`. Does not check `plugin_id`: use it only
-/// with fixed ids, and [`checked_receipt_path`] for anything else.
+/// Path to a plugin's install receipt: `<plugins dir>/<plugin_id>/installed.json` (honoring
+/// `FOOTNOTE_PLUGINS_DIR` / `FOOTNOTE_RUNTIME_DIR` overrides). Does not check `plugin_id`: use it
+/// only with fixed ids, and [`checked_receipt_path`] for anything else.
 #[must_use]
 pub fn receipt_path(state: &Path, plugin_id: &str) -> PathBuf {
-    state.join("plugins").join(plugin_id).join("installed.json")
+    crate::state::plugins_dir(state)
+        .join(plugin_id)
+        .join("installed.json")
 }
 
 /// [`receipt_path`] for a `plugin_id` that must be one plain path segment: no separators, `.`/`..`, drive prefix or NUL.
@@ -700,5 +703,127 @@ mod tests {
             "DEMO{}",
             std::env::consts::DLL_SUFFIX.to_ascii_uppercase()
         )));
+    }
+
+    #[test]
+    fn verify_single_file_plugin_honors_override_and_refuses_links_and_tampering() {
+        const CHILD: &str = "FOOTNOTE_PLUGIN_VERIFY_OVERRIDE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let tmp = tempdir().unwrap();
+            let empty_state = tmp.path().join("empty-state");
+            fs::create_dir_all(&empty_state).unwrap();
+            let plugins_root = PathBuf::from(std::env::var_os("FOOTNOTE_PLUGINS_DIR").unwrap());
+            let lib_path = plugins_root.join("demo").join("demo.bin");
+            let missing_policy = Some(tmp.path().join("no-policy.json"));
+
+            let mode = std::env::var(CHILD).unwrap();
+            match mode.as_str() {
+                "valid" => {
+                    assert_eq!(
+                        receipt_path(&empty_state, "demo"),
+                        plugins_root.join("demo").join("installed.json")
+                    );
+                    verify_single_file_plugin_at(
+                        &empty_state,
+                        "demo",
+                        1,
+                        "1.2.3",
+                        &lib_path,
+                        missing_policy,
+                    )
+                    .expect("valid plugin in FOOTNOTE_PLUGINS_DIR must verify");
+                }
+                "tampered" | "linked" => {
+                    let err = verify_single_file_plugin_at(
+                        &empty_state,
+                        "demo",
+                        1,
+                        "1.2.3",
+                        &lib_path,
+                        missing_policy,
+                    )
+                    .expect_err("tampered or linked plugin override must fail");
+                    if mode == "linked" {
+                        assert!(
+                            err.to_string().contains("symlink")
+                                || err.to_string().contains("reparse"),
+                            "expected link refusal, got: {err}"
+                        );
+                    } else {
+                        assert!(
+                            err.to_string().contains("SHA-256 mismatch"),
+                            "expected SHA-256 mismatch, got: {err}"
+                        );
+                    }
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let tmp = tempdir().unwrap();
+        let real_plugins = tmp.path().join("shared-plugins");
+        let demo_dir = real_plugins.join("demo");
+        fs::create_dir_all(&demo_dir).unwrap();
+        let lib_path = demo_dir.join("demo.bin");
+        let payload = b"signed-demo-bytes";
+        fs::write(&lib_path, payload).unwrap();
+        let receipt = serde_json::json!({
+            "id": "demo",
+            "version": "1.2.3",
+            "abi_version": 1,
+            "platform": current_platform(),
+            "sha256": crate::hash(payload),
+        });
+        fs::write(
+            demo_dir.join("installed.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        let run_child = |mode: &str, plugins_dir: &Path| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "plugin_verify::tests::verify_single_file_plugin_honors_override_and_refuses_links_and_tampering",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("FOOTNOTE_PLUGINS_DIR", plugins_dir)
+                .env_remove("FOOTNOTE_RUNTIME_DIR")
+                .env_remove("FOOTNOTE_MODELS_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_child("valid", &real_plugins);
+
+        // Symlink / NTFS junction override must be refused.
+        let link_plugins = tmp.path().join("link-plugins");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_plugins)
+                .arg(&real_plugins)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_plugins, &link_plugins).unwrap();
+        }
+        run_child("linked", &link_plugins);
+
+        // Tampered binary in override dir must fail SHA-256 verification.
+        fs::write(&lib_path, b"tampered-bytes").unwrap();
+        run_child("tampered", &real_plugins);
     }
 }

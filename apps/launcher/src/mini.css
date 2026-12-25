@@ -1,0 +1,40 @@
+/* The mini widget fills its opaque window. Its border matches the Windows window region. */
+html.mini-win, html.mini-win body { background: var(--bg); }
+.mw { height: 100%; display: grid; grid-template-rows: 34px minmax(0, 1fr) 34px; overflow: hidden;
+  border: 1px solid var(--obj-border); border-radius: var(--r-card);
+  box-shadow: inset 0 1px 0 var(--hi2);
+  background:
+    radial-gradient(260px 160px at 85% -10%, color-mix(in srgb, var(--acc) 18%, transparent), transparent 70%),
+    radial-gradient(220px 160px at 0% 120%, color-mix(in srgb, var(--acc2) 12%, transparent), transparent 70%),
+    var(--bg);
+  user-select: none; }
+.mw-top { display: flex; align-items: center; gap: 8px; padding: 0 6px 0 14px; }
+.mw-title { font: 600 var(--t-m) var(--f-title); color: var(--text); flex: 1; }
+.mw-ctl { display: inline-flex; gap: 2px; }
+.mw-track { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; overscroll-behavior: contain; }
+.mw-track::-webkit-scrollbar { display: none; }
+.mw-card { flex: 0 0 100%; scroll-snap-align: start; display: grid; align-content: center; gap: 4px; padding: 0 20px; min-width: 0; }
+.mw-kicker { display: inline-flex; align-items: center; gap: 8px; font: 500 var(--t-xs) var(--f-ui); color: var(--dim);
+  text-transform: uppercase; letter-spacing: 0.08em; }
+.mw-ic { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: var(--r-7); color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 15%, transparent); }
+.mw-card.bad .mw-ic { color: var(--white); background: var(--bad); }
+.mw-card.warn .mw-ic { color: var(--warn); background: color-mix(in srgb, var(--warn) 15%, transparent); }
+.mw-card.ok .mw-ic { color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
+.mw-big { font: 700 38px / 1.05 var(--f-title); color: var(--text); letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mw-card.bad .mw-big { color: var(--bad); }
+.mw-sub { color: var(--mute); font-size: var(--t-s); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mw-open { justify-self: start; display: inline-flex; align-items: center; gap: 3px; margin-top: 4px; min-width: 24px; min-height: 24px; padding: 4px 8px 4px 0;
+  color: var(--acc); font-size: var(--t-s); border-radius: var(--r-6); }
+.mw-open:hover { color: var(--text); }
+.mw-foot { display: flex; align-items: center; justify-content: space-between; padding: 0 8px; }
+.mw-dots { display: inline-flex; gap: 0; align-items: center; }
+.mw-dots button { min-width: 24px; min-height: 24px; padding: 0; display: inline-grid; place-items: center; border-radius: var(--r-6); }
+.mw-dots button::before { content: ""; width: 8px; height: 4px; border-radius: var(--r-2); background: color-mix(in srgb, var(--dim) 45%, transparent);
+  transition: background-color 200ms var(--ease); }
+.mw-dots button[aria-selected="true"]::before { width: 18px; background: var(--acc); }
+
+@supports (corner-shape: squircle) {
+  .mw-ic { corner-shape: squircle; border-radius: var(--r-ctl); }
+}

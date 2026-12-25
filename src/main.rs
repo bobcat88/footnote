@@ -152,12 +152,28 @@ fn tune_daemon_allocator_if_needed() {
     }
 }
 
+/// Flush standard streams and exit via `ExitProcess` (`std::process::exit(0)`) instead of returning to
+/// the MSVC CRT's `exit()` (#1052). ONNX Runtime is statically linked into `footnote.exe`, so its
+/// `DllMain` shutdown guard (`g_is_shutting_down`) is absent; CRT static destructors otherwise tear down
+/// ORT globals while `ENCODERS` and ORT worker threads are still alive, causing intermittent `0xC0000005`
+/// crashes at teardown.
+#[cfg(all(windows, target_env = "msvc"))]
+fn exit_skipping_crt_destructors() -> ! {
+    use std::io::Write;
+    // lint-ignore: let-underscore-write - best-effort flush immediately before ExitProcess
+    let _ = std::io::stdout().flush();
+    // lint-ignore: let-underscore-write - best-effort flush immediately before ExitProcess
+    let _ = std::io::stderr().flush();
+    std::process::exit(0);
+}
+
 /// MSVC builds link with an 8 MB main-thread stack (build.rs), so the command runs on the main thread (#247).
 #[cfg(all(windows, target_env = "msvc"))]
 fn main() {
     #[cfg(feature = "mimalloc")]
     semantic::register_heap_trim_hook(daemon::trim_rust_allocator);
     app::run();
+    exit_skipping_crt_destructors();
 }
 
 /// Everywhere else the main thread's stack is not under our control (Windows GNU gives 1 MB, Linux takes `ulimit -s`, which
@@ -218,5 +234,45 @@ mod allocator_tuning_tests {
     #[test]
     fn tune_daemon_allocator_is_safe_to_call() {
         tune_daemon_allocator_if_needed();
+    }
+}
+
+#[cfg(all(test, windows, target_env = "msvc"))]
+mod msvc_exit_tests {
+    use super::exit_skipping_crt_destructors;
+
+    const CHILD_ENV: &str = "FOOTNOTE_TEST_MSVC_ATEXIT_CHILD";
+    const SENTINEL_EXIT_CODE: i32 = 42;
+
+    extern "C" fn sentinel_atexit_handler() {
+        std::process::exit(SENTINEL_EXIT_CODE);
+    }
+
+    #[test]
+    fn exit_helper_skips_msvc_crt_atexit_handlers() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            unsafe extern "C" {
+                fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+            }
+            // SAFETY: `sentinel_atexit_handler` is an `extern "C" fn()` that terminates cleanly without unwinding.
+            let registered = unsafe { atexit(sentinel_atexit_handler) };
+            assert_eq!(registered, 0, "atexit registration must succeed");
+            exit_skipping_crt_destructors();
+        }
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "msvc_exit_tests::exit_helper_skips_msvc_crt_atexit_handlers",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "expected child to exit 0 via exit_skipping_crt_destructors (sentinel atexit code is {SENTINEL_EXIT_CODE})"
+        );
     }
 }

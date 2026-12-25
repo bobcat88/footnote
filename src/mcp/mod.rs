@@ -854,7 +854,7 @@ fn emit(out: &mut impl Write, message: &Value) -> Result<()> {
         let id = message.get("id").filter(|id| id.to_string().len() <= 1024);
         let id = id.cloned().unwrap_or(Value::Null);
         let text = "error: response exceeds the 1 MB wire limit; narrow the request";
-        let reply = if message.get("result").is_some() {
+        let reply = if message["result"]["content"].is_array() {
             rpc_ok(id, tool_envelope(text.into(), true))
         } else {
             rpc_error(id, -32000, text)
@@ -1354,7 +1354,7 @@ struct DbStamp {
 #[cfg(feature = "memory")]
 fn db_change_counter(db: &Path) -> Option<u32> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(db).ok()?;
+    let mut f = footnote_core::state::open_regular_read(db).ok()?;
     f.seek(SeekFrom::Start(24)).ok()?;
     let mut buf = [0u8; 4];
     f.read_exact(&mut buf).ok()?;
@@ -2169,14 +2169,28 @@ fn recorded_project_roots(state: &std::path::Path) -> std::sync::Arc<Vec<PathBuf
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Entry>>> =
         std::sync::OnceLock::new();
     let dir = state.join("projects");
+    if footnote_core::no_links(&dir).is_err() {
+        return std::sync::Arc::new(Vec::new());
+    }
     let mut stamp: Option<Stamp> = Some(Vec::new());
     let mut files = Vec::new();
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        match (&mut stamp, e.metadata()) {
-            (Some(st), Ok(m)) => st.push((e.file_name(), m.len(), m.modified().ok())),
-            _ => stamp = None,
+        let path = e.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
         }
-        files.push(e.path());
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) => {
+                if footnote_core::is_link_meta(&m) || !m.is_file() {
+                    continue;
+                }
+                if let Some(st) = &mut stamp {
+                    st.push((e.file_name(), m.len(), m.modified().ok()));
+                }
+            }
+            Err(_) => stamp = None,
+        }
+        files.push(path);
     }
     if let Some(st) = &mut stamp {
         st.sort();
@@ -2195,7 +2209,9 @@ fn recorded_project_roots(state: &std::path::Path) -> std::sync::Arc<Vec<PathBuf
     let roots: std::sync::Arc<Vec<PathBuf>> = std::sync::Arc::new(
         files
             .iter()
-            .filter_map(|f| serde_json::from_slice::<Value>(&std::fs::read(f).ok()?).ok())
+            .filter_map(|f| {
+                serde_json::from_slice::<Value>(&footnote_core::bounded_read(f).ok()?).ok()
+            })
             .filter_map(|v| std::fs::canonicalize(std::path::Path::new(v["path"].as_str()?)).ok())
             .collect(),
     );

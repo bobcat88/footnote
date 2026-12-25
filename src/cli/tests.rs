@@ -297,3 +297,105 @@ fn run_max_bytes_parses_with_a_floor() {
     assert!(parse(&["run", "--max-bytes", "511", "--", "ls"]).is_err());
     assert!(parse(&["run", "--max-bytes", "lots", "--", "ls"]).is_err());
 }
+
+#[test]
+fn search_strict_hybrid_flag_parses_defaults_and_combinations() {
+    let default_cli = parse(&["search", "wal checkpoint"]).expect("default search");
+    assert!(matches!(
+        default_cli.command,
+        Action::Search {
+            strict_hybrid: false,
+            mode: None,
+            ..
+        }
+    ));
+
+    let strict_cli = parse(&[
+        "search",
+        "wal checkpoint",
+        "--mode",
+        "hybrid",
+        "--strict-hybrid",
+        "--model",
+        "models/minilm",
+    ])
+    .expect("strict hybrid search");
+    match strict_cli.command {
+        Action::Search {
+            query,
+            mode,
+            model,
+            strict_hybrid,
+            ..
+        } => {
+            assert_eq!(query.as_deref(), Some("wal checkpoint"));
+            assert_eq!(mode.as_deref(), Some("hybrid"));
+            assert_eq!(model, vec![PathBuf::from("models/minilm")]);
+            assert!(strict_hybrid);
+        }
+        _ => panic!("expected Action::Search"),
+    }
+
+    let lexical_strict = parse(&["search", "wal", "--mode", "lexical", "--strict-hybrid"])
+        .expect("clap accepts combination; app rejects at runtime");
+    assert!(matches!(
+        lexical_strict.command,
+        Action::Search {
+            strict_hybrid: true,
+            mode: Some(ref m),
+            ..
+        } if m == "lexical"
+    ));
+}
+
+#[test]
+fn search_batch_flag_parses_and_rejects_conflicts() {
+    let cli = parse(&["search", "--batch", "-"]).expect("search --batch -");
+    assert!(cli.db.is_none());
+    assert!(matches!(
+        cli.command,
+        Action::Search {
+            query: None,
+            batch: Some(ref src),
+            ..
+        } if src == "-"
+    ));
+
+    // Invalid --batch values and missing query without --batch.
+    assert!(parse(&["search", "--batch", "requests.jsonl"]).is_err());
+    assert!(parse(&["search", "--batch", ""]).is_err());
+    assert!(parse(&["search"]).is_err());
+
+    // Positional query and every per-query flag conflict with --batch.
+    for args in [
+        &["search", "--batch", "-", "wal"][..],
+        &["search", "--batch", "-", "--mode", "hybrid"][..],
+        &["search", "--batch", "-", "--mode", "lexical"][..],
+        &["search", "--batch", "-", "--model", "models/minilm"][..],
+        &["search", "--batch", "-", "--limit", "5"][..],
+        &["search", "--batch", "-", "--limit", "8"][..],
+        &["search", "--batch", "-", "--technology", "sqlite"][..],
+        &["search", "--batch", "-", "--project", "footnote"][..],
+        &["search", "--batch", "-", "--tested-version", "1.0"][..],
+        &["search", "--batch", "-", "--status", "validated"][..],
+        &["search", "--batch", "-", "--per-source", "2"][..],
+        &["search", "--batch", "-", "--strict-hybrid"][..],
+        &["search", "--batch", "-", "--db", "a.db"][..],
+    ] {
+        assert!(parse(args).is_err(), "expected clap error for {args:?}");
+    }
+
+    // Top-level --db parses on Cli and is rejected by search_batch::validate_cli.
+    let with_db = parse(&["--db", "a.db", "search", "--batch", "-"])
+        .expect("top-level --db parses on Cli before batch CLI validation");
+    match &with_db.command {
+        Action::Search {
+            batch: Some(src), ..
+        } => {
+            let err = crate::app::search_batch::validate_cli(with_db.db.as_deref(), src)
+                .expect_err("top-level --db must be rejected with --batch");
+            assert!(err.to_string().contains("--db"), "{err:#}");
+        }
+        _ => panic!("expected Action::Search with --batch"),
+    }
+}

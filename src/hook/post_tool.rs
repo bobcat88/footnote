@@ -14,7 +14,9 @@ use super::{
         SharedDeliverySync, TurnIntent, load_session, resolve_turn_state, safe_session_id,
         save_session_preserving_delivery, session_path,
     },
-    git::{HeadState, Repo, RepoFacts, git_run_raw, is_valid_oid, project_of_repo},
+    git::{
+        HeadState, Repo, RepoFacts, git_run_raw, is_valid_oid, project_of_repo, quick_git_timeout,
+    },
     note_recall_outcome,
     pre_tool::{
         TOOL_MOMENT_LIMIT, hook_tool_input, hook_tool_name, is_non_personal_in_scope,
@@ -24,9 +26,9 @@ use super::{
 };
 use anyhow::Result;
 use serde_json::Value;
+use std::path::Path;
 #[cfg(feature = "code")]
 use std::path::PathBuf;
-use std::{path::Path, time::Duration};
 
 pub(super) fn exit_code_of(v: &Value) -> Option<i64> {
     let keys = [
@@ -263,7 +265,7 @@ pub(super) fn branch_changed_anchors(repo: &RepoFacts) -> Vec<String> {
                 "--no-textconv",
                 &range,
             ],
-            Duration::from_millis(800),
+            quick_git_timeout(800),
         ) {
             for raw in out.split('\0') {
                 if !raw.is_empty()
@@ -287,7 +289,7 @@ pub(super) fn branch_changed_anchors(repo: &RepoFacts) -> Vec<String> {
                 "--ignore-submodules=all",
                 "--untracked-files=normal",
             ],
-            Duration::from_millis(500),
+            quick_git_timeout(500),
         ) {
             for raw in parse_porcelain_z(&out) {
                 if let Some(a) = footnote_memory::anchor(&raw) {
@@ -309,7 +311,7 @@ pub(super) fn branch_changed_anchors(repo: &RepoFacts) -> Vec<String> {
                 "--no-textconv",
                 "HEAD",
             ],
-            Duration::from_millis(500),
+            quick_git_timeout(500),
         )
     {
         for raw in out.split('\0') {
@@ -870,8 +872,8 @@ pub(super) fn handle_post_tool_failure(
         .has_session_id
         .then(|| SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false));
     let signals = extract_task_signals(&combined, &e.cwd);
-    let (mut conn, mut list) = timed("hook.failed_command", SpanStart::Skip, || -> Result<_> {
-        let conn = crate::app::open(&db, true)?;
+    let (conn, mut list) = timed("hook.failed_command", SpanStart::Skip, || -> Result<_> {
+        let conn = crate::app::open(&db, false)?;
         let list = crate::memory::match_error_signatures(
             &conn,
             &signatures,
@@ -948,6 +950,7 @@ pub(super) fn handle_post_tool_failure(
             }
         }
     }
+    drop(conn);
     for (idx, m) in fixes.into_iter().enumerate() {
         let score = if m["kind"].as_str() == Some("fix") {
             0.94 - (idx as f64) * 0.03
@@ -1015,7 +1018,8 @@ pub(super) fn handle_post_tool_failure(
                 signal: "failed_command",
             })
             .collect();
-        let _ = crate::memory::record_recurrences(&mut conn, &hits);
+        let _ = crate::app::open(&db, true)
+            .and_then(|mut write_conn| crate::memory::record_recurrences(&mut write_conn, &hits));
     }
     let hit_ids: Vec<Value> = allocated
         .memories

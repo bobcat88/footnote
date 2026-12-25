@@ -108,10 +108,7 @@ pub(crate) fn lock_file_shared_if_exists(lock_path: &Path) -> Option<FileLock> {
     if footnote_core::no_links(lock_path).is_err() {
         return None;
     }
-    let file = std::fs::File::open(lock_path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = footnote_core::state::open_regular_read(lock_path).ok()?;
     file.lock_shared().ok()?;
     Some(FileUnlockGuard(file))
 }
@@ -203,5 +200,49 @@ mod tests {
         drop(guard);
         other.try_lock().unwrap();
         assert!(lock_file_exclusive(dir.path()).is_err(), "a folder");
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn shared_lock_if_exists_skips_missing_and_links_and_locks_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let lock_path = real_dir.join("state.lock");
+
+        // Missing lock file returns None without creating an orphan file.
+        assert!(lock_file_shared_if_exists(&lock_path).is_none());
+        assert!(!lock_path.exists());
+
+        // Directory is rejected.
+        assert!(lock_file_shared_if_exists(&real_dir).is_none());
+
+        // Existing regular lock file acquires a shared lock (concurrent shared allowed, exclusive blocked).
+        std::fs::write(&lock_path, "").unwrap();
+        let shared_a = lock_file_shared_if_exists(&lock_path).unwrap();
+        let shared_b = lock_file_shared_if_exists(&lock_path).unwrap();
+        let probe = open_lock_file(&lock_path).unwrap();
+        assert!(probe.try_lock().is_err());
+        drop(shared_a);
+        assert!(probe.try_lock().is_err());
+        drop(shared_b);
+        probe.try_lock().unwrap();
+        let _ = probe.unlock();
+
+        // Linked parent directory is rejected.
+        let link_dir = dir.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&real_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        assert!(lock_file_shared_if_exists(&link_dir.join("state.lock")).is_none());
     }
 }

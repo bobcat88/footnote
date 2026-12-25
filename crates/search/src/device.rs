@@ -80,7 +80,7 @@ pub const PLUGIN_ABI_VERSION: u32 = 1;
 
 pub use footnote_core::plugin_verify::current_platform;
 
-/// The GPU add-on's install receipt: `<state>/plugins/gpu-vulkan/installed.json`.
+/// The GPU add-on's install receipt: `<plugins dir>/gpu-vulkan/installed.json` (honoring overrides).
 pub fn gpu_plugin_receipt_path(state: &Path) -> PathBuf {
     footnote_core::plugin_verify::receipt_path(state, GPU_PLUGIN_ID)
 }
@@ -162,9 +162,10 @@ fn disabled(setting: Option<&str>) -> bool {
     setting.is_some_and(|v| v.trim().eq_ignore_ascii_case("cpu"))
 }
 
-/// Expected path for ggml's Vulkan module inside `state`: `<state dir>/gpu/ggml-vulkan.dll` on Windows.
+/// Expected path for ggml's Vulkan module: `<gpu dir>/ggml-vulkan.dll` on Windows (honoring
+/// `FOOTNOTE_RUNTIME_DIR` or sibling `../gpu` of `FOOTNOTE_PLUGINS_DIR`).
 pub fn gpu_module_path(state: &Path) -> PathBuf {
-    state.join("gpu").join(format!(
+    footnote_core::state::gpu_dir(state).join(format!(
         "{}ggml-vulkan{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
@@ -1082,6 +1083,9 @@ mod tests {
             .env(CHILD, "1")
             .env_remove("FOOTNOTE_EMBED_DEVICE")
             .env_remove("FOOTNOTE_POLICY_FILE")
+            .env_remove("FOOTNOTE_RUNTIME_DIR")
+            .env_remove("FOOTNOTE_PLUGINS_DIR")
+            .env_remove("FOOTNOTE_MODELS_DIR")
             .output()
             .unwrap();
         assert!(
@@ -1110,5 +1114,102 @@ mod tests {
             || true,
             || true
         ));
+    }
+
+    #[test]
+    fn gpu_backend_honors_runtime_and_sibling_plugins_overrides_and_refuses_links() {
+        const CHILD: &str = "FOOTNOTE_DEVICE_OVERRIDE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let tmp = tempfile::tempdir().unwrap();
+            let empty_state = tmp.path().canonicalize().unwrap().join("empty-state");
+            std::fs::create_dir_all(&empty_state).unwrap();
+            let policy = tmp.path().join("no-policy.json");
+            let _guard = PolicyEnvGuard::set(&policy);
+            match mode.as_str() {
+                "valid" => {
+                    let expected = std::path::absolute(gpu_module_path(&empty_state)).unwrap();
+                    assert_eq!(gpu_backend_in(&empty_state), Some(expected));
+                }
+                "refused" => {
+                    assert_eq!(gpu_backend_in(&empty_state), None);
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_root = tmp.path().canonicalize().unwrap().join("shared-runtime");
+        std::fs::create_dir_all(&rt_root).unwrap();
+        // Install GPU module and receipt into `rt_root` (a state-shaped root with gpu/ and plugins/).
+        let module = install_module(&rt_root, b"verified-vulkan-module");
+        assert!(module.starts_with(rt_root.join("gpu")));
+
+        let run_child = |mode: &str, env_var: &str, val: &Path| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "device::tests::gpu_backend_honors_runtime_and_sibling_plugins_overrides_and_refuses_links",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env_remove("FOOTNOTE_EMBED_DEVICE")
+                .env_remove("FOOTNOTE_POLICY_FILE")
+                .env_remove("FOOTNOTE_RUNTIME_DIR")
+                .env_remove("FOOTNOTE_PLUGINS_DIR")
+                .env_remove("FOOTNOTE_MODELS_DIR")
+                .env(env_var, val)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} env={env_var} failed\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Works via FOOTNOTE_RUNTIME_DIR and via sibling ../gpu of FOOTNOTE_PLUGINS_DIR.
+        run_child("valid", "FOOTNOTE_RUNTIME_DIR", &rt_root);
+        run_child("valid", "FOOTNOTE_PLUGINS_DIR", &rt_root.join("plugins"));
+
+        // Linked gpu/ sibling under a fresh root with real plugins/ must be refused by no_links.
+        let link_root = tmp.path().canonicalize().unwrap().join("link-gpu-root");
+        std::fs::create_dir_all(link_root.join("plugins").join(GPU_PLUGIN_ID)).unwrap();
+        std::fs::copy(
+            rt_root
+                .join("plugins")
+                .join(GPU_PLUGIN_ID)
+                .join("installed.json"),
+            link_root
+                .join("plugins")
+                .join(GPU_PLUGIN_ID)
+                .join("installed.json"),
+        )
+        .unwrap();
+        let link_gpu = link_root.join("gpu");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_gpu)
+                .arg(rt_root.join("gpu"))
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(rt_root.join("gpu"), &link_gpu).unwrap();
+        }
+        run_child(
+            "refused",
+            "FOOTNOTE_PLUGINS_DIR",
+            &link_root.join("plugins"),
+        );
+
+        // Tampered module in override dir must be refused.
+        std::fs::write(&module, b"tampered-vulkan-module").unwrap();
+        run_child("refused", "FOOTNOTE_RUNTIME_DIR", &rt_root);
     }
 }
