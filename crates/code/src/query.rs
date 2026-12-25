@@ -76,9 +76,7 @@ pub(crate) fn outline_inner(db: &Path, path: &str) -> Result<Value> {
 /// The graph at `db`, opened read-only once for several [`outline_in`] and [`lookup_in`] calls (what `footnote pack` makes
 /// for each target file and symbol).
 pub fn open_reader(db: &Path) -> Result<Connection> {
-    let c = open_read_only(db).with_context(|| missing_graph_message(db))?;
-    let _ = c.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
-    Ok(c)
+    open_read_only(db).with_context(|| missing_graph_message(db))
 }
 
 pub(crate) fn open_read_only(db: &Path) -> rusqlite::Result<Connection> {
@@ -88,7 +86,18 @@ pub(crate) fn open_read_only(db: &Path) -> rusqlite::Result<Connection> {
 pub(crate) fn open_graph_with_flags(db: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let c = Connection::open_with_flags(db, flags)?;
     c.busy_timeout(sync::INLINE_BUSY)?;
+    tune(&c);
     Ok(c)
+}
+
+/// `mmap_size` of code graph and facts connections. They are never encrypted.
+const MMAP_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Statement cache and read pragmas of code graph and facts connections. Best effort: a connection works without them.
+pub(crate) fn tune(c: &Connection) {
+    c.set_prepared_statement_cache_capacity(64);
+    let _ = c.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
+    let _ = c.pragma_update(None, "mmap_size", MMAP_BYTES);
 }
 
 /// The error for a query on a graph that does not exist yet, shared by every read-only open.
@@ -874,5 +883,21 @@ mod tests {
         let by_conn = lookup_summary_in(&open_reader(&db).unwrap(), "targetFn", 10).unwrap();
         assert_eq!(by_conn, by_path);
         assert_eq!(by_conn["symbols"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn graph_readers_get_the_read_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("code.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(crate::SCHEMA)
+            .unwrap();
+        let c = open_read_only(&db).unwrap();
+        let pragma =
+            |name: &str| -> i64 { c.pragma_query_value(None, name, |r| r.get(0)).unwrap() };
+        assert_eq!(pragma("temp_store"), 2);
+        assert_eq!(pragma("cache_size"), -16000);
+        assert_eq!(pragma("mmap_size"), MMAP_BYTES);
     }
 }

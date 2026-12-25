@@ -2,7 +2,7 @@
 
 use super::freshness::{count_bytes_read, count_queried};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,18 +18,19 @@ pub(super) fn is_busy(e: &anyhow::Error) -> bool {
         })
 }
 
-pub(super) fn read_blob(c: &Connection, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
+/// Run `f` on the blob of the first row, borrowed from SQLite without a copy.
+pub(super) fn read_blob<T>(
+    c: &Connection,
+    sql: &str,
+    p: &[&str],
+    f: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
     count_queried(1);
     let mut stmt = c.prepare_cached(sql).ok()?;
-    let out: Option<Vec<u8>> = stmt
-        .query_row(rusqlite::params_from_iter(p), |r| r.get(0))
-        .optional()
-        .ok()
-        .flatten();
-    if let Some(ref b) = out {
-        count_bytes_read(b.len() as u64);
-    }
-    out
+    let mut rows = stmt.query(rusqlite::params_from_iter(p)).ok()?;
+    let b = rows.next().ok()??.get_ref(0).ok()?.as_blob().ok()?;
+    count_bytes_read(b.len() as u64);
+    Some(f(b))
 }
 
 pub(super) fn remove_sqlite_files(base: &Path) {

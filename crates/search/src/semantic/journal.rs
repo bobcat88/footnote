@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS embedding_journal_cursor(
     emb_gen INTEGER NOT NULL,
     tracked_live INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS embeddings_model_sig ON embeddings(model, kind, signature);
+CREATE INDEX IF NOT EXISTS embeddings_model_sig ON embeddings(model, kind, signature, id);
 CREATE TRIGGER IF NOT EXISTS embedding_journal_chunks_i
 AFTER INSERT ON chunks
 BEGIN
@@ -176,10 +176,32 @@ pub(super) fn schema_ready(c: &Connection) -> bool {
 /// Install the embedding journal tables, indexes, and triggers if base tables exist and any object
 /// is missing. Read-only (zero write lock) when already installed.
 pub(crate) fn ensure_embedding_journal(c: &Connection) -> Result<()> {
-    if !base_tables_exist(c)? || schema_ready(c) {
+    if !base_tables_exist(c)? {
         return Ok(());
     }
-    c.execute_batch(EMBEDDING_JOURNAL_SCHEMA)?;
+    if !schema_ready(c) {
+        c.execute_batch(EMBEDDING_JOURNAL_SCHEMA)?;
+    }
+    cover_model_sig_index(c)
+}
+
+/// Rebuild an `embeddings_model_sig` that predates the `id` column, so signature scans are index-only (#965).
+fn cover_model_sig_index(c: &Connection) -> Result<()> {
+    let covered: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_info('embeddings_model_sig') WHERE name='id')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if !covered && c.is_autocommit() {
+        // Only a speed gain: a busy database keeps the old index, and a later open tries again.
+        let _ = crate::store::write_tx(c, |tx| {
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS embeddings_model_sig;
+                 CREATE INDEX embeddings_model_sig ON embeddings(model, kind, signature, id);",
+            )?;
+            Ok(())
+        });
+    }
     Ok(())
 }
 
@@ -596,6 +618,29 @@ pub(super) fn sort_pending_by_seq(plan: &mut ModelSyncPlan, meta: &JournalPlanMe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_sig_index_is_upgraded_to_cover_signature_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&dir.path().join("sig.db"), true).unwrap();
+        c.execute_batch(
+            "DROP INDEX embeddings_model_sig;
+             CREATE INDEX embeddings_model_sig ON embeddings(model, kind, signature);",
+        )
+        .unwrap();
+        ensure_embedding_journal(&c).unwrap();
+        let plan: String = c
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT kind,id,signature FROM embeddings WHERE model='m'",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("COVERING INDEX embeddings_model_sig"),
+            "{plan}"
+        );
+    }
     use crate::semantic::embed_cache_tests::{
         make_fake_encoder, make_synthetic_model, seed_doc_chunks,
     };

@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS memory_recurrences(
     seen_at INTEGER NOT NULL,
     PRIMARY KEY(source_id, session_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS memory_recurrences_by_source ON memory_recurrences(source_id);
+DROP INDEX IF EXISTS memory_recurrences_by_source;
 CREATE TABLE IF NOT EXISTS memory_guarded_at(
     source_id INTEGER PRIMARY KEY REFERENCES sources(id),
     sessions_at_guard INTEGER NOT NULL,
@@ -493,6 +493,62 @@ pub fn recurrences(c: &Connection, project: Option<&str>, limit: usize) -> Resul
 
 #[cfg(test)]
 mod tests {
+    /// The dropped `memory_recurrences_by_source` only repeated the primary key's first column.
+    #[test]
+    fn recurrence_lookups_by_source_plan_the_same_without_the_old_index() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE sources(id INTEGER PRIMARY KEY);
+             CREATE TABLE memories(source_id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        c.execute_batch(super::RECURRENCES).unwrap();
+        let queries = [
+            "SELECT count(*) FROM memory_recurrences WHERE source_id=1",
+            "DELETE FROM memory_recurrences WHERE source_id=1",
+            "SELECT (SELECT count(*) FROM memory_recurrences r WHERE r.source_id=s.id) FROM sources s",
+            "SELECT EXISTS(SELECT 1 FROM memory_recurrences r WHERE r.source_id=s.id AND r.session_id='a') FROM sources s",
+            "SELECT r.source_id FROM memory_recurrences r JOIN sources s ON s.id=r.source_id JOIN memories m ON m.source_id=s.id",
+            "SELECT source_id, session_id, signal FROM memory_recurrences ORDER BY source_id, session_id",
+        ];
+        let plans = || -> Vec<Vec<String>> {
+            queries
+                .iter()
+                .map(|sql| {
+                    c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                        .unwrap()
+                        .query_map([], |r| r.get(3))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap()
+                })
+                .collect()
+        };
+        let without = plans();
+        assert!(
+            without[0][0].contains("USING PRIMARY KEY (source_id=?)"),
+            "{without:?}"
+        );
+        c.execute_batch(
+            "CREATE INDEX memory_recurrences_by_source ON memory_recurrences(source_id)",
+        )
+        .unwrap();
+        let with: Vec<Vec<String>> = plans()
+            .into_iter()
+            .map(|plan| {
+                plan.into_iter()
+                    .map(|d| {
+                        d.replace("COVERING INDEX memory_recurrences_by_source", "PRIMARY KEY")
+                            .replace("INDEX memory_recurrences_by_source", "PRIMARY KEY")
+                            // A `WITHOUT ROWID` table scan is its primary key.
+                            .replace("SCAN r USING PRIMARY KEY", "SCAN r")
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(with, without);
+    }
+
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
