@@ -146,7 +146,7 @@ impl Estimator {
                         }
                         let p = a.resolved as f64 / n;
                         let per_resolved = (a.resolved > 0)
-                            .then(|| mean_cost / p)
+                            .then_some(mean_cost / p)
                             .filter(|c| c.is_finite());
                         Some((
                             model,
