@@ -196,7 +196,10 @@ pub fn resolve_on_path_with_shallow(
     None
 }
 
-fn is_executable_file(program: &Path) -> bool {
+/// Whether `program` is a regular file this platform can launch safely: an execute bit on Unix; on Windows a supported
+/// extension, no `%` in a script path and no `.exe` shadowing a script.
+#[must_use]
+pub fn is_executable_file(program: &Path) -> bool {
     let Ok(metadata) = program.metadata() else {
         return false;
     };
@@ -501,11 +504,23 @@ pub fn is_link_meta(m: &fs::Metadata) -> bool {
 }
 /// Private scratch directory for helper input/output: `TMPDIR`, else a per-user
 /// folder (`%LOCALAPPDATA%` on Windows, `~/.cache` elsewhere). Created on demand,
-/// never behind a link.
+/// never behind a link; a fallback folder is created private to the current user.
 pub fn scratch_dir() -> Result<std::path::PathBuf> {
-    let scratch = scratch_dir_with(|k| std::env::var_os(k))?;
+    create_scratch_dir(|k| std::env::var_os(k))
+}
+
+fn create_scratch_dir<F>(mut get_env: F) -> Result<std::path::PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let user_tmpdir = get_env("TMPDIR").is_some_and(|v| !v.is_empty());
+    let scratch = scratch_dir_with(get_env)?;
     no_links(&scratch)?;
-    std::fs::create_dir_all(&scratch)?;
+    if user_tmpdir {
+        std::fs::create_dir_all(&scratch)?;
+    } else {
+        state::ensure_private_dir(&scratch)?;
+    }
     Ok(scratch)
 }
 
@@ -831,11 +846,8 @@ pub(crate) fn read_capped(reader: impl Read, max: u64, out: &mut Vec<u8>) -> io:
 }
 
 pub(crate) fn bounded_read_checked(p: &Path) -> Result<Vec<u8>> {
-    let file = fs::File::open(p)?;
+    let file = state::open_regular_read(p)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        bail!("source must be a regular file");
-    }
     if meta.len() > MAX_FILE {
         bail!("source exceeds 16 MiB");
     }
@@ -1353,6 +1365,35 @@ mod helper_env_tests {
         #[cfg(windows)]
         if std::env::var_os("SYSTEMDRIVE").is_some() {
             assert!(text.contains("systemdrive="), "helper lost SYSTEMDRIVE");
+        }
+    }
+
+    #[test]
+    fn scratch_dir_creates_a_private_fallback_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        // macOS reaches its temp folder through a link, which `no_links` refuses.
+        #[cfg(unix)]
+        let base = temp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let base = temp.path().to_path_buf();
+        let got = crate::create_scratch_dir(|k| {
+            (k == "LOCALAPPDATA").then(|| base.clone().into_os_string())
+        })
+        .unwrap();
+        assert!(got.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(got.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(&got)
+                .output()
+                .unwrap();
+            let acl = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && !acl.contains("(I)"), "{acl}");
         }
     }
 

@@ -78,7 +78,7 @@ pub fn read_hash_sidecar(path: &Path) -> Option<String> {
         return None;
     }
     let mut raw = String::new();
-    std::fs::File::open(&sidecar)
+    crate::state::open_regular_read(&sidecar)
         .ok()?
         .take(MAX_HASH_SIDECAR_BYTES)
         .read_to_string(&mut raw)

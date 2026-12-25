@@ -238,9 +238,9 @@ fn read_records(state: &Path) -> impl Iterator<Item = (PathBuf, Value)> {
             if !entry.file_type().ok()?.is_file() {
                 return None;
             }
-            let file = std::fs::File::open(&path).ok()?;
+            let file = crate::state::open_regular_read(&path).ok()?;
             let metadata = file.metadata().ok()?;
-            if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
+            if metadata.len() > MAX_RECORD_BYTES {
                 return None;
             }
             let mut bytes = Vec::with_capacity(metadata.len() as usize);
