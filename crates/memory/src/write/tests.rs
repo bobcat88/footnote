@@ -280,7 +280,7 @@ mod meta_tag_guard_tests {
             .save(
                 &tx,
                 RememberItem {
-                    text: "new fact superseding old",
+                    text: std::borrow::Cow::Borrowed("new fact superseding old"),
                     kind: "fact",
                     scope: "alpha".to_string(),
                     routed_from: None,
@@ -290,6 +290,8 @@ mod meta_tag_guard_tests {
                     anchors: vec![],
                     supersedes: Some((old_src, old_chunk)),
                     supersedes_guarded: false,
+                    secrets_redacted: 0,
+                    raw_sensitive_reason: None,
                 },
             )
             .unwrap();

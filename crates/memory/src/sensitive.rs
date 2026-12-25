@@ -1,6 +1,6 @@
 //! Deterministic local detector for secrets and personal data in non-personal writes.
 
-use super::{has_ascii_word, is_word_byte};
+use super::has_ascii_word;
 
 // Boundary rules, one per kind of scan:
 // - Keywords and labels (`authorization`, `account`, `cvv`, `ssn`, an IBAN's first letter): the byte
@@ -36,154 +36,21 @@ fn keyword_spans<'a>(
     })
 }
 
-/// Credential prefixes, in the order of the match indices used by `secret_prefix_matches`.
-const SECRET_PREFIXES: [&str; 10] = [
-    "AKIA",
-    "ASIA",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "sk-",
-    "eyJ",
-];
-
-/// Vendor credential prefixes merged into `secret_prefix_automaton()`, with the minimum tail
-/// length and the extra tail bytes allowed beside ASCII alphanumerics: GitLab, Slack, Google,
-/// npm and Stripe keys.
-const VENDOR_PREFIXES: [(&str, usize, &[u8]); 13] = [
-    ("glpat-", 20, b"_-"),
-    ("xoxb-", 10, b"-"),
-    ("xoxp-", 10, b"-"),
-    ("xoxa-", 10, b"-"),
-    ("xoxs-", 10, b"-"),
-    ("AIza", 35, b"_-"),
-    ("npm_", 30, b""),
-    ("sk_live_", 16, b""),
-    ("sk_test_", 16, b""),
-    ("rk_live_", 16, b""),
-    ("rk_test_", 16, b""),
-    ("pk_live_", 16, b""),
-    ("pk_test_", 16, b""),
-];
-
-#[expect(
-    clippy::expect_used,
-    reason = "static credential prefix list is infallible"
-)]
-fn secret_prefix_automaton() -> &'static aho_corasick::AhoCorasick {
-    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
-    AC.get_or_init(|| {
-        aho_corasick::AhoCorasick::builder()
-            .match_kind(aho_corasick::MatchKind::Standard)
-            .build(
-                SECRET_PREFIXES
-                    .into_iter()
-                    .chain(VENDOR_PREFIXES.iter().map(|&(p, _, _)| p)),
-            )
-            .expect("static credential prefixes build")
-    })
-}
-
-/// Does the credential prefix at `pattern` in `secret_prefix_automaton()` begin a secret?
-/// `rest` starts at a word boundary; this holds the length and charset rules of each prefix.
-fn secret_prefix_matches(pattern: usize, rest: &str) -> bool {
-    let tail_len = |from: usize, extra: &[u8]| {
-        rest.as_bytes()[from..]
-            .iter()
-            .take_while(|c| c.is_ascii_alphanumeric() || extra.contains(c))
-            .count()
-    };
-    match pattern {
-        // AKIA / ASIA: exactly 20 uppercase-or-digit characters, then a non-word byte or the end.
-        0 | 1 => {
-            let b = rest.as_bytes();
-            b.len() >= 20
-                && b[4..20]
-                    .iter()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-                && (b.len() == 20 || !(b[20].is_ascii_alphanumeric() || b[20] == b'_'))
-        }
-        2..=6 => tail_len(4, b"") >= 20,
-        7 => tail_len("github_pat_".len(), b"_") >= 20,
-        8 => {
-            let after = &rest[3..];
-            let tail = ["ant-", "proj-", "live-", "test-"]
-                .iter()
-                .find_map(|sub| after.strip_prefix(sub))
-                .unwrap_or(after);
-            tail.bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
-                .count()
-                >= 20
-        }
-        // JWT: three dot-separated base64url parts.
-        9 => {
-            let len = rest
-                .bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'-' | b'.'))
-                .count();
-            let mut parts = rest[..len].split('.');
-            matches!(
-                (parts.next(), parts.next(), parts.next(), parts.next()),
-                (Some(p1), Some(p2), Some(p3), None)
-                    if p1.len() >= 13
-                        && p2.starts_with("eyJ")
-                        && p2.len() >= 13
-                        && p3.len() >= 10
-            )
-        }
-        _ => {
-            let (prefix, min_tail, extra) = VENDOR_PREFIXES[pattern - SECRET_PREFIXES.len()];
-            tail_len(prefix.len(), extra) >= min_tail
-        }
-    }
-}
-
-/// Single pass over `text` for a credential or vendor prefix at a left word boundary with a valid tail.
+#[cfg(test)]
 fn secret_prefix_scan(text: &str) -> bool {
-    let b = text.as_bytes();
-    // Overlapping search: a prefix rejected at one position must not hide one starting inside it.
-    secret_prefix_automaton()
-        .find_overlapping_iter(text)
-        .any(|m| {
-            let i = m.start();
-            (i == 0 || !is_word_byte(b[i - 1]))
-                && secret_prefix_matches(m.pattern().as_usize(), &text[i..])
-        })
+    footnote_core::redact::has_secret_prefix(text)
 }
 
-const KW_PEM: u32 = 1 << 0;
-const KW_URL: u32 = 1 << 1;
-const KW_AUTH: u32 = 1 << 2;
-const KW_KV_STEM: u32 = 1 << 3;
-const KW_IBAN: u32 = 1 << 4;
-const KW_CARD_CTX: u32 = 1 << 5;
-const KW_CARD_CVV: u32 = 1 << 6;
-const KW_SSN_CTX: u32 = 1 << 7;
-const KW_SSN_MARKER: u32 = 1 << 8;
-const KW_BANK_STMT: u32 = 1 << 9;
-const KW_BANK_PHRASE: u32 = 1 << 10;
-const KW_BANK_LABEL: u32 = 1 << 11;
+const KW_IBAN: u32 = 1 << 0;
+const KW_CARD_CTX: u32 = 1 << 1;
+const KW_CARD_CVV: u32 = 1 << 2;
+const KW_SSN_CTX: u32 = 1 << 3;
+const KW_SSN_MARKER: u32 = 1 << 4;
+const KW_BANK_STMT: u32 = 1 << 5;
+const KW_BANK_PHRASE: u32 = 1 << 6;
+const KW_BANK_LABEL: u32 = 1 << 7;
 
 const KEYWORD_PREFILTER: &[(&str, u32)] = &[
-    // Credential keywords
-    ("-----begin ", KW_PEM),
-    ("://", KW_URL),
-    ("authorization", KW_AUTH),
-    ("secret", KW_KV_STEM),
-    ("token", KW_KV_STEM),
-    ("password", KW_KV_STEM),
-    ("passwd", KW_KV_STEM),
-    ("credential", KW_KV_STEM),
-    ("api_key", KW_KV_STEM),
-    ("api-key", KW_KV_STEM),
-    ("apikey", KW_KV_STEM),
-    ("private_key", KW_KV_STEM),
-    ("private-key", KW_KV_STEM),
-    ("privatekey", KW_KV_STEM),
     // IBAN
     ("iban", KW_IBAN),
     // Payment card
@@ -284,211 +151,13 @@ impl<'a> LazyLower<'a> {
 }
 
 #[cfg(test)]
-fn contains_private_key_or_token_with_lower(text: &str, lower: &str) -> bool {
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
-        return true;
-    }
-    if secret_prefix_scan(text) {
-        return true;
-    }
-    contains_authorization_secret(lower)
-        || contains_url_credentials(text)
-        || contains_key_value_secret(text)
+fn contains_private_key_or_token_with_lower(text: &str, _lower: &str) -> bool {
+    footnote_core::redact::has_credential_secret(text)
 }
 
 #[cfg(test)]
 fn contains_private_key_or_token(text: &str) -> bool {
-    contains_private_key_or_token_with_lower(text, &text.to_ascii_lowercase())
-}
-
-/// `Authorization: Bearer|Basic <token>` with a token of 8+ credential bytes. `lower` is lowercased.
-fn contains_authorization_secret(lower: &str) -> bool {
-    keyword_spans(lower, "authorization", false).any(|(_, end)| {
-        let Some(after_colon) = lower[end..].trim_start().strip_prefix(':') else {
-            return false;
-        };
-        let after_ws = after_colon.trim_start();
-        ["bearer", "basic"].iter().any(|scheme| {
-            after_ws
-                .strip_prefix(scheme)
-                .filter(|after_scheme| after_scheme.starts_with(char::is_whitespace))
-                .is_some_and(|after_scheme| {
-                    after_scheme
-                        .trim_start()
-                        .bytes()
-                        .take_while(|c| {
-                            c.is_ascii_alphanumeric()
-                                || matches!(*c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-                        })
-                        .count()
-                        >= 8
-                })
-        })
-    })
-}
-
-/// Embedded URL credentials: `scheme://user:pass@host`.
-fn contains_url_credentials(text: &str) -> bool {
-    let mut search = 0;
-    while let Some(rel) = text[search..].find("://") {
-        let idx = search + rel;
-        let scheme_ok = idx > 0
-            && text[..idx]
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '+' | '.' | '-'))
-                .count()
-                >= 2;
-        if scheme_ok {
-            let auth = &text[idx + 3..];
-            let authority = auth
-                .split(['/', '?', '#', ' ', '\t', '\n'])
-                .next()
-                .unwrap_or("");
-            if let Some((creds, host)) = authority.split_once('@')
-                && !host.is_empty()
-                && let Some((user, pass)) = creds.split_once(':')
-                && !user.is_empty()
-                && user.len() <= 64
-                && pass.len() >= 6
-                && !pass.contains('<')
-                && !pass.contains('*')
-            {
-                return true;
-            }
-        }
-        search = idx + 3;
-    }
-    false
-}
-
-/// Name stems that make an identifier a credential name (`MYSQL_PASSWORD`, `"client_secret"`).
-const SECRET_NAME_STEMS: [&str; 11] = [
-    "secret",
-    "token",
-    "password",
-    "passwd",
-    "credential",
-    "api_key",
-    "api-key",
-    "apikey",
-    "private_key",
-    "private-key",
-    "privatekey",
-];
-
-#[expect(
-    clippy::expect_used,
-    reason = "static credential stem list is infallible"
-)]
-fn kv_stem_automaton() -> &'static aho_corasick::AhoCorasick {
-    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
-    AC.get_or_init(|| {
-        aho_corasick::AhoCorasick::builder()
-            .ascii_case_insensitive(true)
-            .match_kind(aho_corasick::MatchKind::Standard)
-            .build(SECRET_NAME_STEMS)
-            .expect("static credential stems build")
-    })
-}
-
-/// `<name>[quote] (:|=|:=|=>) [quote]<value>` where the name holds a credential stem, with any
-/// env-style prefix or suffix, and the value is 8+ printable non-space bytes (#474).
-fn contains_key_value_secret(text: &str) -> bool {
-    let b = text.as_bytes();
-    let name_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
-    let mut last_checked_end = 0usize;
-    for m in kv_stem_automaton().find_overlapping_iter(text) {
-        let at = m.start();
-        if at < last_checked_end {
-            continue;
-        }
-        // Grow the match to the whole ASCII identifier around it (keeps exact byte offsets in `text`).
-        let mut start = at;
-        while start > 0 && name_byte(b[start - 1]) {
-            start -= 1;
-        }
-        let mut end = m.end();
-        while end < b.len() && name_byte(b[end]) {
-            end += 1;
-        }
-        last_checked_end = end;
-        if secret_value_follows(&text[end..], &text[start..end]) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Is `name` a token counter (`max_tokens`, `inputTokenCount`) rather than a credential name?
-/// Anything also naming a password, secret, key or PIN is never a counter (#1037).
-fn is_token_count_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let compact: String = lower.chars().filter(|c| !matches!(c, '_' | '-')).collect();
-    if ["password", "passwd", "secret", "apikey", "privatekey"]
-        .iter()
-        .any(|stem| compact.contains(stem))
-        // Checked with separators kept, so `top_input` does not read as a PIN.
-        || lower.contains("pin")
-    {
-        return false;
-    }
-    compact == "token"
-        || compact.ends_with("tokens")
-        || [
-            "maxtoken",
-            "mintoken",
-            "numtoken",
-            "inputtoken",
-            "outputtoken",
-            "prompttoken",
-            "completiontoken",
-            "contexttoken",
-            "totaltoken",
-            "tokencount",
-            "tokenlimit",
-            "tokenbudget",
-        ]
-        .iter()
-        .any(|stem| compact.contains(stem))
-}
-
-/// Does `after_name` continue with a closing quote, a separator and a credential-looking value?
-fn secret_value_follows(after_name: &str, name: &str) -> bool {
-    let rest = after_name
-        .strip_prefix(['"', '\'', '`'])
-        .unwrap_or(after_name)
-        .trim_start();
-    let Some(rest) = rest
-        .strip_prefix(":=")
-        .or_else(|| rest.strip_prefix("=>"))
-        .or_else(|| rest.strip_prefix([':', '=']))
-    else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix(['"', '\'', '`']).unwrap_or(rest);
-    // Placeholders, masks and variable references are not credentials.
-    if rest.starts_with(['<', '*', '$']) || rest.starts_with("{{") {
-        return false;
-    }
-    let val = rest
-        .split(char::is_whitespace)
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(['"', '\'', '`', ',', ';', ')', '}', ']']);
-    if val.len() < 8 || val.contains(char::is_control) {
-        return false;
-    }
-    // Counts and bare words next to generic names (`max_tokens: 100000000`, `token: refreshed`).
-    let generic = name.eq_ignore_ascii_case("token")
-        || name.eq_ignore_ascii_case("tokens")
-        || name.eq_ignore_ascii_case("credential")
-        || name.eq_ignore_ascii_case("credentials");
-    if val.bytes().all(|c| c.is_ascii_digit()) && is_token_count_name(name) {
-        return false;
-    }
-    !(generic && val.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
+    footnote_core::redact::has_credential_secret(text)
 }
 
 fn iban_mod97_valid(bytes: &[u8]) -> bool {
@@ -854,20 +523,12 @@ fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
 
 /// Deterministic local sensitive-content detector for non-`personal` MCP writes (#221).
 pub(crate) fn sensitive_content_reason(text: &str) -> Option<&'static str> {
-    if secret_prefix_scan(text) {
+    // 1. Credentials (delegated to the shared redactor so rules stay in one place, #1064).
+    if footnote_core::redact::has_credential_secret(text) {
         return Some("credential");
     }
     let flags = keyword_prefilter_flags(text);
     let mut lower = LazyLower::new(text);
-
-    // 1. Private keys, URL credentials, key-value secrets, and Authorization headers.
-    if ((flags & KW_PEM) != 0 && text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----"))
-        || ((flags & KW_URL) != 0 && contains_url_credentials(text))
-        || ((flags & KW_KV_STEM) != 0 && contains_key_value_secret(text))
-        || ((flags & KW_AUTH) != 0 && contains_authorization_secret(lower.get()))
-    {
-        return Some("credential");
-    }
 
     let total_digits = text.bytes().filter(u8::is_ascii_digit).count();
 

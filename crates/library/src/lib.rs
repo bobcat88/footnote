@@ -24,8 +24,8 @@ pub mod miss;
 pub mod office;
 pub mod pdf;
 pub mod robots;
-/// Extractor of `.md` and `.txt` files; v3 cleans Markdown for search (#634), so v2 sources re-index once.
-pub const UTF8_EXTRACTOR: &str = "utf8-v3";
+/// Extractor of `.md` and `.txt` files; v4 redacts embedded credentials before chunking (#1064), so v3 sources re-index once.
+pub const UTF8_EXTRACTOR: &str = "utf8-v4";
 #[cfg(test)]
 mod scan_tests;
 
@@ -239,6 +239,8 @@ enum WorkKind {
         extraction: crate::extract::Extraction,
         /// Chunks of `extraction`, planned on the worker so the write transaction only inserts them.
         chunks: Vec<PlannedChunk>,
+        /// Credential spans redacted from `extraction` before chunking (#1064).
+        secrets_redacted: usize,
     },
     /// The extractor was unavailable for a previously indexed file: its rows stay as they were
     /// (stale hash on purpose, so the next run retries) and it is reported as a failure.
@@ -334,16 +336,24 @@ fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
     process_changed(item, bytes_len, sha, bytes, extract::extract)
 }
 
-/// The chunks to store for an extraction, in page order; none unless it is `indexed`.
-fn planned_chunks(extraction: &crate::extract::Extraction) -> Vec<PlannedChunk> {
+/// The redacted chunks to store for an extraction, in page order, plus the count of redacted
+/// credential spans; none unless the extraction is `indexed`. Redacting the full page before
+/// chunking covers multi-line PEM blocks spanning chunk boundaries and heading lines (#1064).
+fn planned_chunks(extraction: &crate::extract::Extraction) -> (Vec<PlannedChunk>, usize) {
     if extraction.status != "indexed" {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    extraction
-        .pages
-        .iter()
-        .flat_map(|p| plan_chunks(&p.text, (p.page != 0).then_some(p.page)))
-        .collect()
+    let mut secrets_redacted = 0usize;
+    let mut chunks = Vec::new();
+    for p in &extraction.pages {
+        let (redacted, count) = footnote_core::redact::redact_secrets(&p.text);
+        secrets_redacted += count;
+        chunks.extend(plan_chunks(
+            redacted.as_ref(),
+            (p.page != 0).then_some(p.page),
+        ));
+    }
+    (chunks, secrets_redacted)
 }
 
 /// Extracts changed content. A transient extractor error on a file that was indexed keeps its
@@ -377,13 +387,15 @@ fn process_changed(
             }
         }
     };
+    let (chunks, secrets_redacted) = planned_chunks(&extraction);
     Ok(WorkResult {
         path: item.path.clone(),
         stamp: item.stamp,
         bytes_len,
         kind: WorkKind::Extracted {
             sha,
-            chunks: planned_chunks(&extraction),
+            chunks,
+            secrets_redacted,
             extraction,
         },
     })
@@ -943,6 +955,7 @@ struct Applier<'a> {
     indexed: usize,
     hash_matched: usize,
     failed: usize,
+    secrets_redacted: usize,
     failures: Vec<Value>,
     tables_ensured: bool,
 }
@@ -958,16 +971,23 @@ impl<'a> Applier<'a> {
             indexed: 0,
             hash_matched: 0,
             failed: 0,
+            secrets_redacted: 0,
             failures: Vec::new(),
             tables_ensured: false,
         }
     }
 
     fn push(&mut self, mut item: WorkResult) -> Result<()> {
-        if let WorkKind::Extracted { extraction, .. } = &mut item.kind {
+        if let WorkKind::Extracted {
+            extraction,
+            secrets_redacted,
+            ..
+        } = &mut item.kind
+        {
             // The chunks hold the text from here on: do not keep it twice until the commit.
             let pages = std::mem::take(&mut extraction.pages);
             self.batch_text += pages.iter().map(|p| p.text.len()).sum::<usize>();
+            self.secrets_redacted += *secrets_redacted;
         }
         self.batch.push(item);
         if self.batch.len() >= BATCH_FILES || self.batch_text >= BATCH_TEXT_BYTES {
@@ -1013,6 +1033,9 @@ impl<'a> Applier<'a> {
             "excluded_entries": excluded_entries,
             "hashed": hashed,
         });
+        if self.secrets_redacted > 0 {
+            report["secrets_redacted"] = json!(self.secrets_redacted);
+        }
         if indexed + unchanged == 0 && excluded_entries > 0 {
             let unit = if excluded_entries == 1 {
                 "entry"
@@ -1105,6 +1128,7 @@ impl<'a> Applier<'a> {
                         sha,
                         extraction,
                         chunks,
+                        ..
                     } => {
                         if extraction.status != "indexed" {
                             failed += 1;
@@ -1595,7 +1619,7 @@ never via link
                 extract::extract_text(&bytes, ext),
             ] {
                 assert_eq!(e.status, "failed");
-                assert_eq!(e.extractor, "utf8-v3");
+                assert_eq!(e.extractor, "utf8-v4");
                 assert!(e.pages.is_empty());
             }
         }
@@ -1955,5 +1979,182 @@ never via link
             "bench_unchanged_and_deletion_heavy_scans (n={n}): unchanged={unchanged_ms:.2}ms deleted={deleted_ms:.2}ms (deleted_count={})",
             n * 3 / 4
         );
+    }
+
+    fn assert_no_secret_bytes_under(root: &Path, skip_dir: Option<&Path>, needles: &[&str]) {
+        for entry in WalkDir::new(root) {
+            let entry = entry.unwrap();
+            if let Some(skip) = skip_dir
+                && entry.path().starts_with(skip)
+            {
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let bytes = fs::read(entry.path()).unwrap();
+            for needle in needles {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                    "secret needle leaked in {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn library_index_redacts_secrets_across_chunks_sqlite_and_tantivy() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = dir.path().join("corpus");
+        fs::create_dir_all(&corpus).unwrap();
+
+        let ghp1 = format!("ghp_{}", "aB12".repeat(9));
+        let ghp2 = format!("ghp_{}", "Zx90".repeat(9));
+        let glpat1 = format!("glpat-{}", "a1b2c3".repeat(4));
+        let glpat2 = format!("glpat-{}", "Z9Y8X7".repeat(4));
+        let akia1 = "AKIA0123456789ABCDEF";
+        let akia2 = "AKIAFEDCBA9876543210";
+        let rsa_body = format!("MIIE{}", "aB12".repeat(12));
+        let ssh_body = format!("b3Bl{}", "Zy98".repeat(12));
+        let url_pw1 = "s3cr3tPassWord1234";
+        let url_pw2 = "b0tPass@Word567890";
+        let bearer = "BearerTok_1234567890";
+        let mysql_pw = "Sup3rS3cretMysqlVal";
+        let heading_pat = format!("ghp_{}", "Hd77".repeat(9));
+
+        // Pad so the redacted prefix ends just below 2,000 chars and the RSA PEM block crosses the chunk boundary.
+        let padding = "alpha beta gamma delta epsilon zeta eta theta.\n".repeat(31);
+        let rsa_pem_lines = format!("{rsa_body}\n").repeat(6);
+        let doc = format!(
+            "# Runbook {heading_pat}\n\
+             SearchableMarkerTop token sightings: {ghp1}, {ghp2}, {glpat1}, {glpat2}, {akia1}, {akia2}.\n\
+             Git URLs: https://svc_ab12:{url_pw1}@internal.example.invalid/repo.git and https://bot_xy98:{url_pw2}@git.example.invalid/app.git.\n\
+             Header: Authorization: Bearer {bearer}\n\
+             Env: MYSQL_PASSWORD='{mysql_pw}'\n\
+             {padding}\
+             -----BEGIN RSA PRIVATE KEY-----\n\
+             {rsa_pem_lines}\
+             -----END RSA PRIVATE KEY-----\n\
+             -----BEGIN OPENSSH PRIVATE KEY-----\n\
+             {ssh_body}\n\
+             -----END OPENSSH PRIVATE KEY-----\n\
+             SearchableMarkerTail remains indexed.\n"
+        );
+        let pem_pos = doc.find("-----BEGIN RSA PRIVATE KEY-----").unwrap();
+        let pem_end = doc.find("-----END RSA PRIVATE KEY-----").unwrap()
+            + "-----END RSA PRIVATE KEY-----".len();
+        assert!(
+            pem_pos < 2000 && pem_end > 2000,
+            "expected RSA PEM to span 2,000-char chunk boundary: {pem_pos}..{pem_end}"
+        );
+        fs::write(corpus.join("runbook.md"), &doc).unwrap();
+
+        let db_dir = dir.path().join("store");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = db_dir.join("lib.db");
+        let mut c = footnote_search::store::open(&db, true).unwrap();
+        let report = index_with(
+            &mut c,
+            &corpus,
+            std::slice::from_ref(&corpus),
+            100,
+            64,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report["indexed"], 1, "{report}");
+        assert_eq!(report["secrets_redacted"], 13, "{report}");
+        let sync = footnote_search::lexical::maybe_sync(&c).unwrap();
+        assert!(sync.is_some(), "expected Tantivy lexical index sync");
+
+        let needles = [
+            ghp1.as_str(),
+            ghp2.as_str(),
+            glpat1.as_str(),
+            glpat2.as_str(),
+            akia1,
+            akia2,
+            rsa_body.as_str(),
+            ssh_body.as_str(),
+            "BEGIN RSA PRIVATE KEY",
+            "BEGIN OPENSSH PRIVATE KEY",
+            url_pw1,
+            url_pw2,
+            bearer,
+            mysql_pw,
+            heading_pat.as_str(),
+        ];
+
+        // Verify SQLite chunks, headings, and FTS5 table contain zero raw secrets.
+        let mut stmt = c.prepare("SELECT heading, text FROM chunks").unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        drop(stmt);
+        let combined = rows
+            .iter()
+            .map(|(h, t)| format!("{h}\n{t}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined.contains("SearchableMarkerTop"), "{combined}");
+        assert!(combined.contains("SearchableMarkerTail"), "{combined}");
+        assert!(
+            combined.contains(footnote_core::redact::REDACTED_PLACEHOLDER),
+            "{combined}"
+        );
+        for needle in needles {
+            assert!(!combined.contains(needle), "chunk leaked {needle}");
+        }
+        // Confirm surrounding non-secret markers stay searchable via Tantivy lexical search.
+        let hits = footnote_search::lexical::top_hits(&c, "SearchableMarkerTail", 5)
+            .unwrap()
+            .expect("expected Tantivy hits");
+        assert!(
+            !hits.is_empty(),
+            "expected lexical hit for non-secret marker"
+        );
+
+        // Flush WAL and verify raw DB, WAL/SHM, and Tantivy files contain zero secret bytes.
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        drop(c);
+        assert_no_secret_bytes_under(&db_dir, None, &needles);
+
+        // Re-index reports unchanged (raw file SHA-256 stays stable).
+        let mut c = footnote_search::store::open(&db, true).unwrap();
+        let second = index_with(
+            &mut c,
+            &corpus,
+            std::slice::from_ref(&corpus),
+            100,
+            64,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(second["unchanged"], 1, "{second}");
+        assert_eq!(second["indexed"], 0, "{second}");
+
+        // Legacy `utf8-v3` sources re-index once to `utf8-v4`.
+        c.execute("UPDATE sources SET extractor='utf8-v3'", [])
+            .unwrap();
+        let third = index_with(
+            &mut c,
+            &corpus,
+            std::slice::from_ref(&corpus),
+            100,
+            64,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(third["indexed"], 1, "{third}");
+        let ex: String = c
+            .query_row("SELECT extractor FROM sources LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ex, UTF8_EXTRACTOR);
     }
 }

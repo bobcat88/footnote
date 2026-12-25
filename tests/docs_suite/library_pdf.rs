@@ -300,7 +300,7 @@ fn native_pdfium_indexes_digital_french_rotated_and_small_logo_without_python() 
 
     for (path, status, extractor) in query_extractors(&db) {
         assert_eq!(status, "indexed", "{path}");
-        assert_eq!(extractor, "native-pdfium-v1;chunker-v2", "{path}");
+        assert_eq!(extractor, "native-pdfium-v1;chunker-v3", "{path}");
     }
 
     // Verify search finds text from every fixture (including /Rotate 90 + Form XObject + French).
@@ -380,7 +380,7 @@ fn state_modules_pdfium_discovery_loads_without_env_override() {
     assert_eq!(report["indexed"], 1, "{report}");
     let rows = query_extractors(&db);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].2, "native-pdfium-v1;chunker-v2");
+    assert_eq!(rows[0].2, "native-pdfium-v1;chunker-v3");
 }
 
 #[test]

@@ -217,6 +217,15 @@ The records are not a boundary against a process running as the same user, inclu
 
 **Limits.** Review covers what is saved: `footnote_forget` is not held, so an agent can retire a memory and save another in its place. The new one is labelled, and `footnote memory-restore <id>` brings the old one back.
 
+## Ingest-time secret redaction
+
+Before writing extracted document text to Library corpora (`footnote index`) or saving non-personal memories (`footnote remember`, MCP `footnote_remember`, `supersede_memory`, and memory merges), Footnote runs a deterministic local redactor (`footnote_core::redact`) that masks recognized credentials with `[REDACTED]`.
+
+- **Covered patterns:** known vendor/API prefixes (`AKIA`, `ASIA`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `glpat-`, `xoxb-`/`xoxp-`/`xoxa-`/`xoxs-`, `AIza`, `npm_`, `sk-`, Stripe `sk_`/`rk_`/`pk_` live/test, and JWT `eyJ...`), full multi-line and unclosed PEM private key blocks, embedded URL passwords (including passwords containing `@`), `Authorization: Bearer|Basic` tokens, and key-value credential assignments.
+- **Boundary and storage behavior:** Library indexing redacts each full page before chunking, so multi-line PEM blocks spanning chunk boundaries and heading lines are masked before rows enter SQLite, FTS5, Tantivy, or embedding caches. `sources.sha256` still hashes the raw file on disk for change detection, and source files are never modified. Bumping `UTF8_EXTRACTOR` (`utf8-v4`) and `CHUNKER_TAG` (`chunker-v3`) re-indexes existing corpora once so previously stored plaintext is scrubbed. Non-personal MCP saves still compute quarantine metadata on the raw input before redacting, so review flags remain intact while zero plaintext credential bytes sit on disk.
+- **Scope:** `scope: "personal"` memories stay unredacted for intentional private storage.
+- **Limits:** Unstructured high-entropy strings without a recognized prefix or key-value context are not detected. Redaction only protects Footnote's stored indexes; original files on disk, agent transcripts, and backups of `scope: "personal"` memories remain the user's responsibility.
+
 ## PDF extraction
 
 On Windows, native extraction loads PDFium through the explicit override or
