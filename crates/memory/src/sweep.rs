@@ -6,6 +6,7 @@ use super::{
     has_known_extension, has_table, hash, is_ident_part, is_safe_repo_rel_path,
     is_valid_path_segment, json, normalize_scope, tags_for_ids,
 };
+use crate::metadata::hydrate_chunked;
 
 /// Kind of entry stored in `memory_anchors` (#86).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,8 @@ pub struct RepoAnchorContext {
     module_files: HashMap<String, Vec<String>>,
     disk_sha_cache: std::cell::RefCell<HashMap<String, Option<String>>>,
     disk_text_cache: std::cell::RefCell<HashMap<String, Option<String>>>,
+    /// Built from `symbols_by_name` on the first symbol rename suggestion.
+    name_index: std::cell::OnceCell<NameIndex>,
 }
 
 fn walk_repo_files(root: &std::path::Path) -> Vec<String> {
@@ -316,6 +319,64 @@ impl<'a> PreparedIdentifier<'a> {
     }
 }
 
+/// Token and bigram postings over the Code Graph's symbol names (#978). A rename needs a similarity of
+/// at least 180 and the affix bonus alone is 150, so only a name sharing a token or a bigram with the
+/// missing identifier can qualify: the others are never scored.
+#[derive(Debug, Default)]
+struct NameIndex {
+    /// Every name back to back; name `i` ends at `ends[i]`.
+    names: String,
+    ends: Vec<usize>,
+    by_token: HashMap<String, Vec<u32>>,
+    by_bigram: HashMap<(char, char), Vec<u32>>,
+}
+
+impl NameIndex {
+    fn build<'a>(names: impl Iterator<Item = &'a String>) -> Self {
+        let mut index = Self::default();
+        let mut low = String::new();
+        let mut bigrams = HashSet::new();
+        for (i, name) in (0u32..).zip(names) {
+            index.names.push_str(name);
+            index.ends.push(index.names.len());
+            low.clear();
+            low.push_str(name);
+            low.make_ascii_lowercase();
+            for_each_code_token_span(name, |a, e| {
+                let token = &low[a..e];
+                if let Some(ids) = index.by_token.get_mut(token) {
+                    ids.push(i);
+                } else {
+                    index.by_token.insert(token.to_string(), vec![i]);
+                }
+            });
+            bigrams.clear();
+            fill_bigrams(&mut bigrams, &low);
+            for &bigram in &bigrams {
+                index.by_bigram.entry(bigram).or_default().push(i);
+            }
+        }
+        index
+    }
+
+    /// The names sharing a token or a bigram with `target`, each once.
+    fn sharing<'a>(&'a self, target: &PreparedIdentifier<'_>) -> impl Iterator<Item = &'a str> {
+        let mut hit = vec![false; self.ends.len()];
+        let tokens = target.tokens.iter().filter_map(|t| self.by_token.get(t));
+        let bigrams = target.bigrams.iter().filter_map(|b| self.by_bigram.get(b));
+        for &i in tokens.chain(bigrams).flatten() {
+            hit[i as usize] = true;
+        }
+        hit.into_iter()
+            .enumerate()
+            .filter(|&(_, hit)| hit)
+            .map(|(i, _)| {
+                let start = i.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+                &self.names[start..self.ends[i]]
+            })
+    }
+}
+
 fn path_ext(p: &str) -> &str {
     let base = p.rsplit('/').next().unwrap_or(p);
     base.rsplit_once('.').map_or("", |(_, ext)| ext)
@@ -354,12 +415,17 @@ fn scip_matches_qualifier(scip: &str, qualifier: &str) -> bool {
 }
 
 fn path_matches_qualifier(path: &str, qualifier: &str) -> bool {
-    let q_low = qualifier.to_ascii_lowercase();
-    if path_stem(path).eq_ignore_ascii_case(&q_low) {
+    if path_stem(path).eq_ignore_ascii_case(qualifier) {
         return true;
     }
+    // A segment matches as written, or with its `-` read as `_` (a crate folder).
     path.split('/').any(|seg| {
-        seg.eq_ignore_ascii_case(&q_low) || seg.replace('-', "_").eq_ignore_ascii_case(&q_low)
+        seg.eq_ignore_ascii_case(qualifier)
+            || (seg.len() == qualifier.len()
+                && seg.bytes().zip(qualifier.bytes()).all(|(s, q)| {
+                    let s = if s == b'-' { b'_' } else { s };
+                    s.eq_ignore_ascii_case(&q)
+                }))
     })
 }
 
@@ -416,6 +482,7 @@ impl RepoAnchorContext {
             module_files: HashMap::new(),
             disk_sha_cache: std::cell::RefCell::new(HashMap::new()),
             disk_text_cache: std::cell::RefCell::new(HashMap::new()),
+            name_index: std::cell::OnceCell::new(),
         };
         if let Some(db_path) = code_db
             && db_path.is_file()
@@ -563,7 +630,7 @@ impl RepoAnchorContext {
                 || self
                     .symbols_by_file
                     .get(&sym.path)
-                    .is_some_and(|names| names.iter().any(|n| n == q))
+                    .is_some_and(|names| names.binary_search_by(|n| n.as_str().cmp(q)).is_ok())
         })
     }
 
@@ -679,6 +746,9 @@ impl RepoAnchorContext {
         if let Some(old_sha) = self.graph_files.get(missing).filter(|s| s.len() == 64) {
             let mut probes = 0usize;
             for cand in &self.live_files {
+                if out.len() >= SWEEP_MAX_SUGGESTIONS {
+                    break;
+                }
                 if !ext.is_empty() && !path_ext(cand).eq_ignore_ascii_case(ext) {
                     continue;
                 }
@@ -751,7 +821,10 @@ impl RepoAnchorContext {
         let focus_set: HashSet<&str> = focus_files.iter().map(String::as_str).collect();
         let mut candidates: HashMap<String, (u32, bool)> = HashMap::new();
 
-        for (name, defs) in &self.symbols_by_name {
+        let index = self
+            .name_index
+            .get_or_init(|| NameIndex::build(self.symbols_by_name.keys()));
+        for name in index.sharing(&target) {
             if name == tail {
                 continue;
             }
@@ -763,6 +836,9 @@ impl RepoAnchorContext {
             if base_score < 180 {
                 continue;
             }
+            let Some(defs) = self.symbols_by_name.get(name) else {
+                continue;
+            };
             let live_defs: Vec<&GraphSymbol> =
                 defs.iter().filter(|d| self.path_exists(&d.path)).collect();
             if live_defs.is_empty() {
@@ -788,7 +864,7 @@ impl RepoAnchorContext {
             let label = if !qualifiers.is_empty() && qual_match {
                 format!("{}::{name}", qualifiers.join("::"))
             } else {
-                name.clone()
+                name.to_string()
             };
             candidates
                 .entry(label)
@@ -823,23 +899,24 @@ struct AnchoredMemoryRow {
 
 fn load_anchored_memories_sql() -> String {
     format!(
-        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
+        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, a.anchor
          FROM memories m
          CROSS JOIN memory_anchors a ON a.source_id=m.source_id
          CROSS JOIN sources s ON s.id=m.source_id
          CROSS JOIN chunks ch ON ch.source_id=s.id
          WHERE s.status='indexed'
            AND {PUBLIC_MEMORY}
-           AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE} IN (SELECT value FROM json_each(?1)))
+           AND {MEMORY_SCOPE} IN (SELECT value FROM json_each(?1))
          ORDER BY {MEMORY_SCOPE}, ch.id, a.anchor"
     )
 }
 
-fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<AnchoredMemoryRow>> {
+/// Anchored public memories of `scopes` and `global`, without their text (see [`load_texts`]).
+fn load_anchor_rows(c: &Connection, scopes: &[String]) -> Result<Vec<AnchoredMemoryRow>> {
     if !has_anchors(c)? || scopes.is_empty() {
         return Ok(vec![]);
     }
-    let clean_scopes: Vec<String> = scopes
+    let mut clean_scopes: Vec<String> = scopes
         .iter()
         .map(|s| normalize_scope(s))
         .filter(|s| !s.is_empty() && s != "personal")
@@ -847,6 +924,8 @@ fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<Ancho
     if clean_scopes.is_empty() {
         return Ok(vec![]);
     }
+    // One `IN` list, so SQLite seeks the scope index instead of scanning it.
+    clean_scopes.push("global".to_string());
     let mut stmt = c.prepare_cached(&load_anchored_memories_sql())?;
     let rows = stmt.query_map([serde_json::to_string(&clean_scopes)?], |r| {
         Ok((
@@ -855,13 +934,12 @@ fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<Ancho
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
         ))
     })?;
     let mut by_id: std::collections::BTreeMap<(String, i64), AnchoredMemoryRow> =
         std::collections::BTreeMap::new();
     for row in rows {
-        let (id, kind, sc, observed_at, text, anc) = row?;
+        let (id, kind, sc, observed_at, anc) = row?;
         let norm_sc = normalize_scope(&sc);
         // Defense in depth: never include personal or foreign project scopes.
         if norm_sc == "personal" || (norm_sc != "global" && !clean_scopes.contains(&norm_sc)) {
@@ -874,7 +952,7 @@ fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<Ancho
                 kind,
                 scope: norm_sc,
                 observed_at,
-                text,
+                text: String::new(),
                 anchors: Vec::new(),
             });
         if !entry.anchors.contains(&anc) {
@@ -882,6 +960,35 @@ fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<Ancho
         }
     }
     Ok(by_id.into_values().collect())
+}
+
+/// Fill in the text of `rows`, in one query.
+fn load_texts<'a>(
+    c: &Connection,
+    rows: impl Iterator<Item = &'a mut AnchoredMemoryRow>,
+) -> Result<()> {
+    let mut by_id: HashMap<i64, &mut AnchoredMemoryRow> = rows.map(|r| (r.id, r)).collect();
+    let ids: Vec<i64> = by_id.keys().copied().collect();
+    hydrate_chunked(
+        c,
+        &[],
+        &ids,
+        |ph| format!("SELECT id, text FROM chunks WHERE id IN ({ph})"),
+        |r| {
+            if let Some(row) = by_id.get_mut(&r.get(0)?) {
+                row.text = r.get(1)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Every anchored memory with its text: what the reference sweep in the tests reads.
+#[cfg(test)]
+fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<AnchoredMemoryRow>> {
+    let mut rows = load_anchor_rows(c, scopes)?;
+    load_texts(c, rows.iter_mut())?;
+    Ok(rows)
 }
 
 fn format_stale_actions(id: i64, first_stale: &str, first_suggestion: Option<&str>) -> Value {
@@ -929,12 +1036,6 @@ impl SweepCounts {
 
 /// A sweep target: normalized project scope and its repository snapshot.
 type SweepProject<'a> = (String, &'a RepoAnchorContext);
-
-/// Load-stage output: the memories to check and their tags by chunk id.
-struct SweepInput {
-    rows: Vec<AnchoredMemoryRow>,
-    tags: HashMap<i64, Vec<String>>,
-}
 
 /// Check-stage output for one memory.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1014,14 +1115,14 @@ fn targets_for_scope<'a, 'b>(
     }
 }
 
-/// Load stage: anchored public memories of the target scopes plus `global`, ordered by (scope, id),
-/// with their tags.
-fn load_sweep_input(c: &Connection, normalized: &[SweepProject<'_>]) -> Result<SweepInput> {
+/// Load stage: anchored public memories of the target scopes plus `global`, ordered by (scope, id).
+/// Text and tags are read later, only for the memories that turn out stale.
+fn load_sweep_input(
+    c: &Connection,
+    normalized: &[SweepProject<'_>],
+) -> Result<Vec<AnchoredMemoryRow>> {
     let scopes: Vec<String> = normalized.iter().map(|(n, _)| n.clone()).collect();
-    let rows = load_anchored_memories(c, &scopes)?;
-    let row_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let tags = tags_for_ids(c, &row_ids)?;
-    Ok(SweepInput { rows, tags })
+    load_anchor_rows(c, &scopes)
 }
 
 /// Check a symbol anchor against each target in order: the first `Live` wins, otherwise the last
@@ -1257,7 +1358,7 @@ pub fn sweep_stale_anchors_multi(
         ));
     }
 
-    let SweepInput { rows, tags } = load_sweep_input(c, &normalized)?;
+    let rows = load_sweep_input(c, &normalized)?;
     let all_targets: Vec<&RepoAnchorContext> = normalized.iter().map(|(_, ctx)| *ctx).collect();
     let ctx_by_project: HashMap<&str, &RepoAnchorContext> = normalized
         .iter()
@@ -1265,7 +1366,7 @@ pub fn sweep_stale_anchors_multi(
         .collect();
 
     let mut counts = SweepCounts::default();
-    let mut stale_entries = Vec::new();
+    let mut stale = Vec::new();
     for row in rows {
         let targets = targets_for_scope(&row.scope, &all_targets, &ctx_by_project);
         if targets.is_empty() {
@@ -1273,9 +1374,15 @@ pub fn sweep_stale_anchors_multi(
         }
         counts.checked_memories += 1;
         let checked = check_row_anchors(&row.anchors, targets, &mut counts);
-        if checked.stale.is_empty() {
-            continue;
+        if !checked.stale.is_empty() {
+            stale.push((row, targets, checked));
         }
+    }
+    load_texts(c, stale.iter_mut().map(|(row, ..)| row))?;
+    let stale_ids: Vec<i64> = stale.iter().map(|(row, ..)| row.id).collect();
+    let tags = tags_for_ids(c, &stale_ids)?;
+    let mut stale_entries = Vec::with_capacity(stale.len());
+    for (row, targets, checked) in stale {
         let row_tags = tags.get(&row.id).map(Vec::as_slice).unwrap_or_default();
         let entry = build_stale_entry(row, row_tags, checked, targets, &mut counts);
         stale_entries.push(entry);
