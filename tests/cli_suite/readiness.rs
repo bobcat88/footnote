@@ -2,15 +2,7 @@ use crate::common;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
-use std::process::Command as StdCommand;
 use std::time::Duration;
-
-const SCRUB_GIT_ENV: [&str; 4] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-];
 
 fn run_readiness(state: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = common::cli_cmd(state);
@@ -36,11 +28,7 @@ fn git_init_commit(dir: &Path, msg: &str) {
         &["add", "."],
         &["commit", "-q", "-m", msg],
     ] {
-        let mut cmd = StdCommand::new("git");
-        for key in SCRUB_GIT_ENV {
-            cmd.env_remove(key);
-        }
-        let status = cmd
+        let status = common::git_cmd()
             .current_dir(dir)
             .args([
                 "-c",
@@ -266,11 +254,7 @@ fn readiness_handles_git_worktree_outside_symlink_and_truncation() {
 
     // Create a linked git worktree (its `.git` is a file pointing back to main_repo).
     let worktree = dir.path().join("wt-check");
-    let mut wt_cmd = StdCommand::new("git");
-    for key in SCRUB_GIT_ENV {
-        wt_cmd.env_remove(key);
-    }
-    let wt_status = wt_cmd
+    let wt_status = common::git_cmd()
         .current_dir(&main_repo)
         .args(["worktree", "add", "-b", "wt-branch"])
         .arg(&worktree)
@@ -309,7 +293,7 @@ fn readiness_handles_git_worktree_outside_symlink_and_truncation() {
             let junction = worktree.join(".github").join("workflows");
             fs::create_dir_all(junction.parent().unwrap()).unwrap();
             let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
-            let jout = StdCommand::new("cmd")
+            let jout = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J", &win(&junction), &win(&outside_dir)])
                 .output()
                 .unwrap();

@@ -18,10 +18,8 @@ const LEAN_B_BASELINE_BYTES: [(&str, usize); 4] = [
 ];
 
 fn footnote(state: &Path) -> Command {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-        .timeout(Duration::from_secs(60));
+    let mut c = common::cli_cmd(state);
+    c.timeout(Duration::from_secs(60));
     c
 }
 

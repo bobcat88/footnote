@@ -10,7 +10,8 @@ fn usage(dir: &Path) -> Value {
         .env("CODEX_HOME", dir.join("codex"))
         .env("DSH_HOME", dir.join("dsh"))
         .env("GEMINI_HOME", dir.join("gemini"))
-        .args(["usage", "--days", "1"])
+        // Two days, so a run that crosses midnight UTC still counts the lines stamped before it.
+        .args(["usage", "--days", "2"])
         .output()
         .unwrap();
     assert!(
