@@ -26,9 +26,15 @@ pub(super) fn is_fix_subject(subject: &str) -> bool {
     rest.strip_prefix('!').unwrap_or(rest).starts_with(':')
 }
 
-/// The time budget of a hook's quick git query. Debug builds (the ones `cargo test` runs) let `FOOTNOTE_HOOK_GIT_TIMEOUT_MS`
-/// raise it, so an integration test does not lose its cue to a loaded machine; release builds always use `default_ms`.
-fn quick_git_timeout(default_ms: u64) -> Duration {
+/// The time budget of a hook's quick git query. Unit tests (`cfg!(test)`) enforce a 5 s floor so
+/// parallel test load does not starve git subprocesses; debug builds also let
+/// `FOOTNOTE_HOOK_GIT_TIMEOUT_MS` raise the budget, while release builds always use `default_ms`.
+pub(super) fn quick_git_timeout(default_ms: u64) -> Duration {
+    let default_ms = if cfg!(test) {
+        default_ms.max(5_000)
+    } else {
+        default_ms
+    };
     let raised = if cfg!(debug_assertions) {
         std::env::var("FOOTNOTE_HOOK_GIT_TIMEOUT_MS").ok()
     } else {

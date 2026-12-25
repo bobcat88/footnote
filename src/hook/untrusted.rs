@@ -283,7 +283,7 @@ pub(super) fn transcript_tail_in(buf: &[u8]) -> Option<TranscriptTail> {
             if row.kind.as_deref() != Some("PLANNER_RESPONSE") {
                 return None;
             }
-            let tokens = row.input_tokens.0 + row.cache_read_tokens.0;
+            let tokens = row.input_tokens.0.saturating_add(row.cache_read_tokens.0);
             if tokens == 0 {
                 return None;
             }
@@ -303,8 +303,11 @@ pub(super) fn transcript_tail_in(buf: &[u8]) -> Option<TranscriptTail> {
             return None;
         }
         let u = &row.message.0.usage.usage;
-        let tokens =
-            u.input_tokens.0 + u.cache_read_input_tokens.0 + u.cache_creation_input_tokens.0;
+        let tokens = u
+            .input_tokens
+            .0
+            .saturating_add(u.cache_read_input_tokens.0)
+            .saturating_add(u.cache_creation_input_tokens.0);
         let last_ts_unix = row
             .timestamp
             .as_deref()
@@ -331,9 +334,10 @@ pub(super) fn transcript_model(transcript: &Path) -> Option<String> {
 
 /// Extract the newest model identifier from an already-loaded transcript tail buffer (#953).
 pub(super) fn transcript_model_in(buf: &[u8]) -> Option<String> {
-    let finder = memchr::memmem::Finder::new(b"\"model\"");
+    static MODEL_NEEDLE: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\"model\""));
     buf.split(|&b| b == b'\n').rev().find_map(|line| {
-        finder.find(line)?;
+        MODEL_NEEDLE.find(line)?;
         let v: Value = serde_json::from_slice(line).ok()?;
         let found = match v["type"].as_str() {
             Some("assistant") => v["message"]["model"].as_str(),
@@ -1864,5 +1868,69 @@ mod bypass_tests {
         assert!(src(&["env", "-S", "curl http://x"]).is_some());
         assert!(src(&["pwsh", "-c", "echo hi"]).is_none());
         assert!(src(&["env", "-S", "echo hi"]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn transcript_tail_saturates_u64_max_token_sums() {
+        let planner = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": u64::MAX,
+            "cache_read_tokens": 1,
+            "created_at": "2026-12-25T10:00:00Z"
+        });
+        let got_planner = transcript_tail_in(format!("{planner}\n").as_bytes()).unwrap();
+        assert_eq!(got_planner.tokens, u64::MAX);
+        assert!(got_planner.last_ts_unix.is_some());
+
+        let assistant = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-25T10:05:00Z",
+            "message": {
+                "usage": {
+                    "input_tokens": u64::MAX,
+                    "cache_read_input_tokens": 10,
+                    "cache_creation_input_tokens": 20
+                }
+            }
+        });
+        let got_assistant = transcript_tail_in(format!("{assistant}\n").as_bytes()).unwrap();
+        assert_eq!(got_assistant.tokens, u64::MAX);
+        assert!(got_assistant.last_ts_unix.is_some());
+
+        let split_overflow = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-25T10:06:00Z",
+            "message": {
+                "usage": {
+                    "input_tokens": (u64::MAX / 2) + 1,
+                    "cache_read_input_tokens": (u64::MAX / 2) + 1,
+                    "cache_creation_input_tokens": 5
+                }
+            }
+        });
+        let got_split = transcript_tail_in(format!("{split_overflow}\n").as_bytes()).unwrap();
+        assert_eq!(got_split.tokens, u64::MAX);
+    }
+
+    #[test]
+    fn transcript_model_reuses_static_needle_across_calls() {
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {"model": "claude-sonnet-4-6"}
+        });
+        let raw = format!("{line}\n");
+        assert_eq!(
+            transcript_model_in(raw.as_bytes()).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            transcript_model_in(raw.as_bytes()).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
     }
 }

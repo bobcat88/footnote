@@ -2178,3 +2178,163 @@ fn missing_session_id_post_tool_failure_is_isolated_and_skips_recurrence() {
         .unwrap();
     assert_eq!(total_rows, 1, "only real-sess-921 recurrence should exist");
 }
+
+#[test]
+fn quick_git_timeout_enforces_test_floor_without_shrinking_larger_budgets() {
+    use std::time::Duration;
+    assert!(quick_git_timeout(500) >= Duration::from_millis(5_000));
+    assert!(quick_git_timeout(800) >= Duration::from_millis(5_000));
+    assert!(quick_git_timeout(6_000) >= Duration::from_millis(6_000));
+}
+
+#[test]
+fn post_tool_failure_uses_read_only_db_unless_recording_surfaced_fix() {
+    let journal_mode = |db: &Path| -> String {
+        let conn = crate::app::open(db, false).unwrap();
+        conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap()
+            .to_ascii_lowercase()
+    };
+
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("ro-fail");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "Gotcha for E0597: temporary slices dropped at semicolon fail borrow check.",
+                    "kind": "fact",
+                    "scope": "ro-fail",
+                    "observed_at": "2026-12-25",
+                    "tags": ["gotcha"]
+                },
+                {
+                    "text": "When cargo test fails with E0433 unresolved crate, pass --locked to cargo.",
+                    "kind": "fix",
+                    "scope": "ro-fail",
+                    "observed_at": "2026-12-25"
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        // Put the DB in DELETE journal mode: any `app::open(&db, true)` switches it back to WAL,
+        // while `app::open(&db, false)` leaves `journal_mode = delete` untouched.
+        c.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+    }
+    assert_eq!(journal_mode(&db), "delete");
+
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+
+    // 1. Unmatched failure (fixes.is_empty()) stays read-only.
+    let miss_ev = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sess-ro-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "tool_response": { "exit_code": 101, "stderr": "error[E9999]: unrelated unknown code" }
+    });
+    assert!(handle(&state, &settings, &miss_ev).unwrap().is_none());
+    assert_eq!(
+        journal_mode(&db),
+        "delete",
+        "unmatched failure must not open memory.db in write mode"
+    );
+
+    // 2. Gotcha-only match (surfaced_fix_ids.is_empty()) surfaces read-only without upgrading.
+    let gotcha_ev = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sess-ro-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo check" },
+        "tool_response": { "exit_code": 101, "stderr": "error[E0597]: `p` does not live long enough" }
+    });
+    let gotcha_resp = handle(&state, &settings, &gotcha_ev)
+        .unwrap()
+        .expect("gotcha surfaces read-only");
+    assert!(
+        gotcha_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("Gotcha for E0597")
+    );
+    assert_eq!(
+        journal_mode(&db),
+        "delete",
+        "gotcha-only failure must not open memory.db in write mode"
+    );
+
+    // 3. Missing session_id (!e.has_session_id) surfaces fix read-only without upgrading.
+    let no_sess_ev = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "tool_response": { "exit_code": 101, "stderr": "error[E0433]: unresolved crate" }
+    });
+    let no_sess_resp = handle(&state, &settings, &no_sess_ev)
+        .unwrap()
+        .expect("fix surfaces without session_id on RO db");
+    assert!(
+        no_sess_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("pass --locked to cargo")
+    );
+    assert_eq!(
+        journal_mode(&db),
+        "delete",
+        "failure without session_id must not open memory.db in write mode"
+    );
+
+    // 4. Surfaced fix with session_id upgrades to write mode and records recurrence.
+    let fix_ev = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sess-ro-2",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "tool_response": { "exit_code": 101, "stderr": "error[E0433]: unresolved crate" }
+    });
+    let fix_resp = handle(&state, &settings, &fix_ev)
+        .unwrap()
+        .expect("fix surfaces on writable db");
+    assert!(
+        fix_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("pass --locked to cargo")
+    );
+    assert_eq!(
+        journal_mode(&db),
+        "wal",
+        "surfaced fix with session_id must upgrade to write mode"
+    );
+
+    let conn = crate::app::open(&db, false).unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM memory_recurrences WHERE session_id = 'sess-ro-2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rows, 1,
+        "surfaced fix with session_id must record recurrence"
+    );
+}
