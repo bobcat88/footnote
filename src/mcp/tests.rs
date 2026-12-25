@@ -2513,6 +2513,37 @@ fn emit_never_writes_a_line_over_the_wire_cap() {
 }
 
 #[test]
+fn emit_returns_rpc_error_for_oversized_non_tool_result() {
+    for (id, message) in [
+        (8, rpc_ok(json!(8), json!({"output": "x".repeat(MAX_LINE)}))),
+        (
+            9,
+            rpc_ok(json!(9), json!({"content": "x".repeat(MAX_LINE)})),
+        ),
+        (10, rpc_error(json!(10), -32000, "e".repeat(MAX_LINE))),
+    ] {
+        let mut out = Vec::new();
+        emit(&mut out, &message).unwrap();
+        assert!(out.len() <= MAX_LINE, "{} bytes", out.len());
+        assert!(out.ends_with(b"\n"));
+        let sent: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(sent["id"], id);
+        assert!(
+            sent.get("result").is_none(),
+            "non-tool oversized reply must not emit tool_envelope: {sent}"
+        );
+        assert_eq!(sent["error"]["code"], -32000);
+        assert!(
+            sent["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("1 MB"),
+            "{sent}"
+        );
+    }
+}
+
+#[test]
 fn tool_results_are_bounded_after_json_escaping() {
     // 250 KB of control characters is under MAX_RESPONSE as text but ~1.5 MB once escaped.
     let result = tool_result("\u{1}".repeat(MAX_RESPONSE - 6_000));
@@ -3015,4 +3046,87 @@ fn known_project_looks_up_the_code_graph_in_the_given_state() {
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     std::fs::write(&db, b"graph").unwrap();
     assert!(known_project(&state, &repo));
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn recorded_project_roots_filters_json_bounds_reads_and_rejects_links() {
+    let t = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(t.path()).unwrap();
+    let state = base.join("state");
+    let projects = state.join("projects");
+    let repo_good = base.join("repo-good");
+    let repo_txt = base.join("repo-txt");
+    let repo_big = base.join("repo-big");
+    let repo_link = base.join("repo-link");
+    for d in [&projects, &repo_good, &repo_txt, &repo_big, &repo_link] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    std::fs::write(
+        projects.join("good.json"),
+        json!({"path": repo_good}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        projects.join("ignored.txt"),
+        json!({"path": repo_txt}).to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(projects.join("dir.json")).unwrap();
+
+    // Oversized JSON (> MAX_FILE) must be rejected by bounded_read.
+    let mut big = format!("{{\"path\":{},\"pad\":\"", json!(repo_big));
+    big.extend(std::iter::repeat_n(
+        'a',
+        footnote_core::MAX_FILE as usize + 64,
+    ));
+    big.push_str("\"}");
+    std::fs::write(projects.join("big.json"), big).unwrap();
+
+    // Symlinked .json entry must be skipped without following it.
+    let outside = base.join("outside.json");
+    std::fs::write(&outside, json!({"path": repo_link}).to_string()).unwrap();
+    let sym = projects.join("link.json");
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(&outside, &sym);
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(&outside, &sym);
+
+    let roots = recorded_project_roots(&state);
+    assert_eq!(roots.as_ref(), &vec![repo_good]);
+
+    // Symlinked projects directory itself must be rejected.
+    let linked_state = base.join("linked-state");
+    std::fs::create_dir_all(&linked_state).unwrap();
+    let linked_projects = linked_state.join("projects");
+    #[cfg(unix)]
+    let dir_linked = std::os::unix::fs::symlink(&projects, &linked_projects).is_ok();
+    #[cfg(windows)]
+    let dir_linked = std::os::windows::fs::symlink_dir(&projects, &linked_projects).is_ok();
+    if dir_linked {
+        assert!(recorded_project_roots(&linked_state).is_empty());
+    }
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn db_change_counter_reads_regular_file_and_rejects_non_regular_or_link() {
+    let t = tempfile::tempdir().unwrap();
+    let regular = t.path().join("header.db");
+    let mut header = vec![0u8; 32];
+    header[24..28].copy_from_slice(&0x0102_0304_u32.to_be_bytes());
+    std::fs::write(&regular, &header).unwrap();
+
+    assert_eq!(db_change_counter(&regular), Some(0x0102_0304));
+    assert_eq!(db_change_counter(t.path()), None);
+
+    let sym = t.path().join("link.db");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&regular, &sym).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&regular, &sym).is_ok();
+    if linked {
+        assert_eq!(db_change_counter(&sym), None);
+    }
 }
