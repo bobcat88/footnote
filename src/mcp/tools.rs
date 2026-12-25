@@ -183,3 +183,98 @@ pub(super) fn tool_definitions() -> Value {
     }
     tools
 }
+
+/// What the server knows about a tool by name, listed or not.
+pub(super) struct ToolSpec {
+    name: &'static str,
+    /// The product whose switch gates it; `None` follows the kind of database served.
+    pub(super) product: Option<&'static str>,
+    /// Whether this build can run it.
+    pub(super) available: bool,
+    /// Only the local CLI, hooks and window may call it.
+    pub(super) internal_only: bool,
+    /// Argument keys of a tool `tools/list` does not describe. `footnote_route_outcome` keeps its own allowlist, so
+    /// it can give its specific error for estimated-cost fields.
+    pub(super) unlisted_args: Option<&'static [&'static str]>,
+}
+
+const fn spec(name: &'static str, product: Option<&'static str>, available: bool) -> ToolSpec {
+    ToolSpec {
+        name,
+        product,
+        available,
+        internal_only: false,
+        unlisted_args: None,
+    }
+}
+
+impl ToolSpec {
+    const fn internal(mut self) -> Self {
+        self.internal_only = true;
+        self
+    }
+
+    const fn unlisted(mut self, args: &'static [&'static str]) -> Self {
+        self.unlisted_args = Some(args);
+        self
+    }
+}
+
+const CODE: Option<&str> = Some("code");
+const MEMORY: Option<&str> = Some("memory");
+const ROUTING: Option<&str> = Some("routing");
+const HAS_CODE: bool = cfg!(feature = "code");
+const HAS_MEMORY: bool = cfg!(feature = "memory");
+const HAS_SKILLS: bool = cfg!(all(feature = "memory", feature = "library"));
+
+const TOOL_REGISTRY: &[ToolSpec] = &[
+    spec("footnote_route", ROUTING, true),
+    spec("footnote_route_outcome", ROUTING, true),
+    spec("footnote_recall", None, true),
+    spec("footnote_get", None, true),
+    spec("footnote_get_record", None, true).unlisted(&["id"]),
+    spec("footnote_info", None, true),
+    spec("footnote_stats", None, true).unlisted(&[]),
+    spec("footnote_health", None, true).unlisted(&[]),
+    spec("footnote_wake_up", None, true),
+    spec("footnote_propose", None, true).unlisted(&["payload"]),
+    spec("footnote_export", None, true).unlisted(&["format"]),
+    spec("footnote_pack", MEMORY, true),
+    spec("footnote_find", None, true)
+        .internal()
+        .unlisted(&["allow_live_fetch", "limit", "query"]),
+    spec("footnote_memory_recall", MEMORY, HAS_MEMORY)
+        .internal()
+        .unlisted(&[
+            "anchors",
+            "infer_tags",
+            "limit",
+            "model",
+            "per_session",
+            "project",
+            "query",
+            "tags",
+        ]),
+    spec("footnote_remember", MEMORY, HAS_MEMORY),
+    spec("footnote_forget", MEMORY, HAS_MEMORY),
+    spec("footnote_tag", MEMORY, HAS_MEMORY),
+    spec("footnote_skill_edit", MEMORY, HAS_SKILLS),
+    spec("footnote_skills_suggest", MEMORY, HAS_SKILLS)
+        .internal()
+        .unlisted(&["model", "project", "query", "seen"]),
+    spec("footnote_code", CODE, HAS_CODE),
+    spec("footnote_code_sync_queue", CODE, HAS_CODE).unlisted(&["root"]),
+    spec("footnote_edit_impact", CODE, HAS_CODE).unlisted(&[
+        "anchor",
+        "dependents_limit",
+        "root",
+        "sites",
+        "plans",
+        "memory_anchor",
+        "shown",
+    ]),
+];
+
+pub(super) fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
+    TOOL_REGISTRY.iter().find(|t| t.name == name)
+}

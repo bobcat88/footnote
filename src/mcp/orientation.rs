@@ -1,6 +1,6 @@
 //! Compact architectural orientation over MCP (`footnote_code(op="orientation")`, #657).
 
-use super::{Path, Result, Value, app, json, json_len, pop_sized};
+use super::{Path, Result, Value, app, block_of, json, json_len, pop_sized};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -251,17 +251,6 @@ fn graph_counts(conn: &Connection) -> Result<(usize, usize)> {
         usize::try_from(files).unwrap_or(0),
         usize::try_from(symbols).unwrap_or(0),
     ))
-}
-
-fn block_of(path: &str, depth: usize) -> String {
-    let norm = path.replace('\\', "/");
-    let parts: Vec<&str> = norm.split('/').collect();
-    let dirs = &parts[..parts.len().saturating_sub(1)];
-    if dirs.is_empty() {
-        ".".to_string()
-    } else {
-        dirs[..depth.min(dirs.len())].join("/")
-    }
 }
 
 fn is_test_path(path: &str) -> bool {
