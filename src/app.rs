@@ -997,6 +997,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
                 status,
                 per_source: per_source.map(usize::from),
                 only: None,
+                only_set: None,
             };
             let models = search_models(&c, mode.as_deref(), model)?;
             if models.is_empty() {

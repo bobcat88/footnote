@@ -153,5 +153,6 @@ pub(super) fn filters_arg(args: &Value) -> Result<crate::records::Filters> {
             },
         },
         only: None,
+        only_set: None,
     })
 }

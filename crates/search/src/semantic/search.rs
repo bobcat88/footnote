@@ -10,6 +10,7 @@ use super::{
     ALPHA, MAX_MODELS, POOL, SHORTLIST, chunk_signature_matches, chunk_text, helper_hash, identity,
     read_snapshot, record_signature, scan_limit, stored_helper,
 };
+use crate::records::{Include, RecallCandidate, RecallCandidates};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -426,18 +427,138 @@ fn search_resolved_with_mode_and_limit(
     mode: StrategyMode,
     limit_cap: usize,
 ) -> Result<Value> {
+    rank_resolved(c, q, limit, max_limit, f, recipes, mode, limit_cap)?.into_json()
+}
+
+/// One ranked chunk before formatting.
+struct ChunkHit {
+    fields: crate::store::HitFields,
+    score: f64,
+    dense_cos: Option<f64>,
+}
+
+/// A ranked hybrid search before formatting.
+struct Answer {
+    hits: Vec<ChunkHit>,
+    records: Vec<Value>,
+    strategy: &'static str,
+    decision: Option<Value>,
+    candidates: usize,
+    with_vectors: usize,
+    /// Nothing was eligible: no hit list was built, so none is leaned.
+    skipped: bool,
+}
+
+impl Answer {
+    fn into_json(self) -> Result<Value> {
+        let mut fresh = crate::store::FreshnessCache::new();
+        let mut results = Vec::with_capacity(self.hits.len());
+        for hit in self.hits {
+            let mut v = crate::store::cached_hit_fields(hit.fields, false, &mut fresh)?;
+            v["fusion_score"] = json!(hit.score);
+            if let Some(cos) = hit.dense_cos
+                && cos.is_finite()
+            {
+                v["dense_cosine"] = json!(cos);
+            }
+            results.push(v);
+        }
+        if !self.skipped {
+            results = crate::store::lean(results);
+        }
+        let mut out = json!({
+            "mode":"hybrid_cc","results":results,"records":self.records,"trust":crate::store::TRUST,
+            "strategy":self.strategy,"candidates":self.candidates,"with_vectors":self.with_vectors
+        });
+        if let Some(decision) = self.decision {
+            out["strategy_decision"] = decision;
+        }
+        Ok(out)
+    }
+}
+
+impl crate::records::Filters {
+    /// The chunks a hybrid search with these filters would return, in the same order, without building the hit maps (#971).
+    pub fn hybrid_recall(
+        &self,
+        c: &Connection,
+        q: &str,
+        limit: usize,
+        models: &[PathBuf],
+    ) -> Result<RecallCandidates> {
+        check_request_with_max(q, limit, crate::MAX_INTERNAL_LIMIT, models.len())?;
+        let models = models
+            .iter()
+            .map(|m| resolve(m))
+            .collect::<Result<Vec<_>>>()?;
+        recall_resolved(c, q, limit, self, &models, StrategyMode::from_env())
+    }
+}
+
+fn recall_resolved(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    f: &crate::records::Filters,
+    recipes: &[ResolvedModel],
+    mode: StrategyMode,
+) -> Result<RecallCandidates> {
+    let answer = rank_resolved(
+        c,
+        q,
+        limit,
+        crate::MAX_INTERNAL_LIMIT,
+        f,
+        recipes,
+        mode,
+        scan_limit(),
+    )?;
+    let hits = answer
+        .hits
+        .into_iter()
+        .map(|hit| RecallCandidate {
+            id: hit.fields.id,
+            text: hit.fields.text.chars().take(500).collect(),
+            fusion_score: Some(hit.score).filter(|score| score.is_finite()),
+            dense_cosine: hit.dense_cos.filter(|cos| cos.is_finite()),
+        })
+        .collect();
+    Ok(RecallCandidates {
+        mode: "hybrid_cc",
+        hits,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rank_resolved(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    max_limit: usize,
+    f: &crate::records::Filters,
+    recipes: &[ResolvedModel],
+    mode: StrategyMode,
+    limit_cap: usize,
+) -> Result<Answer> {
     check_request_with_max(q, limit, max_limit, recipes.len())?;
     check_recipes(c, recipes)?;
     let structured = f.has_record_filters();
     let eligible = crate::records::eligible(c, f)?;
     // 1. public chunk visibility (read once so private chunks never leak across any strategy)
-    let (visible, private) = crate::store::public_chunk_filter(c, f.only.as_ref())?;
-    let only = visible.as_ref().or(f.only.as_ref());
+    let mut both = None;
+    let include = f.include(&mut both);
+    let raw = match include {
+        Some(Include::Hash(ids)) => Some(ids),
+        _ => None,
+    };
+    let (visible, private) = crate::store::public_chunk_filter(c, raw)?;
+    let only = visible.as_ref().map(Include::Hash).or(include);
 
     if mode == StrategyMode::Adaptive {
         let (total_vectors, has_rabitq) =
             adaptive_total_vectors(c, recipes.iter().map(|r| r.1.as_str()), limit_cap)?;
-        let eligible_count = adaptive_eligible_count(c, structured, eligible.as_ref(), only)?;
+        let eligible_count =
+            adaptive_eligible_count(c, structured, eligible.as_ref(), only, &private)?;
         let simd = CpuSimdCaps::detect();
         let mut decision = select_dense_strategy(
             mode,
@@ -451,11 +572,15 @@ fn search_resolved_with_mode_and_limit(
             },
         );
         if decision.strategy == DenseStrategy::EmptySkip && eligible_count == Some(0) {
-            return Ok(json!({
-                "mode":"hybrid_cc","results":[],"records":[],"trust":crate::store::TRUST,
-                "strategy":decision.strategy.as_str(),"strategy_decision":decision,
-                "candidates":0,"with_vectors":0
-            }));
+            return Ok(Answer {
+                hits: Vec::new(),
+                records: Vec::new(),
+                strategy: decision.strategy.as_str(),
+                decision: Some(serde_json::to_value(decision)?),
+                candidates: 0,
+                with_vectors: 0,
+                skipped: true,
+            });
         }
         let lex = lexical_shortlist(c, q, f, only, &private)?;
         let qvecs = if decision.strategy == DenseStrategy::EmptySkip {
@@ -465,7 +590,7 @@ fn search_resolved_with_mode_and_limit(
         };
         let keep = |kind: &str, id: i64| match kind {
             "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
-            _ => !structured && only.is_none_or(|o| o.contains(&id)) && !private.contains(&id),
+            _ => !structured && only.is_none_or(|o| o.contains(id)) && !private.contains(&id),
         };
         let z_weights = model_z_weights(recipes, q);
         let (dense, verified) = crate::metrics::timed!(
@@ -549,12 +674,16 @@ fn search_resolved_with_mode_and_limit(
         })?;
         let (cands, with_vectors) = fusion_candidates(wanted, &valid, &dense, &lex);
         let ranked = fuse(&cands, POOL, ALPHA);
-        let (results, records) = build_answer(c, &ranked, &cands, f, limit)?;
-        return Ok(json!({
-            "mode":"hybrid_cc","results":crate::store::lean(results),"records":records,"trust":crate::store::TRUST,
-            "strategy":decision.strategy.as_str(),"strategy_decision":decision,
-            "candidates":cands.len(),"with_vectors":with_vectors
-        }));
+        let (hits, records) = build_answer(c, &ranked, &cands, f, limit)?;
+        return Ok(Answer {
+            hits,
+            records,
+            strategy: decision.strategy.as_str(),
+            decision: Some(serde_json::to_value(decision)?),
+            candidates: cands.len(),
+            with_vectors,
+            skipped: false,
+        });
     }
 
     // LegacyThreshold: rollback execution path and output shape.
@@ -565,7 +694,7 @@ fn search_resolved_with_mode_and_limit(
     let scan = scans_every_vector(c, recipes.iter().map(|r| r.1.as_str()))?;
     let keep = |kind: &str, id: i64| match kind {
         "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
-        _ => !structured && only.is_none_or(|o| o.contains(&id)) && !private.contains(&id),
+        _ => !structured && only.is_none_or(|o| o.contains(id)) && !private.contains(&id),
     };
     let z_weights = model_z_weights(recipes, q);
     let (dense, verified) = crate::metrics::timed!(
@@ -580,11 +709,20 @@ fn search_resolved_with_mode_and_limit(
     let (cands, with_vectors) = fusion_candidates(wanted, &valid, &dense, &lex);
     let ranked = fuse(&cands, POOL, ALPHA);
     // 5. build the answer: same hit shape as lexical search, de-duplicated by content
-    let (results, records) = build_answer(c, &ranked, &cands, f, limit)?;
-    Ok(json!({
-        "mode":"hybrid_cc","results":crate::store::lean(results),"records":records,"trust":crate::store::TRUST,
-        "strategy":if scan {"full_dense_scan"} else {"lexical_shortlist"},"candidates":cands.len(),"with_vectors":with_vectors
-    }))
+    let (hits, records) = build_answer(c, &ranked, &cands, f, limit)?;
+    Ok(Answer {
+        hits,
+        records,
+        strategy: if scan {
+            "full_dense_scan"
+        } else {
+            "lexical_shortlist"
+        },
+        decision: None,
+        candidates: cands.len(),
+        with_vectors,
+        skipped: false,
+    })
 }
 
 /// Bounded vector count across models and whether every model already has a warm RaBitQ index.
@@ -681,7 +819,8 @@ fn adaptive_eligible_count(
     c: &Connection,
     structured: bool,
     eligible: Option<&HashSet<i64>>,
-    only: Option<&HashSet<i64>>,
+    only: Option<Include<'_>>,
+    private: &HashSet<i64>,
 ) -> Result<Option<usize>> {
     if structured {
         return Ok(Some(eligible.map_or(0, HashSet::len)));
@@ -690,7 +829,7 @@ fn adaptive_eligible_count(
         return Ok(None);
     };
     let records = live_record_count(c)?;
-    Ok(Some(chunk_ids.len().saturating_add(records)))
+    Ok(Some(chunk_ids.len_without(private).saturating_add(records)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -701,7 +840,7 @@ fn adaptive_direct_scores(
     within_limit: bool,
     structured: bool,
     eligible: Option<&HashSet<i64>>,
-    only: Option<&HashSet<i64>>,
+    only: Option<Include<'_>>,
     private: &HashSet<i64>,
     z_weights: &[f64],
 ) -> Result<(Dense, Option<Arc<Verified>>)> {
@@ -715,7 +854,7 @@ fn adaptive_direct_scores(
             chunk_ids
                 .iter()
                 .filter(|id| !private.contains(id))
-                .map(|&id| (0, id)),
+                .map(|id| (0, id)),
         );
     }
 
@@ -790,7 +929,7 @@ fn lexical_shortlist(
     c: &Connection,
     q: &str,
     f: &crate::records::Filters,
-    only: Option<&HashSet<i64>>,
+    only: Option<Include<'_>>,
     private: &HashSet<i64>,
 ) -> Result<FxHashMap<(u8, i64), f64>> {
     let chunk_lex: Vec<(i64, f64)> = if f.has_record_filters() {
@@ -1025,7 +1164,7 @@ fn build_answer(
     cands: &[Cand],
     f: &crate::records::Filters,
     limit: usize,
-) -> Result<(Vec<Value>, Vec<Value>)> {
+) -> Result<(Vec<ChunkHit>, Vec<Value>)> {
     let record_ids: Vec<i64> = ranked
         .iter()
         .filter(|(i, _)| cands[*i].kind == 1)
@@ -1038,7 +1177,6 @@ fn build_answer(
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     let mut cap = crate::store::PerSource::new(f.per_source);
-    let mut fresh = crate::store::FreshnessCache::new();
     let mut hits: HashMap<i64, crate::store::HitFields> = HashMap::new();
     let mut hydrated_up_to = 0usize;
 
@@ -1047,10 +1185,17 @@ fn build_answer(
             break;
         }
         let cand = &cands[*i];
-        let mut v = if cand.kind == 1 {
-            record_map
+        if cand.kind == 1 {
+            let mut v = record_map
                 .remove(&cand.id)
-                .ok_or_else(|| anyhow::Error::from(rusqlite::Error::QueryReturnedNoRows))?
+                .ok_or_else(|| anyhow::Error::from(rusqlite::Error::QueryReturnedNoRows))?;
+            v["fusion_score"] = json!(score);
+            if let Some(c) = cand.dense_cos
+                && c.is_finite()
+            {
+                v["dense_cosine"] = json!(c);
+            }
+            records.push(v);
         } else {
             if pos >= hydrated_up_to {
                 let remaining = limit - (results.len() + records.len());
@@ -1080,18 +1225,11 @@ fn build_answer(
             if !seen.insert(key) || !cap.allow(&fields.path) {
                 continue;
             }
-            crate::store::cached_hit_fields(fields, false, &mut fresh)?
-        };
-        v["fusion_score"] = json!(score);
-        if let Some(c) = cand.dense_cos
-            && c.is_finite()
-        {
-            v["dense_cosine"] = json!(c);
-        }
-        if cand.kind == 1 {
-            records.push(v)
-        } else {
-            results.push(v)
+            results.push(ChunkHit {
+                fields,
+                score: *score,
+                dense_cos: cand.dense_cos,
+            });
         }
     }
     Ok((results, records))
@@ -1514,6 +1652,29 @@ mod tests {
         let only = search_resolved(&c, "alpha", 20, &filters, &models).unwrap();
         assert_eq!(crate::store::personal_chunk_ids_calls(), 1, "only: Some");
         assert_eq!(only["results"], all["results"]);
+
+        // A shared include-set and the typed path return the same ranking as the JSON search over the raw list (#971).
+        let ids = filters.only.take().unwrap();
+        filters.only_set = Some(Arc::new(crate::IdSet::new(&ids)));
+        for mode in [StrategyMode::Adaptive, StrategyMode::LegacyThreshold] {
+            let shared =
+                search_resolved_with_mode(&c, "alpha", 20, 20, &filters, &models, mode).unwrap();
+            assert_eq!(shared["results"], all["results"], "{mode:?}");
+            let typed = recall_resolved(&c, "alpha", 20, &filters, &models, mode).unwrap();
+            let expected: Vec<RecallCandidate> = shared["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| RecallCandidate {
+                    id: h["id"].as_i64().unwrap(),
+                    text: h["text"].as_str().unwrap().to_string(),
+                    fusion_score: h["fusion_score"].as_f64(),
+                    dense_cosine: h["dense_cosine"].as_f64(),
+                })
+                .collect();
+            assert_eq!(typed.mode, "hybrid_cc");
+            assert_eq!(typed.hits, expected, "{mode:?}");
+        }
     }
 
     /// `embedded_among` picks what `embedded_with` picks (a folder that cannot be read is left out by both), from identities

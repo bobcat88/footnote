@@ -40,21 +40,20 @@ pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
 }
 
 /// Exclude private memories even when a generic search opened a memory DB as a corpus.
-/// Returns `(visible, private)`: the include-list narrowed to public chunks (when `only` is set and
-/// some chunks are private), and the private chunk ids, read once so callers need not read them again (#484).
+/// Returns `(visible, private)`: the include-list narrowed to public chunks (when `only` names a private
+/// chunk), and the private chunk ids, read once so callers need not read them again (#484).
 pub(crate) fn public_chunk_filter(
     c: &Connection,
     only: Option<&HashSet<i64>>,
 ) -> Result<(Option<HashSet<i64>>, HashSet<i64>)> {
     let private = personal_chunk_ids(c)?;
-    if private.is_empty() {
-        return Ok((None, private));
-    }
-    if let Some(only) = only {
+    // No narrowed copy when the include-list names no private chunk (#971): SQL hydration applies `public_chunk_sql`,
+    // and callers check this small exclusion set before ranking candidates.
+    if let Some(only) = only
+        && private.iter().any(|id| only.contains(id))
+    {
         return Ok((Some(only.difference(&private).copied().collect()), private));
     }
-    // No include-list is needed: SQL hydration applies `public_chunk_sql`, and callers
-    // check this small exclusion set before ranking candidates.
     Ok((None, private))
 }
 

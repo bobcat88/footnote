@@ -3,6 +3,7 @@ use super::{
     FIRST_COPY_DEDUP, MEMORY_PREFIX, TRUST, fetch_candidate_paths_by_ids, fetch_hits_by_ids,
     public_chunk_filter, public_chunk_sql,
 };
+use crate::records::{Filters, Include, RecallCandidate, RecallCandidates};
 use anyhow::{Result, bail};
 use footnote_core::{bounded_read, hash, no_links};
 use rusqlite::{Connection, params};
@@ -295,10 +296,10 @@ pub(crate) fn filtered_lexical_chunks(
     c: &Connection,
     q: &str,
     n: usize,
-    only: Option<&std::collections::HashSet<i64>>,
+    only: Option<Include<'_>>,
     except: Option<&std::collections::HashSet<i64>>,
 ) -> Result<Vec<(i64, f64)>> {
-    if let Some(hits) = crate::lexical::filtered_hits(c, q, n, only, except)? {
+    if let Some(hits) = crate::lexical::filtered_hits_in(c, q, n, only, except)? {
         return Ok(hits.into_iter().map(|(id, s)| (id, s as f64)).collect());
     }
     let expr = match_expr(q);
@@ -314,7 +315,7 @@ pub(super) fn fts5_chunks(
     c: &Connection,
     expr: &str,
     n: usize,
-    only: Option<&std::collections::HashSet<i64>>,
+    only: Option<Include<'_>>,
     except: Option<&std::collections::HashSet<i64>>,
     visible_only: bool,
 ) -> Result<Vec<(i64, f64)>> {
@@ -322,7 +323,7 @@ pub(super) fn fts5_chunks(
         return Ok(Vec::new());
     }
     let limit = i64::try_from(n).unwrap_or(i64::MAX);
-    let ids = only.map(serde_json::to_string).transpose()?;
+    let ids = only.map(Include::to_json).transpose()?;
     let excluded = except
         .filter(|ids| !ids.is_empty())
         .map(serde_json::to_string)
@@ -381,25 +382,91 @@ fn search_with_max(
     max_limit: usize,
     filters: &crate::records::Filters,
 ) -> Result<Value> {
+    let Ranked {
+        mode,
+        hits,
+        records,
+    } = ranked_hits(c, q, limit, max_limit, filters)?;
+    // Record filters, or records filling the whole limit, rank no chunk, so there is nothing to lean.
+    let results = match hits {
+        Some(hits) => {
+            let mut fresh = FreshnessCache::new();
+            let mut results = Vec::with_capacity(hits.len());
+            for hit in hits {
+                results.push(cached_hit_fields(hit, false, &mut fresh)?);
+            }
+            lean(results)
+        }
+        None => Vec::new(),
+    };
+    Ok(json!({"mode":mode,"results":results,"records":records,"trust":TRUST}))
+}
+
+impl Filters {
+    /// The chunks a keyword search with these filters would return, in the same order, without building the hit maps (#971).
+    pub fn lexical_recall(
+        &self,
+        c: &Connection,
+        q: &str,
+        limit: usize,
+    ) -> Result<RecallCandidates> {
+        let ranked = ranked_hits(c, q, limit, crate::MAX_INTERNAL_LIMIT, self)?;
+        let hits = ranked
+            .hits
+            .unwrap_or_default()
+            .into_iter()
+            .map(|hit| RecallCandidate {
+                id: hit.id,
+                text: hit.text.chars().take(500).collect(),
+                fusion_score: None,
+                dense_cosine: None,
+            })
+            .collect();
+        Ok(RecallCandidates {
+            mode: ranked.mode,
+            hits,
+        })
+    }
+}
+
+/// A ranked keyword search before formatting. `hits` is `None` when no chunk was ranked at all.
+struct Ranked {
+    mode: &'static str,
+    hits: Option<Vec<HitFields>>,
+    records: Vec<Value>,
+}
+
+fn ranked_hits(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    max_limit: usize,
+    filters: &crate::records::Filters,
+) -> Result<Ranked> {
     check_query_limit(q, limit, max_limit)?;
     // Any query word may match and BM25 ranks the chunks. Requiring every word returned nothing for natural-language questions
     // (bench v1: SciFact nDCG@10 0.017 with AND, 0.663 with OR).
     let expr = match_expr(q);
     let records = crate::records::search(c, &expr, limit, filters)?;
+    let unranked = |records| Ranked {
+        mode: "lexical_fts5",
+        hits: None,
+        records,
+    };
     if filters.has_record_filters() {
-        return Ok(json!({"mode":"lexical_fts5","results":[],"records":records,"trust":TRUST}));
+        return Ok(unranked(records));
     }
     let text_limit = limit - records.len();
     if text_limit == 0 {
-        return Ok(json!({"mode":"lexical_fts5","results":[],"records":records,"trust":TRUST}));
+        return Ok(unranked(records));
     }
     // The private ids are excluded below (Tantivy) and by `public_chunk_sql` (hydration, FTS5), so the include-list is used
     // as is, without a narrowed copy (#477).
     let (_, private) = public_chunk_filter(c, None)?;
-    let only = filters.only.as_ref();
+    let mut both = None;
+    let only = filters.include(&mut both);
     // Chunk ranking comes from the derived Tantivy index when there is one (BM25, stemming); FTS5 is used for in-memory DBs.
     // Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
-    let mut fresh = FreshnessCache::new();
     let mut selected_ids = Vec::with_capacity(text_limit);
     let mut cap = PerSource::new(filters.per_source);
     // The Tantivy index is append-only, so deleted, superseded and duplicate chunks rank with live ones and SQL drops them.
@@ -410,7 +477,7 @@ fn search_with_max(
     let mut ranked = false;
     while let Some(ids) = crate::metrics::timed!(
         "search.keywords",
-        crate::lexical::filtered_hits(c, q, window, only, Some(&private))
+        crate::lexical::filtered_hits_in(c, q, window, only, Some(&private))
     )? {
         let full = ids.len() >= window;
         let ids: Vec<_> = ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
@@ -448,12 +515,14 @@ fn search_with_max(
         let mut results = Vec::with_capacity(selected_ids.len());
         for id in selected_ids {
             if let Some(hit) = hydrated.remove(&id) {
-                results.push(cached_hit_fields(hit, false, &mut fresh)?);
+                results.push(hit);
             }
         }
-        return Ok(
-            json!({"mode":"lexical_bm25","results":lean(results),"records":records,"trust":TRUST}),
-        );
+        return Ok(Ranked {
+            mode: "lexical_bm25",
+            hits: Some(results),
+            records,
+        });
     }
     let fetch = if filters.per_source.is_some() {
         text_limit * 10
@@ -473,8 +542,12 @@ fn search_with_max(
         if let Some(hit) = hydrated.remove(&id)
             && cap.allow(&hit.path)
         {
-            results.push(cached_hit_fields(hit, false, &mut fresh)?);
+            results.push(hit);
         }
     }
-    Ok(json!({"mode":"lexical_fts5","results":lean(results),"records":records,"trust":TRUST}))
+    Ok(Ranked {
+        mode: "lexical_fts5",
+        hits: Some(results),
+        records,
+    })
 }

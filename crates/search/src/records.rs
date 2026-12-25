@@ -1,12 +1,15 @@
 //! Structured records (incident and fix knowledge): an agent proposes a JSON record (symptom, root cause, fix), validation
 //! with evidence promotes it, and every revision is kept. Records are searched by keyword (FTS5) and feed the hybrid
 //! shortlist like chunks do.
+use crate::IdSet;
 use anyhow::{Context, Result, bail};
 use footnote_core::bounded_read;
 use footnote_core::hash;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const FTS_SQL: &str = "CREATE VIRTUAL TABLE records_fts USING fts5(payload,content='records',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;
@@ -404,8 +407,88 @@ pub struct Filters {
     pub per_source: Option<usize>,
     /// Only these chunk ids may be ranked (None: every chunk); a pre-filter, applied before ranking, not after.
     pub only: Option<std::collections::HashSet<i64>>,
+    /// `only` as a shared prebuilt set, so repeated queries neither copy the ids nor repack them (#971). With both set, a
+    /// chunk must be in both.
+    pub only_set: Option<Arc<IdSet>>,
+}
+
+/// The include-list of one query: the caller's raw ids, or a shared prebuilt set.
+#[derive(Clone, Copy)]
+pub(crate) enum Include<'a> {
+    Hash(&'a HashSet<i64>),
+    Set(&'a Arc<IdSet>),
+}
+
+impl<'a> Include<'a> {
+    pub(crate) fn contains(self, id: i64) -> bool {
+        match self {
+            Self::Hash(ids) => ids.contains(&id),
+            Self::Set(set) => set.contains_i64(id),
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = i64> + 'a {
+        let (ids, set) = match self {
+            Self::Hash(ids) => (Some(ids), None),
+            Self::Set(set) => (None, Some(set)),
+        };
+        ids.into_iter()
+            .flatten()
+            .copied()
+            .chain(set.into_iter().flat_map(|set| set.iter_sorted()))
+    }
+
+    /// How many included ids are not in `excluded`.
+    pub(crate) fn len_without(self, excluded: &HashSet<i64>) -> usize {
+        let len = match self {
+            Self::Hash(ids) => ids.len(),
+            Self::Set(set) => set.len(),
+        };
+        len - excluded.iter().filter(|&&id| self.contains(id)).count()
+    }
+
+    /// The ids as a JSON array, for `json_each`.
+    pub(crate) fn to_json(self) -> serde_json::Result<String> {
+        match self {
+            Self::Hash(ids) => serde_json::to_string(ids),
+            Self::Set(set) => serde_json::to_string(&set.iter_sorted().collect::<Vec<_>>()),
+        }
+    }
+}
+
+/// One ranked chunk as recall needs it: no hit map, path, freshness or usage accounting (#971).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallCandidate {
+    pub id: i64,
+    /// The chunk text, cut to the 500 characters a search hit shows.
+    pub text: String,
+    pub fusion_score: Option<f64>,
+    pub dense_cosine: Option<f64>,
+}
+
+/// Ranked chunks, best first, and the `mode` a search over the same query would report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallCandidates {
+    pub mode: &'static str,
+    pub hits: Vec<RecallCandidate>,
 }
 impl Filters {
+    /// The include-list this query ranks within. `both` holds the intersection when `only` and `only_set` are both set.
+    pub(crate) fn include<'a>(&'a self, both: &'a mut Option<HashSet<i64>>) -> Option<Include<'a>> {
+        match (&self.only, &self.only_set) {
+            (Some(ids), Some(set)) => Some(Include::Hash(
+                both.insert(
+                    ids.iter()
+                        .copied()
+                        .filter(|&id| set.contains_i64(id))
+                        .collect(),
+                ),
+            )),
+            (Some(ids), None) => Some(Include::Hash(ids)),
+            (None, set) => set.as_ref().map(Include::Set),
+        }
+    }
+
     pub fn has_record_filters(&self) -> bool {
         self.technology.is_some()
             || self.project.is_some()

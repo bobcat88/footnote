@@ -5,11 +5,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::{
     Connection, HashMap, HashSet, MemoryMeta, PathBuf, Result, ScopeFilter, Value, anchors_for_ids,
     bail, hydrate_chunked, json, live_where, metadata_for_ids, normalize_scope, parse_days,
-    records, semantic, tag,
+    records, tag,
 };
 
 use smallvec::SmallVec;
 use std::sync::Arc;
+
+use footnote_search::IdSet;
 
 use crate::hot_index::MemoryHotIndex;
 
@@ -1129,10 +1131,10 @@ fn search_recall_candidates(
     limit: usize,
     per_session: Option<usize>,
     models: &[PathBuf],
-    ids: HashSet<i64>,
-) -> Result<(Value, HashSet<i64>)> {
-    let mut filters = records::Filters {
-        only: Some(ids),
+    ids: Arc<IdSet>,
+) -> Result<records::RecallCandidates> {
+    let filters = records::Filters {
+        only_set: Some(ids),
         ..Default::default()
     };
     let fetch_limit = if per_session.is_some() {
@@ -1144,20 +1146,11 @@ fn search_recall_candidates(
         limit.clamp(20, footnote_search::MAX_INTERNAL_LIMIT)
     };
     // Ask for the maximum; the scope check below stays as a guard.
-    let found = if fetch_limit > 20 {
-        if models.is_empty() {
-            footnote_search::store::search_with_cap(c, query, fetch_limit, &filters)?
-        } else {
-            semantic::search_with_cap(c, query, fetch_limit, &filters, models)?
-        }
-    } else if models.is_empty() {
-        footnote_search::store::search(c, query, fetch_limit, &filters)?
+    if models.is_empty() {
+        filters.lexical_recall(c, query, fetch_limit)
     } else {
-        semantic::search(c, query, fetch_limit, &filters, models)?
-    };
-    // Take the include-list back instead of cloning it; the scope guard below stays.
-    let only = filters.only.take().unwrap_or_default();
-    Ok((found, only))
+        filters.hybrid_recall(c, query, fetch_limit, models)
+    }
 }
 
 struct AssociativeExpansion {
@@ -1211,7 +1204,7 @@ fn expand_associative_neighbors(
 }
 
 enum RecallCandidateKind<'a> {
-    Direct(&'a Value),
+    Direct(&'a records::RecallCandidate),
     Neighbor,
 }
 
@@ -1244,8 +1237,8 @@ fn build_recall_entries(
         let (tags, text, dense_cosine) = match w.kind {
             RecallCandidateKind::Direct(hit) => (
                 hit_tags.get(&w.id).cloned().unwrap_or_default(),
-                hit["text"].clone(),
-                hit.get("dense_cosine"),
+                json!(hit.text),
+                hit.dense_cosine,
             ),
             RecallCandidateKind::Neighbor => (
                 neighbor_tags.get(&w.id).cloned().unwrap_or_default(),
@@ -1264,7 +1257,7 @@ fn build_recall_entries(
             "score": if w.show_score { json!(w.activation) } else { Value::Null },
         });
         if let Some(cos) = dense_cosine {
-            entry["dense_cosine"] = cos.clone();
+            entry["dense_cosine"] = json!(cos);
         }
         out.push(entry);
     }
@@ -1571,7 +1564,7 @@ fn rank_recall_candidates(
     pool: usize,
     n_mem: i64,
     t_ref: Option<&str>,
-    found: &Value,
+    found: &records::RecallCandidates,
     only: &HashSet<i64>,
     is_hybrid: bool,
     prune_threshold: usize,
@@ -1582,12 +1575,11 @@ fn rank_recall_candidates(
     let q_tok = query_tokens_from_lower(&query_lower);
     let has_diag = has_diagnostic_signature(query, &query_lower);
 
-    let raw_hits: Vec<(usize, i64, &Value)> = found["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let raw_hits: Vec<(usize, i64, &records::RecallCandidate)> = found
+        .hits
+        .iter()
         .enumerate()
-        .filter_map(|(rank_idx, hit)| hit["id"].as_i64().map(|id| (rank_idx, id, hit)))
+        .map(|(rank_idx, hit)| (rank_idx, hit.id, hit))
         .collect();
     let hit_ids: Vec<i64> = raw_hits.iter().map(|(_, id, _)| *id).collect();
     let meta_map = metadata_for_ids(c, &hit_ids)?;
@@ -1605,7 +1597,7 @@ fn rank_recall_candidates(
         init_score: f64,
         has_fusion: bool,
         meta: &'a MemoryMeta,
-        hit: &'a Value,
+        hit: &'a records::RecallCandidate,
     }
 
     let mut direct: Vec<DirectHit<'_>> = Vec::with_capacity(raw_hits.len());
@@ -1618,7 +1610,7 @@ fn rank_recall_candidates(
         if meta.scope != "global" && meta.scope != project {
             continue;
         }
-        let fusion_opt = hit.get("fusion_score").and_then(Value::as_f64);
+        let fusion_opt = hit.fusion_score;
         let base_score = fusion_opt.unwrap_or(1.0 - (rank_idx as f64) * 0.02);
         let fields = MemoryHitRef {
             id,
@@ -1748,7 +1740,7 @@ fn rank_recall_candidates(
     Ok((
         json!({
             "kind": "memory_recall",
-            "mode": found["mode"],
+            "mode": found.mode,
             "tags_used": tags,
             "candidates": pool,
             "memories": out,
@@ -1772,12 +1764,8 @@ fn recall_traced_with_options(
     // A database recalled from repeatedly gets its hot index built here (#983); the first calls stay on SQLite.
     let _ = crate::hot_index::observe(c);
     // One pass yields the include-list and the scope-wide date and count scoring needs (#477).
-    let crate::metadata::CandidatePool {
-        ids,
-        newest: t_ref,
-        memories: n_mem,
-    } = crate::metadata::candidate_pool(c, Some(&project), tags)?;
-    let pool = ids.len();
+    let (shared, ids) = crate::metadata::candidate_pool_arc(c, Some(&project), tags)?;
+    let pool = shared.ids.len();
     if limit == 0 {
         return Ok((
             json!({
@@ -1791,9 +1779,8 @@ fn recall_traced_with_options(
             None,
         ));
     }
-    let (found, only) =
-        search_recall_candidates(c, query, limit, options.per_session, models, ids)?;
-    let is_hybrid = found["mode"] != "lexical" && !models.is_empty();
+    let found = search_recall_candidates(c, query, limit, options.per_session, models, ids)?;
+    let is_hybrid = found.mode != "lexical" && !models.is_empty();
     rank_recall_candidates(
         c,
         query,
@@ -1802,10 +1789,10 @@ fn recall_traced_with_options(
         tags,
         options,
         pool,
-        n_mem,
-        t_ref.as_deref(),
+        shared.memories,
+        shared.newest.as_deref(),
         &found,
-        &only,
+        &shared.ids,
         is_hybrid,
         PRUNE_NEIGHBORS_THRESHOLD,
     )
@@ -2638,13 +2625,13 @@ mod tests {
                             per_session,
                             min_score,
                         };
-                        let (found, only) = search_recall_candidates(
+                        let found = search_recall_candidates(
                             &c,
                             query,
                             limit,
                             per_session,
                             &[],
-                            pool.ids.clone(),
+                            Arc::new(IdSet::new(&pool.ids)),
                         )
                         .unwrap();
                         let (unpruned, _) = rank_recall_candidates(
@@ -2658,7 +2645,7 @@ mod tests {
                             pool.memories,
                             pool.newest.as_deref(),
                             &found,
-                            &only,
+                            &pool.ids,
                             false,
                             usize::MAX,
                         )
@@ -2675,7 +2662,7 @@ mod tests {
                                 pool.memories,
                                 pool.newest.as_deref(),
                                 &found,
-                                &only,
+                                &pool.ids,
                                 false,
                                 thr,
                             )
@@ -2698,16 +2685,26 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let hybrid_found = json!({
-            "mode": "hybrid",
-            "results": [
-                {"id": seed_ids[0], "text": "seed 0", "fusion_score": 0.42, "dense_cosine": 0.81},
-                {"id": seed_ids[1], "text": "seed 1", "fusion_score": 0.31, "dense_cosine": 0.74},
-                {"id": seed_ids[2], "text": "seed 2", "fusion_score": 0.25, "dense_cosine": 0.70},
-                {"id": seed_ids[3], "text": "seed 3", "fusion_score": 0.18, "dense_cosine": 0.66},
-                {"id": seed_ids[4], "text": "seed 4", "fusion_score": 0.12, "dense_cosine": 0.61},
-            ]
-        });
+        let fused = [
+            (0.42, 0.81),
+            (0.31, 0.74),
+            (0.25, 0.70),
+            (0.18, 0.66),
+            (0.12, 0.61),
+        ];
+        let hybrid_found = records::RecallCandidates {
+            mode: "hybrid",
+            hits: fused
+                .iter()
+                .enumerate()
+                .map(|(i, &(fusion, cosine))| records::RecallCandidate {
+                    id: seed_ids[i],
+                    text: format!("seed {i}"),
+                    fusion_score: Some(fusion),
+                    dense_cosine: Some(cosine),
+                })
+                .collect(),
+        };
         for &query in &queries {
             for &limit in &[3usize, 5, 10] {
                 for &per_session in &[None, Some(1), Some(2)] {
@@ -2761,6 +2758,49 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn typed_recall_candidates_match_the_json_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("typed.db"), true).unwrap();
+        let notes: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({
+                    "kind": "fact",
+                    "scope": if i % 3 == 0 { "global" } else { "alpha" },
+                    "text": format!("checkpoint note {i} {}", "é wal ".repeat(i * 4)),
+                    "observed_at": "2026-12-01"
+                })
+            })
+            .collect();
+        crate::write::remember(&mut c, &Value::Array(notes), &[], "cli").unwrap();
+        let (pool, ids) = crate::metadata::candidate_pool_arc(&c, Some("alpha"), &[]).unwrap();
+
+        for limit in [3_usize, 20, 30] {
+            let typed =
+                search_recall_candidates(&c, "wal checkpoint", limit, None, &[], ids.clone())
+                    .unwrap();
+            let filters = records::Filters {
+                only: Some(pool.ids.clone()),
+                ..Default::default()
+            };
+            let fetch = limit.clamp(20, footnote_search::MAX_INTERNAL_LIMIT);
+            let found =
+                footnote_search::store::search_with_cap(&c, "wal checkpoint", fetch, &filters)
+                    .unwrap();
+            assert_eq!(found["mode"], typed.mode);
+            let expected: Vec<(i64, &str)> = found["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| (h["id"].as_i64().unwrap(), h["text"].as_str().unwrap()))
+                .collect();
+            let actual: Vec<(i64, &str)> =
+                typed.hits.iter().map(|h| (h.id, h.text.as_str())).collect();
+            assert!(!actual.is_empty());
+            assert_eq!(actual, expected, "limit {limit}");
         }
     }
 

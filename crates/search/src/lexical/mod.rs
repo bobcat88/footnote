@@ -6,6 +6,7 @@
 //! `indexed` are dropped by the SQL join that follows. Any failure falls back to FTS5 (`app::search`), never to a wrong answer.
 //!
 //! Bench evidence (bench/DECISION.md): same precision as FTS5, 0.38 ms vs 43 ms at 100k documents, 3 ms vs 423 ms at 1M.
+use crate::records::Include;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::{
@@ -22,6 +23,7 @@ mod filesystem;
 mod lifecycle;
 mod lock;
 mod search;
+pub use search::IdSet;
 #[cfg(test)]
 mod tests;
 
@@ -840,6 +842,17 @@ pub(crate) fn filtered_hits(
     query: &str,
     n: usize,
     only: Option<&std::collections::HashSet<i64>>,
+    except: Option<&std::collections::HashSet<i64>>,
+) -> Result<Option<Vec<(i64, f32)>>> {
+    filtered_hits_in(c, query, n, only.map(Include::Hash), except)
+}
+
+/// [`filtered_hits`] with an include-list that may be a shared [`IdSet`] (#971).
+pub(crate) fn filtered_hits_in(
+    c: &Connection,
+    query: &str,
+    n: usize,
+    only: Option<Include<'_>>,
     except: Option<&std::collections::HashSet<i64>>,
 ) -> Result<Option<Vec<(i64, f32)>>> {
     #[cfg(test)]
