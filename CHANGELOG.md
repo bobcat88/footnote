@@ -5,6 +5,23 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.38.1 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.38.1.html) (Wave 37, MRs !731 & !732; 2 issues closed).
+
+### Fixed
+
+- **Preserved multicall proxy symlink names in `resolve_on_path_with_shallow`:** `rustup 1.29.4` installs `rust-analyzer.exe` as a symlink to `rustup.exe`, so returning `canonicalize()` collapsed `argv[0]` to `rustup.exe` and broke all 5 `rust-analyzer scip` tests. `footnote_core::resolve_on_path_with_shallow` now keeps the symlink filename for multicall proxies while enforcing excluded-dir and executable checks on both link and target, and keeps canonical paths for regular files (!731).
+- **Cleared Rust `1.101.0` Clippy warnings across all feature matrices:** Replaced `.then(|| mean_cost / p)` with `.then_some(...)` in `crates/fellowship/src/routing_estimator.rs`, rewrote `'1' | '2' | '3' | '4'` as `'1'..='4'` in `crates/memory/src/provenance/mod.rs`, and dropped redundant `.as_slice()` in `crates/memory/src/recovery_qr.rs` tests while preserving `rust-version = "1.100"` compatibility (!731).
+
+### Performance & Dependencies
+
+- **Dropped runtime `webpki-roots`, unused Win32 features, and redundant root `footnote-fellowship` edge:** Switched runtime `ureq` to `rustls-no-provider` with explicit `ring` + `RootCerts::PlatformVerifier` across `crates/library/src/http.rs`, `src/models.rs`, and `src/usage/pricing.rs` (3 new real-socket TLS handshake tests; `aws-lc-rs` absent; `webpki-roots` removed from normal runtime deps). Removed unused `Win32_System_Memory`, `Win32_Security`, and root `footnote-fellowship`, aligned unblocked duplicates (`root 8→7 names / 9→8 extra`, `launcher 5→3 names / 5→3 extra`), added `scripts/check_dep_duplicates.py` ratchet to `scripts/check.sh`, and regenerated `THIRD-PARTY-NOTICES.md` (`632 → 631` crates). `calamine` stays unvendored (`zopfli` already has `0` strings in shipped `footnote.exe`, dead-stripped by ThinLTO) (#967, !732).
+
+### Refactored
+
+- **Gated 5 unwired Epic `#67` prototype modules behind `experimental-memory` and compacted intent rules:** Guarded `abstention`, `adaptive_depth`, `intent`, `provenance`, `relations`, and `recall_ranked` behind `#[cfg(any(test, feature = "experimental-memory"))]`, compacted 205 verbose intent rules to one-line `rule(..)` calls (dropping redundant `is_phrase`), deduped `round4` and 33 shared English stopwords, removed 2 unreachable accented framing arms, and moved the relation half of `hot_index_983` to a unit test (`-1,061` net LOC; `375` memory tests and all 5 golden checks pass under both default and feature builds) (#940, !732).
+
 ## 0.38.0 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.38.0.html) (Wave 36, MR !728; 5 issues closed, 1 referenced).
