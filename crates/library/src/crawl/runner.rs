@@ -4,8 +4,9 @@ use super::discovery::{
 };
 use super::html::extract_page_text;
 use super::transport::{
-    Fetch, FetchedPage, agent_for, call_validated, fetch, has_enough_text, host_matches,
-    is_indexable_content_type, is_loopback_host, page, pinned_host_for, validate_target,
+    Fetch, FetchedPage, agent_for, allows_redirect, call_validated_hops, fetch, has_enough_text,
+    host_matches, is_indexable_content_type, is_loopback_host, page, pinned_host_for,
+    validate_target,
 };
 use super::urls::{in_scope, next_url, normalize, page_key, page_url, redirect_scope, same_origin};
 use super::{
@@ -76,8 +77,9 @@ pub(super) fn fetch_and_process(
     exclude: &Option<regex::Regex>,
     allow_loopback: bool,
     pinned_ref: Option<&[String]>,
+    robots: Option<&crate::robots::Robot>,
 ) -> WorkerOutcome {
-    match fetch(agent, url, allow_loopback, pinned_ref) {
+    match fetch(agent, url, allow_loopback, pinned_ref, robots) {
         Fetch::Page(page) => process_fetched_page(*page, url, start, exclude),
         Fetch::SlowDown(w) => WorkerOutcome::SlowDown(w),
         Fetch::Failed => WorkerOutcome::Failed,
@@ -189,30 +191,62 @@ fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
     })
     .allows_fetch(&initial_start)
     {
-        match call_validated(
+        // The last origin a hop moved to, with its robots.txt.
+        let mut moved: Option<(Url, Option<crate::robots::Robot>)> = None;
+        let mut blocked = None; // the hop robots.txt disallows
+        let mut unreadable = None;
+        let answer = call_validated_hops(
             &agent,
             &initial_start,
             allow_loopback,
             pinned.as_deref(),
             None,
             None,
-        ) {
-            Ok((mut r, last)) => {
+            &mut |hop| {
+                let site = moved.as_ref().map_or(&initial_start, |(site, _)| site);
+                if !same_origin(hop, site) {
+                    let (loopback, hop_agent) =
+                        refresh_loopback_policy(hop, allow_loopback, agent.clone());
+                    match fetch_robots(&hop_agent, hop, loopback) {
+                        Ok(rules) => moved = Some((hop.clone(), rules)),
+                        Err(why) => {
+                            unreadable = Some(why);
+                            return false;
+                        }
+                    }
+                }
+                let rules = moved
+                    .as_ref()
+                    .map_or(robots.as_ref(), |(_, rules)| rules.as_ref());
+                let allowed = allows_redirect(rules, hop);
+                if !allowed {
+                    blocked = Some(hop.clone());
+                }
+                allowed
+            },
+        );
+        if let Some(why) = unreadable {
+            return Err(why);
+        }
+        let landed = match (answer, blocked) {
+            (_, Some(hop)) => Ok((None, hop)),
+            (Ok((r, last)), None) => Ok((Some(r), last)),
+            (Err(err), None) => Err(err),
+        };
+        match landed {
+            Ok((answer, last)) => {
                 let norm_last = normalize(last.clone());
                 let scope = redirect_scope(&initial_start, &norm_last);
                 let cross_origin = !same_origin(&norm_last, &initial_start);
                 if cross_origin {
                     (allow_loopback, agent) =
                         refresh_loopback_policy(&scope, allow_loopback, agent);
-                    robots = fetch_robots(&agent, &scope, allow_loopback)?;
                 }
-                let allowed_last = (Guard {
-                    robots: robots.as_ref(),
-                    scope: None,
-                })
-                .allows_fetch(&last);
-                if allowed_last {
-                    match page(&mut r, &last) {
+                if let Some((_, rules)) = moved {
+                    robots = rules;
+                }
+                match answer {
+                    Some(mut r) => match page(&mut r, &last) {
                         Some(mut fetched) => {
                             fetched.last = norm_last.clone();
                             landing = Some(norm_last);
@@ -221,10 +255,8 @@ fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
                         }
                         None if cross_origin => scope,
                         None => initial_start,
-                    }
-                } else {
-                    drop(r);
-                    scope
+                    },
+                    None => scope,
                 }
             }
             Err(err) => {
@@ -497,6 +529,7 @@ struct Pool<'a> {
     exclude: &'a Option<regex::Regex>,
     allow_loopback: bool,
     pinned: Option<&'a [String]>,
+    robots: Option<&'a crate::robots::Robot>,
     workers: usize,
 }
 
@@ -529,6 +562,7 @@ fn spawn_workers<'scope, 'env>(
                             pool.exclude,
                             pool.allow_loopback,
                             pool.pinned,
+                            pool.robots,
                         )
                     }
                 }))
@@ -684,6 +718,7 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
             exclude: &o.exclude,
             allow_loopback,
             pinned: pinned.as_deref(),
+            robots: robots.as_ref(),
             workers: if delay.is_some() {
                 1
             } else {

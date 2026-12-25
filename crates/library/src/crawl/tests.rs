@@ -3198,3 +3198,231 @@ fn find_new_and_fetch_on_miss_request_robots_txt_once_and_apply_it() {
     let found = client.fetch_on_miss(&scope, "guide", &HashSet::new(), 3);
     check(found, "fetch_on_miss");
 }
+
+/// Local site: `reply(path, port)` gives the raw answer to each request. Returns the port and the paths asked for.
+fn recording_site(
+    reply: impl Fn(&str, u16) -> Vec<u8> + Send + 'static,
+) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+            log.lock().unwrap().push(path.clone());
+            let _ = c.write_all(&reply(&path, port));
+        }
+    });
+    (port, seen)
+}
+
+/// `/docs/a` redirects to `/docs/hop`, which redirects to `/docs/private/b`; robots.txt disallows the latter.
+fn private_redirect_site() -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+    recording_site(|path, port| {
+        let redirect = |to: &str| {
+            let location = format!("Location: {to}\r\n");
+            raw("302 Found", &location, "text/html", "")
+        };
+        let page = |word: &str| {
+            let prose = format!("{word} text that exceeds the fifty character minimum. ").repeat(3);
+            let body = format!(
+                "<html><body><main><h1>{word}</h1><p>{prose}</p><a href=\"/docs/a\">a</a></main></body></html>"
+            );
+            raw("200 OK", "", "text/html", &body)
+        };
+        match path {
+            "/robots.txt" => raw(
+                "200 OK",
+                "",
+                "text/plain",
+                "User-agent: *\nDisallow: /docs/private/\n",
+            ),
+            "/sitemap.xml" => raw(
+                "200 OK",
+                "",
+                "application/xml",
+                &format!("<urlset><url><loc>http://127.0.0.1:{port}/docs/a</loc></url></urlset>"),
+            ),
+            "/docs/" | "/docs/moved" => page("Guide"),
+            "/docs/old" => redirect("/docs/moved"),
+            "/docs/a" => redirect("/docs/hop"),
+            "/docs/hop" => redirect("/docs/private/b"),
+            "/docs/private/b" => page("Secret"),
+            _ => raw("404 Not Found", "", "text/plain", ""),
+        }
+        .into_bytes()
+    })
+}
+
+/// The requests so far reached the last allowed hop and nothing private; the log is emptied.
+fn assert_stopped_before_private(seen: &Mutex<Vec<String>>, call: &str) {
+    let paths = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(paths.iter().any(|p| p == "/docs/hop"), "{call}: {paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.starts_with("/docs/private")),
+        "{call}: {paths:?}"
+    );
+}
+
+#[test]
+fn crawl_never_requests_a_redirect_target_robots_disallows() {
+    let (port, seen) = private_redirect_site();
+    // `/docs/a` as a linked page, then as the start page itself.
+    for (path, pages) in [("/docs/", 1), ("/docs/a", 0)] {
+        let out = tempfile::tempdir().unwrap();
+        let start = format!("http://127.0.0.1:{port}{path}");
+        let o = Options {
+            start: &start,
+            max_pages: 5,
+            exclude: None,
+            concurrency: 1,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let r = crawl(out.path(), &o, &mut |_, _| {}).unwrap();
+        assert_eq!(r["pages"], pages, "{r}");
+        let urls = fs::read_to_string(out.path().join("urls.json")).unwrap();
+        assert!(!urls.contains("private"), "{urls}");
+        assert_stopped_before_private(&seen, path);
+    }
+}
+
+#[test]
+fn refresh_never_requests_a_redirect_target_robots_disallows() {
+    let (port, seen) = private_redirect_site();
+    let client = Client::default();
+    let recheck = |path: &str| {
+        client.recheck(
+            &format!("http://127.0.0.1:{port}{path}"),
+            &Validators::default(),
+        )
+    };
+    // No redirect: robots.txt is not asked for.
+    assert!(matches!(recheck("/docs/"), Recheck::Changed(..)));
+    assert_eq!(*seen.lock().unwrap(), ["/docs/"]);
+    // An allowed redirect is still followed; robots.txt is read once for both redirecting pages.
+    assert!(matches!(recheck("/docs/old"), Recheck::Changed(..)));
+    assert!(matches!(recheck("/docs/a"), Recheck::Unreachable));
+    let robots_reads = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| *p == "/robots.txt")
+        .count();
+    assert_eq!(robots_reads, 1);
+    assert_stopped_before_private(&seen, "recheck");
+
+    let scope = format!("http://127.0.0.1:{port}/docs/");
+    let (found, _) = client.find_new(&scope, &HashSet::new(), Vec::new(), 3);
+    assert!(found.is_empty());
+    assert_stopped_before_private(&seen, "find_new");
+}
+
+#[test]
+fn fetch_on_miss_never_requests_a_redirect_target_robots_disallows() {
+    let (port, seen) = private_redirect_site();
+    let scope = format!("http://127.0.0.1:{port}/docs/");
+    // The sitemap candidate must match the query: "docs" is in its path.
+    let found = Client::default().fetch_on_miss(&scope, "docs", &HashSet::new(), 3);
+    assert!(found.is_empty());
+    assert_stopped_before_private(&seen, "fetch_on_miss");
+}
+
+#[test]
+fn crawl_reads_robots_of_a_new_origin_before_requesting_the_redirect_target() {
+    let (dst, dst_seen) = recording_site(|path, _| {
+        match path {
+            "/robots.txt" => raw(
+                "200 OK",
+                "",
+                "text/plain",
+                "User-agent: *\nDisallow: /target/\n",
+            ),
+            _ => raw("404 Not Found", "", "text/plain", ""),
+        }
+        .into_bytes()
+    });
+    let (src, _) = recording_site(move |path, _| {
+        match path {
+            "/start/" => raw(
+                "302 Found",
+                &format!("Location: http://127.0.0.1:{dst}/target/\r\n"),
+                "text/html",
+                "",
+            ),
+            _ => raw("404 Not Found", "", "text/plain", ""),
+        }
+        .into_bytes()
+    });
+    let out = tempfile::tempdir().unwrap();
+    let start = format!("http://127.0.0.1:{src}/start/");
+    let o = Options {
+        start: &start,
+        max_pages: 5,
+        exclude: None,
+        concurrency: 1,
+        pin_host: false,
+        allowed_hosts: None,
+    };
+    let r = crawl(out.path(), &o, &mut |_, _| {}).unwrap();
+    assert_eq!(r["pages"], 0, "{r}");
+    let paths = dst_seen.lock().unwrap().clone();
+    assert_eq!(paths.first().map(String::as_str), Some("/robots.txt"));
+    assert!(
+        !paths.iter().any(|p| p.starts_with("/target/")),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn sitemap_index_follows_gzip_sub_sitemaps_and_stops_a_bomb_at_the_cap() {
+    use std::io::Write;
+    fn gzip_reply(xml: &[u8]) -> Vec<u8> {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(xml).unwrap();
+        let body = z.finish().unwrap();
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(&body);
+        reply
+    }
+    let (port, _) = recording_site(|path, port| {
+        let loc = |p: &str| format!("<url><loc>http://127.0.0.1:{port}/docs/{p}</loc></url>");
+        match path {
+            "/sitemap.xml" => raw(
+                "200 OK",
+                "",
+                "application/xml",
+                &format!(
+                    "<sitemapindex><sitemap><loc>http://127.0.0.1:{port}/pages.xml.gz</loc></sitemap>\
+                     <sitemap><loc>http://127.0.0.1:{port}/bomb.xml.gz</loc></sitemap></sitemapindex>"
+                ),
+            )
+            .into_bytes(),
+            "/pages.xml.gz" => {
+                gzip_reply(format!("<urlset>{}{}</urlset>", loc("a"), loc("b")).as_bytes())
+            }
+            "/bomb.xml.gz" => {
+                // One page before the cap and one after it.
+                let mut xml = format!("<urlset>{}", loc("early")).into_bytes();
+                xml.resize(xml.len() + 4 * transport::MAX_BYTES as usize, b' ');
+                xml.extend_from_slice(format!("{}</urlset>", loc("late")).as_bytes());
+                gzip_reply(&xml)
+            }
+            _ => raw("404 Not Found", "", "text/plain", "").into_bytes(),
+        }
+    });
+    let root = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let agent = agent_for(true);
+    let urls = sitemap(&agent, &root, true, None, 1, None, Guard::default());
+    let paths: Vec<&str> = urls.iter().map(Url::path).collect();
+    assert_eq!(paths, ["/docs/a", "/docs/b", "/docs/early"]);
+}
