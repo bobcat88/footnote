@@ -27,7 +27,14 @@ BINARY_MARKERS = (b"llama.dll", b"ggml-vulkan.dll", b"footnote_gguf")
 LLAMA_DLLS = ("llama.dll", "ggml.dll", "ggml-base.dll", "llama-common.dll")
 RUNTIME_MANIFEST = Path("crates") / "gguf-runtime" / "Cargo.toml"
 LAUNCHER_DIR = Path("apps") / "launcher"
-LAUNCHER_EXE = "footnote-launcher.exe"
+
+
+def launcher_exe_name(platform: str = sys.platform) -> str:
+    """Return the launcher binary filename for the given platform."""
+    return "footnote-launcher.exe" if platform == "win32" else "footnote-launcher"
+
+
+LAUNCHER_EXE = launcher_exe_name()
 
 
 def default_install_dir(
@@ -181,9 +188,10 @@ def launcher_target_dir(
 def launcher_built_exe(
     env: Mapping[str, str],
     launcher_dir: Path = LAUNCHER_DIR,
+    platform: str = sys.platform,
 ) -> Path:
-    """Resolve the built footnote-launcher.exe path."""
-    return launcher_target_dir(env, launcher_dir=launcher_dir) / "release" / LAUNCHER_EXE
+    """Resolve the built launcher binary path."""
+    return launcher_target_dir(env, launcher_dir=launcher_dir) / "release" / launcher_exe_name(platform)
 
 
 def stale_llama_dlls(install_dir: Path) -> list[Path]:
@@ -243,7 +251,19 @@ def runtime_build_files(target_dir: Path, platform: str = sys.platform) -> dict[
     libs = out / ("bin" if platform == "win32" else "lib")
     files = {f"{prefix}footnote_gguf{suffix}": release / f"{prefix}footnote_gguf{suffix}"}
     for stem in ("ggml-base", "ggml", "llama"):
-        files[f"{prefix}{stem}{suffix}"] = libs / f"{prefix}{stem}{suffix}"
+        name = f"{prefix}{stem}{suffix}"
+        lib = libs / name
+        if platform != "win32":
+            # CMake leaves lib<stem>.so as a symlink to a versioned file; place_gguf_runtime refuses symlinks.
+            try:
+                real = lib.resolve(strict=True)
+            except FileNotFoundError:
+                pass  # reported with the other missing files below
+            else:
+                if not real.is_relative_to(out.resolve()):
+                    raise RuntimeError(f"refusing {lib}: it resolves outside the build folder, to {real}")
+                lib = real
+        files[name] = lib
     for p in sorted((out / "backends").glob(f"{prefix}ggml-cpu-*{suffix}")):
         files[p.name] = p
     missing = [str(p) for p in files.values() if not p.is_file()]
@@ -446,21 +466,30 @@ def install_binary(
     install_dir: Path,
     now: dt.datetime | None = None,
 ) -> Path:
-    """Rotate any existing binary to .replaced-<timestamp> and copy the new one."""
+    """Stage the new binary beside the old one, rotate that to .replaced-<timestamp>, then move the new one in."""
+    import tempfile
+
     install_dir.mkdir(parents=True, exist_ok=True)
     dest = install_dir / built_exe.name
+    _reject_symlink(dest)
+    moment = now or dt.datetime.now()
+    fd, tmp_name = tempfile.mkstemp(dir=install_dir, prefix=f".{built_exe.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp = Path(tmp_name)
     backup: Path | None = None
-    if dest.exists():
-        stamp = (now or dt.datetime.now()).strftime("%Y%m%d-%H%M%S")
-        backup = install_dir / f"{built_exe.name}.replaced-{stamp}"
-        counter = 1
-        while backup.exists():
-            backup = install_dir / f"{built_exe.name}.replaced-{stamp}-{counter}"
-            counter += 1
-        dest.rename(backup)
     try:
-        shutil.copy2(built_exe, dest)
+        shutil.copy2(built_exe, tmp)
+        if dest.exists():
+            stamp = moment.strftime("%Y%m%d-%H%M%S")
+            backup = install_dir / f"{built_exe.name}.replaced-{stamp}"
+            counter = 1
+            while backup.exists():
+                backup = install_dir / f"{built_exe.name}.replaced-{stamp}-{counter}"
+                counter += 1
+            dest.rename(backup)
+        _replace_file_resilient(tmp, dest, now=int(moment.timestamp()))
     except BaseException:
+        tmp.unlink(missing_ok=True)
         if backup is not None and backup.exists() and not dest.exists():
             backup.rename(dest)
         raise
@@ -631,7 +660,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         installed_launcher = install_binary(built_launcher, install_dir)
         print(f"Installed {installed_launcher}")
         if had_existing_launcher:
-            print("Note: if footnote-launcher.exe is currently running in the tray, restart it to use the updated binary.")
+            print(f"Note: if {LAUNCHER_EXE} is currently running in the tray, restart it to use the updated binary.")
     return 0
 
 

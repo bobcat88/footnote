@@ -32,8 +32,18 @@ import gitlab_api  # noqa: E402
 import release_local  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-RELEASE_WORKTREE_DIR = Path(r"D:\wt") if os.name == "nt" else Path("/tmp")
-DEFAULT_GATE_WORKTREE = Path(r"D:\wt\fn-gate") if os.name == "nt" else Path("/tmp/fn-gate")
+
+
+def default_worktree_base(os_name: str = os.name, home: Path | None = None) -> Path:
+    """Parent of the worktrees flow creates; on Unix a per-user folder, never the shared /tmp."""
+    if os_name == "nt":
+        return Path(r"D:\wt")
+    return (Path.home() if home is None else home) / ".cache" / "footnote-flow"
+
+
+PRIVATE_WORKTREE_BASE = Path.home() / ".cache" / "footnote-flow"
+RELEASE_WORKTREE_DIR = default_worktree_base()
+DEFAULT_GATE_WORKTREE = RELEASE_WORKTREE_DIR / "fn-gate"
 DEFAULT_SIGNATURE = (
     '<img src="https://gitlab.com/johanproust/footnote/-/raw/main/docs/assets/agents/gemini.svg" '
     'width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**'
@@ -68,6 +78,41 @@ def _run(
         cmd, error_cls=FlowError, cwd=cwd, env=env, capture=capture, check=check, runner=runner,
         errors="replace", include_stdout_on_error=True,
     )
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create `path` for the current user only; refuse a symlink or another user's folder."""
+    if path.is_symlink():
+        raise FlowError(f"refusing symlinked worktree folder: {path}")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if hasattr(os, "getuid"):
+        if path.lstat().st_uid != os.getuid():
+            raise FlowError(f"worktree folder {path} belongs to another user")
+        path.chmod(0o700)
+
+
+def prepare_worktree_path(
+    wt: Path,
+    *,
+    root: Path,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Return True if `wt` is an existing worktree of this repository, False if it is free to create."""
+    if wt.parent == PRIVATE_WORKTREE_BASE:
+        ensure_private_dir(wt.parent)
+    if wt.is_symlink():
+        raise FlowError(f"refusing symlinked worktree: {wt}")
+    if not wt.exists():
+        return False
+    listing = _run(["git", "worktree", "list", "--porcelain"], cwd=root, capture=True, runner=runner).stdout
+    registered = {
+        os.path.normcase(os.path.realpath(line.removeprefix("worktree ")))
+        for line in listing.splitlines()
+        if line.startswith("worktree ")
+    }
+    if os.path.normcase(os.path.realpath(wt)) not in registered:
+        raise FlowError(f"{wt} exists but is not a worktree of this repository; move it away and retry")
+    return True
 
 
 def git_common_dir(root: Path = ROOT, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> Path:
@@ -271,6 +316,10 @@ def _fetch_mr_meta(
         raise FlowError(f"unexpected MR payload for !{iid}")
     if mr.get("state") != "opened":
         raise FlowError(f"MR !{iid} is not open (state={mr.get('state')!r})")
+    if mr.get("draft") or mr.get("work_in_progress"):
+        raise FlowError(f"MR !{iid} is a draft; mark it ready first")
+    if mr.get("target_branch") != "main":
+        raise FlowError(f"MR !{iid} targets {mr.get('target_branch')!r}, not 'main'")
     changes_obj = gl.request("GET", f"/projects/{pref}/merge_requests/{iid}/changes")
     if not isinstance(changes_obj, dict) or changes_obj.get("overflow") or not isinstance(changes_obj.get("changes"), list):
         raise FlowError(f"MR !{iid} changes are incomplete")
@@ -308,6 +357,7 @@ def cmd_land(
 
     all_paths = sorted({p for paths in mr_files.values() for p in paths})
     will_install = needs_local_install(all_paths)
+    install_flags = ["--launcher"] if any(p.startswith("apps/launcher/") for p in all_paths) else []
     if not args.apply:
         print("Dry run, would:")
         print(f"  - combine {len(args.mrs)} disjoint MRs onto origin/main in {args.worktree}")
@@ -315,12 +365,13 @@ def cmd_land(
         for iid in args.mrs:
             print(f"  - squash-merge !{iid} ({mrs[iid].get('source_branch')}) and run post_merge_cleanup.py")
         if will_install:
-            print("  - run python scripts/install_local.py (engine/launcher changed)")
+            command = " ".join(["python scripts/install_local.py", *install_flags])
+            print(f"  - run {command} (engine/launcher changed)")
         return 0
 
     _run(["git", "fetch", "--prune", "origin", "main"], cwd=root, runner=runner)
     wt = Path(args.worktree)
-    if not wt.exists():
+    if not prepare_worktree_path(wt, root=root, runner=runner):
         wt.parent.mkdir(parents=True, exist_ok=True)
         _run(["git", "worktree", "add", "--detach", str(wt), "origin/main"], cwd=root, runner=runner)
     else:
@@ -348,7 +399,7 @@ def cmd_land(
         _run([sys.executable, str(root / "scripts" / "post_merge_cleanup.py"), branch, "--apply"], cwd=root, runner=runner)
 
     if will_install:
-        _run([sys.executable, str(root / "scripts" / "install_local.py")], cwd=root, runner=runner)
+        _run([sys.executable, str(root / "scripts" / "install_local.py"), *install_flags], cwd=root, runner=runner)
     return 0
 
 
@@ -391,7 +442,7 @@ def cmd_release(
 
     def do_bump() -> None:
         _run(["git", "fetch", "origin", "main"], cwd=root, runner=runner)
-        if not wt.exists():
+        if not prepare_worktree_path(wt, root=root, runner=runner):
             wt.parent.mkdir(parents=True, exist_ok=True)
             _run(["git", "worktree", "add", str(wt), "-b", branch, "origin/main"], cwd=root, runner=runner)
         _run([sys.executable, str(wt / "scripts" / "next-version.py"), "--set", version, "--sync-prices"], cwd=wt, runner=runner)
@@ -407,6 +458,8 @@ def cmd_release(
 
     def do_release_mr() -> None:
         require_clean_main()
+        # A resumed run skips the bump step, so check the reused worktree here too.
+        prepare_worktree_path(wt, root=root, runner=runner)
         _run(["git", "add", "-u"], cwd=wt, runner=runner)
         _run(["git", "commit", "-m", f"chore(release): prepare {tag}"], cwd=wt, runner=runner)
         _run(["git", "push", "-u", "origin", branch], cwd=wt, runner=runner)
