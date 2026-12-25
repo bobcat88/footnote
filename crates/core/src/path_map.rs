@@ -241,8 +241,10 @@ pub fn path_hash_key(path: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use super::path_hash_key;
     use super::{
-        map_with_spec, normalize_path_key, path_hash_key, strip_windows_verbatim_drive_str,
+        map_with_spec, normalize_path_key, strip_windows_verbatim_drive_str,
         strip_windows_verbatim_str,
     };
 

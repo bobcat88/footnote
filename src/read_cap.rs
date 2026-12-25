@@ -163,18 +163,17 @@ fn is_git_component(comp: Component<'_>) -> bool {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
-        footnote_core::path_map::normalize_path_key(&a.to_string_lossy()).eq_ignore_ascii_case(
-            &footnote_core::path_map::normalize_path_key(&b.to_string_lossy()),
-        )
+        a == b
+            || footnote_core::path_map::normalize_path_key(&a.to_string_lossy())
+                .eq_ignore_ascii_case(&footnote_core::path_map::normalize_path_key(
+                    &b.to_string_lossy(),
+                ))
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 
