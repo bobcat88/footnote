@@ -406,6 +406,9 @@ const START_WAIT: Duration = Duration::from_secs(5);
 const START_POLL: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const CONNECT_BUSY_WAIT: Duration = Duration::from_millis(250);
+/// How long the proxy waits for the next reply once the agent has closed its input. Each reply restarts the wait, so a
+/// piped batch of slow requests gets this long for every one, while a hung daemon cannot keep the proxy alive (#993).
+const DRAIN_LIMIT: Duration = Duration::from_secs(60);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Set once the watcher has decided to exit: no new session is admitted.
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -1611,6 +1614,7 @@ fn relay(
         input_gate,
         attempt,
         first,
+        DRAIN_LIMIT,
     )
 }
 
@@ -1624,6 +1628,7 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
     input_gate: &InputGate,
     attempt: usize,
     first: Vec<u8>,
+    drain_limit: Duration,
 ) -> Result<Relay> {
     let send_out = send.clone();
     std::thread::spawn(move || {
@@ -1693,15 +1698,19 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
             return Ok(Relay::Done);
         }
         let event = if let Some(deadline) = drain {
-            if Instant::now() >= deadline {
-                release_all_permits(&mut write_has_permit);
-                return Ok(Relay::Done);
-            }
-            match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // Checked first: a zero wait still takes queued events, so a stream of notifications would never end.
+            let next = if left.is_zero() {
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                events.recv_timeout(left)
+            };
+            match next {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
                     release_all_permits(&mut write_has_permit);
-                    return Ok(Relay::Done);
+                    let cause = format!("no reply from the daemon for {drain_limit:?}");
+                    return end_of_input(outstanding, &cause);
                 }
             }
         } else {
@@ -1733,6 +1742,7 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
                     release_input_permit(input_gate, 1);
                     stdin_eof = true;
                     write_tx = None;
+                    drain = Some(Instant::now() + drain_limit);
                     continue;
                 };
                 if line.iter().all(u8::is_ascii_whitespace) {
@@ -1759,12 +1769,7 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
                 }
             }
             Event::WriterFinished(from) if from != attempt => continue,
-            Event::WriterFinished(_) => {
-                writer_finished = true;
-                if stdin_eof && drain.is_none() {
-                    drain = Some(Instant::now() + Duration::from_secs(3));
-                }
-            }
+            Event::WriterFinished(_) => writer_finished = true,
             Event::WriteFailed(from, _) if from != attempt => continue,
             Event::WriteFailed(_, unsent) => {
                 release_all_permits(&mut write_has_permit);
@@ -1773,7 +1778,7 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
             Event::Output(from, _) if from != attempt => continue,
             Event::Output(_, None) if stdin_eof => {
                 release_all_permits(&mut write_has_permit);
-                return Ok(Relay::Done);
+                return end_of_input(outstanding, "the daemon closed the connection");
             }
             Event::Output(_, None) => {
                 release_all_permits(&mut write_has_permit);
@@ -1789,10 +1794,20 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
                 }
                 if has_rpc_id(&line) {
                     outstanding = outstanding.saturating_sub(1);
+                    drain = drain.map(|_| Instant::now() + drain_limit);
                 }
             }
         }
     }
+}
+
+/// How a relay ends once the agent has closed its input: an error, so a non-zero exit, if replies never came.
+fn end_of_input(outstanding: usize, cause: &str) -> Result<Relay> {
+    anyhow::ensure!(
+        outstanding == 0,
+        "{cause} after input closed; dropped replies: {outstanding} (those requests may still have run)"
+    );
+    Ok(Relay::Done)
 }
 
 #[cfg(test)]
@@ -2775,6 +2790,7 @@ mod tests {
                 &gate,
                 0,
                 Vec::new(),
+                DRAIN_LIMIT,
             )
             .map(|r| (matches!(r, Relay::Done), out));
             let _ = done_tx.send(res);
@@ -2851,6 +2867,7 @@ mod tests {
             &gate,
             0,
             Vec::new(),
+            DRAIN_LIMIT,
         )
         .unwrap();
         assert!(matches!(res, Relay::Done));
@@ -2866,6 +2883,167 @@ mod tests {
         assert!(lines[0]["id"].is_null());
         assert_eq!(lines[1]["id"], 1);
         assert_eq!(lines[1]["result"]["ok"], true);
+    }
+
+    /// Pipes `requests` pings into the relay, closes input, and runs it against a daemon. Returns the outcome (the
+    /// error text on failure) and what the agent received. Panics if the relay is still running after 30 s.
+    fn relay_closed_input<R, W>(
+        daemon_reader: R,
+        daemon_writer: W,
+        requests: usize,
+        limit: Duration,
+    ) -> (std::result::Result<(), String>, String)
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        let (send, events) = channel::<Event>();
+        let gate: InputGate = Arc::new((Mutex::new(0), Condvar::new()));
+        for id in 1..=requests {
+            let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n");
+            acquire_input_permit(&gate);
+            send.send(Event::Input(Ok(Some(line.into_bytes()))))
+                .unwrap();
+        }
+        acquire_input_permit(&gate);
+        send.send(Event::Input(Ok(None))).unwrap();
+        let (done, result) = channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let end = relay_io(
+                daemon_reader,
+                daemon_writer,
+                &mut out,
+                &events,
+                send,
+                &gate,
+                0,
+                Vec::new(),
+                limit,
+            );
+            let end = end.map(|_| ()).map_err(|e| e.to_string());
+            let _ = done.send((end, String::from_utf8(out).unwrap()));
+        });
+        result
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the relay outlived its drain limit")
+    }
+
+    /// A TCP daemon that runs `serve` on the accepted socket, and the relay's two halves of the connection.
+    fn fake_daemon(
+        serve: impl FnOnce(BufReader<std::net::TcpStream>, std::net::TcpStream) + Send + 'static,
+    ) -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sock, _) = listener.accept().unwrap();
+        std::thread::spawn(move || serve(BufReader::new(sock.try_clone().unwrap()), sock));
+        (client.try_clone().unwrap(), client)
+    }
+
+    /// Reads `count` request lines, so the fake daemon never answers before it was asked.
+    fn take_requests(reader: &mut impl BufRead, count: usize) {
+        for _ in 0..count {
+            reader.read_line(&mut String::new()).unwrap();
+        }
+    }
+
+    fn send_reply(writer: &mut impl Write, id: usize) {
+        let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}\n");
+        writer.write_all(line.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn relay_waits_past_three_seconds_for_a_slow_reply() {
+        let (reader, writer) = fake_daemon(|mut requests, mut sock| {
+            take_requests(&mut requests, 1);
+            std::thread::sleep(Duration::from_millis(3200));
+            send_reply(&mut sock, 1);
+        });
+        let (end, out) = relay_closed_input(reader, writer, 1, DRAIN_LIMIT);
+        assert_eq!(end, Ok(()));
+        assert!(out.contains("\"id\":1"), "{out}");
+    }
+
+    #[test]
+    fn relay_restarts_the_drain_limit_at_each_reply() {
+        let (reader, writer) = fake_daemon(|mut requests, mut sock| {
+            take_requests(&mut requests, 2);
+            for id in 1..=2 {
+                std::thread::sleep(Duration::from_millis(1200));
+                send_reply(&mut sock, id);
+            }
+        });
+        let (end, out) = relay_closed_input(reader, writer, 2, Duration::from_secs(2));
+        assert_eq!(end, Ok(()));
+        assert_eq!(out.lines().count(), 2, "{out}");
+    }
+
+    #[test]
+    fn relay_reports_the_replies_dropped_at_the_drain_limit() {
+        let (hold, held) = channel::<()>();
+        let (reader, writer) = fake_daemon(move |mut requests, mut sock| {
+            take_requests(&mut requests, 3);
+            send_reply(&mut sock, 1);
+            let _ = held.recv();
+        });
+        let (end, out) = relay_closed_input(reader, writer, 3, Duration::from_secs(1));
+        drop(hold);
+        let error = end.unwrap_err();
+        assert!(error.contains("for 1s after input closed"), "{error}");
+        assert!(error.contains("dropped replies: 2"), "{error}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+    }
+
+    #[test]
+    fn relay_reports_the_replies_dropped_when_the_daemon_closes() {
+        let (reader, writer) = fake_daemon(|mut requests, sock| {
+            take_requests(&mut requests, 1);
+            sock.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let (end, _) = relay_closed_input(reader, writer, 1, DRAIN_LIMIT);
+        let error = end.unwrap_err();
+        assert!(error.contains("closed the connection"), "{error}");
+        assert!(error.contains("dropped replies: 1"), "{error}");
+    }
+
+    #[test]
+    fn relay_drain_limit_is_not_extended_by_notifications() {
+        let (reader, writer) = fake_daemon(|mut requests, mut sock| {
+            take_requests(&mut requests, 1);
+            let note = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
+            while sock.write_all(note).is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (end, _) = relay_closed_input(reader, writer, 1, Duration::from_millis(300));
+        assert!(end.unwrap_err().contains("dropped replies: 1"));
+    }
+
+    #[test]
+    fn relay_gives_up_on_a_daemon_that_stops_reading() {
+        /// Blocks every call until the test drops the other end.
+        struct Stuck(Receiver<()>);
+        impl Read for Stuck {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(0)
+            }
+        }
+        impl Write for Stuck {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (hold_reader, reader) = channel();
+        let (hold_writer, writer) = channel();
+        let limit = Duration::from_millis(300);
+        let (end, _) = relay_closed_input(Stuck(reader), Stuck(writer), 1, limit);
+        drop((hold_reader, hold_writer));
+        assert!(end.unwrap_err().contains("dropped replies: 1"));
     }
 
     #[test]
