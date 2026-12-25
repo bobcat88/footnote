@@ -96,8 +96,14 @@ const KEYWORD_ONLY: &str = "Footnote: recall is keyword only, because the config
 const KEYWORD_ONLY_OUTDATED: &str = "Footnote: recall is keyword only, because the installed GGUF runtime (llama.cpp) needs updating for this engine to load {model}, and new memories get no vectors. Tell the user in one line, and that `footnote update --refresh-plugins` (or `footnote plugins upgrade --yes`) updates it and automatically backfills missing vectors in the background.";
 
 fn gguf_runtime_installed_on_disk(state: &Path) -> bool {
-    let dir = state.join("plugins").join("gguf-runtime");
-    dir.join("installed.json").is_file()
+    let dir = footnote_core::state::plugins_dir(state).join("gguf-runtime");
+    if footnote_core::no_links(&dir).is_err() {
+        return false;
+    }
+    footnote_core::no_links_leaf_meta(&dir.join("installed.json"))
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|m| m.is_file())
         || std::fs::read_dir(&dir).is_ok_and(|mut it| {
             it.any(|entry| {
                 entry.ok().is_some_and(|e| {

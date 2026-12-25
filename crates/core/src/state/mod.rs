@@ -24,6 +24,13 @@ pub use win_acl::{current_user_sid_string, process_user_sid_string};
 #[cfg(windows)]
 pub(crate) use win_acl::{dir_needs_acl_restriction, to_wide_os};
 
+/// Read-only state-shaped root override containing `plugins/` and `gpu/`.
+pub const ENV_RUNTIME_DIR: &str = "FOOTNOTE_RUNTIME_DIR";
+/// Read-only direct `plugins/` directory override (takes precedence over `FOOTNOTE_RUNTIME_DIR/plugins`).
+pub const ENV_PLUGINS_DIR: &str = "FOOTNOTE_PLUGINS_DIR";
+/// Read-only direct `models/` directory override replacing `<state>/models`.
+pub const ENV_MODELS_DIR: &str = "FOOTNOTE_MODELS_DIR";
+
 pub fn state_dir() -> Result<PathBuf> {
     state_dir_with(|k| std::env::var_os(k))
 }
@@ -52,6 +59,207 @@ where
     let base =
         base.context("cannot determine a per-user state directory; set FOOTNOTE_STATE_DIR")?;
     Ok(base.join("footnote"))
+}
+
+fn is_unc_or_device_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            return matches!(
+                prefix.kind(),
+                Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+                    | Prefix::DeviceNS(..)
+                    | Prefix::Verbatim(..)
+            );
+        }
+    }
+    let lossy = path.to_string_lossy();
+    let b = lossy.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/') {
+        return true;
+    }
+    if b.get(..4)
+        .is_some_and(|p| p == b"\\??\\".as_slice() || p == b"/??/".as_slice())
+    {
+        return true;
+    }
+    false
+}
+
+fn warn_invalid_override_once(var_name: &'static str, raw: &std::ffi::OsStr, reason: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<(&'static str, std::ffi::OsString)>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (var_name, raw.to_os_string());
+    if guard.len() < 32 && guard.insert(key) {
+        eprintln!(
+            "footnote: ignoring invalid {var_name} ({}): {reason}",
+            Path::new(raw).display()
+        );
+    }
+}
+
+fn validate_override_env<F>(var_name: &'static str, get_env: &mut F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let raw = get_env(var_name)?;
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.to_string_lossy().contains('\0') {
+        warn_invalid_override_once(var_name, &raw, "path contains a NUL byte");
+        return None;
+    }
+    let path = Path::new(&raw);
+    if is_unc_or_device_path(path) {
+        warn_invalid_override_once(var_name, &raw, "UNC and device paths are not allowed");
+        return None;
+    }
+    if !path.is_absolute() {
+        warn_invalid_override_once(var_name, &raw, "path must be absolute");
+        return None;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        warn_invalid_override_once(var_name, &raw, "path must not contain `..`");
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+/// Validated `FOOTNOTE_RUNTIME_DIR` override (a state-shaped root containing `plugins/` and `gpu/`).
+pub fn runtime_dir_override() -> Option<PathBuf> {
+    runtime_dir_with(|k| std::env::var_os(k))
+}
+
+/// Testable [`runtime_dir_override`] reading environment variables from `get_env`.
+pub fn runtime_dir_with<F>(mut get_env: F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    validate_override_env(ENV_RUNTIME_DIR, &mut get_env)
+}
+
+/// Active read-only `plugins/` directory override, if any: `FOOTNOTE_PLUGINS_DIR` takes precedence
+/// over `FOOTNOTE_RUNTIME_DIR/plugins`.
+pub fn plugins_override() -> Option<PathBuf> {
+    plugins_override_with(|k| std::env::var_os(k))
+}
+
+/// Testable [`plugins_override`] reading environment variables from `get_env`.
+pub fn plugins_override_with<F>(mut get_env: F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    if let Some(dir) = validate_override_env(ENV_PLUGINS_DIR, &mut get_env) {
+        return Some(dir);
+    }
+    validate_override_env(ENV_RUNTIME_DIR, &mut get_env).map(|root| root.join("plugins"))
+}
+
+/// Directory containing installed plugins (`FOOTNOTE_PLUGINS_DIR`, else `FOOTNOTE_RUNTIME_DIR/plugins`,
+/// else `<state>/plugins`). Callers still enforce `no_links`, policy, receipts, and SHA-256 checks.
+pub fn plugins_dir(state: &Path) -> PathBuf {
+    plugins_dir_with(state, |k| std::env::var_os(k))
+}
+
+/// Testable [`plugins_dir`] reading environment variables from `get_env`.
+pub fn plugins_dir_with<F>(state: &Path, get_env: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    plugins_override_with(get_env).unwrap_or_else(|| state.join("plugins"))
+}
+
+/// Active read-only `gpu/` directory override, if any: `FOOTNOTE_RUNTIME_DIR/gpu`, or sibling `../gpu`
+/// when `FOOTNOTE_RUNTIME_DIR` is unset and `FOOTNOTE_PLUGINS_DIR` ends in `plugins` (subject to `no_links`).
+pub fn gpu_override() -> Option<PathBuf> {
+    gpu_override_with(|k| std::env::var_os(k))
+}
+
+/// Testable [`gpu_override`] reading environment variables from `get_env`.
+pub fn gpu_override_with<F>(mut get_env: F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    if let Some(root) = validate_override_env(ENV_RUNTIME_DIR, &mut get_env) {
+        return Some(root.join("gpu"));
+    }
+    if let Some(plugins) = validate_override_env(ENV_PLUGINS_DIR, &mut get_env)
+        && plugins.file_name() == Some(std::ffi::OsStr::new("plugins"))
+        && let Some(parent) = plugins.parent()
+        && crate::no_links(&plugins).is_ok()
+    {
+        return Some(parent.join("gpu"));
+    }
+    None
+}
+
+/// Directory containing the Vulkan GPU module (`FOOTNOTE_RUNTIME_DIR/gpu`, else sibling `../gpu` of
+/// `FOOTNOTE_PLUGINS_DIR` when named `plugins`, else `<state>/gpu`).
+pub fn gpu_dir(state: &Path) -> PathBuf {
+    gpu_dir_with(state, |k| std::env::var_os(k))
+}
+
+/// Testable [`gpu_dir`] reading environment variables from `get_env`.
+pub fn gpu_dir_with<F>(state: &Path, get_env: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    gpu_override_with(get_env).unwrap_or_else(|| state.join("gpu"))
+}
+
+/// Active read-only `models/` directory override (`FOOTNOTE_MODELS_DIR`), if any.
+pub fn models_override() -> Option<PathBuf> {
+    models_override_with(|k| std::env::var_os(k))
+}
+
+/// Testable [`models_override`] reading environment variables from `get_env`.
+pub fn models_override_with<F>(mut get_env: F) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    validate_override_env(ENV_MODELS_DIR, &mut get_env)
+}
+
+/// Directory containing downloaded/imported embedding models (`FOOTNOTE_MODELS_DIR`, else `<state>/models`).
+pub fn models_dir(state: &Path) -> PathBuf {
+    models_dir_with(state, |k| std::env::var_os(k))
+}
+
+/// Testable [`models_dir`] reading environment variables from `get_env`.
+pub fn models_dir_with<F>(state: &Path, get_env: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    models_override_with(get_env).unwrap_or_else(|| state.join("models"))
+}
+
+/// Names of active valid plugin/runtime read-only override env vars (`FOOTNOTE_PLUGINS_DIR`, `FOOTNOTE_RUNTIME_DIR`).
+pub fn active_plugins_override_vars() -> Vec<&'static str> {
+    active_plugins_override_vars_with(|k| std::env::var_os(k))
+}
+
+/// Testable [`active_plugins_override_vars`] reading environment variables from `get_env`.
+pub fn active_plugins_override_vars_with<F>(mut get_env: F) -> Vec<&'static str>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let mut active = Vec::new();
+    if validate_override_env(ENV_PLUGINS_DIR, &mut get_env).is_some() {
+        active.push(ENV_PLUGINS_DIR);
+    }
+    if validate_override_env(ENV_RUNTIME_DIR, &mut get_env).is_some() {
+        active.push(ENV_RUNTIME_DIR);
+    }
+    active
 }
 
 /// Append one line to a log shared by several processes (metrics, activity, hook errors). The whole line goes out in one write

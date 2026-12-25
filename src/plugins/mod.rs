@@ -164,7 +164,27 @@ pub(crate) struct ChangeLocks {
     _plugins: FileLock,
 }
 
+fn ensure_plugins_writable() -> Result<()> {
+    ensure_plugins_writable_with(|k| std::env::var_os(k))
+}
+
+fn ensure_plugins_writable_with<F>(get_env: F) -> Result<()>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let active = footnote_core::state::active_plugins_override_vars_with(get_env);
+    if !active.is_empty() {
+        bail!(
+            "plugin changes are disabled while {} is set (read-only override); unset {} to modify plugins",
+            active.join(" / "),
+            active.join(" and ")
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn change_lock(state: &Path, spec: &PluginSpec) -> Result<ChangeLocks> {
+    ensure_plugins_writable()?;
     let gpu = match spec.install_kind {
         InstallKind::GpuModule => Some(crate::gpu::lock_change(state)?),
         InstallKind::PluginDir => None,
@@ -182,7 +202,11 @@ pub(crate) fn change_lock(state: &Path, spec: &PluginSpec) -> Result<ChangeLocks
 // --- Listing --------------------------------------------------------------------------------------------------------------
 
 fn is_installed(state: &Path, spec: &PluginSpec) -> bool {
-    std::fs::symlink_metadata(spec.binary_path(state)).is_ok_and(|m| m.is_file())
+    let path = spec.binary_path(state);
+    footnote_core::no_links_leaf_meta(&path)
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|m| m.is_file())
 }
 
 fn needs_upgrade(spec: &PluginSpec, receipt: Option<&Receipt>) -> bool {
@@ -332,6 +356,7 @@ fn install_with(
     ctx: &Ctx,
 ) -> Result<Value> {
     spec.validate()?;
+    ensure_plugins_writable()?;
     let rule = policy_rule(spec, ctx.policy_file.clone())?;
     ensure_allowed(spec, rule.as_ref())?;
     let pre_approved = rule.is_some_and(|r| r.action == PluginPolicyAction::PreApprove);
@@ -433,6 +458,7 @@ pub(crate) fn remove_files(state: &Path, spec: &PluginSpec, blocked: bool) -> bo
 
 fn remove_spec(state: &Path, spec: &PluginSpec) -> Result<Value> {
     spec.validate()?;
+    ensure_plugins_writable()?;
     if spec.id == GPU_VULKAN {
         // Also turns GPU embedding off and leaves a module a live worker holds for `gpu restart`.
         let mut out = crate::gpu::disable(state)?;
@@ -482,6 +508,27 @@ pub fn verify(state: &Path, id: Option<&str>) -> Result<Value> {
     Ok(json!({"verified": rows.iter().all(|r| r["verified"] == true), "plugins": rows}))
 }
 
+fn read_only_upgrade_refusal(state: &Path, specs: &[PluginSpec], err: &anyhow::Error) -> Value {
+    let message = format!("{err:#}");
+    let (mut failed, mut up_to_date) = (vec![], vec![]);
+    for spec in specs.iter().filter(|s| is_installed(state, s)) {
+        let receipt = read_receipt(state, spec.id).ok().flatten();
+        if needs_upgrade(spec, receipt.as_ref()) {
+            failed.push(json!({"id": spec.id, "error": message}));
+        } else {
+            up_to_date.push(json!(spec.id));
+        }
+    }
+    json!({
+        "upgraded": [],
+        "pending": [],
+        "failed": failed,
+        "up_to_date": up_to_date,
+        "read_only": true,
+        "error": message,
+    })
+}
+
 /// Bring installed plugins to this engine's version. Plugins that are not installed are never installed; a failed upgrade
 /// keeps the installed file and receipt. Without `yes` (or a pre-approval), plugins to upgrade are only listed.
 fn upgrade_installed_with(
@@ -491,6 +538,9 @@ fn upgrade_installed_with(
     policy_file: Option<PathBuf>,
     mut install: impl FnMut(&PluginSpec) -> Result<Value>,
 ) -> Value {
+    if let Err(err) = ensure_plugins_writable() {
+        return read_only_upgrade_refusal(state, specs, &err);
+    }
     let (mut upgraded, mut pending, mut failed, mut up_to_date) = (vec![], vec![], vec![], vec![]);
     for spec in specs.iter().filter(|s| is_installed(state, s)) {
         let receipt = read_receipt(state, spec.id).ok().flatten();
@@ -536,6 +586,7 @@ fn upgrade_spec_cached(
     ctx: &Ctx,
     cache: &mut ReleaseCache,
 ) -> Result<Value> {
+    ensure_plugins_writable()?;
     install_release_cached(state, spec, release_api_url, ctx, cache).map(|done| done.to_json(spec))
 }
 
@@ -577,6 +628,9 @@ fn refresh_after_update_with(
     install: impl FnMut(&PluginSpec) -> Result<Value>,
     backfill: impl FnOnce(&Path) -> bool,
 ) -> Value {
+    if let Err(err) = ensure_plugins_writable() {
+        return read_only_upgrade_refusal(state, specs, &err);
+    }
     let due_specs: Vec<&PluginSpec> = specs
         .iter()
         .filter(|s| {

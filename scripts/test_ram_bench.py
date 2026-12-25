@@ -94,6 +94,8 @@ class EnvSeedAndCompareTests(unittest.TestCase):
         base = {
             "PATH": "/usr/bin",
             "FOOTNOTE_MODELS_DIR": "/real/models",
+            "FOOTNOTE_PLUGINS_DIR": "/real/plugins",
+            "FOOTNOTE_RUNTIME_DIR": "/real/runtime",
             "FOOTNOTE_STATE_DIR": "/real/state",
             "FOOTNOTE_DB": "/real/mem.db",
         }
@@ -103,6 +105,8 @@ class EnvSeedAndCompareTests(unittest.TestCase):
         self.assertEqual(env["FOOTNOTE_NO_LIVE_FETCH"], "1")
         self.assertEqual(env["FOOTNOTE_EMBED_DEVICE"], "cpu")
         self.assertNotIn("FOOTNOTE_MODELS_DIR", env)
+        self.assertNotIn("FOOTNOTE_PLUGINS_DIR", env)
+        self.assertNotIn("FOOTNOTE_RUNTIME_DIR", env)
         self.assertNotIn("FOOTNOTE_DB", env)
 
         # Explicit inherited FOOTNOTE_EMBED_DEVICE override is preserved.
@@ -112,6 +116,8 @@ class EnvSeedAndCompareTests(unittest.TestCase):
         )
         self.assertEqual(env_inherited["FOOTNOTE_EMBED_DEVICE"], "cuda")
         self.assertNotIn("FOOTNOTE_MODELS_DIR", env_inherited)
+        self.assertNotIn("FOOTNOTE_PLUGINS_DIR", env_inherited)
+        self.assertNotIn("FOOTNOTE_RUNTIME_DIR", env_inherited)
 
         # Explicit CLI override wins over inherited value.
         env_cli = rb.build_bench_env(

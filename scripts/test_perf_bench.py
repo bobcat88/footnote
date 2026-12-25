@@ -1,6 +1,9 @@
 """Tests for the pure parts of `scripts/perf_bench.py`: `python scripts/test_perf_bench.py`."""
+import sys
 import unittest
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import perf_bench as pb
 
 
@@ -63,16 +66,27 @@ class SandboxTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        os.environ["FOOTNOTE_MODELS_DIR"] = "C:/real/models"
+        override_vars = {
+            "FOOTNOTE_MODELS_DIR": "C:/real/models",
+            "FOOTNOTE_PLUGINS_DIR": "C:/real/plugins",
+            "FOOTNOTE_RUNTIME_DIR": "C:/real/runtime",
+        }
+        previous = {k: os.environ.get(k) for k in override_vars}
+        os.environ.update(override_vars)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 sb = pb.Sandbox("footnote", Path(tmp), Path(tmp))
                 state = sb.fresh_state()
                 env = sb.env(state)
         finally:
-            del os.environ["FOOTNOTE_MODELS_DIR"]
+            for k, old in previous.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
         self.assertEqual(env["FOOTNOTE_STATE_DIR"], str(state))
-        self.assertNotIn("FOOTNOTE_MODELS_DIR", env)
+        for k in override_vars:
+            self.assertNotIn(k, env)
         self.assertEqual(env["FOOTNOTE_NO_LIVE_FETCH"], "1")
 
     def test_env_drop_and_extra(self):

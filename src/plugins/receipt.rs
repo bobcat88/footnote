@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use super::spec::{GPU_VULKAN, MAX_RECEIPT_BYTES, PluginSpec};
 
 pub(super) fn plugin_dir(state: &Path, id: &str) -> PathBuf {
-    state.join("plugins").join(id)
+    footnote_core::state::plugins_dir(state).join(id)
 }
 
 pub(super) fn receipt_path(state: &Path, id: &str) -> PathBuf {

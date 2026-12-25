@@ -52,3 +52,17 @@ release builds wrote nothing but the hook's own timings.
 - Steps: `cli.<command>`, `mcp.<tool>`, `daemon.<method>` (each request to the shared daemon, e.g. `daemon.tools/call`), `serve.<method>` (the same in-process), `encoder.load`, `encoder.query`, `encoder.passages`, `model.identity`, `index.extract`, `lexical.sync`, `search.keywords`, `search.query_vector`, `search.vectors`.
 - The memory hook writes `hook.recall` and `hook.embed` to the same file under the same option.
 - Processes started by `cargo test` without their own `FOOTNOTE_STATE_DIR` never write to the real file.
+
+## Read-only runtime, plugin, and model overrides
+
+When isolating mutable state (`memory.db`, `embed-cache.db`, locks, logs, daemon state) with `FOOTNOTE_STATE_DIR`, you can share already-installed signed plugins and downloaded models read-only without copying them:
+
+- `FOOTNOTE_RUNTIME_DIR`: state-shaped root containing `plugins/` and `gpu/`.
+- `FOOTNOTE_PLUGINS_DIR`: direct `plugins/` directory override. Takes precedence over `FOOTNOTE_RUNTIME_DIR/plugins`. When `FOOTNOTE_RUNTIME_DIR` is unset and `FOOTNOTE_PLUGINS_DIR` ends in `plugins`, sibling `../gpu` is also resolved for the Vulkan GPU module (subject to symlink checks).
+- `FOOTNOTE_MODELS_DIR`: direct `models/` directory override replacing `<state>/models`.
+
+Validation and trust rules:
+
+- Only absolute local paths without `..` or UNC/device prefixes are accepted. Empty values are treated as unset; invalid values log a warning and fall back to `FOOTNOTE_STATE_DIR`.
+- An override directory is a trusted code and model root: every existing check remains enforced (`no_links` refuses symlinks and NTFS junctions, company policy rules apply, and plugin receipts, ABI/engine/platform matching, and SHA-256 verification still run before load).
+- Override directories are strictly read-only. Mutating plugin commands (`plugins install`, `plugins remove`, `plugins upgrade`, `gpu enable`/`disable`/`restart`, `update --refresh-plugins`) fail closed while `FOOTNOTE_RUNTIME_DIR` or `FOOTNOTE_PLUGINS_DIR` is set (and `plugins verify` skips updating `verified_at`). Mutating model commands (`models install`, `models import`, `models remove`) fail closed while `FOOTNOTE_MODELS_DIR` is set, and `.gitignore` is never written there; `models use` remains allowed because it only updates configuration in `FOOTNOTE_STATE_DIR`.

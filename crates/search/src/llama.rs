@@ -268,9 +268,9 @@ pub fn runtime_dependency_files() -> Vec<String> {
     abi::dependency_names()
 }
 
-/// The runtime's folder: `<state>/plugins/gguf-runtime/`.
+/// The runtime's folder: `<plugins dir>/gguf-runtime/` (honoring `FOOTNOTE_PLUGINS_DIR` / `FOOTNOTE_RUNTIME_DIR`).
 pub fn runtime_dir(state: &Path) -> PathBuf {
-    state.join("plugins").join(RUNTIME_PLUGIN_ID)
+    footnote_core::state::plugins_dir(state).join(RUNTIME_PLUGIN_ID)
 }
 
 /// The runtime's install receipt.
@@ -1479,5 +1479,129 @@ mod tests {
         ensure_vulkan_initialized(&rt, true, || Some(PathBuf::from("ggml-vulkan.dll"))).unwrap();
         assert!(SAW_VULKAN.load(Ordering::Acquire));
         assert!(rt.vulkan_tried.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn verify_runtime_honors_plugins_override_and_refuses_links_and_tampering() {
+        const CHILD: &str = "FOOTNOTE_LLAMA_OVERRIDE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let tmp = tempfile::tempdir().unwrap();
+            let empty_state = tmp.path().join("empty-state");
+            std::fs::create_dir_all(&empty_state).unwrap();
+            let policy = tmp.path().join("no-policy.json");
+            // SAFETY: isolated single-test child process with no concurrent env readers.
+            unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy) };
+            let variant = host_cpu_variant().expect("host cpu variant");
+            match mode.as_str() {
+                "valid" => {
+                    let verified = verify_runtime(&empty_state)
+                        .expect("valid gguf-runtime in override dir must verify");
+                    assert_eq!(verified.cpu_module, cpu_module_file(variant));
+                }
+                "linked" | "tampered" => {
+                    let err = verify_runtime(&empty_state)
+                        .expect_err("linked or tampered gguf-runtime override must be refused");
+                    let msg = format!("{err:#}");
+                    if mode == "linked" {
+                        assert!(
+                            msg.contains("symlink") || msg.contains("reparse"),
+                            "expected link refusal, got: {msg}"
+                        );
+                    } else {
+                        assert!(
+                            msg.contains("SHA-256") || msg.contains("hash"),
+                            "expected hash mismatch, got: {msg}"
+                        );
+                    }
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+
+        let Some(variant) = host_cpu_variant() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_root = tmp.path().join("shared-runtime");
+        let gguf_dir = rt_root.join("plugins").join(RUNTIME_PLUGIN_ID);
+        std::fs::create_dir_all(&gguf_dir).unwrap();
+
+        let mut files = Vec::new();
+        let mut companions = runtime_dependency_files();
+        companions.push(cpu_module_file(variant));
+        for name in &companions {
+            let bytes = format!("{name} bytes");
+            std::fs::write(gguf_dir.join(name), &bytes).unwrap();
+            files.push(serde_json::json!({
+                "name": name,
+                "sha256": footnote_core::hash(bytes.as_bytes()),
+                "size_bytes": bytes.len(),
+            }));
+        }
+        let library = runtime_library_file();
+        std::fs::write(gguf_dir.join(&library), b"runtime library").unwrap();
+        let receipt = serde_json::json!({
+            "id": RUNTIME_PLUGIN_ID,
+            "name": "GGUF runtime (llama.cpp)",
+            "platform": crate::device::current_platform(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "abi_version": RUNTIME_ABI_VERSION,
+            "sha256": footnote_core::hash(b"runtime library"),
+            "size_bytes": 15,
+            "source": "test",
+            "path": gguf_dir.join(&library),
+            "installed_at": 0,
+            "verified_at": 0,
+            "signature_key_id": null,
+            "manifest_verified": false,
+            "files": files,
+        });
+        std::fs::write(gguf_dir.join("installed.json"), receipt.to_string()).unwrap();
+
+        let run_child = |mode: &str, env_var: &str, val: &Path| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "llama::tests::verify_runtime_honors_plugins_override_and_refuses_links_and_tampering",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env_remove("FOOTNOTE_RUNTIME_DIR")
+                .env_remove("FOOTNOTE_PLUGINS_DIR")
+                .env_remove("FOOTNOTE_MODELS_DIR")
+                .env(env_var, val)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} env={env_var} failed\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_child("valid", "FOOTNOTE_RUNTIME_DIR", &rt_root);
+        run_child("valid", "FOOTNOTE_PLUGINS_DIR", &rt_root.join("plugins"));
+
+        let link_plugins = tmp.path().join("link-plugins");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_plugins)
+                .arg(rt_root.join("plugins"))
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(ok, "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(rt_root.join("plugins"), &link_plugins).unwrap();
+        }
+        run_child("linked", "FOOTNOTE_PLUGINS_DIR", &link_plugins);
+
+        std::fs::write(gguf_dir.join(&library), b"tampered runtime").unwrap();
+        run_child("tampered", "FOOTNOTE_RUNTIME_DIR", &rt_root);
     }
 }
