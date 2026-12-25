@@ -99,19 +99,12 @@ fn switch_from(
     policy: anyhow::Result<impl std::borrow::Borrow<serde_json::Map<String, Value>>>,
     user: impl FnOnce() -> bool,
 ) -> bool {
-    let policy = match policy {
-        Ok(p) => p,
-        Err(_) => return false,
+    let env = match env {
+        Some("1" | "true") => Some(true),
+        Some("0" | "false") => Some(false),
+        _ => None,
     };
-    let policy: &serde_json::Map<String, Value> = std::borrow::Borrow::borrow(&policy);
-    if let Some(locked) = policy.get("memory.metrics") {
-        return locked["value"].as_bool().unwrap_or(false);
-    }
-    match env {
-        Some("1" | "true") => true,
-        Some("0" | "false") => false,
-        _ => user(),
-    }
+    crate::config::policy_env_user_switch(policy, "memory.metrics", env, user)
 }
 
 static SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();

@@ -1,4 +1,6 @@
 #[cfg(feature = "code")]
+use crate::atomic::{is_real_nonlink_dir, is_real_nonlink_file};
+#[cfg(feature = "code")]
 use std::path::Path;
 #[cfg(all(not(feature = "code"), feature = "library"))]
 use std::path::Path;
@@ -211,20 +213,6 @@ fn collect_orientation_parts(main_root: &Path, repo: Option<&super::git::Repo>) 
         parts.push(format!("scripts: {scripts}"));
     }
     parts
-}
-
-#[cfg(feature = "code")]
-fn is_real_nonlink_file(path: &Path) -> bool {
-    footnote_core::no_links(path).is_ok()
-        && std::fs::symlink_metadata(path)
-            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_file())
-}
-
-#[cfg(feature = "code")]
-fn is_real_nonlink_dir(path: &Path) -> bool {
-    footnote_core::no_links(path).is_ok()
-        && std::fs::symlink_metadata(path)
-            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_dir())
 }
 
 #[cfg(feature = "code")]

@@ -78,10 +78,7 @@ pub const GPU_PLUGIN_ID: &str = "gpu-vulkan";
 /// The plugin ABI this engine loads; a module installed for another ABI is refused.
 pub const PLUGIN_ABI_VERSION: u32 = 1;
 
-/// This build's platform, as release files and plugin receipts name it.
-pub const fn current_platform() -> &'static str {
-    footnote_core::plugin_verify::current_platform()
-}
+pub use footnote_core::plugin_verify::current_platform;
 
 /// The GPU add-on's install receipt: `<state>/plugins/gpu-vulkan/installed.json`.
 pub fn gpu_plugin_receipt_path(state: &Path) -> PathBuf {

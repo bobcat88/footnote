@@ -1,0 +1,290 @@
+//! Chain verification and repair of a log tail cut short by a crash.
+use super::crypto::{MacVersion, entry_hash, hmac_key, mac_version, verify_entry_mac};
+use super::{AuditHead, MAX_LINE_BYTES, UnlockGuard};
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+/// Offset where an unterminated final line starts, if that line is not a complete JSON
+/// value: the leftover of a write that a crash or a full disk cut short. A final line
+/// that parses is kept, and a complete (newline-terminated) bad line is never reported
+/// here, so tampering still fails `verify`.
+pub(super) fn torn_tail_offset(file: &mut File) -> Result<Option<u64>> {
+    let len = file.seek(SeekFrom::End(0))?;
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut start = len;
+    let mut scanned = 0_u64;
+    let mut buf = [0_u8; 65_536];
+    let found_offset = loop {
+        if start == 0 {
+            break None;
+        }
+        let remaining_cap = (MAX_LINE_BYTES as u64).saturating_sub(scanned);
+        if remaining_cap == 0 {
+            bail!("audit tail exceeds {MAX_LINE_BYTES} bytes without a newline");
+        }
+        let step = start.min(buf.len() as u64).min(remaining_cap) as usize;
+        start -= step as u64;
+        scanned += step as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf[..step])?;
+        if let Some(pos) = buf[..step].iter().rposition(|&b| b == b'\n') {
+            break Some(start + pos as u64 + 1);
+        }
+    };
+    let offset = found_offset.unwrap_or(0);
+    let tail_len = usize::try_from(len - offset).context("audit tail window")?;
+    if tail_len > MAX_LINE_BYTES {
+        bail!("audit tail exceeds {MAX_LINE_BYTES} bytes");
+    }
+    let mut tail = vec![0_u8; tail_len];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut tail)?;
+    Ok(unterminated_garbage(&tail).then_some(offset))
+}
+
+fn unterminated_garbage(tail: &[u8]) -> bool {
+    !tail.iter().all(u8::is_ascii_whitespace) && serde_json::from_slice::<Value>(tail).is_err()
+}
+
+/// Cut a torn final line off a file we hold the exclusive lock on, and say so.
+pub(super) fn drop_torn_tail(file: &mut File, offset: u64, path: &Path) -> Result<()> {
+    let len = file.seek(SeekFrom::End(0))?;
+    file.set_len(offset)
+        .with_context(|| format!("truncate torn audit tail in {}", path.display()))?;
+    eprintln!(
+        "footnote: audit log {} ended in an unterminated line ({} bytes, from a write that was cut short); dropped it",
+        path.display(),
+        len - offset
+    );
+    Ok(())
+}
+
+/// Ensure a non-empty log ends with `\n` so a valid final line without a newline
+/// does not glue the next append onto the same line.
+pub(super) fn ensure_trailing_newline(file: &mut File) -> Result<()> {
+    let len = file.seek(SeekFrom::End(0))?;
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    if last[0] != b'\n' {
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+    }
+    Ok(())
+}
+
+/// Shared hash + MAC verification for a single parsed audit entry (`last_entry` and `verify_inner_locked`).
+fn verify_entry_body(
+    mut entry: Value,
+    prev: &str,
+    declared_hash: String,
+    version: MacVersion,
+    key: Option<&ring::hmac::Key>,
+    label: &dyn Fn() -> String,
+) -> Result<String> {
+    let Some(obj) = entry.as_object_mut() else {
+        bail!("{}: not a JSON object", label());
+    };
+    obj.remove("hash");
+    let expected = entry_hash(prev, &entry)?;
+    if expected != declared_hash {
+        bail!("{}: hash mismatch (line was modified)", label());
+    }
+    if let Some(key) = key
+        && !verify_entry_mac(key, version, entry)
+    {
+        bail!("{}: MAC mismatch (wrong key or tampered entry)", label());
+    }
+    Ok(declared_hash)
+}
+
+/// Head of the last line, or `None` for an empty log. Reads a 64 KiB byte window from the
+/// end (growing if a single entry or trailing blank span exceeds it) so a seek into a multi-byte
+/// UTF-8 character on an earlier line is skipped at the next `\n`.
+pub(super) fn last_entry(
+    file: &mut File,
+    key: Option<&ring::hmac::Key>,
+) -> Result<Option<AuditHead>> {
+    let len = file.seek(SeekFrom::End(0))?;
+    if len == 0 {
+        return Ok(None);
+    }
+    let cap = MAX_LINE_BYTES as u64 + 1;
+    let mut window = 65_536_u64;
+    let last_line = loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
+        // Bounded to the window, so a log that grows meanwhile cannot push more than `cap` bytes into memory.
+        (&mut *file).take(len - start).read_to_end(&mut buf)?;
+        let complete = if start > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => &buf[pos + 1..],
+                None => &[],
+            }
+        } else {
+            &buf[..]
+        };
+        if let Some(line) = complete
+            .split(|&b| b == b'\n')
+            .rev()
+            .find(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
+        {
+            break line.to_vec();
+        }
+        if start == 0 {
+            return Ok(None);
+        }
+        if window >= cap {
+            bail!("last audit line exceeds {MAX_LINE_BYTES} bytes");
+        }
+        window = window.saturating_mul(2).min(cap);
+    };
+    let line = std::str::from_utf8(&last_line).context("last audit line: invalid UTF-8")?;
+    let entry: Value = serde_json::from_str(line).context("last audit line: not JSON")?;
+    let (Some(seq), Some(declared_hash), Some(prev)) = (
+        entry["seq"].as_u64(),
+        entry["hash"].as_str(),
+        entry["prev"].as_str(),
+    ) else {
+        bail!("last audit line: no seq, hash, or prev");
+    };
+    let version = mac_version(&entry).context("last audit line")?;
+    if seq == 0 {
+        bail!("last audit line: seq must be at least 1");
+    }
+    let declared_hash = declared_hash.to_string();
+    let prev = prev.to_string();
+    let label = || "last audit line".to_string();
+    let hash = verify_entry_body(entry, &prev, declared_hash, version, key, &label)?;
+    Ok(Some(AuditHead {
+        seq,
+        hash,
+        mac_version: version,
+    }))
+}
+
+/// Recompute the chain. Returns `(entry_count, last_hash)` or the first break.
+pub fn verify(path: &Path, key: Option<&[u8]>) -> Result<(u64, String)> {
+    let report = verify_detailed(path, key)?;
+    Ok((report.entries as u64, report.last_hash))
+}
+
+/// What a successful [`verify_detailed`] checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct VerifyReport {
+    pub entries: usize,
+    pub last_hash: String,
+    /// Entries whose MAC is the pre-v2 legacy form, which covers only `seq|result_sha256|prev`: their `tool`, `args_sha256`
+    /// and `ok` are chained by the unkeyed hash only, so anyone who can edit the file can change them (#466). Always 0
+    /// without a key.
+    pub legacy_partial: usize,
+}
+
+/// Recompute the chain like [`verify`], and count the entries whose MAC authenticates only part of the entry.
+pub fn verify_detailed(path: &Path, key: Option<&[u8]>) -> Result<VerifyReport> {
+    let (head, _, legacy_partial) = verify_inner(path, key)?;
+    Ok(VerifyReport {
+        entries: usize::try_from(head.seq).context("audit entry count")?,
+        last_hash: head.hash,
+        legacy_partial,
+    })
+}
+
+fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64, usize)> {
+    crate::no_links(path)?;
+    let mut file =
+        File::open(path).with_context(|| format!("open audit log {}", path.display()))?;
+    // Appends hold an exclusive lock; on Windows that lock is mandatory, so reading during another session's append failed and a
+    // server starting at that moment refused to serve (#167). A shared lock waits for the append to finish, then reads whole lines.
+    file.lock_shared()
+        .with_context(|| format!("lock audit log {}", path.display()))?;
+    let _guard = UnlockGuard(&mut file);
+    verify_inner_locked(_guard.0, key)
+}
+
+fn verify_inner_locked(file: &mut File, key: Option<&[u8]>) -> Result<(AuditHead, u64, usize)> {
+    file.seek(SeekFrom::Start(0))?;
+    let (head, legacy_partial) = verify_reader_locked(&mut *file, key)?;
+    let len = file.seek(SeekFrom::End(0))?;
+    Ok((head, len, legacy_partial))
+}
+
+pub(super) fn verify_prefix_locked(
+    file: &mut File,
+    prefix_len: u64,
+    key: Option<&[u8]>,
+) -> Result<(AuditHead, usize)> {
+    file.seek(SeekFrom::Start(0))?;
+    verify_reader_locked((&mut *file).take(prefix_len), key)
+}
+
+fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<(AuditHead, usize)> {
+    let key = key.map(hmac_key);
+    let mut head = AuditHead::default();
+    let mut reader = BufReader::new(input);
+    // One buffer for every line. Reading raw bytes first avoids failing with UTF-8 errors when
+    // a multi-byte code point straddles MAX_LINE_BYTES + 1.
+    let mut buf = Vec::new();
+    let mut number = 0_usize;
+    let mut legacy_partial = 0_usize;
+    loop {
+        buf.clear();
+        number += 1;
+        let read = (&mut reader)
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .with_context(|| format!("read audit line {number}"))?;
+        if read == 0 {
+            break;
+        }
+        if buf.len() > MAX_LINE_BYTES {
+            bail!("audit line {number}: exceeds {MAX_LINE_BYTES} bytes");
+        }
+        let line = std::str::from_utf8(&buf)
+            .with_context(|| format!("audit line {number}: invalid UTF-8"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: Value =
+            serde_json::from_str(line).with_context(|| format!("audit line {number}: not JSON"))?;
+        let seq = entry["seq"].as_u64().unwrap_or(0);
+        if seq != head.seq + 1 {
+            bail!(
+                "audit line {number}: sequence gap (expected seq {}, found {seq})",
+                head.seq + 1
+            );
+        }
+        if entry["prev"].as_str() != Some(head.hash.as_str()) {
+            bail!("audit line {number}: chain break (prev does not match previous hash)");
+        }
+        let version = mac_version(&entry).with_context(|| format!("audit line {number}"))?;
+        if head.mac_version == MacVersion::FullEntry && version == MacVersion::Legacy {
+            bail!("audit line {number}: legacy entry after versioned MAC");
+        }
+        let declared = entry["hash"].as_str().unwrap_or("").to_string();
+        let label = || format!("audit line {number}");
+        let hash = verify_entry_body(entry, &head.hash, declared, version, key.as_ref(), &label)?;
+        if key.is_some() && version == MacVersion::Legacy {
+            legacy_partial += 1;
+        }
+        head = AuditHead {
+            seq,
+            hash,
+            mac_version: version,
+        };
+    }
+    Ok((head, legacy_partial))
+}

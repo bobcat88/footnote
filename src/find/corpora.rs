@@ -1,5 +1,6 @@
 use super::presence::Presence;
 use anyhow::{Context, Result, ensure};
+use footnote_core::state::FileUnlockGuard;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -99,16 +100,11 @@ pub(super) fn same_path(a: &Path, b: &Path) -> bool {
     a == b || searched_key(a) == searched_key(b)
 }
 
-/// An exclusive lock on `path`, held until the returned file drops.
-pub(super) fn lock_file(path: &Path) -> Result<std::fs::File> {
-    footnote_core::no_links(path)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
+/// An exclusive lock on `path`, held until the returned guard drops.
+pub(super) fn lock_file(path: &Path) -> Result<FileUnlockGuard> {
+    let lock = footnote_core::state::open_lock_file(path)?;
     lock.lock()?;
-    Ok(lock)
+    Ok(FileUnlockGuard(lock))
 }
 
 /// Read-modify-write `.roots.json` (folder to database file name) under its own lock, so two `corpora index` runs never

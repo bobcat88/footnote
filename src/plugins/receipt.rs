@@ -58,15 +58,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("could not record {}", path.display()))
 }
 
-/// Record a file's verified SHA-256 beside it (`<file>.sha256`, #482); the engine refuses a GPU module without it.
-pub(super) fn record_hash(file: &Path, sha256: &str) -> Result<()> {
-    footnote_core::plugin_verify::write_hash_sidecar(file, sha256)
-}
-
-/// Remove a file's recorded hash and any half-written copy of it.
-pub(super) fn remove_hash(file: &Path) {
-    footnote_core::plugin_verify::remove_hash_sidecar(file);
-}
+/// A file's verified SHA-256 is recorded beside it (`<file>.sha256`, #482); the engine refuses a GPU module without it.
+pub(super) use footnote_core::plugin_verify::{
+    remove_hash_sidecar as remove_hash, write_hash_sidecar as record_hash,
+};
 
 pub(super) fn write_receipt(state: &Path, receipt: &Receipt) -> Result<()> {
     crate::state::ensure_private_dir(&plugin_dir(state, &receipt.id))?;

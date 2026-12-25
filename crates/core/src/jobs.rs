@@ -4,7 +4,6 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -245,10 +244,7 @@ fn read_records(state: &Path) -> impl Iterator<Item = (PathBuf, Value)> {
                 return None;
             }
             let mut bytes = Vec::with_capacity(metadata.len() as usize);
-            file.take(MAX_RECORD_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            if bytes.len() as u64 > MAX_RECORD_BYTES {
+            if !crate::read_capped(file, MAX_RECORD_BYTES, &mut bytes).ok()? {
                 return None;
             }
             Some((path, serde_json::from_slice(&bytes).ok()?))

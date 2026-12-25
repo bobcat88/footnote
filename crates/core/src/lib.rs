@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::{fs, path::Path};
 
 pub mod audit;
+mod cache;
 pub mod config;
 pub mod jobs;
 pub mod metrics;
@@ -823,8 +824,13 @@ pub fn bounded_read(p: &Path) -> Result<Vec<u8>> {
     bounded_read_checked(p)
 }
 
+/// Read at most `max + 1` bytes of `reader` into the empty `out`; `false` when the source holds more than `max`.
+pub(crate) fn read_capped(reader: impl Read, max: u64, out: &mut Vec<u8>) -> io::Result<bool> {
+    reader.take(max.saturating_add(1)).read_to_end(out)?;
+    Ok(out.len() as u64 <= max)
+}
+
 pub(crate) fn bounded_read_checked(p: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
     let file = fs::File::open(p)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -834,8 +840,7 @@ pub(crate) fn bounded_read_checked(p: &Path) -> Result<Vec<u8>> {
         bail!("source exceeds 16 MiB");
     }
     let mut bytes = Vec::with_capacity((meta.len() as usize).saturating_add(1));
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE {
+    if !read_capped(file, MAX_FILE, &mut bytes)? {
         bail!("source grew beyond bound");
     }
     Ok(bytes)
