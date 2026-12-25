@@ -3,7 +3,7 @@ use crate::usage::activity::{
 };
 use crate::usage::delta::{
     FORMAT, FileState, Index, LAYOUT, Manifest, RETENTION_DAYS, Shard, is_shard_filename,
-    read_file, read_file_delta, read_zstd_session, shard_filename, shard_path,
+    read_delta, read_file, read_file_delta, read_zstd_session, shard_filename, shard_path,
 };
 use crate::usage::gain::{
     MISSED_INDEX_MAX_BYTES, MissedCall, MissedEvent, MissedFileState, lean_ledger_from_lines,
@@ -2257,5 +2257,114 @@ fn sync_prices_rejects_http_private_ips_and_unsafe_redirects() {
             )
             .is_ok()
         );
+    }
+}
+
+#[test]
+fn read_delta_rejects_directory_and_non_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("subdir");
+    std::fs::create_dir(&sub).unwrap();
+
+    let mut st = FileState::default();
+    let mut seen = false;
+    let err = read_delta(&sub, &mut st, |_, _| seen = true).unwrap_err();
+    assert!(
+        err.to_string().contains("regular file"),
+        "unexpected error for directory: {err:#}"
+    );
+    assert!(!seen);
+
+    #[cfg(unix)]
+    {
+        let fifo = dir.path().join("pipe.jsonl");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let mut st = FileState::default();
+        let mut seen = false;
+        let err = read_delta(&fifo, &mut st, |_, _| seen = true).unwrap_err();
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected error for FIFO: {err:#}"
+        );
+        assert!(!seen);
+    }
+}
+
+#[test]
+fn read_delta_rejects_symlink_and_junction() {
+    let dir = tempfile::tempdir().unwrap();
+    let target_dir = dir.path().join("target");
+    std::fs::create_dir(&target_dir).unwrap();
+    let target_file = target_dir.join("session.jsonl");
+    std::fs::write(&target_file, b"{\"ok\":1}\n").unwrap();
+
+    // Seed state from the real file so a cached fast-path check would match if `no_links` were skipped.
+    let mut cached = FileState::default();
+    let (bytes, changed) = read_delta(&target_file, &mut cached, |_, _| {}).unwrap();
+    assert_eq!(bytes, 9);
+    assert!(changed);
+
+    #[cfg(windows)]
+    {
+        let junc = dir.path().join("junc");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&target_dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let via_junc = junc.join("session.jsonl");
+        for (label, path, st) in [
+            ("junction leaf", junc.as_path(), FileState::default()),
+            (
+                "file under junction",
+                via_junc.as_path(),
+                FileState::default(),
+            ),
+            ("cached file under junction", via_junc.as_path(), cached),
+        ] {
+            let mut st = st;
+            let mut seen = false;
+            let err = read_delta(path, &mut st, |_, _| seen = true).unwrap_err();
+            assert!(
+                err.to_string().contains("symlinks/reparse points"),
+                "unexpected error for {label}: {err:#}"
+            );
+            assert!(!seen, "callback ran for {label}");
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let link_file = dir.path().join("link.jsonl");
+        let link_dir = dir.path().join("link_dir");
+        std::os::unix::fs::symlink(&target_file, &link_file).unwrap();
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+
+        let via_dir = link_dir.join("session.jsonl");
+        for (label, path, st) in [
+            ("file symlink", link_file.as_path(), FileState::default()),
+            ("cached file symlink", link_file.as_path(), cached),
+            (
+                "file under dir symlink",
+                via_dir.as_path(),
+                FileState::default(),
+            ),
+        ] {
+            let mut st = st;
+            let mut seen = false;
+            let err = read_delta(path, &mut st, |_, _| seen = true).unwrap_err();
+            assert!(
+                err.to_string().contains("symlinks/reparse points"),
+                "unexpected error for {label}: {err:#}"
+            );
+            assert!(!seen, "callback ran for {label}");
+        }
     }
 }
