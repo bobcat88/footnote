@@ -416,6 +416,25 @@ fn hash_copy_limited<R: Read, W: Write>(
     Ok(hex_lower(&hasher.finalize()))
 }
 
+/// True when `v` is already its canonical `docs::safe` cache name and stays a single safe path component.
+fn is_canonical_cache_name(safe_kind: &str, v: &str) -> bool {
+    if v.is_empty()
+        || v.starts_with('.')
+        || v.ends_with('.')
+        || v.contains("..")
+        || v.contains(['/', '\\'])
+        || v.chars().any(|c| c.is_control() || !c.is_ascii())
+    {
+        return false;
+    }
+    let mut components = Path::new(v).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(part)), None) if part == std::ffi::OsStr::new(v)
+    );
+    single_normal && docs::safe(safe_kind, v).is_ok_and(|canon| canon == v)
+}
+
 fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
     install_file_with_limit(state, file, trust, MAX_DOWNLOAD)
 }
@@ -442,13 +461,12 @@ fn install_file_with_limit(
     let m: Manifest = serde_json::from_slice(&mj).context("manifest")?;
     ensure!(m.redistributable, "bundle is not marked redistributable");
     ensure!(!m.licence.trim().is_empty(), "bundle has no licence");
-    for (what, v) in [("library", &m.library), ("version", &m.version)] {
+    for (what, safe_kind, v) in [
+        ("library", "site", &m.library),
+        ("version", "version", &m.version),
+    ] {
         ensure!(
-            !v.is_empty()
-                && !v.starts_with('.')
-                && v.chars().all(|c| c.is_ascii_lowercase()
-                    || c.is_ascii_digit()
-                    || matches!(c, '.' | '_' | '-')),
+            is_canonical_cache_name(safe_kind, v),
             "manifest {what} {v:?} is not a plain cache name"
         );
     }
@@ -1306,5 +1324,161 @@ mod tests {
         let digest = hash_copy_limited(exact.as_slice(), &mut exact_dst, 4096).unwrap();
         assert_eq!(exact_dst, exact);
         assert_eq!(digest, hex_lower(&Sha256::digest(&exact)));
+    }
+
+    #[test]
+    fn bundle_and_install_round_trip_scoped_npm_sites() {
+        let cases = [
+            (
+                "@tanstack/react-table",
+                "8.20.0",
+                "@tanstack+react-table-npm".to_string(),
+            ),
+            (
+                "@Foo/bar",
+                "1.2.3",
+                format!("@+{}-npm", footnote_core::hash(b"@Foo/bar")),
+            ),
+        ];
+
+        for (raw_site, version, expected_site) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let src_state = tmp.path().join("src");
+            let dst_state = tmp.path().join("dst");
+            let site = docs::safe("site", raw_site).unwrap();
+            assert_eq!(site, expected_site);
+
+            let src_db = docs::cache_db_path(&src_state, &site, version);
+            std::fs::create_dir_all(src_db.parent().unwrap()).unwrap();
+            {
+                let c = crate::app::open(&src_db, true).unwrap();
+                docs::checkpoint_to_single_file(&c).unwrap();
+            }
+            licence(
+                &src_state,
+                raw_site,
+                Some(version),
+                "MIT",
+                true,
+                "https://example.com",
+            )
+            .unwrap();
+
+            let key_path = tmp.path().join("signing.key");
+            let key_info = keygen(&key_path).unwrap();
+            let pk_hex = key_info["public_key"].as_str().unwrap().to_string();
+
+            let bundle_path = tmp.path().join("scoped.fnbundle");
+            let built = bundle(
+                &src_state,
+                raw_site,
+                Some(version),
+                &key_path,
+                Some(&bundle_path),
+            )
+            .unwrap();
+            assert_eq!(built["library"], expected_site);
+            assert_eq!(built["version"], version);
+
+            let installed =
+                install_file_with_limit(&dst_state, &bundle_path, &[pk_hex], MAX_DOWNLOAD).unwrap();
+            let expected_dst_db = docs::cache_db_path(&dst_state, &expected_site, version);
+            assert_eq!(installed["installed"], expected_site);
+            assert_eq!(installed["version"], version);
+            assert_eq!(
+                PathBuf::from(installed["db"].as_str().unwrap()),
+                expected_dst_db
+            );
+            assert!(expected_dst_db.is_file());
+            assert!(docs::licence_sidecar(&expected_dst_db).is_file());
+
+            let found = docs::find_entry(&dst_state, raw_site, Some(version)).unwrap();
+            assert_eq!(found, (expected_site, version.to_string(), expected_dst_db));
+        }
+    }
+
+    #[test]
+    fn install_file_rejects_non_canonical_and_traversal_manifest_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_db = tmp.path().join("src.db");
+        {
+            let c = crate::app::open(&src_db, true).unwrap();
+            docs::checkpoint_to_single_file(&c).unwrap();
+        }
+        let db_bytes = std::fs::read(&src_db).unwrap();
+        let db_sha256 = hex_lower(&Sha256::digest(&db_bytes));
+        let (kp, pk_hex) = pair();
+        let kid = key_id(kp.public_key().as_ref());
+
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let bad_cases = [
+            ("../evil", "1.0.0"),
+            ("@scope/../evil", "1.0.0"),
+            ("a/b", "1.0.0"),
+            ("a\\b", "1.0.0"),
+            ("@tanstack/react-table", "1.0.0"),
+            ("@Scope+pkg-npm", "1.0.0"),
+            ("foo..bar", "1.0.0"),
+            (".hidden", "1.0.0"),
+            ("trailing.", "1.0.0"),
+            ("bad\0name", "1.0.0"),
+            ("", "1.0.0"),
+            ("demo", "../evil"),
+            ("demo", "1.0/2.0"),
+            ("demo", "1.0\\2.0"),
+            ("demo", "1..0"),
+            ("demo", ".1.0"),
+            ("demo", "1.0."),
+            ("demo", "1.0\0"),
+            ("demo", "@tanstack+react-table-npm"),
+            ("demo", "1.0.0+build"),
+            ("demo", ""),
+        ];
+
+        for (i, (library, version)) in bad_cases.into_iter().enumerate() {
+            let manifest = Manifest {
+                library: library.into(),
+                version: version.into(),
+                pages: 0,
+                db_sha256: db_sha256.clone(),
+                embedding_model: String::new(),
+                licence: "MIT".into(),
+                redistributable: true,
+                site_url: "https://example.com".into(),
+                indexed_unix: 1,
+                key_id: kid.clone(),
+            };
+            let mj = serde_json::to_vec(&manifest).unwrap();
+            let sig = kp.sign(&signing_payload(&mj));
+            let bundle_path = tmp.path().join(format!("bad-{i}.fnbundle"));
+            {
+                let mut f = std::fs::File::create(&bundle_path).unwrap();
+                f.write_all(MAGIC).unwrap();
+                f.write_all(&(mj.len() as u32).to_be_bytes()).unwrap();
+                f.write_all(&mj).unwrap();
+                f.write_all(sig.as_ref()).unwrap();
+                f.write_all(&db_bytes).unwrap();
+            }
+
+            let err = install_file_with_limit(
+                &state,
+                &bundle_path,
+                std::slice::from_ref(&pk_hex),
+                MAX_DOWNLOAD,
+            )
+            .expect_err(&format!(
+                "expected rejection for library={library:?} version={version:?}"
+            ))
+            .to_string();
+            assert!(
+                err.contains("is not a plain cache name"),
+                "unexpected error for library={library:?} version={version:?}: {err}"
+            );
+        }
+
+        assert!(!tmp.path().join("evil").exists());
+        assert!(!state.join("docs").exists());
     }
 }
