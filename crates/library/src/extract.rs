@@ -31,7 +31,7 @@ pub struct Extraction {
 pub const MAX_PAGES: usize = 100;
 pub const MAX_CHARS: usize = 1_000_000;
 pub const MAX_UTF8_BYTES: usize = 4_000_000;
-pub const CHUNKER_TAG: &str = "chunker-v2";
+pub const CHUNKER_TAG: &str = "chunker-v3";
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     "md", "txt", "pdf", "docx", "pptx", "xlsx", "xls", "ods", "png", "jpg", "jpeg", "webp", "tiff",
     "bmp",

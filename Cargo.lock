@@ -868,6 +868,7 @@ dependencies = [
 name = "footnote-core"
 version = "0.40.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "constant_time_eq",
  "footnote-fellowship",

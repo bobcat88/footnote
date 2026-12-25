@@ -57,7 +57,7 @@ fn seed(share: &Path, db: &Path) -> Result<serde_json::Value> {
     let root_s = root.to_string_lossy().to_string();
     let mut c = footnote_search::store::open(db, true)?;
     let helper = format!(
-        "seeded;helper-sha256={};chunker-v2",
+        "seeded;helper-sha256={};chunker-v3",
         hash(HELPER.as_bytes())
     );
     let tx = c.transaction()?;

@@ -324,6 +324,8 @@ pub(super) fn merge_in_tx(
         !text.is_empty() && text.chars().count() <= MAX_TEXT,
         "the merged text is 1 to {MAX_TEXT} characters"
     );
+    let (redacted_text, _) = footnote_core::redact::redact_secrets(text);
+    let text = redacted_text.as_ref();
     let plan = plan_merge(tx, ids)?;
     ensure_write_tables(tx)?;
     tx.execute_batch(MERGES)?;

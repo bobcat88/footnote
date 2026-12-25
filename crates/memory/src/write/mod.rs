@@ -15,6 +15,7 @@ use crate::store_ops::{
     write_memory_tx_with_chunk,
 };
 use rusqlite::OptionalExtension;
+use std::borrow::Cow;
 
 mod async_embed;
 pub use async_embed::{
@@ -814,9 +815,10 @@ pub(crate) fn ensure_memory_db(c: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// One `remember` item, checked: what the caller sent, with the scope routed and the code anchors completed.
+/// One `remember` item, checked: what the caller sent, with the scope routed, non-personal
+/// credentials redacted (#1064), and the code anchors completed.
 pub(crate) struct RememberItem<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
     kind: &'a str,
     scope: String,
     /// The scope the caller gave, when routing moved the memory to the current project.
@@ -829,6 +831,10 @@ pub(crate) struct RememberItem<'a> {
     supersedes: Option<(i64, i64)>,
     /// The memory it replaces carries `binding` or `locked`, so an MCP caller's change waits for review (#472).
     supersedes_guarded: bool,
+    /// Number of credential spans redacted from `text` before persistence.
+    secrets_redacted: usize,
+    /// Sensitive-content reason detected on the raw MCP input before credential redaction.
+    raw_sensitive_reason: Option<&'static str>,
 }
 
 /// Check one `remember` item in `tx` and route its scope. `origin == "mcp"` limits `supersedes` to public memories of the
@@ -849,7 +855,7 @@ fn parse_remember_item_with_flags<'a>(
     routing_project: Option<&str>,
     known_has_tags: Option<bool>,
 ) -> Result<RememberItem<'a>> {
-    let text = field(m, "text", MAX_TEXT)?
+    let raw_text = field(m, "text", MAX_TEXT)?
         .context("`text` is required")?
         .trim();
     let kind = field(m, "kind", 20)?.context("`kind` is required")?;
@@ -863,7 +869,7 @@ fn parse_remember_item_with_flags<'a>(
     let mut routed_from: Option<&'static str> = None;
     if scope == "global"
         && let Some(project) = routing_project
-        && (kind == "session" || mentions_project(text, project))
+        && (kind == "session" || mentions_project(raw_text, project))
     {
         scope = project.to_owned();
         routed_from = Some("user");
@@ -895,8 +901,19 @@ fn parse_remember_item_with_flags<'a>(
             );
         }
     }
+    // Check raw MCP content for quarantine before redacting credentials so review flags are preserved.
+    let raw_sensitive_reason = if origin == "mcp" && scope != "personal" {
+        sensitive_content_reason(raw_text)
+    } else {
+        None
+    };
+    let (text, secrets_redacted) = if scope != "personal" {
+        footnote_core::redact::redact_secrets(raw_text)
+    } else {
+        (Cow::Borrowed(raw_text), 0)
+    };
     let mut anchors = anchor_list(&m["code"])?;
-    for auto in extract_text_anchors(text) {
+    for auto in extract_text_anchors(text.as_ref()) {
         if anchors.len() >= MAX_ANCHORS {
             break;
         }
@@ -963,6 +980,8 @@ fn parse_remember_item_with_flags<'a>(
         anchors,
         supersedes,
         supersedes_guarded,
+        secrets_redacted,
+        raw_sensitive_reason,
     })
 }
 
@@ -983,6 +1002,7 @@ pub(crate) struct SaveBatch<'a> {
     duplicates: usize,
     routed: usize,
     quarantined: usize,
+    secrets_redacted: usize,
     personal_proposals: usize,
     deduplicated: Vec<Value>,
     /// Saved live public memories: (index in `stored`, chunk id, scope), for the `possible_supersedes` hints.
@@ -1047,6 +1067,7 @@ impl<'a> SaveBatch<'a> {
             duplicates: 0,
             routed: 0,
             quarantined: 0,
+            secrets_redacted: 0,
             personal_proposals: 0,
             deduplicated: Vec::new(),
             active_saved: Vec::new(),
@@ -1078,6 +1099,8 @@ impl<'a> SaveBatch<'a> {
             anchors,
             supersedes,
             supersedes_guarded,
+            secrets_redacted,
+            raw_sensitive_reason,
         } = item;
         self.routed += usize::from(routed_from.is_some());
         anyhow::ensure!(
@@ -1096,7 +1119,7 @@ impl<'a> SaveBatch<'a> {
                 tx,
                 &scope,
                 kind,
-                text,
+                text.as_ref(),
                 &mut self.dedup_candidates,
                 Some(self.has_search_fts),
                 Some(self.has_tags),
@@ -1121,7 +1144,7 @@ impl<'a> SaveBatch<'a> {
                 observed,
                 session,
                 supersedes,
-                text,
+                text: text.as_ref(),
                 tags: &tags,
                 anchors: &anchors,
                 origin: self.external.as_ref().map_or(origin, |e| &e.origin),
@@ -1135,11 +1158,7 @@ impl<'a> SaveBatch<'a> {
             self.duplicates += usize::from(!personal_proposal);
             return Ok(());
         };
-        let sensitive_reason = if origin == "mcp" && scope != "personal" {
-            sensitive_content_reason(text)
-        } else {
-            None
-        };
+        let sensitive_reason = raw_sensitive_reason;
         // A standing rule, or a replacement of a memory in use, from a session that read external content.
         let held_external = self.external.is_some()
             && (kind == "preference"
@@ -1205,6 +1224,10 @@ impl<'a> SaveBatch<'a> {
                 "sensitive content detected ({reason}); quarantined for review — store private data with scope \"personal\""
             ));
         }
+        if secrets_redacted > 0 {
+            self.secrets_redacted += secrets_redacted;
+            row["secrets_redacted"] = json!(secrets_redacted);
+        }
         if origin == "mcp" && text.chars().count() > RECALL_SNIPPET_LIMIT {
             row["length_warning"] = json!(format!(
                 "exceeds {RECALL_SNIPPET_LIMIT}-char recall snippet limit; keep memories <= 450 chars so tails are not clipped"
@@ -1228,7 +1251,7 @@ impl<'a> SaveBatch<'a> {
                 candidates.push(DedupCandidate {
                     source_id: id,
                     chunk_id: chunk,
-                    text: text.to_owned(),
+                    text: text.into_owned(),
                     tokens: None,
                     anchors: None,
                 });
@@ -1304,6 +1327,7 @@ pub(crate) fn post_commit_enrich_with_mode(
         duplicates,
         routed,
         quarantined,
+        secrets_redacted,
         personal_proposals,
         deduplicated,
         active_saved,
@@ -1375,6 +1399,9 @@ pub(crate) fn post_commit_enrich_with_mode(
     }
     if quarantined != 0 {
         report["quarantined"] = json!(quarantined);
+    }
+    if secrets_redacted != 0 {
+        report["secrets_redacted"] = json!(secrets_redacted);
     }
     if quarantined != 0 {
         report["note"] = json!(

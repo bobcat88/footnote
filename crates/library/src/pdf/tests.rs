@@ -894,7 +894,7 @@ fn rotated_page_and_form_xobject_text_extracts_completely() {
         panic!("expected native extraction for rotated digital PDF");
     };
     assert_eq!(ex.status, "indexed");
-    assert_eq!(ex.extractor, format!("{PDF_EXTRACTOR};chunker-v2"));
+    assert_eq!(ex.extractor, format!("{PDF_EXTRACTOR};chunker-v3"));
     assert_eq!(ex.pages.len(), 1);
     assert!(
         ex.pages[0].text.contains("Main page body text"),

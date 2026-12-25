@@ -23,8 +23,8 @@ An empty directory variable is treated as unset. If no directory can be determin
 
 | What | Contents |
 |---|---|
-| Memory database (`memory.db`) | Your memories: text, kind, scope, date, tags, code anchors, history |
-| Library corpora and cached docs (`corpora/`, `docs/`) | Chunks of your documents and crawled docs, keyword indexes, embeddings. Binary files are not copied: the path, hash and revision are |
+| Memory database (`memory.db`) | Your memories: text, kind, scope, date, tags, code anchors, history. Recognized credentials are masked to `[REDACTED]` before storage in non-personal scopes; `scope: "personal"` stays unredacted |
+| Library corpora and cached docs (`corpora/`, `docs/`) | Chunks of your documents and crawled docs, keyword indexes, embeddings. Recognized credentials are masked to `[REDACTED]` before chunking and indexing (`sources.sha256` hashes the raw file for change detection). Binary files are not copied: the path, hash and revision are |
 | Models (`models/`) | The local embedding models |
 | Code graphs | One per indexed project |
 | Agent skill copies (`skills/agent/`) | Only if you turn on `memory.skill_rewrite`; every revision is kept |

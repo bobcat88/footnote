@@ -5563,3 +5563,187 @@ fn prompt_tags_is_scoped_to_current_project() {
         vec!["globalonly".to_string()]
     );
 }
+
+fn assert_no_secret_bytes_in_dir(dir: &std::path::Path, needles: &[&str]) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            for needle in needles {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                    "secret needle leaked in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_and_mcp_memory_writes_redact_non_personal_secrets_on_disk() {
+    let (dir, mut c) = test_db();
+    let ghp1 = format!("ghp_{}", "aB12".repeat(9));
+    let ghp2 = format!("ghp_{}", "Zx90".repeat(9));
+    let glpat1 = format!("glpat-{}", "a1b2c3".repeat(4));
+    let glpat2 = format!("glpat-{}", "Z9Y8X7".repeat(4));
+    let akia1 = "AKIA0123456789ABCDEF";
+    let akia2 = "AKIAFEDCBA9876543210";
+    let rsa_body = format!("MIIE{}", "aB12".repeat(10));
+    let rsa_pem =
+        format!("-----BEGIN RSA PRIVATE KEY-----\n{rsa_body}\n-----END RSA PRIVATE KEY-----");
+    let ssh_body = format!("b3Bl{}", "Zy98".repeat(10));
+    let ssh_pem = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{ssh_body}\n-----END OPENSSH PRIVATE KEY-----"
+    );
+    let url_pw1 = "s3cr3tPassWord1234";
+    let url_1 = format!("https://svc_ab12:{url_pw1}@internal.example.invalid/repo.git");
+    let url_pw2 = "b0tPass@Word567890";
+    let url_2 = format!("https://bot_xy98:{url_pw2}@git.example.invalid/app.git");
+
+    let secrets = [
+        ("github-pat-1", ghp1.as_str()),
+        ("github-pat-2", ghp2.as_str()),
+        ("gitlab-pat-1", glpat1.as_str()),
+        ("gitlab-pat-2", glpat2.as_str()),
+        ("aws-key-1", akia1),
+        ("aws-key-2", akia2),
+        ("pem-key-1", rsa_pem.as_str()),
+        ("pem-key-2", ssh_pem.as_str()),
+        ("url-cred-1", url_1.as_str()),
+        ("url-cred-2", url_2.as_str()),
+    ];
+    let items: Vec<serde_json::Value> = secrets
+        .iter()
+        .map(|(label, val)| {
+            serde_json::json!({
+                "text": format!("MarkerLabel_{label}: {val}"),
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-12-25",
+            })
+        })
+        .collect();
+    let report = super::remember(&mut c, &serde_json::Value::Array(items), &[], "cli").unwrap();
+    assert_eq!(report["secrets_redacted"], 10, "{report}");
+
+    // Surrounding labels remain live and recallable with `[REDACTED]`.
+    for (label, _) in secrets {
+        let query = format!("MarkerLabel_{label}");
+        let res = super::recall(&c, &query, Some("alpha"), 5, &[], &[]).unwrap();
+        let mems = res["memories"].as_array().unwrap();
+        assert!(!mems.is_empty(), "label {label} missing in recall: {res}");
+        let txt = mems[0]["text"].as_str().unwrap();
+        assert!(
+            txt.contains(footnote_core::redact::REDACTED_PLACEHOLDER),
+            "{txt}"
+        );
+    }
+
+    // MCP credential save preserves quarantine metadata while redacting disk text.
+    let mcp_tok = format!("sk_live_{}", "Mc99".repeat(4));
+    let mcp_report = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": format!("MCP token sample: {mcp_tok}"),
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-12-25",
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    assert_eq!(mcp_report["quarantined"], 1, "{mcp_report}");
+    assert_eq!(mcp_report["secrets_redacted"], 1, "{mcp_report}");
+    assert_eq!(mcp_report["stored"][0]["quarantined"], true);
+    assert_eq!(mcp_report["stored"][0]["pending_review"], true);
+    assert!(
+        mcp_report["stored"][0]["quarantine_reason"]
+            .as_str()
+            .unwrap()
+            .contains("credential")
+    );
+
+    // Supersede replacement also redacts credentials before storage.
+    let live_id = report["stored"][0]["id"].as_i64().unwrap();
+    let sup_tok = format!("ghp_{}", "Sp88".repeat(9));
+    super::supersede_memory(
+        &mut c,
+        live_id,
+        &format!("Updated note with {sup_tok}"),
+        None,
+        &[],
+    )
+    .unwrap();
+
+    // Merge replacement also redacts credentials before storage.
+    let merge_ids = [
+        report["stored"][1]["id"].as_i64().unwrap(),
+        report["stored"][2]["id"].as_i64().unwrap(),
+    ];
+    let merge_tok = format!("glpat-{}", "Mg77".repeat(6));
+    let tx = c.transaction().unwrap();
+    super::merge::merge_in_tx(&tx, &merge_ids, &format!("Merged note with {merge_tok}")).unwrap();
+    tx.commit().unwrap();
+
+    let _ = footnote_search::lexical::maybe_sync(&c).unwrap();
+    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    drop(c);
+
+    let needles = [
+        ghp1.as_str(),
+        ghp2.as_str(),
+        glpat1.as_str(),
+        glpat2.as_str(),
+        akia1,
+        akia2,
+        rsa_body.as_str(),
+        ssh_body.as_str(),
+        "BEGIN RSA PRIVATE KEY",
+        "BEGIN OPENSSH PRIVATE KEY",
+        url_pw1,
+        url_pw2,
+        mcp_tok.as_str(),
+        sup_tok.as_str(),
+        merge_tok.as_str(),
+    ];
+    assert_no_secret_bytes_in_dir(dir.path(), &needles);
+
+    // `scope: "personal"` stays unredacted for intentional private storage.
+    let mut c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
+    let personal_tok = format!("ghp_{}", "Pr55".repeat(9));
+    let personal_report = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": format!("Personal vault token: {personal_tok}"),
+            "kind": "fact",
+            "scope": "personal",
+            "observed_at": "2026-12-25",
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    assert!(
+        personal_report.get("secrets_redacted").is_none(),
+        "{personal_report}"
+    );
+    let stored_personal: String = c
+        .query_row(
+            "SELECT c.text FROM chunks c JOIN memories m ON m.source_id=c.source_id WHERE m.scope='personal' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(stored_personal.contains(&personal_tok), "{stored_personal}");
+}

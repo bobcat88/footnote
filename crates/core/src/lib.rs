@@ -18,6 +18,7 @@ pub mod path_map;
 #[cfg(windows)]
 pub mod pipe_drain;
 pub mod plugin_verify;
+pub mod redact;
 pub mod routing;
 pub mod state;
 pub use path_map::path_hash_key;
