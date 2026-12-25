@@ -64,3 +64,10 @@ for (const screen of screens) for (const state of states) for (const theme of th
 ```
 
 G5: tab through every focusable element and record order and focus visibility (`design-check` does the visibility part). G7: rerun a screen with `reducedMotion: 'reduce'` and check nothing moves longer than the limit. G8: compare computed styles of a sample of elements with the `DESIGN.md` tokens.
+
+## Motion inspection (G7)
+Static frame 0 of an animated `.webp` or `.gif` does not verify motion, easing, overshoot, or continuity. Whenever a UI includes animations, transitions, or springs:
+1. Record or export a multi-frame clip under `qloop-ui/pass-N/motion/<transition>.mp4` (or `.webm`; optional looping `.webp` for inline preview).
+2. Run `python <rules>/tools/motion_sheet.py <clip> --out qloop-ui/pass-N/motion --provenance live|simulated --mp4` to generate a timestamped PNG contact sheet (`<stem>__sheet.png`), optional H.264 `.mp4`, and SHA-256 JSON manifest (`<stem>__manifest.json`).
+3. Inspect the multi-frame `.mp4`/`.webm` or the contact sheet. If `ffmpeg`/`ffprobe` is missing or motion was not inspected, mark G7 `NOT RUN` (cap 85).
+4. Label provenance explicitly on every motion clip and manifest: **live** (runtime capture) vs **simulated** (synthetic sprite/curve preview). Never present a simulated preview as a live recording.

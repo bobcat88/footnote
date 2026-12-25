@@ -13,6 +13,7 @@ Pass = gates G1–G8 all pass / mean of 9 categories ≥ 9.0 (≥ 90/100) / ever
 - A reference screen or product to match; none → the first passing screen becomes it
 - Fixtures per screen: empty / normal / heavy / error / loading (Tauri: `mockIPC` entry so the dev server renders)
 - Node + `playwright-core` + `@axe-core/playwright`; missing → say so, honesty rules apply
+- `ffmpeg` + `ffprobe` for any UI with animations, transitions, or springs (never verify motion from frame 0 of an animated `.webp`/`.gif` alone)
 - Synthetic data or verified redaction before any capture of a real app → [references/capture.md](references/capture.md)
 
 ## Run
@@ -20,6 +21,7 @@ Pass = gates G1–G8 all pass / mean of 9 categories ≥ 9.0 (≥ 90/100) / ever
 node <skills>/review-ui-quality/scripts/slop-scan/slop-scan.mjs <url|file> --scope app|web [--steps steps.json] [--annotate-prose prose.png] --out qloop-ui/pass-N/slop.json
 node <skills>/review-ui-quality/scripts/design-check/design-check.mjs <url|file> [--profile generic|apple|material] --out qloop-ui/pass-N/design.json
 node <skills>/review-ui-quality/scripts/ref-capture/ref-capture.mjs <urls> --out refs   # reference screenshots + tokens
+python <rules>/tools/motion_sheet.py <clip> --out qloop-ui/pass-N/motion --provenance live|simulated --mp4   # animated transitions/springs
 ```
 
 | Gate | Check | Fail caps at |
@@ -30,7 +32,7 @@ node <skills>/review-ui-quality/scripts/ref-capture/ref-capture.mjs <urls> --out
 | G4 | axe: no serious or critical | 75 |
 | G5 | keyboard: every control reachable + operable / visible focus / logical order | 75 |
 | G6 | no lorem / undefined / null / NaN / `[object Object]` / raw i18n keys / broken images | 70 |
-| G7 | reduced motion honoured / no animation over the DESIGN.md limit or blocking input | 80 |
+| G7 | reduced motion honoured / no animation over the DESIGN.md limit or blocking input / `ffmpeg` multi-frame motion inspection via `.mp4`/`.webm` or timestamped contact sheet (never animated `.webp`/`.gif` frame 0 alone) | 80 (motion defect) · 85 (`NOT RUN`) |
 | G8 | computed colours, sizes, radii, spacing, easings = tokens | 80 |
 
 Gate that can't run = `NOT RUN` + reason, caps at 85.

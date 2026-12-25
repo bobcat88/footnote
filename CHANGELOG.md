@@ -5,6 +5,12 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## [Unreleased]
+
+### Changed
+
+- **Mandatory `ffmpeg` motion inspection in `review-ui-quality`:** Added `ffmpeg`/`ffprobe` prerequisite, `tools/motion_sheet.py` contact-sheet command, Gate G7 multi-frame motion inspection rule (never animated WebP/GIF frame 0 alone), and `live` vs `simulated` provenance guidance in `skills/review-ui-quality/SKILL.md` and `skills/review-ui-quality/references/capture.md`.
+
 ## 0.39.0 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.39.0.html) (Wave 40, MR !741; 45 issues closed).
