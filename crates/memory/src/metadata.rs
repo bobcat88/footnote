@@ -643,6 +643,8 @@ pub struct CandidatePool {
 }
 
 const MAX_CANDIDATE_POOLS: usize = 64;
+/// Ids retained across all cached pools (#868): 64 pools of a large scope would otherwise hold hundreds of MiB.
+const MAX_CANDIDATE_IDS: usize = 2_000_000;
 const MAX_CONN_CHECKS: usize = 8;
 
 const CANDIDATE_GEN_BASE_TRIGGERS: [&str; 9] = [
@@ -810,7 +812,58 @@ struct CandidateCacheEntry {
 #[derive(Default)]
 struct CandidateCache {
     tick: u64,
+    /// Sum of `pool.ids.len()` over `entries`; entries are only added or dropped through the methods below.
+    total_ids: usize,
     entries: HashMap<CandidateCacheKey, CandidateCacheEntry>,
+}
+
+impl CandidateCache {
+    /// Add or replace `key` as the most recently used entry, first evicting least recently used ones until both
+    /// [`MAX_CANDIDATE_POOLS`] and `max_ids` hold. A pool larger than `max_ids` on its own is kept alone, so warm
+    /// recall of a very large scope still shares it, and the next insert evicts it.
+    fn insert(&mut self, key: CandidateCacheKey, mut entry: CandidateCacheEntry, max_ids: usize) {
+        self.remove(&key);
+        let incoming = entry.pool.ids.len();
+        while self.entries.len() >= MAX_CANDIDATE_POOLS
+            || self.total_ids.saturating_add(incoming) > max_ids
+        {
+            let Some(lru) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&lru);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.used = self.tick;
+        self.total_ids += incoming;
+        self.entries.insert(key, entry);
+    }
+
+    fn remove(&mut self, key: &CandidateCacheKey) {
+        if let Some(old) = self.entries.remove(key) {
+            self.total_ids -= old.pool.ids.len();
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&CandidateCacheKey, &CandidateCacheEntry) -> bool) {
+        let total_ids = &mut self.total_ids;
+        self.entries.retain(|k, v| {
+            let kept = keep(k, v);
+            if !kept {
+                *total_ids -= v.pool.ids.len();
+            }
+            kept
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_ids = 0;
+    }
 }
 
 static CANDIDATE_CACHE: std::sync::OnceLock<std::sync::Mutex<CandidateCache>> =
@@ -1000,7 +1053,7 @@ pub fn clear_candidate_cache() {
     let mut cache = candidate_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.entries.clear();
+    cache.clear();
     drop(cache);
     crate::hot_index::clear();
 }
@@ -1259,33 +1312,22 @@ fn shared_pool(c: &Connection, scope: Option<&str>, tags: &[String]) -> Result<S
         let mut cache = candidate_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.entries.retain(|k, v| {
+        cache.retain(|k, v| {
             !(k.db_path == key.db_path
                 && k.app_id == key.app_id
                 && (v.instance_id != instance_id || v.generation != generation))
         });
-        if cache.entries.len() >= MAX_CANDIDATE_POOLS
-            && !cache.entries.contains_key(&key)
-            && let Some(evict_key) = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.used)
-                .map(|(k, _)| k.clone())
-        {
-            cache.entries.remove(&evict_key);
-        }
-        cache.tick = cache.tick.wrapping_add(1);
-        let tick = cache.tick;
-        cache.entries.insert(
+        cache.insert(
             key,
             CandidateCacheEntry {
-                used: tick,
+                used: 0,
                 instance_id,
                 generation,
                 conn_checks: vec![post_check],
                 pool: pool.clone(),
                 ids: ids.clone(),
             },
+            MAX_CANDIDATE_IDS,
         );
     }
     Ok((pool, Some(ids)))
@@ -1743,6 +1785,83 @@ mod tests {
         );
         let huge_all = format!("{filler} {all_tags_prompt}");
         assert_eq!(prompt_tags(&c, &huge_all, Some("proj")).unwrap(), expected);
+    }
+
+    fn cache_key(tag: &str) -> CandidateCacheKey {
+        CandidateCacheKey {
+            db_path: "mem.db".into(),
+            app_id: 0,
+            scope: None,
+            tags: vec![tag.into()],
+        }
+    }
+
+    fn cache_entry(len: i64) -> CandidateCacheEntry {
+        let ids: std::collections::HashSet<i64> = (0..len).collect();
+        CandidateCacheEntry {
+            used: 0,
+            instance_id: 1,
+            generation: 1,
+            conn_checks: Vec::new(),
+            ids: std::sync::Arc::new(IdSet::new_public_verified(&ids)),
+            pool: std::sync::Arc::new(CandidatePool {
+                ids,
+                newest: None,
+                memories: len,
+            }),
+        }
+    }
+
+    fn cached_tags(cache: &CandidateCache) -> Vec<&str> {
+        let mut tags: Vec<&str> = cache.entries.keys().map(|k| k.tags[0].as_str()).collect();
+        tags.sort_unstable();
+        tags
+    }
+
+    #[test]
+    fn candidate_cache_evicts_least_recently_used_over_the_id_budget() {
+        let mut cache = CandidateCache::default();
+        cache.insert(cache_key("a"), cache_entry(4), 10);
+        cache.insert(cache_key("b"), cache_entry(4), 10);
+        // A hit on `a` leaves `b` the least recently used.
+        cache.tick += 1;
+        let tick = cache.tick;
+        cache.entries.get_mut(&cache_key("a")).unwrap().used = tick;
+        cache.insert(cache_key("c"), cache_entry(4), 10);
+        assert_eq!(cached_tags(&cache), ["a", "c"]);
+        assert_eq!(cache.total_ids, 8);
+
+        // A replacement counts only its new size, and reaching the budget exactly evicts nothing.
+        cache.insert(cache_key("a"), cache_entry(6), 10);
+        assert_eq!(cached_tags(&cache), ["a", "c"]);
+        assert_eq!(cache.total_ids, 10);
+
+        // One entry can push out several.
+        cache.insert(cache_key("d"), cache_entry(9), 10);
+        assert_eq!(cached_tags(&cache), ["d"]);
+        assert_eq!(cache.total_ids, 9);
+    }
+
+    #[test]
+    fn candidate_cache_keeps_an_oversized_pool_alone_and_tracks_removals() {
+        let mut cache = CandidateCache::default();
+        cache.insert(cache_key("a"), cache_entry(4), 10);
+        cache.insert(cache_key("big"), cache_entry(25), 10);
+        assert_eq!(cached_tags(&cache), ["big"]);
+        assert_eq!(cache.total_ids, 25);
+
+        cache.insert(cache_key("b"), cache_entry(3), 10);
+        assert_eq!(cached_tags(&cache), ["b"]);
+        assert_eq!(cache.total_ids, 3);
+
+        cache.insert(cache_key("c"), cache_entry(5), 10);
+        cache.retain(|k, _| k.tags[0] != "b");
+        assert_eq!(cached_tags(&cache), ["c"]);
+        assert_eq!(cache.total_ids, 5);
+
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.total_ids, 0);
     }
 
     fn remember_one(c: &mut Connection) {
