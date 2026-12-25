@@ -5,6 +5,15 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.38.3 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.38.3.html) (Wave 39, MR !738; 2 issues closed).
+
+### Fixed
+
+- **Preserved prose sections and tabbed code blocks matching ambiguous chrome tokens:** Split `CHROME` in `crates/library/src/crawl/html/markdown.rs` into `STRONG_CHROME` and `AMBIGUOUS_CHROME` (`"navigation"`, `"menu"`, `"tabs"`). Ignored `id`-based chrome matching on `section`, `article`, `main`, and `h1`–`h6` so heading slugs like `<section id="navigation">` and `<section id="cookie">` are kept, and kept ambiguous `class`/`id` containers when a bounded iterative probe (`MAX_PROSE_PROBE_NODES = 512`) finds a heading, `<pre>`, or non-link text in `<p>`. Added 7 regression cases while keeping `<nav>`, `role="tablist"`, `<section class="cookie">`, strong tokens, and link-only nav blocks stripped (#1001, !738).
+- **Closed Windows keystore full-gate flake after 10/10 soak:** Completed 10 consecutive clean `scripts/check.sh --full` runs across Waves 35–39 (`0` `windows_keystore` flakes; final runs on Rust `1.101.0`, `3,177/3,177` Rust and `404/404` encryption each) (#992, !738).
+
 ## 0.38.2 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.38.2.html) (Wave 38, MR !735; 1 issue closed).
