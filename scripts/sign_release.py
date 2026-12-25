@@ -30,6 +30,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common  # noqa: E402
+from _common import file_sha256  # noqa: E402
+
 FORMAT = "footnote-sig-v1"
 V1_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 V2_PREFIX = bytes.fromhex("3053020101300506032b657004220420")
@@ -48,11 +52,7 @@ def key_id(public: bytes) -> str:
 
 
 def normalize_version(version: str) -> str:
-    v = version.strip()
-    v = v[1:] if v.startswith("v") else v
-    if not VERSION_RE.match(v):
-        raise SignError(f"unexpected version {version!r}")
-    return v
+    return _common.normalize_version(version, pattern=VERSION_RE, error_cls=SignError, message="unexpected version {!r}")
 
 
 def check_asset(asset: str) -> str:
@@ -63,14 +63,6 @@ def check_asset(asset: str) -> str:
 
 def payload(kid: str, asset: str, version: str, sha256: str) -> bytes:
     return f"{FORMAT}\nkey_id={kid}\nasset={asset}\nversion={version}\nsha256={sha256}\n".encode("ascii")
-
-
-def file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def seed_from_pkcs8(text: str) -> tuple[bytes, bytes | None]:

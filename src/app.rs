@@ -297,16 +297,39 @@ fn run_window_read(args: &[&str]) -> Result<String> {
     Ok(encoded)
 }
 
-/// Whether `command` needs the database open before it runs. This is the one place that sorts every command into
-/// "runs without the database" (`run_without_db`) or "runs on the opened database" (`run_with_db`). The match has no
-/// wildcard arm, so a new `Action` fails to compile until it is placed here.
-fn needs_db(command: &Action, has_db: bool) -> bool {
+/// Who runs a command. `classify` is the one place that sorts every command; the database requirement and the handler
+/// both follow from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    /// Runs on the database `run_with_db` opens.
+    Database,
+    Lifecycle,
+    Machine,
+    Report,
+    #[cfg(feature = "code")]
+    Code,
+    #[cfg(feature = "memory")]
+    Memory,
+    #[cfg(feature = "library")]
+    Library,
+    /// `run_cli` handles these itself, before the JSON envelope; they never reach `execute`.
+    Front,
+}
+
+/// The match has no wildcard arm, so a new `Action` fails to compile until it is placed here.
+fn classify(command: &Action, has_db: bool) -> Family {
     #[cfg(not(feature = "library"))]
     let _ = has_db;
     match command {
         // `index` without `--db` builds a corpus in the state folder and opens its own database.
         #[cfg(feature = "library")]
-        Action::Index { .. } => has_db,
+        Action::Index { .. } => {
+            if has_db {
+                Family::Database
+            } else {
+                Family::Library
+            }
+        }
         Action::RebuildEmbeddings { .. }
         | Action::Search { .. }
         | Action::Get { .. }
@@ -314,7 +337,7 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::Validate { .. }
         | Action::GetRecord { .. }
         | Action::Backup { .. }
-        | Action::Stats => true,
+        | Action::Stats => Family::Database,
         #[cfg(feature = "memory")]
         Action::Remember { .. }
         | Action::Forget { .. }
@@ -324,51 +347,33 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::MemoryList { .. }
         | Action::Experiment { .. }
         | Action::MemoryPack { .. }
-        | Action::MemoryRecall { .. } => true,
-        #[cfg(all(feature = "encryption", windows))]
-        Action::Personal { .. } => false,
+        | Action::MemoryRecall { .. } => Family::Database,
         Action::Serve { .. }
-        | Action::ProseLint { .. }
         | Action::Mcp
         | Action::Install { .. }
         | Action::Update { .. }
         | Action::Rollback
-        | Action::Uninstall { .. }
-        | Action::Hook { .. }
-        | Action::Embed { .. }
-        | Action::Metrics { .. }
-        | Action::Status { .. }
+        | Action::Uninstall { .. } => Family::Lifecycle,
+        Action::Status { .. }
         | Action::Jobs { .. }
-        | Action::Corpora { .. }
-        | Action::Pack { .. }
-        | Action::Find { .. }
-        | Action::Usage { .. }
-        | Action::Gain { .. }
-        | Action::CacheDiagnose { .. }
-        | Action::Models { .. }
         | Action::Options
+        | Action::Models { .. }
         | Action::Config { .. }
         | Action::Gpu { .. }
         | Action::Plugins { .. }
+        | Action::Embed { .. }
+        | Action::Metrics { .. } => Family::Machine,
+        Action::Audit { .. }
+        | Action::Output { .. }
+        | Action::Usage { .. }
+        | Action::Gain { .. }
+        | Action::CacheDiagnose { .. }
         | Action::Grep { .. }
-        | Action::Readiness { .. }
-        | Action::Audit { .. }
         | Action::AuditPrefix { .. }
-        | Action::Run { .. }
-        | Action::Output { .. } => false,
-        #[cfg(feature = "library")]
-        Action::PdfExtract { .. }
-        | Action::Crawl { .. }
-        | Action::Docs { .. }
-        | Action::Skills { .. } => false,
-        #[cfg(feature = "memory")]
-        Action::MemoryReview { .. }
-        | Action::MemoryClean { .. }
-        | Action::Projects { .. }
-        | Action::AgentAsk { .. }
-        | Action::AgentCommit { .. }
-        | Action::Memory { .. }
-        | Action::Activity { .. } => false,
+        | Action::Readiness { .. }
+        | Action::Find { .. }
+        | Action::Pack { .. }
+        | Action::Corpora { .. } => Family::Report,
         #[cfg(feature = "code")]
         Action::CodeIndex { .. }
         | Action::CodeIndexOffer { .. }
@@ -383,15 +388,44 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::Frame { .. }
         | Action::Stack { .. }
         | Action::CodeImpact { .. }
-        | Action::CodeRefactor { .. } => false,
+        | Action::CodeRefactor { .. } => Family::Code,
+        #[cfg(feature = "memory")]
+        Action::MemoryReview { .. }
+        | Action::MemoryClean { .. }
+        | Action::Projects { .. }
+        | Action::AgentAsk { .. }
+        | Action::AgentCommit { .. }
+        | Action::Memory { .. }
+        | Action::Activity { .. } => Family::Memory,
+        #[cfg(feature = "library")]
+        Action::Crawl { .. } | Action::Docs { .. } | Action::Skills { .. } => Family::Library,
+        #[cfg(all(feature = "encryption", windows))]
+        Action::Personal { .. } => Family::Front,
+        #[cfg(feature = "library")]
+        Action::PdfExtract { .. } => Family::Front,
+        Action::ProseLint { .. } | Action::Hook { .. } | Action::Run { .. } => Family::Front,
     }
 }
 
+/// Whether `command` needs the database open before it runs.
+#[cfg(test)]
+fn needs_db(command: &Action, has_db: bool) -> bool {
+    classify(command, has_db) == Family::Database
+}
+
 fn execute(cli: Cli) -> Result<Value> {
-    if needs_db(&cli.command, cli.db.is_some()) {
-        run_with_db(cli)
-    } else {
-        run_without_db(&cli)
+    match classify(&cli.command, cli.db.is_some()) {
+        Family::Database => run_with_db(cli),
+        Family::Lifecycle => run_lifecycle(&cli),
+        Family::Machine => run_machine(&cli),
+        Family::Report => run_report(&cli),
+        #[cfg(feature = "code")]
+        Family::Code => run_code(&cli),
+        #[cfg(feature = "memory")]
+        Family::Memory => run_memory(&cli),
+        #[cfg(feature = "library")]
+        Family::Library => run_library(&cli),
+        Family::Front => misrouted(&cli.command),
     }
 }
 
@@ -571,8 +605,13 @@ fn update_command(mode: UpdateMode<'_>) -> Result<Value> {
     }
 }
 
-/// The commands `needs_db` marks as database-free: each arm calls one handler.
-fn run_without_db(cli: &Cli) -> Result<Value> {
+/// `classify` sent a command to a family that has no arm for it: a routing bug, reported as an error.
+fn misrouted(command: &Action) -> Result<Value> {
+    bail!("internal error: no handler for {}", action_name(command))
+}
+
+/// Setting Footnote up, serving, updating and removing it.
+fn run_lifecycle(cli: &Cli) -> Result<Value> {
     match &cli.command {
         Action::Serve {
             mcp,
@@ -610,6 +649,62 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
                 has_db: cli.db.is_some(),
             },
         ),
+        Action::Uninstall {
+            dry_run,
+            memory,
+            lean,
+        } => uninstall_command(*dry_run, *memory, *lean),
+        Action::Update {
+            from,
+            check,
+            download,
+            refresh_plugins,
+            no_refresh_plugins,
+        } => {
+            let mode = if *check {
+                UpdateMode::Check
+            } else if *download {
+                UpdateMode::Download
+            } else if *refresh_plugins {
+                UpdateMode::RefreshPlugins
+            } else {
+                UpdateMode::From {
+                    path: from.as_deref(),
+                    refresh_plugins: !no_refresh_plugins,
+                }
+            };
+            update_command(mode)
+        }
+        Action::Rollback => crate::update::rollback(),
+        other => misrouted(other),
+    }
+}
+
+/// This machine's state and settings: status, jobs, models, plugins, metrics.
+fn run_machine(cli: &Cli) -> Result<Value> {
+    match &cli.command {
+        Action::Status { memory } => {
+            if *memory {
+                crate::status::status_memory()
+            } else {
+                crate::status::status()
+            }
+        }
+        Action::Jobs { action } => jobs_command(action),
+        Action::Options => footnote_core::config::options(&crate::state::state_dir()?),
+        Action::Models { action } => models_command(action, &cli.db),
+        Action::Config { action } => config_command(action),
+        Action::Gpu { action } => gpu_command(action),
+        Action::Plugins { action } => plugins_command(action),
+        Action::Embed { model, kind } => embed_command(model, kind),
+        Action::Metrics { top } => crate::metrics::summary(*top),
+        other => misrouted(other),
+    }
+}
+
+/// Searches and reports over files and logs that open no database up front.
+fn run_report(cli: &Cli) -> Result<Value> {
+    match &cli.command {
         Action::Audit { action } => audit_command(action),
         Action::Output {
             id,
@@ -634,7 +729,59 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
                 .as_ref()
                 .and_then(|v| (v.len() == 2).then(|| (v[0].clone(), v[1].clone()))),
         }),
-        #[cfg(feature = "code")]
+        Action::Usage {
+            days,
+            file,
+            sync_prices,
+        } => usage_command(*days, file, *sync_prices),
+        Action::Gain {
+            days,
+            attrib,
+            missed,
+        } => crate::usage::gain(*days, *attrib, *missed),
+        Action::CacheDiagnose { days, root } => crate::cache_diagnose::run(*days, root),
+        Action::Grep {
+            pattern,
+            path,
+            glob,
+            ignore_case,
+            fixed_strings,
+            limit,
+            json,
+        } => crate::grep::run(&crate::grep::Options {
+            pattern,
+            path,
+            glob: glob.as_deref(),
+            ignore_case: *ignore_case,
+            fixed_strings: *fixed_strings,
+            limit: *limit,
+            json: *json,
+        }),
+        Action::AuditPrefix {
+            root,
+            agent,
+            probe_mcp,
+            timeout_secs,
+        } => crate::audit_prefix::run(root, agent, *probe_mcp, *timeout_secs),
+        Action::Readiness { path, json } => crate::readiness::run(path, *json),
+        Action::Find { query, limit } => crate::find::find(query, usize::from(*limit)),
+        Action::Pack {
+            task,
+            root,
+            files,
+            project,
+            budget,
+            format,
+        } => pack_command(task, root, files, project, *budget, format, &cli.db),
+        Action::Corpora { action } => corpora_command(action),
+        other => misrouted(other),
+    }
+}
+
+/// Footnote Code and the project tools built on it.
+#[cfg(feature = "code")]
+fn run_code(cli: &Cli) -> Result<Value> {
+    match &cli.command {
         Action::CodeIndex {
             root,
             deep,
@@ -658,18 +805,14 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
                 code_index_command(root, *deep, *yes, *no_install, *precise_upgrade)
             }
         }
-        #[cfg(feature = "code")]
         Action::CodeIndexOffer { action } => code_index_offer_command(action),
-        #[cfg(feature = "code")]
         Action::CodeSync { root, queued } => code_sync_command(root, *queued),
-        #[cfg(feature = "code")]
         Action::CodeMap {
             root,
             depth,
             block,
             io,
         } => code_map_command(root, *depth, block.as_deref(), *io),
-        #[cfg(feature = "code")]
         Action::CodeIo {
             root,
             target,
@@ -685,16 +828,12 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
                 },
             )
         }
-        #[cfg(feature = "code")]
         Action::Stack {
             write: Some(StackWrite::Write { path, yes }),
             ..
         } => crate::stack::write(path, *yes),
-        #[cfg(feature = "code")]
         Action::Frame { path, set } => crate::frame::run(path, set, true),
-        #[cfg(feature = "code")]
         Action::Stack { path, library, .. } => crate::stack::run(path, library, true),
-        #[cfg(feature = "code")]
         Action::CodeImpact {
             name,
             diff,
@@ -702,21 +841,16 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             depth,
             limit,
         } => code_impact_command(name.as_deref(), diff.as_deref(), root, *depth, *limit),
-        #[cfg(feature = "code")]
         Action::CodeUnresolved {
             target,
             root,
             limit,
         } => footnote_code::unresolved(&code_db_fresh(root)?, target, *limit),
-        #[cfg(feature = "code")]
         Action::CodeDead { root } => code_dead_command(root),
-        #[cfg(feature = "code")]
         Action::CodeUnsafe { root } => code_unsafe_command(root.as_deref()),
-        #[cfg(feature = "code")]
         Action::CodeBoundaries { root, migrated } => {
             code_boundaries_command(root.as_deref(), migrated)
         }
-        #[cfg(feature = "code")]
         Action::Code {
             name,
             root,
@@ -730,7 +864,6 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             };
             code_lookup(root, name, *limit, view)
         }
-        #[cfg(feature = "code")]
         Action::CodeRefactor {
             rename,
             move_from,
@@ -751,37 +884,23 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             root.as_deref(),
             *apply,
         ),
-        Action::Status { memory } => {
-            if *memory {
-                crate::status::status_memory()
-            } else {
-                crate::status::status()
-            }
-        }
-        #[cfg(feature = "library")]
-        Action::Crawl {
-            url,
-            out,
-            max_pages,
-            exclude,
-            concurrency,
-        } => crawl_command(url, out, *max_pages, exclude, *concurrency),
-        Action::Jobs { action } => jobs_command(action),
-        #[cfg(feature = "memory")]
+        other => misrouted(other),
+    }
+}
+
+/// Footnote Memory commands that open their own stores.
+#[cfg(feature = "memory")]
+fn run_memory(cli: &Cli) -> Result<Value> {
+    match &cli.command {
         Action::Projects { action, quick } => projects_command(action, *quick),
-        #[cfg(feature = "memory")]
         Action::AgentCommit { project } => {
             crate::projects::commit_now(&crate::state::state_dir()?, project)
         }
-        #[cfg(feature = "memory")]
         Action::AgentAsk { project, cancel } => {
             crate::projects::ask(&crate::state::state_dir()?, project, *cancel)
         }
-        #[cfg(feature = "memory")]
         Action::Activity { days } => crate::activity::activity(*days),
-        #[cfg(feature = "memory")]
         Action::MemoryReview { limit } => crate::review::review(usize::from(*limit)),
-        #[cfg(feature = "memory")]
         Action::Memory {
             action:
                 MemoryAction::Health {
@@ -790,11 +909,9 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
                     last,
                 },
         } => crate::memory_health::run(cli.db.as_deref(), *handoff_ttl, *dry_run, *last),
-        #[cfg(feature = "memory")]
         Action::Memory {
             action: MemoryAction::Recurrences { project, limit },
         } => memory_recurrences_command(&cli.db, project, *limit),
-        #[cfg(feature = "memory")]
         Action::MemoryClean {
             dry_run,
             merge,
@@ -835,90 +952,23 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             anchors: anchor,
             archive: *archive,
         }),
-        Action::Usage {
-            days,
-            file,
-            sync_prices,
-        } => usage_command(*days, file, *sync_prices),
-        Action::Gain {
-            days,
-            attrib,
-            missed,
-        } => crate::usage::gain(*days, *attrib, *missed),
-        Action::CacheDiagnose { days, root } => crate::cache_diagnose::run(*days, root),
-        Action::Grep {
-            pattern,
-            path,
-            glob,
-            ignore_case,
-            fixed_strings,
-            limit,
-            json,
-        } => crate::grep::run(&crate::grep::Options {
-            pattern,
-            path,
-            glob: glob.as_deref(),
-            ignore_case: *ignore_case,
-            fixed_strings: *fixed_strings,
-            limit: *limit,
-            json: *json,
-        }),
-        Action::AuditPrefix {
-            root,
-            agent,
-            probe_mcp,
-            timeout_secs,
-        } => crate::audit_prefix::run(root, agent, *probe_mcp, *timeout_secs),
-        Action::Readiness { path, json } => crate::readiness::run(path, *json),
-        #[cfg(feature = "library")]
+        other => misrouted(other),
+    }
+}
+
+/// Footnote Library commands, including `index` without `--db`.
+#[cfg(feature = "library")]
+fn run_library(cli: &Cli) -> Result<Value> {
+    match &cli.command {
+        Action::Crawl {
+            url,
+            out,
+            max_pages,
+            exclude,
+            concurrency,
+        } => crawl_command(url, out, *max_pages, exclude, *concurrency),
         Action::Docs { action } => docs_command(action),
-        #[cfg(feature = "library")]
         Action::Skills { action } => skills_command(action),
-        Action::Find { query, limit } => crate::find::find(query, usize::from(*limit)),
-        Action::Pack {
-            task,
-            root,
-            files,
-            project,
-            budget,
-            format,
-        } => pack_command(task, root, files, project, *budget, format, &cli.db),
-        Action::Corpora { action } => corpora_command(action),
-        Action::Options => footnote_core::config::options(&crate::state::state_dir()?),
-        Action::Models { action } => models_command(action, &cli.db),
-        Action::Uninstall {
-            dry_run,
-            memory,
-            lean,
-        } => uninstall_command(*dry_run, *memory, *lean),
-        Action::Update {
-            from,
-            check,
-            download,
-            refresh_plugins,
-            no_refresh_plugins,
-        } => {
-            let mode = if *check {
-                UpdateMode::Check
-            } else if *download {
-                UpdateMode::Download
-            } else if *refresh_plugins {
-                UpdateMode::RefreshPlugins
-            } else {
-                UpdateMode::From {
-                    path: from.as_deref(),
-                    refresh_plugins: !no_refresh_plugins,
-                }
-            };
-            update_command(mode)
-        }
-        Action::Rollback => crate::update::rollback(),
-        Action::Config { action } => config_command(action),
-        Action::Gpu { action } => gpu_command(action),
-        Action::Plugins { action } => plugins_command(action),
-        Action::Embed { model, kind } => embed_command(model, kind),
-        Action::Metrics { top } => crate::metrics::summary(*top),
-        #[cfg(feature = "library")]
         Action::Index {
             folder,
             root,
@@ -930,8 +980,7 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
         } => library_index_command(
             folder, root, allow, *max_files, *max_mib, *rehash, *no_embed,
         ),
-        // `main` runs these before it builds JSON output; the rest belong to `run_with_db` (see `needs_db`).
-        _ => unreachable!("not a database-free command: {}", action_name(&cli.command)),
+        other => misrouted(other),
     }
 }
 
@@ -1131,7 +1180,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             infer_tags,
             per_session.map(|n| n as usize),
         ),
-        // `needs_db` sends every other command to `run_without_db`.
+        // `classify` sends every other command to its family handler.
         _ => unreachable!("not a database command: {}", action_name(&cli.command)),
     }
 }
@@ -3125,6 +3174,84 @@ mod crash_report_tests {
         let hr = unsafe { WerGetFlags(GetCurrentProcess(), &mut flags) };
         assert_eq!(hr, 0);
         assert_ne!(flags & WER_FAULT_REPORTING_FLAG_NOHEAP, 0);
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    /// Parsing the full `Cli` needs the 8 MB stack the command thread gets (#265); a test thread has 2 MB.
+    fn classified(args: &[&str]) -> (Family, bool) {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    let cli = Cli::try_parse_from(
+                        std::iter::once("footnote").chain(args.iter().copied()),
+                    )
+                    .expect("valid arguments");
+                    let has_db = cli.db.is_some();
+                    (
+                        classify(&cli.command, has_db),
+                        needs_db(&cli.command, has_db),
+                    )
+                })
+                .expect("spawn parser thread")
+                .join()
+                .expect("parser thread")
+        })
+    }
+
+    #[test]
+    fn every_family_keeps_its_database_requirement() {
+        // Only the feature-gated rows below extend it.
+        #[allow(unused_mut)]
+        let mut table: Vec<(&[&str], Family)> = vec![
+            (&["--db", "x.db", "stats"], Family::Database),
+            (&["stats"], Family::Database),
+            (&["--db", "x.db", "search", "q"], Family::Database),
+            (&["get", "1"], Family::Database),
+            (&["mcp"], Family::Lifecycle),
+            (&["--db", "x.db", "mcp"], Family::Lifecycle),
+            (&["install"], Family::Lifecycle),
+            (&["rollback"], Family::Lifecycle),
+            (&["status", "--memory"], Family::Machine),
+            (&["jobs"], Family::Machine),
+            (&["options"], Family::Machine),
+            (&["config", "get"], Family::Machine),
+            (&["usage"], Family::Report),
+            (&["readiness"], Family::Report),
+            (&["corpora"], Family::Report),
+            (&["find", "q"], Family::Report),
+            (&["hook"], Family::Front),
+            (&["run", "--", "git", "status"], Family::Front),
+        ];
+        #[cfg(feature = "code")]
+        table.extend([
+            (&["code-sync"][..], Family::Code),
+            (&["stack"][..], Family::Code),
+        ]);
+        #[cfg(feature = "memory")]
+        table.extend([
+            (&["memory-list"][..], Family::Database),
+            (&["forget", "1"][..], Family::Database),
+            (&["projects"][..], Family::Memory),
+            (&["activity"][..], Family::Memory),
+        ]);
+        #[cfg(feature = "library")]
+        table.extend([
+            (&["index", "docs"][..], Family::Library),
+            (&["--db", "x.db", "index", "docs"][..], Family::Database),
+            (&["docs", "list"][..], Family::Library),
+        ]);
+        for (args, family) in table {
+            assert_eq!(
+                classified(args),
+                (family, family == Family::Database),
+                "{args:?}"
+            );
+        }
     }
 }
 

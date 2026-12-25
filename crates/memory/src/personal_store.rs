@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use std::{
     fs,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -154,16 +154,56 @@ fn read_exact_file<const N: usize>(path: &Path) -> Result<[u8; N]> {
     Ok(result)
 }
 
+fn prepare_new_store(dir: &Path, keys: &impl Keys) -> Result<()> {
+    footnote_core::no_links(dir)?;
+    abandon_unfinished(dir, keys)?;
+    fs::create_dir(dir).context("create new personal store directory")?;
+    footnote_core::state::fix_private_dir(dir).inspect_err(|_| remove_partial(dir))?;
+    Ok(())
+}
+
+/// Private sibling staging folder for `restore_new_with`, removed on drop so failed restores leave nothing behind.
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn create_private_in(parent: &Path) -> Result<Self> {
+        footnote_core::no_links(parent)?;
+        let mut raw = [0_u8; 16];
+        getrandom::fill(&mut raw)
+            .map_err(|err| anyhow::anyhow!("generate restore staging name: {err}"))?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut name = String::with_capacity(".footnote-restore-".len() + 32);
+        name.push_str(".footnote-restore-");
+        for byte in raw {
+            name.push(char::from(HEX[usize::from(byte >> 4)]));
+            name.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        let path = parent.join(name);
+        fs::create_dir(&path).context("create restore staging directory")?;
+        let staging = Self(path);
+        footnote_core::state::fix_private_dir(&staging.0)?;
+        Ok(staging)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join(DB));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 /// Create a new directory and return the recovery secret. Existing paths are never overwritten.
 pub fn create_new(dir: &Path) -> Result<Zeroizing<String>> {
     create_new_with(dir, &WindowsKeys)
 }
 
 fn create_new_with(dir: &Path, keys: &impl Keys) -> Result<Zeroizing<String>> {
-    footnote_core::no_links(dir)?;
-    abandon_unfinished(dir, keys)?;
-    fs::create_dir(dir).context("create new personal store directory")?;
-    footnote_core::state::fix_private_dir(dir).inspect_err(|_| remove_partial(dir))?;
+    prepare_new_store(dir, keys)?;
     let key = recovery::generate()?;
     let id = keys.insert(&key).inspect_err(|_| remove_partial(dir))?;
     finish_or_undo(dir, keys, id, || {
@@ -206,17 +246,21 @@ fn restore_new_with(
     keys: &impl Keys,
 ) -> Result<()> {
     let key = recovery::decode(recovery_text)?;
-    // Kept ahead of `copy_encrypted` on purpose: it makes a wrong key or a bad backup fail before `abandon_unfinished`
-    // deletes anything at the destination and before the folder is created.
-    drop(footnote_search::store::open_encrypted_existing(
-        backup, false, &key,
-    )?);
     footnote_core::no_links(dir)?;
-    abandon_unfinished(dir, keys)?;
-    fs::create_dir(dir).context("create new personal store directory")?;
-    footnote_core::state::fix_private_dir(dir).inspect_err(|_| remove_partial(dir))?;
-    footnote_search::store::copy_encrypted(backup, &dir.join(DB), &key)
+    // Stage the verified encrypted copy inside a private sibling folder before `prepare_new_store` runs
+    // `abandon_unfinished`, so a wrong key or bad backup fails without touching `dir` and runs 2 KDFs instead of 3.
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = StagingDir::create_private_in(parent)?;
+    let staged_db = staging.path().join(DB);
+    footnote_search::store::copy_encrypted(backup, &staged_db, &key)?;
+    prepare_new_store(dir, keys)?;
+    fs::rename(&staged_db, dir.join(DB))
+        .context("move restored database into personal store")
         .inspect_err(|_| remove_partial(dir))?;
+    drop(staging);
     let id = keys.insert(&key).inspect_err(|_| remove_partial(dir))?;
     finish_or_undo(dir, keys, id, || write_new(&dir.join(MARKER), READY))
 }
@@ -639,6 +683,19 @@ mod tests {
             c.query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
             1
+        );
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".footnote-restore-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "restore staging directories must be cleaned up: {leftovers:?}"
         );
     }
 }

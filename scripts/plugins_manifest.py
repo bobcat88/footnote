@@ -12,23 +12,17 @@ the same id; the engine takes the entries of the files it needs.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import file_sha256  # noqa: E402
+
 ABI_VERSION = 1
 GGUF_ABI_VERSION = 2
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
-
-
-def file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def entry(spec: str, version: str) -> dict:

@@ -21,24 +21,48 @@ pub(crate) struct ScanStats {
     pub intersections: usize,
 }
 
+/// Intern one text's distinct words (alphanumeric runs longer than 2 bytes, lowercased) as sorted, deduplicated ids.
+fn intern_one(text: &str, vocab: &mut HashMap<String, u32>, scratch: &mut String) -> Vec<u32> {
+    let mut ids: Vec<u32> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+        .map(|w| {
+            if w.is_ascii() {
+                scratch.clear();
+                scratch.push_str(w);
+                scratch.make_ascii_lowercase();
+                if let Some(&id) = vocab.get(scratch.as_str()) {
+                    id
+                } else {
+                    let next = vocab.len() as u32;
+                    vocab.insert(scratch.as_str().to_owned(), next);
+                    next
+                }
+            } else {
+                let lower = w.to_lowercase();
+                if let Some(&id) = vocab.get(&lower) {
+                    id
+                } else {
+                    let next = vocab.len() as u32;
+                    vocab.insert(lower, next);
+                    next
+                }
+            }
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Each text's distinct words (alphanumeric runs longer than 2 bytes, lowercased) as sorted, deduplicated ids shared across texts.
+#[cfg(test)]
 fn intern<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<Vec<u32>> {
     let mut vocab: HashMap<String, u32> = HashMap::new();
+    let mut scratch = String::new();
     texts
         .into_iter()
-        .map(|text| {
-            let mut ids: Vec<u32> = text
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.len() > 2)
-                .map(|w| {
-                    let next = vocab.len() as u32;
-                    *vocab.entry(w.to_lowercase()).or_insert(next)
-                })
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        })
+        .map(|text| intern_one(text, &mut vocab, &mut scratch))
         .collect()
 }
 
@@ -183,25 +207,47 @@ fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
     for (i, m) in live.iter().enumerate() {
         groups.entry((&m.1, &m.2)).or_default().push(i);
     }
-    let sets = intern(live.iter().map(|m| m.4.as_str()));
     let mut duplicates = Vec::new();
-    let mut stats = ScanStats::default();
-    for idx in groups.values() {
-        for (i, j, o) in near_duplicates(&sets, idx, &mut stats) {
-            let (older, newer) = (&live[i], &live[j]); // ids grow with time
-            duplicates.push(json!({"overlap": (o * 100.0).round() / 100.0,
-                "older": item(older.0, &older.1, &older.2, &older.3, &older.4),
-                "newer": item(newer.0, &newer.1, &newer.2, &newer.3, &newer.4)}));
+    let mut duplicates_total = 0usize;
+    if groups.values().any(|idx| idx.len() >= 2) {
+        let mut sets: Vec<Vec<u32>> = vec![Vec::new(); live.len()];
+        let mut vocab: HashMap<String, u32> = HashMap::new();
+        let mut scratch = String::new();
+        for idx in groups.values().filter(|idx| idx.len() >= 2) {
+            for &i in idx {
+                sets[i] = intern_one(&live[i].4, &mut vocab, &mut scratch);
+            }
+        }
+        let mut stats = ScanStats::default();
+        for idx in groups.values().filter(|idx| idx.len() >= 2) {
+            for (i, j, o) in near_duplicates(&sets, idx, &mut stats) {
+                duplicates_total += 1;
+                if duplicates.len() < limit {
+                    let (older, newer) = (&live[i], &live[j]); // ids grow with time
+                    duplicates.push(json!({"overlap": (o * 100.0).round() / 100.0,
+                        "older": item(older.0, &older.1, &older.2, &older.3, &older.4),
+                        "newer": item(newer.0, &newer.1, &newer.2, &newer.3, &newer.4)}));
+                }
+            }
         }
     }
 
-    let old_sessions: Vec<Value> = live
-        .iter()
-        .filter(|m| m.1 == "session" && m.3 < old)
-        .map(|m| item(m.0, &m.1, &m.2, &m.3, &m.4))
-        .collect();
+    let mut old_sessions = Vec::new();
+    let mut old_sessions_total = 0usize;
+    for m in live.iter().filter(|m| m.1 == "session" && m.3 < old) {
+        old_sessions_total += 1;
+        if old_sessions.len() < limit {
+            old_sessions.push(item(m.0, &m.1, &m.2, &m.3, &m.4));
+        }
+    }
 
     // Unused: given to no prompt in the hook's activity log. The log is capped, so its first date bounds what "unused" means.
+    #[derive(serde::Deserialize)]
+    struct ActivityReviewRow {
+        t: Option<i64>,
+        ids: Option<Vec<i64>>,
+    }
+
     let (mut used, mut since, mut has_log) = (HashSet::new(), None::<String>, false);
     let log = state.join("memory-hook/activity.jsonl");
     if let Ok(bytes) =
@@ -209,37 +255,42 @@ fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
     {
         for line in String::from_utf8_lossy(&bytes).lines() {
             has_log = true;
-            if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if since.is_some() && !line.contains("\"ids\"") {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_str::<ActivityReviewRow>(line) {
                 if since.is_none() {
-                    since = v["t"]
-                        .as_i64()
+                    since = row
+                        .t
                         .and_then(|ms| time::OffsetDateTime::from_unix_timestamp(ms / 1000).ok())
                         .map(|t| t.date().to_string());
                 }
-                used.extend(
-                    v["ids"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_i64),
-                );
+                if let Some(ids) = row.ids {
+                    used.extend(ids);
+                }
             }
         }
     }
-    let unused: Vec<Value> = if !has_log {
-        vec![]
-    } else {
-        live.iter()
+    let mut unused = Vec::new();
+    let mut unused_total = 0usize;
+    if has_log {
+        for m in live
+            .iter()
             .filter(|m| m.3 < old && m.1 != "session" && !used.contains(&m.0))
-            .map(|m| item(m.0, &m.1, &m.2, &m.3, &m.4))
-            .collect()
-    };
+        {
+            unused_total += 1;
+            if unused.len() < limit {
+                unused.push(item(m.0, &m.1, &m.2, &m.3, &m.4));
+            }
+        }
+    }
 
-    let pending = crate::memory::pending(&c)?;
-    let counts = json!({"pending": pending.len(), "skills_pending": skills_pending.len(), "memories": live.len(), "duplicates": duplicates.len(), "old_sessions": old_sessions.len(), "unused": unused.len()});
-    let take = |v: Vec<Value>| v.into_iter().take(limit).collect::<Vec<_>>();
+    let mut pending = crate::memory::pending(&c)?;
+    let pending_total = pending.len();
+    pending.truncate(limit);
+    let counts = json!({"pending": pending_total, "skills_pending": skills_pending.len(), "memories": live.len(), "duplicates": duplicates_total, "old_sessions": old_sessions_total, "unused": unused_total});
     Ok(json!({
-        "pending": take(pending), "skills_pending": skills_pending, "duplicates": take(duplicates), "old_sessions": take(old_sessions), "unused": take(unused), "counts": counts,
+        "pending": pending, "skills_pending": skills_pending, "duplicates": duplicates, "old_sessions": old_sessions, "unused": unused, "counts": counts,
         "unused_since": since, "older_than": old,
         "how": format!("Nothing was changed. `footnote memory-restore <id>` approves a pending memory or brings a retired one back; `footnote forget <id>` rejects or retires one (kept as history). {SKILLS_HOW}"),
     }))
@@ -506,6 +557,42 @@ mod tests {
         let out = review_in(s, 20).unwrap();
         assert_eq!(out["counts"]["unused"], 1, "{out}");
         assert_eq!(out["unused"][0]["id"], ids[0], "{out}");
+        assert_eq!(out["unused_since"], "1970-01-01", "{out}");
+    }
+
+    #[test]
+    fn review_caps_materialized_lists_to_limit_while_preserving_exact_counts() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let db = crate::status::memory_db(s).unwrap();
+        let mut c = crate::app::open(&db, true).unwrap();
+        let items = json!([
+            {"text": "Prune merged branches locally and on GitHub right after merge.", "kind": "fact", "scope": "dup", "observed_at": "2020-01-01"},
+            {"text": "Prune merged branches locally and on GitHub right after merge!", "kind": "fact", "scope": "dup", "observed_at": "2020-01-02"},
+            {"text": "Prune merged branches locally and on GitHub right after merge?", "kind": "fact", "scope": "dup", "observed_at": "2020-01-03"},
+            {"text": "Singleton fact in its own scope.", "kind": "fact", "scope": "solo", "observed_at": "2020-01-01"},
+            {"text": "First old session note.", "kind": "session", "scope": "alpha", "observed_at": "2020-01-01"},
+            {"text": "Second old session note.", "kind": "session", "scope": "beta", "observed_at": "2020-01-02"},
+            {"text": "Third old session note.", "kind": "session", "scope": "gamma", "observed_at": "2020-01-03"},
+        ]);
+        crate::memory::remember(&mut c, &items, &[], "cli").unwrap();
+        drop(c);
+
+        let hook_dir = s.join("memory-hook");
+        std::fs::create_dir_all(&hook_dir).unwrap();
+        std::fs::write(
+            hook_dir.join("activity.jsonl"),
+            "{\"t\":1000,\"event\":\"pack\"}\n{\"t\":2000,\"event\":\"recall\",\"ids\":[]}\n",
+        )
+        .unwrap();
+
+        let out = review_in(s, 1).unwrap();
+        assert_eq!(out["counts"]["duplicates"], 3, "{out}");
+        assert_eq!(out["duplicates"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(out["counts"]["old_sessions"], 3, "{out}");
+        assert_eq!(out["old_sessions"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(out["counts"]["unused"], 4, "{out}");
+        assert_eq!(out["unused"].as_array().unwrap().len(), 1, "{out}");
         assert_eq!(out["unused_since"], "1970-01-01", "{out}");
     }
 

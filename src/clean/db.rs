@@ -8,30 +8,32 @@ use super::merge::parse_reply_json;
 pub(super) fn live(c: &rusqlite::Connection) -> Result<Vec<Memory>> {
     let visible = footnote_search::store::PUBLIC_MEMORY;
     let scope = footnote_search::store::MEMORY_SCOPE;
-    let has_tags: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_tags')",
-        [],
-        |r| r.get(0),
-    )?;
+    let (mut has_tags, mut has_saved_at, mut has_handoff_context) = (false, false, false);
+    {
+        let mut tables = c.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memory_tags','memory_saved_at','memory_handoff_context')",
+        )?;
+        let rows = tables.query_map([], |r| r.get::<_, String>(0))?;
+        for name in rows {
+            match name?.as_str() {
+                "memory_tags" => has_tags = true,
+                "memory_saved_at" => has_saved_at = true,
+                "memory_handoff_context" => has_handoff_context = true,
+                _ => {}
+            }
+        }
+    }
     let handoff_expr = if has_tags {
         "EXISTS(SELECT 1 FROM memory_tags mt WHERE mt.source_id=s.id AND mt.tag='handoff')"
     } else {
         "0"
     };
-    let saved_expr = if c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_saved_at')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
+    let saved_expr = if has_saved_at {
         "(SELECT q.saved_at FROM memory_saved_at q WHERE q.source_id=s.id)"
     } else {
         "NULL"
     };
-    let context_expr = if c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_handoff_context')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
+    let context_expr = if has_handoff_context {
         "(SELECT hc.context FROM memory_handoff_context hc WHERE hc.source_id=s.id)"
     } else {
         "NULL"
@@ -55,6 +57,25 @@ pub(super) fn live(c: &rusqlite::Connection) -> Result<Vec<Memory>> {
     .collect::<rusqlite::Result<_>>()?)
 }
 
+fn dedup_key(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for word in t.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.is_ascii() {
+            let start = out.len();
+            out.push_str(word);
+            out[start..].make_ascii_lowercase();
+        } else {
+            out.push_str(&word.to_lowercase());
+        }
+    }
+    let trimmed_len = out.trim_end_matches('.').trim_end().len();
+    out.truncate(trimmed_len);
+    out
+}
+
 /// Exact duplicates within a project scope and kind (the newest stays), superseded/expired handoffs (each workspace and
 /// thread keeps its own newest one, even when two hold the same words), and project session notes past their lifetime (`memory.handoff_ttl_hours`, `memory.session_ttl_days`: the same rule as the health check).
 pub(super) fn deterministic(
@@ -62,20 +83,18 @@ pub(super) fn deterministic(
     ttl: &footnote_core::config::MemoryTtl,
     now: i64,
 ) -> Vec<(i64, String, &'static str)> {
-    let dedup_key = |t: &str| {
-        let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        collapsed
-            .to_lowercase()
-            .trim_end_matches('.')
-            .trim_end()
-            .to_string()
-    };
-    let mut newest: HashMap<(&str, &str, Option<&str>, String), i64> = HashMap::new();
+    let candidates: Vec<(&Memory, String)> = live
+        .iter()
+        .filter(|m| m.scope != "global")
+        .map(|m| (m, dedup_key(&m.text)))
+        .collect();
+    let mut newest: HashMap<(&str, &str, Option<&str>, &str), i64> =
+        HashMap::with_capacity(candidates.len());
     let mut newest_handoff: HashMap<(&str, Option<&str>), (&str, i64)> = HashMap::new();
-    for m in live.iter().filter(|m| m.scope != "global") {
+    for (m, key) in &candidates {
         // ids grow with time
         newest.insert(
-            (&m.scope, &m.kind, m.context.as_deref(), dedup_key(&m.text)),
+            (&m.scope, &m.kind, m.context.as_deref(), key.as_str()),
             m.id,
         );
         if m.kind == "session" && m.handoff {
@@ -87,17 +106,11 @@ pub(super) fn deterministic(
             }
         }
     }
-    live.iter()
-        .filter(|m| m.scope != "global")
-        .filter_map(|m| {
+    candidates
+        .iter()
+        .filter_map(|(m, key)| {
             let context = m.context.as_deref();
-            let key = (
-                m.scope.as_str(),
-                m.kind.as_str(),
-                context,
-                dedup_key(&m.text),
-            );
-            if newest[&key] != m.id {
+            if newest[&(m.scope.as_str(), m.kind.as_str(), context, key.as_str())] != m.id {
                 Some((
                     m.id,
                     "exact duplicate of a newer memory".to_string(),
@@ -162,4 +175,34 @@ pub(super) fn parse_reply(reply: &str, allowed: &HashSet<i64>) -> Result<Vec<(i6
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dedup_key;
+
+    fn reference_dedup_key(t: &str) -> String {
+        let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed
+            .to_lowercase()
+            .trim_end_matches('.')
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn dedup_key_matches_reference_on_whitespace_dots_symbols_and_unicode() {
+        for sample in [
+            "",
+            "   \t\n  ",
+            "Pool size is 64...",
+            "  Keep   C#\nfor the plugin layer. ",
+            "foo .",
+            "foo . .",
+            "Use C++ != C# --force",
+            "  ÉLÈVE\t\nΣ  ὈΔΥΣΣΕΎΣ... ",
+        ] {
+            assert_eq!(dedup_key(sample), reference_dedup_key(sample), "{sample:?}");
+        }
+    }
 }

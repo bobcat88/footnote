@@ -5,10 +5,12 @@ use super::{
     PUBLIC_MEMORY, Result, Value, chunk_of, has_table, json, lexical, now_secs, params, reindex,
     retire, source_status,
 };
+use crate::metadata::hydrate_chunked;
 use crate::store_ops::{
     MemoryRecord, RecurrenceState, ensure_write_tables, memory_heading, memory_path,
     write_memory_tx,
 };
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod feedback;
 pub use feedback::{
@@ -126,6 +128,151 @@ pub struct MergePlan {
     sources: Vec<i64>,
 }
 
+/// One live public memory, as a merge check reads it.
+struct LiveMemory {
+    source: i64,
+    kind: String,
+    scope: String,
+    observed_at: String,
+}
+
+/// Everything a merge check reads about a set of chunk ids, loaded in at most four queries
+/// however many ids there are (#978). Retired, personal and unknown ids are simply absent.
+struct MergeFacts {
+    memories: HashMap<i64, LiveMemory>,
+    /// Tags and code anchors by source id.
+    tags: HashMap<i64, Vec<String>>,
+    anchors: HashMap<i64, Vec<String>>,
+}
+
+impl MergeFacts {
+    fn load(c: &Connection, ids: &[i64]) -> Result<Self> {
+        let mut memories = HashMap::with_capacity(ids.len());
+        hydrate_chunked(
+            c,
+            &[],
+            ids,
+            |ph| {
+                format!(
+                    "SELECT c.id,m.source_id,m.kind,{MEMORY_SCOPE},m.observed_at
+                     FROM chunks c CROSS JOIN memories m ON m.source_id=c.source_id
+                     CROSS JOIN sources s ON s.id=m.source_id
+                     WHERE c.id IN ({ph}) AND s.status='indexed' AND {PUBLIC_MEMORY}"
+                )
+            },
+            |r| {
+                memories.insert(
+                    r.get(0)?,
+                    LiveMemory {
+                        source: r.get(1)?,
+                        kind: r.get(2)?,
+                        scope: r.get(3)?,
+                        observed_at: r.get(4)?,
+                    },
+                );
+                Ok(())
+            },
+        )?;
+        let sources: Vec<i64> = memories.values().map(|m| m.source).collect();
+        let (mut has_tags, mut has_anchors) = (false, false);
+        let mut tables = c.prepare_cached(
+            "SELECT name FROM sqlite_master WHERE type='table'
+               AND name IN ('memory_tags','memory_anchors')",
+        )?;
+        for name in tables.query_map([], |r| r.get::<_, String>(0))? {
+            match name?.as_str() {
+                "memory_tags" => has_tags = true,
+                _ => has_anchors = true,
+            }
+        }
+        let labels = |present: bool, table: &str, column: &str| -> Result<_> {
+            let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+            if present {
+                hydrate_chunked(
+                    c,
+                    &[],
+                    &sources,
+                    |ph| {
+                        format!("SELECT source_id,{column} FROM {table} WHERE source_id IN ({ph})")
+                    },
+                    |r| {
+                        out.entry(r.get(0)?).or_default().push(r.get(1)?);
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(out)
+        };
+        let tags = labels(has_tags, "memory_tags", "tag")?;
+        let anchors = labels(has_anchors, "memory_anchors", "anchor")?;
+        Ok(Self {
+            memories,
+            tags,
+            anchors,
+        })
+    }
+
+    /// The merge checks of [`plan_merge`] on loaded facts; `ids` are distinct and within the group limit.
+    fn plan(&self, ids: &[i64]) -> Result<MergePlan> {
+        let mut sources = Vec::with_capacity(ids.len());
+        let mut head: Option<(&str, &str)> = None;
+        let mut observed = "";
+        for id in ids {
+            let m = self
+                .memories
+                .get(id)
+                .with_context(|| format!("memory {id} is not a live memory that can be merged"))?;
+            anyhow::ensure!(
+                m.scope != "global",
+                "memory {id} is global; only project memories are merged"
+            );
+            match head {
+                None => head = Some((&m.scope, &m.kind)),
+                Some((s, k)) => {
+                    anyhow::ensure!(s == m.scope, "memories come from different scopes");
+                    anyhow::ensure!(k == m.kind, "memories are of different kinds");
+                }
+            }
+            observed = observed.max(m.observed_at.as_str());
+            sources.push(m.source);
+        }
+        let (scope, kind) = head.context("no memory to merge")?;
+        let union = |by_source: &HashMap<i64, Vec<String>>| -> Vec<String> {
+            let set: BTreeSet<&String> = sources
+                .iter()
+                .filter_map(|s| by_source.get(s))
+                .flatten()
+                .collect();
+            set.into_iter().cloned().collect()
+        };
+        let tags = union(&self.tags);
+        // A merged memory carries no thread key, so a merged handoff would never be delivered.
+        anyhow::ensure!(
+            !tags.iter().any(|t| t == "handoff"),
+            "a handoff belongs to one thread and is not merged"
+        );
+        let anchors = union(&self.anchors);
+        anyhow::ensure!(
+            tags.len() <= MAX_TAGS,
+            "the sources carry {} tags together; a memory holds {MAX_TAGS}",
+            tags.len()
+        );
+        anyhow::ensure!(
+            anchors.len() <= MAX_ANCHORS,
+            "the sources carry {} code anchors together; a memory holds {MAX_ANCHORS}",
+            anchors.len()
+        );
+        Ok(MergePlan {
+            scope: scope.to_string(),
+            kind: kind.to_string(),
+            observed_at: observed.to_string(),
+            tags,
+            anchors,
+            sources,
+        })
+    }
+}
+
 /// Check that `ids` (chunk ids) can be merged: 2 to `MAX_MERGE_GROUP` distinct live memories of one project scope and one kind.
 /// Global and personal memories are never merged, whatever the caller asks. The union of tags and anchors must fit the limits
 /// a memory has; the merge refuses rather than drop one.
@@ -134,85 +281,12 @@ pub fn plan_merge(c: &Connection, ids: &[i64]) -> Result<MergePlan> {
         (2..=MAX_MERGE_GROUP).contains(&ids.len()),
         "a merge takes 2 to {MAX_MERGE_GROUP} memories"
     );
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     anyhow::ensure!(
         ids.iter().all(|i| seen.insert(*i)),
         "a memory is listed twice"
     );
-    let mut sources = Vec::new();
-    let mut head: Option<(String, String)> = None;
-    let mut observed = String::new();
-    let mut memory = c.prepare_cached(&format!(
-        "SELECT m.source_id,m.kind,{MEMORY_SCOPE},m.observed_at FROM chunks c JOIN memories m ON m.source_id=c.source_id
-         JOIN sources s ON s.id=m.source_id WHERE c.id=?1 AND s.status='indexed' AND {PUBLIC_MEMORY}"
-    ))?;
-    for id in ids {
-        let (source, kind, scope, date) = memory
-            .query_row([id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .optional()?
-            .with_context(|| format!("memory {id} is not a live memory that can be merged"))?;
-        anyhow::ensure!(
-            scope != "global",
-            "memory {id} is global; only project memories are merged"
-        );
-        match &head {
-            None => head = Some((scope, kind)),
-            Some((s, k)) => {
-                anyhow::ensure!(*s == scope, "memories come from different scopes");
-                anyhow::ensure!(*k == kind, "memories are of different kinds");
-            }
-        }
-        observed = observed.max(date);
-        sources.push(source);
-    }
-    drop(memory);
-    let (scope, kind) = head.context("no memory to merge")?;
-    let union = |table: &str, column: &str| -> Result<Vec<String>> {
-        if !has_table(c, table)? {
-            return Ok(vec![]);
-        }
-        let mut out = std::collections::BTreeSet::new();
-        let mut s =
-            c.prepare_cached(&format!("SELECT {column} FROM {table} WHERE source_id=?1"))?;
-        for source in &sources {
-            for v in s.query_map([source], |r| r.get::<_, String>(0))? {
-                out.insert(v?);
-            }
-        }
-        Ok(out.into_iter().collect())
-    };
-    let tags = union("memory_tags", "tag")?;
-    // A merged memory carries no thread key, so a merged handoff would never be delivered.
-    anyhow::ensure!(
-        !tags.iter().any(|t| t == "handoff"),
-        "a handoff belongs to one thread and is not merged"
-    );
-    let anchors = union("memory_anchors", "anchor")?;
-    anyhow::ensure!(
-        tags.len() <= MAX_TAGS,
-        "the sources carry {} tags together; a memory holds {MAX_TAGS}",
-        tags.len()
-    );
-    anyhow::ensure!(
-        anchors.len() <= MAX_ANCHORS,
-        "the sources carry {} code anchors together; a memory holds {MAX_ANCHORS}",
-        anchors.len()
-    );
-    Ok(MergePlan {
-        scope,
-        kind,
-        observed_at: observed,
-        tags,
-        anchors,
-        sources,
-    })
+    MergeFacts::load(c, ids)?.plan(ids)
 }
 
 /// Execute a validated merge inside an existing write transaction (#694, #747).
@@ -300,17 +374,19 @@ pub(super) fn merge_in_tx(
                 ],
             )?;
             // The surviving source takes the union of every source's tags and code anchors.
-            for tag in &plan.tags {
-                tx.execute(
-                    "INSERT INTO memory_tags SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag=?2)",
-                    params![id, tag],
-                )?;
+            if !plan.tags.is_empty() {
+                let mut add =
+                    tx.prepare_cached("INSERT OR IGNORE INTO memory_tags VALUES(?1,?2)")?;
+                for tag in &plan.tags {
+                    add.execute(params![id, tag])?;
+                }
             }
-            for anchor in &plan.anchors {
-                tx.execute(
-                    "INSERT INTO memory_anchors SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM memory_anchors WHERE source_id=?1 AND anchor=?2)",
-                    params![id, anchor],
-                )?;
+            if !plan.anchors.is_empty() {
+                let mut add =
+                    tx.prepare_cached("INSERT OR IGNORE INTO memory_anchors VALUES(?1,?2)")?;
+                for anchor in &plan.anchors {
+                    add.execute(params![id, anchor])?;
+                }
             }
             if plan.tags.iter().any(|t| t == "guarded") {
                 crate::recurrence::sync_guarded_marker(tx, id, true)?;
@@ -333,7 +409,8 @@ pub(super) fn merge_in_tx(
         tx.execute(
             "DELETE FROM memory_merges WHERE merged_id=?1
                AND source_id!=?1
-               AND source_id NOT IN (SELECT id FROM sources WHERE status='superseded')",
+               AND NOT EXISTS (SELECT 1 FROM sources s
+                   WHERE s.id=memory_merges.source_id AND s.status='superseded')",
             [id],
         )?;
         if !had_prior_merges {
@@ -343,12 +420,11 @@ pub(super) fn merge_in_tx(
             )?;
         }
     }
+    let mut lineage =
+        tx.prepare_cached("INSERT OR REPLACE INTO memory_merges VALUES(?1,?2,date('now'))")?;
     for source in plan.sources.iter().filter(|s| **s != id) {
         retire(tx, *source, "superseded")?;
-        tx.execute(
-            "INSERT OR REPLACE INTO memory_merges VALUES(?1,?2,date('now'))",
-            params![id, source],
-        )?;
+        lineage.execute(params![id, source])?;
     }
     let chunk = chunk_of(tx, id)?;
     Ok(

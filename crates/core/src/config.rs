@@ -328,6 +328,22 @@ fn build_catalogue() -> Vec<OptionSpec> {
             cost: "Stronger compression shortens chat replies only (output is a small share of billed cost); never applied to durable text",
         },
         OptionSpec {
+            key: "memory.prose_lint",
+            default: json!(false),
+            range: None,
+            choices: None,
+            gain: "After editing README.md, CHANGELOG.md, or docs/*.md, runs footnote prose-lint in-process and surfaces up to 5 error/warn findings with line:col spans and revision verbs; silent when clean or on code edits",
+            cost: "Off by default; adds < 5 ms per edited Markdown doc and never blocks edits",
+        },
+        OptionSpec {
+            key: "memory.prose_lint_against",
+            default: json!(false),
+            range: None,
+            choices: None,
+            gain: "When memory.prose_lint is on, also compares the edited Markdown doc against its pre-edit snapshot or git HEAD to flag dropped numbers, inline code, URLs, identifiers, or flipped negations",
+            cost: "Off by default; reconstructs pre-edit text in memory when available, or reads git HEAD once on full overwrites",
+        },
+        OptionSpec {
             key: "usage.lean_log",
             default: json!(true),
             range: None,
@@ -2116,6 +2132,12 @@ mod tests {
             lean_prose["choices"],
             serde_json::json!(["off", "lite", "full", "ultra"])
         );
+        let prose_lint = find_opt("memory.prose_lint");
+        assert_eq!(prose_lint["value"], false);
+        assert_eq!(prose_lint["default"], false);
+        let prose_lint_against = find_opt("memory.prose_lint_against");
+        assert_eq!(prose_lint_against["value"], false);
+        assert_eq!(prose_lint_against["default"], false);
 
         let traversal = format!("{}/../escape", dir.path().display());
         for (k, v) in [
@@ -2123,6 +2145,8 @@ mod tests {
             ("memory.enabled", "maybe"),
             ("memory.nope", "1"),
             ("memory.lean_prose", "verbose"),
+            ("memory.prose_lint", "maybe"),
+            ("memory.prose_lint_against", "yes"),
             ("library.corpora_dir", "relative/dir"),
             ("library.corpora_dir", traversal.as_str()),
         ] {
@@ -2133,6 +2157,22 @@ mod tests {
         assert_eq!(
             set(&state, "memory.lean_rules", "true").unwrap()["value"],
             true
+        );
+        assert_eq!(
+            set(&state, "memory.prose_lint", "true").unwrap()["value"],
+            true
+        );
+        assert_eq!(
+            set(&state, "memory.prose_lint_against", "true").unwrap()["value"],
+            true
+        );
+        assert_eq!(
+            get(&state, Some("memory.prose_lint")).unwrap()["value"],
+            true
+        );
+        assert_eq!(
+            set(&state, "memory.prose_lint", "false").unwrap()["value"],
+            false
         );
         for level in ["off", "lite", "full", "ultra"] {
             assert_eq!(

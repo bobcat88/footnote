@@ -12,13 +12,14 @@
 //!   feedback (`origin == "suggestion_self"`) is rejected/ignored, and decided (rejected or confirmed)
 //!   suggestions suppress re-proposal until genuinely new independent evidence arrives.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use super::{has_table, lexical, merge_in_tx, now_secs, plan_merge, retire};
+use super::{MergeFacts, has_table, lexical, merge_in_tx, now_secs, retire};
+use crate::metadata::hydrate_chunked;
 use crate::{MEMORY_SCOPE, PUBLIC_MEMORY, normalize_scope};
 
 /// Lazy table storing auditable local usefulness signals without prompt text.
@@ -59,8 +60,8 @@ const FEEDBACK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS memory_usefulness_feed
 );
 CREATE INDEX IF NOT EXISTS memory_usefulness_feedback_by_memory
     ON memory_usefulness_feedback(memory_id, project_scope);
-CREATE INDEX IF NOT EXISTS memory_usefulness_feedback_by_source
-    ON memory_usefulness_feedback(source_id, project_scope);";
+CREATE INDEX IF NOT EXISTS memory_usefulness_feedback_by_scope
+    ON memory_usefulness_feedback(project_scope, memory_id, id);";
 
 const SUGGESTIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS memory_consolidation_suggestions(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,7 +89,11 @@ const SUGGESTIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS memory_consolidatio
 CREATE INDEX IF NOT EXISTS memory_consolidation_suggestions_by_memory
     ON memory_consolidation_suggestions(memory_id, project_scope, status);
 CREATE INDEX IF NOT EXISTS memory_consolidation_suggestions_by_status
-    ON memory_consolidation_suggestions(status, project_scope);";
+    ON memory_consolidation_suggestions(status, project_scope);
+CREATE INDEX IF NOT EXISTS memory_consolidation_suggestions_by_scope
+    ON memory_consolidation_suggestions(project_scope, id);
+CREATE INDEX IF NOT EXISTS memory_consolidation_suggestions_by_scope_status
+    ON memory_consolidation_suggestions(project_scope, status, id);";
 
 /// Closed vocabulary of local usefulness feedback signals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -367,9 +372,21 @@ pub struct SuggestionDecision {
     pub decision_code: Option<String>,
 }
 
+/// Creates the lazy tables and their indexes. One read when everything is there already; a database from an
+/// older version lacks the scope indexes and gets them here.
 fn ensure_feedback_tables(tx: &Connection) -> Result<()> {
-    tx.execute_batch(FEEDBACK_SCHEMA)?;
-    tx.execute_batch(SUGGESTIONS_SCHEMA)?;
+    let indexes: i64 = tx
+        .prepare_cached(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN
+             ('memory_usefulness_feedback_by_scope',
+              'memory_consolidation_suggestions_by_scope',
+              'memory_consolidation_suggestions_by_scope_status')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if indexes < 3 {
+        tx.execute_batch(FEEDBACK_SCHEMA)?;
+        tx.execute_batch(SUGGESTIONS_SCHEMA)?;
+    }
     Ok(())
 }
 
@@ -377,74 +394,82 @@ fn is_self_generated_origin(origin: &str) -> bool {
     origin == SELF_FEEDBACK_ORIGIN || origin.starts_with("suggestion_self:")
 }
 
-fn validate_event_id(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
+/// A bounded identifier: trimmed (and lowercased when asked), 1..=`max_len` bytes of ASCII
+/// alphanumerics plus `punctuation`. `charset` names that set in the error.
+fn validate_ascii_field(
+    raw: &str,
+    field: &str,
+    max_len: usize,
+    lowercase: bool,
+    punctuation: &[u8],
+    charset: &str,
+) -> Result<String> {
+    let mut value = raw.trim().to_string();
+    if lowercase {
+        value.make_ascii_lowercase();
+    }
     ensure!(
-        !trimmed.is_empty() && trimmed.len() <= MAX_EVENT_ID_LEN,
-        "recall_event_id must be 1..={MAX_EVENT_ID_LEN} characters"
+        !value.is_empty() && value.len() <= max_len,
+        "{field} must be 1..={max_len} characters"
     );
     ensure!(
-        trimmed
+        value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/')),
-        "recall_event_id must contain only ASCII identifier characters (no prompt text)"
+            .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b)),
+        "{field} must contain only ASCII {charset}"
     );
-    Ok(trimmed.to_string())
+    Ok(value)
+}
+
+fn validate_event_id(raw: &str) -> Result<String> {
+    validate_ascii_field(
+        raw,
+        "recall_event_id",
+        MAX_EVENT_ID_LEN,
+        false,
+        b"_-.:/",
+        "identifier characters (no prompt text)",
+    )
 }
 
 fn validate_origin(raw: &str) -> Result<String> {
-    let norm = raw.trim().to_ascii_lowercase();
-    ensure!(
-        !norm.is_empty() && norm.len() <= MAX_ORIGIN_LEN,
-        "origin must be 1..={MAX_ORIGIN_LEN} characters"
-    );
-    ensure!(
-        norm.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')),
-        "origin must contain only ASCII token characters"
-    );
-    Ok(norm)
+    validate_ascii_field(
+        raw,
+        "origin",
+        MAX_ORIGIN_LEN,
+        true,
+        b"_-:",
+        "token characters",
+    )
 }
 
 fn validate_optional_token(raw: Option<&str>, field: &str) -> Result<Option<String>> {
-    match raw {
-        None => Ok(None),
-        Some(value) => {
-            let norm = value.trim().to_ascii_lowercase();
-            ensure!(
-                !norm.is_empty() && norm.len() <= MAX_TOKEN_LEN,
-                "{field} must be 1..={MAX_TOKEN_LEN} characters"
-            );
-            ensure!(
-                norm.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
-                "{field} must contain only ASCII token characters (no prompt text)"
-            );
-            Ok(Some(norm))
-        }
-    }
+    raw.map(|value| {
+        validate_ascii_field(
+            value,
+            field,
+            MAX_TOKEN_LEN,
+            true,
+            b"_-",
+            "token characters (no prompt text)",
+        )
+    })
+    .transpose()
 }
 
 fn validate_reviewer(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    ensure!(
-        !trimmed.is_empty() && trimmed.len() <= MAX_REVIEWER_LEN,
-        "reviewer must be 1..={MAX_REVIEWER_LEN} characters"
-    );
-    ensure!(
-        trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-')),
-        "reviewer must contain only ASCII label characters"
-    );
-    Ok(trimmed.to_string())
+    validate_ascii_field(
+        raw,
+        "reviewer",
+        MAX_REVIEWER_LEN,
+        false,
+        b"._@:-",
+        "label characters",
+    )
 }
 
 fn validate_optional_reviewer(raw: Option<&str>) -> Result<Option<String>> {
-    match raw {
-        None => Ok(None),
-        Some(r) => validate_reviewer(r).map(Some),
-    }
+    raw.map(validate_reviewer).transpose()
 }
 
 fn validate_optional_sha256(raw: Option<&str>) -> Result<Option<String>> {
@@ -578,19 +603,9 @@ pub fn record_usefulness_feedback(
 
     ensure_feedback_tables(&tx)?;
 
-    if let Some(existing_id) = tx
-        .query_row(
-            "SELECT id FROM memory_usefulness_feedback WHERE memory_id=?1 AND recall_event_id=?2",
-            params![input.memory_id, recall_event_id],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-    {
-        return Ok(FeedbackRecordOutcome::Duplicate { existing_id });
-    }
-
-    tx.execute(
-        "INSERT INTO memory_usefulness_feedback
+    // `UNIQUE(memory_id, recall_event_id)` deduplicates; the existing row is read only when it did.
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO memory_usefulness_feedback
          (memory_id, source_id, recall_event_id, project_scope, signal, origin, reviewer, reason_code, evidence_source_id, evidence_sha256, created_at)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
@@ -607,12 +622,21 @@ pub fn record_usefulness_feedback(
             now_secs()
         ],
     )?;
+    if inserted == 0 {
+        let existing_id = tx.query_row(
+            "SELECT id FROM memory_usefulness_feedback WHERE memory_id=?1 AND recall_event_id=?2",
+            params![input.memory_id, recall_event_id],
+            |r| r.get(0),
+        )?;
+        return Ok(FeedbackRecordOutcome::Duplicate { existing_id });
+    }
     let id = tx.last_insert_rowid();
     tx.commit()?;
     Ok(FeedbackRecordOutcome::Recorded { id })
 }
 
 struct FeedbackRow {
+    memory_id: i64,
     id: i64,
     source_id: i64,
     signal: FeedbackSignal,
@@ -620,92 +644,106 @@ struct FeedbackRow {
     evidence_source_id: Option<i64>,
 }
 
-fn pick_merge_partner(c: &Connection, memory_id: i64, rows: &[FeedbackRow]) -> Result<Option<i64>> {
-    let mut tally: BTreeMap<i64, usize> = BTreeMap::new();
-    for row in rows {
-        if row.signal == FeedbackSignal::Duplicate
-            && !is_self_generated_origin(&row.origin)
-            && let Some(peer_src) = row.evidence_source_id
-        {
-            *tally.entry(peer_src).or_insert(0) += 1;
-        }
-    }
-    let mut candidates: Vec<(usize, i64)> = Vec::new();
-    for (peer_src, count) in tally {
-        let Some(peer_chunk) = c
-            .query_row(
-                "SELECT min(id) FROM chunks WHERE source_id=?1",
-                [peer_src],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten()
-        else {
-            continue;
-        };
-        if peer_chunk == memory_id {
-            continue;
-        }
-        if plan_merge(c, &[memory_id, peer_chunk]).is_ok() {
-            candidates.push((count, peer_chunk));
-        }
-    }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(candidates.first().map(|(_, chunk)| *chunk))
-}
-
-fn load_feedback_rows_for_memory(
+/// Feedback rows matching `filter`, self-generated ones left out, ordered by memory then id.
+fn load_feedback_rows(
     c: &Connection,
-    memory_id: i64,
-    scope: &str,
+    filter: &str,
+    params: impl rusqlite::Params,
 ) -> Result<Vec<FeedbackRow>> {
-    let mut stmt = c.prepare(
-        "SELECT id, source_id, signal, origin, evidence_source_id
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT memory_id, id, source_id, signal, origin, evidence_source_id
          FROM memory_usefulness_feedback
-         WHERE memory_id=?1 AND project_scope=?2
-         ORDER BY id ASC",
-    )?;
+         WHERE {filter}
+         ORDER BY memory_id ASC, id ASC"
+    ))?;
     let mut out = Vec::new();
-    for row in stmt.query_map(params![memory_id, scope], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<i64>>(4)?,
-        ))
-    })? {
-        let (id, src_id, signal_raw, origin, evidence_source_id) = row?;
-        let signal = FeedbackSignal::parse(&signal_raw)?;
+    let mut rows = stmt.query(params)?;
+    while let Some(r) = rows.next()? {
+        let signal = FeedbackSignal::parse(&r.get::<_, String>(3)?)?;
+        let origin: String = r.get(4)?;
         if !is_self_generated_origin(&origin) {
             out.push(FeedbackRow {
-                id,
-                source_id: src_id,
+                memory_id: r.get(0)?,
+                id: r.get(1)?,
+                source_id: r.get(2)?,
                 signal,
                 origin,
-                evidence_source_id,
+                evidence_source_id: r.get(5)?,
             });
         }
     }
     Ok(out)
 }
 
+/// The chunk of every source that duplicate feedback in `rows` names as a partner.
+fn load_partner_chunks(c: &Connection, rows: &[FeedbackRow]) -> Result<HashMap<i64, i64>> {
+    let mut sources: Vec<i64> = rows
+        .iter()
+        .filter(|row| row.signal == FeedbackSignal::Duplicate)
+        .filter_map(|row| row.evidence_source_id)
+        .collect();
+    sources.sort_unstable();
+    sources.dedup();
+    let mut out = HashMap::with_capacity(sources.len());
+    hydrate_chunked(
+        c,
+        &[],
+        &sources,
+        |ph| {
+            format!(
+                "SELECT source_id, min(id) FROM chunks WHERE source_id IN ({ph}) GROUP BY source_id"
+            )
+        },
+        |r| {
+            out.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// The mergeable partner with the most duplicate feedback, as `(chunk_id, source_id)`.
+fn pick_merge_partner(
+    facts: &MergeFacts,
+    partner_chunks: &HashMap<i64, i64>,
+    memory_id: i64,
+    rows: &[FeedbackRow],
+) -> Option<(i64, i64)> {
+    let mut tally: BTreeMap<i64, usize> = BTreeMap::new();
+    for row in rows {
+        if row.signal == FeedbackSignal::Duplicate
+            && let Some(peer_src) = row.evidence_source_id
+        {
+            *tally.entry(peer_src).or_insert(0) += 1;
+        }
+    }
+    tally
+        .into_iter()
+        .filter_map(|(peer_src, count)| {
+            let peer_chunk = *partner_chunks.get(&peer_src)?;
+            (peer_chunk != memory_id && facts.plan(&[memory_id, peer_chunk]).is_ok())
+                .then_some((count, peer_chunk, peer_src))
+        })
+        // Most events first, then the lowest chunk id.
+        .min_by_key(|&(count, chunk, _)| (std::cmp::Reverse(count), chunk))
+        .map(|(_, chunk, source)| (chunk, source))
+}
+
 fn summarize_rows(
-    c: &Connection,
     memory_id: i64,
     source_id: i64,
     scope: &str,
     rows: &[FeedbackRow],
-) -> Result<FeedbackSummary> {
+    partner_memory_id: Option<i64>,
+) -> FeedbackSummary {
     let mut counts = FeedbackCounts::default();
     let mut latest_feedback_id = 0;
     for row in rows {
         counts.push(row.signal);
         latest_feedback_id = latest_feedback_id.max(row.id);
     }
-    let partner_memory_id = pick_merge_partner(c, memory_id, rows)?;
     let (recommended_action, reason_code) = classify_feedback(counts, partner_memory_id.is_some());
-    Ok(FeedbackSummary {
+    FeedbackSummary {
         memory_id,
         source_id,
         project_scope: scope.to_string(),
@@ -714,7 +752,7 @@ fn summarize_rows(
         latest_feedback_id,
         recommended_action,
         reason_code,
-    })
+    }
 }
 
 /// Read-only feedback summary for one memory. Never creates lazy tables.
@@ -727,17 +765,26 @@ pub fn feedback_summary(
         return Ok(None);
     }
     let scope = normalize_scope(project_scope);
-    let rows = load_feedback_rows_for_memory(c, memory_id, &scope)?;
+    let rows = load_feedback_rows(
+        c,
+        "memory_id=?1 AND project_scope=?2",
+        params![memory_id, scope],
+    )?;
     let Some(first) = rows.first() else {
         return Ok(None);
     };
+    let partner_chunks = load_partner_chunks(c, &rows)?;
+    let mut ids: Vec<i64> = partner_chunks.values().copied().collect();
+    ids.push(memory_id);
+    let facts = MergeFacts::load(c, &ids)?;
+    let partner = pick_merge_partner(&facts, &partner_chunks, memory_id, &rows);
     Ok(Some(summarize_rows(
-        c,
         memory_id,
         first.source_id,
         &scope,
         &rows,
-    )?))
+        partner.map(|(chunk, _)| chunk),
+    )))
 }
 
 fn read_suggestion_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConsolidationSuggestion> {
@@ -813,7 +860,7 @@ pub fn list_suggestions(
     let mut out = Vec::new();
     match status_filter {
         Some(status) => {
-            let mut stmt = c.prepare(&format!(
+            let mut stmt = c.prepare_cached(&format!(
                 "{SUGGESTION_SELECT} WHERE project_scope=?1 AND status=?2 ORDER BY id ASC"
             ))?;
             for row in stmt.query_map(params![scope, status.as_str()], read_suggestion_row)? {
@@ -821,7 +868,7 @@ pub fn list_suggestions(
             }
         }
         None => {
-            let mut stmt = c.prepare(&format!(
+            let mut stmt = c.prepare_cached(&format!(
                 "{SUGGESTION_SELECT} WHERE project_scope=?1 ORDER BY id ASC"
             ))?;
             for row in stmt.query_map([scope], read_suggestion_row)? {
@@ -879,61 +926,50 @@ pub fn propose_consolidation_suggestions(
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_feedback_tables(&tx)?;
 
-    let memory_ids: Vec<i64> = {
-        let mut stmt = tx.prepare(
-            "SELECT DISTINCT memory_id FROM memory_usefulness_feedback
-             WHERE project_scope=?1
-             ORDER BY memory_id ASC",
-        )?;
-        stmt.query_map([&scope], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
+    // Everything is read up front, in a fixed number of queries however many memories have feedback (#978).
+    let all_rows = load_feedback_rows(&tx, "project_scope=?1", [&scope])?;
+    let partner_chunks = load_partner_chunks(&tx, &all_rows)?;
+    let mut ids: Vec<i64> = all_rows.iter().map(|r| r.memory_id).collect();
+    ids.dedup();
+    ids.extend(partner_chunks.values());
+    let facts = MergeFacts::load(&tx, &ids)?;
+    let mut prior = load_prior_suggestions(&tx, &scope)?;
 
     let now = now_secs();
     let mut report = ProposalReport::default();
 
-    for memory_id in memory_ids {
+    for rows in all_rows.chunk_by(|a, b| a.memory_id == b.memory_id) {
+        let memory_id = rows[0].memory_id;
         // Only evaluate currently live, public memories.
-        let Ok((source_id, actual_scope)) = lookup_live_public_memory(&tx, memory_id) else {
+        let Some(live) = facts.memories.get(&memory_id) else {
             continue;
         };
-        if actual_scope != scope {
+        if live.scope != scope {
             continue;
         }
-        let rows = load_feedback_rows_for_memory(&tx, memory_id, &scope)?;
-        if rows.is_empty() {
-            continue;
-        }
-        let summary = summarize_rows(&tx, memory_id, source_id, &scope, &rows)?;
-
-        // Check existing pending suggestion(s) for this memory.
-        let pending_rows: Vec<(i64, String, Option<i64>)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, action, partner_memory_id
-                 FROM memory_consolidation_suggestions
-                 WHERE memory_id=?1 AND project_scope=?2 AND status='pending'
-                 ORDER BY id ASC",
-            )?;
-            stmt.query_map(params![memory_id, &scope], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-        };
+        let source_id = live.source;
+        let partner = pick_merge_partner(&facts, &partner_chunks, memory_id, rows);
+        let summary = summarize_rows(
+            memory_id,
+            source_id,
+            &scope,
+            rows,
+            partner.map(|(chunk, _)| chunk),
+        );
+        let earlier = prior.remove(&memory_id).unwrap_or_default();
+        let pending = earlier
+            .iter()
+            .filter(|p| p.status == SuggestionStatus::Pending);
 
         if summary.recommended_action == ConsolidationAction::Keep {
-            for (pending_id, _, _) in pending_rows {
-                tx.execute(
-                    "UPDATE memory_consolidation_suggestions
-                     SET status='superseded', decided_at=?2, decision_code='evidence_shifted_to_keep'
-                     WHERE id=?1",
-                    params![pending_id, now],
-                )?;
-                report.superseded_pending_ids.push(pending_id);
+            for p in pending {
+                supersede_pending(&tx, p.id, now, "evidence_shifted_to_keep")?;
+                report.superseded_pending_ids.push(p.id);
             }
             report.kept.push(KeepAssessment {
                 memory_id,
                 source_id,
-                project_scope: scope.clone(),
+                project_scope: summary.project_scope,
                 counts: summary.counts,
                 reason_code: summary.reason_code,
             });
@@ -942,19 +978,14 @@ pub fn propose_consolidation_suggestions(
 
         // If an identical pending suggestion already exists, keep it idempotently.
         let mut already_pending = false;
-        for (pending_id, pending_action, pending_partner) in pending_rows {
-            if pending_action == summary.recommended_action.as_str()
-                && pending_partner == summary.partner_memory_id
+        for p in pending {
+            if p.action == summary.recommended_action
+                && p.partner_memory_id == summary.partner_memory_id
             {
                 already_pending = true;
             } else {
-                tx.execute(
-                    "UPDATE memory_consolidation_suggestions
-                     SET status='superseded', decided_at=?2, decision_code='evidence_shifted'
-                     WHERE id=?1",
-                    params![pending_id, now],
-                )?;
-                report.superseded_pending_ids.push(pending_id);
+                supersede_pending(&tx, p.id, now, "evidence_shifted")?;
+                report.superseded_pending_ids.push(p.id);
             }
         }
         if already_pending {
@@ -962,43 +993,24 @@ pub fn propose_consolidation_suggestions(
         }
 
         // Check suppression from the most recent decision (rejected or confirmed) for this action.
-        let last_decision: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT status, evidence_watermark
-                 FROM memory_consolidation_suggestions
-                 WHERE memory_id=?1 AND project_scope=?2 AND action=?3
-                   AND status IN ('rejected','confirmed')
-                 ORDER BY id DESC LIMIT 1",
-                params![memory_id, &scope, summary.recommended_action.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-
-        if let Some((status_raw, last_watermark)) = last_decision {
-            let partner_source_id = match summary.partner_memory_id {
-                Some(peer_chunk) => tx
-                    .query_row(
-                        "SELECT source_id FROM chunks WHERE id=?1",
-                        [peer_chunk],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()?,
-                None => None,
-            };
+        let last_decision = earlier.iter().rev().find(|p| {
+            p.action == summary.recommended_action && p.status != SuggestionStatus::Pending
+        });
+        if let Some(decision) = last_decision {
             let new_support = count_new_supporting_events(
-                &rows,
+                rows,
                 summary.recommended_action,
-                last_watermark,
-                partner_source_id,
+                decision.evidence_watermark,
+                partner.map(|(_, source)| source),
             );
             if new_support < MIN_NEW_EVIDENCE_AFTER_DECISION {
                 report.suppressed.push(SuppressedProposal {
                     memory_id,
                     source_id,
-                    project_scope: scope.clone(),
+                    project_scope: summary.project_scope,
                     action: summary.recommended_action,
-                    last_decision_status: SuggestionStatus::parse(&status_raw)?,
-                    last_watermark,
+                    last_decision_status: decision.status,
+                    last_watermark: decision.evidence_watermark,
                     new_supporting_events: new_support,
                     required_new_events: MIN_NEW_EVIDENCE_AFTER_DECISION,
                 });
@@ -1006,36 +1018,95 @@ pub fn propose_consolidation_suggestions(
             }
         }
 
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO memory_consolidation_suggestions
              (memory_id, source_id, project_scope, action, status, partner_memory_id,
               evidence_count, useful_count, not_useful_count, stale_count, duplicate_count,
               evidence_watermark, reason_code, created_at)
              VALUES(?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                memory_id,
-                source_id,
-                &scope,
-                summary.recommended_action.as_str(),
-                summary.partner_memory_id,
-                summary.counts.total() as i64,
-                summary.counts.useful as i64,
-                summary.counts.not_useful as i64,
-                summary.counts.stale as i64,
-                summary.counts.duplicate as i64,
-                summary.latest_feedback_id,
-                summary.reason_code,
-                now,
-            ],
-        )?;
-        let suggestion_id = tx.last_insert_rowid();
-        report
-            .proposed
-            .push(load_suggestion_by_id(&tx, suggestion_id)?);
+        )?
+        .execute(params![
+            memory_id,
+            source_id,
+            &scope,
+            summary.recommended_action.as_str(),
+            summary.partner_memory_id,
+            summary.counts.total() as i64,
+            summary.counts.useful as i64,
+            summary.counts.not_useful as i64,
+            summary.counts.stale as i64,
+            summary.counts.duplicate as i64,
+            summary.latest_feedback_id,
+            summary.reason_code,
+            now,
+        ])?;
+        report.proposed.push(ConsolidationSuggestion {
+            id: tx.last_insert_rowid(),
+            memory_id,
+            source_id,
+            project_scope: summary.project_scope,
+            action: summary.recommended_action,
+            status: SuggestionStatus::Pending,
+            partner_memory_id: summary.partner_memory_id,
+            counts: summary.counts,
+            evidence_watermark: summary.latest_feedback_id,
+            reason_code: summary.reason_code.to_string(),
+            created_at: now,
+            decided_at: None,
+            decided_by: None,
+            decision_code: None,
+            applied_action: None,
+            applied_memory_id: None,
+            prior_status: None,
+        });
     }
 
     tx.commit()?;
     Ok(report)
+}
+
+/// The parts of an earlier suggestion that decide whether to propose again.
+struct PriorSuggestion {
+    id: i64,
+    action: ConsolidationAction,
+    status: SuggestionStatus,
+    partner_memory_id: Option<i64>,
+    evidence_watermark: i64,
+}
+
+/// The pending and decided suggestions of `scope`, by memory, oldest first.
+fn load_prior_suggestions(
+    c: &Connection,
+    scope: &str,
+) -> Result<HashMap<i64, Vec<PriorSuggestion>>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT memory_id, id, action, status, partner_memory_id, evidence_watermark
+         FROM memory_consolidation_suggestions
+         WHERE project_scope=?1 AND status!='superseded'
+         ORDER BY id ASC",
+    )?;
+    let mut out: HashMap<i64, Vec<PriorSuggestion>> = HashMap::new();
+    let mut rows = stmt.query([scope])?;
+    while let Some(r) = rows.next()? {
+        out.entry(r.get(0)?).or_default().push(PriorSuggestion {
+            id: r.get(1)?,
+            action: ConsolidationAction::parse(&r.get::<_, String>(2)?)?,
+            status: SuggestionStatus::parse(&r.get::<_, String>(3)?)?,
+            partner_memory_id: r.get(4)?,
+            evidence_watermark: r.get(5)?,
+        });
+    }
+    Ok(out)
+}
+
+fn supersede_pending(c: &Connection, id: i64, now: i64, code: &str) -> Result<()> {
+    c.prepare_cached(
+        "UPDATE memory_consolidation_suggestions
+         SET status='superseded', decided_at=?2, decision_code=?3
+         WHERE id=?1",
+    )?
+    .execute(params![id, now, code])?;
+    Ok(())
 }
 
 /// Explicitly confirm a `pending` consolidation suggestion.

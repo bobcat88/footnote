@@ -239,10 +239,10 @@ pub fn guardrail_states_for_session(
     }
     let tables = GuardTables::read(c)?;
     let session_id = session_id.trim();
-    let (count, seen, guarded, at_guard) = tables.sql_exprs("?1");
+    let (sessions, guarded, at_guard) = tables.sql_exprs("?1");
     let sql = |ph: &str| {
         format!(
-            "SELECT c.id, m.kind, s.status, {count}, {seen}, {guarded}, {at_guard}
+            "SELECT c.id, m.kind, s.status, {sessions}, {guarded}, {at_guard}
              FROM chunks c
              JOIN memories m ON m.source_id=c.source_id
              JOIN sources s ON s.id=c.source_id
@@ -255,13 +255,12 @@ pub fn guardrail_states_for_session(
         let id: i64 = r.get(0)?;
         let kind: String = r.get(1)?;
         let status: String = r.get(2)?;
-        let count: i64 = r.get(3)?;
-        let seen: i64 = r.get(4)?;
-        let guarded: i64 = r.get(5)?;
-        let at_guard: i64 = r.get(6)?;
+        let sessions: i64 = r.get(3)?;
+        let guarded: i64 = r.get(4)?;
+        let at_guard: i64 = r.get(5)?;
         out.insert(
             id,
-            compute_guardrail_state(&kind, &status, count, seen, guarded, at_guard, session_id),
+            compute_guardrail_state(&kind, &status, sessions, guarded, at_guard, session_id),
         );
         Ok(())
     })?;
@@ -301,15 +300,13 @@ impl GuardTables {
         Ok(t)
     }
 
-    fn sql_exprs(self, seen_param: &str) -> (&'static str, String, &'static str, &'static str) {
-        let count = if self.recurrences {
-            "(SELECT count(*) FROM memory_recurrences r WHERE r.source_id=s.id)"
-        } else {
-            "0"
-        };
-        let seen = if self.recurrences {
+    /// `(sessions, guarded, at_guard)` for the source `s.id`; `sessions` packs `(count << 1) | seen`
+    /// so one pass over the source's recurrences answers both.
+    fn sql_exprs(self, seen_param: &str) -> (String, &'static str, &'static str) {
+        let sessions = if self.recurrences {
             format!(
-                "EXISTS(SELECT 1 FROM memory_recurrences r WHERE r.source_id=s.id AND r.session_id={seen_param})"
+                "(SELECT (count(*) << 1) | COALESCE(max(r.session_id={seen_param}), 0)
+                  FROM memory_recurrences r WHERE r.source_id=s.id)"
             )
         } else {
             "0".to_string()
@@ -324,15 +321,14 @@ impl GuardTables {
         } else {
             "0"
         };
-        (count, seen, guarded, at_guard)
+        (sessions, guarded, at_guard)
     }
 }
 
 fn compute_guardrail_state(
     kind: &str,
     status: &str,
-    count: i64,
-    seen: i64,
+    sessions: i64,
     guarded: i64,
     at_guard: i64,
     session_id: &str,
@@ -340,11 +336,11 @@ fn compute_guardrail_state(
     if status != "indexed" || kind != "fix" {
         return GuardrailState::None;
     }
-    let current_count = count.max(0) as usize;
+    let current_count = (sessions >> 1).max(0) as usize;
     let projected = if session_id.is_empty() {
         current_count
     } else {
-        current_count + usize::from(seen == 0)
+        current_count + usize::from(sessions & 1 == 0)
     };
     if guarded == 0 {
         return if projected >= 2 {
@@ -372,9 +368,9 @@ fn guardrail_state(
     chunk_id: i64,
     session_id: &str,
 ) -> Result<GuardrailState> {
-    let (count, seen, guarded, at_guard) = t.sql_exprs("?2");
+    let (sessions, guarded, at_guard) = t.sql_exprs("?2");
     let sql = format!(
-        "SELECT m.kind, s.status, {count}, {seen}, {guarded}, {at_guard}
+        "SELECT m.kind, s.status, {sessions}, {guarded}, {at_guard}
          FROM chunks c
          JOIN memories m ON m.source_id=c.source_id
          JOIN sources s ON s.id=c.source_id
@@ -388,7 +384,6 @@ fn guardrail_state(
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
             r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
         ))
     };
     let row = if t.recurrences {
@@ -397,11 +392,11 @@ fn guardrail_state(
         stmt.query_row([chunk_id], map)
     }
     .optional()?;
-    let Some((kind, status, count, seen, guarded, at_guard)) = row else {
+    let Some((kind, status, sessions, guarded, at_guard)) = row else {
         return Ok(GuardrailState::None);
     };
     Ok(compute_guardrail_state(
-        &kind, &status, count, seen, guarded, at_guard, session_id,
+        &kind, &status, sessions, guarded, at_guard, session_id,
     ))
 }
 
@@ -430,20 +425,19 @@ pub fn recurrences(c: &Connection, project: Option<&str>, limit: usize) -> Resul
     let limit_param = if scope_norm.is_some() { "?2" } else { "?1" };
     let sql = format!(
         "SELECT c.id, {MEMORY_SCOPE} AS scope, m.observed_at, c.text,
-                COUNT(DISTINCT r.session_id) AS sessions,
-                GROUP_CONCAT(DISTINCT r.signal) AS signals,
+                r.sessions, r.signals,
                 {guarded_expr} AS guarded,
                 {at_guard_expr} AS sessions_at_guard,
-                MAX(r.seen_at) AS last_seen_at
-         FROM memory_recurrences r
-         JOIN sources s ON s.id=r.source_id
-         JOIN memories m ON m.source_id=s.id
-         JOIN chunks c ON c.source_id=s.id
+                r.last_seen_at
+         FROM (SELECT source_id, COUNT(*) AS sessions, GROUP_CONCAT(DISTINCT signal) AS signals,
+                      MAX(seen_at) AS last_seen_at
+               FROM memory_recurrences GROUP BY source_id) r
+         CROSS JOIN sources s ON s.id=r.source_id
+         CROSS JOIN memories m ON m.source_id=s.id
+         CROSS JOIN chunks c ON c.source_id=s.id
          WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND m.kind='fix'
            {scope_clause}
-         GROUP BY s.id
-         HAVING sessions >= 1
-         ORDER BY sessions DESC, last_seen_at DESC, c.id DESC
+         ORDER BY r.sessions DESC, r.last_seen_at DESC, c.id DESC
          LIMIT {limit_param}"
     );
     let mut stmt = c.prepare_cached(&sql)?;

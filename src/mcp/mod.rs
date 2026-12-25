@@ -2547,31 +2547,36 @@ fn verify_public_project_memories(
         return Vec::new();
     }
     let sql = format!(
-        "SELECT m.scope, c.text
+        "SELECT c.id, m.scope, c.text
          FROM chunks c
-         JOIN sources s ON s.id = c.source_id
-         JOIN memories m ON m.source_id = s.id
-         WHERE c.id = ?1 AND s.status = 'indexed' AND {}",
+         CROSS JOIN sources s ON s.id = c.source_id
+         CROSS JOIN memories m ON m.source_id = s.id
+         WHERE c.id IN (SELECT value FROM json_each(?1)) AND s.status = 'indexed' AND {}",
         footnote_search::store::PUBLIC_MEMORY
     );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
+    let ids: Vec<i64> = items.iter().map(|(id, _)| *id).collect();
+    let Ok(mut stmt) = conn.prepare_cached(&sql) else {
         return Vec::new();
     };
-    let mut verified = Vec::new();
-    for (id, text) in items {
-        if let Ok(Some((scope, db_text))) = stmt
-            .query_row([*id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    let Ok(rows) = stmt.query_map([json!(ids).to_string()], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+        ))
+    }) else {
+        return Vec::new();
+    };
+    // An unreadable row leaves its id unverified.
+    let live: std::collections::HashMap<i64, (String, String)> = rows.flatten().collect();
+    items
+        .iter()
+        .filter(|(id, text)| {
+            live.get(id).is_some_and(|(scope, db_text)| {
+                db_text == text && crate::memory::normalize_scope(scope) == want
             })
-            .optional()
-        {
-            let norm = crate::memory::normalize_scope(&scope);
-            if norm == want && db_text == *text {
-                verified.push((*id, norm, db_text));
-            }
-        }
-    }
-    verified
+        })
+        .map(|(id, text)| (*id, want.clone(), text.clone()))
+        .collect()
 }
 
 #[cfg(feature = "memory")]
@@ -3192,9 +3197,8 @@ fn recent_records(c: &Connection, project: Option<&str>, limit: usize) -> Result
                 .collect::<rusqlite::Result<_>>()?
         }
     };
-    ids.into_iter()
-        .map(|id| crate::records::get(c, id, false, None))
-        .collect()
+    let mut records = crate::records::get_batch(c, &ids)?;
+    Ok(ids.iter().filter_map(|id| records.remove(id)).collect())
 }
 
 fn recent_chunks(c: &Connection, limit: usize) -> Result<Vec<Value>> {
@@ -3442,5 +3446,105 @@ mod policy_fail_closed_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+}
+
+#[cfg(test)]
+mod batch_read_tests {
+    use super::*;
+
+    #[test]
+    fn wake_up_lists_records_newest_first_as_single_reads_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("corpus.db");
+        let c = app::open(&db, true).unwrap();
+        for (i, (project, status)) in [
+            ("alpha", "validated"),
+            ("beta", "proposal"),
+            ("alpha", "superseded"),
+            ("alpha", "proposal"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let payload = json!({"technology": "sqlite", "project": project, "root_cause": format!("cause {i}")});
+            c.execute(
+                "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES(?1,?2,?1,?3,1)",
+                params![format!("fp{i}"), payload.to_string(), status],
+            )
+            .unwrap();
+        }
+        let single = |ids: &[i64]| -> Vec<Value> {
+            ids.iter()
+                .map(|id| crate::records::get(&c, *id, false, None).unwrap())
+                .collect()
+        };
+        assert_eq!(recent_records(&c, None, 5).unwrap(), single(&[4, 2, 1]));
+        assert_eq!(recent_records(&c, None, 2).unwrap(), single(&[4, 2]));
+        assert_eq!(
+            recent_records(&c, Some("alpha"), 5).unwrap(),
+            single(&[4, 1])
+        );
+        assert!(recent_records(&c, Some("none"), 5).unwrap().is_empty());
+        let pack = wake_up(&db, &json!({"project": "alpha"}), &SessionMeta::default()).unwrap();
+        assert_eq!(pack["retrieval"], "project_records");
+        assert_eq!(pack["records"], json!(single(&[4, 1])));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn shown_memories_are_verified_in_one_query_with_every_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = app::open(&dir.path().join("memory.db"), true).unwrap();
+        let texts = [
+            "Alpha builds with Ninja.",
+            "Alpha deploys at noon.",
+            "Beta uses Postgres.",
+            "Alpha keeps a private note.",
+            "Alpha retired this rule.",
+        ];
+        let items: Vec<Value> = texts
+            .iter()
+            .map(|t| json!({"text": t, "kind": "fact", "scope": "alpha", "observed_at": "2026-12-08"}))
+            .collect();
+        let saved = crate::memory::remember(&mut c, &json!(items), &[], "cli").unwrap();
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 5, "{saved}");
+        let set = |sql: &str, id: i64| c.execute(sql, [id]).unwrap();
+        let of = "(SELECT source_id FROM chunks WHERE id=?1)";
+        set(
+            &format!("UPDATE memories SET scope=' Alpha ' WHERE source_id={of}"),
+            ids[0],
+        );
+        set(
+            &format!("UPDATE memories SET scope='beta' WHERE source_id={of}"),
+            ids[2],
+        );
+        set(
+            &format!("UPDATE memories SET scope='Personal' WHERE source_id={of}"),
+            ids[3],
+        );
+        set(
+            &format!("UPDATE sources SET status='deleted' WHERE id={of}"),
+            ids[4],
+        );
+
+        let ask = |i: usize| (ids[i], texts[i].to_string());
+        let row = |i: usize| (ids[i], "alpha".to_string(), texts[i].to_string());
+        // Input order is kept, and the other project, personal, retired and unknown ids are refused.
+        let asked = [ask(4), ask(1), ask(3), ask(0), ask(2), (9_999, "x".into())];
+        assert_eq!(
+            verify_public_project_memories(&c, "Alpha", &asked),
+            [row(1), row(0)]
+        );
+        // Text that differs from the stored one is refused.
+        let changed = [(ids[1], "Alpha deploys at midnight.".to_string())];
+        assert!(verify_public_project_memories(&c, "alpha", &changed).is_empty());
+        assert!(verify_public_project_memories(&c, "personal", &[ask(3)]).is_empty());
     }
 }

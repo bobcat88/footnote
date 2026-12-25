@@ -15,18 +15,20 @@ struct RescopeRow {
     text: String,
 }
 
-fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str) -> Result<bool> {
+fn move_memory_scope(
+    tx: &rusqlite::Transaction<'_>,
+    row: &RescopeRow,
+    to: &str,
+    has_handoff: bool,
+) -> Result<bool> {
     anyhow::ensure!(
         row.kind != "session" || to != "global",
         "session memories require a project scope"
     );
-    let context: Option<String> = if crate::has_handoff_context(tx)? {
-        tx.query_row(
-            "SELECT context FROM memory_handoff_context WHERE source_id=?1",
-            [row.source_id],
-            |r| r.get(0),
-        )
-        .optional()?
+    let context: Option<String> = if has_handoff {
+        tx.prepare_cached("SELECT context FROM memory_handoff_context WHERE source_id=?1")?
+            .query_row([row.source_id], |r| r.get(0))
+            .optional()?
     } else {
         None
     };
@@ -46,6 +48,14 @@ fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str)
     tx.prepare_cached("UPDATE chunks SET heading=?2 WHERE id=?1")?
         .execute(params![row.chunk_id, heading])?;
     Ok(true)
+}
+
+fn invalidate_lexical_if_moved(c: &Connection, moved: usize) {
+    if moved > 0
+        && let Some(p) = c.path().filter(|p| !p.is_empty())
+    {
+        let _ = footnote_search::lexical::invalidate(std::path::Path::new(p));
+    }
 }
 
 /// Move every memory of one project scope to another name (a renamed project, or the switch from folder names to repository
@@ -95,22 +105,19 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
         })?
         .collect::<rusqlite::Result<_>>()?
     };
+    let has_handoff = crate::has_handoff_context(&tx)?;
     let (mut moved, mut kept, mut kept_sessions) = (0, Vec::new(), Vec::new());
     for row in &rows {
         if row.kind == "session" && to == "global" {
             kept_sessions.push(row.source_id);
-        } else if move_memory_scope(&tx, row, &to)? {
+        } else if move_memory_scope(&tx, row, &to, has_handoff)? {
             moved += 1;
         } else {
             kept.push(row.source_id);
         }
     }
     tx.commit()?;
-    if moved > 0
-        && let Some(p) = c.path().filter(|p| !p.is_empty())
-    {
-        let _ = footnote_search::lexical::invalidate(std::path::Path::new(p));
-    }
+    invalidate_lexical_if_moved(c, moved);
     Ok(
         json!({"from": from, "to": to, "moved": moved, "kept_duplicates": kept, "kept_sessions": kept_sessions}),
     )
@@ -134,6 +141,7 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
     );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::metadata::ensure_candidate_generation(&tx)?;
+    let has_handoff = crate::has_handoff_context(&tx)?;
     let (mut moved, mut unchanged, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     let mut lookup = tx.prepare_cached(
         "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text
@@ -166,7 +174,7 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
             unchanged.push(chunk_id);
             continue;
         }
-        if move_memory_scope(&tx, &row, &to)? {
+        if move_memory_scope(&tx, &row, &to, has_handoff)? {
             moved.push(json!({"id": chunk_id, "from": row.scope, "to": to}));
         } else {
             kept.push(chunk_id);
@@ -174,11 +182,7 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
     }
     drop(lookup);
     tx.commit()?;
-    if !moved.is_empty()
-        && let Some(p) = c.path().filter(|p| !p.is_empty())
-    {
-        let _ = footnote_search::lexical::invalidate(std::path::Path::new(p));
-    }
+    invalidate_lexical_if_moved(c, moved.len());
     Ok(
         json!({"to": to, "moved": moved.len(), "items": moved, "unchanged": unchanged, "kept_duplicates": kept}),
     )
@@ -486,5 +490,51 @@ mod tests {
                 .is_some_and(|d| d.contains("memory_scope_norm")),
             "scopes aggregation should drive from memories m index, got: {d_scopes:?}"
         );
+    }
+
+    #[test]
+    fn rescope_and_rescope_ids_preserve_handoff_context_across_multiple_rows() {
+        let (_dir, mut c) = test_db();
+        let saved1 = crate::remember_in_context(
+            &mut c,
+            &json!([
+                {"kind": "session", "scope": "alpha", "text": "handoff row one", "observed_at": "2026-01-01", "tags": ["handoff"]}
+            ]),
+            &[],
+            "cli",
+            Some("alpha"),
+            Some("wt-rescope-1"),
+        )
+        .unwrap();
+        let saved2 = crate::remember_in_context(
+            &mut c,
+            &json!([
+                {"kind": "session", "scope": "alpha", "text": "handoff row two", "observed_at": "2026-01-02", "tags": ["handoff"]}
+            ]),
+            &[],
+            "cli",
+            Some("alpha"),
+            Some("wt-rescope-2"),
+        )
+        .unwrap();
+        let ids = vec![
+            saved1["stored"][0]["id"].as_i64().unwrap(),
+            saved2["stored"][0]["id"].as_i64().unwrap(),
+        ];
+
+        let out = rescope(&mut c, "alpha", "beta").unwrap();
+        assert_eq!(out["moved"], 2);
+        let ctx_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM memory_handoff_context WHERE context IN ('wt-rescope-1', 'wt-rescope-2')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ctx_count, 2);
+
+        let out2 = rescope_ids(&mut c, &ids, "gamma").unwrap();
+        assert_eq!(out2["moved"], 2);
+        assert_eq!(list(&c, Some("gamma"), None, 10, 0).unwrap()["total"], 2);
     }
 }

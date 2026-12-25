@@ -2,13 +2,13 @@
 use super::cache::{
     Verified, matrix, matrix_with_fp, verified, verified_with_fp, warm_vector_count,
 };
-use super::fuse::{Cand, Dense, DenseMeta, OwnedMeta, fuse};
+use super::fuse::{Cand, Dense, DenseMeta, OwnedMeta, fuse, seek_sorted_key};
 use super::lang::model_z_weights;
 use super::pool::query_vectors;
 use super::quant::{dot_kernel, dot_query_vnni_kernel, sum_i8_simd_prefix};
 use super::{
     ALPHA, MAX_MODELS, POOL, SHORTLIST, chunk_signature_matches, chunk_text, helper_hash, identity,
-    read_snapshot, record_signature, scan_limit, stored_helper,
+    read_snapshot, record_signature_matches, scan_limit, stored_helper,
 };
 use crate::records::{Include, RecallCandidate, RecallCandidates};
 use anyhow::{Context, Result, bail};
@@ -588,10 +588,8 @@ fn rank_resolved(
         } else {
             query_vectors(recipes, q)?
         };
-        let keep = |kind: &str, id: i64| match kind {
-            "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
-            _ => !structured && only.is_none_or(|o| o.contains(id)) && !private.contains(&id),
-        };
+        // Built only by the strategies that filter rows: a direct scan starts from the eligible keys.
+        let row_filter = || RowFilter::new(structured, eligible.as_ref(), only, &private);
         let z_weights = model_z_weights(recipes, q);
         let (dense, verified) = crate::metrics::timed!(
             "search.vectors",
@@ -645,26 +643,36 @@ fn rank_resolved(
                         &z_weights,
                     ),
                     DenseStrategy::ExactInt8Scan => {
+                        let filter = row_filter();
+                        let keep = |kind: u8, id: i64| filter.keep(kind, id);
                         dense_scores(c, recipes, &qvecs, &lex, true, keep, &z_weights)
                     }
-                    DenseStrategy::RabitqRerank => Ok((
-                        if let Some(indices) = warmed_rabitq.as_deref() {
-                            Dense::shortlist_weighted_filtered_rabitq(
-                                c, recipes, &qvecs, &lex, &z_weights, &keep, indices,
-                            )?
-                        } else {
+                    DenseStrategy::RabitqRerank => {
+                        let filter = row_filter();
+                        let keep = |kind: u8, id: i64| filter.keep(kind, id);
+                        Ok((
+                            if let Some(indices) = warmed_rabitq.as_deref() {
+                                Dense::shortlist_weighted_filtered_rabitq(
+                                    c, recipes, &qvecs, &lex, &z_weights, &keep, indices,
+                                )?
+                            } else {
+                                Dense::shortlist_weighted_filtered(
+                                    c, recipes, &qvecs, &lex, &z_weights, &keep, true,
+                                )?
+                            },
+                            None,
+                        ))
+                    }
+                    DenseStrategy::LexicalShortlist => {
+                        let filter = row_filter();
+                        let keep = |kind: u8, id: i64| filter.keep(kind, id);
+                        Ok((
                             Dense::shortlist_weighted_filtered(
-                                c, recipes, &qvecs, &lex, &z_weights, &keep, true,
-                            )?
-                        },
-                        None,
-                    )),
-                    DenseStrategy::LexicalShortlist => Ok((
-                        Dense::shortlist_weighted_filtered(
-                            c, recipes, &qvecs, &lex, &z_weights, &keep, false,
-                        )?,
-                        None,
-                    )),
+                                c, recipes, &qvecs, &lex, &z_weights, &keep, false,
+                            )?,
+                            None,
+                        ))
+                    }
                 }
             })()
         )?;
@@ -692,10 +700,8 @@ fn rank_resolved(
     let qvecs = query_vectors(recipes, q)?;
     // 3. Score every vector only when each model fits. Otherwise rescore lexical and RaBitQ candidates.
     let scan = scans_every_vector(c, recipes.iter().map(|r| r.1.as_str()))?;
-    let keep = |kind: &str, id: i64| match kind {
-        "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
-        _ => !structured && only.is_none_or(|o| o.contains(id)) && !private.contains(&id),
-    };
+    let filter = RowFilter::new(structured, eligible.as_ref(), only, &private);
+    let keep = |kind: u8, id: i64| filter.keep(kind, id);
     let z_weights = model_z_weights(recipes, q);
     let (dense, verified) = crate::metrics::timed!(
         "search.vectors",
@@ -723,6 +729,57 @@ fn rank_resolved(
         with_vectors,
         skipped: false,
     })
+}
+
+/// Which vector rows a query may rank, asked once per row: the id sets are copied into fast-hash ones for the scan.
+struct RowFilter<'a> {
+    /// Record filters are set, so only records qualify.
+    records_only: bool,
+    /// The records that qualify (None: every record).
+    records: Option<FxHashSet<i64>>,
+    /// The chunks the query ranks within (None: every chunk).
+    only: Option<OnlyChunks<'a>>,
+    private: FxHashSet<i64>,
+}
+
+enum OnlyChunks<'a> {
+    Ids(FxHashSet<i64>),
+    Packed(Include<'a>),
+}
+
+impl<'a> RowFilter<'a> {
+    fn new(
+        records_only: bool,
+        eligible: Option<&HashSet<i64>>,
+        only: Option<Include<'a>>,
+        private: &HashSet<i64>,
+    ) -> Self {
+        let fast = |ids: &HashSet<i64>| ids.iter().copied().collect::<FxHashSet<i64>>();
+        RowFilter {
+            records_only,
+            records: eligible.map(fast),
+            only: only.map(|only| match only {
+                Include::Hash(ids) => OnlyChunks::Ids(fast(ids)),
+                Include::Set(_) => OnlyChunks::Packed(only),
+            }),
+            private: fast(private),
+        }
+    }
+
+    /// `kind` as in the vector keys: 0 chunk, 1 record.
+    #[inline]
+    fn keep(&self, kind: u8, id: i64) -> bool {
+        if kind == 1 {
+            return self.records.as_ref().is_none_or(|ids| ids.contains(&id));
+        }
+        !self.records_only
+            && match &self.only {
+                None => true,
+                Some(OnlyChunks::Ids(ids)) => ids.contains(&id),
+                Some(OnlyChunks::Packed(set)) => set.contains(id),
+            }
+            && !self.private.contains(&id)
+    }
 }
 
 /// Bounded vector count across models and whether every model already has a warm RaBitQ index.
@@ -941,7 +998,8 @@ fn lexical_shortlist(
         )?
     };
     let record_lex = crate::records::lexical_hits(c, &crate::store::match_expr(q), POOL, f)?;
-    let mut lex: FxHashMap<(u8, i64), f64> = FxHashMap::default();
+    let mut lex: FxHashMap<(u8, i64), f64> =
+        FxHashMap::with_capacity_and_hasher(chunk_lex.len() + record_lex.len(), Default::default());
     for (id, s) in &chunk_lex {
         lex.insert((0, *id), *s);
     }
@@ -991,7 +1049,7 @@ fn dense_scores(
     qvecs: &[Arc<[f32]>],
     lex: &FxHashMap<(u8, i64), f64>,
     scan: bool,
-    keep: impl Fn(&str, i64) -> bool,
+    keep: impl Fn(u8, i64) -> bool,
     z_weights: &[f64],
 ) -> Result<(Dense, Option<Arc<Verified>>)> {
     if !scan {
@@ -1029,10 +1087,17 @@ fn dense_scores(
 /// entries dropped as stale or deleted are replaced by the next ones. Validating the whole shortlist cost one query and one hash each.
 fn candidate_keys(lex: &FxHashMap<(u8, i64), f64>, dense: &Dense) -> Vec<(u8, i64)> {
     let mut lex_order: Vec<((u8, i64), f64)> = lex.iter().map(|(k, v)| (*k, *v)).collect();
-    lex_order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut wanted: Vec<(u8, i64)> = lex_order.iter().take(2 * POOL).map(|(k, _)| *k).collect();
-    wanted.extend(dense.top(POOL));
-    wanted.sort();
+    // The keys are unique, so score then key is a total order and the selected set is the one a full sort would take.
+    if lex_order.len() > 2 * POOL {
+        lex_order
+            .select_nth_unstable_by(2 * POOL - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        lex_order.truncate(2 * POOL);
+    }
+    let best_dense = dense.top(POOL);
+    let mut wanted: Vec<(u8, i64)> = Vec::with_capacity(lex_order.len() + best_dense.len());
+    wanted.extend(lex_order.iter().map(|(k, _)| *k));
+    wanted.extend(best_dense);
+    wanted.sort_unstable();
     wanted.dedup();
     wanted
 }
@@ -1078,7 +1143,7 @@ fn validate_candidates<'d>(
     let mut stale = FxHashSet::default();
     let public = crate::store::public_chunk_sql();
     let chunk_sql = format!(
-        "SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND {public} AND s.status='indexed'"
+        "SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM (SELECT DISTINCT value FROM json_each(?1)) j CROSS JOIN chunks c ON c.id=j.value JOIN sources s ON s.id=c.source_id WHERE {public} AND s.status='indexed'"
     );
     let mut chunks = FxHashSet::with_capacity_and_hasher(chunk_ids.len(), Default::default());
     if !chunk_ids.is_empty() {
@@ -1109,7 +1174,7 @@ fn validate_candidates<'d>(
             if let Some(s) = sig(&(1, id)) {
                 let sha = r.get_ref(1)?.as_str()?;
                 let revision: i64 = r.get(2)?;
-                if s != record_signature(sha, revision) {
+                if !record_signature_matches(s, sha, revision) {
                     stale.insert((1, id));
                 }
             }
@@ -1131,7 +1196,7 @@ fn fusion_candidates(
     dense: &Dense,
     lex: &FxHashMap<(u8, i64), f64>,
 ) -> (Vec<Cand>, usize) {
-    let mut cands: Vec<Cand> = Vec::new();
+    let mut cands: Vec<Cand> = Vec::with_capacity(wanted.len());
     let mut with_vectors = 0usize;
     for (kind, id) in wanted {
         if (kind == 0 && !valid.chunks.contains(&id)) || (kind == 1 && !valid.records.contains(&id))
@@ -1233,39 +1298,6 @@ fn build_answer(
         }
     }
     Ok((results, records))
-}
-
-#[inline]
-fn seek_sorted_key(keys: &[(u8, i64)], cur: &mut usize, key: (u8, i64)) -> Option<usize> {
-    let tail = keys.get(*cur..)?;
-    const LINEAR_LIMIT: usize = 8;
-    let probe_end = tail.len().min(LINEAR_LIMIT);
-    for (offset, &k) in tail[..probe_end].iter().enumerate() {
-        match k.cmp(&key) {
-            std::cmp::Ordering::Less => continue,
-            std::cmp::Ordering::Equal => {
-                let idx = *cur + offset;
-                *cur = idx + 1;
-                return Some(idx);
-            }
-            std::cmp::Ordering::Greater => {
-                *cur += offset;
-                return None;
-            }
-        }
-    }
-    *cur += probe_end;
-    match keys[*cur..].binary_search(&key) {
-        Ok(offset) => {
-            let idx = *cur + offset;
-            *cur = idx + 1;
-            Some(idx)
-        }
-        Err(offset) => {
-            *cur += offset;
-            None
-        }
-    }
 }
 
 /// Mean dense cosine similarity between each chunk in `targets` and each chunk in `candidates`,
@@ -1510,11 +1542,61 @@ mod tests {
     use crate::semantic::resident_tests::{corpus, ids};
     use crate::semantic::{
         DIM, IDENTITY_READS, MIGRATION, chunk_vector_signature, identity, quantize_vector,
+        record_signature,
     };
     use rusqlite::{Connection, params};
     use serde_json::Value;
     use std::collections::HashSet;
     use std::path::PathBuf;
+
+    /// The keys a full sort of the shortlist would pick, with ties across the cut.
+    #[test]
+    fn candidate_keys_match_the_full_sort_reference() {
+        for n in [0i64, 1, 199, 200, 201, 1100] {
+            let lex: FxHashMap<(u8, i64), f64> = (0..n)
+                .map(|i| (((i % 2) as u8, i), (i * 7919 % 13) as f64))
+                .collect();
+            let dense_keys: Vec<(u8, i64)> = (0..300).map(|i| (0, i * 5)).collect();
+            let dense = Dense {
+                z: (0..300).map(|i| (i * 31 % 17) as f32).collect(),
+                cos: vec![0.0; 300],
+                meta: DenseMeta::Owned(Box::new(OwnedMeta {
+                    sigs: vec!["".into(); 300],
+                    keys: dense_keys,
+                })),
+            };
+            let mut order: Vec<_> = lex.iter().map(|(k, v)| (*k, *v)).collect();
+            order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let mut want: Vec<_> = order.iter().take(2 * POOL).map(|(k, _)| *k).collect();
+            want.extend(dense.top(POOL));
+            want.sort();
+            want.dedup();
+            assert_eq!(candidate_keys(&lex, &dense), want, "{n} lexical hits");
+        }
+    }
+
+    #[test]
+    fn row_filter_keeps_what_the_id_sets_allow() {
+        let some = HashSet::from([1, 2, 3]);
+        let private = HashSet::from([2]);
+        let packed = Arc::new(crate::IdSet::new(&some));
+        for only in [
+            None,
+            Some(Include::Hash(&some)),
+            Some(Include::Set(&packed)),
+        ] {
+            for (structured, eligible) in [(false, None), (true, Some(&some)), (true, None)] {
+                let filter = RowFilter::new(structured, eligible, only, &private);
+                for id in 0..6 {
+                    let chunk = !structured
+                        && only.is_none_or(|o| o.contains(id))
+                        && !private.contains(&id);
+                    assert_eq!(filter.keep(0, id), chunk);
+                    assert_eq!(filter.keep(1, id), eligible.is_none_or(|e| e.contains(&id)));
+                }
+            }
+        }
+    }
 
     /// #152: requests on two models at once (one lock per model) give exactly the vectors sequential calls give.
     #[test]
@@ -2804,8 +2886,8 @@ mod tests {
                     .unwrap_or_default();
                 elig_keys.sort_unstable();
                 elig_keys.dedup();
-                let keep = |kind: &str, id: i64| {
-                    kind == "chunk" && elig_set.as_ref().is_none_or(|s| s.contains(&id))
+                let keep = |kind: u8, id: i64| {
+                    kind == 0 && elig_set.as_ref().is_none_or(|s| s.contains(&id))
                 };
 
                 let decision = select_dense_strategy(

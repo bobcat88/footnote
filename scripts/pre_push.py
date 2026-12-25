@@ -7,6 +7,11 @@ Exit 1: refuse, with the reason on stderr. `git push --no-verify` stays the expl
 import os
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common  # noqa: E402
+from _common import is_docs_only  # noqa: E402
 
 ZERO = "0" * 40
 RUN_GATE = 10
@@ -14,19 +19,12 @@ STAMP = "footnote-gate-passed"
 
 
 def git(*args):
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, encoding="utf-8", check=True
-    ).stdout.strip()
+    return _common.git(*args, check=True, errors="strict").stdout.strip()
 
 
 def check_commits(commit_sha: str) -> int:
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-commits.py")
     return subprocess.run([sys.executable, script, "origin/main", commit_sha]).returncode
-
-
-def is_docs_only(paths):
-    """Top-level Markdown and docs/ are never compiled. rules/ and skills/ Markdown is (include_str!)."""
-    return bool(paths) and all(p.startswith("docs/") or ("/" not in p and p.endswith(".md")) for p in paths)
 
 
 def passed_trees():

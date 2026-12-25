@@ -81,6 +81,24 @@ pub const MEMORY_SCOPE_NORM_INDEX: &str = concat!(
     normalized_scope_sql!("scope"),
     ",kind)"
 );
+macro_rules! pack_order_kinds_sql {
+    ($column:literal) => {
+        concat!($column, " IN ('preference','session')")
+    };
+}
+/// The condition a query repeats beside `m.kind='...'` to read `memory_scope_norm_kind_obs`: SQLite uses a partial index
+/// only when the query states its condition. Without it, a query keeps the plan it had before that index.
+pub const PACK_ORDER_KINDS: &str = pack_order_kinds_sql!("m.kind");
+/// Startup-pack order for one scope and kind, newest first (#975). Partial on the kinds the pack reads one at a time:
+/// a list of kinds (facts and fixes) needs a sort anyway, so those rows pay no extra write.
+const MEMORY_SCOPE_NORM_KIND_OBS_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS memory_scope_norm_kind_obs ON memories(",
+    normalized_scope_sql!("scope"),
+    ",kind,observed_at DESC,source_id DESC) WHERE ",
+    pack_order_kinds_sql!("kind")
+);
+/// Lets the expiry check read session memories only (#975).
+const MEMORY_SESSIONS_BY_OBS_INDEX: &str = "CREATE INDEX IF NOT EXISTS memory_sessions_by_obs ON memories(source_id,observed_at) WHERE kind='session'";
 pub const PUBLIC_MEMORY: &str = concat!(memory_scope_sql!(), "<>'personal'");
 
 mod chunks;
@@ -206,21 +224,23 @@ const SOURCE_STATUS_INDEX: &str = "CREATE INDEX IF NOT EXISTS source_status ON s
 const CHUNK_SOURCE_LINE_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS chunk_source_line ON chunks(source_id,line,page,heading)";
 
-/// Build `memory_scope_norm`, `source_status`, `memory_session`, `chunk_source_line` and the `records` filter indexes
-/// once on files that predate them, and drop the raw `memory_scope` index no query uses (#965). The lookup keeps later opens from taking a write lock.
+/// Build the `memories` indexes, `source_status`, `chunk_source_line` and the `records` filter indexes once on files that predate them, and drop the raw `memory_scope` index no query uses (#965). The lookup keeps later opens from taking a write lock.
 fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
     let (mut scope_present, mut status_present, mut session_present) = (false, false, false);
     let mut raw_scope_present = false;
+    let (mut pack_order_present, mut sessions_by_obs_present) = (false, false);
     let (mut chunk_line_present, mut record_status_present, mut record_tech_present) =
         (false, false, false);
     {
         let mut stmt = c.prepare_cached(
-            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('memory_scope','memory_scope_norm','source_status','memory_session','chunk_source_line','records_status','records_tech_proj')",
+            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('memory_scope','memory_scope_norm','memory_scope_norm_kind_obs','memory_sessions_by_obs','source_status','memory_session','chunk_source_line','records_status','records_tech_proj')",
         )?;
         for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
             match name?.as_str() {
                 "memory_scope" => raw_scope_present = true,
                 "memory_scope_norm" => scope_present = true,
+                "memory_scope_norm_kind_obs" => pack_order_present = true,
+                "memory_sessions_by_obs" => sessions_by_obs_present = true,
                 "source_status" => status_present = true,
                 "memory_session" => session_present = true,
                 "chunk_source_line" => chunk_line_present = true,
@@ -232,6 +252,12 @@ fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
     }
     if !scope_present {
         c.execute_batch(MEMORY_SCOPE_NORM_INDEX)?;
+    }
+    if !pack_order_present {
+        c.execute_batch(MEMORY_SCOPE_NORM_KIND_OBS_INDEX)?;
+    }
+    if !sessions_by_obs_present {
+        c.execute_batch(MEMORY_SESSIONS_BY_OBS_INDEX)?;
     }
     if raw_scope_present {
         // Only saves write cost, so a busy database keeps the index until a later open.

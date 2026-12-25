@@ -518,18 +518,49 @@ pub fn normalize_command_tool(cmd: &str) -> Option<String> {
     normalize_command_tool_inner(cmd, 0)
 }
 
+const EXIT_CODE_MARKERS: [&str; 13] = [
+    "exit code ",
+    "exit code:",
+    "exit_code=",
+    "exit_code:",
+    "exit status ",
+    "exit status:",
+    "exited with code ",
+    "exited with status ",
+    "exited with ",
+    "returncode ",
+    "returncode=",
+    "return code ",
+    "return code:",
+];
+
+#[expect(
+    clippy::expect_used,
+    reason = "static exit code marker list is infallible"
+)]
+fn exit_code_automaton() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .match_kind(aho_corasick::MatchKind::Standard)
+            .build(EXIT_CODE_MARKERS)
+            .expect("static exit code markers build")
+    })
+}
+
 fn parse_nonzero_exit_num(after: &str) -> Option<i64> {
     let trimmed =
         after.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '('));
-    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.len() > 5 {
+    let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || digits_len > 5 {
         return None;
     }
-    let next_char = trimmed[digits.len()..].chars().next();
+    let next_char = trimmed[digits_len..].chars().next();
     if next_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    let code: i64 = digits.parse().ok()?;
+    let code: i64 = trimmed[..digits_len].parse().ok()?;
     (1..=65_535).contains(&code).then_some(code)
 }
 
@@ -537,35 +568,26 @@ fn parse_nonzero_exit_num(after: &str) -> Option<i64> {
 /// `exited with status 128`, `returncode 2`).
 #[must_use]
 pub fn extract_exit_code_from_text(text: &str) -> Option<i64> {
-    let low = text.to_ascii_lowercase();
-    for marker in [
-        "exit code ",
-        "exit code:",
-        "exit_code=",
-        "exit_code:",
-        "exit status ",
-        "exit status:",
-        "exited with code ",
-        "exited with status ",
-        "exited with ",
-        "returncode ",
-        "returncode=",
-        "return code ",
-        "return code:",
-    ] {
-        if let Some(pos) = low.find(marker)
-            && let Some(code) = parse_nonzero_exit_num(&text[pos + marker.len()..])
+    let mut slots = [None; EXIT_CODE_MARKERS.len()];
+    for m in exit_code_automaton().find_overlapping_iter(text) {
+        let idx = m.pattern().as_usize();
+        if slots[idx].is_none()
+            && let Some(code) = parse_nonzero_exit_num(&text[m.end()..])
         {
-            return Some(code);
+            if idx == 0 {
+                return Some(code);
+            }
+            slots[idx] = Some(code);
         }
     }
-    None
+    slots.into_iter().flatten().next()
 }
 
-pub(super) fn extract_text_command_exit_signatures(text: &str, out: &mut Vec<String>) {
-    let Some(code) = extract_exit_code_from_text(text) else {
-        return;
-    };
+pub(super) fn extract_text_command_exit_signatures(
+    text: &str,
+    out: &mut Vec<String>,
+) -> Option<i64> {
+    let code = extract_exit_code_from_text(text)?;
     // Stream the words through a three-word window of reusable buffers instead of collecting a
     // `Vec<String>` for the whole log.
     let mut words = text
@@ -605,4 +627,5 @@ pub(super) fn extract_text_command_exit_signatures(text: &str, out: &mut Vec<Str
             None => have[2] = false,
         }
     }
+    Some(code)
 }

@@ -247,25 +247,9 @@ fn extract_conditions_with_sha(
     out
 }
 
-/// Returns whether condition `c` appears inside `&source_text[..keep_byte_end]` plus optional trailing `'…'`.
-/// Matches `baseline_truncate(source_text, k).contains(c.text.as_str())` without allocating a truncated `String`.
-fn condition_in_prefix(
-    source_text: &str,
-    keep_byte_end: usize,
-    has_ellipsis: bool,
-    c: &CriticalCondition,
-) -> bool {
-    if c.span.byte_end <= keep_byte_end {
-        return true;
-    }
-    let prefix_slice = &source_text[..keep_byte_end];
-    if prefix_slice.contains(c.text.as_str()) {
-        return true;
-    }
-    has_ellipsis
-        && c.text
-            .strip_suffix('…')
-            .is_some_and(|stem| prefix_slice.ends_with(stem))
+/// Returns whether condition `c`'s full source byte span lies inside `&source_text[..keep_byte_end]`.
+fn condition_in_prefix(keep_byte_end: usize, c: &CriticalCondition) -> bool {
+    c.span.byte_end <= keep_byte_end
 }
 
 /// Render `source_text` within `max_chars`, preserving extracted critical conditions
@@ -319,7 +303,7 @@ pub fn render_with_provenance(
     let baseline_keep_end = keep_end_for(max_chars);
     let baseline_dropped_conditions = all_conditions
         .iter()
-        .filter(|c| !condition_in_prefix(source_text, baseline_keep_end, true, c))
+        .filter(|c| !condition_in_prefix(baseline_keep_end, c))
         .count();
 
     let sha8 = &source_sha256[..source_sha256.len().min(8)];
@@ -333,11 +317,10 @@ pub fn render_with_provenance(
 
     for _ in 0..4 {
         let keep_end = keep_end_for(prefix_chars);
-        let has_ellipsis = prefix_chars > 0;
         let mut at_risk: Vec<usize> = all_conditions
             .iter()
             .enumerate()
-            .filter(|(_, c)| !condition_in_prefix(source_text, keep_end, has_ellipsis, c))
+            .filter(|(_, c)| !condition_in_prefix(keep_end, c))
             .map(|(idx, _)| idx)
             .collect();
 
@@ -390,10 +373,14 @@ pub fn render_with_provenance(
         capped = true;
     }
 
+    let prefix_byte_len = keep_end;
     let preserved_conditions: Vec<CriticalCondition> = all_conditions
         .iter()
-        .filter(|c| (!capped && c.span.byte_end <= keep_end) || rendered.contains(c.text.as_str()))
-        .cloned()
+        .enumerate()
+        .filter(|(idx, c)| {
+            !capped && (c.span.byte_end <= prefix_byte_len || chosen_indices.contains(idx))
+        })
+        .map(|(_, c)| c.clone())
         .collect();
     let omitted_conditions = all_conditions
         .len()
@@ -1664,4 +1651,102 @@ fn resolve_candidates(
 
     accepted.sort_by_key(|&(kind, s, e)| (s, e, kind));
     accepted
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn condition_in_prefix_uses_byte_span_not_substring() {
+        let source = "Ref #123 nevertheless keeps latency >= 50 ms; repeat #12 never >= 5.";
+        let conds = extract_conditions(1, source);
+        let tail_id = conds
+            .iter()
+            .find(|c| c.kind == ConditionKind::Identifier && c.text == "#12")
+            .expect("tail #12 extracted");
+        let tail_neg = conds
+            .iter()
+            .find(|c| c.kind == ConditionKind::Negation && c.text == "never")
+            .expect("tail never extracted");
+        let tail_thr = conds
+            .iter()
+            .find(|c| c.kind == ConditionKind::ThresholdOrNumber && c.text == ">= 5")
+            .expect("tail >= 5 extracted");
+
+        // Prefix ends right after ">= 50 ms" — contains "#12", "never", and ">= 5" as substrings,
+        // yet none of the tail conditions' byte spans lie within the prefix.
+        let prefix_len = "Ref #123 nevertheless keeps latency >= 50 ms".len();
+        assert!(!condition_in_prefix(prefix_len, tail_id));
+        assert!(!condition_in_prefix(prefix_len, tail_neg));
+        assert!(!condition_in_prefix(prefix_len, tail_thr));
+
+        // Exact boundary: byte_end == prefix_len counts as visible; byte_end - 1 does not.
+        assert!(condition_in_prefix(tail_id.span.byte_end, tail_id));
+        assert!(!condition_in_prefix(tail_id.span.byte_end - 1, tail_id));
+    }
+
+    #[test]
+    fn render_counts_clipped_substring_collisions_as_dropped_or_omitted() {
+        // Long enough prefix containing "#123", "nevertheless", and ">= 50" while clipping the
+        // tail conditions "#12", "never", and ">= 5" when rendered at a tight cap.
+        let source = "See #123 nevertheless keep p99 >= 50 ms while staging stays calm and healthy before rollout; also check #12 never >= 5.";
+        let max_chars = 65;
+        let rendered = render_with_provenance(869, source, max_chars);
+        assert!(rendered.truncated);
+        assert!(rendered.rendered.chars().count() <= max_chars);
+
+        // Baseline keeps only the prefix containing "#123", "nevertheless", ">= 50",
+        // so all 3 clipped tail conditions must be counted as dropped by the baseline.
+        let baseline_prefix_len = source
+            .char_indices()
+            .nth(max_chars - 1)
+            .map_or(source.len(), |(idx, _)| idx);
+        let all = extract_conditions(869, source);
+        let expected_baseline_dropped = all
+            .iter()
+            .filter(|c| c.span.byte_end > baseline_prefix_len)
+            .count();
+        assert!(expected_baseline_dropped >= 3, "got {all:?}");
+        assert_eq!(
+            rendered.baseline_dropped_conditions,
+            expected_baseline_dropped
+        );
+
+        // Tight cap where the footer cannot hold all 3 tail conditions: omitted_conditions must
+        // reflect actual missing spans rather than substring hits on "#123"/"nevertheless"/">= 50".
+        let tail_start = source.find("#12 never").expect("tail marker present");
+        let missing_in_footer = all
+            .iter()
+            .filter(|c| {
+                c.span.byte_start >= tail_start
+                    && !rendered
+                        .rendered
+                        .contains(&format!("@{}..{}:", c.span.byte_start, c.span.byte_end))
+            })
+            .count();
+        assert!(
+            missing_in_footer >= 1,
+            "expected at least one clipped tail condition omitted from footer: {}",
+            rendered.rendered
+        );
+        assert_eq!(
+            rendered.preserved_conditions.len() + rendered.omitted_conditions,
+            all.len()
+        );
+        for c in all.iter().filter(|c| c.span.byte_start >= tail_start) {
+            let in_footer = rendered
+                .rendered
+                .contains(&format!("@{}..{}:", c.span.byte_start, c.span.byte_end));
+            let in_preserved = rendered
+                .preserved_conditions
+                .iter()
+                .any(|p| p.span == c.span);
+            assert_eq!(
+                in_preserved, in_footer,
+                "condition {:?} preserved={in_preserved} != in_footer={in_footer} (rendered={:?})",
+                c, rendered.rendered
+            );
+        }
+    }
 }

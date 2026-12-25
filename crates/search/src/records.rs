@@ -327,11 +327,9 @@ pub fn get(c: &Connection, id: i64, full: bool, allow: Option<&[PathBuf]>) -> Re
     )
 }
 
-/// Batch summary hydration (`full=false, allow=None`) for search results, avoiding N+1 queries.
-pub(crate) fn get_batch(
-    c: &Connection,
-    ids: &[i64],
-) -> Result<std::collections::HashMap<i64, Value>> {
+/// Batch summary hydration (`full=false, allow=None`) for search results and listings, avoiding N+1 queries.
+/// Ids without a record are absent from the map.
+pub fn get_batch(c: &Connection, ids: &[i64]) -> Result<std::collections::HashMap<i64, Value>> {
     if ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }

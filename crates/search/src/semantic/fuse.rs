@@ -1013,9 +1013,25 @@ pub(super) fn prepare_shortlist(c: &Connection) -> Result<rusqlite::CachedStatem
 /// Keys are sorted, so a lookup is a binary search and a query never builds a hash map over the corpus.
 pub(super) enum DenseMeta {
     Matrix(Arc<Matrix>),
+    /// Some rows of the first model's matrix, which holds their signatures.
+    Rows(Box<RowsMeta>),
+    Fetched(Box<FetchedMeta>),
     Owned(Box<OwnedMeta>),
 }
-/// The shortlist's keys (sorted) and the signature each matched row had in the first model (empty when unmatched).
+/// Selected keys (sorted) and the row each one has in `matrix`.
+pub(super) struct RowsMeta {
+    matrix: Arc<Matrix>,
+    keys: Vec<(u8, i64)>,
+    rows: Vec<usize>,
+}
+/// Keys (sorted) and the signature each one had in the first model, as a byte range of `text` (empty when unmatched).
+/// One buffer instead of one allocation per fetched row; SQLite returns the rows in any order, hence ranges.
+pub(super) struct FetchedMeta {
+    keys: Vec<(u8, i64)>,
+    text: String,
+    spans: Vec<(usize, usize)>,
+}
+/// Keys (sorted) with one owned signature each.
 pub(super) struct OwnedMeta {
     pub(super) keys: Vec<(u8, i64)>,
     pub(super) sigs: Vec<Box<str>>,
@@ -1024,13 +1040,60 @@ impl DenseMeta {
     pub(super) fn keys(&self) -> &[(u8, i64)] {
         match self {
             DenseMeta::Matrix(m) => &m.keys,
+            DenseMeta::Rows(r) => &r.keys,
+            DenseMeta::Fetched(f) => &f.keys,
             DenseMeta::Owned(o) => &o.keys,
         }
     }
     pub(super) fn sig(&self, i: usize) -> &str {
         match self {
             DenseMeta::Matrix(m) => &m.sigs[i],
+            DenseMeta::Rows(r) => &r.matrix.sigs[r.rows[i]],
+            DenseMeta::Fetched(f) => &f.text[f.spans[i].0..f.spans[i].1],
             DenseMeta::Owned(o) => &o.sigs[i],
+        }
+    }
+}
+
+fn equal_weights(models: usize) -> Vec<f64> {
+    vec![1.0 / models.max(1) as f64; models]
+}
+
+/// Find `key` in the strictly ascending `keys` from `cur` on, for keys looked up in ascending order: a few linear steps
+/// (dense selections), then a binary search of the rest (gaps). `cur` ends just past the match, or where `key` would be.
+#[inline]
+pub(super) fn seek_sorted_key(
+    keys: &[(u8, i64)],
+    cur: &mut usize,
+    key: (u8, i64),
+) -> Option<usize> {
+    let tail = keys.get(*cur..)?;
+    const LINEAR_LIMIT: usize = 8;
+    let probe_end = tail.len().min(LINEAR_LIMIT);
+    for (offset, &k) in tail[..probe_end].iter().enumerate() {
+        match k.cmp(&key) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Equal => {
+                let idx = *cur + offset;
+                *cur = idx + 1;
+                return Some(idx);
+            }
+            std::cmp::Ordering::Greater => {
+                *cur += offset;
+                return None;
+            }
+        }
+    }
+    *cur += probe_end;
+    match keys[*cur..].binary_search(&key) {
+        Ok(offset) => {
+            let idx = *cur + offset;
+            *cur = idx + 1;
+            Some(idx)
+        }
+        Err(offset) => {
+            *cur += offset;
+            None
         }
     }
 }
@@ -1044,56 +1107,99 @@ pub(super) struct Dense {
 impl Dense {
     #[allow(dead_code)]
     pub(super) fn blend(meta: DenseMeta, cos: Vec<Vec<f32>>) -> Dense {
-        let equal = vec![1.0 / cos.len().max(1) as f64; cos.len()];
+        let equal = equal_weights(cos.len());
         Self::blend_weighted(meta, cos, &equal)
     }
 
     /// Blend per-model cosines using `z_weights` for standardized ranking while keeping `Dense::cos`
     /// as the unweighted cross-model mean so configured cosine floors stay calibrated (#398).
     pub(super) fn blend_weighted(meta: DenseMeta, cos: Vec<Vec<f32>>, z_weights: &[f64]) -> Dense {
+        Self::blend_masked(meta, cos, z_weights, |_| true)
+    }
+
+    /// [`Self::blend_weighted`] over the rows `ok` keeps. The others get no score and count in no model's mean or
+    /// deviation, whatever cosine a model scored before a later one ruled the row out.
+    fn blend_rows(meta: DenseMeta, cos: Vec<Vec<f32>>, z_weights: &[f64], ok: &[bool]) -> Dense {
+        Self::blend_masked(meta, cos, z_weights, |i| ok[i])
+    }
+
+    /// Row by row, so the `f64` sums need no per-row scratch: `z` is the only new buffer and the mean cosines overwrite
+    /// the first model's. Per row the terms are added in model order, which keeps the result bit-exact.
+    fn blend_masked(
+        meta: DenseMeta,
+        mut cos: Vec<Vec<f32>>,
+        z_weights: &[f64],
+        ok: impl Fn(usize) -> bool,
+    ) -> Dense {
+        struct ModelStats {
+            mean: f64,
+            sd: f64,
+            weight: f64,
+        }
         let len = meta.keys().len();
-        let mut z = vec![0.0f64; len];
-        let mut mean_cos = vec![0.0f64; len];
         let inv_models = 1.0 / cos.len().max(1) as f64;
-        for (mi, per_model) in cos.iter().enumerate() {
-            let w = z_weights.get(mi).copied().unwrap_or(inv_models);
-            if w == 0.0 {
-                for ((zi, ci), &c) in z.iter_mut().zip(&mut mean_cos).zip(per_model) {
-                    if c.is_nan() {
-                        *zi = f64::NAN;
-                    }
-                    *ci += c as f64 * inv_models; // NaN stays NaN
+        let stats: Vec<ModelStats> = cos
+            .iter()
+            .enumerate()
+            .map(|(mi, per_model)| {
+                debug_assert_eq!(per_model.len(), len);
+                let weight = z_weights.get(mi).copied().unwrap_or(inv_models);
+                if weight == 0.0 {
+                    let (mean, sd) = (0.0, 1.0);
+                    return ModelStats { mean, sd, weight };
                 }
+                let (mut count, mut sum) = (0usize, 0.0f64);
+                for (i, &c) in per_model.iter().enumerate() {
+                    if !c.is_nan() && ok(i) {
+                        count += 1;
+                        sum += c as f64;
+                    }
+                }
+                let n = count.max(1) as f64;
+                let mean = sum / n;
+                let mut var_sum = 0.0f64;
+                for (i, &c) in per_model.iter().enumerate() {
+                    if !c.is_nan() && ok(i) {
+                        let d = c as f64 - mean;
+                        var_sum += d * d;
+                    }
+                }
+                let var = var_sum / n;
+                let sd = if var > 0.0 { var.sqrt() } else { 1.0 };
+                ModelStats { mean, sd, weight }
+            })
+            .collect();
+        let Some((first, rest)) = cos.split_first_mut() else {
+            return Dense {
+                meta,
+                z: vec![0.0; len],
+                cos: vec![0.0; len],
+            };
+        };
+        let mut z = Vec::with_capacity(len);
+        for (i, first_cos) in first.iter_mut().enumerate() {
+            if !ok(i) {
+                z.push(f32::NAN);
+                *first_cos = f32::NAN;
                 continue;
             }
-            // Two-pass mean/variance avoids allocating an up-to-SCAN_LIMIT Vec<f64> per model per query (#355).
-            let (mut count, mut sum) = (0usize, 0.0f64);
-            for &c in per_model {
-                if !c.is_nan() {
-                    count += 1;
-                    sum += c as f64;
+            let (mut zi, mut ci) = (0.0f64, 0.0f64);
+            let row = std::iter::once(*first_cos).chain(rest.iter().map(|m| m[i]));
+            for (c, s) in row.zip(&stats) {
+                if s.weight != 0.0 {
+                    zi += (c as f64 - s.mean) / s.sd * s.weight; // NaN stays NaN
+                } else if c.is_nan() {
+                    zi = f64::NAN;
                 }
+                ci += c as f64 * inv_models; // NaN stays NaN
             }
-            let n = count.max(1) as f64;
-            let mean = sum / n;
-            let mut var_sum = 0.0f64;
-            for &c in per_model {
-                if !c.is_nan() {
-                    let d = c as f64 - mean;
-                    var_sum += d * d;
-                }
-            }
-            let var = var_sum / n;
-            let sd = if var > 0.0 { var.sqrt() } else { 1.0 };
-            for ((zi, ci), &c) in z.iter_mut().zip(&mut mean_cos).zip(per_model) {
-                *zi += (c as f64 - mean) / sd * w; // NaN stays NaN
-                *ci += c as f64 * inv_models; // NaN stays NaN
-            }
+            z.push(zi as f32);
+            *first_cos = ci as f32;
         }
         Dense {
             meta,
-            z: z.into_iter().map(|v| v as f32).collect(),
-            cos: mean_cos.into_iter().map(|v| v as f32).collect(),
+            z,
+            cos: cos.swap_remove(0),
         }
     }
     /// Exact: score every stored vector of every model (eligible entries only).
@@ -1104,7 +1210,7 @@ impl Dense {
         mats: &[Arc<Matrix>],
         qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
-        keep: impl Fn(&str, i64) -> bool,
+        keep: impl Fn(u8, i64) -> bool,
     ) -> Dense {
         Self::scan_with_dot(mats, qvecs, verified, keep, dot_kernel())
     }
@@ -1113,7 +1219,7 @@ impl Dense {
         mats: &[Arc<Matrix>],
         qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
-        keep: impl Fn(&str, i64) -> bool,
+        keep: impl Fn(u8, i64) -> bool,
         z_weights: &[f64],
     ) -> Dense {
         Self::scan_with_options_weighted(
@@ -1133,7 +1239,7 @@ impl Dense {
         mats: &[Arc<Matrix>],
         qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
-        keep: impl Fn(&str, i64) -> bool,
+        keep: impl Fn(u8, i64) -> bool,
         dot: fn(&[i8], &[i8]) -> i32,
     ) -> Dense {
         Self::scan_with_options(
@@ -1153,7 +1259,7 @@ impl Dense {
         mats: &[Arc<Matrix>],
         qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
-        keep: impl Fn(&str, i64) -> bool,
+        keep: impl Fn(u8, i64) -> bool,
         dot: fn(&[i8], &[i8]) -> i32,
         parallel_threshold: usize,
         max_threads: usize,
@@ -1175,7 +1281,7 @@ impl Dense {
         mats: &[Arc<Matrix>],
         qvecs: &[impl AsRef<[f32]>],
         verified: Option<&Verified>,
-        keep: impl Fn(&str, i64) -> bool,
+        keep: impl Fn(u8, i64) -> bool,
         dot: fn(&[i8], &[i8]) -> i32,
         parallel_threshold: usize,
         max_threads: usize,
@@ -1188,10 +1294,7 @@ impl Dense {
             .keys
             .iter()
             .enumerate()
-            .map(|(i, (kind, id))| {
-                verified.is_none_or(|v| v.current[i])
-                    && keep(if *kind == 1 { "record" } else { "chunk" }, *id)
-            })
+            .map(|(i, (kind, id))| verified.is_none_or(|v| v.current[i]) && keep(*kind, *id))
             .collect();
         let threads = if n >= parallel_threshold && max_threads > 1 {
             std::thread::available_parallelism()
@@ -1213,14 +1316,14 @@ impl Dense {
         } else {
             None
         };
-        let base_keys_sorted = mats.len() > 1 && m0.keys.windows(2).all(|w| w[0] < w[1]);
+        let base_keys_sorted = mats.len() > 1 && m0.keys_sorted();
         for (mi, (m, qv)) in mats.iter().zip(qvecs).enumerate() {
             let (qi, q_scale) = quantize_query(qv.as_ref());
             let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
             let mut v = vec![f32::NAN; n];
             // Sorted unique keys fast-path: O(1) cursor on aligned/shifted layouts, galloping fallback for gaps,
             // and binary_search fallback if an out-of-order synthetic matrix is passed in tests (#206).
-            let cursor_mode = mi > 0 && base_keys_sorted && m.keys.windows(2).all(|w| w[0] < w[1]);
+            let cursor_mode = mi > 0 && base_keys_sorted && m.keys_sorted();
             let score_range = |start: usize, v_chunk: &mut [f32], valid_chunk: &mut [bool]| {
                 if mi == 0
                     && m.dim == qi.len()
@@ -1312,19 +1415,13 @@ impl Dense {
             }
             cos.push(v);
         }
-        for v in &mut cos {
-            for (c, ok) in v.iter_mut().zip(&valid) {
-                if !ok {
-                    *c = f32::NAN;
-                }
-            }
-        }
+        let meta = DenseMeta::Matrix(Arc::clone(m0));
         match z_weights {
-            Some(w) => Dense::blend_weighted(DenseMeta::Matrix(Arc::clone(m0)), cos, w),
-            None => Dense::blend(DenseMeta::Matrix(Arc::clone(m0)), cos),
+            Some(w) => Dense::blend_rows(meta, cos, w, &valid),
+            None => Dense::blend_rows(meta, cos, &equal_weights(mats.len()), &valid),
         }
     }
-    /// Large corpora: only the lexical shortlist is scored, from vectors fetched in batched `IN (...)` queries (#207).
+    /// Large corpora: only the lexical shortlist is scored, from vectors fetched with one query per model and kind (#207).
     #[cfg(test)]
     pub(super) fn shortlist(
         c: &Connection,
@@ -1332,7 +1429,7 @@ impl Dense {
         qvecs: &[impl AsRef<[f32]>],
         lex: &FxHashMap<(u8, i64), f64>,
     ) -> Result<Dense> {
-        let equal = vec![1.0 / recipes.len().max(1) as f64; recipes.len()];
+        let equal = equal_weights(recipes.len());
         Self::shortlist_weighted(c, recipes, qvecs, lex, &equal)
     }
 
@@ -1359,16 +1456,23 @@ impl Dense {
         z_weights: &[f64],
     ) -> Dense {
         let m0 = &mats[0];
+        let ascending = keys.windows(2).all(|w| w[0] < w[1]);
+        let find = |m: &Matrix, cursor: &mut usize, key: (u8, i64)| {
+            if ascending && m.keys_sorted() {
+                seek_sorted_key(&m.keys, cursor, key)
+            } else {
+                m.keys.binary_search(&key).ok()
+            }
+        };
         let mut out_keys: Vec<(u8, i64)> = Vec::with_capacity(keys.len());
-        let mut sigs: Vec<Box<str>> = Vec::with_capacity(keys.len());
-        let mut m0_idx: Vec<usize> = Vec::with_capacity(keys.len());
+        let mut rows: Vec<usize> = Vec::with_capacity(keys.len());
+        let mut cursor = 0usize;
         for &key in keys {
-            if let Ok(i) = m0.keys.binary_search(&key)
+            if let Some(i) = find(m0, &mut cursor, key)
                 && verified.is_none_or(|v| v.current[i])
             {
                 out_keys.push(key);
-                sigs.push(m0.sigs[i].into());
-                m0_idx.push(i);
+                rows.push(i);
             }
         }
         let n = out_keys.len();
@@ -1380,48 +1484,39 @@ impl Dense {
             let (qi, q_scale) = quantize_query(qv.as_ref());
             let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
             let mut v = vec![f32::NAN; n];
-            for (pos, (&key, &i0)) in out_keys.iter().zip(&m0_idx).enumerate() {
+            let mut cursor = 0usize;
+            for (pos, (&key, &i0)) in out_keys.iter().zip(&rows).enumerate() {
                 if !ok[pos] {
                     continue;
                 }
                 let j = if mi == 0 {
                     Some(i0)
                 } else {
-                    m.keys.binary_search(&key).ok()
+                    find(m, &mut cursor, key).filter(|&j| m.sigs[j] == m0.sigs[i0])
                 };
-                match j {
-                    Some(j) if m.sigs[j] == *sigs[pos] => {
-                        let row = &m.q[j * m.dim..(j + 1) * m.dim];
-                        let d = match vnni_query_dot {
-                            Some(vnni) => vnni(row, &qi, sum_qi_simd),
-                            None => dot(row, &qi),
-                        };
-                        v[pos] = (d as f32) * (m.scale[j] * q_scale);
-                    }
-                    _ => ok[pos] = false,
-                }
+                let Some(j) = j else {
+                    ok[pos] = false;
+                    continue;
+                };
+                let row = &m.q[j * m.dim..(j + 1) * m.dim];
+                let d = match vnni_query_dot {
+                    Some(vnni) => vnni(row, &qi, sum_qi_simd),
+                    None => dot(row, &qi),
+                };
+                v[pos] = (d as f32) * (m.scale[j] * q_scale);
             }
             cos.push(v);
         }
-        for v in &mut cos {
-            for (c, good) in v.iter_mut().zip(&ok) {
-                if !good {
-                    *c = f32::NAN;
-                }
-            }
-        }
-        Dense::blend_weighted(
-            DenseMeta::Owned(Box::new(OwnedMeta {
-                keys: out_keys,
-                sigs,
-            })),
-            cos,
-            z_weights,
-        )
+        let meta = DenseMeta::Rows(Box::new(RowsMeta {
+            matrix: Arc::clone(m0),
+            keys: out_keys,
+            rows,
+        }));
+        Dense::blend_rows(meta, cos, z_weights, &ok)
     }
 
     /// Exact selective fetch: fetch and score ONLY the pre-filtered, sorted, deduplicated `keys` from SQLite
-    /// in batched `IN (...)` queries without loading the full matrix or RaBitQ index.
+    /// with one query per model and kind, without loading the full matrix or RaBitQ index.
     pub(super) fn direct_fetch_weighted(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
@@ -1438,7 +1533,7 @@ impl Dense {
         qvecs: &[impl AsRef<[f32]>],
         lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
-        keep: &impl Fn(&str, i64) -> bool,
+        keep: &impl Fn(u8, i64) -> bool,
         include_rabitq: bool,
     ) -> Result<Dense> {
         let indices = if include_rabitq {
@@ -1458,14 +1553,21 @@ impl Dense {
         qvecs: &[impl AsRef<[f32]>],
         lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
-        keep: &impl Fn(&str, i64) -> bool,
+        keep: &impl Fn(u8, i64) -> bool,
         rabitq_indices: &[Arc<super::rabitq::RabitqIndex>],
     ) -> Result<Dense> {
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
+        // Models indexed together hold the same rows, so the filter usually runs once per query, not once per model.
+        let mut mask = Vec::new();
+        let mut masked: Option<&super::rabitq::RabitqIndex> = None;
         for (rabitq, qv) in rabitq_indices.iter().zip(qvecs) {
-            keys.extend(rabitq.top_m(qv.as_ref(), super::SHORTLIST, keep)?);
+            if !masked.is_some_and(|m| m.same_rows(rabitq)) {
+                rabitq.keep_mask_into(keep, &mut mask);
+                masked = Some(rabitq);
+            }
+            keys.extend(rabitq.top_m_masked(qv.as_ref(), super::SHORTLIST, &mask)?);
         }
-        keys.sort();
+        keys.sort_unstable();
         keys.dedup();
         Self::fetch_and_score_keys(c, recipes, qvecs, keys, z_weights)
     }
@@ -1477,10 +1579,14 @@ impl Dense {
         keys: Vec<(u8, i64)>,
         z_weights: &[f64],
     ) -> Result<Dense> {
-        const SHORTLIST_BATCH: usize = 250;
-        let mut sigs: Vec<Box<str>> = vec![Box::from(""); keys.len()];
+        let mut text = String::new();
+        let mut spans = vec![(0usize, 0usize); keys.len()];
         let mut cos: Vec<Vec<f32>> = vec![vec![f32::NAN; keys.len()]; recipes.len()];
         let mut ok = vec![true; keys.len()];
+        let mut matched = vec![false; keys.len()];
+        // Keys still in play for one model and kind: their positions, and their ids (ascending) bound as one JSON array.
+        let mut active: Vec<usize> = Vec::with_capacity(keys.len());
+        let mut ids: Vec<i64> = Vec::with_capacity(keys.len());
         let chunk_end = keys.partition_point(|&(k, _)| k == 0);
         let mut stmt = prepare_shortlist(c)?;
         let dot_fn = dot_kernel();
@@ -1488,60 +1594,51 @@ impl Dense {
         for (mi, ((_, identity, _), qv)) in recipes.iter().zip(qvecs).enumerate() {
             let (qi, q_scale) = quantize_query(qv.as_ref());
             let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
+            matched.fill(false);
             for (kind_name, range) in [("chunk", 0..chunk_end), ("record", chunk_end..keys.len())] {
-                let active: Vec<usize> = range.filter(|&i| ok[i]).collect();
-                for batch in active.chunks(SHORTLIST_BATCH) {
-                    let mut matched = vec![false; batch.len()];
-                    let mut process_row = |id: i64, sig: &str, blob: &[u8]| -> Result<()> {
-                        let Ok(pos) = batch.binary_search_by_key(&id, |&idx| keys[idx].1) else {
-                            return Ok(());
-                        };
-                        let i = batch[pos];
-                        if mi != 0 && *sigs[i] != *sig {
-                            ok[i] = false;
-                            return Ok(());
-                        }
-                        let scale = check_blob(blob)?;
-                        if blob.len() != 4 + qi.len() {
-                            bail!("query vector has the wrong dimension");
-                        }
-                        if mi == 0 {
-                            sigs[i] = sig.into();
-                        }
-                        matched[pos] = true;
-                        let dot = match vnni_query_dot {
-                            Some(vnni) => vnni(blob_i8(blob), &qi, sum_qi_simd),
-                            None => dot_fn(blob_i8(blob), &qi),
-                        };
-                        cos[mi][i] = (dot as f32) * (scale * q_scale);
-                        Ok(())
+                active.clear();
+                active.extend(range.filter(|&i| ok[i]));
+                if active.is_empty() {
+                    continue;
+                }
+                ids.clear();
+                ids.extend(active.iter().map(|&i| keys[i].1));
+                let ids_json = serde_json::to_string(&ids)?;
+                let mut rows = stmt.query(rusqlite::params![identity, kind_name, ids_json])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let sig = r.get_ref(1)?.as_str()?;
+                    let blob = r.get_ref(2)?.as_blob()?;
+                    let Ok(pos) = ids.binary_search(&id) else {
+                        continue;
                     };
-                    let batch_ids: Vec<i64> = batch.iter().map(|&idx| keys[idx].1).collect();
-                    let ids_json = serde_json::to_string(&batch_ids)?;
-                    let mut rows = stmt.query(rusqlite::params![identity, kind_name, ids_json])?;
-                    while let Some(r) = rows.next()? {
-                        process_row(r.get(0)?, r.get_ref(1)?.as_str()?, r.get_ref(2)?.as_blob()?)?;
+                    let i = active[pos];
+                    if mi != 0 && text[spans[i].0..spans[i].1] != *sig {
+                        continue; // stays unmatched
                     }
-                    for (pos, &idx) in batch.iter().enumerate() {
-                        if !matched[pos] {
-                            ok[idx] = false;
-                        }
+                    let scale = check_blob(blob)?;
+                    if blob.len() != 4 + qi.len() {
+                        bail!("query vector has the wrong dimension");
                     }
+                    if mi == 0 {
+                        let start = text.len();
+                        text.push_str(sig);
+                        spans[i] = (start, text.len());
+                    }
+                    matched[i] = true;
+                    let dot = match vnni_query_dot {
+                        Some(vnni) => vnni(blob_i8(blob), &qi, sum_qi_simd),
+                        None => dot_fn(blob_i8(blob), &qi),
+                    };
+                    cos[mi][i] = (dot as f32) * (scale * q_scale);
                 }
             }
-        }
-        for v in &mut cos {
-            for (c, good) in v.iter_mut().zip(&ok) {
-                if !good {
-                    *c = f32::NAN;
-                }
+            for (ok, matched) in ok.iter_mut().zip(&matched) {
+                *ok &= *matched;
             }
         }
-        Ok(Dense::blend_weighted(
-            DenseMeta::Owned(Box::new(OwnedMeta { keys, sigs })),
-            cos,
-            z_weights,
-        ))
+        let meta = DenseMeta::Fetched(Box::new(FetchedMeta { keys, text, spans }));
+        Ok(Dense::blend_rows(meta, cos, z_weights, &ok))
     }
     pub(super) fn get(&self, key: &(u8, i64)) -> Option<(f64, f64, &str)> {
         let i = self.meta.keys().binary_search(key).ok()?;
@@ -1706,7 +1803,7 @@ pub(super) fn fuse(cands: &[Cand], pool: usize, alpha: f64) -> Vec<(usize, f64)>
             out.push((i, alpha * d + (1.0 - alpha) * l));
         }
     }
-    out.sort_by(order);
+    out.sort_unstable_by(order);
     out
 }
 
@@ -2376,7 +2473,7 @@ mod tests {
             };
             let mats = [Arc::new(m1), Arc::new(m2)];
             let qvecs = [q1, q2];
-            let keep = |_kind: &str, id: i64| id % 7 != 0;
+            let keep = |_kind: u8, id: i64| id % 7 != 0;
 
             let seq = Dense::scan_with_options(
                 &mats,
@@ -2840,7 +2937,7 @@ mod tests {
         let expected = Dense::blend(DenseMeta::Matrix(Arc::clone(&m0)), vec![c0, c1]);
         let mats = [m0, m1];
         let qvecs = [q1, q2];
-        let keep = |kind: &str, id: i64| kind == "record" || !(130..=170).contains(&id);
+        let keep = |kind: u8, id: i64| kind == 1 || !(130..=170).contains(&id);
 
         for (threshold, threads) in [(usize::MAX, 1), (0, 4)] {
             let got =
@@ -3050,8 +3147,8 @@ mod tests {
         let weights = [0.6, 0.4];
         let eligible_chunks: HashSet<i64> = [2, 5, 11, 29, 37, 42, 77, 99].into_iter().collect();
         let eligible_records: HashSet<i64> = [3, 15].into_iter().collect();
-        let keep = |kind: &str, id: i64| match kind {
-            "record" => eligible_records.contains(&id),
+        let keep = |kind: u8, id: i64| match kind {
+            1 => eligible_records.contains(&id),
             _ => eligible_chunks.contains(&id),
         };
         let mut eligible_keys: Vec<(u8, i64)> = eligible_chunks
@@ -3097,6 +3194,178 @@ mod tests {
         assert!(fetched.get(&(0, 1)).is_none());
         assert!(!direct.meta.keys().contains(&(0, 1)));
         assert!(!fetched.meta.keys().contains(&(0, 1)));
+    }
+
+    /// The previous `blend_weighted`, after the NaN passes its callers ran, kept as the reference for the fused one.
+    fn blend_reference(
+        mut cos: Vec<Vec<f32>>,
+        len: usize,
+        z_weights: &[f64],
+        ok: &[bool],
+    ) -> (Vec<f32>, Vec<f32>) {
+        for v in &mut cos {
+            for (c, ok) in v.iter_mut().zip(ok) {
+                if !ok {
+                    *c = f32::NAN;
+                }
+            }
+        }
+        let mut z = vec![0.0f64; len];
+        let mut mean_cos = vec![0.0f64; len];
+        let inv_models = 1.0 / cos.len().max(1) as f64;
+        for (mi, per_model) in cos.iter().enumerate() {
+            let w = z_weights.get(mi).copied().unwrap_or(inv_models);
+            if w == 0.0 {
+                for ((zi, ci), &c) in z.iter_mut().zip(&mut mean_cos).zip(per_model) {
+                    if c.is_nan() {
+                        *zi = f64::NAN;
+                    }
+                    *ci += c as f64 * inv_models;
+                }
+                continue;
+            }
+            let (mut count, mut sum) = (0usize, 0.0f64);
+            for &c in per_model {
+                if !c.is_nan() {
+                    count += 1;
+                    sum += c as f64;
+                }
+            }
+            let n = count.max(1) as f64;
+            let mean = sum / n;
+            let mut var_sum = 0.0f64;
+            for &c in per_model {
+                if !c.is_nan() {
+                    let d = c as f64 - mean;
+                    var_sum += d * d;
+                }
+            }
+            let var = var_sum / n;
+            let sd = if var > 0.0 { var.sqrt() } else { 1.0 };
+            for ((zi, ci), &c) in z.iter_mut().zip(&mut mean_cos).zip(per_model) {
+                *zi += (c as f64 - mean) / sd * w;
+                *ci += c as f64 * inv_models;
+            }
+        }
+        (
+            z.into_iter().map(|v| v as f32).collect(),
+            mean_cos.into_iter().map(|v| v as f32).collect(),
+        )
+    }
+
+    #[test]
+    fn fused_blend_matches_the_multi_pass_reference_bit_for_bit() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |m: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % m
+        };
+        for round in 0..400 {
+            let models = next(5) as usize; // 0 and more than MAX_MODELS included
+            let len = [0, 1, 2, 7, 300][next(5) as usize];
+            let cos: Vec<Vec<f32>> = (0..models)
+                .map(|_| {
+                    let constant = next(8) == 0;
+                    (0..len)
+                        .map(|_| match next(10) {
+                            0 => f32::NAN,
+                            1 => -0.0,
+                            _ if constant => 0.5,
+                            _ => next(2_000_001) as f32 / 1_000_000.0 - 1.0,
+                        })
+                        .collect()
+                })
+                .collect();
+            // Sometimes a zero weight, sometimes fewer weights than models.
+            let weights: Vec<f64> = (0..next(models as u64 + 1))
+                .map(|_| next(4) as f64 * 0.31)
+                .collect();
+            let ok: Vec<bool> = (0..len).map(|_| next(6) != 0).collect();
+            let all = vec![true; len];
+            let meta = || {
+                DenseMeta::Owned(Box::new(OwnedMeta {
+                    keys: (0..len).map(|i| (0, i as i64)).collect(),
+                    sigs: vec!["".into(); len],
+                }))
+            };
+            for (got, mask) in [
+                (Dense::blend_weighted(meta(), cos.clone(), &weights), &all),
+                (Dense::blend_rows(meta(), cos.clone(), &weights, &ok), &ok),
+            ] {
+                let (z, mean_cos) = blend_reference(cos.clone(), len, &weights, mask);
+                assert_eq!((got.z.len(), got.cos.len()), (len, len));
+                for (a, b) in got.z.iter().zip(&z).chain(got.cos.iter().zip(&mean_cos)) {
+                    assert!(
+                        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                        "round {round}: {a} != {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rows of `m0` with gaps, a signature mismatch and unsorted keys: the cursor walk finds what binary searches find.
+    #[test]
+    fn direct_scan_matches_the_full_scan_across_gaps_mismatches_and_unsorted_input() {
+        let dim = 8;
+        let vector = |seed: i64| deterministic_vec("m", &seed.to_string(), dim);
+        let build = |ids: &[i64], salt: i64| {
+            let mut m = Matrix {
+                dim,
+                keys: Vec::new(),
+                sigs: SigStore::default(),
+                scale: Vec::new(),
+                q: Vec::new(),
+            };
+            for &id in ids {
+                let v: Vec<f64> = vector(id * 7 + salt).iter().map(|&x| x as f64).collect();
+                let blob = quantize(&v);
+                m.keys.push((u8::from(id > 400), id));
+                m.sigs.push(&if salt != 0 && id % 17 == 0 {
+                    "other".to_string()
+                } else {
+                    format!("s{id}")
+                });
+                m.scale
+                    .push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
+                m.q.extend_from_slice(blob_i8(&blob));
+            }
+            Arc::new(m)
+        };
+        let ids0: Vec<i64> = (0..500).collect();
+        // Holes longer than the linear probe, so the search falls back to bisection.
+        let ids1: Vec<i64> = (0..500).filter(|i| i % 3 != 0 && i / 40 != 4).collect();
+        let mats = [build(&ids0, 0), build(&ids1, 1)];
+        assert!(mats.iter().all(|m| m.keys_sorted()));
+        let qvecs = [vector(-1), vector(-2)];
+        let weights = [0.7, 0.3];
+        for step in [1, 2, 9, 31, 120] {
+            let wanted = |id: i64| id % step == 0;
+            let mut keys: Vec<(u8, i64)> = (0..520)
+                .filter(|&id| wanted(id))
+                .map(|id| (u8::from(id > 400), id))
+                .collect();
+            let full = Dense::scan_weighted(&mats, &qvecs, None, |_, id| wanted(id), &weights);
+            for reversed in [false, true] {
+                if reversed {
+                    keys.reverse(); // no cursor, still every row
+                }
+                let direct = Dense::direct_scan_weighted(&mats, &qvecs, None, &keys, &weights);
+                for (i, key) in direct.meta.keys().iter().enumerate() {
+                    let want = full.get(key);
+                    let got = (!direct.z[i].is_nan())
+                        .then(|| (direct.z[i] as f64, direct.cos[i] as f64, direct.meta.sig(i)));
+                    if reversed {
+                        // Another row order rounds the sums differently; the rows themselves are the same.
+                        assert_eq!(got.map(|g| (g.1, g.2)), want.map(|w| (w.1, w.2)), "{key:?}");
+                    } else {
+                        assert_eq!(got, want, "{key:?} step {step}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

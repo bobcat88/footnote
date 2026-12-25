@@ -2,15 +2,45 @@
 
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
 };
 
-struct Recall {
-    id: i64,
-    session: String,
-    project: String,
-    t: i64,
+#[derive(serde::Deserialize)]
+struct ActivityRow<'a> {
+    t: Option<i64>,
+    #[serde(borrow)]
+    event: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    project: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    session: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    reason: Option<Cow<'a, str>>,
+    ids: Option<Vec<i64>>,
+}
+
+#[derive(Default)]
+struct KeyInterner {
+    by_session: HashMap<String, HashMap<String, u32>>,
+    next: u32,
+}
+
+impl KeyInterner {
+    fn intern(&mut self, session: &str, project: &str) -> u32 {
+        if let Some(&id) = self.by_session.get(session).and_then(|m| m.get(project)) {
+            return id;
+        }
+        let id = self.next;
+        self.next += 1;
+        let inner = match self.by_session.get_mut(session) {
+            Some(m) => m,
+            None => self.by_session.entry(session.to_owned()).or_default(),
+        };
+        inner.insert(project.to_owned(), id);
+        id
+    }
 }
 
 fn day_start_ms(first_day: &str) -> i64 {
@@ -39,61 +69,61 @@ pub(crate) fn report_with_transcripts(
     first_ms: i64,
     transcripts: &[(String, String, PathBuf, PathBuf)],
 ) -> Value {
-    let mut recalls: Vec<Recall> = Vec::new();
-    let mut recoveries: HashMap<(String, String), Vec<i64>> = HashMap::new();
+    let mut keys = KeyInterner::default();
+    // (key_id, memory_id, t)
+    let mut recalls: Vec<(u32, i64, i64)> = Vec::new();
+    let mut max_recovery_t: HashMap<u32, i64> = HashMap::new();
 
     let activity_path = state.join("memory-hook").join("activity.jsonl");
     if let Ok(bytes) = footnote_core::no_links(&activity_path)
         .and_then(|()| footnote_core::bounded_read(&activity_path))
     {
         for line in String::from_utf8_lossy(&bytes).lines() {
-            let Ok(row) = serde_json::from_str::<Value>(line) else {
+            if !line.contains("\"tool_moment\"") && !line.contains("\"fix_recovery\"") {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<ActivityRow<'_>>(line) else {
                 continue;
             };
-            let Some(t) = row["t"].as_i64() else {
+            let Some(t) = row.t else {
                 continue;
             };
             if t < first_ms {
                 continue;
             }
-            let Some(event) = row["event"].as_str() else {
-                continue;
-            };
-            let Some(project) = row["project"].as_str() else {
-                continue;
-            };
-            let Some(session) = row["session"].as_str() else {
+            let (Some(event), Some(project), Some(session)) = (
+                row.event.as_deref(),
+                row.project.as_deref(),
+                row.session.as_deref(),
+            ) else {
                 continue;
             };
             match event {
                 "tool_moment" => {
-                    if let Some(reason) = row["reason"].as_str()
-                        && reason != "failed_command"
+                    if row
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason != "failed_command")
                     {
                         continue;
                     }
-                    let Some(ids) = row["ids"].as_array() else {
+                    let Some(ids) = row.ids.as_deref() else {
                         continue;
                     };
                     if ids.is_empty() {
                         continue;
                     }
-                    for id_val in ids {
-                        if let Some(id) = id_val.as_i64() {
-                            recalls.push(Recall {
-                                id,
-                                session: session.to_owned(),
-                                project: project.to_owned(),
-                                t,
-                            });
-                        }
+                    let key_id = keys.intern(session, project);
+                    for &id in ids {
+                        recalls.push((key_id, id, t));
                     }
                 }
                 "fix_recovery" => {
-                    recoveries
-                        .entry((session.to_owned(), project.to_owned()))
-                        .or_default()
-                        .push(t);
+                    let key_id = keys.intern(session, project);
+                    max_recovery_t
+                        .entry(key_id)
+                        .and_modify(|cur| *cur = (*cur).max(t))
+                        .or_insert(t);
                 }
                 _ => {}
             }
@@ -102,13 +132,18 @@ pub(crate) fn report_with_transcripts(
 
     for (session, project, transcript_path, cwd) in transcripts {
         let times = crate::fix_capture::scan_recovery_timestamps(transcript_path, cwd);
-        let entry = recoveries
-            .entry((session.clone(), project.clone()))
-            .or_default();
+        let mut best: Option<i64> = None;
         for rt in times {
             if rt >= first_ms {
-                entry.push(rt);
+                best = Some(best.map_or(rt, |cur| cur.max(rt)));
             }
+        }
+        if let Some(rt) = best {
+            let key_id = keys.intern(session, project);
+            max_recovery_t
+                .entry(key_id)
+                .and_modify(|cur| *cur = (*cur).max(rt))
+                .or_insert(rt);
         }
     }
 
@@ -116,11 +151,9 @@ pub(crate) fn report_with_transcripts(
     let mut not_helped: u64 = 0;
     let mut by_id: HashMap<i64, (u64, u64)> = HashMap::new();
 
-    for r in &recalls {
-        let matched = recoveries
-            .get(&(r.session.clone(), r.project.clone()))
-            .is_some_and(|times| times.iter().any(|&rt| rt >= r.t));
-        let counts = by_id.entry(r.id).or_insert((0, 0));
+    for &(key_id, memory_id, t) in &recalls {
+        let matched = max_recovery_t.get(&key_id).is_some_and(|&max_t| max_t >= t);
+        let counts = by_id.entry(memory_id).or_insert((0, 0));
         if matched {
             helped += 1;
             counts.0 += 1;
@@ -307,6 +340,41 @@ mod tests {
         assert_eq!(
             res["by_memory"],
             json!([{"id": 42, "helped": 1, "not_helped": 0, "help_rate": 1.0}])
+        );
+    }
+
+    #[test]
+    fn skips_unrelated_events_and_tracks_max_recovery_timestamp_per_session_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook_dir = dir.path().join("memory-hook");
+        fs::create_dir_all(&hook_dir).unwrap();
+        let activity = [
+            r#"{"t":1500,"event":"recall","project":"p\"1","session":"s\"1","ids":[1,2]}"#,
+            r#"{"t":1600,"event":"pack","project":"p\"1","session":"s\"1","ids":[3]}"#,
+            r#"{"t":2000,"event":"tool_moment","project":"p\"1","session":"s\"1","ids":[10,11]}"#,
+            // Earlier recovery first, then later recovery, then an even earlier out-of-order one.
+            r#"{"t":2500,"event":"fix_recovery","project":"p\"1","session":"s\"1"}"#,
+            r#"{"t":5000,"event":"fix_recovery","project":"p\"1","session":"s\"1"}"#,
+            r#"{"t":1800,"event":"fix_recovery","project":"p\"1","session":"s\"1"}"#,
+            // Recall between the two recoveries: still matched by max_recovery_t=5000.
+            r#"{"t":4500,"event":"tool_moment","project":"p\"1","session":"s\"1","ids":[10]}"#,
+            // Recall after max_recovery_t=5000: not helped.
+            r#"{"t":5001,"event":"tool_moment","project":"p\"1","session":"s\"1","ids":[11]}"#,
+        ]
+        .join("\n");
+        fs::write(hook_dir.join("activity.jsonl"), activity).unwrap();
+
+        let res = report_with_transcripts(dir.path(), 1000, &[]);
+        assert_eq!(res["recalls"], 4);
+        assert_eq!(res["helped"], 3);
+        assert_eq!(res["not_helped"], 1);
+        assert_eq!(res["help_rate"], 0.75);
+        assert_eq!(
+            res["by_memory"],
+            json!([
+                {"id": 10, "helped": 2, "not_helped": 0, "help_rate": 1.0},
+                {"id": 11, "helped": 1, "not_helped": 1, "help_rate": 0.5}
+            ])
         );
     }
 }

@@ -368,7 +368,7 @@ impl Hydrated {
     }
 
     /// [`Hydrated::load`] for a caller that already probed the side tables.
-    fn load_with(c: &Connection, ids: &[i64], tables: SideTables) -> Result<Self> {
+    pub(crate) fn load_with(c: &Connection, ids: &[i64], tables: SideTables) -> Result<Self> {
         if ids.is_empty() {
             return Ok(Self::default());
         }

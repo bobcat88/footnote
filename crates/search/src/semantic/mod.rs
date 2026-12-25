@@ -175,6 +175,19 @@ fn chunk_signature_matches(stored: &str, text: &str, sha: &str, revision: i64) -
 fn record_signature(payload_sha256: &str, revision: i64) -> String {
     format!("{payload_sha256}:{revision}")
 }
+/// Whether `stored` is [`record_signature`] of the same payload hash and revision, compared piece by piece without building it.
+fn record_signature_matches(stored: &str, payload_sha256: &str, revision: i64) -> bool {
+    struct Rest<'a>(&'a str);
+    impl std::fmt::Write for Rest<'_> {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut rest = Rest(stored);
+    std::fmt::write(&mut rest, format_args!("{payload_sha256}:{revision}")).is_ok()
+        && rest.0.is_empty()
+}
 fn record_text(payload: &str) -> Result<String> {
     let p: Value = serde_json::from_str(payload)?;
     Ok([
@@ -336,6 +349,28 @@ mod resident_tests {
         let _ = unload();
         assert_eq!(unload(), 0);
         assert_eq!(unload(), 0);
+    }
+
+    #[test]
+    fn record_signature_matches_only_the_exact_signature() {
+        for (sha, rev) in [
+            ("abc", 1),
+            ("abc", -7),
+            ("", 0),
+            ("a:1", 12),
+            ("é", i64::MIN),
+        ] {
+            let sig = record_signature(sha, rev);
+            assert!(record_signature_matches(&sig, sha, rev));
+            assert!(!record_signature_matches(&format!("{sig}0"), sha, rev));
+            assert!(!record_signature_matches(&format!("x{sig}"), sha, rev));
+            assert!(!record_signature_matches(&sig, sha, rev.wrapping_add(1)));
+            assert!(!record_signature_matches(&sig[..sig.len() - 1], sha, rev));
+        }
+        // Forms an integer parser would accept but `record_signature` never writes.
+        assert!(!record_signature_matches("abc:+1", "abc", 1));
+        assert!(!record_signature_matches("abc:01", "abc", 1));
+        assert!(!record_signature_matches("", "", 0));
     }
 
     /// #488: no row is `None`, a row is its hash, and a database without the table is an error, never `None`.

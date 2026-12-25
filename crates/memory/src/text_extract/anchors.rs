@@ -85,7 +85,11 @@ fn extract_path_candidate(raw_token: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.contains("://") {
         return None;
     }
-    let norm = trimmed.replace('\\', "/");
+    let norm: std::borrow::Cow<'_, str> = if trimmed.contains('\\') {
+        std::borrow::Cow::Owned(trimmed.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
     let norm = norm.trim_start_matches("./");
     // Rejects absolute paths, Windows drive paths (e.g. C:/...) and `.`/`..`/empty segments.
     let norm = norm.trim_end_matches('/');
@@ -93,11 +97,18 @@ fn extract_path_candidate(raw_token: &str) -> Option<String> {
         return None;
     }
     if norm.contains('/') {
-        let segments: Vec<&str> = norm.split('/').collect();
-        if segments.len() < 2 || !segments.iter().all(|s| is_valid_path_segment(s)) {
+        let mut count = 0usize;
+        let mut last = "";
+        for seg in norm.split('/') {
+            if !is_valid_path_segment(seg) {
+                return None;
+            }
+            count += 1;
+            last = seg;
+        }
+        if count < 2 {
             return None;
         }
-        let last = segments.last().copied()?;
         let known_prefix = KNOWN_PATH_PREFIXES.iter().any(|p| norm.starts_with(p));
         if !known_prefix && !has_known_extension(last) {
             return None;
@@ -133,11 +144,16 @@ fn extract_backtick_symbol(inner: &str) -> Option<String> {
     if has_known_extension(s) || KNOWN_ROOT_FILES.contains(&s) {
         return None;
     }
-    let parts: Vec<&str> = s.split("::").collect();
-    if parts.iter().all(|p| is_ident_part(p)) && s.bytes().any(|b| b.is_ascii_alphabetic()) {
+    if s.split("::").all(is_ident_part) && s.bytes().any(|b| b.is_ascii_alphabetic()) {
         return anchor(s);
     }
     None
+}
+
+fn push_anchor(out: &mut Vec<String>, seen: &mut HashSet<String>, cand: String) {
+    if out.len() < MAX_AUTO_ANCHORS && seen.insert(cand.clone()) {
+        out.push(cand);
+    }
 }
 
 /// Extract deterministic, scope-safe anchors from memory text (#512):
@@ -151,16 +167,14 @@ pub fn extract_text_anchors(text: &str) -> Vec<String> {
     let cleaned = strip_urls(text);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |cand: String| {
-        if out.len() < MAX_AUTO_ANCHORS && seen.insert(cand.clone()) {
-            out.push(cand);
-        }
-    };
 
     // 1. Repo-relative file paths
     for tok in cleaned.split_whitespace() {
         if let Some(p) = extract_path_candidate(tok) {
-            push(p);
+            push_anchor(&mut out, &mut seen, p);
+            if out.len() >= MAX_AUTO_ANCHORS {
+                return out;
+            }
         }
     }
 
@@ -189,21 +203,29 @@ pub fn extract_text_anchors(text: &str) -> Vec<String> {
             continue;
         }
         if let Some(a) = anchor(&cleaned[i..i + 1 + digits_len]) {
-            push(a);
+            push_anchor(&mut out, &mut seen, a);
+            if out.len() >= MAX_AUTO_ANCHORS {
+                return out;
+            }
         }
     }
 
     // 3. Explicit backticked code identifiers / symbols
     for_each_backtick_span(&cleaned, |inner| {
-        if let Some(sym) = extract_backtick_symbol(inner) {
-            push(sym);
+        if out.len() < MAX_AUTO_ANCHORS
+            && let Some(sym) = extract_backtick_symbol(inner)
+        {
+            push_anchor(&mut out, &mut seen, sym);
         }
     });
+    if out.len() >= MAX_AUTO_ANCHORS {
+        return out;
+    }
 
     // 4. Normalized failure / error signatures (#84)
     // `cleaned` is already URL-free, so skip the second `strip_urls` pass.
     for sig in error_signatures_from_stripped(&bounded_error_slice(&cleaned)) {
-        push(sig);
+        push_anchor(&mut out, &mut seen, sig);
     }
 
     out

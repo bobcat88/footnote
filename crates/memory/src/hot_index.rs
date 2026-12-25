@@ -419,7 +419,10 @@ impl MemoryHotIndex {
             let (mut df, mut in_pool) = (0usize, Vec::new());
             for &r in posting(post.0, post.1, id) {
                 let row = r as usize;
-                if self.flags_of(row) & (LIVE | F_NOCHUNK) != LIVE || !self.in_scope(row, scopes) {
+                if self.flags_of(row) & (LIVE | F_NOCHUNK) != LIVE
+                    || !self.recall_ok(row, true)
+                    || !self.in_scope(row, scopes)
+                {
                     continue;
                 }
                 df += 1;

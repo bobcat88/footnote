@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common  # noqa: E402
 import gitlab_api  # noqa: E402
 import release_local  # noqa: E402
 
@@ -63,27 +64,10 @@ def _run(
     check: bool = True,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> subprocess.CompletedProcess[str]:
-    merged_env = dict(os.environ)
-    if env:
-        merged_env.update(env)
-    try:
-        proc = runner(
-            list(cmd),
-            cwd=str(cwd),
-            env=merged_env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=capture,
-            check=False,
-        )
-    except OSError as err:
-        raise FlowError(f"failed to run {cmd[0]}: {err}") from err
-    if check and proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip() if capture else ""
-        suffix = f": {detail}" if detail else ""
-        raise FlowError(f"command failed ({proc.returncode}): {' '.join(cmd)}{suffix}")
-    return proc
+    return _common.run_cmd(
+        cmd, error_cls=FlowError, cwd=cwd, env=env, capture=capture, check=check, runner=runner,
+        errors="replace", include_stdout_on_error=True,
+    )
 
 
 def git_common_dir(root: Path = ROOT, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> Path:

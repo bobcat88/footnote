@@ -14,12 +14,14 @@ import argparse
 import json
 import posixpath
 import re
-import subprocess
 import sys
 import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import git_ls_files  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -139,18 +141,6 @@ class HygieneReport:
             "target_cleanup_delta": self.target_cleanup_delta,
             "has_violations": self.has_violations,
         }
-
-
-def git_ls_files(root: Path = ROOT) -> list[str]:
-    proc = subprocess.run(
-        ["git", "ls-files", "-z"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
-    return [line.replace("\\", "/") for line in proc.stdout.split("\0") if line]
 
 
 def _strip_inline_code(line: str) -> str:
@@ -503,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.bench_budget < 0:
         parser.error("--bench-budget must be >= 0")
 
-    files = git_ls_files(ROOT)
+    files = git_ls_files(ROOT, timeout=None)
     report = analyze_files(files, bench_budget=args.bench_budget, root=ROOT)
 
     if args.as_json:

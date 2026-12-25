@@ -139,7 +139,14 @@ pub(super) fn clusters_after(
         })
         .collect();
     let next_cursor = rotate_candidates(&mut pool, after_id, MAX_CANDIDATES);
-    let stems: Vec<HashSet<String>> = pool.iter().map(|m| stems(&m.text)).collect();
+    // Only memories of one scope and kind are compared, so each bucket is its own problem.
+    let mut buckets: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (i, m) in pool.iter().enumerate() {
+        buckets
+            .entry((m.scope.as_str(), m.kind.as_str()))
+            .or_default()
+            .push(i);
+    }
     let mut parent: Vec<usize> = (0..pool.len()).collect();
     fn find(p: &mut [usize], mut i: usize) -> usize {
         while p[i] != i {
@@ -148,13 +155,18 @@ pub(super) fn clusters_after(
         }
         i
     }
-    for i in 0..pool.len() {
-        for j in i + 1..pool.len() {
-            if pool[i].scope == pool[j].scope && pool[i].kind == pool[j].kind {
-                let shared = stems[i].intersection(&stems[j]).count();
-                let all = stems[i].len() + stems[j].len() - shared;
+    let mut ids = HashMap::new();
+    for bucket in buckets.values().filter(|b| b.len() >= 2) {
+        let stems: Vec<Vec<u32>> = bucket
+            .iter()
+            .map(|&i| stems(&pool[i].text, &mut ids))
+            .collect();
+        for x in 0..bucket.len() {
+            for y in x + 1..bucket.len() {
+                let shared = shared_count(&stems[x], &stems[y]);
+                let all = stems[x].len() + stems[y].len() - shared;
                 if shared >= MIN_SHARED && shared * 100 >= all * SIMILAR_PERCENT {
-                    let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                    let (a, b) = (find(&mut parent, bucket[x]), find(&mut parent, bucket[y]));
                     parent[a.max(b)] = a.min(b);
                 }
             }
@@ -184,12 +196,38 @@ pub(super) fn clusters_after(
     (out, next_cursor)
 }
 
-/// Words of four letters or more, cut to six: `connection` and `connections` count as one.
-pub(super) fn stems(t: &str) -> HashSet<String> {
-    t.split(|c: char| !c.is_alphanumeric())
+/// Words of four letters or more, cut to six: `connection` and `connections` count as one. Each word is
+/// an id from `ids`; the list is sorted and holds no id twice.
+fn stems(t: &str, ids: &mut HashMap<String, u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = t
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 4)
-        .map(|w| w.to_lowercase().chars().take(6).collect())
-        .collect()
+        .map(|w| {
+            let next = ids.len() as u32;
+            *ids.entry(w.to_lowercase().chars().take(6).collect())
+                .or_insert(next)
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// How many ids two sorted lists share.
+fn shared_count(a: &[u32], b: &[u32]) -> usize {
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                n += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    n
 }
 
 pub(super) fn parse_reply_json(reply: &str) -> Result<Value> {

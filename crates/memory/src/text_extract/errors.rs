@@ -60,8 +60,7 @@ pub(super) fn bounded_error_slice(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn file_stem_sig(path: &str) -> Option<String> {
-    let norm = path.trim().replace('\\', "/");
-    let file = norm.rsplit('/').next()?.trim();
+    let file = path.trim().rsplit(['/', '\\']).next()?.trim();
     if file.is_empty() || file.starts_with('<') {
         return None;
     }
@@ -70,10 +69,14 @@ fn file_stem_sig(path: &str) -> Option<String> {
         .strip_suffix(".test")
         .or_else(|| stem.strip_suffix(".spec"))
         .unwrap_or(stem);
-    if matches!(
-        stem.to_ascii_lowercase().as_str(),
-        "" | "__init__" | "__main__" | "index" | "mod" | "lib" | "main"
-    ) {
+    if stem.is_empty()
+        || stem.eq_ignore_ascii_case("__init__")
+        || stem.eq_ignore_ascii_case("__main__")
+        || stem.eq_ignore_ascii_case("index")
+        || stem.eq_ignore_ascii_case("mod")
+        || stem.eq_ignore_ascii_case("lib")
+        || stem.eq_ignore_ascii_case("main")
+    {
         return None;
     }
     sanitize_sig_part(stem)
@@ -158,23 +161,76 @@ pub(super) fn is_exception_class(tok: &str) -> bool {
     prefix.len() >= 2 && prefix.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
+/// Zero-alloc ASCII case-insensitive substring match treating `\` as `/` in `haystack`.
+/// `needle` must be lowercase ASCII bytes.
+fn contains_path_icase(haystack: &str, needle: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    if hb.len() < needle.len() {
+        return false;
+    }
+    hb.windows(needle.len()).any(|w| {
+        w.iter().zip(needle).all(|(&h, &n)| {
+            let norm = if h == b'\\' {
+                b'/'
+            } else {
+                h.to_ascii_lowercase()
+            };
+            norm == n
+        })
+    })
+}
+
+fn find_ascii_icase(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    let (&first, rest) = nb.split_first()?;
+    let first_low = first.to_ascii_lowercase();
+    let first_up = first.to_ascii_uppercase();
+    let limit = hb.len().checked_sub(nb.len())?;
+    let mut i = 0;
+    while i <= limit {
+        let b = hb[i];
+        if (b == first_low || b == first_up) && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(rest) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "static fail-context stem list is infallible"
+)]
+fn fail_context_automaton() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(["fail", "panic", "assert", "broke", "flaky", "fix"])
+            .expect("static fail-context stems build")
+    })
+}
+
 fn is_stdlib_python_path(path: &str) -> bool {
-    let low = path.to_ascii_lowercase().replace('\\', "/");
-    low.contains("site-packages/")
-        || low.contains("dist-packages/")
-        || low.contains("/usr/lib/python")
-        || low.contains("/lib/python")
-        || low.contains("/python3")
-        || low.starts_with("<frozen")
-        || low.contains("importlib")
+    contains_path_icase(path, b"site-packages/")
+        || contains_path_icase(path, b"dist-packages/")
+        || contains_path_icase(path, b"/lib/python")
+        || contains_path_icase(path, b"/python3")
+        || path
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"<frozen"))
+        || contains_path_icase(path, b"importlib")
 }
 
 fn is_internal_js_frame(line: &str) -> bool {
-    let low = line.to_ascii_lowercase().replace('\\', "/");
-    low.contains("node:internal") || low.contains("(internal/") || low.contains("node_modules/")
+    contains_path_icase(line, b"node:internal")
+        || contains_path_icase(line, b"(internal/")
+        || contains_path_icase(line, b"node_modules/")
 }
 
-fn parse_python_traceback_frame(line: &str) -> Option<(String, Option<String>)> {
+fn parse_python_traceback_frame(line: &str) -> Option<(&str, Option<String>)> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix("File \"")?;
     let (file_path, after_file) = rest.split_once("\", line ")?;
@@ -190,7 +246,7 @@ fn parse_python_traceback_frame(line: &str) -> Option<(String, Option<String>)> 
     } else {
         file_stem_sig(file_path)
     };
-    Some((file_path.to_string(), frame_key))
+    Some((file_path, frame_key))
 }
 
 fn parse_js_stack_frame(line: &str) -> Option<String> {
@@ -213,10 +269,9 @@ fn parse_js_stack_frame(line: &str) -> Option<String> {
         let fn_tail = fn_raw.rsplit('.').next().unwrap_or(fn_raw);
         if !fn_tail.is_empty()
             && !fn_tail.starts_with('<')
-            && !matches!(
-                fn_tail.to_ascii_lowercase().as_str(),
-                "anonymous" | "object" | "module" | "exports" | "run" | "main"
-            )
+            && !["anonymous", "object", "module", "exports", "run", "main"]
+                .iter()
+                .any(|&s| fn_tail.eq_ignore_ascii_case(s))
             && let Some(key) = sanitize_sig_part(fn_tail)
         {
             return Some(key);
@@ -230,8 +285,7 @@ fn parse_js_stack_frame(line: &str) -> Option<String> {
 }
 
 fn extract_quoted_after(text: &str, needle: &str) -> Option<String> {
-    let low = text.to_ascii_lowercase();
-    let pos = low.find(needle)?;
+    let pos = find_ascii_icase(text, needle)?;
     let after = text[pos + needle.len()..].trim_start();
     let quote = after.as_bytes().first().copied()?;
     if !matches!(quote, b'\'' | b'"' | b'`') {
@@ -244,8 +298,9 @@ fn extract_quoted_after(text: &str, needle: &str) -> Option<String> {
     sanitize_sig_part(cleaned)
 }
 
-fn looks_like_code_target(raw: &str) -> Option<String> {
-    let quoted = raw.starts_with('`')
+fn looks_like_code_target_inner(raw: &str, force_quoted: bool) -> Option<String> {
+    let quoted = force_quoted
+        || raw.starts_with('`')
         || raw.starts_with('\'')
         || raw.starts_with('"')
         || raw.ends_with('`')
@@ -277,24 +332,33 @@ fn looks_like_code_target(raw: &str) -> Option<String> {
     sanitize_sig_part(tail)
 }
 
+fn looks_like_code_target(raw: &str) -> Option<String> {
+    looks_like_code_target_inner(raw, false)
+}
+
 fn extract_exceptions_and_frames(
     text: &str,
     composite_out: &mut Vec<String>,
     bare_out: &mut Vec<String>,
     codes_out: &mut Vec<String>,
 ) {
-    // 1. Collect Python traceback & JS stack frames across lines.
+    // 1. Collect Python traceback & JS stack frames across lines, and note whether any line can
+    //    hold an exception class.
     let mut py_project_frame: Option<String> = None;
     let mut py_any_frame: Option<String> = None;
     let mut js_frame: Option<String> = None;
     let mut js_any_frame: Option<String> = None;
+    let mut has_exc_line = false;
 
     for line in text.lines() {
+        if !has_exc_line && (line.contains("Error") || line.contains("Exception")) {
+            has_exc_line = true;
+        }
         if let Some((file_path, key)) = parse_python_traceback_frame(line)
             && let Some(key) = key
         {
             py_any_frame = Some(key.clone());
-            if !is_stdlib_python_path(&file_path) {
+            if !is_stdlib_python_path(file_path) {
                 py_project_frame = Some(key);
             }
         }
@@ -320,13 +384,22 @@ fn extract_exceptions_and_frames(
         codes_out.push("err:code:err_module_not_found".to_string());
     }
 
+    if !has_exc_line {
+        return;
+    }
+
     // 3. Scan line-by-line for exception classes + local/traceback details.
+    let mut tokens: Vec<&str> = Vec::new();
     for line in text.lines() {
         // `is_exception_class` needs a token ending in `Error` or `Exception`.
         if !(line.contains("Error") || line.contains("Exception")) {
             continue;
         }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens.clear();
+        tokens.extend(line.split_whitespace());
+        let mut line_quoted_checked = false;
+        let mut no_mod: Option<String> = None;
+        let mut cannot_import: Option<String> = None;
         for (idx, &raw) in tokens.iter().enumerate() {
             let trimmed = raw.trim_matches(|c: char| {
                 matches!(
@@ -353,12 +426,17 @@ fn extract_exceptions_and_frames(
             }
             let cls = class_tok.to_ascii_lowercase();
 
+            if !line_quoted_checked {
+                no_mod = extract_quoted_after(line, "no module named ");
+                cannot_import = extract_quoted_after(line, "cannot import name ");
+                line_quoted_checked = true;
+            }
             // 3a. Python `No module named '<mod>'` on this line.
-            if let Some(mod_key) = extract_quoted_after(line, "no module named ") {
+            if let Some(ref mod_key) = no_mod {
                 composite_out.push(format!("err:exc:{cls}:{mod_key}"));
             }
             // 3b. Python `cannot import name '<sym>'` on this line.
-            if let Some(sym_key) = extract_quoted_after(line, "cannot import name ") {
+            if let Some(ref sym_key) = cannot_import {
                 composite_out.push(format!("err:exc:{cls}:{sym_key}"));
             }
             // 3c. Traceback/stack frame paired with this exception.
@@ -366,14 +444,16 @@ fn extract_exceptions_and_frames(
                 composite_out.push(format!("err:exc:{cls}:{frame}"));
             }
             // 3d. Prose context: `<Exception> in/at/for/from/on/during/of <code_target>`.
-            for j in (idx + 1)..tokens.len().min(idx + 7) {
-                let prep = tokens[j]
-                    .trim_matches(|c: char| !c.is_ascii_alphabetic())
-                    .to_ascii_lowercase();
-                if matches!(
-                    prep.as_str(),
-                    "in" | "at" | "for" | "from" | "on" | "during" | "of"
-                ) && let Some(&next_tok) = tokens.get(j + 1)
+            for (offset, &candidate) in tokens[(idx + 1)..tokens.len().min(idx + 7)]
+                .iter()
+                .enumerate()
+            {
+                let j = idx + 1 + offset;
+                let prep = candidate.trim_matches(|c: char| !c.is_ascii_alphabetic());
+                if ["in", "at", "for", "from", "on", "during", "of"]
+                    .iter()
+                    .any(|&p| prep.eq_ignore_ascii_case(p))
+                    && let Some(&next_tok) = tokens.get(j + 1)
                     && let Some(target) = looks_like_code_target(next_tok)
                     && target != cls
                 {
@@ -386,7 +466,7 @@ fn extract_exceptions_and_frames(
                 let inner = inner.trim();
                 if !inner.is_empty()
                     && !inner.contains(char::is_whitespace)
-                    && let Some(target) = looks_like_code_target(&format!("`{inner}`"))
+                    && let Some(target) = looks_like_code_target_inner(inner, true)
                     && target != cls
                 {
                     composite_out.push(format!("err:exc:{cls}:{target}"));
@@ -437,14 +517,7 @@ fn extract_failing_tests(text: &str, out: &mut Vec<String>) {
     }
 
     // Prose fix memories naming a `test_<name>` alongside failure/fix terminology.
-    let low = text.to_ascii_lowercase();
-    let has_fail_context = [
-        "fail", "failed", "failure", "panic", "panicked", "assert", "broke", "broken", "flaky",
-        "fix", "fixed",
-    ]
-    .iter()
-    .any(|w| low.contains(w));
-    if has_fail_context {
+    if text.contains("test_") && fail_context_automaton().is_match(text) {
         for raw in text.split_whitespace() {
             let tok =
                 raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':');
@@ -468,8 +541,7 @@ pub fn extract_error_signatures(text: &str) -> Vec<String> {
     error_signatures_from_stripped(&strip_urls(&bounded))
 }
 
-/// `extract_error_signatures` for text whose URLs `strip_urls` already blanked.
-pub(super) fn error_signatures_from_stripped(cleaned: &str) -> Vec<String> {
+fn error_signatures_from_stripped_with_exit(cleaned: &str) -> (Vec<String>, Option<i64>) {
     let mut codes = Vec::new();
     let mut composite_exc = Vec::new();
     let mut tests = Vec::new();
@@ -479,7 +551,7 @@ pub(super) fn error_signatures_from_stripped(cleaned: &str) -> Vec<String> {
     extract_compiler_and_runtime_codes(cleaned, &mut codes);
     extract_exceptions_and_frames(cleaned, &mut composite_exc, &mut bare_exc, &mut codes);
     extract_failing_tests(cleaned, &mut tests);
-    extract_text_command_exit_signatures(cleaned, &mut cmd_exits);
+    let scanned_exit = extract_text_command_exit_signatures(cleaned, &mut cmd_exits);
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -499,7 +571,12 @@ pub(super) fn error_signatures_from_stripped(cleaned: &str) -> Vec<String> {
             out.push(norm);
         }
     }
-    out
+    (out, scanned_exit)
+}
+
+/// `extract_error_signatures` for text whose URLs `strip_urls` already blanked.
+pub(super) fn error_signatures_from_stripped(cleaned: &str) -> Vec<String> {
+    error_signatures_from_stripped_with_exit(cleaned).0
 }
 
 /// Extract deterministic, normalized failure signatures for a failed command invocation (#84).
@@ -511,10 +588,17 @@ pub fn extract_command_failure_signatures(
     output: &str,
     exit_code: Option<i64>,
 ) -> Vec<String> {
-    let mut sigs = extract_error_signatures(output);
+    let bounded = bounded_error_slice(output);
+    let cleaned = strip_urls(&bounded);
+    let (mut sigs, scanned_exit) = error_signatures_from_stripped_with_exit(&cleaned);
     let effective_exit = exit_code
         .filter(|&c| (1..=65_535).contains(&c))
-        .or_else(|| extract_exit_code_from_text(output));
+        .or(scanned_exit)
+        .or_else(|| {
+            (output.len() > MAX_ERROR_SCAN_BYTES)
+                .then(|| extract_exit_code_from_text(output))
+                .flatten()
+        });
     if let (Some(code), Some(tool)) = (effective_exit, normalize_command_tool(command)) {
         let cmd_sig = format!("err:cmd:{tool}:exit{code}");
         if !sigs.contains(&cmd_sig) {

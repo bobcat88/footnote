@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import hashlib
 import json
 import os
 import re
@@ -37,7 +36,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from gitlab_api import API_BASE, GitLab, project_ref
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import file_sha256 as sha256_file  # noqa: E402
+from gitlab_api import API_BASE, GitLab, project_ref  # noqa: E402
 
 GITLAB_PROJECT = "johanproust/footnote"
 PACKAGE = "footnote"
@@ -158,14 +159,6 @@ def parse_sums(text: str) -> dict[str, str]:
         if len(parts) == 2 and SHA_RE.match(parts[0].lower()):
             sums[parts[1].lstrip("*").strip()] = parts[0].lower()
     return sums
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def verify_files(folder: Path, setup: str, published: dict[str, str]) -> dict[str, str]:

@@ -4,8 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Connection, HashMap, HashSet, MemoryMeta, PathBuf, Result, ScopeFilter, Value, anchors_for_ids,
-    bail, hydrate_chunked, json, live_where, normalize_scope, parse_days, records, side_tables,
-    tag,
+    bail, hydrate_chunked, json, normalize_scope, parse_days, records, side_tables, tag,
 };
 
 use smallvec::SmallVec;
@@ -522,9 +521,18 @@ fn spread_sql_feature(
     Ok(())
 }
 
-fn feature_members_sql(feature: Feature, ph: &str) -> String {
+fn feature_members_sql(
+    feature: Feature,
+    ph: &str,
+    tagged: bool,
+    has_handoff_context: bool,
+) -> String {
     let Feature { from, column } = feature;
-    let live = live_where(ScopeFilter::GlobalOr("?1"));
+    let live = crate::scope::recall_where_with_handoff(
+        ScopeFilter::GlobalOr("?1"),
+        tagged,
+        has_handoff_context,
+    );
     // Keep `+s.status='indexed'` on TAG (and ANCHOR) so SQLite joins `sources` by PK instead of
     // switching to `source_status` once DISTINCT/ORDER BY are removed (avoids a 19% plan regression).
     let live = if feature == Feature::TAG || feature == Feature::ANCHOR {
@@ -541,7 +549,7 @@ fn feature_members_sql(feature: Feature, ph: &str) -> String {
     )
 }
 
-fn session_members_sql() -> String {
+fn session_members_sql(tagged: bool, has_handoff_context: bool) -> String {
     format!(
         "SELECT c.id
          FROM memories m
@@ -549,7 +557,11 @@ fn session_members_sql() -> String {
          CROSS JOIN chunks c ON c.source_id=s.id
          WHERE m.session=?2 AND {}
          LIMIT {}",
-        live_where(ScopeFilter::GlobalOr("?1")),
+        crate::scope::recall_where_with_handoff(
+            ScopeFilter::GlobalOr("?1"),
+            tagged,
+            has_handoff_context,
+        ),
         ASSOC_SESSION_MAX_DF + 1
     )
 }
@@ -568,7 +580,11 @@ fn session_members_for_pool(
     if let Some(hot) = hot {
         return Ok(hot.session_members(project, sessions, only, ASSOC_SESSION_MAX_DF));
     }
-    let mut stmt = c.prepare_cached(&session_members_sql())?;
+    let tables = side_tables(c)?;
+    let mut stmt = c.prepare_cached(&session_members_sql(
+        tables.tags(),
+        tables.handoff_context(),
+    ))?;
     let mut buf: SmallVec<[i64; 10]> = SmallVec::new();
     for session in sessions {
         buf.clear();
@@ -595,7 +611,13 @@ fn feature_members(
     feature: Feature,
     values: &[String],
 ) -> Result<std::collections::BTreeMap<String, Vec<i64>>> {
-    query_feature_ids(c, |ph| feature_members_sql(feature, ph), values, project)
+    let tables = side_tables(c)?;
+    query_feature_ids(
+        c,
+        |ph| feature_members_sql(feature, ph, tables.tags(), tables.handoff_context()),
+        values,
+        project,
+    )
 }
 
 /// Like `feature_members`, but retains only ids in `only` while preserving exact global `df`.
@@ -629,9 +651,10 @@ fn feature_members_for_pool_with(
             hot.anchor_members(project, values, only)
         });
     }
+    let tables = side_tables(c)?;
     query_feature_ids_for_pool(
         c,
-        |ph| feature_members_sql(feature, ph),
+        |ph| feature_members_sql(feature, ph, tables.tags(), tables.handoff_context()),
         values,
         project,
         only,
@@ -1956,8 +1979,14 @@ mod tests {
             "sessions_for_ids should drive from chunks c PK, got: {d_sess:?}"
         );
 
+        let tables = side_tables(&c).unwrap();
         for (name, feat) in [("tag", Feature::TAG), ("anchor", Feature::ANCHOR)] {
-            let feat_sql = feature_members_sql(feat, "SELECT value FROM json_each(?2)");
+            let feat_sql = feature_members_sql(
+                feat,
+                "SELECT value FROM json_each(?2)",
+                tables.tags(),
+                tables.handoff_context(),
+            );
             let d_feat = explain(&c, &feat_sql, &[&"alpha", &"[\"rust\"]"]);
             assert!(
                 !d_feat.iter().any(|d| d.contains("source_status")),
@@ -1969,7 +1998,7 @@ mod tests {
             );
         }
 
-        let sess_spread_sql = session_members_sql();
+        let sess_spread_sql = session_members_sql(tables.tags(), tables.handoff_context());
         let d_sess_spread = explain(&c, &sess_spread_sql, &[&"alpha", &"s1"]);
         assert!(
             d_sess_spread
@@ -2245,6 +2274,113 @@ mod tests {
                 base_vec_elems / iters,
                 filt_vec_elems / iters
             );
+        }
+    }
+
+    #[test]
+    fn feature_and_session_members_exclude_hidden_handoffs_from_df() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        crate::write::remember(
+            &mut c,
+            &json!([
+                {
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "text": "visible alpha fact one",
+                    "observed_at": "2026-12-01",
+                    "session": "s-mix",
+                    "tags": ["shared"],
+                    "code": ["src/lib.rs"]
+                },
+                {
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "text": "visible alpha fact two",
+                    "observed_at": "2026-12-02",
+                    "session": "s-mix",
+                    "tags": ["shared"],
+                    "code": ["src/lib.rs"]
+                },
+                {
+                    "kind": "session",
+                    "scope": "alpha",
+                    "text": "hidden tagged handoff note",
+                    "observed_at": "2026-12-03",
+                    "session": "s-mix",
+                    "tags": ["shared", "handoff"],
+                    "code": ["src/lib.rs"]
+                },
+                {
+                    "kind": "session",
+                    "scope": "alpha",
+                    "text": "hidden global session note",
+                    "observed_at": "2026-12-04",
+                    "session": "s-mix",
+                    "tags": ["shared"],
+                    "code": ["src/lib.rs"]
+                },
+                {
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "text": "hidden handoff context note",
+                    "observed_at": "2026-12-05",
+                    "session": "s-mix",
+                    "tags": ["shared"],
+                    "code": ["src/lib.rs"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        // Turn the 4th row into a global session note and the 5th into a keyed handoff context row.
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memory_handoff_context(source_id INTEGER PRIMARY KEY REFERENCES sources(id), context TEXT NOT NULL);
+             UPDATE memories SET scope='global' WHERE source_id=(SELECT source_id FROM chunks WHERE text='hidden global session note');
+             INSERT INTO memory_handoff_context(source_id, context) VALUES((SELECT source_id FROM chunks WHERE text='hidden handoff context note'), 'ctx-869');",
+        )
+        .unwrap();
+
+        let visible_ids: Vec<i64> = c
+            .prepare("SELECT id FROM chunks WHERE text LIKE 'visible alpha fact %' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(visible_ids.len(), 2);
+        let all_ids: HashSet<i64> = c
+            .prepare("SELECT id FROM chunks")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let hot = crate::hot_index::build(&c).unwrap().expect("fits");
+
+        let checks = [
+            (Feature::TAG, vec!["shared".to_string()], "shared"),
+            (
+                Feature::ANCHOR,
+                vec!["src/lib.rs".to_string()],
+                "src/lib.rs",
+            ),
+            (Feature::SESSION, vec!["s-mix".to_string()], "s-mix"),
+        ];
+        for (feature, values, key) in checks {
+            let sql_map =
+                feature_members_for_pool_with(&c, None, "alpha", feature, &values, &all_ids)
+                    .unwrap();
+            let hot_map =
+                feature_members_for_pool_with(&c, Some(&hot), "alpha", feature, &values, &all_ids)
+                    .unwrap();
+            assert_eq!(
+                sql_map.get(key),
+                Some(&(2, visible_ids.clone())),
+                "SQL {key} must count only the 2 visible rows in df and members"
+            );
+            assert_eq!(hot_map, sql_map, "hot index {key} must match SQL");
         }
     }
 

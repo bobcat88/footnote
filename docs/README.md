@@ -25,6 +25,7 @@ The product README is [../README.md](../README.md) and the cross-platform Linux/
 |---|---|
 | [`AGENT-MEMORY-DESIGN.md`](AGENT-MEMORY-DESIGN.md) | Agent memory design and hook protocol |
 | [`HOOK-MCP-BUDGET.md`](HOOK-MCP-BUDGET.md) | Unified hook + MCP turn budget allocator, push-or-pull thresholds, and shared shown-log (`#60`, `#242`) |
+| [`PROSE-LINT-HOOK.md`](PROSE-LINT-HOOK.md) | Opt-in ambient `footnote prose-lint` PostToolUse hook for edited Markdown docs (`#986`) |
 | [`CODE-GRAPH-DESIGN.md`](CODE-GRAPH-DESIGN.md) | Code graph design, two-tier indexing, and architecture map |
 | [`FEDERATION-DESIGN.md`](FEDERATION-DESIGN.md) | Federated multi-index enterprise design |
 | [`INSTALLER-COMPONENT-SIZES.md`](INSTALLER-COMPONENT-SIZES.md) | Windows/Linux installer component size measurements (`#387`, `#458`) |
