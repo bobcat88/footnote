@@ -41,6 +41,7 @@ FOOTNOTE_CRATES = frozenset(
         "footnote-fellowship",
         "footnote-library",
         "footnote-memory",
+        "footnote-prose-lint",
         "footnote-search",
         "footnote-sqlcipher-rust",
         "footnote-launcher",
@@ -54,6 +55,7 @@ CRATE_DIR_TO_PACKAGE = {
     "memory": "footnote-memory",
     "code": "footnote-code",
     "fellowship": "footnote-fellowship",
+    "prose-lint": "footnote-prose-lint",
     "sqlcipher-rust": "footnote-sqlcipher-rust",
 }
 
