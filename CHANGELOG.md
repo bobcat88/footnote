@@ -5,6 +5,20 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.35.6 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.35.6.html) (Wave 30, MR !709; 5 issues closed).
+
+### Performance
+
+- **Warm PDF worker and faster Office, crawl, and HTML indexing:** A PDF batch now reuses one isolated `pdf-extract --serve` child for up to 32 files (retrying crashes or stale replies in a fresh child; timeouts stay final), cutting a 50-file small-PDF debug run from `18.5 ms` to `1.3 ms` per file (`14.2×`). `.docx` and `.pptx` parts are inflated once instead of twice (`.ods` twice instead of three times), spreadsheet cells format directly without allocating a `String` per numeric cell, paragraphs count only trimmed ends, crawls fetch up to 4 pages per host when no `Crawl-delay` is set (dropping back to 1 on `Crawl-delay` or 429/503), changed files over `1 MiB` are read and hashed once with a reusable buffer, and HTML hidden-link stripping runs in a single DOM walk (#959, !709).
+- **Lower daemon, MCP, and code-pool contention:** Audit payloads are hashed before taking the global audit mutex (and skipped entirely when audit is off), keeping chain links atomic under the file lock. Symbol batches (`20 → 1`), joined code (`2 → 1`), and orientation (`3 → 1`) reuse one pooled reader, `CodeGraphPool` holds up to 4 readers per graph (cap 8), trim loops update JSON size incrementally, `has_rpc_id` streams without building a `Value` DOM, repeat DB opens in `open_memory_ro`, `forget`, and model lists are removed, and the freshness check cache is capped at 64 entries and cleared on idle unload (#954, !709).
+- **Bounded usage cache and resilient JSONL log reads:** `usage/missed.json` caps pending calls at 256 per transcript and drops least-recently-modified transcripts when the cache would exceed `64 MiB`. `lean_ledger`, `fix_help`, and `memory-review` read activity logs with symlink checks, the `16 MiB` bound, and lossy UTF-8 so a single bad byte no longer truncates later rows (#851, !709).
+
+### Fixed
+
+- **Parallel config cache tests and agent-session hook tests:** Isolated the 3 Arc-sharing config cache tests with per-test temp policy files so they no longer race on the default policy path (`171/200` failures → `50/50` clean parallel runs; #989, !709). Isolated the hook unit test `handle` helper and hand-built test context from host `T3_*` and `CLAUDE*` session variables while keeping production unchanged (`12 → 0` failures, `1,065/1,065` passed with session variables set; #990, !709).
+
 ## 0.35.5 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.35.5.html) (Wave 29, MR !705, and memory review, MR !707; 6 issues closed).
