@@ -20,7 +20,7 @@ If you are an LLM setting up or testing Footnote on a user's machine:
 
 | Requirement | Linux | Windows | Needed for |
 |---|---|---|---|
-| **Rust 1.100+** (`rustup`) | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` | `winget install Rustlang.Rustup` | Building `footnote` from source |
+| **Rust 1.101+** (`rustup`) | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` | `winget install Rustlang.Rustup` | Building `footnote` from source |
 | **C toolchain / linker** | `sudo apt install build-essential` (or distro equivalent) | Visual Studio Build Tools (Desktop C++ workload) | Linking Rust + SQLite / tree-sitter |
 | **Git** | `sudo apt install git` | `winget install Git.Git` | Cloning the repo and `git` integration tests |
 | **Node.js + npm** *(optional)* | `sudo apt install nodejs npm` | `winget install OpenJS.NodeJS.LTS` | Compiler-grade Code graphs for TS/JS (`scip-typescript`) and Python (`scip-python`) |

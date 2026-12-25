@@ -15,7 +15,7 @@ version = "0.40.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://gitlab.com/johanproust/footnote"
-rust-version = "1.100"
+rust-version = "1.101"
 
 # One version of each dependency for the whole family (ADR 0001).
 [workspace.dependencies]
@@ -239,6 +239,7 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+trim-paths = "object"
 
 # Tier A hot compute core promoted to opt-level 3 (#961): dense/lexical search, SQLite/zstd C cores,
 # pattern scanning primitives, and tree-sitter runtime. Cold crates, all tree-sitter-* grammar crates,

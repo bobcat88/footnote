@@ -7,7 +7,7 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://gitlab.com/johanproust/footnote"
-rust-version = "1.100"
+rust-version = "1.101"
 publish = false
 
 [lib]
@@ -28,4 +28,5 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+trim-paths = "object"
 panic = "abort"
