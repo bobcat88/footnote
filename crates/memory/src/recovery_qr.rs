@@ -384,7 +384,7 @@ mod tests {
         let codes: Vec<_> = scanner.identify(edge, edge, &image).collect();
         assert_eq!(codes.len(), 1);
         let code = codes.into_iter().next().unwrap().unwrap();
-        code.decode().unwrap().payload.as_slice().to_vec()
+        code.decode().unwrap().payload.to_vec()
     }
 
     #[test]

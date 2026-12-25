@@ -728,7 +728,7 @@ impl<'a> FoldedText<'a> {
         if idx + 7 > n {
             return None;
         }
-        if self.char_at(idx) != 'q' || !matches!(self.char_at(idx + 1), '1' | '2' | '3' | '4') {
+        if self.char_at(idx) != 'q' || !matches!(self.char_at(idx + 1), '1'..='4') {
             return None;
         }
         let mut j = idx + 2;
