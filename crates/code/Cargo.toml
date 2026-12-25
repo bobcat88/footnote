@@ -35,6 +35,7 @@ rustc-hash.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["trace"] }
 
 [lints]
 workspace = true
