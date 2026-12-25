@@ -990,7 +990,7 @@ fn check_wac_in_tail(tail: &mut Vec<u8>, chunk: &[u8]) -> bool {
 /// Runs `cmd` and returns its output (`None` once it outgrew the store and was spooled or streamed), its exit code,
 /// and whether Windows Application Control blocked a program it started. With `stop_on_wac` (cargo), the first block
 /// ends the run.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn spawn_and_capture(
     cmd: &[String],
     raw_stderr: bool,
