@@ -1,9 +1,11 @@
 //! Pending and handoff reads and the startup pack.
 
 use super::{
-    Connection, Context, Hydrated, PUBLIC_MEMORY, Result, ScopeFilter, Value, has_handoff_context,
-    has_tags, json, live_where, normalize_scope, params, retire, rows_where,
+    Connection, Context, Hydrated, MEMORY_SCOPE, PUBLIC_MEMORY, Result, ScopeFilter, Value,
+    has_handoff_context, json, live_where, normalize_scope, params, retire, rows_where,
 };
+use crate::metadata::{SideTables, side_tables};
+use footnote_search::store::PACK_ORDER_KINDS;
 
 pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(
@@ -49,9 +51,10 @@ fn handoff(
     branch_or_worktree: Option<&str>,
     since: &str,
     today: &str,
+    has_context: bool,
 ) -> Result<Option<Value>> {
     let bw = branch_or_worktree.map(str::trim).filter(|s| !s.is_empty());
-    let context = if has_handoff_context(c)? {
+    let context = if has_context {
         " AND (SELECT context FROM memory_handoff_context hc WHERE hc.source_id=s.id) IS ?4"
     } else if bw.is_some() {
         return Ok(None);
@@ -59,7 +62,7 @@ fn handoff(
         ""
     };
     let mut s = c.prepare(&format!(
-        "{} AND m.kind='session' AND m.observed_at BETWEEN ?2 AND ?3
+        "{} AND m.kind='session' AND {PACK_ORDER_KINDS} AND m.observed_at BETWEEN ?2 AND ?3
          AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff'){context}
          ORDER BY m.observed_at DESC, c.id DESC LIMIT 1",
         rows_where(&live_where(ScopeFilter::Exact("?1")))
@@ -149,21 +152,30 @@ pub fn startup_pack(
     )
 }
 
-fn pack_buckets(
-    mode: PackMode,
-    project: &str,
-    tagged: bool,
-) -> (&'static str, Vec<(bool, String)>) {
-    let binding = "m.kind='preference' AND EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='binding')";
-    match mode {
+/// One selection step of a pack: the memories of the global scope or of the project that pass `filter`.
+struct PackBucket {
+    global: bool,
+    /// Every row counts against the compact binding budget.
+    binding: bool,
+    filter: String,
+}
+
+fn pack_buckets(mode: PackMode, project: &str, tagged: bool) -> (&'static str, Vec<PackBucket>) {
+    let preference = format!("m.kind='preference' AND {PACK_ORDER_KINDS}");
+    let binding = format!(
+        "{preference} AND EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='binding')"
+    );
+    let (name, buckets) = match mode {
         PackMode::Full => {
-            let mut b = vec![(true, "m.kind='preference'".to_string())];
+            let mut b = vec![(true, preference.clone())];
             if !project.is_empty() {
-                b.push((false, "m.kind='preference'".to_string()));
+                b.push((false, preference.clone()));
                 b.push((false, "m.kind IN ('fact','fix')".to_string()));
                 b.push((
                     false,
-                    "m.kind='session' AND m.observed_at BETWEEN ?2 AND ?3".to_string(),
+                    format!(
+                        "m.kind='session' AND {PACK_ORDER_KINDS} AND m.observed_at BETWEEN ?2 AND ?3"
+                    ),
                 ));
             }
             b.push((true, "m.kind IN ('fact','fix')".to_string()));
@@ -171,9 +183,9 @@ fn pack_buckets(
         }
         PackMode::Binding => {
             let b = if tagged {
-                let mut v = vec![(true, binding.to_string())];
+                let mut v = vec![(true, binding.clone())];
                 if !project.is_empty() {
-                    v.push((false, binding.to_string()));
+                    v.push((false, binding.clone()));
                 }
                 v
             } else {
@@ -183,9 +195,9 @@ fn pack_buckets(
         }
         PackMode::Compact => {
             let b = if tagged {
-                let mut v = vec![(true, binding.to_string())];
+                let mut v = vec![(true, binding.clone())];
                 if !project.is_empty() {
-                    v.push((false, binding.to_string()));
+                    v.push((false, binding.clone()));
                     v.push((
                         false,
                         "m.kind IN ('fact','fix') AND EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='project-context')".to_string(),
@@ -197,7 +209,16 @@ fn pack_buckets(
             };
             ("compact", b)
         }
-    }
+    };
+    let buckets = buckets
+        .into_iter()
+        .map(|(global, filter)| PackBucket {
+            global,
+            binding: mode == PackMode::Compact && filter == binding,
+            filter,
+        })
+        .collect();
+    (name, buckets)
 }
 
 struct PackAccumulator {
@@ -238,10 +259,18 @@ impl PackAccumulator {
         self.mode == PackMode::Compact && kind == "preference"
     }
 
-    /// Whether `n` more characters fit the pack budget and, for a binding preference, the compact binding budget.
+    /// Characters left in the pack budget and, for a binding preference, in the compact binding budget.
+    fn remaining(&self, is_binding: bool) -> usize {
+        let left = self.max_chars - self.used;
+        if is_binding {
+            left.min(COMPACT_BINDING_CHARS - self.binding_chars)
+        } else {
+            left
+        }
+    }
+
     fn fits(&self, is_binding: bool, n: usize) -> bool {
-        n <= self.max_chars - self.used
-            && (!is_binding || self.binding_chars + n <= COMPACT_BINDING_CHARS)
+        n <= self.remaining(is_binding)
     }
 
     fn try_push(
@@ -290,14 +319,29 @@ impl PackAccumulator {
         Ok(())
     }
 
-    fn hydrate(&mut self, c: &Connection) {
+    fn hydrate(&mut self, c: &Connection, tables: SideTables) {
         let pack_ids: Vec<i64> = self.out.iter().filter_map(|v| v["id"].as_i64()).collect();
         // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-        let mut hydrated = Hydrated::load(c, &pack_ids).unwrap_or_default();
+        let mut hydrated = Hydrated::load_with(c, &pack_ids, tables).unwrap_or_default();
         for v in &mut self.out {
             hydrated.attach_take(v);
         }
     }
+}
+
+/// The next rows of a bucket, newest first, in the shape [`row`] reads. `text` is NULL when it is longer than `?4` bytes:
+/// `octet_length` takes the size from the row header, so an oversized text is never read.
+fn bucket_sql(live: &str, filter: &str, after_cursor: bool) -> String {
+    let after = if after_cursor {
+        " AND (m.observed_at<?6 OR (m.observed_at=?6 AND c.id<?7))"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT c.id,m.kind,{MEMORY_SCOPE},m.observed_at,CASE WHEN octet_length(c.text)<=?4 THEN c.text END
+         FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+         WHERE {live} AND ({filter}){after} ORDER BY m.observed_at DESC, c.id DESC LIMIT ?5"
+    )
 }
 
 fn fill_pack_bucket(
@@ -306,15 +350,16 @@ fn fill_pack_bucket(
     project: &str,
     since: &str,
     today: &str,
-    scope_global: bool,
-    filter: &str,
+    bucket: &PackBucket,
 ) -> Result<bool> {
-    let base_where = rows_where(&live_where(if scope_global {
+    let filter = &bucket.filter;
+    let live = live_where(if bucket.global {
         ScopeFilter::Exact("'global'")
     } else {
         ScopeFilter::Exact("?1")
-    }));
+    });
     if acc.is_full() {
+        let base_where = rows_where(&live);
         if !acc.truncated {
             let exists_sql = if let Some(hid) = acc.delivered_handoff {
                 format!("{base_where} AND ({filter}) AND c.id != {hid} LIMIT ?4")
@@ -334,20 +379,30 @@ fn fill_pack_bucket(
         if acc.is_full() {
             break;
         }
-        let batch_limit = (acc.limit - acc.out.len()).saturating_mul(2).clamp(16, 64) as i64;
-        let mut s = if cursor.is_some() {
-            c.prepare_cached(&format!(
-                "{base_where} AND ({filter}) AND (m.observed_at<?4 OR (m.observed_at=?4 AND c.id<?5)) ORDER BY m.observed_at DESC, c.id DESC LIMIT ?6"
-            ))?
+        let budget = acc.remaining(bucket.binding);
+        let batch_limit = if budget > 0 {
+            (acc.limit - acc.out.len()).saturating_mul(2).clamp(16, 64) as i64
+        } else if acc.truncated {
+            return Ok(false);
         } else {
-            c.prepare_cached(&format!(
-                "{base_where} AND ({filter}) ORDER BY m.observed_at DESC, c.id DESC LIMIT ?4"
-            ))?
+            // Nothing more fits: one row is enough to know the pack is truncated.
+            1
         };
+        // A character takes at most 4 bytes, so a longer text cannot fit.
+        let max_bytes = i64::try_from(budget.saturating_mul(4)).unwrap_or(i64::MAX);
+        let mut s = c.prepare_cached(&bucket_sql(&live, filter, cursor.is_some()))?;
         let mut rows = if let Some((ref obs, id)) = cursor {
-            s.query(params![project, since, today, obs, id, batch_limit])?
+            s.query(params![
+                project,
+                since,
+                today,
+                max_bytes,
+                batch_limit,
+                obs,
+                id
+            ])?
         } else {
-            s.query(params![project, since, today, batch_limit])?
+            s.query(params![project, since, today, max_bytes, batch_limit])?
         };
         let mut seen = 0i64;
         let mut last: Option<(String, i64)> = None;
@@ -355,7 +410,9 @@ fn fill_pack_bucket(
             seen += 1;
             let id: i64 = r.get(0)?;
             let obs = r.get_ref(3)?.as_str()?;
-            last = Some((obs.to_owned(), id));
+            if seen == batch_limit {
+                last = Some((obs.to_owned(), id));
+            }
             if acc.delivered_handoff == Some(id) {
                 continue;
             }
@@ -363,12 +420,21 @@ fn fill_pack_bucket(
                 acc.truncated = true;
                 break;
             }
+            if acc.remaining(bucket.binding) == 0 {
+                acc.truncated = true;
+                return Ok(false);
+            }
+            let Some(text) = r.get_ref(4)?.as_str_or_null()? else {
+                acc.truncated = true;
+                continue;
+            };
             let kind = r.get_ref(1)?.as_str()?;
-            let text = r.get_ref(4)?.as_str()?;
-            let n = text.chars().count();
-            let _ = acc.try_push(id, kind, n, || row(r).map_err(Into::into))?;
+            let scope = r.get_ref(2)?.as_str()?;
+            let _ = acc.try_push(id, kind, text.chars().count(), || {
+                Ok(json!({"id": id, "kind": kind, "scope": scope, "observed_at": obs, "text": text}))
+            })?;
         }
-        if seen < batch_limit || last.is_none() {
+        if last.is_none() {
             break;
         }
         cursor = last;
@@ -450,14 +516,22 @@ fn build_pack(
         .as_deref()
         .filter(|p| !matches!(*p, "" | "global" | "personal"))
         .unwrap_or("");
-    let tagged = has_tags(c)?;
+    let tables = side_tables(c)?;
+    let tagged = tables.tags();
     let (name, buckets) = pack_buckets(mode, p, tagged);
     let handoff = if let PackReader::Startup(branch_or_worktree) = reader
         && tagged
         && !p.is_empty()
         && mode != PackMode::Binding
     {
-        handoff(c, p, branch_or_worktree, since, today)?
+        handoff(
+            c,
+            p,
+            branch_or_worktree,
+            since,
+            today,
+            tables.handoff_context(),
+        )?
     } else {
         None
     };
@@ -466,14 +540,14 @@ fn build_pack(
     if let Some(v) = handoff {
         acc.push_handoff(v)?;
     }
-    let guard = crate::scope::recall_guard_with_handoff(tagged, crate::has_handoff_context(c)?);
-    for (scope_global, mut filter) in buckets {
-        filter.push_str(&guard);
-        if fill_pack_bucket(c, &mut acc, p, since, today, scope_global, &filter)? {
+    let guard = crate::scope::recall_guard_with_handoff(tagged, tables.handoff_context());
+    for mut bucket in buckets {
+        bucket.filter.push_str(&guard);
+        if fill_pack_bucket(c, &mut acc, p, since, today, &bucket)? {
             break;
         }
     }
-    acc.hydrate(c);
+    acc.hydrate(c, tables);
     Ok((
         json!({"kind": "memory_pack", "mode": name, "project": project, "chars": acc.used, "memories": acc.out,
                "truncated": acc.truncated,
@@ -1159,6 +1233,222 @@ mod tests {
             allocs <= 320,
             "startup_pack(Compact) allocs={allocs} exceeded ceiling 320"
         );
+        Ok(())
+    }
+
+    /// `n` memories written straight into the tables, each dated later than the one before.
+    fn seed(
+        c: &Connection,
+        n: usize,
+        kind: &str,
+        scope: &str,
+        tag: &str,
+        text: &str,
+    ) -> Result<()> {
+        for i in 0..n {
+            c.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('m',?1,?1,1,'indexed','memory-v1')",
+                [format!("memory:{kind}-{scope}-{tag}-{i}")],
+            )?;
+            let source = c.last_insert_rowid();
+            let day = format!(
+                "20{:02}-{:02}-{:02}",
+                10 + i / 336,
+                1 + i / 28 % 12,
+                1 + i % 28
+            );
+            c.execute(
+                "INSERT INTO memories VALUES(?1,?2,?3,?4,NULL,NULL)",
+                params![source, kind, scope, day],
+            )?;
+            if !tag.is_empty() {
+                c.execute(
+                    "INSERT INTO memory_tags(source_id,tag) VALUES(?1,?2)",
+                    params![source, tag],
+                )?;
+            }
+            footnote_search::store::add_chunk(c, source, "h", None, 1, &format!("{text}{i}"), "")?;
+        }
+        Ok(())
+    }
+
+    fn seeded() -> Result<(tempfile::TempDir, Connection)> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        // Creates the lazy side tables.
+        remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "other", "text": "seed", "observed_at": "2026-12-03", "tags": ["x"]}]),
+            &[],
+            "cli",
+        )?;
+        Ok((dir, c))
+    }
+
+    /// Run `f` and return the SQL of the statements it ran.
+    fn traced<T>(c: &mut Connection, f: impl FnOnce(&Connection) -> T) -> (T, Vec<String>) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        c.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |e: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = e {
+                    sink.lock().unwrap().push(sql.to_string());
+                }
+            }),
+        )
+        .unwrap();
+        let out = f(c);
+        c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+        let run = seen.lock().unwrap().clone();
+        (out, run)
+    }
+
+    fn compact(c: &Connection, max_chars: usize) -> Result<Value> {
+        let (since, today) = ("2000-01-01", "2030-01-01");
+        Ok(startup_pack(
+            c,
+            Some("proj"),
+            max_chars,
+            usize::MAX,
+            since,
+            today,
+            PackMode::Compact,
+        )?
+        .0)
+    }
+
+    #[test]
+    fn exhausted_binding_budget_stops_the_bucket_and_keeps_later_buckets() -> Result<()> {
+        let (_dir, mut c) = seeded()?;
+        // Texts of 100 characters: eight fill the 800-character budget exactly.
+        for i in 0..300 {
+            seed(
+                &c,
+                1,
+                "preference",
+                "global",
+                &format!("t{i}"),
+                &"p".repeat(99),
+            )?;
+        }
+        c.execute(
+            "UPDATE memory_tags SET tag='binding' WHERE tag LIKE 't%'",
+            [],
+        )?;
+        seed(&c, 1, "preference", "proj", "binding", "project rule ")?;
+        seed(&c, 1, "fact", "proj", "project-context", "context ")?;
+        let (pack, run) = traced(&mut c, |c| compact(c, 3000));
+        let pack = pack?;
+        let texts: Vec<&str> = pack["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts.len(), 9, "{texts:?}");
+        assert_eq!(
+            texts[8], "context 0",
+            "a full binding budget keeps project context"
+        );
+        assert_eq!(pack["truncated"], true);
+        let batches = run.iter().filter(|s| s.contains("octet_length")).count();
+        assert_eq!(
+            batches, 2,
+            "one batch per bucket that can add rows: {run:#?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exactly_spent_binding_budget_is_not_truncated_until_a_row_is_left_out() -> Result<()> {
+        let (_dir, c) = seeded()?;
+        seed(&c, 8, "preference", "global", "binding", &"p".repeat(99))?;
+        assert_eq!(compact(&c, 3000)?["truncated"], false);
+        seed(&c, 1, "preference", "proj", "binding", "project rule ")?;
+        let pack = compact(&c, 3000)?;
+        assert_eq!(pack["truncated"], true, "{pack}");
+        assert_eq!(pack["memories"].as_array().unwrap().len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_text_is_skipped_and_an_older_smaller_one_still_fits() -> Result<()> {
+        let (_dir, c) = seeded()?;
+        seed(
+            &c,
+            1,
+            "preference",
+            "global",
+            "binding",
+            &"\u{1F980}".repeat(19),
+        )?;
+        c.execute(
+            "UPDATE memories SET observed_at='2010-01-01' WHERE kind='preference'",
+            [],
+        )?;
+        seed(
+            &c,
+            70,
+            "preference",
+            "proj",
+            "binding",
+            &"long ".repeat(300),
+        )?;
+        seed(&c, 1, "fact", "proj", "project-context", "ok ")?;
+        // 20 characters of up to 4 bytes fit a budget of 24, then 4 characters are left for "ok 0".
+        let pack = compact(&c, 24)?;
+        let mems = pack["memories"].as_array().unwrap();
+        assert_eq!(mems.len(), 2, "{pack}");
+        assert_eq!(mems[0]["text"].as_str().unwrap().chars().count(), 20);
+        assert_eq!(mems[1]["text"], "ok 0");
+        assert_eq!(
+            (&pack["chars"], &pack["truncated"]),
+            (&json!(24), &json!(true))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_reads_are_ordered_by_the_pack_index() -> Result<()> {
+        let (_dir, mut c) = seeded()?;
+        seed(&c, 300, "preference", "proj", "binding", "rule ")?;
+        seed(&c, 300, "session", "proj", "handoff", "note ")?;
+        for analyzed in [false, true] {
+            if analyzed {
+                c.execute_batch("ANALYZE")?;
+            }
+            let (pack, run) = traced(&mut c, |c| compact(c, 3000));
+            pack?;
+            let binding = run
+                .iter()
+                .find(|s| s.contains("octet_length") && s.contains("=?1)"))
+                .unwrap();
+            let handoff = run
+                .iter()
+                .find(|s| s.contains("BETWEEN ?2 AND ?3"))
+                .unwrap();
+            for sql in [binding, handoff] {
+                let mut s = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let nulls = vec![rusqlite::types::Null; s.parameter_count()];
+                let plan: Vec<String> = s
+                    .query_map(rusqlite::params_from_iter(nulls), |r| r.get(3))?
+                    .collect::<rusqlite::Result<_>>()?;
+                eprintln!("analyzed={analyzed} {plan:#?}");
+                assert!(
+                    plan[0].contains("SEARCH m USING")
+                        && plan[0].contains("memory_scope_norm_kind_obs"),
+                    "{plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|d| d == "USE TEMP B-TREE FOR ORDER BY"),
+                    "{plan:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

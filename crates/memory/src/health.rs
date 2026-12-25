@@ -53,6 +53,17 @@ pub(crate) struct Expired {
     pub observed_at: String,
 }
 
+/// `CROSS JOIN` keeps `memories` outer, so SQLite reads the few session rows instead of every indexed source.
+fn expired_sql(saved: &str, handoff: &str, scope_clause: &str) -> String {
+    format!(
+        "SELECT s.id, ch.id, {MEMORY_SCOPE}, m.observed_at, {saved}, {handoff}
+         FROM memories m CROSS JOIN sources s ON s.id=m.source_id CROSS JOIN chunks ch ON ch.source_id=s.id
+         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}<>'global' AND m.kind='session'
+           {scope_clause}
+         ORDER BY ch.id"
+    )
+}
+
 /// Live, public, non-global `session` memories past their lifetime at `now`; `scope` narrows to one scope.
 pub(crate) fn expired_sessions(
     c: &Connection,
@@ -76,13 +87,7 @@ pub(crate) fn expired_sessions(
     } else {
         String::new()
     };
-    let mut stmt = c.prepare(&format!(
-        "SELECT s.id, ch.id, {MEMORY_SCOPE}, m.observed_at, {saved}, {handoff}
-         FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id
-         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}<>'global' AND m.kind='session'
-           {scope_clause}
-         ORDER BY ch.id"
-    ))?;
+    let mut stmt = c.prepare(&expired_sql(saved, handoff, &scope_clause))?;
     let map_row = |r: &rusqlite::Row<'_>| {
         Ok((
             Expired {
@@ -119,6 +124,8 @@ pub(crate) fn retire_status(e: &Expired) -> &'static str {
 
 /// Retire (or, with `dry_run`, only list) the handoffs and session notes past their lifetime at `now`.
 ///
+/// The first read takes no lock: a run that finds nothing past its lifetime never waits for a writer or blocks one.
+///
 /// Returns `{dry_run, handoff_ttl_hours, session_ttl_days, handoffs, sessions, retired | would_retire: [...]}`.
 pub fn memory_health(
     c: &mut Connection,
@@ -126,11 +133,13 @@ pub fn memory_health(
     now: i64,
     dry_run: bool,
 ) -> Result<Value> {
-    let found = if dry_run {
-        expired_sessions(c, None, ttl, now)?
+    let found = expired_sessions(c, None, ttl, now)?;
+    let found = if dry_run || found.is_empty() {
+        found
     } else {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::metadata::ensure_candidate_generation(&tx)?;
+        // Read again under the write lock: another process may have retired or restored some since.
         let found = expired_sessions(&tx, None, ttl, now)?;
         for e in &found {
             retire(&tx, e.source_id, retire_status(e))?;
@@ -159,4 +168,75 @@ pub fn memory_health(
     });
     report[if dry_run { "would_retire" } else { "retired" }] = Value::Array(list);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_plan(c: &Connection) -> Result<Vec<String>> {
+        Ok(c.prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            expired_sql("NULL", "0", "")
+        ))?
+        .query_map([], |r| r.get(3))?
+        .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn expiry_check_reads_session_rows_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mem.db");
+        let c = footnote_search::store::open(&path, true)?;
+        for i in 0..2_000 {
+            c.execute("INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('m',?1,?1,1,'indexed','memory-v1')", [format!("memory:{i}")])?;
+            let kind = if i % 25 == 0 { "session" } else { "fact" };
+            c.execute(
+                "INSERT INTO memories VALUES(?1,?2,'proj','2020-01-01',NULL,NULL)",
+                rusqlite::params![c.last_insert_rowid(), kind],
+            )?;
+        }
+        for analyzed in [false, true] {
+            if analyzed {
+                c.execute_batch("ANALYZE")?;
+            }
+            let plan = session_plan(&c)?;
+            eprintln!("analyzed={analyzed} {plan:#?}");
+            assert!(plan[0].contains("memory_sessions_by_obs"), "{plan:?}");
+        }
+        // A file from before the index still answers read-only, and gains it on the next writable open.
+        c.execute_batch(
+            "DROP INDEX memory_sessions_by_obs; DROP INDEX memory_scope_norm_kind_obs",
+        )?;
+        drop(c);
+        let ro = footnote_search::store::open(&path, false)?;
+        assert!(expired_sessions(&ro, None, &MemoryTtl::default(), 1_800_000_000)?.is_empty());
+        drop(ro);
+        let rw = footnote_search::store::open(&path, true)?;
+        assert!(session_plan(&rw)?[0].contains("memory_sessions_by_obs"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_check_with_nothing_to_retire_takes_no_write_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mem.db");
+        let mut c = footnote_search::store::open(&path, true)?;
+        let writer = footnote_search::store::open(&path, true)?;
+        let item = json!([{"kind": "session", "scope": "proj", "text": "a note", "observed_at": "2026-12-03"}]);
+        crate::remember(&mut c, &item, &[], "cli")?;
+        c.busy_timeout(std::time::Duration::ZERO)?;
+        let saved = end_of_day("2026-12-03").unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        let report = memory_health(&mut c, &MemoryTtl::default(), saved, false)?;
+        assert_eq!(report["retired"], json!([]));
+        assert_eq!(report["dry_run"], false);
+        // With something to retire it needs the lock, and says so instead of skipping.
+        let later = saved + 400 * DAY;
+        assert!(memory_health(&mut c, &MemoryTtl::default(), later, false).is_err());
+        writer.execute_batch("ROLLBACK")?;
+        let report = memory_health(&mut c, &MemoryTtl::default(), later, false)?;
+        assert_eq!(report["sessions"], 1, "{report}");
+        Ok(())
+    }
 }
