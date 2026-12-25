@@ -91,6 +91,9 @@ pub(crate) fn keep_heap_out_of_crash_reports() {
 #[path = "reader_pool.rs"]
 pub(crate) mod reader_pool;
 
+#[path = "search_batch.rs"]
+pub(crate) mod search_batch;
+
 /// Open a database: an encrypted personal store through its key, anything else as before.
 pub fn open(path: &Path, write: bool) -> Result<rusqlite::Connection> {
     if write {
@@ -331,7 +334,7 @@ fn classify(command: &Action, has_db: bool) -> Family {
             }
         }
         Action::RebuildEmbeddings { .. }
-        | Action::Search { .. }
+        | Action::Search { batch: None, .. }
         | Action::Get { .. }
         | Action::Propose { .. }
         | Action::Validate { .. }
@@ -403,7 +406,10 @@ fn classify(command: &Action, has_db: bool) -> Family {
         Action::Personal { .. } => Family::Front,
         #[cfg(feature = "library")]
         Action::PdfExtract { .. } => Family::Front,
-        Action::ProseLint { .. } | Action::Hook { .. } | Action::Run { .. } => Family::Front,
+        Action::Search { batch: Some(_), .. }
+        | Action::ProseLint { .. }
+        | Action::Hook { .. }
+        | Action::Run { .. } => Family::Front,
     }
 }
 
@@ -1032,6 +1038,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
         Action::RebuildEmbeddings { model } => rebuild_embeddings_command(&mut c, &model),
         Action::Search {
             query,
+            batch,
             mode,
             model,
             strict_hybrid,
@@ -1042,6 +1049,10 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             status,
             per_source,
         } => {
+            if batch.is_some() {
+                bail!("internal error: no handler for search-batch");
+            }
+            let query = query.ok_or_else(|| anyhow::anyhow!("search query is required"))?;
             let filters = crate::records::Filters {
                 technology,
                 project,
@@ -2618,6 +2629,7 @@ fn action_name(a: &Action) -> &'static str {
         #[cfg(feature = "library")]
         Action::Index { .. } => "index",
         Action::RebuildEmbeddings { .. } => "rebuild-embeddings",
+        Action::Search { batch: Some(_), .. } => "search-batch",
         Action::Search { mode, .. } => match mode.as_deref() {
             Some("hybrid") => "search-hybrid",
             Some(_) => "search-lexical",
@@ -3101,6 +3113,16 @@ fn run_cli(cli: Cli) {
             footnote_library::extract::register_self_pdf_extractor(exe);
         }
     }
+    if let Action::Search {
+        batch: Some(src), ..
+    } = &cli.command
+    {
+        let code = search_batch::run_cli(cli.db.as_deref(), src);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     // `footnote run` emits the filtered/raw command output directly and preserves the exact child exit code.
     if let Action::Run {
         raw,
@@ -3331,6 +3353,7 @@ mod classify_tests {
             (&["corpora"], Family::Report),
             (&["find", "q"], Family::Report),
             (&["hook"], Family::Front),
+            (&["search", "--batch", "-"], Family::Front),
             (&["run", "--", "git", "status"], Family::Front),
         ];
         #[cfg(feature = "code")]

@@ -31,6 +31,7 @@ mod records;
 mod run;
 mod run_search;
 mod safety;
+mod search_batch;
 mod search_default;
 #[cfg(all(feature = "code", feature = "memory"))]
 mod stack;

@@ -172,7 +172,27 @@ pub(crate) enum Action {
     /// Search a corpus with lexical or hybrid retrieval.
     #[command(display_order = 31)]
     Search {
-        query: String,
+        #[arg(required_unless_present = "batch")]
+        query: Option<String>,
+        /// Read JSONL search requests from stdin (`-`), reusing loaded embedding models across databases
+        #[arg(
+            long,
+            value_name = "SRC",
+            value_parser = ["-"],
+            conflicts_with_all = [
+                "query",
+                "mode",
+                "model",
+                "strict_hybrid",
+                "limit",
+                "technology",
+                "project",
+                "tested_version",
+                "status",
+                "per_source",
+            ]
+        )]
+        batch: Option<String>,
         /// Default: hybrid when the corpus has vectors from models installed in Footnote's models folder, otherwise lexical
         #[arg(long, value_parser = ["lexical", "hybrid"])]
         mode: Option<String>,
