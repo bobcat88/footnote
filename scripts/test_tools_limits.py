@@ -26,8 +26,10 @@ extract = load("extract")
 
 
 class FakePage:
-    def __init__(self, text):
+    def __init__(self, text, size=(10, 10)):
         self.text = text
+        self.size = size
+        self.render = mock.Mock()
 
     def get_textpage(self):
         return mock.Mock(
@@ -36,15 +38,15 @@ class FakePage:
         )
 
     def get_size(self):
-        return (10, 10)
+        return self.size
 
     def close(self):
         pass
 
 
 class FakeDoc:
-    def __init__(self, texts):
-        self.pages = [FakePage(t) for t in texts]
+    def __init__(self, texts, size=(10, 10)):
+        self.pages = [FakePage(t, size=size) for t in texts]
 
     def __len__(self):
         return len(self.pages)
@@ -56,14 +58,17 @@ class FakeDoc:
         pass
 
 
-def run_extract(texts):
+def run_extract(texts, *, size=(10, 10), needs_ocr=False, doc_out=None):
     pdfium = mock.MagicMock()
-    pdfium.PdfDocument.return_value = FakeDoc(texts)
+    doc = FakeDoc(texts, size=size)
+    if doc_out is not None:
+        doc_out.append(doc)
+    pdfium.PdfDocument.return_value = doc
     stubs = {m: mock.MagicMock() for m in STUBS}
     stubs["pypdfium2"] = pdfium
     with mock.patch.dict(sys.modules, stubs), \
-            mock.patch.object(extract, "_inspect_page_objects", return_value=(False, 0.0, False)), \
-            mock.patch.object(extract, "page_needs_ocr", return_value=False), \
+            mock.patch.object(extract, "_inspect_page_objects", return_value=(needs_ocr, 1.0 if needs_ocr else 0.0, needs_ocr)), \
+            mock.patch.object(extract, "page_needs_ocr", return_value=needs_ocr), \
             mock.patch.object(extract.importlib.metadata, "version", return_value="0"):
         return extract.extract(Path("x.pdf"))
 
@@ -99,6 +104,40 @@ class ExtractLimit(unittest.TestCase):
         with mock.patch.object(extract.ctypes, "byref", side_effect=lambda x: x):
             extract._inspect_page_objects(pdfium_c, "page", 1000.0)
         self.assertLessEqual(pdfium_c.FPDFPageObj_GetType.call_count, extract.MAX_FORM_VISITS)
+
+    def test_thin_sliver_page_pixel_bounds_block_render(self):
+        docs = []
+        with self.assertRaisesRegex(ValueError, "image pixel limit exceeded"):
+            run_extract([""], size=(1e-6, 1e9), needs_ocr=True, doc_out=docs)
+        self.assertEqual(len(docs), 1)
+        docs[0].pages[0].render.assert_not_called()
+
+    def test_flat_page_object_count_caps_get_object_calls(self):
+        pdfium_c = mock.MagicMock()
+        pdfium_c.FPDF_PAGEOBJ_FORM = 5
+        pdfium_c.FPDF_PAGEOBJ_IMAGE = 3
+        pdfium_c.FPDF_PAGEOBJ_TEXT = 1
+        pdfium_c.FPDFPage_CountObjects.return_value = 100_000
+        pdfium_c.FPDFPage_GetObject.return_value = "text_obj"
+        pdfium_c.FPDFPageObj_GetType.return_value = 1
+        with mock.patch.object(extract.ctypes, "byref", side_effect=lambda x: x):
+            extract._inspect_page_objects(pdfium_c, "page", 1000.0)
+        self.assertLessEqual(pdfium_c.FPDFPage_GetObject.call_count, extract.MAX_FORM_VISITS)
+
+    def test_flat_form_object_count_caps_get_object_calls(self):
+        pdfium_c = mock.MagicMock()
+        pdfium_c.FPDF_PAGEOBJ_FORM = 5
+        pdfium_c.FPDF_PAGEOBJ_IMAGE = 3
+        pdfium_c.FPDF_PAGEOBJ_TEXT = 1
+        pdfium_c.FPDFPage_CountObjects.return_value = 1
+        pdfium_c.FPDFPage_GetObject.return_value = "root_form"
+        pdfium_c.FPDFPageObj_GetMatrix.return_value = 0
+        pdfium_c.FPDFFormObj_CountObjects.return_value = 100_000
+        pdfium_c.FPDFFormObj_GetObject.return_value = "text_child"
+        pdfium_c.FPDFPageObj_GetType.side_effect = lambda obj: 5 if obj == "root_form" else 1
+        with mock.patch.object(extract.ctypes, "byref", side_effect=lambda x: x):
+            extract._inspect_page_objects(pdfium_c, "page", 1000.0)
+        self.assertLessEqual(pdfium_c.FPDFFormObj_GetObject.call_count, extract.MAX_FORM_VISITS)
 
 
 class ExtractEntryPoint(unittest.TestCase):

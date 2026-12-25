@@ -1,7 +1,9 @@
+use super::urls::normalize;
 use super::{Deserialize, Duration, Serialize, SystemTime, UNIX_EPOCH, Url};
 use crate::http;
 pub(super) use crate::http::{
-    call_validated, host_matches, is_loopback_host, pinned_host_for, validate_target,
+    call_validated, call_validated_hops, host_matches, is_loopback_host, pinned_host_for,
+    validate_target,
 };
 #[cfg(test)]
 pub(super) use crate::http::{is_private_or_special_ip, loopback_name, validate_hop_url};
@@ -94,14 +96,30 @@ pub(super) enum Fetch {
     Failed,
 }
 
+/// Whether robots.txt lets a redirect lead to `hop`: both the address requested and the normalized one a page is
+/// stored under must be allowed.
+pub(super) fn allows_redirect(robots: Option<&crate::robots::Robot>, hop: &Url) -> bool {
+    robots.is_none_or(|r| r.allowed_url(hop) && r.allowed_url(&normalize(hop.clone())))
+}
+
+/// GET `url`. A redirect to a page `robots` disallows is `Failed`, and that page is not requested.
 pub(super) fn fetch(
     agent: &ureq::Agent,
     url: &Url,
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
+    robots: Option<&crate::robots::Robot>,
 ) -> Fetch {
-    let (mut r, last) = match call_validated(agent, url, allow_loopback, allowed_hosts, None, None)
-    {
+    let answer = call_validated_hops(
+        agent,
+        url,
+        allow_loopback,
+        allowed_hosts,
+        None,
+        None,
+        &mut |hop| allows_redirect(robots, hop),
+    );
+    let (mut r, last) = match answer {
         Ok(pair) => pair,
         Err(ureq::Error::Timeout(_)) => return Fetch::SlowDown(Duration::from_secs(2)),
         Err(_) => return Fetch::Failed,
@@ -126,19 +144,6 @@ pub(super) fn retry_after(r: &ureq::http::Response<ureq::Body>) -> Duration {
         .unwrap_or(2)
         .clamp(1, 60);
     Duration::from_secs(wait)
-}
-
-/// Body and final URL (after redirects) of a successful text response.
-pub(super) fn get(
-    agent: &ureq::Agent,
-    url: &Url,
-    allow_loopback: bool,
-    allowed_hosts: Option<&[String]>,
-) -> Option<(String, Url, String)> {
-    match fetch(agent, url, allow_loopback, allowed_hosts) {
-        Fetch::Page(p) => Some((p.body, p.last, p.kind)),
-        _ => None,
-    }
 }
 
 pub(super) fn page(r: &mut ureq::http::Response<ureq::Body>, url: &Url) -> Option<FetchedPage> {

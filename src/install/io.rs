@@ -200,6 +200,13 @@ pub(super) fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
+fn changed_while_updating(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} changed while it was being updated (the agent is probably running); close it and re-run install",
+        path.display()
+    )
+}
+
 /// Replace `path` through a temp file beside the real target and `persist_temp`, so a crash never leaves a
 /// half-written agent config, symlinks stay intact (#558), file permissions (or `0600` for missing private configs)
 /// are preserved, and Windows sharing denials are retried. Agents such as Claude Code rewrite their own file while
@@ -213,10 +220,7 @@ pub(super) fn replace_atomically(
     #[cfg(test)]
     replace_hook("before-check", path)?;
     if &file_stamp(path) != read_stamp {
-        bail!(
-            "{} changed while it was being updated (the agent is probably running); close it and re-run install",
-            path.display()
-        );
+        return Err(changed_while_updating(path));
     }
     let target = resolve_write_target(path)?;
     let is_private = is_private_config(path) || is_private_config(&target);
@@ -262,10 +266,7 @@ pub(super) fn replace_atomically(
     replace_hook("temp-written", &target)?;
     // Re-verify just before the swap: a writer or a swapped link since the first check must not be overwritten.
     if &file_stamp(path) != read_stamp || resolve_write_target(path)? != target {
-        bail!(
-            "{} changed while it was being updated (the agent is probably running); close it and re-run install",
-            path.display()
-        );
+        return Err(changed_while_updating(path));
     }
     crate::atomic::persist_temp(tmp, &target).map_err(|e| {
         match e.downcast::<tempfile::PersistError>() {
@@ -314,8 +315,10 @@ pub(super) fn codex_server(
     let stamp = file_stamp(path);
     let existing =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    #[cfg(test)]
+    replace_hook("after-read", path)?;
     if !has_toml_table(&existing, name)? {
-        return append_once_unchecked(path, &block, dry_run);
+        return append_block(path, &stamp, existing, &block, dry_run);
     }
     if toml_table_matches(&existing, name, &block)? {
         return Ok("already registered");
@@ -339,17 +342,15 @@ pub(super) fn codex_server(
     Ok("already registered")
 }
 
-pub(super) fn append_once_unchecked(
+/// Append `block` to the text the caller already read. `stamp` must be the one taken before that read: reading again
+/// here would accept a concurrent edit that the caller's checks never saw, and could add a table or block twice.
+pub(super) fn append_block(
     path: &Path,
+    stamp: &Option<(std::time::SystemTime, u64)>,
+    existing: String,
     block: &str,
     dry_run: bool,
 ) -> Result<&'static str> {
-    let stamp = file_stamp(path);
-    let existing = if path.exists() {
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
-    } else {
-        String::new()
-    };
     if !dry_run {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -360,7 +361,7 @@ pub(super) fn append_once_unchecked(
             text.push('\n');
         }
         text.push_str(block);
-        replace_atomically(path, &stamp, text)?;
+        replace_atomically(path, stamp, text)?;
     }
     Ok("registered")
 }
@@ -381,19 +382,7 @@ pub(super) fn append_once(
     if existing.contains(marker) {
         return Ok("already registered");
     }
-    if !dry_run {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        backup(path)?;
-        let mut text = existing;
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(block);
-        replace_atomically(path, &stamp, text)?;
-    }
-    Ok("registered")
+    append_block(path, &stamp, existing, block, dry_run)
 }
 
 /// Register a logon task that keeps one daemon per corpus running, then start it.
@@ -538,7 +527,13 @@ pub(super) fn try_edit_text(
     };
     if !dry_run {
         backup(path)?;
-        if new.trim().is_empty() {
+        // A symlinked dotfile is emptied through its target: unlinking `path` would drop the user's link.
+        if new.trim().is_empty() && !std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            #[cfg(test)]
+            replace_hook("before-check", path)?;
+            if file_stamp(path) != stamp {
+                return Err(changed_while_updating(path));
+            }
             std::fs::remove_file(path)?;
         } else {
             replace_atomically(path, &stamp, new)?;

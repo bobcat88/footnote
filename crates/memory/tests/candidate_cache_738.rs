@@ -61,6 +61,7 @@ fn save_one(
 
 #[test]
 fn candidate_pool_exact_parity_across_scopes_tags_and_chunks() {
+    let _cache = crate::cache_lock();
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("parity.db");
@@ -202,6 +203,7 @@ fn candidate_pool_exact_parity_across_scopes_tags_and_chunks() {
 
 #[test]
 fn candidate_pool_strict_privacy_and_scope_isolation() {
+    let _cache = crate::cache_lock();
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("privacy.db");
@@ -306,6 +308,7 @@ fn spawn_child_op(db_path: &Path, op: &str, target_id: Option<i64>) {
 
 #[test]
 fn candidate_pool_cross_connection_and_cross_process_invalidation() {
+    let _cache = crate::cache_lock();
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("xproc.db");
@@ -382,6 +385,7 @@ fn candidate_pool_cross_connection_and_cross_process_invalidation() {
 
 #[test]
 fn candidate_pool_same_path_replacement_and_tx_isolation() {
+    let _cache = crate::cache_lock();
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("replace.db");
@@ -459,6 +463,7 @@ fn candidate_pool_same_path_replacement_and_tx_isolation() {
 
 #[test]
 fn candidate_pool_legacy_and_partial_schema_fail_closed() {
+    let _cache = crate::cache_lock();
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("legacy.db");
@@ -1055,6 +1060,7 @@ fn eval_mode(ds: &Dataset, encrypted: bool) -> Result<()> {
 #[test]
 #[ignore = "50k paired benchmark; run with FOOTNOTE_RUN_BENCHES=1"]
 fn bench_candidate_cache_50k_738() {
+    let _cache = crate::cache_lock();
     if std::env::var("FOOTNOTE_RUN_BENCHES").as_deref() != Ok("1") {
         eprintln!("skipping bench_candidate_cache_50k_738 (set FOOTNOTE_RUN_BENCHES=1)");
         return;
@@ -1067,6 +1073,7 @@ fn bench_candidate_cache_50k_738() {
 
 #[test]
 fn conn_checks_deduplicate_per_connection_and_preserve_sibling_fast_path() {
+    let _cache = crate::cache_lock();
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("conn-dedupe.db");

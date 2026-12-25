@@ -169,6 +169,11 @@ describe("WCAG 2.2 AA & NVDA accessibility (#706)", () => {
 
       expect(container.querySelector(".ent-copy")).toBe(copyNode);
     });
+
+    it("mounts .ent-contour only on the active tile", () => {
+      const { container } = render(<Enterprise />);
+      expect(container.querySelectorAll("svg.ent-contour").length).toBe(1);
+    });
   });
 
   describe("Memory KindIcon & Row", () => {

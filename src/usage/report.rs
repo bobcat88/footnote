@@ -14,6 +14,24 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+/// Largest `usage/index.json` read back; a bigger file is ignored and rebuilt.
+pub(super) const INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read `usage/index.json` bytes, rejecting links, non-regular files, and files over `max` bytes.
+fn read_usage_index_bytes(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    footnote_core::no_links(path).ok()?;
+    let file = footnote_core::state::open_regular_read(path).ok()?;
+    if file.metadata().ok()?.len() > max {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
+}
+
 /// Price one session file (#223), Claude Code, Codex, DeepSeek Harness, or Antigravity, found by which reader recognises it:
 /// tokens per category, list price, priced and unpriced requests, per model. The benchmark collector calls this instead of copying the price table.
 pub fn session(path: &Path) -> Result<Value> {
@@ -303,7 +321,7 @@ pub(super) fn usage_with_ledger(
     };
     let mut legacy_files: BTreeMap<String, FileState> = BTreeMap::new();
     let mut rebuilt = true;
-    if let Ok(raw) = std::fs::read(&path)
+    if let Some(raw) = read_usage_index_bytes(&path, INDEX_MAX_BYTES)
         && let Ok(parsed) = serde_json::from_slice::<Manifest>(&raw)
         && parsed.prices == price_version
         && parsed.format == FORMAT
@@ -923,5 +941,50 @@ mod w4b_report_tests {
             (rep2["totals"]["api_price_usd"].as_f64().unwrap() - 25.0).abs() < 1e-6,
             "same-day litellm price update must recompute shard costs"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_usage_index_is_ignored_and_rebuilt() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let sessions_dir = t.path().join("claude");
+        let usage_dir = state.join("usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let index_path = usage_dir.join("index.json");
+        let f = std::fs::File::create(&index_path).unwrap();
+        f.set_len(INDEX_MAX_BYTES + 1).unwrap();
+        drop(f);
+        assert!(read_usage_index_bytes(&index_path, INDEX_MAX_BYTES).is_none());
+        assert!(read_usage_index_bytes(&index_path, 16).is_none());
+
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let line = json!({
+            "type": "assistant",
+            "timestamp": format!("{today}T12:00:00Z"),
+            "message": {
+                "id": "m-cap-1",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 111, "output_tokens": 22}
+            }
+        })
+        .to_string();
+        std::fs::write(sessions_dir.join("sess.jsonl"), format!("{line}\n")).unwrap();
+
+        let source_list = [("claude-code", sessions_dir, claude_line as Parse)];
+        let (rep, wrote) = usage_with_sources(&state, &source_list, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(rep["totals"]["input"], 111);
+        assert_eq!(rep["totals"]["output"], 22);
+
+        let rebuilt_len = std::fs::metadata(&index_path).unwrap().len();
+        assert!(rebuilt_len < INDEX_MAX_BYTES);
+        assert!(read_usage_index_bytes(&index_path, INDEX_MAX_BYTES).is_some());
     }
 }

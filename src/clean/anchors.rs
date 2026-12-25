@@ -117,18 +117,23 @@ fn load_anchor_context(
 
 /// Read registered project `(name, root)` pairs from `<state>/projects/*.json` without spawning `git.exe` (#86).
 pub(super) fn registered_project_roots(state: &Path) -> Vec<(String, std::path::PathBuf)> {
-    let ignored: HashSet<String> = std::fs::read(state.join("projects-ignored.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| {
-            v["names"].as_array().map(|a| {
-                a.iter()
-                    .filter_map(|n| n.as_str().map(footnote_memory::normalize_scope))
-                    .collect()
+    let ignored: HashSet<String> =
+        footnote_core::bounded_read(&state.join("projects-ignored.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| {
+                v["names"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|n| n.as_str().map(footnote_memory::normalize_scope))
+                        .collect()
+                })
             })
-        })
-        .unwrap_or_default();
-    let Ok(entries) = std::fs::read_dir(state.join("projects")) else {
+            .unwrap_or_default();
+    let projects_dir = state.join("projects");
+    if footnote_core::no_links(&projects_dir).is_err() {
+        return vec![];
+    }
+    let Ok(entries) = std::fs::read_dir(&projects_dir) else {
         return vec![];
     };
     let mut out = Vec::new();
@@ -137,7 +142,7 @@ pub(super) fn registered_project_roots(state: &Path) -> Vec<(String, std::path::
         if !path.extension().is_some_and(|x| x == "json") {
             continue;
         }
-        let Some(v) = std::fs::read(&path)
+        let Some(v) = footnote_core::bounded_read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         else {
@@ -337,5 +342,50 @@ mod tests {
         let norm_db = code_dir.join(format!("{}.db", &norm_key[..16]));
         std::fs::write(&norm_db, b"norm").unwrap();
         assert_eq!(find_code_db(&state, &repo, None), Some(norm_db));
+    }
+
+    #[test]
+    fn registered_project_roots_refuses_links_and_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-state");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(real.join("projects")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            real.join("projects/demo.json"),
+            serde_json::json!({"name": "demo", "path": repo.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::registered_project_roots(&real),
+            vec![("demo".to_string(), repo.clone())]
+        );
+
+        let linked = tmp.path().join("linked-state");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+        }
+        assert!(super::registered_project_roots(&linked).is_empty());
+
+        // Oversized project file and oversized ignored file are skipped cleanly.
+        let big = std::fs::File::create(real.join("projects/huge.json")).unwrap();
+        big.set_len(footnote_core::MAX_FILE + 1).unwrap();
+        let big_ign = std::fs::File::create(real.join("projects-ignored.json")).unwrap();
+        big_ign.set_len(footnote_core::MAX_FILE + 1).unwrap();
+        assert_eq!(
+            super::registered_project_roots(&real),
+            vec![("demo".to_string(), repo)]
+        );
     }
 }

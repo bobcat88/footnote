@@ -5,9 +5,9 @@
 //! (receipt, engine version, ABI, platform, SHA-256). This library then registers ggml's backend modules: the one CPU module the
 //! plugin installed for this machine, from the plugin's folder, and the Vulkan module when the engine passes its verified path.
 //!
-//! Recipe, the one the bench lab used: prefix, cut to `max_length - 4` tokens (tokenize without special tokens, keep the first ones,
-//! detokenize), tokenize again with the model's special tokens, the model's pooling, L2 normalization. Several texts can share one
-//! decode (`seqs`, one sequence id per text, one pooled vector per sequence; #629).
+//! Recipe, the one the bench lab used: prefix, tokenize without special tokens, add the model's special tokens, the model's
+//! pooling, L2 normalization. Over `max_length - 4` tokens, keep the first ones, detokenize, and tokenize that again with the
+//! special tokens. Several texts can share one decode (`seqs`, one sequence id per text, one pooled vector per sequence; #629).
 pub mod abi;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -100,6 +100,11 @@ pub struct Gguf {
     batch: LlamaBatch<'static>,
     batch_cap: usize,
     token_scratch: Vec<llama_cpp_2::token::LlamaToken>,
+    /// The special tokens the model puts before and after a text.
+    specials: (
+        Vec<llama_cpp_2::token::LlamaToken>,
+        Vec<llama_cpp_2::token::LlamaToken>,
+    ),
     max_len: usize,
     /// Texts per decode, and the tokens one decode may hold (`n_ubatch`).
     seqs: usize,
@@ -392,6 +397,10 @@ fn load_vulkan_module(path: &Path) -> bool {
 
 #[cfg(not(windows))]
 fn load_vulkan_module(path: &Path) -> bool {
+    // ggml would resolve a relative path or a bare name against the working directory or the loader's search path.
+    if !path.is_absolute() {
+        return false;
+    }
     let Ok(path) = CString::new(path.to_string_lossy().as_bytes()) else {
         return false;
     };
@@ -470,6 +479,12 @@ impl Gguf {
             .with_embeddings(true)
             .with_pooling_type(pooling);
         let dimension = validate_embedding_dimension(model.n_embd_out())?;
+        let vocab = model.vocab();
+        let specials = special_frame(
+            &vocab.tokenize(b"a", true, false),
+            &vocab.tokenize(b"a", false, false),
+        )
+        .context("the GGUF tokenizer does not keep a text's tokens between its special tokens")?;
         let ctx = model
             .new_context(b, params)
             .map_err(|e| anyhow!("llama.cpp context: {e}"))?;
@@ -480,6 +495,7 @@ impl Gguf {
             batch: LlamaBatch::new(1, 1),
             batch_cap: 1,
             token_scratch: Vec::new(),
+            specials,
             max_len,
             seqs,
             budget: token_budget(seqs),
@@ -492,19 +508,18 @@ impl Gguf {
         // SAFETY: the model guard remains live for this call and outlives the context.
         let model = unsafe { self.model.0.as_ref() };
         let vocab = model.vocab();
-        let mut tokens = vocab.tokenize(text.as_bytes(), true, false);
-        let mut cut = false;
-        if text.len() >= self.max_len - 4 && tokens.len() > self.max_len - 4 {
-            self.token_scratch.clear();
-            vocab.tokenize_into(text.as_bytes(), &mut self.token_scratch, false, false);
-            if self.token_scratch.len() > self.max_len - 4 {
-                let truncated =
-                    vocab.detokenize(&self.token_scratch[..self.max_len - 4], false, false);
-                tokens.clear();
-                vocab.tokenize_into(&truncated, &mut tokens, true, false);
-                cut = true;
+        self.token_scratch.clear();
+        self.token_scratch.reserve(text.len() / 2);
+        vocab.tokenize_into(text.as_bytes(), &mut self.token_scratch, false, false);
+        let limit = self.max_len - 4;
+        let (before, after) = &self.specials;
+        let (tokens, cut) = match frame_if_fits(&self.token_scratch, limit, before, after) {
+            Some(tokens) => (tokens, false),
+            None => {
+                let truncated = vocab.detokenize(&self.token_scratch[..limit], false, false);
+                (vocab.tokenize(&truncated, true, false), true)
             }
-        }
+        };
         if tokens.is_empty() || tokens.len() > CTX as usize {
             bail!("embedding input bound exceeded");
         }
@@ -581,6 +596,22 @@ impl Gguf {
         }
         Ok(())
     }
+}
+
+/// Split `framed` (a probe text tokenized with special tokens) around `raw` (the same text without them): what the model puts
+/// before and after every text. llama.cpp adds them around the same content tokens for every tokenizer type.
+fn special_frame<T: Clone + PartialEq>(framed: &[T], raw: &[T]) -> Option<(Vec<T>, Vec<T>)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let at = framed.windows(raw.len()).position(|w| w == raw)?;
+    Some((framed[..at].to_vec(), framed[at + raw.len()..].to_vec()))
+}
+
+/// `raw` between its special tokens, or `None` when `raw` alone is over `limit` and must be cut first. The special tokens do
+/// not count against `limit`.
+fn frame_if_fits<T: Clone>(raw: &[T], limit: usize, before: &[T], after: &[T]) -> Option<Vec<T>> {
+    (raw.len() <= limit).then(|| [before, raw, after].concat())
 }
 
 /// Validate that the GGUF model reports a positive embedding dimension (#685).
@@ -876,6 +907,46 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
             assert!(String::from_utf8_lossy(&output.stdout).contains(CHECKED));
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn vulkan_module_refuses_relative_paths_and_bare_names() {
+        for path in [
+            "libggml-vulkan.so",
+            "./libggml-vulkan.so",
+            "../gpu/libggml-vulkan.so",
+            "gpu/libggml-vulkan.so",
+            "",
+        ] {
+            assert!(!load_vulkan_module(Path::new(path)), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn special_frame_splits_a_probe_around_its_raw_tokens() {
+        assert_eq!(
+            special_frame(&[1, 7, 8, 2], &[7, 8]),
+            Some((vec![1], vec![2]))
+        );
+        assert_eq!(special_frame(&[7, 2], &[7]), Some((vec![], vec![2])));
+        assert_eq!(special_frame(&[1, 7], &[7]), Some((vec![1], vec![])));
+        assert_eq!(special_frame(&[7], &[7]), Some((vec![], vec![])));
+        assert_eq!(special_frame(&[1, 2], &[7]), None);
+        assert_eq!(special_frame::<i32>(&[1, 2], &[]), None);
+    }
+
+    #[test]
+    fn only_the_raw_token_count_decides_the_cut() {
+        // At the limit nothing is cut, even though the special tokens go past it.
+        assert_eq!(
+            frame_if_fits(&[7, 8, 9], 3, &[1], &[2]),
+            Some(vec![1, 7, 8, 9, 2])
+        );
+        // One token over is cut, however few bytes the text had.
+        assert_eq!(frame_if_fits(&[7, 8, 9, 10], 3, &[1], &[2]), None);
+        // No token and no special token stays empty, which `tokens` refuses.
+        assert_eq!(frame_if_fits::<i32>(&[], 3, &[], &[]), Some(vec![]));
     }
 
     #[test]

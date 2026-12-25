@@ -82,7 +82,7 @@
   --spring: linear(0, 0.25 7%, 0.7 15%, 1.06 25%, 1.12 32%, 1.04 45%, 0.98 58%, 1.01 75%, 1);
   --fast: 160ms;
   --codemap-label-size: 11px;
-  --t-2xs: 10px;
+  --t-2xs: 11px;
   --t-xs-mid: 11.5px;
   --t-s-mid: 12.5px;
   --r-2: 2px;
@@ -134,8 +134,8 @@
 }
 :root[data-palette="daylight"] {
   --bg: #eceff3; --side: #f5f6f8; --panel: #ffffff; --raise: #e6eaf0; --line: #d5dbe3; --line2: #bfc8d3; --rule: #e3e7ec;
-  --text: #0d1117; --mute: #444e5a; --dim: #59636f; --acc: #0a66d6; --acc2: #8250df; --acc-ink: #ffffff;
-  --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --c1: #0a66d6; --c2: #8250df; --c3: #1a7f37; --c4: #bc4c00;
+  --text: #0d1117; --mute: #444e5a; --dim: #525c68; --acc: #0958bc; --acc2: #6836c4; --acc-ink: #ffffff;
+  --ok: #116329; --warn: #7d4e00; --bad: #ae1924; --c1: #0958bc; --c2: #6836c4; --c3: #116329; --c4: #9a3e00;
   --hi: rgb(255 255 255 / 0.7); --hi2: rgb(255 255 255 / 0.95); --shade: rgb(31 41 55 / 0.14); --glass-a: 78%;
   --obj-bg:
     linear-gradient(158deg, rgb(255 255 255 / 0.85) 0%, transparent 45%),
@@ -182,5 +182,5 @@
 .swatch[data-swatch="graphite"] { --sw-bg: #0b0b0e; --sw-acc: #4ea1ff; }
 .swatch[data-swatch="midnight"] { --sw-bg: #0f0d1a; --sw-acc: #a78bfa; }
 .swatch[data-swatch="ember"] { --sw-bg: #140d0a; --sw-acc: #ff9f5a; }
-.swatch[data-swatch="daylight"] { --sw-bg: #eceff3; --sw-acc: #0a66d6; }
+.swatch[data-swatch="daylight"] { --sw-bg: #eceff3; --sw-acc: #0958bc; }
 .swatch[data-swatch] { background: linear-gradient(135deg, var(--sw-bg) 50%, var(--sw-acc) 50%); }

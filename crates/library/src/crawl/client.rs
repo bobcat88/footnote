@@ -1,11 +1,12 @@
 use super::discovery::{Guard, inventory, robots, sitemap};
 use super::html::extract_page_text;
 use super::transport::{
-    Fetch, FetchedPage, agent_for, call_validated, fetch, has_enough_text,
+    Fetch, FetchedPage, agent_for, allows_redirect, call_validated_hops, fetch, has_enough_text,
     is_indexable_content_type, is_loopback_host, page, pinned_host_for,
 };
 use super::urls::{in_scope, normalize, page_key};
-use super::{Duration, HashSet, OnceLock, Url, Validators, VecDeque, thread};
+use super::{Duration, HashMap, HashSet, Mutex, OnceLock, Url, Validators, VecDeque, thread};
+use std::sync::{Arc, PoisonError};
 
 /// A page seen again: what `docs refresh` learns per known page.
 #[non_exhaustive]
@@ -30,10 +31,15 @@ pub struct Found {
 /// Page and sitemap requests in flight per host when robots.txt sets no `Crawl-delay`.
 const PER_HOST: usize = 4;
 
+/// One site's robots.txt as [`robots`] read it, filled on first use.
+type SiteRules = Arc<OnceLock<Result<Option<crate::robots::Robot>, String>>>;
+
 /// The crawler's HTTP client for refreshes: conditional requests per page, then link and sitemap discovery of new pages.
 pub struct Client {
     public: ureq::Agent,
     loopback: OnceLock<ureq::Agent>,
+    /// robots.txt per pinned host, read when a rechecked page first redirects there.
+    redirect_rules: Mutex<HashMap<String, SiteRules>>,
 }
 
 pub(super) struct FetchPlan<'a> {
@@ -52,6 +58,7 @@ impl Default for Client {
         Client {
             public: agent_for(false),
             loopback: OnceLock::new(),
+            redirect_rules: Mutex::default(),
         }
     }
 }
@@ -74,8 +81,9 @@ fn fetch_batch(
     batch: &[(Url, String)],
     allow_loopback: bool,
     pinned: Option<&[String]>,
+    robots: Option<&crate::robots::Robot>,
 ) -> Vec<Fetch> {
-    let get = |u: &Url| fetch(agent, u, allow_loopback, pinned);
+    let get = |u: &Url| fetch(agent, u, allow_loopback, pinned, robots);
     if let [(u, _)] = batch {
         return vec![get(u)];
     }
@@ -111,6 +119,8 @@ impl Client {
 
     /// One conditional GET (`If-None-Match`, `If-Modified-Since`); a 200 whose body hashes the same is also `Same`.
     /// Cross-host redirects are refused (`Recheck::Unreachable`) so cached pages cannot be overwritten by another domain.
+    /// So are redirects robots.txt disallows, or that cannot be checked because it is unreadable; it is read only once a
+    /// page redirects.
     #[must_use]
     pub fn recheck(&self, url: &str, v: &Validators) -> Recheck {
         let Ok(u) = Url::parse(url) else {
@@ -121,13 +131,26 @@ impl Client {
         };
         let allow_loopback = is_loopback_host(&u);
         let pinned = [host];
-        let Ok((mut r, last)) = call_validated(
-            self.agent(allow_loopback),
+        let agent = self.agent(allow_loopback);
+        let Ok((mut r, last)) = call_validated_hops(
+            agent,
             &u,
             allow_loopback,
             Some(&pinned),
             v.etag.as_deref(),
             v.last_modified.as_deref(),
+            &mut |hop| {
+                let site = Arc::clone(
+                    self.redirect_rules
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .entry(pinned[0].clone())
+                        .or_default(),
+                );
+                site.get_or_init(|| robots(agent, &u, allow_loopback, Some(&pinned)))
+                    .as_ref()
+                    .is_ok_and(|rules| allows_redirect(rules.as_ref(), hop))
+            },
         ) else {
             return Recheck::Unreachable;
         };
@@ -387,7 +410,7 @@ impl Client {
                 }
             }
             requests += batch.len();
-            let results = fetch_batch(agent, &batch, allow_loopback, pinned.as_deref());
+            let results = fetch_batch(agent, &batch, allow_loopback, pinned.as_deref(), robots);
             last_req_done = Some(std::time::Instant::now());
             let mut retry = Vec::new();
             let mut wait = Duration::ZERO;

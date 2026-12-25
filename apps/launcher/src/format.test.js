@@ -1,7 +1,7 @@
 // npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clip, compactNum, formatBytes, nameOf, shortDate, sumTokens, tokens, usd } from "./format.js";
+import { clip, compactNum, formatBytes, formatUsd, nameOf, shortDate, sumTokens, tokens, usd } from "./format.js";
 
 test("compactNum keeps non-numbers as dash and small counts exact", () => {
   assert.equal(compactNum(undefined), "–");
@@ -33,6 +33,16 @@ test("usd formats dollars with at most two decimals", () => {
   assert.equal(usd.format(0), "$0.00");
   assert.equal(usd.format(1234.5), "$1,234.50");
   assert.equal(usd.format(0.125), "$0.13");
+});
+
+test("formatUsd guards non-finite values with a dash fallback", () => {
+  assert.equal(formatUsd(0), "$0.00");
+  assert.equal(formatUsd(234.6), "$234.60");
+  assert.equal(formatUsd(Number.NaN), "–");
+  assert.equal(formatUsd(Number.POSITIVE_INFINITY), "–");
+  assert.equal(formatUsd(undefined), "–");
+  assert.equal(formatUsd(null), "–");
+  assert.equal(formatUsd("12"), "–");
 });
 
 test("tokens keeps small counts exact and suffixes k, M and B", () => {

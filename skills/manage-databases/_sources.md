@@ -1,6 +1,6 @@
 ---
-skill_hash: 1a1391813771dc24
-reviewed: 2026-11-25
+skill_hash: 4e9386974cd5f131
+reviewed: 2026-12-25
 ---
 # manage-databases: sources
 

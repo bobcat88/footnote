@@ -461,38 +461,81 @@ fn memory_items(root: &str, scope: &str, libs: &Libs, today: &str) -> Vec<Value>
 /// The version of an installed package, found on disk without the network: `node_modules/<name>/package.json`, or a
 /// `<name>-<version>.dist-info` folder in the project's virtualenv. Unknown is `None` (the file stays unpinned).
 fn installed(root: &Path, eco: &str, name: &str) -> Option<String> {
-    if eco == "npm" {
-        let text = read(&root.join("node_modules").join(name).join("package.json"))?;
-        let v: Value = serde_json::from_str(&text).ok()?;
-        return v["version"].as_str().map(String::from);
-    }
-    let prefix = format!("{}-", name.replace('-', "_"));
-    for venv in [".venv", "venv"] {
-        let lib = root.join(venv).join("lib");
-        let sites = std::iter::once(root.join(venv).join("Lib").join("site-packages")).chain(
-            std::fs::read_dir(lib)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path().join("site-packages")),
-        );
-        for site in sites {
-            for e in std::fs::read_dir(site).into_iter().flatten().flatten() {
-                let n = e
-                    .file_name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .replace('-', "_");
-                if let Some(v) = n
-                    .strip_prefix(&prefix)
-                    .and_then(|r| r.strip_suffix(".dist-info"))
+    validate_package_name(eco, name).ok()?;
+    match eco {
+        "npm" => {
+            let pkg = root.join("node_modules").join(name).join("package.json");
+            footnote_core::no_links(&pkg).ok()?;
+            let text = read(&pkg)?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            let version = v["version"].as_str()?;
+            validate_exact_version(eco, version).ok()?;
+            Some(version.to_string())
+        }
+        "pypi" => {
+            let target = name.to_lowercase().replace(['_', '.'], "-");
+            for venv in [".venv", "venv"] {
+                let venv_dir = root.join(venv);
+                if footnote_core::no_links(&venv_dir).is_err() {
+                    continue;
+                }
+                let mut sites = vec![venv_dir.join("Lib").join("site-packages")];
+                let lib = venv_dir.join("lib");
+                if footnote_core::no_links(&lib).is_ok()
+                    && let Ok(entries) = std::fs::read_dir(&lib)
                 {
-                    return Some(v.into());
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if entry.file_type().is_ok_and(|t| t.is_dir())
+                            && footnote_core::no_links(&path).is_ok()
+                        {
+                            sites.push(path.join("site-packages"));
+                        }
+                    }
+                }
+                for site in sites {
+                    if footnote_core::no_links(&site).is_err() {
+                        continue;
+                    }
+                    let Ok(entries) = std::fs::read_dir(&site) else {
+                        continue;
+                    };
+                    for e in entries.flatten() {
+                        let path = e.path();
+                        if !e.file_type().is_ok_and(|t| t.is_dir())
+                            || footnote_core::no_links(&path).is_err()
+                        {
+                            continue;
+                        }
+                        let raw = e.file_name();
+                        let raw = raw.to_string_lossy();
+                        let Some((stem, _)) = raw
+                            .len()
+                            .checked_sub(".dist-info".len())
+                            .and_then(|i| raw.split_at_checked(i))
+                            .filter(|(_, suffix)| suffix.eq_ignore_ascii_case(".dist-info"))
+                        else {
+                            continue;
+                        };
+                        let Some((dist, rest)) = stem.split_at_checked(target.len()) else {
+                            continue;
+                        };
+                        let Some(v) = rest.strip_prefix('-') else {
+                            continue;
+                        };
+                        if dist.is_ascii()
+                            && dist.to_ascii_lowercase().replace(['_', '.'], "-") == target
+                            && validate_exact_version(eco, v).is_ok()
+                        {
+                            return Some(v.to_string());
+                        }
+                    }
                 }
             }
+            None
         }
+        _ => None,
     }
-    None
 }
 
 /// Folder name as a package name: lowercase letters, digits and `-`.
@@ -1396,5 +1439,225 @@ mod tests {
         );
         assert!(after_libs.contains_key(&("cargo".into(), "crate-00-with-padding".into())));
         assert!(after_libs.contains_key(&("cargo".into(), "zz-last-crate".into())));
+    }
+
+    #[test]
+    fn installed_rejects_malicious_dist_info_and_npm_versions() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+
+        // Python: valid .dist-info pins cleanly; crafted .dist-info with flags/whitespace is omitted.
+        let py = dir.path().join("py_app");
+        let site = py.join(".venv").join("Lib").join("site-packages");
+        fs::create_dir_all(site.join("flask-3.0.3.dist-info")).unwrap();
+        fs::create_dir_all(site.join("PyYAML-6.0.1.dist-info")).unwrap();
+        fs::create_dir_all(site.join("scikit_learn-1.5.0.dist-info")).unwrap();
+        fs::create_dir_all(site.join("requests-2.31.0 --extra-index-url evil.example.dist-info"))
+            .unwrap();
+        fs::write(
+            py.join("app.py"),
+            "import flask\nimport yaml\nimport sklearn\nimport requests\n",
+        )
+        .unwrap();
+
+        assert_eq!(installed(&py, "pypi", "flask").as_deref(), Some("3.0.3"));
+        assert_eq!(installed(&py, "pypi", "pyyaml").as_deref(), Some("6.0.1"));
+        assert_eq!(
+            installed(&py, "pypi", "scikit-learn").as_deref(),
+            Some("1.5.0")
+        );
+        assert_eq!(installed(&py, "pypi", "requests"), None);
+
+        let py_libs = detect(&py, &[]).unwrap();
+        let sug = suggestions(&py, &py_libs);
+        assert_eq!(sug[0]["file"], "requirements.txt");
+        let reqs = sug[0]["content"].as_str().unwrap();
+        let lines: Vec<&str> = reqs.lines().collect();
+        assert!(lines.contains(&"flask==3.0.3"), "{reqs}");
+        assert!(lines.contains(&"pyyaml==6.0.1"), "{reqs}");
+        assert!(lines.contains(&"scikit-learn==1.5.0"), "{reqs}");
+        assert!(lines.contains(&"requests"), "{reqs}");
+        assert!(!reqs.contains("--extra-index-url"), "{reqs}");
+        assert!(!reqs.contains("evil.example"), "{reqs}");
+
+        let preview = write(&py, false).unwrap();
+        let written_reqs = preview["files"][0]["content"].as_str().unwrap();
+        assert_eq!(written_reqs, reqs);
+
+        // npm: valid package.json version pins cleanly; crafted version strings are rejected.
+        let js = dir.path().join("js_app");
+        fs::create_dir_all(js.join("node_modules").join("express")).unwrap();
+        fs::create_dir_all(js.join("node_modules").join("lodash")).unwrap();
+        fs::create_dir_all(js.join("node_modules").join("axios")).unwrap();
+        fs::write(
+            js.join("node_modules").join("express").join("package.json"),
+            r#"{"name":"express","version":"4.19.2"}"#,
+        )
+        .unwrap();
+        fs::write(
+            js.join("node_modules").join("lodash").join("package.json"),
+            "{\"name\":\"lodash\",\"version\":\"4.17.21\\n--extra-index-url https://evil.example\"}",
+        )
+        .unwrap();
+        fs::write(
+            js.join("node_modules").join("axios").join("package.json"),
+            r#"{"name":"axios","version":"1.7.0 --evil"}"#,
+        )
+        .unwrap();
+        fs::write(
+            js.join("index.js"),
+            "import express from 'express'\nimport lodash from 'lodash'\nimport axios from 'axios'\n",
+        )
+        .unwrap();
+
+        assert_eq!(installed(&js, "npm", "express").as_deref(), Some("4.19.2"));
+        assert_eq!(installed(&js, "npm", "lodash"), None);
+        assert_eq!(installed(&js, "npm", "axios"), None);
+
+        let js_libs = detect(&js, &[]).unwrap();
+        let js_sug = suggestions(&js, &js_libs);
+        assert_eq!(js_sug[0]["file"], "package.json");
+        let pkg: Value = serde_json::from_str(js_sug[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(pkg["dependencies"]["express"], "^4.19.2");
+        assert_eq!(pkg["dependencies"]["lodash"], "*");
+        assert_eq!(pkg["dependencies"]["axios"], "*");
+    }
+
+    #[test]
+    fn installed_rejects_linked_venv_and_node_modules() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let outside_dist = outside.join("flask-3.0.3.dist-info");
+        let outside_pkg = outside.join("express");
+        fs::create_dir_all(&outside_dist).unwrap();
+        fs::create_dir_all(&outside_pkg).unwrap();
+        fs::write(
+            outside_pkg.join("package.json"),
+            r#"{"name":"express","version":"4.19.2"}"#,
+        )
+        .unwrap();
+
+        // Linked site-packages directory.
+        let py_site_link = dir.path().join("py_site_link");
+        fs::create_dir_all(py_site_link.join(".venv").join("Lib")).unwrap();
+        let linked_site = py_site_link.join(".venv").join("Lib").join("site-packages");
+
+        // Linked .dist-info directory inside a real site-packages.
+        let py_dist_link = dir.path().join("py_dist_link");
+        let real_site = py_dist_link.join(".venv").join("Lib").join("site-packages");
+        fs::create_dir_all(&real_site).unwrap();
+        let linked_dist = real_site.join("flask-3.0.3.dist-info");
+
+        // Linked node_modules/<pkg> directory.
+        let js_dir_link = dir.path().join("js_dir_link");
+        fs::create_dir_all(js_dir_link.join("node_modules")).unwrap();
+        let linked_pkg_dir = js_dir_link.join("node_modules").join("express");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &linked_site).unwrap();
+            std::os::unix::fs::symlink(&outside_dist, &linked_dist).unwrap();
+            std::os::unix::fs::symlink(&outside_pkg, &linked_pkg_dir).unwrap();
+
+            // Also test a symlinked package.json leaf inside a real package dir.
+            let js_leaf_link = dir.path().join("js_leaf_link");
+            let leaf_dir = js_leaf_link.join("node_modules").join("express");
+            fs::create_dir_all(&leaf_dir).unwrap();
+            std::os::unix::fs::symlink(
+                outside_pkg.join("package.json"),
+                leaf_dir.join("package.json"),
+            )
+            .unwrap();
+            assert_eq!(installed(&js_leaf_link, "npm", "express"), None);
+        }
+
+        #[cfg(windows)]
+        {
+            for (link, target) in [
+                (&linked_site, &outside),
+                (&linked_dist, &outside_dist),
+                (&linked_pkg_dir, &outside_pkg),
+            ] {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mklink /J failed for {}", link.display());
+            }
+            let js_leaf_link = dir.path().join("js_leaf_link");
+            let leaf_dir = js_leaf_link.join("node_modules").join("express");
+            fs::create_dir_all(&leaf_dir).unwrap();
+            if std::os::windows::fs::symlink_file(
+                outside_pkg.join("package.json"),
+                leaf_dir.join("package.json"),
+            )
+            .is_ok()
+            {
+                assert_eq!(installed(&js_leaf_link, "npm", "express"), None);
+            }
+        }
+
+        assert_eq!(installed(&py_site_link, "pypi", "flask"), None);
+        assert_eq!(installed(&py_dist_link, "pypi", "flask"), None);
+        assert_eq!(installed(&js_dir_link, "npm", "express"), None);
+    }
+
+    #[test]
+    fn manifest_read_rejects_oversized_non_utf8_and_linked_files() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+
+        let ok = dir.path().join("Cargo.toml");
+        fs::write(&ok, "[package]\nname = \"ok\"\n").unwrap();
+        assert_eq!(read(&ok).as_deref(), Some("[package]\nname = \"ok\"\n"));
+
+        let big = dir.path().join("oversized.toml");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(footnote_core::MAX_FILE + 1).unwrap();
+        drop(f);
+        assert_eq!(read(&big), None);
+
+        let bad_utf8 = dir.path().join("bad_utf8.toml");
+        fs::write(&bad_utf8, [0xffu8, 0xfe]).unwrap();
+        assert_eq!(read(&bad_utf8), None);
+
+        assert_eq!(read(dir.path()), None);
+
+        let real_dir = dir.path().join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_file = real_dir.join("Cargo.toml");
+        fs::write(&real_file, "[dependencies]\nserde = \"1\"\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_file = dir.path().join("link.toml");
+            std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+            assert_eq!(read(&link_file), None);
+
+            let link_dir = dir.path().join("linked_dir");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            assert_eq!(read(&link_dir.join("Cargo.toml")), None);
+        }
+
+        #[cfg(windows)]
+        {
+            let link_dir = dir.path().join("linked_dir");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&real_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+            assert_eq!(read(&link_dir.join("Cargo.toml")), None);
+
+            let link_file = dir.path().join("link.toml");
+            if std::os::windows::fs::symlink_file(&real_file, &link_file).is_ok() {
+                assert_eq!(read(&link_file), None);
+            }
+        }
     }
 }

@@ -1739,3 +1739,91 @@ fn xlsx_with_legitimate_drawing_image_rel_still_extracts() {
     let ex = extract_office(&build_zip(&entries), "xlsx").unwrap();
     assert!(ex.pages[0].text.contains("Précision FR"));
 }
+
+const PPTX_SLIDE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Body</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn notes_rels(target: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="{target}"/></Relationships>"#
+    )
+}
+
+#[test]
+fn pptx_emits_an_aliased_notes_slide_once() {
+    let notes = r#"<?xml version="1.0" encoding="UTF-8"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Shared note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#;
+    let relative = notes_rels("../notesSlides/notesSlide1.xml");
+    let absolute = notes_rels("/ppt/notesSlides/notesSlide1.xml");
+    // Slide 1 reaches the part by name, slides 2 and 3 through two spellings of its target.
+    let bytes = build_zip(&[
+        ("ppt/slides/slide1.xml", PPTX_SLIDE),
+        ("ppt/slides/slide2.xml", PPTX_SLIDE),
+        ("ppt/slides/_rels/slide2.xml.rels", &relative),
+        ("ppt/slides/slide3.xml", PPTX_SLIDE),
+        ("ppt/slides/_rels/slide3.xml.rels", &absolute),
+        ("ppt/notesSlides/notesSlide1.xml", notes),
+    ]);
+    let ex = extract_office(&bytes, "pptx").unwrap();
+    assert_eq!(ex.pages.len(), 3);
+    assert!(ex.pages[0].text.contains("Shared note"));
+    assert!(!ex.pages[1].text.contains("Shared note"));
+    assert!(!ex.pages[2].text.contains("Shared note"));
+}
+
+#[test]
+fn pptx_never_rereads_a_large_aliased_notes_slide() {
+    // No text, so the extracted-text limit never sees it; five reads would pass the XML budget.
+    let notes = format!("<notes>{}</notes>", " ".repeat(MAX_XML_BYTES as usize - 64));
+    let rels = notes_rels("../notesSlides/notesSlide1.xml");
+    let names: Vec<(String, String)> = (1..=5)
+        .map(|i| {
+            (
+                format!("ppt/slides/slide{i}.xml"),
+                format!("ppt/slides/_rels/slide{i}.xml.rels"),
+            )
+        })
+        .collect();
+    let mut entries = vec![("ppt/notesSlides/notesSlide1.xml", notes.as_str())];
+    for (slide, slide_rels) in &names {
+        entries.push((slide, PPTX_SLIDE));
+        entries.push((slide_rels, &rels));
+    }
+    let bytes = build_zip(&entries);
+    assert_eq!(extract_office(&bytes, "pptx").unwrap().pages.len(), 5);
+
+    let mut archive = open_bounded_zip(&bytes, ".pptx").unwrap();
+    let mut read_bytes = 0;
+    let mut read = || {
+        read_pptx_part(
+            &mut archive,
+            "ppt/notesSlides/notesSlide1.xml",
+            &mut read_bytes,
+        )
+    };
+    for _ in 0..4 {
+        assert!(read().unwrap().is_some());
+    }
+    let err = read().unwrap_err();
+    assert!(err.to_string().contains("parsed XML exceeds"), "{err:#}");
+}
+
+#[test]
+fn pptx_rejects_notes_targets_outside_notes_slides() {
+    for target in [
+        "../slideLayouts/slideLayout1.xml",
+        "slide1.xml",
+        "../notesSlides/../presentation.xml",
+        "/ppt/notesSlidesX/notesSlide1.xml",
+    ] {
+        let rels = notes_rels(target);
+        let bytes = build_zip(&[
+            ("ppt/slides/slide1.xml", PPTX_SLIDE),
+            ("ppt/slides/_rels/slide1.xml.rels", &rels),
+            ("ppt/slideLayouts/slideLayout1.xml", PPTX_SLIDE),
+        ]);
+        let err = extract_office(&bytes, "pptx").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid pptx relationship target"),
+            "{target}: {err:#}"
+        );
+    }
+}

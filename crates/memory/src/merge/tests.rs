@@ -2134,6 +2134,200 @@ fn recursive_undo_reindexes_reused_merge() {
 }
 
 #[test]
+fn chained_merge_undo_with_in_place_reuse_refreshes_stale_status() {
+    use std::collections::BTreeSet;
+
+    let (_dir, mut c) = test_db();
+    let a = store_one(&mut c, "alpha", "fact", "Base reused item.", "2026-01-01");
+    let b = store_one(&mut c, "alpha", "fact", "Absorbed item B.", "2026-01-01");
+    let c_id = store_one(&mut c, "alpha", "fact", "Sibling item C.", "2026-01-01");
+
+    // Level 1: in-place reuse of `a` absorbing `b`.
+    assert_eq!(
+        merge(&mut c, &[a, b], "Base reused item.").unwrap()["merged"],
+        a
+    );
+    // Level 2: normal merge replacing `a` and `c_id`, then a second merge linking both `m1` and `a`.
+    let m1 = merge(&mut c, &[a, c_id], "Combined AC.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    restore(&mut c, c_id).unwrap();
+    restore(&mut c, m1).unwrap();
+    let m2 = merge(&mut c, &[m1, a], "Combined M1 and A.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+
+    // Restoring `b` recurses through `a -> m1 -> m2`, where undoing `m2` already reindexes `a`.
+    // Re-reading `source_status(tx, a)` prevents re-reindexing `a` or duplicating it in `also_restored`.
+    let report = restore(&mut c, b).unwrap();
+    for id in [a, b, c_id] {
+        assert_eq!(source_status(&c, source_id_of(&c, id)).unwrap(), "indexed");
+    }
+    for id in [m1, m2] {
+        assert_eq!(source_status(&c, source_id_of(&c, id)).unwrap(), "deleted");
+    }
+    let undone: Vec<i64> = report["undid_merge"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    let also: Vec<i64> = report["also_restored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    let undone_set: BTreeSet<i64> = undone.iter().copied().collect();
+    let also_set: BTreeSet<i64> = also.iter().copied().collect();
+
+    assert_eq!(
+        undone.len(),
+        undone_set.len(),
+        "duplicate in undid_merge: {undone:?}"
+    );
+    assert_eq!(
+        also.len(),
+        also_set.len(),
+        "duplicate in also_restored: {also:?}"
+    );
+    assert!(
+        undone_set.is_disjoint(&also_set),
+        "undid_merge {undone:?} contradicts also_restored {also:?}"
+    );
+    assert_eq!(undone_set, BTreeSet::from([m1, m2]));
+    assert_eq!(also_set, BTreeSet::from([a]));
+    assert!(
+        !sources_of(&c, source_id_of(&c, a))
+            .unwrap()
+            .contains(&source_id_of(&c, b)),
+        "in-place lineage link (a, b) should be deleted on undo"
+    );
+}
+
+#[test]
+fn chained_merge_undo_never_contradicts_undone_and_restored() {
+    use std::collections::BTreeSet;
+
+    // Part 1: non-in-place intermediate `m0` reindexed inside recursive undo, then retired by outer undo.
+    {
+        let (_dir, mut c) = test_db();
+        let x = store_one(&mut c, "alpha", "fact", "Origin X.", "2026-01-01");
+        let b = store_one(&mut c, "alpha", "fact", "Origin B.", "2026-01-01");
+        let c_id = store_one(&mut c, "alpha", "fact", "Origin C.", "2026-01-01");
+
+        let m0 = merge(&mut c, &[x, b], "Merged XB.").unwrap()["merged"]
+            .as_i64()
+            .unwrap();
+        let m1 = merge(&mut c, &[m0, c_id], "Merged M0C.").unwrap()["merged"]
+            .as_i64()
+            .unwrap();
+        restore(&mut c, c_id).unwrap();
+        restore(&mut c, m1).unwrap();
+        let m2 = merge(&mut c, &[m1, m0], "Merged M1M0.").unwrap()["merged"]
+            .as_i64()
+            .unwrap();
+
+        let report = restore(&mut c, b).unwrap();
+        for id in [x, b, c_id] {
+            assert_eq!(source_status(&c, source_id_of(&c, id)).unwrap(), "indexed");
+        }
+        for id in [m0, m1, m2] {
+            assert_eq!(source_status(&c, source_id_of(&c, id)).unwrap(), "deleted");
+        }
+        let undone: Vec<i64> = report["undid_merge"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let also: Vec<i64> = report["also_restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let undone_set: BTreeSet<i64> = undone.iter().copied().collect();
+        let also_set: BTreeSet<i64> = also.iter().copied().collect();
+
+        assert_eq!(
+            undone.len(),
+            undone_set.len(),
+            "duplicate in undid_merge: {undone:?}"
+        );
+        assert_eq!(
+            also.len(),
+            also_set.len(),
+            "duplicate in also_restored: {also:?}"
+        );
+        assert!(
+            undone_set.is_disjoint(&also_set),
+            "undid_merge {undone:?} contradicts also_restored {also:?}"
+        );
+        assert_eq!(undone_set, BTreeSet::from([m0, m1, m2]));
+        assert_eq!(also_set, BTreeSet::from([x]));
+    }
+
+    // Part 2: in-place reuse + revived target forming a 2-level merge cycle without intermediate restore.
+    {
+        let (_dir, mut c) = test_db();
+        let a = store_one(&mut c, "alpha", "fact", "Cycle A.", "2026-01-01");
+        let b = store_one(&mut c, "alpha", "fact", "Cycle B.", "2026-01-01");
+        let c_id = store_one(&mut c, "alpha", "fact", "Cycle C.", "2026-01-01");
+        let d = store_one(&mut c, "alpha", "fact", "Cycle D.", "2026-01-01");
+
+        let b_src = source_id_of(&c, b);
+        assert_eq!(merge(&mut c, &[a, b], "Cycle A.").unwrap()["merged"], a);
+        let b_revived = merge(&mut c, &[a, c_id], "Cycle B.").unwrap()["merged"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(source_id_of(&c, b_revived), b_src);
+        let m2 = merge(&mut c, &[b_revived, d], "Cycle M2.").unwrap()["merged"]
+            .as_i64()
+            .unwrap();
+
+        let report = restore(&mut c, c_id).unwrap();
+        for id in [a, c_id, d] {
+            assert_eq!(source_status(&c, source_id_of(&c, id)).unwrap(), "indexed");
+        }
+        for id in [b_revived, m2] {
+            assert_eq!(source_status(&c, source_id_of(&c, id)).unwrap(), "deleted");
+        }
+        let undone: Vec<i64> = report["undid_merge"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let also: Vec<i64> = report["also_restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let undone_set: BTreeSet<i64> = undone.iter().copied().collect();
+        let also_set: BTreeSet<i64> = also.iter().copied().collect();
+
+        assert_eq!(
+            undone.len(),
+            undone_set.len(),
+            "duplicate in undid_merge: {undone:?}"
+        );
+        assert_eq!(
+            also.len(),
+            also_set.len(),
+            "duplicate in also_restored: {also:?}"
+        );
+        assert!(
+            undone_set.is_disjoint(&also_set),
+            "undid_merge {undone:?} contradicts also_restored {also:?}"
+        );
+        assert_eq!(undone_set, BTreeSet::from([b_revived, m2]));
+        assert_eq!(also_set, BTreeSet::from([a, d]));
+    }
+}
+
+#[test]
 fn a_merged_memory_keeps_the_label_of_an_external_read() {
     use crate::write::{AsyncEmbedMode, ExternalRead, remember_from_session};
     let (_dir, mut c) = test_db();

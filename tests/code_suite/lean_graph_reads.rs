@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(feature = "library")]
 fn run_footnote(state: &Path, args: &[&str]) -> Value {
     let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
         .env("FOOTNOTE_STATE_DIR", state)
@@ -303,46 +304,93 @@ fn index_fixture_treesitter(root: &Path, db: &Path) {
     );
 }
 
-struct SharedFixture {
-    _dir: tempfile::TempDir,
+struct Fixture {
+    dir: tempfile::TempDir,
     repo: PathBuf,
     state: PathBuf,
     direct_db: PathBuf,
 }
 
-fn shared_fixture() -> &'static SharedFixture {
-    static FIXTURE: OnceLock<SharedFixture> = OnceLock::new();
-    FIXTURE.get_or_init(|| {
+/// Where `state` keeps the graph of `repo`: the file is named after the project's path.
+fn graph_db(state: &Path, repo: &Path) -> PathBuf {
+    let canon = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let key = footnote_core::hash(footnote_core::path_hash_key(&canon).as_bytes());
+    state.join("code").join(format!("{}.db", &key[..16]))
+}
+
+/// The folder the graphs were built for, and every generated file by relative path.
+type BuiltFiles = (PathBuf, Vec<(PathBuf, Vec<u8>)>);
+
+/// Write the fixture repository and its two graphs into a new `TempDir` owned by the calling test. They are built once
+/// and cached as bytes: a `TempDir` in a static is never dropped, so its folder would outlive the process.
+fn fixture() -> Fixture {
+    static FILES: OnceLock<BuiltFiles> = OnceLock::new();
+    let (built_repo, files) = FILES.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let state = dir.path().join("state");
         fs::create_dir_all(&state).unwrap();
         build_fixture_repo(&repo);
         crate::common::init_git_repo(&repo);
-        let root_str = repo.to_string_lossy().into_owned();
-        run_footnote(&state, &["code-index", &root_str]);
-        let direct_db = dir.path().join("direct.db");
-        index_fixture_treesitter(&repo, &direct_db);
-        SharedFixture {
-            _dir: dir,
-            repo,
-            state,
-            direct_db,
-        }
-    })
-}
+        // Parser only: otherwise a background compiler pass still writes the graph and holds the folder after this returns.
+        crate::common::cli_cmd(&state)
+            .env("FOOTNOTE_CODE_PARSER", "1")
+            .arg("code-index")
+            .arg(&repo)
+            .assert()
+            .success();
+        index_fixture_treesitter(&repo, &dir.path().join("direct.db"));
+        // Each copy runs `init_git_repo` again: a file list loses the empty folders `.git` needs.
+        fs::remove_dir_all(repo.join(".git")).unwrap();
+        let mut rels = Vec::new();
+        collect_files(dir.path(), dir.path(), &mut rels);
+        let files = rels
+            .into_iter()
+            .map(|rel| {
+                let bytes = fs::read(dir.path().join(&rel)).unwrap();
+                (PathBuf::from(rel), bytes)
+            })
+            .collect();
+        (repo, files)
+    });
 
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    crate::common::copy_dir_recursive(src, dst);
+    let dir = tempfile::tempdir().unwrap();
+    for (rel, bytes) in files {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let repo = dir.path().join("repo");
+    let state = dir.path().join("state");
+    let direct_db = dir.path().join("direct.db");
+    crate::common::init_git_repo(&repo);
+
+    // A graph belongs to one project path: point both at this copy.
+    let state_db = graph_db(&state, &repo);
+    fs::rename(graph_db(&state, built_repo), &state_db).unwrap();
+    for db in [&state_db, &direct_db] {
+        let changed = rusqlite::Connection::open(db)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'root'",
+                [repo.to_string_lossy()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "graph {} has no root", db.display());
+    }
+    Fixture {
+        dir,
+        repo,
+        state,
+        direct_db,
+    }
 }
 
 #[test]
 fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
-    let tpl = shared_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    copy_dir_recursive(&tpl.state, &state);
-    let root_str = tpl.repo.to_string_lossy().into_owned();
+    let fx = fixture();
+    let state = fx.state.clone();
+    let root_str = fx.repo.to_string_lossy().into_owned();
     let mem_db = state.join("memory.db");
 
     // Batch 8 read-only MCP calls over one server stream.
@@ -617,11 +665,9 @@ fn mcp_call_isolated(state: &Path, db: &Path, tool: &str, arguments: Value) -> V
 
 #[test]
 fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
-    let tpl = shared_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    copy_dir_recursive(&tpl.state, &state);
-    let root_str = tpl.repo.to_string_lossy().into_owned();
+    let fx = fixture();
+    let state = fx.state.clone();
+    let root_str = fx.repo.to_string_lossy().into_owned();
     let mem_db = state.join("memory.db");
 
     #[cfg(feature = "memory")]
@@ -694,7 +740,7 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
 
     #[cfg(feature = "library")]
     {
-        let docs_dir = dir.path().join("docs");
+        let docs_dir = fx.dir.path().join("docs");
         fs::create_dir_all(&docs_dir).unwrap();
         fs::write(
             docs_dir.join("fee_one.md"),
@@ -721,7 +767,7 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
             "# Billing Overview\nCore ledger math lives in `billing` module helpers.\n",
         )
         .unwrap();
-        let docs_db = dir.path().join("docs.db");
+        let docs_db = fx.dir.path().join("docs.db");
         let docs_db_str = docs_db.to_str().unwrap();
         let docs_dir_str = docs_dir.to_str().unwrap();
         run_footnote(
@@ -1154,10 +1200,12 @@ struct TaskAnswer {
 /// Run with `-- --nocapture` to print the full per-task paired table.
 #[test]
 fn paired_benchmark_graph_first_reads_reduces_tokens_and_turns() {
-    let tpl = shared_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let repo = tpl.repo.clone();
-    let db = tpl.direct_db.clone();
+    let Fixture {
+        dir,
+        repo,
+        direct_db: db,
+        ..
+    } = fixture();
     let log_path = dir.path().join("lean_c1_tasks.jsonl");
 
     let opts = ReadOptions::default();

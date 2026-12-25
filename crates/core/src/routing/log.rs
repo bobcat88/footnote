@@ -76,10 +76,15 @@ pub(super) fn any_generation_exists(path: &Path) -> Result<bool> {
 /// Open one generation for reading, `None` when it does not exist. Call only while holding the log lock.
 pub(super) fn open_generation(path: &Path) -> Result<Option<File>> {
     crate::no_links(path)?;
-    match File::open(path) {
+    match crate::state::open_regular_read(path) {
         Ok(file) => Ok(Some(file)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
     }
 }
 

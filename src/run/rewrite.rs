@@ -347,8 +347,27 @@ pub(super) fn argv_is_read_only(argv: &[&str]) -> bool {
                 let Some(dash_pos) = rest[1..].iter().position(|a| *a == "--") else {
                     return false;
                 };
-                if !rest[1..1 + dash_pos].iter().all(|f| f.starts_with('-')) {
-                    return false;
+                let flags = &rest[1..1 + dash_pos];
+                let mut i = 0;
+                while let Some(&f) = flags.get(i) {
+                    if f == "--max-bytes" {
+                        let Some(val) = flags.get(i + 1) else {
+                            return false;
+                        };
+                        if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                            return false;
+                        }
+                        i += 2;
+                    } else if let Some(val) = f.strip_prefix("--max-bytes=") {
+                        if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                            return false;
+                        }
+                        i += 1;
+                    } else if f.starts_with('-') {
+                        i += 1;
+                    } else {
+                        return false;
+                    }
                 }
                 return argv_is_read_only(&rest[1 + dash_pos + 1..]);
             }

@@ -208,10 +208,8 @@ class TestInstallLocal(unittest.TestCase):
 
     def test_runtime_target_dir_defaults_beside_manifest(self) -> None:
         self.assertEqual(install_local.runtime_target_dir({}), Path("crates") / "gguf-runtime" / "target")
-        self.assertEqual(
-            install_local.runtime_target_dir({"CARGO_TARGET_DIR": r"D:\t\x"}),
-            Path(r"D:\t\x"),
-        )
+        custom = Path(tempfile.gettempdir()).resolve() / "x"
+        self.assertEqual(install_local.runtime_target_dir({"CARGO_TARGET_DIR": str(custom)}), custom)
 
     def test_launcher_dry_run_and_command_planning(self) -> None:
         self.assertEqual(
@@ -229,18 +227,25 @@ class TestInstallLocal(unittest.TestCase):
             self.assertEqual(plan["launcher_cwd"], str(Path("apps") / "launcher"))
             self.assertEqual(
                 plan["launcher_target_exe"],
-                str(Path(tmp) / "footnote-launcher.exe"),
+                str(Path(tmp) / install_local.launcher_exe_name()),
             )
 
     def test_launcher_built_exe_resolution_respects_cargo_target_dir(self) -> None:
         self.assertEqual(
-            install_local.launcher_built_exe({}),
+            install_local.launcher_built_exe({}, platform="win32"),
             Path("apps") / "launcher" / "src-tauri" / "target" / "release" / "footnote-launcher.exe",
         )
+        custom = Path(tempfile.gettempdir()).resolve() / "x"
         self.assertEqual(
-            install_local.launcher_built_exe({"CARGO_TARGET_DIR": r"D:\t\x"}),
-            Path(r"D:\t\x") / "release" / "footnote-launcher.exe",
+            install_local.launcher_built_exe({"CARGO_TARGET_DIR": str(custom)}, platform="win32"),
+            custom / "release" / "footnote-launcher.exe",
         )
+
+    def test_launcher_exe_name_follows_the_platform(self) -> None:
+        self.assertEqual(install_local.launcher_exe_name("win32"), "footnote-launcher.exe")
+        for platform in ("linux", "darwin"):
+            self.assertEqual(install_local.launcher_exe_name(platform), "footnote-launcher")
+            self.assertEqual(install_local.launcher_built_exe({}, platform=platform).name, "footnote-launcher")
 
     def test_install_launcher_binary_rotates_existing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,6 +283,107 @@ class TestInstallLocal(unittest.TestCase):
                     install_local.install_binary(built, install_dir, now=dt.datetime(2026, 12, 17, 10, 0, 0))
             self.assertTrue(dest.is_file(), "existing binary must be restored on copy2 failure")
             self.assertEqual(dest.read_bytes(), b"old-bin")
+
+    def test_install_binary_partial_write_leaves_the_old_binary(self) -> None:
+        from unittest import mock
+
+        def partial_copy(_src, dst):
+            Path(dst).write_bytes(b"ne")
+            raise OSError("disk full")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            built = root / "footnote.exe"
+            built.write_bytes(b"new-bin")
+            install_dir = root / "install"
+            install_dir.mkdir()
+            dest = install_dir / "footnote.exe"
+            for had_old in (False, True):
+                if had_old:
+                    dest.write_bytes(b"old-bin")
+                with self.subTest(had_old=had_old), mock.patch.object(install_local.shutil, "copy2", new=partial_copy):
+                    with self.assertRaises(OSError):
+                        install_local.install_binary(built, install_dir)
+                    expected = ["footnote.exe"] if had_old else []
+                    self.assertEqual([p.name for p in install_dir.iterdir()], expected)
+            self.assertEqual(dest.read_bytes(), b"old-bin")
+
+    def test_install_binary_restores_the_old_binary_when_the_move_fails(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            built = root / "footnote.exe"
+            built.write_bytes(b"new-bin")
+            install_dir = root / "install"
+            install_dir.mkdir()
+            (install_dir / "footnote.exe").write_bytes(b"old-bin")
+            with mock.patch.object(install_local, "_replace_file_resilient", side_effect=RuntimeError("locked")):
+                with self.assertRaises(RuntimeError):
+                    install_local.install_binary(built, install_dir)
+            self.assertEqual([p.name for p in install_dir.iterdir()], ["footnote.exe"])
+            self.assertEqual((install_dir / "footnote.exe").read_bytes(), b"old-bin")
+
+    def test_install_binary_refuses_a_symlinked_destination(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            built = root / "footnote.exe"
+            built.write_bytes(b"new-bin")
+            install_dir = root / "install"
+            install_dir.mkdir()
+            dest = install_dir / "footnote.exe"
+            dest.write_bytes(b"old-bin")
+            # Patched so the refusal is tested even where creating a symlink needs a privilege.
+            with mock.patch.object(Path, "is_symlink", new=lambda self_p: self_p == dest):
+                with self.assertRaisesRegex(RuntimeError, "symlinked"):
+                    install_local.install_binary(built, install_dir)
+            self.assertEqual([p.name for p in install_dir.iterdir()], ["footnote.exe"])
+            self.assertEqual(dest.read_bytes(), b"old-bin")
+
+    def _linux_runtime_build(self, root: Path) -> tuple[Path, Path]:
+        out = root / "target" / "release" / "build" / "llama-cpp-sys-2" / "abc" / "out"
+        (out / "lib").mkdir(parents=True)
+        (out / "backends").mkdir()
+        (root / "target" / "release" / "libfootnote_gguf.so").write_bytes(b"runtime")
+        return root / "target", out / "lib"
+
+    def test_linux_runtime_libraries_resolve_cmake_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target, lib = self._linux_runtime_build(Path(tmp).resolve())
+            for stem in ("ggml-base", "ggml", "llama"):
+                real = lib / f"lib{stem}.so.0.1"
+                real.write_bytes(stem.encode())
+                try:
+                    (lib / f"lib{stem}.so").symlink_to(real.name)
+                except OSError:
+                    self.skipTest("symlink privilege unavailable")
+            built = install_local.runtime_build_files(target, platform="linux")
+            self.assertEqual(built["libllama.so"], lib / "libllama.so.0.1")
+            self.assertFalse(any(p.is_symlink() for p in built.values()))
+
+    def test_linux_runtime_library_outside_the_build_is_refused(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, lib = self._linux_runtime_build(root)
+            for stem in ("ggml-base", "ggml", "llama"):
+                (lib / f"lib{stem}.so").write_bytes(stem.encode())
+            outside = root / "evil.so"
+            outside.write_bytes(b"evil")
+            real_resolve = Path.resolve
+
+            def resolve(self_p: Path, strict: bool = False) -> Path:
+                if self_p.name == "libllama.so":
+                    return outside
+                return real_resolve(self_p, strict=strict)
+
+            # Stands in for a symlink that leaves the build folder, without needing the privilege to make one.
+            with mock.patch.object(Path, "resolve", new=resolve):
+                with self.assertRaisesRegex(RuntimeError, "outside the build folder"):
+                    install_local.runtime_build_files(target, platform="linux")
 
     def test_set_aside_avoids_same_second_collision(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

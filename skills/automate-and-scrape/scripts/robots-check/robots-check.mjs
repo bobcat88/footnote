@@ -33,13 +33,35 @@ export function groupFor(robots, ua) {
   return { rules: pick.flatMap((g) => g.rules), delay: pick.find((g) => g.delay !== undefined)?.delay };
 }
 
-const toRe = (p) => new RegExp('^' + p.replace(/[.+?^{}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\\\$$|\$$/, '$'));
+// RFC 9309 wildcard matcher: '*' matches any sequence, trailing '$' anchors end of path.
+function matchRule(pattern, text) {
+  const anchored = pattern.endsWith('$');
+  const p = anchored ? pattern.slice(0, -1) : pattern;
+  let pi = 0, ti = 0, star = -1, mark = 0;
+  while (ti < text.length) {
+    if (!anchored && pi === p.length) return true;
+    if (pi < p.length && p[pi] === '*') {
+      star = pi++;
+      mark = ti;
+    } else if (pi < p.length && p[pi] === text[ti]) {
+      pi++;
+      ti++;
+    } else if (star !== -1) {
+      pi = star + 1;
+      ti = ++mark;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === '*') pi++;
+  return pi === p.length;
+}
 
 // Longest matching path wins; on a tie, Allow wins. No match = allowed.
 export function allowed(rules, pathAndQuery) {
   let best = null;
   for (const r of rules) {
-    if (!toRe(r.path).test(pathAndQuery)) continue;
+    if (!matchRule(r.path, pathAndQuery)) continue;
     if (!best || r.path.length > best.path.length || (r.path.length === best.path.length && r.allow)) best = r;
   }
   return { allowed: best ? best.allow : true, rule: best };

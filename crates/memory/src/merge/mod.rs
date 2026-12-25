@@ -84,18 +84,35 @@ pub(crate) fn undo_merges(
     let (mut undone, mut restored) = (vec![], vec![]);
     for m in merged_of(tx, source)? {
         // A merged memory that a later merge replaced comes back first, so that merge is undone too.
-        let status = source_status(tx, m)?;
+        let mut status = source_status(tx, m)?;
         if status == "superseded" && depth < MAX_UNDO_DEPTH && merge_is_live(tx, m, depth)? {
             let (u, r) = undo_merges(tx, m, depth + 1)?;
-            undone.extend(u);
-            restored.extend(r);
+            for id in u {
+                restored.retain(|r_id| *r_id != id);
+                if !undone.contains(&id) {
+                    undone.push(id);
+                }
+            }
+            for id in r {
+                if !undone.contains(&id) && !restored.contains(&id) {
+                    restored.push(id);
+                }
+            }
+            // Refresh after recursion: undoing later merges may already have reindexed or retired `m`.
+            status = source_status(tx, m)?;
         } else if status != "indexed" {
+            continue;
+        }
+        if status != "indexed" && status != "superseded" {
             continue;
         }
         if is_reused_in_place(tx, m)? {
             if status == "superseded" {
                 reindex(tx, m)?;
-                restored.push(chunk_of(tx, m)?);
+                let m_chunk = chunk_of(tx, m)?;
+                if !undone.contains(&m_chunk) && !restored.contains(&m_chunk) {
+                    restored.push(m_chunk);
+                }
             }
             tx.execute(
                 "DELETE FROM memory_merges WHERE merged_id=?1 AND source_id=?2",
@@ -103,12 +120,19 @@ pub(crate) fn undo_merges(
             )?;
             continue;
         }
+        let m_chunk = chunk_of(tx, m)?;
         retire(tx, m, "deleted")?;
-        undone.push(chunk_of(tx, m)?);
+        restored.retain(|id| *id != m_chunk);
+        if !undone.contains(&m_chunk) {
+            undone.push(m_chunk);
+        }
         for sibling in sources_of(tx, m)? {
             if sibling != source && source_status(tx, sibling)? == "superseded" {
                 reindex(tx, sibling)?;
-                restored.push(chunk_of(tx, sibling)?);
+                let sib_chunk = chunk_of(tx, sibling)?;
+                if !undone.contains(&sib_chunk) && !restored.contains(&sib_chunk) {
+                    restored.push(sib_chunk);
+                }
             }
         }
     }

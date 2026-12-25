@@ -158,6 +158,7 @@ enum Backend {
 /// the same model on the GPU for documents (#657).
 #[cfg(feature = "llama")]
 struct LlamaSlots {
+    model_dir: PathBuf,
     file: PathBuf,
     /// Made on first use when a GPU may take the documents, otherwise at load (as before).
     cpu: Option<crate::llama::Gguf>,
@@ -246,6 +247,28 @@ fn load_cpu(file: &Path, m: &ModelManifest) -> Result<crate::llama::Gguf> {
 }
 
 #[cfg(feature = "llama")]
+fn load_verified_gpu(
+    model_dir: &Path,
+    file: &Path,
+    m: &ModelManifest,
+    device_index: usize,
+) -> Result<crate::llama::Gguf, String> {
+    verify_file_streaming(model_dir, m, "model.gguf").map_err(|e| format!("{e:#}"))?;
+    let g = crate::llama::Gguf::load_placed(
+        file,
+        &m.pooling,
+        m.max_length,
+        crate::llama::GPU_TUNING,
+        crate::llama::Place::Gpu(device_index),
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    if g.dimension() != m.dimension {
+        return Err("the GPU model has another embedding width".into());
+    }
+    Ok(g)
+}
+
+#[cfg(feature = "llama")]
 impl LlamaSlots {
     /// Why documents are on the CPU, for the status line.
     fn why_cpu(&self) -> String {
@@ -269,23 +292,11 @@ impl LlamaSlots {
         {
             return None;
         }
+        let model_dir = &self.model_dir;
         let file = &self.file;
         self.gpu.open(
             || crate::llama::gpu_candidates().map_err(|e| format!("{e:#}")),
-            |d| {
-                let g = crate::llama::Gguf::load_placed(
-                    file,
-                    &m.pooling,
-                    m.max_length,
-                    crate::llama::GPU_TUNING,
-                    crate::llama::Place::Gpu(d.index),
-                )
-                .map_err(|e| format!("{e:#}"))?;
-                if g.dimension() != m.dimension {
-                    return Err("the GPU model has another embedding width".into());
-                }
-                Ok(g)
-            },
+            |d| load_verified_gpu(model_dir, file, m, d.index),
         );
         let done = self.gpu.run(|g| {
             g.embed_many_into_vectors(texts)
@@ -316,6 +327,7 @@ impl LlamaSlots {
             return Ok(done);
         }
         if self.cpu.is_none() {
+            verify_file_streaming(&self.model_dir, m, "model.gguf")?;
             self.cpu = Some(load_cpu(&self.file, m)?);
         }
         let g = self.cpu.as_mut().context("CPU model")?;
@@ -556,6 +568,7 @@ impl Encoder {
         Ok(Self {
             model_sha256: footnote_core::hash(manifest_bytes),
             backend: Backend::Llama(Box::new(LlamaSlots {
+                model_dir: model.to_path_buf(),
                 file,
                 cpu,
                 gpu: crate::device::Slot::Untried,
@@ -1304,5 +1317,95 @@ mod tests {
         ));
         assert_eq!(gpu.why_off(), Some("no device"));
         assert!(!gpu.is_untried());
+    }
+
+    #[cfg(feature = "llama")]
+    fn gguf_fixture(payload: &[u8]) -> (tempfile::TempDir, ModelManifest) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.gguf"), payload).unwrap();
+        let manifest: ModelManifest = serde_json::from_value(serde_json::json!({
+            "files": { "model.gguf": { "sha256": footnote_core::hash(payload) } },
+            "pooling": "mean",
+            "query_prefix": "",
+            "passage_prefix": "",
+            "max_length": 512,
+            "dimension": DIM,
+            "runtime": "llama.cpp"
+        }))
+        .unwrap();
+        (dir, manifest)
+    }
+
+    #[cfg(feature = "llama")]
+    #[test]
+    fn llama_slots_encode_reverifies_hash_before_lazy_cpu_load() {
+        let (dir, manifest) = gguf_fixture(b"original-gguf-payload");
+        let file = dir.path().join("model.gguf");
+        let mut slots = LlamaSlots {
+            model_dir: dir.path().to_path_buf(),
+            file: file.clone(),
+            cpu: None,
+            gpu: crate::device::Slot::Untried,
+            gpu_last_used: None,
+        };
+
+        // Simulate tampering after idle unload before the next lazy CPU reload.
+        std::fs::write(&file, b"tampered-gguf-payload").unwrap();
+
+        for kind in ["query", "passage"] {
+            let err = slots
+                .encode(&manifest, &["hello".into()], "", kind)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.contains("model artifact hash mismatch: model.gguf"),
+                "expected hash mismatch for kind={kind}, got: {err}"
+            );
+            assert!(slots.cpu.is_none());
+        }
+    }
+
+    #[cfg(feature = "llama")]
+    #[test]
+    fn llama_slots_gpu_reload_reverifies_hash_before_load_placed() {
+        let (dir, manifest) = gguf_fixture(b"original-gguf-payload");
+        let file = dir.path().join("model.gguf");
+        let mut slots = LlamaSlots {
+            model_dir: dir.path().to_path_buf(),
+            file: file.clone(),
+            cpu: None,
+            gpu: crate::device::Slot::Untried,
+            gpu_last_used: None,
+        };
+
+        // Simulate tampering after idle GPU drop before the next lazy GPU reload.
+        std::fs::write(&file, b"tampered-gguf-payload").unwrap();
+
+        let backend = if cfg!(target_os = "macos") {
+            "Metal"
+        } else {
+            "Vulkan"
+        };
+        let model_dir = &slots.model_dir;
+        let model_file = &slots.file;
+        slots.gpu.open(
+            || {
+                Ok(vec![crate::device::Candidate {
+                    index: 0,
+                    name: "Test GPU".into(),
+                    backend: backend.into(),
+                    discrete: true,
+                    memory_free: 2 * crate::device::MIN_FREE_BYTES,
+                }])
+            },
+            |d| load_verified_gpu(model_dir, model_file, &manifest, d.index),
+        );
+
+        let why = slots.gpu.why_off().expect("tampered GPU reload must fail");
+        assert!(
+            why.contains("model artifact hash mismatch: model.gguf"),
+            "expected hash mismatch, got: {why}"
+        );
     }
 }

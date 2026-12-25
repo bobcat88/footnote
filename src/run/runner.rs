@@ -13,7 +13,202 @@ pub struct RunOptions {
     /// Leave the program's stderr on Footnote's stderr instead of merging it into the filtered output: the hook sets it
     /// when the agent sent stderr elsewhere (`2>/dev/null`, `2>err.txt`).
     pub raw_stderr: bool,
+    /// `--max-bytes`: clip what is printed to this many bytes, and about 4.5% more once JSON-escaped ([`OutputCap`]).
+    pub max_bytes: Option<usize>,
     pub command: Vec<String>,
+}
+
+impl RunOptions {
+    /// The inline ceiling in force; `--raw` has none.
+    pub(super) fn cap(&self) -> Option<OutputCap> {
+        self.max_bytes.filter(|_| !self.raw).map(OutputCap::new)
+    }
+}
+
+/// Smallest `--max-bytes` the command line accepts: the footer, the cut notice and a Python hint fit in it.
+pub const MIN_OUTPUT_CAP: usize = 512;
+
+/// A host's inline ceiling on one tool output, in raw bytes and in bytes inside a JSON string: Antigravity measures the
+/// escaped text and moves a longer one to a file the agent has to read back (#1003).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OutputCap {
+    pub raw: usize,
+    pub wire: usize,
+}
+
+impl OutputCap {
+    /// `--max-bytes 8800` allows 9,200 bytes once escaped.
+    pub(super) fn new(max_bytes: usize) -> Self {
+        Self {
+            raw: max_bytes,
+            wire: max_bytes.saturating_add(max_bytes / 22),
+        }
+    }
+
+    pub(super) fn fits(self, text: &str) -> bool {
+        text.len() <= self.raw && json_wire_len(text) <= self.wire
+    }
+}
+
+fn wire_len_of(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => c.len_utf8(),
+    }
+}
+
+/// The bytes `text` takes between the quotes of a JSON string.
+pub(super) fn json_wire_len(text: &str) -> usize {
+    text.chars().map(wire_len_of).sum()
+}
+
+/// Byte length of the longest run of `chars` within both budgets.
+fn len_within(chars: impl Iterator<Item = char>, raw: usize, wire: usize) -> usize {
+    let (mut bytes, mut escaped) = (0, 0);
+    for c in chars {
+        escaped += wire_len_of(c);
+        if bytes + c.len_utf8() > raw || escaped > wire {
+            break;
+        }
+        bytes += c.len_utf8();
+    }
+    bytes
+}
+
+/// Where the head of `s` within the budgets ends: after a whole line when that keeps at least half of it.
+fn head_end(s: &str, raw: usize, wire: usize) -> usize {
+    let end = len_within(s.chars(), raw, wire);
+    if end == s.len() {
+        return end;
+    }
+    match s[..end].rfind('\n') {
+        Some(at) if at >= end / 2 => at + 1,
+        _ => end,
+    }
+}
+
+/// Where the tail of `s` within the budgets starts: at the next line when that keeps at least half of it.
+fn tail_start(s: &str, raw: usize, wire: usize) -> usize {
+    let start = s.len() - len_within(s.chars().rev(), raw, wire);
+    if start == 0 || s[..start].ends_with('\n') {
+        return start;
+    }
+    match s[start..].find('\n') {
+        Some(at) if at < (s.len() - start) / 2 => start + at + 1,
+        _ => start,
+    }
+}
+
+/// The marker of the Markdown fence (``` or ~~~) still open at the end of `text`.
+pub(super) fn open_fence(text: &str) -> Option<String> {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let fence = line.trim_start_matches(' ');
+        if line.len() - fence.len() > 3 {
+            continue;
+        }
+        let Some(mark) = fence.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            continue;
+        };
+        let rest = fence.trim_start_matches(mark);
+        let count = fence.len() - rest.len();
+        match open {
+            None if count >= 3 && !(mark == '`' && rest.contains('`')) => {
+                open = Some((mark, count));
+            }
+            Some((m, n)) if m == mark && count >= n && rest.trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.map(|(mark, count)| std::iter::repeat_n(mark, count).collect())
+}
+
+fn close_fence(text: &mut String) {
+    if let Some(fence) = open_fence(text) {
+        text.push('\n');
+        text.push_str(&fence);
+    }
+}
+
+/// The head and tail of `body` within the budgets, with a line naming what was cut between them. A Markdown fence open
+/// at the cut is closed, and reopened when the tail starts inside one. `handle` goes into that line when no footer will.
+fn clip_middle(body: &str, raw: usize, wire: usize, handle: Option<&str>) -> String {
+    let head = head_end(body, raw / 2, wire / 2);
+    let tail = head
+        + tail_start(
+            &body[head..],
+            raw.saturating_sub(head),
+            wire.saturating_sub(json_wire_len(&body[..head])),
+        );
+    if tail == head {
+        return body.to_string();
+    }
+    let mut out = body[..head].trim_end_matches(['\r', '\n']).to_string();
+    close_fence(&mut out);
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let cut = tail - head;
+    out.push_str(&match handle {
+        Some(id) => format!("[... {cut}B clipped: footnote output {id} ...]"),
+        None => format!("[... {cut}B clipped to fit the inline cap ...]"),
+    });
+    let kept_tail = body[tail..].trim_end_matches(['\r', '\n']);
+    if !kept_tail.is_empty() {
+        out.push('\n');
+        if let Some(fence) = open_fence(&body[..tail]) {
+            out.push_str(&fence);
+            out.push('\n');
+        }
+        out.push_str(kept_tail);
+    }
+    close_fence(&mut out);
+    out
+}
+
+/// `body` clipped so that it, its `footer` and the `hint` printed after them fit `cap`. `footer` gets the length of the
+/// body it closes. The hint is not part of what is returned.
+pub(super) fn fit_to_cap(
+    cap: OutputCap,
+    body: &str,
+    handle: Option<&str>,
+    hint: Option<&str>,
+    footer: impl Fn(usize) -> String,
+) -> String {
+    let body = body.trim_end();
+    let (mut raw, mut wire) = (cap.raw, cap.wire);
+    loop {
+        let kept = clip_middle(body, raw, wire, handle);
+        let framed = format!("{kept}{}", footer(kept.len()));
+        let printed = format_output_with_hint(&framed, hint);
+        let over = printed
+            .len()
+            .saturating_sub(cap.raw)
+            .max(json_wire_len(&printed).saturating_sub(cap.wire));
+        if over == 0 || raw == 0 {
+            return framed;
+        }
+        raw = raw.saturating_sub(over);
+        wire = wire.saturating_sub(over);
+    }
+}
+
+/// A summary `OutputSpooler` already closed with its footer, clipped to `cap` with that footer kept.
+pub(super) fn cap_summary(cap: OutputCap, summary: &str, no_footer: bool) -> String {
+    if cap.fits(summary) {
+        return summary.to_string();
+    }
+    let at = (!no_footer)
+        .then(|| summary.rfind("\n[footnote: "))
+        .flatten()
+        .unwrap_or(summary.len());
+    let (body, footer) = summary.split_at(at);
+    let footer = if footer.is_empty() { "\n" } else { footer };
+    let before = format!("-> {}B ", body.len());
+    fit_to_cap(cap, body, None, None, |len| {
+        footer.replacen(&before, &format!("-> {len}B "), 1)
+    })
 }
 
 /// Execute `footnote run` directly, writing filtered (or raw) output to stdout and exiting with the child's exit code.
@@ -192,7 +387,10 @@ pub(super) fn read_input(opts: &RunOptions, cwd: &Path) -> Result<Input> {
                 }
                 spooler.push_chunk(&buf[..n]);
             }
-            let (summary, total_bytes, handle_id) = spooler.finish(family, opts.no_footer);
+            let (mut summary, total_bytes, handle_id) = spooler.finish(family, opts.no_footer);
+            if let Some(cap) = opts.cap() {
+                summary = cap_summary(cap, &summary, opts.no_footer);
+            }
             output.write_all(summary.as_bytes())?;
             output.flush()?;
             log_lean_run(family, total_bytes, summary.len(), handle_id.as_deref(), 0);
@@ -238,8 +436,26 @@ pub(super) fn read_input(opts: &RunOptions, cwd: &Path) -> Result<Input> {
         max_store_bytes: MAX_STORE_BYTES,
         outputs_dir: None,
     };
-    let (combined, exit_code, blocked) =
-        spawn_and_capture_with(&opts.command, &cfg, &mut std::io::stdout().lock())?;
+    // Without `--raw`, the capture itself prints only the summary of an output too large to store whole: under a cap it
+    // is held back to be clipped.
+    let cap = opts.cap();
+    let mut summary = Vec::new();
+    let mut stdout = std::io::stdout().lock();
+    let sink: &mut dyn Write = if cap.is_some() {
+        &mut summary
+    } else {
+        &mut stdout
+    };
+    let (combined, exit_code, blocked) = spawn_and_capture_with(&opts.command, &cfg, sink)?;
+    if let Some(cap) = cap
+        && !summary.is_empty()
+    {
+        write_stdout(&cap_summary(
+            cap,
+            &String::from_utf8_lossy(&summary),
+            opts.no_footer,
+        ));
+    }
     if blocked {
         record_wac_block(cwd, &opts.command);
     }
@@ -299,9 +515,86 @@ pub(super) struct RunCtx<'a> {
     cwd: &'a Path,
     raw_output: &'a str,
     exit_code: i32,
+    has_secrets: bool,
 }
 
-/// Print `ctx.raw_output` unchanged and log it. When `fail_sig` is given (a failing diagnostic run that passed
+impl RunCtx<'_> {
+    fn hint(&self) -> Option<String> {
+        (!self.opts.stdin_mode)
+            .then(|| python_src_import_hint(self.cwd, self.exit_code, self.raw_output))
+            .flatten()
+    }
+
+    /// The inline cap that `text` and its hint do not fit, if there is one.
+    fn exceeded_cap(&self, text: &str) -> Option<OutputCap> {
+        let cap = self.opts.cap()?;
+        (!cap.fits(&format_output_with_hint(text, self.hint().as_deref()))).then_some(cap)
+    }
+}
+
+/// The handle for output about to be clipped, under the same rule as any shortened output ([`stores_raw`]).
+pub(super) fn clip_handle(
+    opts: &RunOptions,
+    has_secrets: bool,
+    raw_output: &str,
+    store: impl FnOnce(&str) -> Result<String>,
+) -> Option<String> {
+    stores_raw(opts, has_secrets, raw_output.len())
+        .then(|| store(raw_output).ok())
+        .flatten()
+}
+
+/// Print `source` (the filtered text, or the raw output when filtering saved nothing) clipped to `cap`, and log it.
+fn emit_clipped(
+    ctx: &RunCtx,
+    cap: OutputCap,
+    family: CommandFamily,
+    source: &str,
+    handle: Option<String>,
+    fail_sig: Option<String>,
+    failed_tests: Vec<String>,
+) -> i32 {
+    let raw_bytes = ctx.raw_output.len();
+    let no_footer = ctx.opts.no_footer;
+    let text = fit_to_cap(
+        cap,
+        source,
+        handle.as_deref().filter(|_| no_footer),
+        ctx.hint().as_deref(),
+        |len| {
+            build_footer(
+                family,
+                raw_bytes,
+                len,
+                handle.as_deref(),
+                no_footer,
+                ctx.has_secrets,
+            )
+        },
+    );
+    if let (Some(sig), Some(id)) = (fail_sig, &handle) {
+        record_repeat_entry(
+            ctx.cwd,
+            &ctx.opts.command,
+            sig,
+            id.clone(),
+            ctx.exit_code,
+            raw_bytes,
+            failed_tests,
+        );
+    }
+    let emitted = emit_stdout_with_hint(
+        &text,
+        ctx.cwd,
+        ctx.exit_code,
+        ctx.raw_output,
+        ctx.opts.stdin_mode,
+    );
+    log_lean_run(family, raw_bytes, emitted, handle.as_deref(), ctx.exit_code);
+    ctx.exit_code
+}
+
+/// Print `ctx.raw_output` unchanged (clipped when it is over the inline cap) and log it. When `fail_sig` is given (a failing diagnostic run that passed
 /// through raw), quietly keep a handle so an identical retry can emit a 3-line repeat delta without losing access to
 /// the full diagnostic (#381).
 pub(super) fn emit_raw(
@@ -311,6 +604,18 @@ pub(super) fn emit_raw(
     failed_tests: Vec<String>,
 ) -> i32 {
     let raw_bytes = ctx.raw_output.len();
+    if let Some(cap) = ctx.exceeded_cap(ctx.raw_output) {
+        let handle = clip_handle(ctx.opts, ctx.has_secrets, ctx.raw_output, store_raw_output);
+        return emit_clipped(
+            ctx,
+            cap,
+            family,
+            ctx.raw_output,
+            handle,
+            fail_sig,
+            failed_tests,
+        );
+    }
     if let Some(sig) = fail_sig
         && (512..=MAX_STORE_BYTES).contains(&raw_bytes)
         && let Ok(id) = store_raw_output(ctx.raw_output)
@@ -443,6 +748,7 @@ pub(super) fn repeat_stage(
             &prior_handle,
         )
         && repeat_out.len() < raw_bytes
+        && ctx.exceeded_cap(&repeat_out).is_none()
     {
         let emitted = emit_stdout_with_hint(
             &repeat_out,
@@ -482,6 +788,7 @@ pub(super) fn run_inner(opts: &RunOptions) -> Result<i32> {
         cwd: &cwd,
         raw_output: &raw_output,
         exit_code,
+        has_secrets,
     };
 
     let repeat_eligible = !opts.stdin_mode
@@ -577,6 +884,17 @@ pub(super) fn run_inner(opts: &RunOptions) -> Result<i32> {
             remove_handle(id);
         }
         return Ok(emit_raw(&ctx, effective_family, None, Vec::new()));
+    }
+    if let Some(cap) = ctx.exceeded_cap(&final_out) {
+        return Ok(emit_clipped(
+            &ctx,
+            cap,
+            effective_family,
+            &body,
+            handle_id,
+            fail_sig,
+            failed_tests,
+        ));
     }
 
     if let (Some(sig), Some(id)) = (fail_sig, &handle_id) {
@@ -1009,6 +1327,11 @@ pub(super) fn spawn_and_capture(
     spawn_and_capture_with(cmd, &cfg, &mut std::io::stdout().lock())
 }
 
+/// How long after the command exits its output is still read. Its own output is in the pipe by then; only a background
+/// process that inherited stdout or stderr can keep the pipe open longer (#1002).
+#[cfg(windows)]
+const POST_EXIT_DRAIN: std::time::Duration = std::time::Duration::from_millis(150);
+
 pub(super) fn spawn_and_capture_with(
     cmd: &[String],
     cfg: &CaptureConfig<'_>,
@@ -1031,6 +1354,8 @@ pub(super) fn spawn_and_capture_with(
 
     let out = child.stdout.take().context("child stdout")?;
     let err = child.stderr.take();
+    #[cfg(windows)]
+    let (out, err) = footnote_core::pipe_drain::bound_to_exit(&child, out, err, POST_EXIT_DRAIN);
     // Drain both pipes concurrently. Once the combined budget is exceeded, spool
     // to disk and emit a bounded summary instead of holding >8 MiB in RAM.
     let (sender, receiver) = std::sync::mpsc::sync_channel(4);

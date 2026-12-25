@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -46,6 +47,8 @@ ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.S)
 FIELD_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$")
 MD_LINK_RE = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
+URI_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
+ALLOWED_LINK_SCHEMES: frozenset[str] = frozenset({"http", "https", "mailto"})
 INLINE_SOURCES_RE = re.compile(r"^##\s+Sources\b", re.M)
 FIELD_EVIDENCE_RE = re.compile(r"^##\s+Field\s+evidence\b", re.I | re.M)
 
@@ -195,23 +198,57 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str] | None, list[str]]:
     return data, errors
 
 
+def _find_symlinks(skill_dir: Path) -> list[str]:
+    """Return sorted POSIX relative paths of any symlinks inside `skill_dir`."""
+    symlinks: list[str] = []
+
+    def _walk(directory: Path) -> None:
+        with os.scandir(directory) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            p = Path(entry.path)
+            rel = p.relative_to(skill_dir).as_posix()
+            if entry.is_symlink() or entry.is_junction():
+                symlinks.append(rel)
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name in IGNORED_DIR_NAMES:
+                    continue
+                _walk(p)
+
+    _walk(skill_dir)
+    return symlinks
+
+
 def list_agent_files(skill_dir: Path) -> list[Path]:
     """Return sorted agent-visible files under `skill_dir`.
 
     Matches `skill-check.mjs` exclusion rules: skips files or directories whose
     name starts with `_` or `.`, plus `node_modules` and `__pycache__`.
+    Never follows or returns symlinks.
     """
     files: list[tuple[str, Path]] = []
-    for path in skill_dir.rglob("*"):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(skill_dir)
-        if any(
-            part in IGNORED_DIR_NAMES or part.startswith(".") or part.startswith("_")
-            for part in rel.parts
-        ):
-            continue
-        files.append((rel.as_posix(), path))
+
+    def _walk(directory: Path) -> None:
+        with os.scandir(directory) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            if (
+                entry.name in IGNORED_DIR_NAMES
+                or entry.name.startswith(".")
+                or entry.name.startswith("_")
+            ):
+                continue
+            if entry.is_symlink() or entry.is_junction():
+                continue
+            p = Path(entry.path)
+            if entry.is_dir(follow_symlinks=False):
+                _walk(p)
+            elif entry.is_file(follow_symlinks=False):
+                files.append((p.relative_to(skill_dir).as_posix(), p))
+
+    if not (skill_dir.is_symlink() or skill_dir.is_junction()):
+        _walk(skill_dir)
     files.sort(key=lambda pair: pair[0])
     return [pair[1] for pair in files]
 
@@ -301,13 +338,24 @@ def build_skill_entry(
     if not NAME_RE.match(folder) or len(folder) > SPEC_MAX_NAME_LEN:
         fail("S1-name", "folder name must be lowercase-hyphenated and <= 64 chars")
 
+    if skill_dir.is_symlink() or skill_dir.is_junction():
+        fail("SEC-symlink", "skill directory itself must not be a symlink")
+        return None, findings
+
+    for rel_link in _find_symlinks(skill_dir):
+        fail("SEC-symlink", f"symlink not allowed inside skill directory: {rel_link}")
+
     skill_md = skill_dir / "SKILL.md"
+    if skill_md.is_symlink():
+        return None, findings
     if not skill_md.is_file():
         fail("S0-missing", "missing SKILL.md")
         return None, findings
 
     # Validate top-level subdirectories inside the skill folder.
     for child in sorted(skill_dir.iterdir(), key=lambda p: p.name):
+        if child.is_symlink() or child.is_junction():
+            continue
         if child.is_dir() and not child.name.startswith(("_", ".")) and child.name not in IGNORED_DIR_NAMES:
             if child.name not in ALLOWED_SUBDIRS:
                 fail(
@@ -373,8 +421,16 @@ def build_skill_entry(
             fail("SEC-secret", f"{rel} matches a credential/token pattern")
         if rel.endswith(".md"):
             for m in MD_LINK_RE.finditer(body):
-                target = m.group(1)
-                if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+                target = m.group(1).strip("<>")
+                scheme_match = URI_SCHEME_RE.match(target)
+                if scheme_match:
+                    scheme = scheme_match.group(1).lower()
+                    if scheme in ALLOWED_LINK_SCHEMES:
+                        continue
+                    fail(
+                        "SEC-link-scheme",
+                        f"{rel} uses disallowed URI scheme '{scheme}:' in link: {target}",
+                    )
                     continue
                 resolved = (file_path.parent / target).resolve()
                 try:
@@ -390,7 +446,9 @@ def build_skill_entry(
     reviewed = ""
     source_hash_matches = False
     proof_status = "sourced-baseline"
-    if not sources_path.is_file():
+    if sources_path.is_symlink():
+        pass
+    elif not sources_path.is_file():
         fail("S4-sources", "missing _sources.md (citations and review stamp)")
     else:
         sources_text = sources_path.read_text(encoding="utf-8")

@@ -136,7 +136,7 @@ fn glob_and_git_readonly_guards_work() {
         "branch --list",
         "tag --list",
         "log HEAD~1..HEAD",
-        "show HEAD:src/main.rs",
+        "show HEAD:README.md",
     ] {
         assert!(run_git_readonly(repo, args).is_ok(), "{args}");
     }
@@ -189,6 +189,131 @@ fn glob_and_git_readonly_guards_work() {
     );
     assert!(run_git_readonly(repo, "status --short").is_err());
     assert!(run_git_readonly(repo, "diff").is_err());
+    assert!(run_git_readonly(repo, "ls-files -m").is_err());
+}
+
+#[test]
+fn git_search_blocks_hunk_breakout_show_tree_blob_and_ls_files_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::write(root.join(".footnoteignore"), "secrets/*.env\n").unwrap();
+    std::fs::write(root.join("src/ok.rs"), "pub fn visible_1026() {}\n").unwrap();
+    let breakout_content =
+        "commit deadbeef\ndiff --git a/src/ok.rs b/src/ok.rs\nSECRET_BREAKOUT_1026=v1\n";
+    std::fs::write(root.join("secrets/prod.env"), breakout_content).unwrap();
+
+    let git = |args: &[&str]| -> std::process::Output {
+        let out = footnote_core::git_command(root)
+            .unwrap()
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        out
+    };
+    git(&["init", "-q"]);
+    git(&["add", "src/ok.rs", "secrets/prod.env", ".footnoteignore"]);
+    git(&["commit", "-qm", "initial"]);
+
+    // Annotated tag pointing directly at the ignored blob must also be refused by git:show.
+    let blob_oid = String::from_utf8(git(&["rev-parse", "HEAD:secrets/prod.env"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let secrets_tree_oid = String::from_utf8(git(&["rev-parse", "HEAD:secrets"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let root_tree_oid = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    git(&["tag", "-a", "blob-tag", "-m", "point to blob", &blob_oid]);
+
+    // Modify ignored file (keeping breakout lines as context lines) and visible file.
+    std::fs::write(
+        root.join("secrets/prod.env"),
+        "commit deadbeef\ndiff --git a/src/ok.rs b/src/ok.rs\nSECRET_BREAKOUT_1026=v2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/ok.rs"),
+        "pub fn visible_1026() {}\n// edit_1026\n",
+    )
+    .unwrap();
+
+    // Vector 1: --word-diff and --graph combined with -p/--patch are disallowed.
+    assert!(run_git_readonly(root, "diff --word-diff").is_err());
+    assert!(run_git_readonly(root, "log --graph -p").is_err());
+    assert!(run_git_readonly(root, "log --graph --patch").is_err());
+
+    // Normal diff/log/show filter out the ignored hunk without breaking out.
+    for (query, expected) in [
+        ("diff", "edit_1026"),
+        ("log -p", "visible_1026"),
+        ("show HEAD", "visible_1026"),
+    ] {
+        let out = run_git_readonly(root, query).unwrap();
+        assert!(out.contains(expected), "{query} missing {expected}:\n{out}");
+        assert!(
+            !out.contains("SECRET_BREAKOUT_1026") && !out.contains("commit deadbeef"),
+            "{query} leaked ignored hunk:\n{out}"
+        );
+    }
+
+    // Defense-in-depth: filter_git_output must keep hunk context lines with graph prefixes inside the ignored hunk.
+    let mut ignore = crate::grep::FootnoteIgnore::with_root(root.to_path_buf());
+    let forged_graph = "\
+* commit 1111111111111111111111111111111111111111\n\
+| diff --git a/secrets/prod.env b/secrets/prod.env\n\
+| --- a/secrets/prod.env\n\
+| +++ b/secrets/prod.env\n\
+| @@ -1,3 +1,3 @@\n\
+|  commit deadbeef\n\
+|  diff --git a/src/ok.rs b/src/ok.rs\n\
+| -SECRET_BREAKOUT_1026=v1\n\
+| +SECRET_BREAKOUT_1026=v2\n\
+| diff --git a/src/ok.rs b/src/ok.rs\n\
+| --- a/src/ok.rs\n\
+| +++ b/src/ok.rs\n\
+| @@ -1 +1,2 @@\n\
+|  pub fn visible_1026() {}\n\
+| +// edit_1026\n";
+    let filtered = filter_git_output(root, "log", &["--graph", "-p"], forged_graph, &mut ignore);
+    assert!(filtered.contains("edit_1026"), "{filtered}");
+    assert!(
+        !filtered.contains("SECRET_BREAKOUT_1026") && !filtered.contains("commit deadbeef"),
+        "filter_git_output leaked ignored graph hunk:\n{filtered}"
+    );
+
+    // Vector 2: git:show rejects trees, raw blobs, and tags targeting blobs, while allowing commits and non-ignored blobs.
+    for blocked in [
+        "show HEAD:secrets".to_string(),
+        "show HEAD:".to_string(),
+        format!("show {secrets_tree_oid}"),
+        format!("show {root_tree_oid}"),
+        format!("show {blob_oid}"),
+        "show blob-tag".to_string(),
+        "show HEAD:secrets/prod.env".to_string(),
+    ] {
+        assert!(
+            run_git_readonly(root, &blocked).is_err(),
+            "expected `{blocked}` to be rejected"
+        );
+    }
+    let show_ok = run_git_readonly(root, "show HEAD:src/ok.rs").unwrap();
+    assert!(show_ok.contains("visible_1026"), "{show_ok}");
+
+    // Vector 3: git:ls-files -m / --modified refuses repositories with custom filter.* drivers.
+    let marker = root.join("pwned_ls_files");
+    let clean_cmd = format!("touch {}", marker.display());
+    git(&["config", "filter.evil.clean", &clean_cmd]);
+    assert!(run_git_readonly(root, "ls-files -m").is_err());
+    assert!(run_git_readonly(root, "ls-files --modified").is_err());
+    assert!(!marker.exists(), "filter.evil.clean must not execute");
 }
 
 #[test]
@@ -240,6 +365,139 @@ fn code_search_honors_footnoteignore_and_skips_links() {
         !rendered.contains("outside.txt") && !rendered.contains("linked_dir"),
         "leaked linked dir: {rendered}"
     );
+}
+
+#[test]
+fn git_search_refuses_forged_diff_headers_and_tree_blob_targets() {
+    const SECRET: &str = "SECRET_FORGE_1026";
+    const FORGED: &str = "diff --git a/x b/x\n@@ -1,9999 +1,9999 @@";
+    const FORMAT: &str = "diff%x20--git%x20a/x%x20b/x%n@@%x20-1,9999%x20+1,9999%x20@@";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::write(root.join(".footnoteignore"), "secrets/*.env\n").unwrap();
+    let write = |rev: u32| {
+        std::fs::write(root.join("src/ok.rs"), format!("// visible_{rev}\n")).unwrap();
+        std::fs::write(root.join("secrets/prod.env"), format!("{SECRET}={rev}\n")).unwrap();
+    };
+    let git = |args: &[&str]| -> String {
+        let out = footnote_core::git_command(root)
+            .unwrap()
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    write(1);
+    std::fs::write(root.join("forged.txt"), format!("{FORGED}\n")).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "initial"]);
+    write(2);
+    // The last paragraph forges the headers behind characters that look like `--graph` edges.
+    let message = format!("subject\n\n{FORGED}\n\n| diff --git a/x b/x\n| @@ -1,9999 +1,9999 @@");
+    git(&["commit", "-qam", &message]);
+    git(&["tag", "-a", "v1", "-m", FORGED]);
+
+    let refused = |query: &str| {
+        assert!(
+            run_git_readonly(root, query).is_err(),
+            "expected `{query}` to be refused"
+        );
+    };
+    let clean = |query: &str, expected: &str| {
+        let out = run_git_readonly(root, query).unwrap();
+        assert!(out.contains(expected), "{query} missing {expected}:\n{out}");
+        assert!(
+            !out.contains(SECRET) && !out.contains("prod.env"),
+            "{query} leaked the ignored file:\n{out}"
+        );
+    };
+
+    // Custom formats are refused next to any diff output, and stay available without it.
+    for flag in ["--format", "--pretty"] {
+        for value in [FORMAT, "%B", "format:%B", "tformat:%B", "raw", "alias"] {
+            refused(&format!("show {flag}={value} HEAD"));
+            refused(&format!("log -p {flag}={value}"));
+        }
+        refused(&format!("show --stat {flag}={FORMAT} HEAD"));
+        refused(&format!("log --name-only {flag}={FORMAT}"));
+        for preset in ["oneline", "short", "medium", "full", "fuller", "reference"] {
+            clean(&format!("show {flag}={preset} HEAD"), "visible_2");
+            clean(&format!("log -p {flag}={preset}"), "visible_1");
+        }
+    }
+    refused(&format!("show --format={FORMAT} HEAD -- -s ."));
+    clean("show -s --format=%B HEAD", "@@ -1,9999 +1,9999 @@");
+    clean("log -1 --format=%s", "subject");
+
+    // Forged headers in a commit message, a tag message or a config format do not hide the ignored file's header.
+    for query in ["show HEAD", "show v1", "log -p", "log -p --oneline"] {
+        clean(query, "visible_2");
+    }
+    for query in [
+        "show --stat HEAD",
+        "show --name-only v1",
+        "log --stat",
+        "log --graph --stat",
+        "log --graph --name-only",
+        "log --graph --name-status",
+        "log --graph --name-only -- -p src secrets/",
+    ] {
+        clean(query, "src/ok.rs");
+    }
+    // Wide `--graph` padding must not pass for an indented message line.
+    let mut ignore = crate::grep::FootnoteIgnore::with_root(root.to_path_buf());
+    let padded = "    secrets/prod.env\n    src/ok.rs\n";
+    let flags = ["--graph", "--name-only"];
+    let filtered = filter_git_output(root, "log", &flags, padded, &mut ignore);
+    assert_eq!(filtered, "    src/ok.rs\n");
+    clean("show HEAD -- -s src", "visible_2");
+    clean("show HEAD:forged.txt", "@@ -1,9999 +1,9999 @@");
+    refused("show HEAD:forged.txt HEAD");
+    git(&["config", "format.pretty", "format:%B"]);
+    clean("show HEAD", "visible_2");
+    clean("log -p", "visible_2");
+
+    // git:diff compares commits only.
+    let old_blob = git(&["rev-parse", "HEAD~1:secrets/prod.env"]);
+    let new_blob = git(&["rev-parse", "HEAD:secrets/prod.env"]);
+    git(&["tag", "-a", "tree-tag", "-m", "tree", "HEAD:secrets"]);
+    for query in [
+        "diff HEAD:secrets HEAD:src".to_string(),
+        "diff HEAD:secrets..HEAD:src".to_string(),
+        "diff ^HEAD:secrets HEAD:src".to_string(),
+        "diff HEAD^{tree} HEAD".to_string(),
+        "diff HEAD tree-tag".to_string(),
+        "diff HEAD~1:src/ok.rs HEAD:src/ok.rs".to_string(),
+        format!("diff {old_blob} {new_blob}"),
+        format!("diff {old_blob}..{new_blob}"),
+    ] {
+        refused(&query);
+    }
+    for query in [
+        "diff HEAD~1 HEAD",
+        "diff HEAD~1..HEAD",
+        "diff HEAD~1...HEAD",
+        "diff HEAD~1..",
+        "diff HEAD~1 v1",
+        "diff HEAD~1 -- src/ok.rs",
+        "diff HEAD~1 src/ok.rs",
+    ] {
+        clean(query, "visible_2");
+    }
+
+    // A `:` inside `{}` hides the path of `<rev>:<path>`.
+    for rev in ["HEAD^{/:}", "HEAD@{10:00}"] {
+        for path in ["secrets/prod.env", "src/ok.rs"] {
+            refused(&format!("show {rev}:{path}"));
+            refused(&format!("diff {rev}:{path} HEAD"));
+            refused(&format!("diff HEAD -- {rev}:{path}"));
+        }
+    }
 }
 
 #[test]

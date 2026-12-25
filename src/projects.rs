@@ -34,6 +34,30 @@ fn today() -> String {
     time::OffsetDateTime::now_utc().date().to_string()
 }
 
+fn read_state_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match footnote_core::bounded_read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn load_known_project(state: &Path, project: &str) -> Result<Value> {
+    let path = state
+        .join("projects")
+        .join(format!("{}.json", file_name(project)));
+    read_state_optional(&path)?
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!("no project named {project}: `footnote projects` lists them")
+        })
+}
+
 /// Record that an agent session started in `root` for `project` (the hook's name for it). Same name, same project: a second
 /// clone of one repository updates the path to the latest one used, except a linked git worktree (`.git` is a file) never
 /// overwrites an existing main checkout path, so worktree sessions do not hide the main repository's code graph.
@@ -48,9 +72,7 @@ pub fn seen(state: &Path, project: &str, root: &str, agent: &str) -> Result<()> 
         return Ok(()); // the user asked Footnote to leave this project alone
     }
     let path = dir.join(format!("{}.json", file_name(project)));
-    let prev = fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let prev = read_state_optional(&path)?.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let first = prev
         .as_ref()
         .and_then(|v| v["first_seen"].as_str().map(str::to_string))
@@ -97,7 +119,9 @@ pub fn list(state: &Path, quick: bool) -> Result<Value> {
         Ok(entries) => entries
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| serde_json::from_slice::<Value>(&fs::read(e.path()).ok()?).ok())
+            .filter_map(|e| {
+                serde_json::from_slice::<Value>(&footnote_core::bounded_read(&e.path()).ok()?).ok()
+            })
             .filter(|p| !p["name"].as_str().is_some_and(|n| skip.contains(n)))
             .collect(),
         Err(_) => Vec::new(),
@@ -164,7 +188,7 @@ fn ignored_path(state: &Path) -> std::path::PathBuf {
 
 /// The projects the user chose to ignore (by the hook's name for them).
 fn ignored(state: &Path) -> std::collections::BTreeSet<String> {
-    fs::read(ignored_path(state))
+    footnote_core::bounded_read(&ignored_path(state))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| {
@@ -240,6 +264,10 @@ what you committed and what you left.";
 
 /// How long an unattended commit may take before it is stopped.
 const COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Cap on `git push` stderr read into memory.
+const MAX_PUSH_STDERR_BYTES: u64 = 1024 * 1024;
+/// Cap on unattended agent stdout and Codex `-o` reply file reads (matches `clean::agent::MAX_REPLY_BYTES`).
+const MAX_AGENT_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `footnote agent-commit <project>`: commit and push the project's uncommitted work now, unattended, with the agent last
 /// used there (Claude Code or Codex, else whichever is installed). The agent only makes local commits: Claude Code may run
@@ -247,14 +275,7 @@ const COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// itself then pushes the current branch to its configured upstream (#548), so an injected diff cannot send the repository
 /// anywhere. Memory's hook stays off for the run. Returns the agent's last lines, the push result and the work left after it.
 pub fn commit_now(state: &Path, project: &str) -> Result<Value> {
-    let known: Value = fs::read(
-        state
-            .join("projects")
-            .join(format!("{}.json", file_name(project))),
-    )
-    .ok()
-    .and_then(|b| serde_json::from_slice(&b).ok())
-    .ok_or_else(|| anyhow::anyhow!("no project named {project}: `footnote projects` lists them"))?;
+    let known = load_known_project(state, project)?;
     let root = known["path"].as_str().unwrap_or_default().to_string();
     anyhow::ensure!(
         Path::new(&root).is_dir(),
@@ -273,7 +294,7 @@ pub fn commit_now(state: &Path, project: &str) -> Result<Value> {
     };
     let mut tried = Vec::new();
     for agent in order {
-        match run_agent(agent, &root, &prompt) {
+        match run_agent(state, agent, &root, &prompt) {
             Ok(said) => {
                 let (pushed, push_note) = push_current_branch(&root);
                 let after = git_state(&root);
@@ -461,16 +482,21 @@ fn run_push(root: &str, args: &[String]) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = ChildGuard(Some(cmd.spawn()?));
-    let mut stderr = child
+    let stderr = child
         .as_mut()
         .context("child already taken")?
         .stderr
         .take()
         .context("no stderr")?;
     let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
-        s
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stderr.take(MAX_PUSH_STDERR_BYTES + 1).read_to_end(&mut buf);
+        let truncated = buf.len() as u64 > MAX_PUSH_STDERR_BYTES;
+        if truncated {
+            buf.truncate(MAX_PUSH_STDERR_BYTES as usize);
+        }
+        (String::from_utf8_lossy(&buf).into_owned(), truncated)
     });
     let Some(status) = child
         .as_mut()
@@ -484,16 +510,22 @@ fn run_push(root: &str, args: &[String]) -> Result<()> {
         );
     };
     child.disarm();
-    let err = reader.join().unwrap_or_default();
-    anyhow::ensure!(
-        status.success(),
-        "{}",
-        err.lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("git push failed")
-            .trim()
-    );
+    let (err, truncated) = reader.join().unwrap_or_default();
+    if !status.success() {
+        let fallback = if truncated {
+            "git push failed (stderr exceeded limit)"
+        } else {
+            "git push failed"
+        };
+        anyhow::bail!(
+            "{}",
+            err.lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or(fallback)
+                .trim()
+        );
+    }
     Ok(())
 }
 
@@ -528,15 +560,49 @@ fn agent_program(
     )
 }
 
-fn create_codex_out_file() -> Result<tempfile::TempPath> {
+fn create_codex_out_file(state: &Path) -> Result<tempfile::TempPath> {
+    let dir = state.join("agent-commit");
+    footnote_core::state::ensure_private_dir(&dir)?;
     Ok(tempfile::Builder::new()
         .prefix("footnote-commit-")
         .suffix(".txt")
-        .tempfile()?
+        .tempfile_in(&dir)?
         .into_temp_path())
 }
 
-fn run_agent(agent: &str, root: &str, prompt: &str) -> Result<String> {
+fn read_codex_out_file(path: &Path, max_bytes: u64) -> Result<Option<String>> {
+    use anyhow::Context;
+    use std::io::Read;
+    footnote_core::no_links(path)?;
+    let file = match footnote_core::state::open_regular_read(path) {
+        Ok(f) => f,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        anyhow::bail!("`codex` output file exceeded {max_bytes} bytes");
+    }
+    let text = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+fn run_agent(state: &Path, agent: &str, root: &str, prompt: &str) -> Result<String> {
     let program = agent_program(
         agent,
         root,
@@ -546,7 +612,7 @@ fn run_agent(agent: &str, root: &str, prompt: &str) -> Result<String> {
     let out_file = if agent == "claude" {
         None
     } else {
-        Some(create_codex_out_file()?)
+        Some(create_codex_out_file(state)?)
     };
     let mut cmd = agent_command(
         agent,
@@ -564,30 +630,39 @@ fn run_agent_command(
     out_file: Option<tempfile::TempPath>,
 ) -> Result<String> {
     use anyhow::Context;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::process::Stdio;
     use wait_timeout::ChildExt;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = ChildGuard(Some(cmd.spawn()?));
-    child
-        .as_mut()
-        .context("child already taken")?
-        .stdin
-        .take()
-        .context("no stdin")?
-        .write_all(prompt.as_bytes())?;
-    let mut stdout = child
+    let stdout = child
         .as_mut()
         .context("child already taken")?
         .stdout
         .take()
         .context("no stdout")?;
+    let mut stdin = child
+        .as_mut()
+        .context("child already taken")?
+        .stdin
+        .take()
+        .context("no stdin")?;
+    // Spawn stdout reader and stdin writer before wait_timeout so a child writing a large reply or
+    // stalling on stdin cannot deadlock or hang past COMMIT_TIMEOUT.
     let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
-        s
+        let mut buf = Vec::new();
+        let res = stdout
+            .take(MAX_AGENT_OUTPUT_BYTES + 1)
+            .read_to_end(&mut buf);
+        res.map(|_| buf)
+    });
+    let prompt_bytes = prompt.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || {
+        let res = stdin.write_all(&prompt_bytes);
+        drop(stdin);
+        res
     });
     let Some(status) = child
         .as_mut()
@@ -601,8 +676,28 @@ fn run_agent_command(
         );
     };
     child.disarm();
-    let out = reader.join().unwrap_or_default();
+    let read_res = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("`{agent}` stdout reader panicked"))?;
+    let write_res = writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("`{agent}` stdin writer panicked"))?;
+    if let Ok(buf) = &read_res
+        && buf.len() as u64 > MAX_AGENT_OUTPUT_BYTES
+    {
+        anyhow::bail!("`{agent}` output exceeded {MAX_AGENT_OUTPUT_BYTES} bytes");
+    }
     anyhow::ensure!(status.success(), "`{agent}` failed ({status})");
+    if let Err(e) = write_res
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(e).with_context(|| format!("failed to write prompt to `{agent}`"));
+    }
+    let buf = read_res.with_context(|| format!("failed to read output from `{agent}`"))?;
+    let out = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
     if agent == "claude" {
         let v: Value = serde_json::from_str(out.trim()).context("`claude` did not answer JSON")?;
         anyhow::ensure!(
@@ -612,10 +707,10 @@ fn run_agent_command(
         );
         return Ok(v["result"].as_str().unwrap_or_default().to_string());
     }
-    let said = out_file
-        .as_deref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .unwrap_or(out);
+    let said = match out_file.as_deref() {
+        Some(p) => read_codex_out_file(p, MAX_AGENT_OUTPUT_BYTES)?.unwrap_or(out),
+        None => out,
+    };
     Ok(said)
 }
 
@@ -720,13 +815,13 @@ pub fn turn_with_model(
 
 /// The project's last session (`session`, `agent`, `at`), if one was recorded.
 pub fn last_session(state: &Path, project: &str) -> Option<Value> {
-    serde_json::from_slice(&fs::read(turn_path(state, project)).ok()?).ok()
+    serde_json::from_slice(&footnote_core::bounded_read(&turn_path(state, project)).ok()?).ok()
 }
 
 /// Who took the last request for `project` and when, while it is recent (an older receipt is removed).
 fn taken(state: &Path, project: &str) -> Option<Value> {
     let path = taken_path(state, project);
-    let receipt: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let receipt: Value = serde_json::from_slice(&footnote_core::bounded_read(&path).ok()?).ok()?;
     if now() - receipt["taken_at"].as_i64().unwrap_or(0) > ASK_TTL_SECS {
         let _ = fs::remove_file(&path);
         return None;
@@ -741,7 +836,7 @@ fn now() -> i64 {
 /// The request waiting for `project`, if any and not expired (an expired one is removed).
 fn waiting(state: &Path, project: &str) -> Option<Value> {
     let path = ask_path(state, project);
-    let ask: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let ask: Value = serde_json::from_slice(&footnote_core::bounded_read(&path).ok()?).ok()?;
     if now() - ask["asked_at"].as_i64().unwrap_or(0) > ASK_TTL_SECS {
         let _ = fs::remove_file(&path);
         return None;
@@ -760,14 +855,7 @@ pub fn ask(state: &Path, project: &str, cancel: bool) -> Result<Value> {
         let had = fs::remove_file(&path).is_ok();
         return Ok(json!({"project": project, "cancelled": had}));
     }
-    let known: Value = fs::read(
-        state
-            .join("projects")
-            .join(format!("{}.json", file_name(project))),
-    )
-    .ok()
-    .and_then(|b| serde_json::from_slice(&b).ok())
-    .ok_or_else(|| anyhow::anyhow!("no project named {project}: `footnote projects` lists them"))?;
+    let known = load_known_project(state, project)?;
     let root = known["path"].as_str().unwrap_or_default().to_string();
     anyhow::ensure!(
         Path::new(&root).is_dir(),
@@ -811,7 +899,7 @@ fn agent_name(agent: &str) -> &str {
 
 /// Check whether a deliverable request targets this session without claiming or expiring it.
 pub(crate) fn has_request_for_session(state: &Path, project: &str, session: &str) -> bool {
-    let Some(ask) = fs::read(ask_path(state, project))
+    let Some(ask) = footnote_core::bounded_read(&ask_path(state, project))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     else {
@@ -1386,9 +1474,12 @@ mod tests {
 
     #[test]
     fn codex_temp_output_file_is_unique_and_cleaned_up_on_error() {
-        let a = super::create_codex_out_file().unwrap();
-        let b = super::create_codex_out_file().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let a = super::create_codex_out_file(state).unwrap();
+        let b = super::create_codex_out_file(state).unwrap();
         assert_ne!(a.as_os_str(), b.as_os_str());
+        assert_eq!(a.parent(), Some(state.join("agent-commit").as_path()));
         let predictable =
             std::env::temp_dir().join(format!("footnote-commit-{}.txt", std::process::id()));
         assert_ne!(a.to_path_buf(), predictable);
@@ -1410,6 +1501,227 @@ mod tests {
             "codex temp output file leaked on error: {}",
             path.display()
         );
+    }
+
+    const TEST_STDOUT_BYTES: usize = 128 * 1024;
+    const TEST_PROMPT_BYTES: usize = 256 * 1024;
+
+    #[test]
+    fn run_agent_command_test_child() {
+        use std::io::{Read, Write};
+
+        let Ok(mode) = std::env::var("FOOTNOTE_PROJECTS_TEST_CHILD") else {
+            return;
+        };
+        match mode.as_str() {
+            "stdout_before_stdin" => {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    std::process::exit(42);
+                });
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(b"BEGIN:").unwrap();
+                stdout.write_all(&vec![b'S'; TEST_STDOUT_BYTES]).unwrap();
+                stdout.write_all(b":END").unwrap();
+                stdout.flush().unwrap();
+
+                let mut received = Vec::new();
+                std::io::stdin().lock().read_to_end(&mut received).unwrap();
+                if received.len() == TEST_PROMPT_BYTES && received.iter().all(|&b| b == b'P') {
+                    std::process::exit(0);
+                }
+                std::process::exit(43);
+            }
+            "oversize_stdout" => {
+                let chunk = vec![b'X'; 64 * 1024];
+                let target = super::MAX_AGENT_OUTPUT_BYTES + 1024 * 1024;
+                let mut written = 0u64;
+                let mut stdout = std::io::stdout().lock();
+                while written < target {
+                    if stdout.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    written += chunk.len() as u64;
+                }
+                let _ = stdout.flush();
+                std::process::exit(0);
+            }
+            "echo_stdout" => {
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(b"captured-from-stdout").unwrap();
+                stdout.flush().unwrap();
+                std::process::exit(0);
+            }
+            "exit_ok" => std::process::exit(0),
+            other => panic!("unknown FOOTNOTE_PROJECTS_TEST_CHILD mode: {other}"),
+        }
+    }
+
+    fn spawn_projects_test_child(mode: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "projects::tests::run_agent_command_test_child",
+            "--nocapture",
+        ])
+        .env("FOOTNOTE_PROJECTS_TEST_CHILD", mode);
+        cmd
+    }
+
+    #[test]
+    fn run_agent_command_drains_stdout_concurrently_with_stdin_write() {
+        let prompt = "P".repeat(TEST_PROMPT_BYTES);
+        let expected = format!("BEGIN:{}:END", "S".repeat(TEST_STDOUT_BYTES));
+        let out = super::run_agent_command(
+            spawn_projects_test_child("stdout_before_stdin"),
+            "codex",
+            &prompt,
+            None,
+        )
+        .expect(
+            "run_agent_command must not deadlock when child writes stdout before reading stdin",
+        );
+        assert!(out.contains(&expected));
+    }
+
+    #[test]
+    fn run_agent_command_rejects_oversized_stdout() {
+        let err = super::run_agent_command(
+            spawn_projects_test_child("oversize_stdout"),
+            "codex",
+            "",
+            None,
+        )
+        .expect_err("oversized stdout must fail cleanly");
+        assert!(err.to_string().contains("exceeded"), "{err:#}");
+    }
+
+    #[test]
+    fn run_agent_command_rejects_oversized_codex_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = super::create_codex_out_file(dir.path()).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+        file.set_len(super::MAX_AGENT_OUTPUT_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = super::run_agent_command(
+            spawn_projects_test_child("exit_ok"),
+            "codex",
+            "prompt",
+            Some(out),
+        )
+        .expect_err("oversized codex -o file must fail cleanly");
+        assert!(err.to_string().contains("exceeded"), "{err:#}");
+    }
+
+    #[test]
+    fn run_agent_command_falls_back_to_stdout_when_codex_output_file_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = super::create_codex_out_file(dir.path()).unwrap();
+        let said = super::run_agent_command(
+            spawn_projects_test_child("echo_stdout"),
+            "codex",
+            "prompt",
+            Some(empty),
+        )
+        .unwrap();
+        assert!(said.contains("captured-from-stdout"), "{said:?}");
+
+        let whitespace = super::create_codex_out_file(dir.path()).unwrap();
+        std::fs::write(&whitespace, "  \n\t  ").unwrap();
+        let said = super::run_agent_command(
+            spawn_projects_test_child("echo_stdout"),
+            "codex",
+            "prompt",
+            Some(whitespace),
+        )
+        .unwrap();
+        assert!(said.contains("captured-from-stdout"), "{said:?}");
+    }
+
+    fn make_dir_link(target: &std::path::Path, link: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    #[test]
+    fn state_reads_refuse_links_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-state");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        super::seen(&real, "demo", &repo_str, "claude").unwrap();
+        super::ignore(&real, "ignored-proj", true).unwrap();
+        super::turn(&real, "demo", "s1", "claude").unwrap();
+        std::fs::create_dir_all(real.join("agent-asks/taken")).unwrap();
+        let ask = serde_json::json!({
+            "kind": "commit", "project": "demo", "path": repo_str, "uncommitted": 1,
+            "asked_at": super::now(), "session": "s1", "agent": "claude"
+        });
+        std::fs::write(super::ask_path(&real, "demo"), ask.to_string()).unwrap();
+        let taken = serde_json::json!({
+            "kind": "commit", "asked_at": super::now(), "meant_for": "s1", "session": "s1",
+            "agent": "claude", "via": "prompt", "taken_at": super::now()
+        });
+        std::fs::write(super::taken_path(&real, "demo"), taken.to_string()).unwrap();
+
+        let linked = dir.path().join("linked-state");
+        make_dir_link(&real, &linked);
+        assert!(super::seen(&linked, "demo", &repo_str, "claude").is_err());
+        let listed = super::list(&linked, true).unwrap();
+        assert_eq!(listed["projects"], serde_json::json!([]));
+        assert_eq!(listed["ignored"], serde_json::json!([]));
+        assert!(super::ignored(&linked).is_empty());
+        let commit_err = super::commit_now(&linked, "demo").unwrap_err().to_string();
+        assert!(commit_err.contains("symlinks/reparse"), "{commit_err}");
+        assert!(super::last_session(&linked, "demo").is_none());
+        assert!(super::taken(&linked, "demo").is_none());
+        assert!(super::waiting(&linked, "demo").is_none());
+        assert!(!super::has_request_for_session(&linked, "demo", "s1"));
+        assert!(super::create_codex_out_file(&linked).is_err());
+
+        // Oversized state files (> MAX_FILE) are refused without unbounded reads.
+        let big = dir.path().join("big-state");
+        std::fs::create_dir_all(big.join("projects")).unwrap();
+        std::fs::create_dir_all(big.join("agent-sessions")).unwrap();
+        std::fs::create_dir_all(big.join("agent-asks/taken")).unwrap();
+        let oversize = footnote_core::MAX_FILE + 1;
+        for p in [
+            big.join("projects/demo.json"),
+            super::ignored_path(&big),
+            super::turn_path(&big, "demo"),
+            super::ask_path(&big, "demo"),
+            super::taken_path(&big, "demo"),
+        ] {
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(oversize).unwrap();
+        }
+        let seen_err = super::seen(&big, "demo", &repo_str, "claude")
+            .unwrap_err()
+            .to_string();
+        assert!(seen_err.contains("exceeds 16 MiB"), "{seen_err}");
+        let listed = super::list(&big, true).unwrap();
+        assert_eq!(listed["projects"], serde_json::json!([]));
+        assert!(super::ignored(&big).is_empty());
+        let commit_err = super::commit_now(&big, "demo").unwrap_err().to_string();
+        assert!(commit_err.contains("exceeds 16 MiB"), "{commit_err}");
+        assert!(super::last_session(&big, "demo").is_none());
+        assert!(super::taken(&big, "demo").is_none());
+        assert!(super::waiting(&big, "demo").is_none());
+        assert!(!super::has_request_for_session(&big, "demo", "s1"));
     }
 
     #[test]

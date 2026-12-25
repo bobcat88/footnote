@@ -290,13 +290,17 @@ impl DeltaState for FileState {
 }
 
 /// Read what is new in one file, handing each whole line to `each`. Returns `(bytes_read, state_changed)`, skipping
-/// `File::open` and `head_hash` when `len == offset` and `mtime` matches the cached stamp.
+/// `open_regular_read` and `head_hash` when `len == offset` and `mtime` matches the cached stamp.
 pub(super) fn read_delta<S: DeltaState>(
     path: &Path,
     st: &mut S,
     mut each: impl FnMut(&[u8], &mut S),
 ) -> Result<(u64, bool)> {
-    let meta = std::fs::metadata(path)?;
+    footnote_core::no_links(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        anyhow::bail!("expected regular file: {}", path.display());
+    }
     let len = meta.len();
     let mtime = file_mtime(&meta);
     let m = st.mark();
@@ -305,7 +309,10 @@ pub(super) fn read_delta<S: DeltaState>(
     if len == offset && mtime.is_some() && mtime == stored_mtime {
         return Ok((0, false));
     }
-    let mut f = std::fs::File::open(path)?;
+    let mut f = footnote_core::state::open_regular_read(path)?;
+    let open_meta = f.metadata()?;
+    let len = open_meta.len();
+    let mtime = file_mtime(&open_meta);
     let mut changed = false;
     if path.extension().is_some_and(|x| x == "zstd") {
         // Compressed sessions cannot be read from where the last run stopped: a changed file is counted again in full.

@@ -1270,3 +1270,79 @@ fn ladder_and_detect_with_preserve_policy_locks_and_fail_closed_on_policy_error(
     );
     assert!(detect_with_from(Ok(locked_auto), settings_err, Some("mystery"), no_env).is_none());
 }
+
+#[test]
+fn open_generation_rejects_links_and_non_regular_files() {
+    use super::log::open_generation;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        open_generation(&dir.path().join("missing.jsonl"))
+            .unwrap()
+            .is_none()
+    );
+
+    let subdir = dir.path().join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    assert!(
+        open_generation(&subdir).is_err(),
+        "open_generation must reject a directory"
+    );
+
+    let real_dir = dir.path().join("real");
+    std::fs::create_dir(&real_dir).unwrap();
+    let real_log = real_dir.join("routing.jsonl");
+    std::fs::write(&real_log, "").unwrap();
+    assert!(open_generation(&real_log).unwrap().is_some());
+
+    let link_dir = dir.path().join("linked");
+    #[cfg(windows)]
+    let dir_linked = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link_dir)
+        .arg(&real_dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(unix)]
+    let dir_linked = std::os::unix::fs::symlink(&real_dir, &link_dir).is_ok();
+    assert!(dir_linked, "could not create a directory link");
+    let err = open_generation(&link_dir.join("routing.jsonl"))
+        .expect_err("open_generation must reject symlinked/junction parent");
+    assert!(
+        format!("{err:#}").contains("symlinks/reparse points"),
+        "{err:#}"
+    );
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&link_dir);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&link_dir);
+
+    let sym_log = dir.path().join("sym.jsonl");
+    #[cfg(unix)]
+    let file_linked = std::os::unix::fs::symlink(&real_log, &sym_log).is_ok();
+    #[cfg(windows)]
+    let file_linked = std::os::windows::fs::symlink_file(&real_log, &sym_log).is_ok();
+    #[cfg(unix)]
+    assert!(file_linked, "Unix must support creating file symlinks");
+    if file_linked {
+        let err =
+            open_generation(&sym_log).expect_err("open_generation must reject a file symlink");
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let fifo = dir.path().join("pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        assert!(
+            open_generation(&fifo).is_err(),
+            "open_generation must reject a FIFO"
+        );
+    }
+}

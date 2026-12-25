@@ -463,8 +463,22 @@ fn normalize_rel_file(abs_root: &Path, input: &Path) -> Option<String> {
 fn load_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
     let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
     let path = root.join(".footnoteignore");
-    if path.is_file() && footnote_core::no_links(&path).is_ok() {
-        let _ = builder.add(&path);
+    if footnote_core::no_links(&path).is_ok()
+        && path.is_file()
+        && let Ok(bytes) = footnote_core::bounded_read(&path)
+    {
+        for (i, raw_line) in bytes.split(|&b| b == b'\n').enumerate() {
+            let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let Ok(line) = std::str::from_utf8(raw_line) else {
+                continue;
+            };
+            let line = if i == 0 {
+                line.trim_start_matches('\u{feff}')
+            } else {
+                line
+            };
+            let _ = builder.add_line(Some(path.clone()), line);
+        }
     }
     builder
         .build()
@@ -545,9 +559,13 @@ fn git_touched_files(abs_root: &Path) -> Vec<String> {
 }
 
 fn count_utf8_lines(path: &Path, max_bytes: u64) -> Option<usize> {
-    use std::io::{BufRead, BufReader};
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
+    use std::io::{BufRead, BufReader, Read};
+    footnote_core::no_links(path).ok()?;
+    let file = footnote_core::state::open_regular_read(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut reader = BufReader::new(file.take(max_bytes.saturating_add(1)));
     let mut line = String::new();
     let mut total_bytes: u64 = 0;
     let mut count = 0usize;
@@ -710,7 +728,7 @@ fn collect_code_slice(
     let Ok(code_db) = crate::app::resolve_code_db_in(state, abs_root) else {
         return ("missing_index", Vec::new());
     };
-    if !code_db.is_file() {
+    if footnote_core::no_links(&code_db).is_err() || !code_db.is_file() {
         return ("missing_index", Vec::new());
     }
 
@@ -1879,6 +1897,88 @@ mod tests {
         let bad_utf8 = t.path().join("bad.bin");
         std::fs::write(&bad_utf8, [0xff, 0xfe, b'\n']).unwrap();
         assert_eq!(count_utf8_lines(&bad_utf8, 1024), None);
+
+        // Single line with no newline exceeding max_bytes must be refused without unbounded read.
+        let one_line_exact = t.path().join("one_line_exact.txt");
+        std::fs::write(&one_line_exact, vec![b'a'; 1024]).unwrap();
+        assert_eq!(count_utf8_lines(&one_line_exact, 1024), Some(1));
+        let one_line_over = t.path().join("one_line_over.txt");
+        std::fs::write(&one_line_over, vec![b'a'; 1025]).unwrap();
+        assert_eq!(count_utf8_lines(&one_line_over, 1024), None);
+
+        // Linked / junctioned file paths must be refused.
+        let real_dir = t.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_file = real_dir.join("ok.txt");
+        std::fs::write(&real_file, "a\nb\n").unwrap();
+        assert_eq!(count_utf8_lines(&real_file, 1024), Some(2));
+        let link_dir = t.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&real_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        assert_eq!(count_utf8_lines(&link_dir.join("ok.txt"), 1024), None);
+
+        let sym_file = t.path().join("sym.txt");
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&real_file, &sym_file).is_ok();
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&real_file, &sym_file).is_ok();
+        if file_linked {
+            assert_eq!(count_utf8_lines(&sym_file, 1024), None);
+        }
+    }
+
+    #[test]
+    fn load_footnote_ignore_handles_bom_and_refuses_links_and_oversized_files() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".footnoteignore"), "\u{feff}.env\r\nsecrets/\r\n").unwrap();
+        let ig = load_footnote_ignore(&repo);
+        assert!(is_excluded_rel(&ig, ".env"));
+        assert!(is_excluded_rel(&ig, "secrets/key.pem"));
+        assert!(!is_excluded_rel(&ig, "src/lib.rs"));
+
+        // Linked / junctioned root must not load .footnoteignore through the link.
+        let link_repo = t.path().join("linked_repo");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&repo, &link_repo).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_repo)
+                .arg(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        let linked_ig = load_footnote_ignore(&link_repo);
+        assert!(
+            !is_excluded_rel(&linked_ig, ".env"),
+            "junctioned/symlinked .footnoteignore must not be read"
+        );
+
+        // Oversized .footnoteignore (> MAX_FILE) must be refused by bounded_read.
+        let big_repo = t.path().join("big_repo");
+        std::fs::create_dir_all(&big_repo).unwrap();
+        let mut big = vec![b'#'; (footnote_core::MAX_FILE as usize) + 16];
+        big.extend_from_slice(b"\n.env\n");
+        std::fs::write(big_repo.join(".footnoteignore"), big).unwrap();
+        let big_ig = load_footnote_ignore(&big_repo);
+        assert!(
+            !is_excluded_rel(&big_ig, ".env"),
+            "oversized .footnoteignore must not be read"
+        );
     }
 
     #[cfg(any(feature = "code", feature = "memory"))]

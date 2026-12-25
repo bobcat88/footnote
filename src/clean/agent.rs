@@ -248,6 +248,45 @@ pub(super) fn parse_codex_jsonl(stdout: &str) -> (Option<String>, Value) {
     (last_message, usage)
 }
 
+fn read_codex_out_file(path: &Path) -> Result<String> {
+    footnote_core::no_links(path)?;
+    let file = match footnote_core::state::open_regular_read(path) {
+        Ok(f) => f,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(String::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_REPLY_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read Codex output file {}", path.display()))?;
+    if buf.len() as u64 > MAX_REPLY_BYTES {
+        bail!("Codex output file exceeded {MAX_REPLY_BYTES} bytes");
+    }
+    Ok(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
+fn collect_codex_reply(out: &Path, stdout: String) -> Result<(String, Value)> {
+    let file_text = read_codex_out_file(out)?;
+    let (jsonl_text, usage) = parse_codex_jsonl(&stdout);
+    let reply = if !file_text.trim().is_empty() {
+        file_text
+    } else if let Some(text) = jsonl_text {
+        text
+    } else {
+        stdout
+    };
+    anyhow::ensure!(!reply.trim().is_empty(), "`codex` returned an empty answer");
+    Ok((reply, usage))
+}
+
 pub(super) fn ask_codex(
     program: &Path,
     state: &Path,
@@ -262,15 +301,60 @@ pub(super) fn ask_codex(
         .tempfile_in(&dir)?
         .into_temp_path();
     let stdout = run_prompt_cmd(codex_command(program, model, &dir, &out), "Codex", prompt)?;
-    let file_text = std::fs::read_to_string(&out).unwrap_or_default();
-    let (jsonl_text, usage) = parse_codex_jsonl(&stdout);
-    let reply = if !file_text.trim().is_empty() {
-        file_text
-    } else if let Some(text) = jsonl_text {
-        text
-    } else {
-        stdout
-    };
-    anyhow::ensure!(!reply.trim().is_empty(), "`codex` returned an empty answer");
-    Ok((reply, usage))
+    collect_codex_reply(&out, stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dir_link(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    #[test]
+    fn codex_output_file_rejects_oversized_and_linked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact.txt");
+        std::fs::write(&exact, "answer").unwrap();
+        let (reply, _) = collect_codex_reply(&exact, String::new()).unwrap();
+        assert_eq!(reply, "answer");
+
+        // Missing or empty -o file falls back cleanly to stdout.
+        let missing = dir.path().join("missing.txt");
+        let (reply, _) = collect_codex_reply(&missing, "from-stdout".into()).unwrap();
+        assert_eq!(reply, "from-stdout");
+
+        // Oversized -o file is refused even when stdout is non-empty.
+        let oversized = dir.path().join("oversized.txt");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_REPLY_BYTES + 1).unwrap();
+        drop(file);
+        let err = collect_codex_reply(&oversized, "from-stdout".into())
+            .expect_err("oversized -o file must fail cleanly");
+        assert!(err.to_string().contains("exceeded"), "{err:#}");
+
+        // Linked ancestor dir is refused without reading through the link.
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("reply.txt"), "secret").unwrap();
+        let linked = dir.path().join("linked");
+        make_dir_link(&real, &linked);
+        let err = collect_codex_reply(&linked.join("reply.txt"), "from-stdout".into())
+            .expect_err("linked -o path must be refused");
+        assert!(err.to_string().contains("symlinks/reparse"), "{err:#}");
+    }
 }

@@ -2,10 +2,10 @@
 
 use super::super::rust_mod::{RustUseLeaf, visit_rust_use_leaves};
 use super::super::{
-    BTreeSet, CodeLang, DefEntry, HashSet, Node, RefactorConflict, RustCrate, RustModPath,
-    TextEdit, Tree, js_import_sources, node_text, python_module_name, resolve_python_from_in_files,
-    resolve_relative_js_import, resolve_rust_segs, resolved_matches_mod, rust_crate_for_file,
-    rust_module_path, strip_quotes, walk_ast,
+    BTreeSet, CodeLang, DefEntry, HashSet, JsAliasResolution, Node, PyModuleResolution,
+    PyWorkspaceCtx, RefactorConflict, RustCrate, RustModPath, TextEdit, Tree, TsConfigMap,
+    js_import_sources, node_text, resolve_js_import, resolve_rust_segs, resolved_matches_mod,
+    rust_crate_for_file, rust_module_path, strip_quotes, walk_ast,
 };
 use super::ast_info::{DefAstInfo, is_ident_node};
 use super::scopes::collect_file_declarations;
@@ -19,6 +19,9 @@ pub(super) struct RenameFileCtx<'a> {
     pub(super) def_info: &'a DefAstInfo,
     pub(super) def_mod: Option<&'a RustModPath>,
     pub(super) crates: &'a [RustCrate],
+    pub(super) tsconfigs: &'a TsConfigMap,
+    pub(super) js_files: &'a HashSet<&'a str>,
+    pub(super) py_ctx: &'a PyWorkspaceCtx,
     pub(super) new_name: &'a str,
     pub(super) db_lines: Option<&'a BTreeSet<usize>>,
     pub(super) overload_lines: &'a BTreeSet<usize>,
@@ -74,6 +77,10 @@ pub(super) fn collect_rename_edits_in_file(
             file_mod: file_mod.as_ref(),
             importer_crate: rust_crate_for_file(ctx.crates, path),
         },
+        ctx.tsconfigs,
+        ctx.js_files,
+        ctx.py_ctx,
+        conflicts,
     );
 
     // Decide if bare unshadowed occurrences of `def.name` belong to this symbol in this file.
@@ -171,12 +178,17 @@ pub(in crate::refactor) struct ImportBinding {
     pub(in crate::refactor) reexport_unaliased_spans: Vec<(usize, usize, usize)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn analyze_file_import_of_def(
     lang: CodeLang,
     root: Node<'_>,
     importer_path: &str,
     def_path: &str,
     ctx: &ImportMatchCtx<'_>,
+    tsconfigs: &TsConfigMap,
+    js_files: &HashSet<&str>,
+    py_ctx: &PyWorkspaceCtx,
+    conflicts: &mut Vec<RefactorConflict>,
 ) -> ImportBinding {
     let mut binding = ImportBinding::default();
     let bytes = ctx.bytes;
@@ -199,46 +211,148 @@ pub(super) fn analyze_file_import_of_def(
         CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
             for src in js_import_sources(root) {
                 let raw = strip_quotes(node_text(src, bytes));
-                if resolve_relative_js_import(importer_path, raw, |c| c == def_path).is_some()
-                    && let Some(stmt) = src.parent()
-                {
-                    inspect_js_import_clause(stmt, bytes, def_name, &mut binding);
+                let line = src.start_position().row + 1;
+                match resolve_js_import(tsconfigs, importer_path, raw, Some(def_path), |c| {
+                    c == def_path || js_files.contains(c)
+                }) {
+                    JsAliasResolution::Resolved(hit) if hit.file == def_path => {
+                        if let Some(stmt) = src.parent() {
+                            inspect_js_import_clause(stmt, bytes, def_name, &mut binding);
+                        }
+                    }
+                    JsAliasResolution::Ambiguous(detail) => {
+                        conflicts.push(RefactorConflict::at(
+                            "ambiguous_import",
+                            importer_path,
+                            Some(line),
+                            detail,
+                        ));
+                    }
+                    JsAliasResolution::Resolved(_) | JsAliasResolution::None => {}
                 }
             }
         }
         CodeLang::Python => {
             let importer_dir = importer_path.rsplit_once('/').map_or("", |(d, _)| d);
-            let def_dotted = python_module_name(def_path);
             walk_ast(root, |node| match node.kind() {
                 "import_statement" => {
                     let mut cur = node.walk();
                     for ch in node.children(&mut cur) {
-                        if ch.kind() == "dotted_name" && node_text(ch, bytes) == def_dotted {
-                            let last = def_dotted.rsplit('.').next().unwrap_or(&def_dotted);
-                            binding.module_aliases.insert(last.to_string());
+                        if ch.kind() == "dotted_name" {
+                            let mtxt = node_text(ch, bytes);
+                            match py_ctx.resolve_module(importer_dir, mtxt, Some(def_path)) {
+                                PyModuleResolution::Resolved { file, .. } if file == def_path => {
+                                    binding.module_aliases.insert(mtxt.to_string());
+                                }
+                                PyModuleResolution::Ambiguous(detail) => {
+                                    conflicts.push(RefactorConflict::at(
+                                        "ambiguous_import",
+                                        importer_path,
+                                        Some(ch.start_position().row + 1),
+                                        detail,
+                                    ));
+                                }
+                                _ => {}
+                            }
                         } else if ch.kind() == "aliased_import"
                             && let Some(name) = ch.child_by_field_name("name")
-                            && node_text(name, bytes) == def_dotted
                             && let Some(alias) = ch.child_by_field_name("alias")
                         {
-                            binding
-                                .module_aliases
-                                .insert(node_text(alias, bytes).to_string());
+                            let mtxt = node_text(name, bytes);
+                            match py_ctx.resolve_module(importer_dir, mtxt, Some(def_path)) {
+                                PyModuleResolution::Resolved { file, .. } if file == def_path => {
+                                    binding
+                                        .module_aliases
+                                        .insert(node_text(alias, bytes).to_string());
+                                }
+                                PyModuleResolution::Ambiguous(detail) => {
+                                    conflicts.push(RefactorConflict::at(
+                                        "ambiguous_import",
+                                        importer_path,
+                                        Some(name.start_position().row + 1),
+                                        detail,
+                                    ));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     false
                 }
                 "import_from_statement" => {
-                    if let Some(mod_node) = node.child_by_field_name("module_name")
-                        && resolve_python_from_in_files(
-                            importer_dir,
-                            node_text(mod_node, bytes),
-                            |c| c == def_path,
-                        )
-                        .as_deref()
-                            == Some(def_path)
-                    {
-                        inspect_python_from_names(node, bytes, def_name, &mut binding);
+                    if let Some(mod_node) = node.child_by_field_name("module_name") {
+                        let mtxt = node_text(mod_node, bytes);
+                        match py_ctx.resolve_module(importer_dir, mtxt, Some(def_path)) {
+                            PyModuleResolution::Resolved { file, .. } if file == def_path => {
+                                inspect_python_from_names(node, bytes, def_name, &mut binding);
+                                return false;
+                            }
+                            PyModuleResolution::Ambiguous(detail) => {
+                                conflicts.push(RefactorConflict::at(
+                                    "ambiguous_import",
+                                    importer_path,
+                                    Some(mod_node.start_position().row + 1),
+                                    detail,
+                                ));
+                                return false;
+                            }
+                            _ => {}
+                        }
+                        // Also bind `from pkg import old [as m]` / `from . import old [as m]` when `module_name + item`
+                        // resolves to `def_path` so attribute calls `old.f()` / `m.f()` rename cleanly.
+                        let mut cur = node.walk();
+                        if cur.goto_first_child() {
+                            loop {
+                                if cur.field_name() == Some("name") {
+                                    let ch = cur.node();
+                                    let (orig_opt, bound_opt, line) = if ch.kind() == "dotted_name"
+                                    {
+                                        let n = node_text(ch, bytes);
+                                        (Some(n), Some(n), ch.start_position().row + 1)
+                                    } else if ch.kind() == "aliased_import" {
+                                        let orig = ch
+                                            .child_by_field_name("name")
+                                            .map(|n| node_text(n, bytes));
+                                        let alias = ch
+                                            .child_by_field_name("alias")
+                                            .map(|a| node_text(a, bytes));
+                                        (orig, alias.or(orig), ch.start_position().row + 1)
+                                    } else {
+                                        (None, None, 0)
+                                    };
+                                    if let (Some(orig), Some(bound)) = (orig_opt, bound_opt) {
+                                        let combined = if mtxt.ends_with('.') {
+                                            format!("{mtxt}{orig}")
+                                        } else {
+                                            format!("{mtxt}.{orig}")
+                                        };
+                                        match py_ctx.resolve_module(
+                                            importer_dir,
+                                            &combined,
+                                            Some(def_path),
+                                        ) {
+                                            PyModuleResolution::Resolved { file, .. }
+                                                if file == def_path =>
+                                            {
+                                                binding.module_aliases.insert(bound.to_string());
+                                            }
+                                            PyModuleResolution::Ambiguous(detail) => {
+                                                conflicts.push(RefactorConflict::at(
+                                                    "ambiguous_import",
+                                                    importer_path,
+                                                    Some(line),
+                                                    detail,
+                                                ));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if !cur.goto_next_sibling() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     false
                 }

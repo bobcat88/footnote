@@ -406,12 +406,16 @@ fn cycle_check_and_import_rewrite_share_one_read_and_parse_per_file() {
     let canon_root = fs::canonicalize(t.path()).unwrap();
     let mut cache = PlanFileCache::default();
     let mut conflicts = Vec::new();
+    let tsconfigs = TsConfigMap::default();
+    let py_ctx = PyWorkspaceCtx::new(&files);
     let spec = TransferSpec {
         from_norm: "src/a.rs",
         to_norm: "src/d.rs",
         old_mod: None,
         new_mod: None,
         crates: &[],
+        tsconfigs: &tsconfigs,
+        py_ctx: &py_ctx,
         is_dissolve: false,
     };
     check_import_cycle_after_rewrite(t.path(), &mut cache, &files, &spec, &mut conflicts);
@@ -1792,5 +1796,733 @@ fn issue_383_deep_ast_and_cyclic_tsconfig_through_index_parser_and_cli() {
             || plan.safe,
         "cyclic tsconfig must not crash or hang: {:?}",
         plan.conflicts
+    );
+}
+
+#[test]
+fn issue_1041_python_from_pkg_and_relative_import_module_move() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "pkg/__init__.py", "");
+    write_file(t.path(), "pkg/old.py", "def f():\n    return 1\n");
+    write_file(
+        t.path(),
+        "pkg/sibling.py",
+        "from . import old\nfrom . import old as alias_old\n\ndef run():\n    return old.f() + alias_old.f()\n",
+    );
+    write_file(
+        t.path(),
+        "app.py",
+        "from pkg import old\nfrom pkg import old as m\n\ndef main():\n    return old.f() + m.f()\n",
+    );
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "pkg/old.py",
+        "pkg/new_mod.py",
+    )
+    .unwrap();
+    assert!(plan.safe, "expected safe Python move: {:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let app = fs::read_to_string(t.path().join("app.py")).unwrap();
+    assert!(
+        app.contains("from pkg import new_mod as old"),
+        "expected `from pkg import old` rewrite: {app}"
+    );
+    assert!(
+        app.contains("from pkg import new_mod as m"),
+        "expected aliased `from pkg import old as m` rewrite: {app}"
+    );
+
+    let sib = fs::read_to_string(t.path().join("pkg/sibling.py")).unwrap();
+    assert!(
+        sib.contains("from . import new_mod as old"),
+        "expected `from . import old` rewrite: {sib}"
+    );
+    assert!(
+        sib.contains("from . import new_mod as alias_old"),
+        "expected `from . import old as alias_old` rewrite: {sib}"
+    );
+}
+
+#[test]
+fn issue_1041_python_from_pkg_import_old_rename_symbol() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "pkg/__init__.py", "");
+    write_file(t.path(), "pkg/old.py", "def f():\n    return 1\n");
+    write_file(
+        t.path(),
+        "pkg/sib.py",
+        "from . import old\n\ndef run_sib():\n    return old.f()\n",
+    );
+    write_file(
+        t.path(),
+        "app.py",
+        "from pkg import old\nfrom pkg import old as m\n\ndef main():\n    return old.f() + m.f()\n\ndef shadowed(old):\n    return old.f()\n",
+    );
+
+    let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "pkg/old.py::f", "g").unwrap();
+    assert!(plan.safe, "expected safe rename: {:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let old_src = fs::read_to_string(t.path().join("pkg/old.py")).unwrap();
+    assert!(old_src.contains("def g():"), "{old_src}");
+
+    let app = fs::read_to_string(t.path().join("app.py")).unwrap();
+    assert!(app.contains("return old.g() + m.g()"), "{app}");
+    assert!(
+        app.contains("def shadowed(old):\n    return old.f()"),
+        "shadowed local `old` must not be renamed: {app}"
+    );
+
+    let sib = fs::read_to_string(t.path().join("pkg/sib.py")).unwrap();
+    assert!(sib.contains("return old.g()"), "{sib}");
+}
+
+#[test]
+fn issue_1041_python_src_layout_move_and_rename() {
+    // 1. `src/` layout move with `from pkg.old import f`, `import pkg.old`, and `from pkg import old`.
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "src/pkg/__init__.py", "");
+    write_file(t.path(), "src/pkg/old.py", "def f():\n    return 7\n");
+    write_file(
+        t.path(),
+        "tests/test_app.py",
+        "from pkg.old import f\nimport pkg.old\nfrom pkg import old\n\ndef test_all():\n    return f() + pkg.old.f() + old.f()\n",
+    );
+
+    let mv = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/pkg/old.py",
+        "src/pkg/renamed.py",
+    )
+    .unwrap();
+    assert!(
+        mv.safe,
+        "expected safe src/-layout move: {:?}",
+        mv.conflicts
+    );
+    apply_plan(t.path(), None, &mv).unwrap();
+
+    let test_app = fs::read_to_string(t.path().join("tests/test_app.py")).unwrap();
+    assert!(
+        test_app.contains("from pkg.renamed import f"),
+        "missed src/ layout `from pkg.old import f`: {test_app}"
+    );
+    assert!(
+        test_app.contains("import pkg.renamed"),
+        "missed src/ layout `import pkg.old`: {test_app}"
+    );
+    assert!(
+        test_app.contains("pkg.renamed.f()"),
+        "missed src/ layout dotted body ref: {test_app}"
+    );
+    assert!(
+        test_app.contains("from pkg import renamed as old"),
+        "missed src/ layout `from pkg import old`: {test_app}"
+    );
+
+    // 2. `src/` layout rename `f` -> `g` with `from pkg.old import f; f()` and `from pkg import old; old.f()`.
+    let t2 = tempfile::tempdir().unwrap();
+    write_file(t2.path(), "src/pkg/__init__.py", "");
+    write_file(t2.path(), "src/pkg/old.py", "def f():\n    return 7\n");
+    write_file(
+        t2.path(),
+        "tests/test_direct.py",
+        "from pkg.old import f\n\ndef test_direct():\n    return f()\n",
+    );
+    write_file(
+        t2.path(),
+        "tests/test_mod.py",
+        "from pkg import old\n\ndef test_mod():\n    return old.f()\n",
+    );
+
+    let ren = plan_refactor(
+        None,
+        t2.path(),
+        RefactorKind::Rename,
+        "src/pkg/old.py::f",
+        "g",
+    )
+    .unwrap();
+    assert!(
+        ren.safe,
+        "expected safe src/-layout rename: {:?}",
+        ren.conflicts
+    );
+    apply_plan(t2.path(), None, &ren).unwrap();
+
+    let direct = fs::read_to_string(t2.path().join("tests/test_direct.py")).unwrap();
+    assert!(direct.contains("from pkg.old import g"), "{direct}");
+    assert!(direct.contains("return g()"), "{direct}");
+    let mod_ref = fs::read_to_string(t2.path().join("tests/test_mod.py")).unwrap();
+    assert!(mod_ref.contains("return old.g()"), "{mod_ref}");
+
+    // 3. Parent of top `__init__.py` chain (non-`src` custom root like `python/pkg/`).
+    let t3 = tempfile::tempdir().unwrap();
+    write_file(t3.path(), "python/pkg/__init__.py", "");
+    write_file(t3.path(), "python/pkg/old.py", "def f():\n    return 9\n");
+    write_file(t3.path(), "app.py", "from pkg.old import f\n\nval = f()\n");
+    let mv3 = plan_refactor(
+        None,
+        t3.path(),
+        RefactorKind::Move,
+        "python/pkg/old.py",
+        "python/pkg/new_mod.py",
+    )
+    .unwrap();
+    assert!(
+        mv3.safe,
+        "expected safe custom-root move: {:?}",
+        mv3.conflicts
+    );
+    apply_plan(t3.path(), None, &mv3).unwrap();
+    let app3 = fs::read_to_string(t3.path().join("app.py")).unwrap();
+    assert!(app3.contains("from pkg.new_mod import f"), "{app3}");
+}
+
+#[test]
+fn issue_1041_python_fail_closed_on_ambiguous_or_unrewritable_imports() {
+    // 1. Ambiguous source roots: both `pkg/old.py` and `src/pkg/old.py` exist.
+    let t1 = tempfile::tempdir().unwrap();
+    write_file(t1.path(), "pkg/__init__.py", "");
+    write_file(t1.path(), "pkg/old.py", "def f():\n    return 1\n");
+    write_file(t1.path(), "src/pkg/__init__.py", "");
+    write_file(t1.path(), "src/pkg/old.py", "def f():\n    return 2\n");
+    write_file(t1.path(), "app.py", "from pkg.old import f\nval = f()\n");
+
+    let mv_ambig = plan_refactor(
+        None,
+        t1.path(),
+        RefactorKind::Move,
+        "src/pkg/old.py",
+        "src/pkg/new_mod.py",
+    )
+    .unwrap();
+    assert!(!mv_ambig.safe, "ambiguous source roots must fail closed");
+    assert!(
+        mv_ambig
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "ambiguous_import"),
+        "{:?}",
+        mv_ambig.conflicts
+    );
+
+    let ren_ambig = plan_refactor(
+        None,
+        t1.path(),
+        RefactorKind::Rename,
+        "src/pkg/old.py::f",
+        "g",
+    )
+    .unwrap();
+    assert!(
+        !ren_ambig.safe,
+        "ambiguous source roots must fail closed on rename"
+    );
+
+    // 2. Moving `src/pkg/old.py` outside `src/` when imported via `from pkg.old import f`.
+    let t2 = tempfile::tempdir().unwrap();
+    write_file(t2.path(), "src/pkg/__init__.py", "");
+    write_file(t2.path(), "src/pkg/old.py", "def f():\n    return 1\n");
+    write_file(
+        t2.path(),
+        "tests/test_app.py",
+        "from pkg.old import f\nval = f()\n",
+    );
+    let mv_out = plan_refactor(
+        None,
+        t2.path(),
+        RefactorKind::Move,
+        "src/pkg/old.py",
+        "outside/new_mod.py",
+    )
+    .unwrap();
+    assert!(
+        !mv_out.safe,
+        "moving out of src/ source root must fail closed"
+    );
+
+    // 3. Multi-item `from pkg import old, other` moved across packages.
+    let t3 = tempfile::tempdir().unwrap();
+    write_file(t3.path(), "pkg/__init__.py", "");
+    write_file(t3.path(), "pkg/old.py", "def f():\n    return 1\n");
+    write_file(t3.path(), "pkg/other.py", "def h():\n    return 2\n");
+    write_file(t3.path(), "dest/__init__.py", "");
+    write_file(
+        t3.path(),
+        "app.py",
+        "from pkg import old, other\nval = old.f() + other.h()\n",
+    );
+    let mv_multi = plan_refactor(
+        None,
+        t3.path(),
+        RefactorKind::Move,
+        "pkg/old.py",
+        "dest/new_mod.py",
+    )
+    .unwrap();
+    assert!(
+        !mv_multi.safe,
+        "multi-item cross-package `from pkg import old, other` must fail closed"
+    );
+
+    // 4. Relative `from . import old` escaping top-level package.
+    let t4 = tempfile::tempdir().unwrap();
+    write_file(t4.path(), "pkg/__init__.py", "");
+    write_file(t4.path(), "pkg/old.py", "def f():\n    return 1\n");
+    write_file(
+        t4.path(),
+        "pkg/app.py",
+        "from . import old\nval = old.f()\n",
+    );
+    let mv_rel_esc = plan_refactor(
+        None,
+        t4.path(),
+        RefactorKind::Move,
+        "pkg/old.py",
+        "other/new_mod.py",
+    )
+    .unwrap();
+    assert!(
+        !mv_rel_esc.safe,
+        "relative import escaping top-level package must fail closed"
+    );
+}
+
+#[test]
+fn issue_1041_typescript_path_alias_move_rename_and_extends() {
+    // 1. Direct tsconfig.json `paths: {"@/*": ["src/*"]}`: move, dissolve, and rename.
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "tsconfig.json",
+        "{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@/*\": [\"src/*\"]\n    }\n  }\n}\n",
+    );
+    write_file(
+        t.path(),
+        "src/lib/old.ts",
+        "export function f(): number { return 1; }\n",
+    );
+    write_file(
+        t.path(),
+        "src/app.ts",
+        "import { f } from \"@/lib/old\";\nimport * as oldNs from '@/lib/old.js';\nexport const v = f() + oldNs.f();\n",
+    );
+
+    let ren = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Rename,
+        "src/lib/old.ts::f",
+        "g",
+    )
+    .unwrap();
+    assert!(ren.safe, "TS alias rename failed: {:?}", ren.conflicts);
+    apply_plan(t.path(), None, &ren).unwrap();
+    let app_ren = fs::read_to_string(t.path().join("src/app.ts")).unwrap();
+    assert!(
+        app_ren.contains("import { g } from \"@/lib/old\";"),
+        "{app_ren}"
+    );
+    assert!(
+        app_ren.contains("export const v = g() + oldNs.g();"),
+        "{app_ren}"
+    );
+
+    let mv = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/lib/old.ts",
+        "src/utils/fresh.ts",
+    )
+    .unwrap();
+    assert!(mv.safe, "TS alias move failed: {:?}", mv.conflicts);
+    apply_plan(t.path(), None, &mv).unwrap();
+    let app_mv = fs::read_to_string(t.path().join("src/app.ts")).unwrap();
+    assert!(
+        app_mv.contains("import { g } from \"@/utils/fresh\";"),
+        "{app_mv}"
+    );
+    assert!(
+        app_mv.contains("import * as oldNs from '@/utils/fresh.js';"),
+        "{app_mv}"
+    );
+
+    // 2. Alias inherited through `extends`.
+    let te = tempfile::tempdir().unwrap();
+    write_file(
+        te.path(),
+        "tsconfig.base.json",
+        "{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@/*\": [\"src/*\"]\n    }\n  }\n}\n",
+    );
+    write_file(
+        te.path(),
+        "tsconfig.json",
+        "{ \"extends\": \"./tsconfig.base.json\" }\n",
+    );
+    write_file(
+        te.path(),
+        "src/lib/old.ts",
+        "export function f(): number { return 42; }\n",
+    );
+    write_file(
+        te.path(),
+        "src/consumer.ts",
+        "import { f } from \"@/lib/old\";\nexport const out = f();\n",
+    );
+
+    let ren_ext = plan_refactor(
+        None,
+        te.path(),
+        RefactorKind::Rename,
+        "src/lib/old.ts::f",
+        "compute",
+    )
+    .unwrap();
+    assert!(
+        ren_ext.safe,
+        "TS inherited alias rename failed: {:?}",
+        ren_ext.conflicts
+    );
+    apply_plan(te.path(), None, &ren_ext).unwrap();
+    let cons1 = fs::read_to_string(te.path().join("src/consumer.ts")).unwrap();
+    assert!(
+        cons1.contains("import { compute } from \"@/lib/old\";"),
+        "{cons1}"
+    );
+    assert!(cons1.contains("export const out = compute();"), "{cons1}");
+
+    let mv_ext = plan_refactor(
+        None,
+        te.path(),
+        RefactorKind::Move,
+        "src/lib/old.ts",
+        "src/lib/next.ts",
+    )
+    .unwrap();
+    assert!(
+        mv_ext.safe,
+        "TS inherited alias move failed: {:?}",
+        mv_ext.conflicts
+    );
+    apply_plan(te.path(), None, &mv_ext).unwrap();
+    let cons2 = fs::read_to_string(te.path().join("src/consumer.ts")).unwrap();
+    assert!(
+        cons2.contains("import { compute } from \"@/lib/next\";"),
+        "{cons2}"
+    );
+
+    // 3. Dissolve through alias strips self-import via alias and rewrites callers.
+    let td = tempfile::tempdir().unwrap();
+    write_file(
+        td.path(),
+        "tsconfig.json",
+        "{ \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@/*\": [\"src/*\"] } } }\n",
+    );
+    write_file(
+        td.path(),
+        "src/lib/old.ts",
+        "import { base } from \"@/lib/target\";\nexport const a = base + 1;\n",
+    );
+    write_file(td.path(), "src/lib/target.ts", "export const base = 10;\n");
+    write_file(
+        td.path(),
+        "src/app.ts",
+        "import { a } from \"@/lib/old\";\nexport const v = a;\n",
+    );
+    let dis = plan_refactor(
+        None,
+        td.path(),
+        RefactorKind::Dissolve,
+        "src/lib/old.ts",
+        "src/lib/target.ts",
+    )
+    .unwrap();
+    assert!(dis.safe, "TS alias dissolve failed: {:?}", dis.conflicts);
+    apply_plan(td.path(), None, &dis).unwrap();
+    let target_after = fs::read_to_string(td.path().join("src/lib/target.ts")).unwrap();
+    assert!(
+        !target_after.contains("@/lib/target"),
+        "self-import via alias should be stripped: {target_after}"
+    );
+    let app_dis = fs::read_to_string(td.path().join("src/app.ts")).unwrap();
+    assert!(
+        app_dis.contains("import { a } from \"@/lib/target\";"),
+        "{app_dis}"
+    );
+}
+
+#[test]
+fn issue_1041_typescript_alias_fail_closed_cases() {
+    // 1. Multi-target ambiguity: both `src/lib/old.ts` and `alt/lib/old.ts` exist.
+    let t1 = tempfile::tempdir().unwrap();
+    write_file(
+        t1.path(),
+        "tsconfig.json",
+        "{ \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@/*\": [\"src/*\", \"alt/*\"] } } }\n",
+    );
+    write_file(
+        t1.path(),
+        "src/lib/old.ts",
+        "export function f() { return 1; }\n",
+    );
+    write_file(
+        t1.path(),
+        "alt/lib/old.ts",
+        "export function f() { return 2; }\n",
+    );
+    write_file(
+        t1.path(),
+        "src/app.ts",
+        "import { f } from \"@/lib/old\";\nexport const v = f();\n",
+    );
+
+    let mv_ambig = plan_refactor(
+        None,
+        t1.path(),
+        RefactorKind::Move,
+        "src/lib/old.ts",
+        "src/lib/new.ts",
+    )
+    .unwrap();
+    assert!(
+        !mv_ambig.safe,
+        "ambiguous multi-target alias move must fail closed"
+    );
+
+    let ren_ambig = plan_refactor(
+        None,
+        t1.path(),
+        RefactorKind::Rename,
+        "src/lib/old.ts::f",
+        "g",
+    )
+    .unwrap();
+    assert!(
+        !ren_ambig.safe,
+        "ambiguous multi-target alias rename must fail closed"
+    );
+
+    // 2. Moving target outside alias prefix (`src/*` -> `outside/new.ts`).
+    let t2 = tempfile::tempdir().unwrap();
+    write_file(
+        t2.path(),
+        "tsconfig.json",
+        "{ \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@/*\": [\"src/*\"] } } }\n",
+    );
+    write_file(t2.path(), "src/lib/old.ts", "export const f = 1;\n");
+    write_file(
+        t2.path(),
+        "src/app.ts",
+        "import { f } from \"@/lib/old\";\nexport const v = f;\n",
+    );
+    let mv_out = plan_refactor(
+        None,
+        t2.path(),
+        RefactorKind::Move,
+        "src/lib/old.ts",
+        "outside/new.ts",
+    )
+    .unwrap();
+    assert!(!mv_out.safe, "moving outside alias prefix must fail closed");
+
+    // 3. Exact non-wildcard alias (`"@old": ["src/lib/old.ts"]`) cannot be rewritten on move.
+    let t3 = tempfile::tempdir().unwrap();
+    write_file(
+        t3.path(),
+        "tsconfig.json",
+        "{ \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@old\": [\"src/lib/old.ts\"] } } }\n",
+    );
+    write_file(t3.path(), "src/lib/old.ts", "export const f = 1;\n");
+    write_file(
+        t3.path(),
+        "src/app.ts",
+        "import { f } from \"@old\";\nexport const v = f;\n",
+    );
+    let mv_exact = plan_refactor(
+        None,
+        t3.path(),
+        RefactorKind::Move,
+        "src/lib/old.ts",
+        "src/lib/new.ts",
+    )
+    .unwrap();
+    assert!(
+        !mv_exact.safe,
+        "exact non-wildcard alias move must fail closed"
+    );
+
+    // 4. Unresolved `extends` in tsconfig with matching alias specifier.
+    let t4 = tempfile::tempdir().unwrap();
+    write_file(
+        t4.path(),
+        "tsconfig.json",
+        "{ \"extends\": \"./missing-base.json\" }\n",
+    );
+    write_file(
+        t4.path(),
+        "src/lib/old.ts",
+        "export function f() { return 1; }\n",
+    );
+    write_file(
+        t4.path(),
+        "src/app.ts",
+        "import { f } from \"@/lib/old\";\nexport const v = f();\n",
+    );
+    let mv_inc = plan_refactor(
+        None,
+        t4.path(),
+        RefactorKind::Move,
+        "src/lib/old.ts",
+        "src/lib/new.ts",
+    )
+    .unwrap();
+    assert!(
+        !mv_inc.safe,
+        "unresolved tsconfig extends must fail closed on move"
+    );
+    let ren_inc = plan_refactor(
+        None,
+        t4.path(),
+        RefactorKind::Rename,
+        "src/lib/old.ts::f",
+        "g",
+    )
+    .unwrap();
+    assert!(
+        !ren_inc.safe,
+        "unresolved tsconfig extends must fail closed on rename"
+    );
+
+    // 5. Dynamic import through alias (`import("@/lib/old")`) fails closed.
+    let t5 = tempfile::tempdir().unwrap();
+    write_file(
+        t5.path(),
+        "tsconfig.json",
+        "{ \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@/*\": [\"src/*\"] } } }\n",
+    );
+    write_file(t5.path(), "src/lib/old.ts", "export const f = 1;\n");
+    write_file(
+        t5.path(),
+        "src/app.ts",
+        "export async function load() { return import(\"@/lib/old\"); }\n",
+    );
+    let mv_dyn = plan_refactor(
+        None,
+        t5.path(),
+        RefactorKind::Move,
+        "src/lib/old.ts",
+        "src/lib/new.ts",
+    )
+    .unwrap();
+    assert!(!mv_dyn.safe);
+    assert!(
+        mv_dyn.conflicts.iter().any(|c| c.kind == "dynamic_import"),
+        "{:?}",
+        mv_dyn.conflicts
+    );
+}
+
+#[test]
+fn issue_1041_go_and_java_move_and_dissolve_are_blocked() {
+    // Go move & dissolve.
+    let tgo = tempfile::tempdir().unwrap();
+    write_file(
+        tgo.path(),
+        "pkg/a.go",
+        "package pkg\n\nfunc Alpha() int { return 1 }\n",
+    );
+    write_file(
+        tgo.path(),
+        "pkg/b.go",
+        "package pkg\n\nfunc Beta() int { return 2 }\n",
+    );
+    let go_mv = plan_refactor(
+        None,
+        tgo.path(),
+        RefactorKind::Move,
+        "pkg/a.go",
+        "other/a.go",
+    )
+    .unwrap();
+    assert!(!go_mv.safe, "Go move must be blocked");
+    assert!(
+        go_mv
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "unsupported_language"),
+        "expected unsupported_language for Go move: {:?}",
+        go_mv.conflicts
+    );
+    let go_dis = plan_refactor(
+        None,
+        tgo.path(),
+        RefactorKind::Dissolve,
+        "pkg/a.go",
+        "pkg/b.go",
+    )
+    .unwrap();
+    assert!(!go_dis.safe, "Go dissolve must be blocked");
+    assert!(
+        go_dis
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "unsupported_language"),
+        "expected unsupported_language for Go dissolve: {:?}",
+        go_dis.conflicts
+    );
+
+    // Java move & dissolve.
+    let tjava = tempfile::tempdir().unwrap();
+    write_file(
+        tjava.path(),
+        "src/A.java",
+        "package demo;\npublic class A { public static int alpha() { return 1; } }\n",
+    );
+    write_file(
+        tjava.path(),
+        "src/B.java",
+        "package demo;\npublic class B { public static int beta() { return 2; } }\n",
+    );
+    let java_mv = plan_refactor(
+        None,
+        tjava.path(),
+        RefactorKind::Move,
+        "src/A.java",
+        "src/sub/A.java",
+    )
+    .unwrap();
+    assert!(!java_mv.safe, "Java move must be blocked");
+    assert!(
+        java_mv
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "unsupported_language"),
+        "expected unsupported_language for Java move: {:?}",
+        java_mv.conflicts
+    );
+    let java_dis = plan_refactor(
+        None,
+        tjava.path(),
+        RefactorKind::Dissolve,
+        "src/A.java",
+        "src/B.java",
+    )
+    .unwrap();
+    assert!(!java_dis.safe, "Java dissolve must be blocked");
+    assert!(
+        java_dis
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "unsupported_language"),
+        "expected unsupported_language for Java dissolve: {:?}",
+        java_dis.conflicts
     );
 }

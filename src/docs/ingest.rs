@@ -239,14 +239,10 @@ struct HostConcurrency {
 impl HostConcurrency {
     fn load(state: &Path, url: &str) -> Self {
         let file = state.join("crawl-hosts.json");
-        let levels = if footnote_core::no_links(&file).is_ok() {
-            std::fs::read_to_string(&file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            serde_json::Map::new()
-        };
+        let levels = footnote_core::bounded_read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         let host = url::Url::parse(url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_string))
@@ -667,5 +663,57 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    fn host_concurrency_load_rejects_oversized_and_linked_file() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let file = state.join("crawl-hosts.json");
+        let url = "https://docs.example.test/guide/";
+
+        // Sanity check: a normal regular crawl-hosts.json is read.
+        std::fs::write(&file, br#"{"docs.example.test":4}"#).unwrap();
+        assert_eq!(HostConcurrency::load(&state, url).remembered(), Some(4));
+
+        // Valid JSON padded past `MAX_FILE` is rejected cleanly.
+        let mut oversized = br#"{"docs.example.test":4}"#.to_vec();
+        oversized.resize(footnote_core::MAX_FILE as usize + 1, b' ');
+        std::fs::write(&file, &oversized).unwrap();
+        assert_eq!(HostConcurrency::load(&state, url).remembered(), None);
+
+        // Direct symlink at `crawl-hosts.json` (Unix always; best-effort on Windows).
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("crawl-hosts.json");
+        std::fs::write(&outside_file, br#"{"docs.example.test":4}"#).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&outside_file, &file).is_ok();
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&outside_file, &file).is_ok();
+        if file_linked {
+            assert_eq!(HostConcurrency::load(&state, url).remembered(), None);
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        // Symlinked/junctioned state directory is rejected on every OS.
+        let linked_state = t.path().join("linked-state");
+        #[cfg(windows)]
+        let dir_linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked_state)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let dir_linked = std::os::unix::fs::symlink(&outside, &linked_state).is_ok();
+        assert!(dir_linked, "failed to create linked state dir");
+        assert_eq!(HostConcurrency::load(&linked_state, url).remembered(), None);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&linked_state);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&linked_state);
     }
 }

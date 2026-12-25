@@ -145,7 +145,62 @@ pub(crate) struct Sidecar {
 /// How long a page found empty is skipped before a refresh fetches it again, in case it gained content: 30 days.
 const RETRY_EMPTY: u64 = 30 * 24 * 3600;
 
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// Reject any `Sidecar.pages` key that is not a single plain `*.md` filename in the pages folder.
+pub(crate) fn validate_page_key(key: &str) -> Result<()> {
+    let valid = key.strip_suffix(".md").is_some_and(|stem| !stem.is_empty())
+        && !key.contains('/')
+        && !key.contains('\\')
+        && !key.contains("..")
+        && !key.chars().any(char::is_control)
+        && {
+            let mut comps = Path::new(key).components();
+            matches!(
+                (comps.next(), comps.next()),
+                (Some(std::path::Component::Normal(name)), None)
+                    if name == std::ffi::OsStr::new(key)
+            )
+        };
+    ensure!(valid, "invalid refresh.json page key: {key:?}");
+    Ok(())
+}
+
+fn page_path(dir: &Path, key: &str) -> Result<PathBuf> {
+    validate_page_key(key)?;
+    Ok(dir.join(key))
+}
+
+fn read_existing_page(path: &Path) -> Result<Option<Vec<u8>>> {
+    match footnote_core::bounded_read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if is_not_found(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 impl Sidecar {
+    /// Load and validate `refresh.json` without following links or exceeding `MAX_FILE`.
+    pub(crate) fn load(sidecar_path: &Path) -> Result<Self> {
+        let bytes = footnote_core::bounded_read(sidecar_path)?;
+        let side: Self = serde_json::from_slice(&bytes)?;
+        side.validate_page_keys()?;
+        Ok(side)
+    }
+
+    /// Reject any page map key that is not a plain `*.md` filename.
+    pub(crate) fn validate_page_keys(&self) -> Result<()> {
+        for key in self.pages.keys() {
+            validate_page_key(key)?;
+        }
+        Ok(())
+    }
     /// The page keys the entry already holds (see `crawl::key_of`), and the pages found empty less than `RETRY_EMPTY` ago.
     pub fn known(&self) -> HashSet<String> {
         let now = footnote_core::now_secs();
@@ -171,6 +226,7 @@ impl Sidecar {
     /// Write newly found pages beside the entry's others; returns how many.
     pub fn add(&mut self, dir: &Path, found: Vec<crawl::Found>) -> Result<usize> {
         footnote_core::no_links(dir)?;
+        self.validate_page_keys()?;
         let mut n = self
             .pages
             .keys()
@@ -269,9 +325,8 @@ const HOST_WORKERS: usize = 4;
 /// The host (with port) an entry was crawled from; empty for an entry without page data, which asks no server.
 fn host_of(db: &Path) -> String {
     let sidecar = db.with_extension("pages").join("refresh.json");
-    footnote_core::bounded_read(&sidecar)
+    Sidecar::load(&sidecar)
         .ok()
-        .and_then(|b| serde_json::from_slice::<Sidecar>(&b).ok())
         .and_then(|side| {
             std::iter::once(side.scope.as_str())
                 .chain(side.pages.values().map(|p| p.url.as_str()))
@@ -402,13 +457,15 @@ fn one(
     let dir = db.with_extension("pages");
     footnote_core::no_links(&dir)?;
     let sidecar_path = dir.join("refresh.json");
-    footnote_core::no_links(&sidecar_path)?;
-    let Ok(bytes) = std::fs::read(&sidecar_path) else {
-        return Ok(json!({
-            "skipped": "no page data (added before refresh existed, from a folder, or installed from a bundle); run `docs add` for it again"
-        }));
+    let mut side = match Sidecar::load(&sidecar_path) {
+        Ok(side) => side,
+        Err(err) if is_not_found(&err) => {
+            return Ok(json!({
+                "skipped": "no page data (added before refresh existed, from a folder, or installed from a bundle); run `docs add` for it again"
+            }));
+        }
+        Err(err) => return Err(err),
     };
-    let mut side: Sidecar = serde_json::from_slice(&bytes)?;
     if let Some(cap) = max_pages {
         side.max_pages = cap;
     }
@@ -430,8 +487,20 @@ fn one(
             }
             Recheck::Changed(text, v, links) => {
                 seeds.extend(links);
-                let target = dir.join(&file);
-                let before = std::fs::read(&target).ok();
+                let target = match page_path(&dir, &file) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        restore_pages(&undo);
+                        return Err(e);
+                    }
+                };
+                let before = match read_existing_page(&target) {
+                    Ok(before) => before,
+                    Err(e) => {
+                        restore_pages(&undo);
+                        return Err(e);
+                    }
+                };
                 let old = before
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok())
@@ -456,9 +525,25 @@ fn one(
                 }
             }
             Recheck::Gone => {
-                let target = dir.join(&file);
-                undo.push((target.clone(), std::fs::read(&target).ok()));
-                let _ = std::fs::remove_file(&target);
+                let target = match page_path(&dir, &file) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        restore_pages(&undo);
+                        return Err(e);
+                    }
+                };
+                let before = match read_existing_page(&target) {
+                    Ok(before) => before,
+                    Err(e) => {
+                        restore_pages(&undo);
+                        return Err(e);
+                    }
+                };
+                let existed = before.is_some();
+                undo.push((target.clone(), before));
+                if existed {
+                    let _ = std::fs::remove_file(&target);
+                }
                 side.pages.remove(&file);
                 removed += 1;
             }
@@ -471,8 +556,26 @@ fn one(
         for (file, rec) in &side.pages {
             if let Some(md) = current.get(file) {
                 seeds.extend(markdown_links(&rec.url, md));
-            } else if let Ok(md) = std::fs::read_to_string(dir.join(file)) {
-                seeds.extend(markdown_links(&rec.url, &md));
+            } else {
+                let target = match page_path(&dir, file) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        restore_pages(&undo);
+                        return Err(e);
+                    }
+                };
+                let before = match read_existing_page(&target) {
+                    Ok(before) => before,
+                    Err(e) => {
+                        restore_pages(&undo);
+                        return Err(e);
+                    }
+                };
+                if let Some(bytes) = before
+                    && let Ok(md) = String::from_utf8(bytes)
+                {
+                    seeds.extend(markdown_links(&rec.url, &md));
+                }
             }
         }
         client.find_new(&side.scope, &known, seeds, room)
@@ -949,5 +1052,154 @@ mod tests {
         assert!(most > 1 && most <= RECHECK_WORKERS, "{most}");
         assert!(discovery.hits.load(Ordering::SeqCst) >= 1);
         assert_eq!(discovery.max.load(Ordering::SeqCst), 1);
+    }
+
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn remove_dir_link(link: &Path) {
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(link);
+    }
+
+    fn link_file(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn sidecar_rejects_invalid_page_keys() {
+        for ok in ["1.md", "42.md", "guide-v1_2.md"] {
+            assert!(validate_page_key(ok).is_ok(), "should accept {ok:?}");
+        }
+        let bad_keys = [
+            "",
+            ".md",
+            "..md",
+            "a..b.md",
+            "../escape.md",
+            "..\\escape.md",
+            "/abs/page.md",
+            "\\abs\\page.md",
+            "C:\\abs\\page.md",
+            "sub/page.md",
+            "sub\\page.md",
+            "page.txt",
+            "refresh.json",
+            "bad\0.md",
+            "bad\n.md",
+        ];
+        for bad in bad_keys {
+            assert!(validate_page_key(bad).is_err(), "should reject {bad:?}");
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("latest.db");
+        let dir = db.with_extension("pages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = t.path().join("escape.md");
+        std::fs::write(&outside, b"do not touch").unwrap();
+
+        let client = Client::default();
+        for bad in [
+            "../escape.md",
+            "..\\escape.md",
+            "/abs/page.md",
+            "sub/page.md",
+            "page.txt",
+        ] {
+            let mut pages = BTreeMap::new();
+            pages.insert(
+                bad.to_string(),
+                PageRec {
+                    url: "http://127.0.0.1:1/p".into(),
+                    validators: Validators::default(),
+                },
+            );
+            let side = Sidecar {
+                scope: "http://127.0.0.1:1/".into(),
+                max_pages: 10,
+                pages,
+                refreshed_unix: 0,
+                empty: BTreeMap::new(),
+            };
+            std::fs::write(dir.join("refresh.json"), serde_json::to_vec(&side).unwrap()).unwrap();
+            let err = one(&client, &TokenDiff::default(), &db, None).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid refresh.json page key"),
+                "{bad}: {err:#}"
+            );
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"do not touch");
+    }
+
+    #[test]
+    fn one_rejects_oversized_and_linked_refresh_json() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("latest.db");
+        let dir = db.with_extension("pages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = Client::default();
+
+        // Valid JSON padded past `MAX_FILE` must fail on size, not skip or parse unboundedly.
+        let sidecar_path = dir.join("refresh.json");
+        let mut oversized = br#"{"scope":"http://127.0.0.1:1/","max_pages":1,"pages":{}}"#.to_vec();
+        oversized.resize(footnote_core::MAX_FILE as usize + 1, b' ');
+        std::fs::write(&sidecar_path, &oversized).unwrap();
+        let err = one(&client, &TokenDiff::default(), &db, None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("16 MiB"),
+            "oversized refresh.json must fail with size cap: {err:#}"
+        );
+
+        // Direct symlink at `refresh.json` (always tested on Unix; best-effort on Windows).
+        let outside_dir = t.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_sidecar = outside_dir.join("refresh.json");
+        std::fs::write(
+            &outside_sidecar,
+            br#"{"scope":"http://127.0.0.1:1/","max_pages":1,"pages":{}}"#,
+        )
+        .unwrap();
+        std::fs::remove_file(&sidecar_path).unwrap();
+        if link_file(&outside_sidecar, &sidecar_path) {
+            let err = one(&client, &TokenDiff::default(), &db, None).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("symlinks/reparse points"),
+                "symlinked refresh.json must fail: {err:#}"
+            );
+            std::fs::remove_file(&sidecar_path).unwrap();
+        }
+
+        // Symlinked/junctioned `.pages` directory must fail cleanly on every OS.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(link_dir(&outside_dir, &dir));
+        let err = one(&client, &TokenDiff::default(), &db, None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "linked pages dir must fail: {err:#}"
+        );
+        remove_dir_link(&dir);
     }
 }

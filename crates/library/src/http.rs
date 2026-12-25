@@ -255,21 +255,36 @@ pub(crate) fn validate_hop_url(
     Ok(())
 }
 
+/// Where a request and its redirects may go.
+struct HopPolicy<'a> {
+    allow_loopback: bool,
+    allowed_hosts: Option<&'a [String]>,
+    https_only: bool,
+}
+
 /// Issue an HTTP GET while validating every redirect hop (max `MAX_REDIRECTS`) against SSRF rules, optional host
-/// pinning, and optional HTTPS-only enforcement before connecting.
-pub(crate) fn call_validated_inner(
+/// pinning, optional HTTPS-only enforcement, and then `allow_redirect`, all before connecting. `url` itself is not
+/// passed to `allow_redirect`. A refused hop is `StatusCode(403)`.
+fn call_validated_inner(
     agent: &ureq::Agent,
     url: &Url,
-    allow_loopback: bool,
-    allowed_hosts: Option<&[String]>,
-    https_only: bool,
+    policy: &HopPolicy<'_>,
     etag: Option<&str>,
     last_modified: Option<&str>,
+    allow_redirect: &mut dyn FnMut(&Url) -> bool,
 ) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
-    let https_only = https_only || url.scheme() == "https";
+    let https_only = policy.https_only || url.scheme() == "https";
     let mut cur = url.clone();
     for hop in 0..=MAX_REDIRECTS {
-        validate_hop_url(&cur, allow_loopback, allowed_hosts, https_only)?;
+        validate_hop_url(
+            &cur,
+            policy.allow_loopback,
+            policy.allowed_hosts,
+            https_only,
+        )?;
+        if hop > 0 && !allow_redirect(&cur) {
+            return Err(ureq::Error::StatusCode(403));
+        }
         let mut req = agent.get(cur.as_str());
         if hop == 0 {
             if let Some(e) = etag {
@@ -304,15 +319,33 @@ pub(crate) fn call_validated(
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
-    call_validated_inner(
+    call_validated_hops(
         agent,
         url,
         allow_loopback,
         allowed_hosts,
-        false,
         etag,
         last_modified,
+        &mut |_| true,
     )
+}
+
+/// [`call_validated`] that also asks `allow_redirect` about every redirect target before requesting it.
+pub(crate) fn call_validated_hops(
+    agent: &ureq::Agent,
+    url: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    allow_redirect: &mut dyn FnMut(&Url) -> bool,
+) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
+    let policy = HopPolicy {
+        allow_loopback,
+        allowed_hosts,
+        https_only: false,
+    };
+    call_validated_inner(agent, url, &policy, etag, last_modified, allow_redirect)
 }
 
 /// Issue a validated HTTP GET (no conditional headers) enforcing SSRF rules and optional `allowed_hosts` pinning.
@@ -322,7 +355,7 @@ pub fn get_validated(
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
 ) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
-    call_validated_inner(agent, url, allow_loopback, allowed_hosts, false, None, None)
+    call_validated(agent, url, allow_loopback, allowed_hosts, None, None)
 }
 
 /// Issue a validated HTTPS-only HTTP GET enforcing SSRF rules, blocking HTTPS->HTTP redirect downgrades, and
@@ -333,7 +366,12 @@ pub fn get_validated_https(
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
 ) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
-    call_validated_inner(agent, url, allow_loopback, allowed_hosts, true, None, None)
+    let policy = HopPolicy {
+        allow_loopback,
+        allowed_hosts,
+        https_only: true,
+    };
+    call_validated_inner(agent, url, &policy, None, None, &mut |_| true)
 }
 
 #[cfg(test)]

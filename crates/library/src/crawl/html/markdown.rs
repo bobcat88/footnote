@@ -81,25 +81,65 @@ fn matches_token_list(value: &str, list: &[&str]) -> bool {
     })
 }
 
-/// Whether the element's ARIA role or label explicitly marks it as page chrome.
-fn is_chrome_aria(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|a| {
+/// Whether `value` contains `phrase` as consecutive alphanumeric words (ASCII case-insensitive).
+fn has_aria_phrase(value: &str, phrase: &[&str]) -> bool {
+    let Some((first, tail)) = phrase.split_first() else {
+        return false;
+    };
+    let mut words = value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    while let Some(word) = words.next() {
+        if word.eq_ignore_ascii_case(first) {
+            let mut rest = words.clone();
+            if tail
+                .iter()
+                .all(|p| rest.next().is_some_and(|w| w.eq_ignore_ascii_case(p)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the element's ARIA role or label marks it as page chrome.
+fn is_chrome_aria(tag: &str, attrs: &[Attribute]) -> ChromeHint {
+    let mut ambiguous = false;
+    for a in attrs {
         let value: &str = &a.value;
         match &*a.name.local {
-            "role" => value.split_whitespace().any(|token| {
-                ["navigation", "menubar", "tablist", "toolbar"]
-                    .iter()
-                    .any(|r| token.eq_ignore_ascii_case(r))
-            }),
-            "aria-label" => {
-                let value = value.to_ascii_lowercase();
-                ["navigation", "menu", "contents", "toc"]
-                    .iter()
-                    .any(|hint| value.contains(hint))
+            "role" => {
+                if value.split_whitespace().any(|token| {
+                    ["navigation", "menubar", "tablist", "toolbar"]
+                        .iter()
+                        .any(|r| token.eq_ignore_ascii_case(r))
+                }) {
+                    return ChromeHint::Strong;
+                }
             }
-            _ => false,
+            "aria-label" => {
+                if has_aria_phrase(value, &["table", "of", "contents"])
+                    || has_aria_phrase(value, &["toc"])
+                {
+                    return ChromeHint::Strong;
+                }
+                if has_aria_phrase(value, &["navigation"]) || has_aria_phrase(value, &["menu"]) {
+                    match tag {
+                        "main" | "section" | "article" => ambiguous = true,
+                        t if is_heading(t) => {}
+                        _ => return ChromeHint::Strong,
+                    }
+                }
+            }
+            _ => {}
         }
-    })
+    }
+    if ambiguous {
+        ChromeHint::Ambiguous
+    } else {
+        ChromeHint::None
+    }
 }
 
 enum ChromeHint {
@@ -799,7 +839,7 @@ impl<'a> Emitter<'a> {
                                 | "annotation"
                                 | "annotation-xml"
                         )
-                        || is_chrome_aria(attrs)
+                        || matches!(is_chrome_aria(tag, attrs), ChromeHint::Strong)
                     {
                         continue;
                     }
@@ -824,12 +864,19 @@ impl<'a> Emitter<'a> {
             "head" | "title" | "nav" | "footer" | "aside" | "form" | "rp" | "annotation"
             | "annotation-xml" => true,
             "header" if self.sections == 0 => true,
-            _ if is_chrome_aria(attrs) => true,
-            _ => match chrome_attr_hint(tag, attrs) {
-                ChromeHint::None => false,
-                ChromeHint::Strong => true,
-                ChromeHint::Ambiguous => !self.has_prose_content(id),
-            },
+            _ => {
+                let aria = is_chrome_aria(tag, attrs);
+                if matches!(aria, ChromeHint::Strong) {
+                    return true;
+                }
+                match chrome_attr_hint(tag, attrs) {
+                    ChromeHint::Strong => true,
+                    ChromeHint::Ambiguous => !self.has_prose_content(id),
+                    ChromeHint::None => {
+                        matches!(aria, ChromeHint::Ambiguous) && !self.has_prose_content(id)
+                    }
+                }
+            }
         }
     }
 
@@ -1614,6 +1661,35 @@ mod tests {
             (
                 "<section role=\"navigation\"><h2>Nav</h2><p>Links</p></section><nav><p>Prose in nav</p></nav><p>Kept</p>",
                 "Kept",
+            ),
+            (
+                "<div aria-label=\"Main navigation\"><a href=\"/\">Home</a></div>\
+                 <div aria-label=\"Table of contents\"><ul><li><a href=\"#a\">A</a></li></ul></div>\
+                 <div aria-label=\"Sidebar menu\"><a href=\"/a\">A</a></div>\
+                 <nav aria-label=\"Navigation\"><p>Nav prose</p></nav>\
+                 <aside aria-label=\"TOC\"><p>Toc prose</p></aside>\
+                 <section aria-label=\"Main navigation\"><a href=\"/\">Home</a></section>\
+                 <section aria-label=\"Table of contents\"><h2>On this page</h2><ul><li><a href=\"#a\">A</a></li></ul></section>\
+                 <p>Kept</p>",
+                "Kept",
+            ),
+            (
+                "<main aria-label=\"HTTP protocol\"><p>HTTP details.</p></main>\
+                 <section aria-label=\"Protocol overview\"><p>Overview.</p></section>\
+                 <div aria-label=\"Autocomplete\"><p>Completion API.</p></div>\
+                 <section aria-label=\"Nomenclature\"><p>Terms.</p></section>\
+                 <article aria-label=\"Document contents\"><p>Full guide.</p></article>",
+                "HTTP details.\n\nOverview.\n\nCompletion API.\n\nTerms.\n\nFull guide.",
+            ),
+            (
+                "<section aria-label=\"Navigation\"><h2 aria-label=\"Menu\">Navigation</h2><p>How routing works.</p></section>\
+                 <article aria-label=\"Menu\"><p>Open a context menu.</p></article>\
+                 <main aria-label=\"Navigation\"><p>Docs about navigation.</p></main>",
+                "## Navigation\n\nHow routing works.\n\nOpen a context menu.\n\nDocs about navigation.",
+            ),
+            (
+                "<section class=\"menu\"><h2 aria-label=\"Menu\">Menu API</h2><p>Open a context menu.</p></section>",
+                "## Menu API\n\nOpen a context menu.",
             ),
         ]);
     }

@@ -10,7 +10,7 @@ import {
   nextLeanTier,
 } from "./lean.js";
 import { Switch, Tabs, Tip, toast } from "./ui.jsx";
-import { sumTokens, tokens, usd } from "./format.js";
+import { formatUsd, sumTokens, tokens } from "./format.js";
 
 
 const AGENT_COLORS = {
@@ -97,7 +97,7 @@ export function DailyChart({ byDay, byDayAgent, agents, metric }) {
   }, [byDay, byDayAgent, agents, metric, cw, ch]);
 
   const ticks = [0, 0.5, 1];
-  const fmtTick = useCallback((v) => (metric === "cost" ? usd.format(v) : tokens(Math.round(v))), [metric]);
+  const fmtTick = useCallback((v) => (metric === "cost" ? formatUsd(v) : tokens(Math.round(v))), [metric]);
   const hi = hover != null && hover < dates.length ? hover : null;
   const pick = (e) => {
     const target = e.currentTarget, clientX = e.clientX;
@@ -456,11 +456,11 @@ export default function Usage() {
   const t = data?.totals;
   const allTok = t ? sumTokens(t) : 0;
   const agents = useMemo(
-    () => (data?.by_agent ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : sumTokens(b) - sumTokens(a))),
+    () => (data?.by_agent ?? []).slice().sort((a, b) => (metric === "cost" ? (b.api_price_usd ?? 0) - (a.api_price_usd ?? 0) : sumTokens(b) - sumTokens(a))),
     [data?.by_agent, metric],
   );
   const models = useMemo(
-    () => (data?.by_model ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : sumTokens(b) - sumTokens(a))),
+    () => (data?.by_model ?? []).slice().sort((a, b) => (metric === "cost" ? (b.api_price_usd ?? 0) - (a.api_price_usd ?? 0) : sumTokens(b) - sumTokens(a))),
     [data?.by_model, metric],
   );
   const byDay = useMemo(() => data?.by_day ?? [], [data?.by_day]);
@@ -517,9 +517,9 @@ export default function Usage() {
         <>
           <section className="usage-hero sq">
             <div className="usage-hero-left">
-              <div className="usage-big">{metric === "cost" ? usd.format(t.api_price_usd) : tokens(allTok)}</div>
+              <div className="usage-big">{metric === "cost" ? formatUsd(t.api_price_usd) : tokens(allTok)}</div>
               <div className="dimmed small">
-                {num(t.requests)} requests · {metric === "cost" ? `${tokens(allTok)} tokens` : `${usd.format(t.api_price_usd)} at API list prices`}
+                {num(t.requests)} requests · {metric === "cost" ? `${tokens(allTok)} tokens` : `${formatUsd(t.api_price_usd)} at API list prices`}
                 {t.unpriced_requests > 0 && <span className="warn"> · {num(t.unpriced_requests)} unpriced</span>}
               </div>
               <ul className="usage-agents">
@@ -532,10 +532,10 @@ export default function Usage() {
                         <span className="ua-dot" style={{ background: info.color }} />
                         <b>{info.label}</b>
                         <span className="dimmed small">{num(a.requests)} req</span>
-                        <span className="mono ua-val">{metric === "cost" ? usd.format(a.api_price_usd) : tokens(sumTokens(a))}</span>
+                        <span className="mono ua-val">{metric === "cost" ? formatUsd(a.api_price_usd) : tokens(sumTokens(a))}</span>
                       </div>
                       <div className="dimmed small ua-sub">
-                        {share.toFixed(1)}% of tokens · {usd.format(a.api_price_usd)}
+                        {share.toFixed(1)}% of tokens · {formatUsd(a.api_price_usd)}
                       </div>
                     </li>
                   );
@@ -615,7 +615,7 @@ export default function Usage() {
                   <span key={s.k} className="small">
                     <i style={{ background: s.color }} />
                     <span className="dimmed">{s.k}</span> <b className="mono">{tokens(s.n)}</b>
-                    {s.cost != null && <span className="mono dimmed"> · {usd.format(s.cost)}</span>}
+                    {s.cost != null && <span className="mono dimmed"> · {formatUsd(s.cost)}</span>}
                   </span>
                 ))}
                 {saved.map((s) => (
@@ -649,8 +649,8 @@ export default function Usage() {
                   {models.map((m, idx) => {
                     const mt = sumTokens(m);
                     const pct = allTok > 0 ? (100 * mt) / allTok : 0;
-                    const maxRow = models[0] ? (metric === "cost" ? Math.max(0.01, models[0].api_price_usd) : Math.max(1, sumTokens(models[0]))) : 1;
-                    const barPct = (100 * (metric === "cost" ? m.api_price_usd : mt)) / maxRow;
+                    const maxRow = models[0] ? (metric === "cost" ? Math.max(0.01, models[0].api_price_usd ?? 0) : Math.max(1, sumTokens(models[0]))) : 1;
+                    const barPct = (100 * (metric === "cost" ? (m.api_price_usd ?? 0) : mt)) / maxRow;
                     return (
                       <tr key={m.model}>
                         <td className="dimmed mono">{idx + 1}</td>
@@ -658,7 +658,7 @@ export default function Usage() {
                           <div className="mono">{m.model}{m.unpriced_requests > 0 && <span className="warn small"> · unpriced</span>}</div>
                           <div className="inline-bar"><span style={{ width: `${Math.max(1, barPct)}%` }} /></div>
                         </td>
-                        <td className="num mono">{usd.format(m.api_price_usd)}</td>
+                        <td className="num mono">{formatUsd(m.api_price_usd)}</td>
                         <td className="num mono dimmed">{pct.toFixed(1)}%</td>
                         <td className="num mono">{tokens(mt)}</td>
                       </tr>
@@ -684,7 +684,7 @@ export default function Usage() {
                       <td className="num mono">{num(d.requests)}</td>
                       <td className="num mono">{tokens(d.cache_read)}</td>
                       <td className="num mono">{tokens(d.output)}</td>
-                      <td className="num mono">{usd.format(d.api_price_usd)}</td>
+                      <td className="num mono">{formatUsd(d.api_price_usd)}</td>
                     </tr>
                   ))}
                 </tbody>

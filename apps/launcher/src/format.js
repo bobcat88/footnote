@@ -1,6 +1,8 @@
 const nf = new Intl.NumberFormat("en-GB");
 export const num = (n) => (typeof n === "number" ? nf.format(n) : "–");
 export const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
+/** Format a USD amount, falling back to `"–"` when the value is missing or non-finite. */
+export const formatUsd = (v) => (typeof v === "number" && Number.isFinite(v) ? usd.format(v) : "–");
 /** Token count with a k, M or B suffix (`1500` -> `"1.5k"`); below 1,000 keeps exact `num(n)`. */
 export const tokens = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : num(n));
 

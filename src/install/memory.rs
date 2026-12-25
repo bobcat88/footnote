@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "memory")]
 use super::io::{
-    add_hooks, add_server, append_once, append_once_unchecked, backup, codex_server, edit_text,
-    file_stamp, merge_json, replace_atomically, try_edit_text,
+    add_hooks, add_server, append_block, append_once, backup, codex_server, edit_text, file_stamp,
+    merge_json, replace_atomically, try_edit_text,
 };
 #[cfg(feature = "memory")]
 use super::lean::{
@@ -92,6 +92,8 @@ pub(super) fn upsert_dsh_block(
     let stamp = file_stamp(path);
     let existing =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    #[cfg(test)]
+    super::io::replace_hook("after-read", path)?;
     if let Some((start, end)) = find_dsh_block(&existing, marker, tail) {
         if existing[start..end].replace("\r\n", "\n") == block.replace("\r\n", "\n") {
             return Ok("already registered");
@@ -111,7 +113,7 @@ pub(super) fn upsert_dsh_block(
             tail.trim()
         );
     }
-    append_once_unchecked(path, block, dry_run)
+    append_block(path, &stamp, existing, block, dry_run)
 }
 
 #[cfg(feature = "memory")]

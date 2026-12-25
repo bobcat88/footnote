@@ -10,8 +10,9 @@ use super::transfer::{
     RustModRewriteCtx, TransferOutputs, TransferSpec, node_text_edit, quoted_js_text_edit,
 };
 use super::{
-    CodeLang, HashSet, LiveFile, Node, ParseDepthExceeded, ParseFailure, PlanFileCache,
-    RefactorConflict, Result, TextEdit, Tree, bail, dir_of, node_text, resolve_relative_js_import,
+    BTreeSet, CodeLang, HashSet, JsAliasResolution, JsImportKind, LiveFile, Node,
+    ParseDepthExceeded, ParseFailure, PlanFileCache, RefactorConflict, Result, TextEdit, Tree,
+    TsConfigMap, bail, dir_of, node_text, resolve_js_import, rewrite_js_alias_specifier,
     strip_js_ext, walk_ast,
 };
 use std::path::Path;
@@ -44,11 +45,32 @@ pub(super) fn rewrite_workspace_imports_with_guard(
     let old_mod = spec.old_mod;
     let new_mod = spec.new_mod;
     let is_dissolve = spec.is_dissolve;
+    let tsconfigs = spec.tsconfigs;
+    let py_ctx = spec.py_ctx;
     let edits_by_file = &mut *out.edits_by_file;
     let shas = &mut *out.shas;
     let conflicts = &mut *out.conflicts;
-    let from_dot = python_module_name(from_norm);
-    let to_dot = python_module_name(to_norm);
+
+    if matches!(
+        CodeLang::from_path(from_norm),
+        Some(CodeLang::Go | CodeLang::Java)
+    ) || matches!(
+        CodeLang::from_path(to_norm),
+        Some(CodeLang::Go | CodeLang::Java)
+    ) {
+        let op = if is_dissolve { "dissolve" } else { "move" };
+        conflicts.push(RefactorConflict::at(
+            "unsupported_language",
+            from_norm,
+            None,
+            format!(
+                "{op} is not supported for Go/Java files (`{from_norm}`): package declarations, class names, and imports cannot be safely rewritten"
+            ),
+        ));
+        return Ok(());
+    }
+
+    let js_files: HashSet<&str> = files.iter().map(String::as_str).collect();
 
     for f in files {
         if f == from_norm || (is_dissolve && f == to_norm) {
@@ -76,6 +98,8 @@ pub(super) fn rewrite_workspace_imports_with_guard(
                 live.bytes(),
                 from_norm,
                 to_norm,
+                tsconfigs,
+                &js_files,
                 conflicts,
             ),
             CodeLang::Python => rewrite_python_imports(
@@ -84,8 +108,8 @@ pub(super) fn rewrite_workspace_imports_with_guard(
                 live.bytes(),
                 from_norm,
                 to_norm,
-                &from_dot,
-                &to_dot,
+                py_ctx,
+                conflicts,
             ),
             CodeLang::Go | CodeLang::Java => Vec::new(),
         };
@@ -232,40 +256,380 @@ pub(super) fn rewrite_rust_module_alias_refs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rewrite_ts_imports(
     importer_path: &str,
     root: Node<'_>,
     bytes: &[u8],
     from_norm: &str,
     to_norm: &str,
+    tsconfigs: &TsConfigMap,
+    js_files: &HashSet<&str>,
     conflicts: &mut Vec<RefactorConflict>,
 ) -> Vec<TextEdit> {
     let mut file_edits = Vec::new();
     let imp_dir = dir_of(importer_path);
+    let is_file = |c: &str| c == from_norm || js_files.contains(c);
+    let post_move_is_file = |c: &str| c == to_norm || (c != from_norm && js_files.contains(c));
     for src in js_import_sources(root) {
         let raw = strip_quotes(node_text(src, bytes));
-        if let Some(hit) = resolve_relative_js_import(importer_path, raw, |c| c == from_norm) {
-            let target = retarget_js_specifier(raw, hit.wrote_ext, from_norm, to_norm);
-            let rel_spec = make_relative_specifier(imp_dir, &target);
-            file_edits.push(quoted_js_text_edit(src, bytes, &rel_spec));
+        let line = src.start_position().row + 1;
+        match resolve_js_import(tsconfigs, importer_path, raw, Some(from_norm), is_file) {
+            JsAliasResolution::Resolved(hit) if hit.file == from_norm => {
+                if hit.kind == JsImportKind::Relative {
+                    let target = retarget_js_specifier(raw, hit.wrote_ext, from_norm, to_norm);
+                    let rel_spec = make_relative_specifier(imp_dir, &target);
+                    file_edits.push(quoted_js_text_edit(src, bytes, &rel_spec));
+                } else {
+                    match rewrite_js_alias_specifier(
+                        tsconfigs,
+                        importer_path,
+                        raw,
+                        &hit,
+                        from_norm,
+                        to_norm,
+                        post_move_is_file,
+                    ) {
+                        Ok(new_spec) => file_edits.push(quoted_js_text_edit(src, bytes, &new_spec)),
+                        Err(detail) => conflicts.push(RefactorConflict::at(
+                            "unresolved_alias",
+                            importer_path,
+                            Some(line),
+                            detail,
+                        )),
+                    }
+                }
+            }
+            JsAliasResolution::Ambiguous(detail) => {
+                conflicts.push(RefactorConflict::at(
+                    "ambiguous_import",
+                    importer_path,
+                    Some(line),
+                    detail,
+                ));
+            }
+            JsAliasResolution::Resolved(_) | JsAliasResolution::None => {}
         }
     }
     // `import("./a")` / `require("./a")` cannot be rewritten safely (the argument is an expression), so
     // report them rather than leave a broken reference.
     for src in js_dynamic_import_sources(root, bytes) {
         let raw = strip_quotes(node_text(src, bytes));
-        if resolve_relative_js_import(importer_path, raw, |c| c == from_norm).is_some() {
-            conflicts.push(RefactorConflict::at(
-                "dynamic_import",
-                importer_path,
-                Some(src.start_position().row + 1),
-                format!(
-                    "dynamic import or require of `{raw}` names `{from_norm}`, which this refactor moves; update it by hand"
-                ),
-            ));
+        let line = src.start_position().row + 1;
+        match resolve_js_import(tsconfigs, importer_path, raw, Some(from_norm), is_file) {
+            JsAliasResolution::Resolved(hit) if hit.file == from_norm => {
+                conflicts.push(RefactorConflict::at(
+                    "dynamic_import",
+                    importer_path,
+                    Some(line),
+                    format!(
+                        "dynamic import or require of `{raw}` names `{from_norm}`, which this refactor moves; update it by hand"
+                    ),
+                ));
+            }
+            JsAliasResolution::Ambiguous(detail) => {
+                conflicts.push(RefactorConflict::at(
+                    "dynamic_import",
+                    importer_path,
+                    Some(line),
+                    detail,
+                ));
+            }
+            JsAliasResolution::Resolved(_) | JsAliasResolution::None => {}
         }
     }
     file_edits
+}
+
+/// Outcome of resolving a Python module specifier against workspace source roots and relative paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::refactor) enum PyModuleResolution {
+    None,
+    Resolved {
+        file: String,
+        /// `None` for relative imports; `Some(source_root)` (`""`, `"src"`, etc.) for absolute imports.
+        source_root: Option<String>,
+    },
+    Ambiguous(String),
+}
+
+/// Workspace-level Python file set and discovered source roots (repo root, `src/`, and parents of
+/// top-level `__init__.py` package chains).
+#[derive(Debug, Default)]
+pub(in crate::refactor) struct PyWorkspaceCtx {
+    py_files: HashSet<String>,
+    source_roots: Vec<String>,
+}
+
+impl PyWorkspaceCtx {
+    #[cfg(test)]
+    pub(in crate::refactor) fn new(files: &[String]) -> Self {
+        let py_files: HashSet<String> = files
+            .iter()
+            .filter(|f| f.ends_with(".py"))
+            .cloned()
+            .collect();
+        Self::from_py_files(py_files)
+    }
+
+    pub(in crate::refactor) fn with_extra(files: &[String], extra: &str) -> Self {
+        let mut py_files: HashSet<String> = files
+            .iter()
+            .filter(|f| f.ends_with(".py"))
+            .cloned()
+            .collect();
+        if extra.ends_with(".py") {
+            py_files.insert(extra.to_string());
+        }
+        Self::from_py_files(py_files)
+    }
+
+    fn from_py_files(py_files: HashSet<String>) -> Self {
+        let mut roots: BTreeSet<String> = BTreeSet::new();
+        roots.insert(String::new());
+        if !py_files.contains("src/__init__.py") && py_files.iter().any(|f| f.starts_with("src/")) {
+            roots.insert("src".to_string());
+        }
+        for f in &py_files {
+            if let Some(dir) = f.strip_suffix("/__init__.py") {
+                let mut top = dir;
+                while let Some((parent, _)) = top.rsplit_once('/') {
+                    if py_files.contains(&format!("{parent}/__init__.py")) {
+                        top = parent;
+                    } else {
+                        break;
+                    }
+                }
+                let sr = top.rsplit_once('/').map_or("", |(p, _)| p);
+                roots.insert(sr.to_string());
+            }
+        }
+        Self {
+            py_files,
+            source_roots: roots.into_iter().collect(),
+        }
+    }
+
+    pub(in crate::refactor) fn top_package_dir(&self, dir: &str) -> Option<String> {
+        if dir.is_empty() || !self.py_files.contains(&format!("{dir}/__init__.py")) {
+            return None;
+        }
+        let mut top = dir;
+        while let Some((parent, _)) = top.rsplit_once('/') {
+            if self.py_files.contains(&format!("{parent}/__init__.py")) {
+                top = parent;
+            } else {
+                break;
+            }
+        }
+        Some(top.to_string())
+    }
+
+    pub(in crate::refactor) fn relative_stays_in_package(
+        &self,
+        imp_dir: &str,
+        to_norm: &str,
+    ) -> bool {
+        let Some(top) = self.top_package_dir(imp_dir) else {
+            return true;
+        };
+        to_norm.starts_with(&format!("{top}/"))
+    }
+
+    pub(in crate::refactor) fn module_name_under_root(
+        path: &str,
+        source_root: &str,
+    ) -> Option<String> {
+        if source_root.is_empty() {
+            return Some(python_module_name(path));
+        }
+        let prefix = format!("{source_root}/");
+        let rel = path.strip_prefix(&prefix)?;
+        Some(python_module_name(rel))
+    }
+
+    pub(in crate::refactor) fn resolve_module(
+        &self,
+        imp_dir: &str,
+        spec: &str,
+        target_hint: Option<&str>,
+    ) -> PyModuleResolution {
+        if spec.is_empty() {
+            return PyModuleResolution::None;
+        }
+        if spec.starts_with('.') {
+            let dots = spec.bytes().take_while(|&b| b == b'.').count();
+            let mut parts: Vec<&str> = if imp_dir.is_empty() {
+                vec![]
+            } else {
+                imp_dir.split('/').collect()
+            };
+            for _ in 1..dots {
+                if parts.pop().is_none() {
+                    return PyModuleResolution::None;
+                }
+            }
+            let rest = &spec[dots..];
+            if !rest.is_empty() {
+                parts.extend(rest.split('.'));
+            }
+            let base = parts.join("/");
+            let (cand_py, cand_init) = if base.is_empty() {
+                (String::new(), "__init__.py".to_string())
+            } else {
+                (format!("{base}.py"), format!("{base}/__init__.py"))
+            };
+            let has_py = !cand_py.is_empty() && self.py_files.contains(&cand_py);
+            let has_init = self.py_files.contains(&cand_init);
+            if has_py && has_init {
+                if target_hint.is_none_or(|t| t == cand_py || t == cand_init) {
+                    return PyModuleResolution::Ambiguous(format!(
+                        "relative Python import `{spec}` matches both `{cand_py}` and `{cand_init}`"
+                    ));
+                }
+                return PyModuleResolution::None;
+            }
+            if has_init {
+                return PyModuleResolution::Resolved {
+                    file: cand_init,
+                    source_root: None,
+                };
+            }
+            if has_py {
+                return PyModuleResolution::Resolved {
+                    file: cand_py,
+                    source_root: None,
+                };
+            }
+            return PyModuleResolution::None;
+        }
+
+        let rel_base = spec.replace('.', "/");
+        let mut hits: Vec<(String, String)> = Vec::new();
+        for sr in &self.source_roots {
+            let base = if sr.is_empty() {
+                rel_base.clone()
+            } else {
+                format!("{sr}/{rel_base}")
+            };
+            let cand_py = format!("{base}.py");
+            let cand_init = format!("{base}/__init__.py");
+            if self.py_files.contains(&cand_py) && !hits.iter().any(|(f, _)| f == &cand_py) {
+                hits.push((cand_py, sr.clone()));
+            }
+            if self.py_files.contains(&cand_init) && !hits.iter().any(|(f, _)| f == &cand_init) {
+                hits.push((cand_init, sr.clone()));
+            }
+        }
+        match hits.len() {
+            0 => PyModuleResolution::None,
+            1 => {
+                let (file, sr) = hits.into_iter().next().unwrap_or_default();
+                PyModuleResolution::Resolved {
+                    file,
+                    source_root: Some(sr),
+                }
+            }
+            _ => {
+                if target_hint.is_none_or(|t| hits.iter().any(|(f, _)| f == t)) {
+                    let paths: Vec<&str> = hits.iter().map(|(f, _)| f.as_str()).collect();
+                    PyModuleResolution::Ambiguous(format!(
+                        "Python import `{spec}` matches multiple workspace modules ({})",
+                        paths.join(", ")
+                    ))
+                } else {
+                    PyModuleResolution::None
+                }
+            }
+        }
+    }
+
+    /// True if resolving absolute `new_mod` after replacing `from_norm` with `to_norm` unambiguously hits `to_norm`.
+    pub(in crate::refactor) fn post_move_round_trip_ok(
+        &self,
+        from_norm: &str,
+        to_norm: &str,
+        new_mod: &str,
+    ) -> bool {
+        let rel_base = new_mod.replace('.', "/");
+        let exists_after = |c: &str| c == to_norm || (c != from_norm && self.py_files.contains(c));
+        let mut hits: Vec<String> = Vec::new();
+        for sr in &self.source_roots {
+            let base = if sr.is_empty() {
+                rel_base.clone()
+            } else {
+                format!("{sr}/{rel_base}")
+            };
+            for cand in [format!("{base}.py"), format!("{base}/__init__.py")] {
+                if exists_after(&cand) && !hits.iter().any(|h| h == &cand) {
+                    hits.push(cand);
+                }
+            }
+        }
+        hits.len() == 1 && hits.first().map(String::as_str) == Some(to_norm)
+    }
+
+    /// True if `target_path` is a package `__init__.py` and `spec` resolves to a submodule nested beneath its folder.
+    pub(in crate::refactor) fn is_submodule_of_init(
+        &self,
+        imp_dir: &str,
+        spec: &str,
+        target_path: &str,
+    ) -> bool {
+        let Some(pkg_dir) = target_path.strip_suffix("/__init__.py") else {
+            return false;
+        };
+        let prefix = format!("{pkg_dir}/");
+        match self.resolve_module(imp_dir, spec, None) {
+            PyModuleResolution::Resolved { file, .. } => {
+                file != target_path && file.starts_with(&prefix)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn split_python_from_and_leaf(rel_spec: &str) -> Option<(String, String)> {
+    let dots = rel_spec.bytes().take_while(|&b| b == b'.').count();
+    let rest = &rel_spec[dots..];
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((parent_tail, leaf)) = rest.rsplit_once('.') {
+        Some((
+            format!("{}{parent_tail}", &rel_spec[..dots]),
+            leaf.to_string(),
+        ))
+    } else {
+        Some((rel_spec[..dots].to_string(), rest.to_string()))
+    }
+}
+
+fn collect_py_from_items<'a>(
+    node: Node<'a>,
+    bytes: &'a [u8],
+) -> Vec<(Node<'a>, &'a str, Option<&'a str>)> {
+    let mut items = Vec::new();
+    let mut cur = node.walk();
+    if cur.goto_first_child() {
+        loop {
+            if cur.field_name() == Some("name") {
+                let ch = cur.node();
+                if ch.kind() == "dotted_name" {
+                    items.push((ch, node_text(ch, bytes), None));
+                } else if ch.kind() == "aliased_import"
+                    && let Some(name) = ch.child_by_field_name("name")
+                {
+                    let alias = ch.child_by_field_name("alias").map(|a| node_text(a, bytes));
+                    items.push((name, node_text(name, bytes), alias));
+                }
+            }
+            if !cur.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    items
 }
 
 pub(super) fn rewrite_python_imports(
@@ -274,40 +638,300 @@ pub(super) fn rewrite_python_imports(
     bytes: &[u8],
     from_norm: &str,
     to_norm: &str,
-    from_dot: &str,
-    to_dot: &str,
+    py_ctx: &PyWorkspaceCtx,
+    conflicts: &mut Vec<RefactorConflict>,
 ) -> Vec<TextEdit> {
     let mut file_edits = Vec::new();
     let imp_dir = importer_path.rsplit_once('/').map_or("", |(d, _)| d);
-    let mut unaliased_dotted = false;
+    let mut unaliased_dotted: Vec<(String, String)> = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
             "import_statement" => {
                 let mut cur = node.walk();
                 for ch in node.children(&mut cur) {
-                    if ch.kind() == "dotted_name" && node_text(ch, bytes) == from_dot {
-                        unaliased_dotted = true;
-                        file_edits.push(node_text_edit(ch, bytes, to_dot.to_string()));
+                    let (target_node, is_aliased) = if ch.kind() == "dotted_name" {
+                        (ch, false)
                     } else if ch.kind() == "aliased_import"
                         && let Some(nn) = ch.child_by_field_name("name")
-                        && node_text(nn, bytes) == from_dot
                     {
-                        file_edits.push(node_text_edit(nn, bytes, to_dot.to_string()));
+                        (nn, true)
+                    } else {
+                        continue;
+                    };
+                    let mtxt = node_text(target_node, bytes);
+                    let line = target_node.start_position().row + 1;
+                    match py_ctx.resolve_module(imp_dir, mtxt, Some(from_norm)) {
+                        PyModuleResolution::Ambiguous(detail) => {
+                            conflicts.push(RefactorConflict::at(
+                                "ambiguous_import",
+                                importer_path,
+                                Some(line),
+                                detail,
+                            ));
+                        }
+                        PyModuleResolution::Resolved {
+                            file,
+                            source_root: Some(sr),
+                        } if file == from_norm => {
+                            match PyWorkspaceCtx::module_name_under_root(to_norm, &sr) {
+                                Some(new_mod)
+                                    if py_ctx
+                                        .post_move_round_trip_ok(from_norm, to_norm, &new_mod) =>
+                                {
+                                    if !is_aliased && mtxt != new_mod {
+                                        unaliased_dotted.push((mtxt.to_string(), new_mod.clone()));
+                                    }
+                                    file_edits.push(node_text_edit(target_node, bytes, new_mod));
+                                }
+                                _ => {
+                                    conflicts.push(RefactorConflict::at(
+                                        "unrewritable_import",
+                                        importer_path,
+                                        Some(line),
+                                        format!(
+                                            "cannot rewrite Python import `{mtxt}` for move `{from_norm}` -> `{to_norm}` across source roots"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        _ if py_ctx.is_submodule_of_init(imp_dir, mtxt, from_norm) => {
+                            conflicts.push(RefactorConflict::at(
+                                "unrewritable_import",
+                                importer_path,
+                                Some(line),
+                                format!(
+                                    "Python import `{mtxt}` references a submodule beneath `{from_norm}` and cannot be safely rewritten"
+                                ),
+                            ));
+                        }
+                        _ => {}
                     }
                 }
             }
             "import_from_statement" => {
-                if let Some(mnode) = node.child_by_field_name("module_name") {
-                    let mtxt = node_text(mnode, bytes);
-                    let resolved = resolve_python_from_in_files(imp_dir, mtxt, |c| c == from_norm);
-                    if mtxt == from_dot || resolved.as_deref() == Some(from_norm) {
-                        let new_mod_txt = if mtxt.starts_with('.') {
-                            make_python_relative_import(imp_dir, to_norm)
-                        } else {
-                            to_dot.to_string()
-                        };
-                        file_edits.push(node_text_edit(mnode, bytes, new_mod_txt));
+                let Some(mnode) = node.child_by_field_name("module_name") else {
+                    continue;
+                };
+                let mtxt = node_text(mnode, bytes);
+                let line = mnode.start_position().row + 1;
+                match py_ctx.resolve_module(imp_dir, mtxt, Some(from_norm)) {
+                    PyModuleResolution::Ambiguous(detail) => {
+                        conflicts.push(RefactorConflict::at(
+                            "ambiguous_import",
+                            importer_path,
+                            Some(line),
+                            detail,
+                        ));
+                        continue;
+                    }
+                    PyModuleResolution::Resolved { file, source_root } if file == from_norm => {
+                        if mtxt.starts_with('.') {
+                            if !py_ctx.relative_stays_in_package(imp_dir, to_norm) {
+                                conflicts.push(RefactorConflict::at(
+                                    "unrewritable_import",
+                                    importer_path,
+                                    Some(line),
+                                    format!(
+                                        "relative Python import `from {mtxt} import ...` cannot reach `{to_norm}` outside its top-level package"
+                                    ),
+                                ));
+                            } else {
+                                let new_mod_txt = make_python_relative_import(imp_dir, to_norm);
+                                file_edits.push(node_text_edit(mnode, bytes, new_mod_txt));
+                            }
+                        } else if let Some(sr) = source_root {
+                            match PyWorkspaceCtx::module_name_under_root(to_norm, &sr) {
+                                Some(new_mod)
+                                    if py_ctx
+                                        .post_move_round_trip_ok(from_norm, to_norm, &new_mod) =>
+                                {
+                                    file_edits.push(node_text_edit(mnode, bytes, new_mod));
+                                }
+                                _ => {
+                                    conflicts.push(RefactorConflict::at(
+                                        "unrewritable_import",
+                                        importer_path,
+                                        Some(line),
+                                        format!(
+                                            "cannot rewrite Python import `from {mtxt} import ...` for move `{from_norm}` -> `{to_norm}` across source roots"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ if py_ctx.is_submodule_of_init(imp_dir, mtxt, from_norm) => {
+                        conflicts.push(RefactorConflict::at(
+                            "unrewritable_import",
+                            importer_path,
+                            Some(line),
+                            format!(
+                                "Python import `from {mtxt} import ...` references a submodule beneath `{from_norm}` and cannot be safely rewritten"
+                            ),
+                        ));
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                // Check `from pkg import old` / `from . import old` where `module_name + item` names `from_norm`.
+                let items = collect_py_from_items(node, bytes);
+                for (name_node, orig_name, alias_opt) in &items {
+                    let combined = if mtxt.ends_with('.') {
+                        format!("{mtxt}{orig_name}")
+                    } else {
+                        format!("{mtxt}.{orig_name}")
+                    };
+                    let item_line = name_node.start_position().row + 1;
+                    match py_ctx.resolve_module(imp_dir, &combined, Some(from_norm)) {
+                        PyModuleResolution::Ambiguous(detail) => {
+                            conflicts.push(RefactorConflict::at(
+                                "ambiguous_import",
+                                importer_path,
+                                Some(item_line),
+                                detail,
+                            ));
+                        }
+                        PyModuleResolution::Resolved { file, source_root } if file == from_norm => {
+                            let target_split: Option<(Option<String>, String)> = if mtxt
+                                .starts_with('.')
+                            {
+                                if !py_ctx.relative_stays_in_package(imp_dir, to_norm) {
+                                    conflicts.push(RefactorConflict::at(
+                                        "unrewritable_import",
+                                        importer_path,
+                                        Some(item_line),
+                                        format!(
+                                            "relative Python import `from {mtxt} import {orig_name}` cannot reach `{to_norm}` outside its top-level package"
+                                        ),
+                                    ));
+                                    None
+                                } else {
+                                    let new_rel = make_python_relative_import(imp_dir, to_norm);
+                                    if let Some((nf, nl)) = split_python_from_and_leaf(&new_rel) {
+                                        Some((Some(nf), nl))
+                                    } else {
+                                        conflicts.push(RefactorConflict::at(
+                                            "unrewritable_import",
+                                            importer_path,
+                                            Some(item_line),
+                                            format!(
+                                                "cannot rewrite `from {mtxt} import {orig_name}` for move to `{to_norm}`"
+                                            ),
+                                        ));
+                                        None
+                                    }
+                                }
+                            } else if let Some(sr) = source_root {
+                                match PyWorkspaceCtx::module_name_under_root(to_norm, &sr) {
+                                    Some(new_full)
+                                        if py_ctx.post_move_round_trip_ok(
+                                            from_norm, to_norm, &new_full,
+                                        ) =>
+                                    {
+                                        if let Some((nf, nl)) = new_full.rsplit_once('.') {
+                                            Some((Some(nf.to_string()), nl.to_string()))
+                                        } else {
+                                            Some((None, new_full))
+                                        }
+                                    }
+                                    _ => {
+                                        conflicts.push(RefactorConflict::at(
+                                            "unrewritable_import",
+                                            importer_path,
+                                            Some(item_line),
+                                            format!(
+                                                "cannot rewrite `from {mtxt} import {orig_name}` for move `{from_norm}` -> `{to_norm}` across source roots"
+                                            ),
+                                        ));
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+
+                            let Some((new_from_opt, new_leaf)) = target_split else {
+                                continue;
+                            };
+                            match new_from_opt {
+                                None => {
+                                    if items.len() == 1 {
+                                        let local_name = alias_opt.unwrap_or(orig_name);
+                                        let rep = if local_name == new_leaf {
+                                            format!("import {new_leaf}")
+                                        } else {
+                                            format!("import {new_leaf} as {local_name}")
+                                        };
+                                        file_edits.push(node_text_edit(node, bytes, rep));
+                                    } else {
+                                        conflicts.push(RefactorConflict::at(
+                                            "unrewritable_import",
+                                            importer_path,
+                                            Some(item_line),
+                                            format!(
+                                                "cannot rewrite multi-item `from {mtxt} import ...` when `{from_norm}` moves to top-level `{to_norm}`"
+                                            ),
+                                        ));
+                                    }
+                                }
+                                Some(new_from) if new_from == mtxt => {
+                                    if alias_opt.is_some() {
+                                        if new_leaf != *orig_name {
+                                            file_edits
+                                                .push(node_text_edit(*name_node, bytes, new_leaf));
+                                        }
+                                    } else if new_leaf != *orig_name {
+                                        file_edits.push(node_text_edit(
+                                            *name_node,
+                                            bytes,
+                                            format!("{new_leaf} as {orig_name}"),
+                                        ));
+                                    }
+                                }
+                                Some(new_from) => {
+                                    if items.len() == 1 {
+                                        file_edits.push(node_text_edit(mnode, bytes, new_from));
+                                        if alias_opt.is_some() {
+                                            if new_leaf != *orig_name {
+                                                file_edits.push(node_text_edit(
+                                                    *name_node, bytes, new_leaf,
+                                                ));
+                                            }
+                                        } else if new_leaf != *orig_name {
+                                            file_edits.push(node_text_edit(
+                                                *name_node,
+                                                bytes,
+                                                format!("{new_leaf} as {orig_name}"),
+                                            ));
+                                        }
+                                    } else {
+                                        conflicts.push(RefactorConflict::at(
+                                            "unrewritable_import",
+                                            importer_path,
+                                            Some(item_line),
+                                            format!(
+                                                "cannot rewrite multi-item `from {mtxt} import ...` when `{orig_name}` moves to package `{new_from}`"
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ if py_ctx.is_submodule_of_init(imp_dir, &combined, from_norm) => {
+                            conflicts.push(RefactorConflict::at(
+                                "unrewritable_import",
+                                importer_path,
+                                Some(item_line),
+                                format!(
+                                    "Python import `from {mtxt} import {orig_name}` references a submodule beneath `{from_norm}` and cannot be safely rewritten"
+                                ),
+                            ));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -319,8 +943,8 @@ pub(super) fn rewrite_python_imports(
             }
         }
     }
-    if unaliased_dotted && from_dot != to_dot {
-        let root_ident = from_dot.split('.').next().unwrap_or(from_dot);
+    for (old_dot, new_dot) in unaliased_dotted {
+        let root_ident = old_dot.split('.').next().unwrap_or(&old_dot);
         let mut scopes = vec![PyScope {
             kind: PyScopeKind::Lexical,
             shadows_root: false,
@@ -329,8 +953,8 @@ pub(super) fn rewrite_python_imports(
         walk_py_dotted_refs(
             root,
             bytes,
-            from_dot,
-            to_dot,
+            &old_dot,
+            &new_dot,
             root_ident,
             &mut scopes,
             &mut file_edits,
@@ -1384,17 +2008,18 @@ mod tests {
 
     fn rewrite_py(src: &str, from_norm: &str, to_norm: &str) -> String {
         let tree = parse_tree(CodeLang::Python, "app.py", src).unwrap();
-        let from_dot = python_module_name(from_norm);
-        let to_dot = python_module_name(to_norm);
+        let py_ctx = PyWorkspaceCtx::new(&[from_norm.to_string()]);
+        let mut conflicts = Vec::new();
         let edits = rewrite_python_imports(
             "app.py",
             tree.root_node(),
             src.as_bytes(),
             from_norm,
             to_norm,
-            &from_dot,
-            &to_dot,
+            &py_ctx,
+            &mut conflicts,
         );
+        assert!(conflicts.is_empty(), "unexpected conflicts: {conflicts:?}");
         apply_text_edits(src, edits)
     }
 

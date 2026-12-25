@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
 
-use crate::allowlist::allowed;
+use crate::allowlist::{allowed, allowed_for_window};
 use crate::daemon;
 use crate::updater::CREATE_NO_WINDOW;
 use crate::windows::{MAIN_ONLY, window_allowed};
@@ -166,8 +166,19 @@ pub(crate) fn run_footnote(args: Vec<String>) -> Result<Value, String> {
     decode_engine_output(&out)
 }
 
+/// The page's way to the engine: each window runs only the commands its own view needs (#1020).
 #[tauri::command]
-pub(crate) async fn footnote(args: Vec<String>) -> Result<Value, String> {
+pub(crate) async fn footnote(
+    window: tauri::WebviewWindow,
+    args: Vec<String>,
+) -> Result<Value, String> {
+    if !allowed_for_window(window.label(), &args) {
+        return Err(format!(
+            "not allowed from the {} window: footnote {}",
+            window.label(),
+            args.join(" ")
+        ));
+    }
     tauri::async_runtime::spawn_blocking(move || run_footnote(args))
         .await
         .map_err(|e| e.to_string())?

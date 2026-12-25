@@ -1644,6 +1644,454 @@ fn in_placeholders_lists_one_marker_per_id() {
     assert_eq!(in_placeholders(3), "?,?,?");
 }
 
+#[test]
+fn pending_duplicate_chunks_encode_once_and_populate_all_rows() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let model = make_synthetic_model(t.path(), "m-dup", DIM);
+    let (model_id, _) = identity(&model).unwrap();
+    let cache = EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+
+    let n = 5usize;
+    let chunks: Vec<(&str, &str)> = vec![("Boilerplate", "Identical chunk body across files."); n];
+    let mut c = seed_doc_chunks(&t.path().join("dup.db"), &chunks);
+
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let texts_encoded = Arc::new(AtomicUsize::new(0));
+    let mut inner = make_fake_encoder(Arc::clone(&texts_encoded));
+    let inv = Arc::clone(&invocations);
+    let mut fake = move |path: &Path, texts: &[String], kind: &str| {
+        inv.fetch_add(1, Ordering::SeqCst);
+        inner(path, texts, kind)
+    };
+
+    let report = rebuild_batches_with_encoder(
+        &mut c,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut fake,
+    )
+    .unwrap();
+
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        1,
+        "identical chunks must invoke encode_fn once"
+    );
+    assert_eq!(
+        texts_encoded.load(Ordering::SeqCst),
+        1,
+        "identical chunks must encode a single unique text"
+    );
+    assert_eq!(report["embedded"], n);
+    assert_eq!(report["models"][0]["reused"], 0);
+    assert_eq!(report["cache_hits"], 0);
+    assert_eq!(report["cache_misses"], n);
+    assert_eq!(
+        cache.stats().unwrap().entries,
+        1,
+        "coalesced signature must be written once to embed-cache.db"
+    );
+    assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+    let vectors: Vec<Vec<u8>> = c
+        .prepare("SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' ORDER BY id")
+        .unwrap()
+        .query_map([&model_id], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(vectors.len(), n);
+    assert!(!vectors[0].is_empty());
+    for (i, vec_bytes) in vectors.iter().enumerate().skip(1) {
+        assert_eq!(
+            vec_bytes, &vectors[0],
+            "row {i} must be byte-identical to row 0"
+        );
+    }
+}
+
+#[test]
+fn mixed_cacheable_and_non_cacheable_duplicates_encode_once_without_cache_leak() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let model = make_synthetic_model(t.path(), "m-priv", DIM);
+    let (model_id, _) = identity(&model).unwrap();
+    let cache = EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+
+    let add_public = |c: &Connection, sid: i64, heading: &str, text: &str| {
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'docs',?2,'h',1,'indexed','utf8-v3')",
+            params![sid, format!("docs/pub-{sid}.md")],
+        )
+        .unwrap();
+        crate::store::add_chunk(c, sid, heading, None, 1, text, heading).unwrap();
+    };
+    let add_personal = |c: &Connection, sid: i64, heading: &str, text: &str| {
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'memory:a',?2,'h',1,'indexed','memory-v1')",
+            params![sid, format!("memory:{sid}")],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO memories VALUES(?1,'fact','personal','2026-12-25',NULL,NULL)",
+            params![sid],
+        )
+        .unwrap();
+        crate::store::add_chunk(c, sid, heading, None, 1, text, heading).unwrap();
+    };
+
+    // Case 1: cacheable=true first, cacheable=false second; neither must leak into embed-cache.db.
+    let shared_a = "Shared text with private duplicate alpha.";
+    let sig_a = chunk_vector_signature("Memory", shared_a);
+    let mut c1 = crate::store::open(&t.path().join("mix1.db"), true).unwrap();
+    add_public(&c1, 1, "Memory", shared_a);
+    add_personal(&c1, 2, "Memory", shared_a);
+
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let texts_encoded = Arc::new(AtomicUsize::new(0));
+    let mut inner = make_fake_encoder(Arc::clone(&texts_encoded));
+    let inv = Arc::clone(&invocations);
+    let mut fake = move |path: &Path, texts: &[String], kind: &str| {
+        inv.fetch_add(1, Ordering::SeqCst);
+        inner(path, texts, kind)
+    };
+
+    let r1 = rebuild_batches_with_encoder(
+        &mut c1,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut fake,
+    )
+    .unwrap();
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(texts_encoded.load(Ordering::SeqCst), 1);
+    assert_eq!(r1["embedded"], 2);
+    assert_eq!(r1["cache_hits"], 0);
+    assert_eq!(r1["cache_misses"], 1);
+    assert_eq!(
+        cache.stats().unwrap().entries,
+        0,
+        "mixed group containing cacheable=false must never write to embed-cache.db"
+    );
+    let v1: Vec<u8> = c1
+        .query_row(
+            "SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' AND id=1",
+            [&model_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let v2: Vec<u8> = c1
+        .query_row(
+            "SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' AND id=2",
+            [&model_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v1, v2);
+
+    // Case 2: reversed order (cacheable=false first, cacheable=true second).
+    let shared_b = "Shared text with private duplicate beta.";
+    let sig_b = chunk_vector_signature("Memory", shared_b);
+    let mut c2 = crate::store::open(&t.path().join("mix2.db"), true).unwrap();
+    add_personal(&c2, 1, "Memory", shared_b);
+    add_public(&c2, 2, "Memory", shared_b);
+
+    invocations.store(0, Ordering::SeqCst);
+    texts_encoded.store(0, Ordering::SeqCst);
+    let r2 = rebuild_batches_with_encoder(
+        &mut c2,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut fake,
+    )
+    .unwrap();
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(texts_encoded.load(Ordering::SeqCst), 1);
+    assert_eq!(r2["embedded"], 2);
+    assert_eq!(cache.stats().unwrap().entries, 0);
+    assert!(
+        cache
+            .get_batch(&model_id, embedding_recipe(), DIM, &[&sig_a, &sig_b])
+            .hits
+            .is_empty()
+    );
+
+    // Case 3: pre-seeded embed-cache.db must serve ONLY the cacheable chunk, never the personal one.
+    let seeded_blob =
+        crate::semantic::quant::quantize(&deterministic_vec(&model_id, "sentinel-seeded", DIM));
+    cache
+        .put_batch(
+            &model_id,
+            embedding_recipe(),
+            DIM,
+            &[(&sig_a, seeded_blob.as_slice())],
+        )
+        .unwrap();
+    let mut c3 = crate::store::open(&t.path().join("mix3.db"), true).unwrap();
+    add_public(&c3, 1, "Memory", shared_a);
+    add_personal(&c3, 2, "Memory", shared_a);
+
+    invocations.store(0, Ordering::SeqCst);
+    texts_encoded.store(0, Ordering::SeqCst);
+    let r3 = rebuild_batches_with_encoder(
+        &mut c3,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut fake,
+    )
+    .unwrap();
+    assert_eq!(r3["cache_hits"], 1);
+    assert_eq!(r3["cache_misses"], 0);
+    assert_eq!(r3["models"][0]["reused"], 1);
+    assert_eq!(r3["embedded"], 1);
+    assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(texts_encoded.load(Ordering::SeqCst), 1);
+
+    let pub_vec: Vec<u8> = c3
+        .query_row(
+            "SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' AND id=1",
+            [&model_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let priv_vec: Vec<u8> = c3
+        .query_row(
+            "SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' AND id=2",
+            [&model_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pub_vec, seeded_blob,
+        "cacheable chunk should reuse cached vector"
+    );
+    assert_ne!(
+        priv_vec, seeded_blob,
+        "non-cacheable chunk must never read from embed-cache.db"
+    );
+    assert_eq!(
+        priv_vec, v1,
+        "non-cacheable chunk must be freshly encoded in memory"
+    );
+    let after = cache.get_batch(&model_id, embedding_recipe(), DIM, &[&sig_a]);
+    assert_eq!(
+        after.hits.get(&sig_a),
+        Some(&seeded_blob),
+        "non-cacheable chunk must never overwrite embed-cache.db"
+    );
+}
+
+#[test]
+fn mid_batch_pause_and_resume_with_duplicate_chunks_completes_cleanly() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let model = make_synthetic_model(t.path(), "m-pause", DIM);
+    let (model_id, _) = identity(&model).unwrap();
+    let cache = EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+
+    // Build 70 unique signatures (BATCH=64 in batch 0, 6 in batch 1) plus duplicates:
+    // - group 0 has 3 targets: first chunk, middle chunk, and very last chunk (cross-batch boundary)
+    // - tail group 65 has 3 targets all in batch 1
+    let unique_count = crate::semantic::BATCH + 6;
+    let build_wave = |prefix: &str| -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::with_capacity(unique_count + 4);
+        let head_dup = format!("{prefix}-dup-head");
+        let tail_dup = format!("{prefix}-dup-tail");
+        out.push(("H".into(), head_dup.clone()));
+        for i in 1..crate::semantic::BATCH {
+            if i == 10 {
+                out.push(("H".into(), head_dup.clone()));
+            }
+            out.push(("H".into(), format!("{prefix}-u-{i}")));
+        }
+        for i in crate::semantic::BATCH..unique_count {
+            if i == crate::semantic::BATCH + 1 {
+                out.push(("H".into(), tail_dup.clone()));
+                out.push(("H".into(), tail_dup.clone()));
+                out.push(("H".into(), tail_dup.clone()));
+            } else {
+                out.push(("H".into(), format!("{prefix}-u-{i}")));
+            }
+        }
+        // Final chunk duplicates group 0 across the batch boundary.
+        out.push(("H".into(), head_dup));
+        out
+    };
+
+    let wave1 = build_wave("w1");
+    let wave1_refs: Vec<(&str, &str)> = wave1
+        .iter()
+        .map(|(h, body)| (h.as_str(), body.as_str()))
+        .collect();
+    let mut c = seed_doc_chunks(&t.path().join("pause.db"), &wave1_refs);
+    let wave1_total = wave1.len();
+
+    let texts_encoded = Arc::new(AtomicUsize::new(0));
+    let mut fake = make_fake_encoder(Arc::clone(&texts_encoded));
+
+    // Phase 1: full-scan pause after 1 batch (max_batches = 1).
+    let paused = rebuild_batches_with_encoder(
+        &mut c,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        1,
+        &mut fake,
+    );
+    assert!(paused.is_err(), "max_batches=1 must stop before batch 2");
+    assert_eq!(texts_encoded.load(Ordering::SeqCst), crate::semantic::BATCH);
+    assert!(
+        needs_rebuild(&c, std::slice::from_ref(&model)).unwrap(),
+        "paused rebuild must not mark state clean"
+    );
+
+    // All 3 copies of w1-dup-head were committed atomically in batch 0.
+    let sig_w1_head = chunk_vector_signature("H", "w1-dup-head");
+    let head_vecs: Vec<Vec<u8>> = c
+        .prepare("SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' AND signature=?2")
+        .unwrap()
+        .query_map(params![&model_id, &sig_w1_head], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(head_vecs.len(), 3);
+    assert_eq!(head_vecs[0], head_vecs[1]);
+    assert_eq!(head_vecs[0], head_vecs[2]);
+
+    let mid_count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM embeddings WHERE model=?1 AND kind='chunk'",
+            [&model_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mid_count as usize, crate::semantic::BATCH + 2);
+
+    // Resume full-scan rebuild to completion.
+    texts_encoded.store(0, Ordering::SeqCst);
+    let resumed = rebuild_batches_with_encoder(
+        &mut c,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut fake,
+    )
+    .unwrap();
+    assert_eq!(texts_encoded.load(Ordering::SeqCst), 6);
+    assert_eq!(resumed["embedded"], 8);
+    assert_eq!(resumed["models"][0]["reused"], crate::semantic::BATCH + 2);
+    assert!(
+        !needs_rebuild(&c, std::slice::from_ref(&model)).unwrap(),
+        "state must be marked clean only after full completion"
+    );
+
+    let full_count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM embeddings WHERE model=?1 AND kind='chunk'",
+            [&model_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(full_count as usize, wave1_total);
+    let sig_w1_tail = chunk_vector_signature("H", "w1-dup-tail");
+    let tail_vecs: Vec<Vec<u8>> = c
+        .prepare("SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' AND signature=?2")
+        .unwrap()
+        .query_map(params![&model_id, &sig_w1_tail], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(tail_vecs.len(), 3);
+    assert_eq!(tail_vecs[0], tail_vecs[1]);
+    assert_eq!(tail_vecs[0], tail_vecs[2]);
+
+    // Phase 2: incremental journal-mode pause (max_batches = 1) and resume with duplicates.
+    let wave2 = build_wave("w2");
+    {
+        let tx = c.transaction().unwrap();
+        for (i, (heading, body)) in wave2.iter().enumerate() {
+            let sid = 1_000 + i as i64;
+            tx.execute(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'docs',?2,'h',1,'indexed','utf8-v3')",
+                params![sid, format!("docs/w2-{i}.md")],
+            )
+            .unwrap();
+            crate::store::add_chunk(&tx, sid, heading, None, 1, body, heading).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+    texts_encoded.store(0, Ordering::SeqCst);
+    let j_paused = rebuild_batches_with_encoder(
+        &mut c,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        1,
+        &mut fake,
+    );
+    assert!(j_paused.is_err());
+    assert_eq!(texts_encoded.load(Ordering::SeqCst), crate::semantic::BATCH);
+    assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+    let sig_w2_head = chunk_vector_signature("H", "w2-dup-head");
+    let w2_head_vecs: Vec<Vec<u8>> = c
+        .prepare("SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' AND signature=?2")
+        .unwrap()
+        .query_map(params![&model_id, &sig_w2_head], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(w2_head_vecs.len(), 3);
+    assert_eq!(w2_head_vecs[0], w2_head_vecs[1]);
+    assert_eq!(w2_head_vecs[0], w2_head_vecs[2]);
+
+    texts_encoded.store(0, Ordering::SeqCst);
+    let j_resumed = rebuild_batches_with_encoder(
+        &mut c,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut fake,
+    )
+    .unwrap();
+    assert_eq!(texts_encoded.load(Ordering::SeqCst), 6);
+    assert_eq!(j_resumed["embedded"], 8);
+    assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+    let total_count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM embeddings WHERE model=?1 AND kind='chunk'",
+            [&model_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total_count as usize, wave1_total + wave2.len());
+    let sig_w2_tail = chunk_vector_signature("H", "w2-dup-tail");
+    let w2_tail_vecs: Vec<Vec<u8>> = c
+        .prepare("SELECT vector FROM embeddings WHERE model=?1 AND kind='chunk' AND signature=?2")
+        .unwrap()
+        .query_map(params![&model_id, &sig_w2_tail], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(w2_tail_vecs.len(), 3);
+    assert_eq!(w2_tail_vecs[0], w2_tail_vecs[1]);
+    assert_eq!(w2_tail_vecs[0], w2_tail_vecs[2]);
+}
+
 mod shadow_tests {
     use super::super::shadow::{
         ActivationFault, CleanupScope, HeldOutQuery, MismatchPolicy, ShadowBatchRequest,

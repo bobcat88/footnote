@@ -76,7 +76,9 @@ pub(crate) fn outline_inner(db: &Path, path: &str) -> Result<Value> {
 /// The graph at `db`, opened read-only once for several [`outline_in`] and [`lookup_in`] calls (what `footnote pack` makes
 /// for each target file and symbol).
 pub fn open_reader(db: &Path) -> Result<Connection> {
-    open_read_only(db).with_context(|| missing_graph_message(db))
+    footnote_core::no_links(db)?;
+    open_graph_with_flags_checked(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| missing_graph_message(db))
 }
 
 pub(crate) fn open_read_only(db: &Path) -> rusqlite::Result<Connection> {
@@ -84,6 +86,16 @@ pub(crate) fn open_read_only(db: &Path) -> rusqlite::Result<Connection> {
 }
 
 pub(crate) fn open_graph_with_flags(db: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    footnote_core::no_links(db).map_err(|e| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(e.to_string()),
+        )
+    })?;
+    open_graph_with_flags_checked(db, flags)
+}
+
+fn open_graph_with_flags_checked(db: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let c = Connection::open_with_flags(db, flags)?;
     c.busy_timeout(sync::INLINE_BUSY)?;
     tune(&c);
@@ -978,5 +990,73 @@ mod tests {
             .unwrap()
             .remove("guessed_callers");
         assert_eq!(without_guesses, expected);
+    }
+
+    #[test]
+    fn linked_or_junctioned_code_graph_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("proj");
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(
+            repo.join("a.js"),
+            "export function targetFn(x) { return x; }\n",
+        )
+        .unwrap();
+        let real_db = real_dir.join("code.db");
+        crate::index(&repo, &real_db).unwrap();
+        assert!(open_reader(&real_db).is_ok());
+
+        let link_dir = dir.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&real_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let linked_db = link_dir.join("code.db");
+        for err in [
+            open_graph_with_flags(&linked_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap_err()
+                .to_string(),
+            open_read_only(&linked_db).unwrap_err().to_string(),
+            open_reader(&linked_db).unwrap_err().to_string(),
+            lookup_summary(&linked_db, "targetFn", 10)
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(
+                err.contains("link") || err.contains("reparse"),
+                "expected link/reparse error, got: {err}"
+            );
+        }
+
+        let sym_db = dir.path().join("sym.db");
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&real_db, &sym_db).is_ok();
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&real_db, &sym_db).is_ok();
+        if file_linked {
+            for err in [
+                open_graph_with_flags(&sym_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap_err()
+                    .to_string(),
+                open_read_only(&sym_db).unwrap_err().to_string(),
+                open_reader(&sym_db).unwrap_err().to_string(),
+            ] {
+                assert!(
+                    err.contains("link") || err.contains("reparse"),
+                    "expected link/reparse error, got: {err}"
+                );
+            }
+        }
     }
 }

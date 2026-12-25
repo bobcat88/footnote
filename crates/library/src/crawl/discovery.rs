@@ -1,6 +1,7 @@
 use super::html::{quarantine_reason, sanitize_raw_markdown};
 use super::transport::{
-    Fetch, MAX_BYTES, MAX_SITEMAP_URLS, MAX_SUB_SITEMAPS, call_validated, fetch, get, retry_after,
+    Fetch, MAX_BYTES, MAX_SITEMAP_URLS, MAX_SUB_SITEMAPS, allows_redirect, call_validated,
+    call_validated_hops, fetch, retry_after,
 };
 use super::urls::{in_scope, links, normalize, same_origin, scope_dir};
 use super::{
@@ -62,6 +63,26 @@ fn is_sitemap_index(xml: &str) -> bool {
     local.eq_ignore_ascii_case("sitemapindex")
 }
 
+/// Text of a sitemap body. Gzip is recognised by its magic bytes, because a `.xml.gz` file is usually served without
+/// `Content-Encoding`. A hostile site cannot exhaust memory: at most `cap` decompressed bytes are kept, and a longer
+/// document is cut there. `None` for a corrupt stream.
+fn sitemap_text(
+    bytes: &[u8],
+    encoding: &'static encoding_rs::Encoding,
+    cap: u64,
+) -> Option<String> {
+    use std::io::Read;
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Some(encoding.decode(bytes).0.into_owned());
+    }
+    let mut xml = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes)
+        .take(cap)
+        .read_to_end(&mut xml)
+        .ok()?;
+    Some(encoding.decode(&xml).0.into_owned())
+}
+
 /// Page URLs listed by the sitemap (`<loc>` entries; nested same-host sitemap indexes are followed once, capped).
 #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 pub(super) fn sitemap(
@@ -80,7 +101,27 @@ pub(super) fn sitemap(
         if let Some(delay) = delay {
             thread::sleep(delay);
         }
-        get(agent, url, allow_loopback, allowed_hosts)
+        let (mut r, last) = call_validated_hops(
+            agent,
+            url,
+            allow_loopback,
+            allowed_hosts,
+            None,
+            None,
+            &mut |hop| allows_redirect(guard.robots, hop),
+        )
+        .ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
+        let encoding = declared_encoding(r.body());
+        let bytes = r
+            .body_mut()
+            .with_config()
+            .limit(MAX_BYTES)
+            .read_to_vec()
+            .ok()?;
+        Some((sitemap_text(&bytes, encoding, MAX_BYTES)?, last))
     };
     static LOC: OnceLock<regex::Regex> = OnceLock::new();
     let loc = LOC
@@ -89,7 +130,7 @@ pub(super) fn sitemap(
     let Ok(root_sitemap) = root.join("/sitemap.xml") else {
         return out;
     };
-    let Some((xml, fetched_root, _)) = get_sitemap(&root_sitemap) else {
+    let Some((xml, fetched_root)) = get_sitemap(&root_sitemap) else {
         return out;
     };
     let is_index = is_sitemap_index(&xml);
@@ -146,7 +187,7 @@ pub(super) fn sitemap(
                             let Some(u) = sub_urls.get(idx) else {
                                 break;
                             };
-                            if let Some((inner, _, _)) = get_sitemap(u) {
+                            if let Some((inner, _)) = get_sitemap(u) {
                                 let mut urls = Vec::new();
                                 for c in loc.captures_iter(&inner) {
                                     let Ok(parsed) = Url::parse(&c[1]) else {
@@ -211,7 +252,16 @@ pub(super) fn inventory(
     if !guard.allows_fetch(&inv) {
         return None;
     }
-    let (mut r, _) = call_validated(agent, &inv, allow_loopback, allowed_hosts, None, None).ok()?;
+    let (mut r, _) = call_validated_hops(
+        agent,
+        &inv,
+        allow_loopback,
+        allowed_hosts,
+        None,
+        None,
+        &mut |hop| allows_redirect(guard.robots, hop),
+    )
+    .ok()?;
     if !r.status().is_success() {
         return None;
     }
@@ -255,13 +305,17 @@ fn robots_body(r: &mut ureq::http::Response<ureq::Body>) -> Option<(String, Stri
     Some((kind, body))
 }
 
+/// The charset a response declares, UTF-8 otherwise.
+fn declared_encoding(body: &ureq::Body) -> &'static encoding_rs::Encoding {
+    body.charset()
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8)
+}
+
 /// Up to `max_bytes` of `body` decoded with its declared charset (UTF-8 otherwise); never reads past the cap.
 fn read_capped_text(body: &mut ureq::Body, max_bytes: usize) -> Option<String> {
     use std::io::Read;
-    let encoding = body
-        .charset()
-        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
+    let encoding = declared_encoding(body);
     let mut bytes = Vec::new();
     body.with_config()
         .limit(u64::MAX)
@@ -438,7 +492,7 @@ pub(super) fn discover_seeds(
         if let Some(delay) = delay {
             thread::sleep(delay);
         }
-        let Fetch::Page(page) = fetch(agent, &llms, allow_loopback, pinned_ref) else {
+        let Fetch::Page(page) = fetch(agent, &llms, allow_loopback, pinned_ref, robots) else {
             return None;
         };
         if page.kind.contains("html") {
@@ -547,6 +601,42 @@ pub(super) fn write_crawl_manifests(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sitemap_text_tests {
+    use super::{MAX_BYTES, sitemap_text};
+    use std::io::Write;
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(data).unwrap();
+        z.finish().unwrap()
+    }
+
+    #[test]
+    fn crawl_sitemap_plain_and_gzip_bodies_give_the_same_text() {
+        let xml = "<urlset><url><loc>https://docs.test/a</loc></url></urlset>";
+        for body in [xml.as_bytes().to_vec(), gzip(xml.as_bytes())] {
+            assert_eq!(
+                sitemap_text(&body, encoding_rs::UTF_8, MAX_BYTES).as_deref(),
+                Some(xml)
+            );
+        }
+    }
+
+    #[test]
+    fn crawl_sitemap_gzip_bomb_is_cut_at_the_cap() {
+        let bomb = gzip(&vec![b' '; 4 * MAX_BYTES as usize]);
+        assert!(bomb.len() < 64 * 1024, "{}", bomb.len());
+        let text = sitemap_text(&bomb, encoding_rs::UTF_8, MAX_BYTES).unwrap();
+        assert_eq!(text.len() as u64, MAX_BYTES);
+    }
+
+    #[test]
+    fn crawl_sitemap_corrupt_gzip_body_is_refused() {
+        assert!(sitemap_text(&[0x1f, 0x8b, 1, 2, 3], encoding_rs::UTF_8, MAX_BYTES).is_none());
+    }
 }
 
 #[cfg(test)]

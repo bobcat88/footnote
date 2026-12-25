@@ -249,7 +249,12 @@ fn keyword_prefilter_automaton() -> &'static aho_corasick::AhoCorasick {
     })
 }
 
+/// Keyword classes that may be present in `text`. The automaton folds ASCII case only, so non-ASCII
+/// text (`ban\u{212A}` lowercases to `bank`) enables every class and lets the detectors decide (#1037).
 fn keyword_prefilter_flags(text: &str) -> u32 {
+    if !text.is_ascii() {
+        return u32::MAX;
+    }
     let mut flags = 0u32;
     for m in keyword_prefilter_automaton().find_overlapping_iter(text) {
         flags |= KEYWORD_PREFILTER[m.pattern().as_usize()].1;
@@ -415,6 +420,39 @@ fn contains_key_value_secret(text: &str) -> bool {
     false
 }
 
+/// Is `name` a token counter (`max_tokens`, `inputTokenCount`) rather than a credential name?
+/// Anything also naming a password, secret, key or PIN is never a counter (#1037).
+fn is_token_count_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !matches!(c, '_' | '-')).collect();
+    if ["password", "passwd", "secret", "apikey", "privatekey"]
+        .iter()
+        .any(|stem| compact.contains(stem))
+        // Checked with separators kept, so `top_input` does not read as a PIN.
+        || lower.contains("pin")
+    {
+        return false;
+    }
+    compact == "token"
+        || compact.ends_with("tokens")
+        || [
+            "maxtoken",
+            "mintoken",
+            "numtoken",
+            "inputtoken",
+            "outputtoken",
+            "prompttoken",
+            "completiontoken",
+            "contexttoken",
+            "totaltoken",
+            "tokencount",
+            "tokenlimit",
+            "tokenbudget",
+        ]
+        .iter()
+        .any(|stem| compact.contains(stem))
+}
+
 /// Does `after_name` continue with a closing quote, a separator and a credential-looking value?
 fn secret_value_follows(after_name: &str, name: &str) -> bool {
     let rest = after_name
@@ -447,12 +485,7 @@ fn secret_value_follows(after_name: &str, name: &str) -> bool {
         || name.eq_ignore_ascii_case("tokens")
         || name.eq_ignore_ascii_case("credential")
         || name.eq_ignore_ascii_case("credentials");
-    if name
-        .as_bytes()
-        .windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b"token"))
-        && val.bytes().all(|c| c.is_ascii_digit())
-    {
+    if val.bytes().all(|c| c.is_ascii_digit()) && is_token_count_name(name) {
         return false;
     }
     !(generic && val.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
@@ -1247,6 +1280,38 @@ mod credential_shapes {
     }
 
     #[test]
+    fn numeric_values_of_token_named_secrets_are_detected() {
+        for text in [
+            "TOKEN_PASSWORD=12345678",
+            "API_TOKEN_SECRET=9876543210",
+            "AUTH_TOKEN_PIN=84729103",
+            "GITLAB_TOKEN=12345678",
+            "max_token_secret: 12345678",
+        ] {
+            assert!(hit(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn numeric_token_counts_stay_clean() {
+        for text in [
+            "token=12345678",
+            "MAX_TOKENS=100000000",
+            "maxTokens: 100000000",
+            "min-tokens: 100000000",
+            "num_token_limit: 100000000",
+            "input_token_count: 100000000",
+            "output_tokens = 100000000",
+            "prompt_tokens: 100000000",
+            "completion_tokens: 100000000",
+            "context_token_budget: 100000000",
+            "total_tokens: 100000000",
+        ] {
+            assert!(!hit(text), "{text}");
+        }
+    }
+
+    #[test]
     fn placeholders_prose_and_counts_stay_clean() {
         for text in [
             "the password policy requires rotation",
@@ -1349,6 +1414,17 @@ mod keyword_boundaries {
             sensitive_content_reason("RELEVÉ BANCAIRE 2026"),
             Some("bank_account")
         );
+    }
+
+    #[test]
+    fn kelvin_sign_does_not_bypass_the_keyword_prefilter() {
+        for text in ["ban\u{212a} statement", "ban\u{212a} account 1234"] {
+            assert_eq!(
+                sensitive_content_reason(text),
+                Some("bank_account"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

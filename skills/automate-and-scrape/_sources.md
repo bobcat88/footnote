@@ -1,6 +1,6 @@
 ---
-skill_hash: e358dc7de33129e5
-reviewed: 2026-11-25
+skill_hash: 58da168875d46789
+reviewed: 2026-12-25
 ---
 # automate-and-scrape: sources
 

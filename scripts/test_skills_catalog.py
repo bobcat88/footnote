@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -185,6 +186,92 @@ class TestSkillsCatalog(unittest.TestCase):
             codes = {f.code for f in findings}
             self.assertIn("S0-layout", codes)
             self.assertIn("SEC-unicode", codes)
+
+    def test_rejects_symlinks_and_never_hashes_them(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside_file = base / "secret.txt"
+            outside_file.write_text("top-secret\n", encoding="utf-8")
+            outside_dir = base / "outside-dir"
+            outside_dir.mkdir()
+            (outside_dir / "nested.md").write_text("# Nested\n", encoding="utf-8")
+
+            skills_dir = base / "skills"
+            skill_dir = _write_skill(
+                skills_dir,
+                "symlink-skill",
+                body="# Symlink test\n\n- Check [guide](references/guide.md).\n",
+                extra_files={"references/guide.md": "# Guide\n"},
+            )
+            baseline_hash, baseline_files = cat.compute_skill_sha256(skill_dir)
+
+            file_link = skill_dir / "references" / "linked.md"
+            dir_link = skill_dir / "references" / "linked-dir"
+            try:
+                os.symlink(outside_file, file_link)
+                os.symlink(outside_dir, dir_link, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlinks unavailable in this environment: {exc}")
+
+            after_hash, after_files = cat.compute_skill_sha256(skill_dir)
+            self.assertEqual(after_hash, baseline_hash)
+            self.assertEqual(after_files, baseline_files)
+
+            _, findings = cat.generate_catalog(skills_dir)
+            symlink_findings = [f for f in findings if f.code == "SEC-symlink"]
+            messages = [f.message for f in symlink_findings]
+            self.assertEqual(len(symlink_findings), 2, messages)
+            self.assertTrue(any("references/linked.md" in m for m in messages), messages)
+            self.assertTrue(any("references/linked-dir" in m for m in messages), messages)
+
+            # A symlinked skill directory itself must also be rejected.
+            link_skills_dir = base / "skills-root-link"
+            link_skills_dir.mkdir()
+            os.symlink(outside_dir, link_skills_dir / "linked-skill", target_is_directory=True)
+            _, dir_findings = cat.generate_catalog(link_skills_dir)
+            self.assertIn("SEC-symlink", {f.code for f in dir_findings})
+
+    def test_markdown_link_scheme_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_dir = Path(tmp) / "skills"
+            _write_skill(
+                skills_dir,
+                "allowed-links",
+                body=(
+                    "# Allowed\n\n"
+                    "- [Web](http://example.com)\n"
+                    "- [Secure](https://example.com/docs#section)\n"
+                    "- [Upper](HTTPS://EXAMPLE.COM/spec)\n"
+                    "- [Mail](mailto:dev@example.com)\n"
+                    "- [Local](references/guide.md)\n"
+                ),
+                extra_files={"references/guide.md": "# Guide\n"},
+            )
+            _, ok_findings = cat.generate_catalog(skills_dir)
+            self.assertEqual(ok_findings, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_dir = Path(tmp) / "skills"
+            _write_skill(
+                skills_dir,
+                "bad-schemes",
+                body=(
+                    "# Bad schemes\n\n"
+                    "- [File](file:///etc/passwd)\n"
+                    "- [JS](javascript:alert(1))\n"
+                    "- [MixedJS](JavaScript:void(0))\n"
+                    "- [Data](data:text/html,<h1>x</h1>)\n"
+                    "- [FTP](ftp://example.com/archive.tar.gz)\n"
+                    "- [Angle](<javascript:alert(2)>)\n"
+                ),
+                extra_files={},
+            )
+            _, findings = cat.generate_catalog(skills_dir)
+            scheme_findings = [f for f in findings if f.code == "SEC-link-scheme"]
+            self.assertEqual(len(scheme_findings), 6, scheme_findings)
+            joined = "\n".join(f.message for f in scheme_findings)
+            for scheme in ("file:", "javascript:", "data:", "ftp:"):
+                self.assertIn(scheme, joined)
 
     def test_cli_check_and_json_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

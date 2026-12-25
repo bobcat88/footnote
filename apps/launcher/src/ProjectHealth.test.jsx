@@ -219,7 +219,7 @@ describe("ProjectHealth (#661)", () => {
     await user.click(screen.getByRole("button", { name: /Check health/i }));
     await waitFor(() => expect(screen.getByText("Fresh")).toBeTruthy());
 
-    await user.selectOptions(screen.getByLabelText("Project"), "D:/work/beta");
+    await user.click(screen.getByRole("option", { name: "beta", hidden: true }));
 
     expect(screen.queryByText("Fresh")).toBeNull();
     expect(screen.queryByTestId("stale-anchors-block")).toBeNull();

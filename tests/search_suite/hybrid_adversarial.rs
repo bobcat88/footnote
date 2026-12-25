@@ -16,14 +16,24 @@ fn run(db: &Path, args: &[&str]) -> Value {
 }
 const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/models/minilm");
 
-struct WalTemplate {
-    _dir: tempfile::TempDir,
-    db: PathBuf,
-    tantivy: PathBuf,
+/// Read the index database and its Tantivy folder under `root` into memory, keyed by relative path.
+fn snapshot_index(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.join("k.db"), root.join("k.db.tantivy")];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else if path.is_file() {
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            files.push((rel, fs::read(&path).unwrap()));
+        }
+    }
+    files
 }
 
-fn wal_template() -> &'static WalTemplate {
-    static TPL: OnceLock<WalTemplate> = OnceLock::new();
+/// Embedded index files, cached as bytes: a `TempDir` in a static is never dropped, so its folder would outlive the process.
+fn wal_template() -> &'static [(PathBuf, Vec<u8>)] {
+    static TPL: OnceLock<Vec<(PathBuf, Vec<u8>)>> = OnceLock::new();
     TPL.get_or_init(|| {
         let dir = tempfile::tempdir_in(
             std::env::var("TMPDIR")
@@ -41,23 +51,17 @@ fn wal_template() -> &'static WalTemplate {
         let r = root.to_str().unwrap();
         run(&db, &["index", "--root", r, "--allow", r]);
         run(&db, &["rebuild-embeddings", "--model", MODEL]);
-        let tantivy = dir.path().join("k.db.tantivy");
-        WalTemplate {
-            _dir: dir,
-            db,
-            tantivy,
-        }
+        snapshot_index(dir.path())
     })
 }
 
 fn clone_wal_template(dest: &Path) -> PathBuf {
-    let tpl = wal_template();
-    let db = dest.join("k.db");
-    fs::copy(&tpl.db, &db).unwrap();
-    if tpl.tantivy.is_dir() {
-        crate::common::copy_dir_recursive(&tpl.tantivy, &dest.join("k.db.tantivy"));
+    for (rel, bytes) in wal_template() {
+        let path = dest.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
     }
-    db
+    dest.join("k.db")
 }
 
 #[test]

@@ -75,7 +75,9 @@ pub(super) fn quantize_query(q: &[f32]) -> (Vec<i8>, f32) {
 /// The shadow evaluator also accepts caller-supplied f64 vectors.
 pub(super) fn quantize_query_values(q: &[impl Into<f64> + Copy]) -> (Vec<i8>, f32) {
     let max = q.iter().fold(0.0f64, |m, &x| m.max(x.into().abs()));
-    if max == 0.0 {
+    // `f64::max` skips NaN, so an infinite or too large value is what can leave `max` or the scale non-finite.
+    let scale = (max / 127.0) as f32;
+    if max == 0.0 || !scale.is_finite() {
         return (vec![0i8; q.len()], 0.0);
     }
     let inv = 127.0 / max;
@@ -83,7 +85,7 @@ pub(super) fn quantize_query_values(q: &[impl Into<f64> + Copy]) -> (Vec<i8>, f3
         .iter()
         .map(|&x| (x.into() * inv).round().clamp(-127.0, 127.0) as i8)
         .collect();
-    (qi, (max / 127.0) as f32)
+    (qi, scale)
 }
 
 /// Integer dot product over two equal-length `i8` vectors, accumulated in `i32` (#424, #672, #743).
@@ -829,6 +831,19 @@ mod tests {
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         scored.into_iter().map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn non_finite_queries_never_give_a_non_finite_scale() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            let (qi, scale) = quantize_query_values(&[0.5, bad, -0.5]);
+            assert_eq!((qi, scale), (vec![0i8; 3], 0.0), "{bad}");
+        }
+        // NaN has no magnitude: it counts as zero and the other components keep their scale.
+        let (qi, scale) = quantize_query_values(&[1.0, f64::NAN]);
+        assert_eq!((qi, scale), (vec![127, 0], (1.0f64 / 127.0) as f32));
+        assert_eq!(quantize_query_values(&[f64::NAN]), (vec![0], 0.0));
+        assert_eq!(quantize_query(&[f32::INFINITY, 1.0]), (vec![0, 0], 0.0));
     }
 
     #[test]

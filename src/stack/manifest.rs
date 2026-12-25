@@ -16,7 +16,6 @@ const SKIP: &[&str] = &[
     "venv",
     "__pycache__",
 ];
-const MAX_FILE: u64 = 16 << 20;
 
 #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn version_re() -> &'static Regex {
@@ -364,10 +363,8 @@ pub(super) fn package_json(text: &str, lock: Option<&Value>, libs: &mut Libs) {
 }
 
 pub(super) fn read(path: &Path) -> Option<String> {
-    std::fs::metadata(path)
-        .ok()
-        .filter(|m| m.len() <= MAX_FILE)?;
-    std::fs::read_to_string(path).ok()
+    let bytes = footnote_core::bounded_read(path).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

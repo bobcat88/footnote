@@ -15,11 +15,29 @@ fn tmp() -> tempfile::TempDir {
     common::tmp()
 }
 
+/// Read the notes, the index database and its Tantivy folder under `root` into memory, keyed by relative path.
+fn snapshot_index(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = ["notes", "k.db", "k.db.tantivy"]
+        .map(|name| root.join(name))
+        .to_vec();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else if path.is_file() {
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            files.push((rel, fs::read(&path).unwrap()));
+        }
+    }
+    files
+}
+
 /// Build a fixture database once per test binary by invoking the binary's own index command,
-/// then copy it into each test's isolated directory.
+/// then write it into each test's isolated directory. Only bytes are cached: a `TempDir` in a
+/// static is never dropped, so its folder would outlive the process.
 fn fixture(t: &tempfile::TempDir) -> PathBuf {
-    static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    let tpl = TEMPLATE.get_or_init(|| {
+    static TEMPLATE: std::sync::OnceLock<Vec<(PathBuf, Vec<u8>)>> = std::sync::OnceLock::new();
+    let files = TEMPLATE.get_or_init(|| {
         let dir = tmp();
         let root = dir.path().join("notes");
         fs::create_dir(&root).unwrap();
@@ -41,13 +59,28 @@ fn fixture(t: &tempfile::TempDir) -> PathBuf {
             .clone();
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["indexed"], 1);
-        dir
+        snapshot_index(dir.path())
     });
+    for (rel, bytes) in files {
+        let path = t.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    // The index stores absolute paths: point them at this copy, so its sources stay readable.
     let db = t.path().join("k.db");
-    fs::copy(tpl.path().join("k.db"), &db).unwrap();
-    let tpl_tantivy = tpl.path().join("k.db.tantivy");
-    if tpl_tantivy.is_dir() {
-        common::copy_dir_recursive(&tpl_tantivy, &t.path().join("k.db.tantivy"));
+    let notes = fs::canonicalize(t.path().join("notes")).unwrap();
+    let (root, note) = (notes.to_string_lossy(), notes.join("sqlite.md"));
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let moved = c
+        .execute(
+            "UPDATE sources SET root = ?1, path = ?2",
+            [&*root, &*note.to_string_lossy()],
+        )
+        .unwrap();
+    assert_eq!(moved, 1);
+    for table in ["index_runs", "index_scans"] {
+        c.execute(&format!("UPDATE {table} SET root = ?1"), [&*root])
+            .unwrap();
     }
     db
 }
@@ -2962,7 +2995,9 @@ fn footnote_code_refactor_over_mcp_is_read_only_and_detects_conflicts() {
     fs::write(repo.join("src/util.rs"), orig_util).unwrap();
     fs::write(repo.join("src/lib.rs"), orig_lib).unwrap();
 
+    // Parser only: a background compiler pass would hold the folder when `t` is dropped.
     common::cli_cmd(&state)
+        .env("FOOTNOTE_CODE_PARSER", "1")
         .args(["code-index"])
         .arg(&repo)
         .assert()

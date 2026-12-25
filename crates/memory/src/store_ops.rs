@@ -39,8 +39,10 @@ pub(crate) fn memory_heading(kind: &str, scope: &str, observed: &str) -> String 
 /// 6 tables (`memory_tags`, `memory_anchors`, `memory_origin`, `memory_saved_at`,
 /// `memory_handoff_context`, `memory_candidate_generation`), 5 indexes (`memory_tags_by_tag`,
 /// `memory_anchors_by_anchor`, `memory_anchors_by_anchor_nocase`,
-/// `memory_handoff_context_by_ctx`, `memory_session`), and 12 candidate-generation triggers.
-const WRITE_SCHEMA_OBJECT_COUNT: i64 = 23;
+/// `memory_handoff_context_by_ctx`, `memory_session`), and 22 candidate-generation triggers: the 12 on
+/// `memories`, `sources`, `chunks` and `memory_tags`, plus the 10 the hot index also needs (`trg_cand_gen_mem_ses`
+/// and the insert, update and delete triggers on `memory_anchors`, `memory_handoff_context` and `memory_origin`).
+const WRITE_SCHEMA_OBJECT_COUNT: i64 = 33;
 
 /// Create the side tables and indexes a memory write fills; they are created on first write, not by a schema version.
 /// Performs one cached `sqlite_master` check so steady-state writes execute zero DDL.
@@ -61,7 +63,11 @@ pub(crate) fn ensure_write_tables(tx: &Connection) -> Result<()> {
                  'trg_cand_gen_mem_ins','trg_cand_gen_mem_upd','trg_cand_gen_mem_del',\
                  'trg_cand_gen_src_ins','trg_cand_gen_src_upd','trg_cand_gen_src_del',\
                  'trg_cand_gen_chk_ins','trg_cand_gen_chk_upd','trg_cand_gen_chk_del',\
-                 'trg_cand_gen_tag_ins','trg_cand_gen_tag_upd','trg_cand_gen_tag_del'\
+                 'trg_cand_gen_tag_ins','trg_cand_gen_tag_upd','trg_cand_gen_tag_del',\
+                 'trg_cand_gen_mem_ses',\
+                 'trg_cand_gen_anc_ins','trg_cand_gen_anc_upd','trg_cand_gen_anc_del',\
+                 'trg_cand_gen_hc_ins','trg_cand_gen_hc_upd','trg_cand_gen_hc_del',\
+                 'trg_cand_gen_org_ins','trg_cand_gen_org_upd','trg_cand_gen_org_del'\
              ))",
         )?
         .query_row([], |r| r.get(0))?;
@@ -356,4 +362,93 @@ pub(crate) fn reindex(tx: &Connection, source: i64) -> Result<()> {
         [source],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{json, remember};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const HOT_INDEX_EXTRA_TRIGGERS: [&str; 10] = [
+        "trg_cand_gen_mem_ses",
+        "trg_cand_gen_anc_ins",
+        "trg_cand_gen_anc_upd",
+        "trg_cand_gen_anc_del",
+        "trg_cand_gen_hc_ins",
+        "trg_cand_gen_hc_upd",
+        "trg_cand_gen_hc_del",
+        "trg_cand_gen_org_ins",
+        "trg_cand_gen_org_upd",
+        "trg_cand_gen_org_del",
+    ];
+
+    /// A file-backed database as written before the hot-index triggers: every older object, none of the extra ten.
+    fn legacy_db(dir: &std::path::Path) -> Result<Connection> {
+        let mut c = footnote_search::store::open(&dir.join("mem.db"), true)?;
+        let items = json!([{"kind":"fact","scope":"proj","observed_at":"2026-12-01","text":"A legacy fact."}]);
+        remember(&mut c, &items, &[], "cli")?;
+        for name in HOT_INDEX_EXTRA_TRIGGERS {
+            c.execute_batch(&format!("DROP TRIGGER {name}"))?;
+        }
+        Ok(c)
+    }
+
+    fn generation_triggers(c: &Connection) -> Result<i64> {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg_cand_gen_%'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The number of `CREATE` statements [`ensure_write_tables`] runs on `c`.
+    fn creates_run_by_ensure(c: &mut Connection) -> Result<usize> {
+        let creates = Arc::new(AtomicUsize::new(0));
+        let seen = creates.clone();
+        c.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |e: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = e
+                    && sql.trim_start().starts_with("CREATE")
+                {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )?;
+        let ensured = ensure_write_tables(c);
+        c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
+        ensured?;
+        Ok(creates.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn ensure_write_tables_installs_missing_hot_index_triggers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c = legacy_db(dir.path())?;
+        assert_eq!(generation_triggers(&c)?, 12);
+        assert!(!crate::hot_index::warm_hot_index(&c));
+
+        ensure_write_tables(&c)?;
+
+        assert_eq!(generation_triggers(&c)?, 22);
+        assert!(crate::hot_index::warm_hot_index(&c));
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_write_tables_runs_no_ddl_once_complete() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = legacy_db(dir.path())?;
+        assert!(creates_run_by_ensure(&mut c)? > 0, "the upgrade is traced");
+        let version =
+            |c: &Connection| c.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0));
+        let upgraded = version(&c)?;
+
+        assert_eq!(creates_run_by_ensure(&mut c)?, 0);
+        assert_eq!(version(&c)?, upgraded);
+        Ok(())
+    }
 }

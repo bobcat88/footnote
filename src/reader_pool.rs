@@ -152,6 +152,13 @@ mod tests {
         let writer = super::super::open(&db, true).unwrap();
         drop(writer);
         let key = pool_key(&db).unwrap();
+        // Date past FileStamp's 50 ms racy window (#1027) so the pool caches the handle.
+        std::fs::File::options()
+            .write(true)
+            .open(&key)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
         let stamp = file_stamp(&key).unwrap();
         let mut pool = ReaderPool::default();
         let park = |pool: &mut ReaderPool| {

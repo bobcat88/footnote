@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -121,9 +122,9 @@ class TestFlow(unittest.TestCase):
 
         overlap_gl = FakeGL(
             {
-                "/projects/johanproust%2Ffootnote/merge_requests/1": {"state": "opened", "source_branch": "a"},
+                "/projects/johanproust%2Ffootnote/merge_requests/1": {"state": "opened", "source_branch": "a", "target_branch": "main"},
                 "/projects/johanproust%2Ffootnote/merge_requests/1/changes": {"changes": [{"new_path": "src/a.rs"}]},
-                "/projects/johanproust%2Ffootnote/merge_requests/2": {"state": "opened", "source_branch": "b"},
+                "/projects/johanproust%2Ffootnote/merge_requests/2": {"state": "opened", "source_branch": "b", "target_branch": "main"},
                 "/projects/johanproust%2Ffootnote/merge_requests/2/changes": {"changes": [{"new_path": "src/a.rs"}]},
             }
         )
@@ -133,9 +134,9 @@ class TestFlow(unittest.TestCase):
 
         disjoint_gl = FakeGL(
             {
-                "/projects/johanproust%2Ffootnote/merge_requests/1": {"state": "opened", "source_branch": "a"},
+                "/projects/johanproust%2Ffootnote/merge_requests/1": {"state": "opened", "source_branch": "a", "target_branch": "main"},
                 "/projects/johanproust%2Ffootnote/merge_requests/1/changes": {"changes": [{"new_path": "scripts/a.py"}]},
-                "/projects/johanproust%2Ffootnote/merge_requests/2": {"state": "opened", "source_branch": "b"},
+                "/projects/johanproust%2Ffootnote/merge_requests/2": {"state": "opened", "source_branch": "b", "target_branch": "main"},
                 "/projects/johanproust%2Ffootnote/merge_requests/2/changes": {"changes": [{"new_path": "scripts/b.py"}]},
             }
         )
@@ -228,7 +229,7 @@ class TestFlow(unittest.TestCase):
                     return {}
                 if path.endswith("/changes"):
                     return {"overflow": self.overflow, "changes": []}
-                return {"state": "opened", "source_branch": "topic", "sha": "abc123"}
+                return {"state": "opened", "source_branch": "topic", "sha": "abc123", "target_branch": "main"}
 
         gl = FakeGL()
         args = flow.build_parser().parse_args(["land", "1", "--project", "johanproust/footnote", "--apply"])
@@ -239,7 +240,8 @@ class TestFlow(unittest.TestCase):
 
         def runner(cmd, **kwargs):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            out = f"worktree {args.worktree}\n" if cmd[:3] == ["git", "worktree", "list"] else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(flow.release_local, "find_git_bash", return_value="bash"):
             args.worktree = tmp
@@ -262,6 +264,87 @@ class TestFlow(unittest.TestCase):
         self.assertIn("Closes #777", body)
         self.assertIn("Antigravity · Gemini 4 Neon", body)
         self.assertIn("- [ ] `CHANGELOG.md` updated", body)
+
+    def test_unix_worktrees_default_to_a_private_user_folder(self) -> None:
+        home = Path("home") / "u"
+        self.assertEqual(flow.default_worktree_base("posix", home), home / ".cache" / "footnote-flow")
+        self.assertEqual(flow.default_worktree_base("nt", home), Path(r"D:\wt"))
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / ".cache" / "footnote-flow"
+            with mock.patch.object(flow, "PRIVATE_WORKTREE_BASE", base):
+                self.assertFalse(flow.prepare_worktree_path(base / "fn-gate", root=Path(tmp)))
+            self.assertTrue(base.is_dir())
+            if hasattr(os, "getuid"):
+                self.assertEqual(base.stat().st_mode & 0o777, 0o700)
+
+    def test_symlinked_or_unregistered_worktree_is_refused(self) -> None:
+        def runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="worktree /somewhere/else\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "fn-gate"
+            existing.mkdir()
+            with self.assertRaisesRegex(flow.FlowError, "not a worktree"):
+                flow.prepare_worktree_path(existing, root=Path(tmp), runner=runner)
+            # Patched so the refusal is tested even where creating a symlink needs a privilege.
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                with self.assertRaisesRegex(flow.FlowError, "symlinked"):
+                    flow.prepare_worktree_path(existing, root=Path(tmp), runner=runner)
+                with self.assertRaisesRegex(flow.FlowError, "symlinked"):
+                    flow.ensure_private_dir(existing)
+
+    def test_land_refuses_an_unregistered_integration_worktree(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = flow.build_parser().parse_args(
+                ["land", "1", "--project", "johanproust/footnote", "--apply", "--worktree", tmp]
+            )
+            with self.assertRaisesRegex(flow.FlowError, "not a worktree"):
+                flow.cmd_land(args, root=Path(tmp), gl=_one_mr_gl("scripts/a.py"), runner=runner)
+        self.assertFalse(any(c[:2] in (["git", "checkout"], ["git", "merge"]) for c in calls))
+
+    def test_land_forwards_launcher_flag_only_for_launcher_changes(self) -> None:
+        for path, flags in (("apps/launcher/src/main.ts", ["--launcher"]), ("src/main.rs", [])):
+            calls: list[list[str]] = []
+
+            def runner(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                args = flow.build_parser().parse_args(
+                    ["land", "1", "--project", "johanproust/footnote", "--apply", "--worktree", str(Path(tmp) / "gate")]
+                )
+                with mock.patch.object(flow.release_local, "find_git_bash", return_value="bash"):
+                    flow.cmd_land(args, root=Path(tmp), gl=_one_mr_gl(path), runner=runner)
+                install = [c for c in calls if len(c) > 1 and c[1].endswith("install_local.py")]
+                self.assertEqual([c[2:] for c in install], [flags])
+
+    def test_land_rejects_draft_and_non_main_mrs(self) -> None:
+        args = flow.build_parser().parse_args(["land", "1", "--project", "johanproust/footnote"])
+        for extra, message in (
+            ({"draft": True}, "draft"),
+            ({"work_in_progress": True}, "draft"),
+            ({"target_branch": "release/x"}, "not 'main'"),
+            ({"target_branch": None}, "not 'main'"),
+        ):
+            with self.subTest(extra=extra), self.assertRaisesRegex(flow.FlowError, message):
+                flow.cmd_land(args, gl=_one_mr_gl("scripts/a.py", **extra))
+
+
+def _one_mr_gl(path: str, **extra: object):
+    class FakeGL:
+        def request(self, method, url, data=None):
+            if url.endswith("/changes"):
+                return {"changes": [{"new_path": path}]}
+            return {"state": "opened", "source_branch": "topic", "sha": "abc123", "target_branch": "main", **extra}
+
+    return FakeGL()
 
 
 if __name__ == "__main__":

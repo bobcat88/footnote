@@ -78,7 +78,7 @@ export function Activity() {
                 {num(sum("saved"))} memories saved · {num(sum("sessions"))} sessions · {num(live.length)} active {live.length === 1 ? "day" : "days"}
               </div>
             </div>
-            <div>
+            <div className="bars-wrap" style={{ "--bars": all.length }}>
               <div className="bars" role="group" aria-label="Recalls per day; pick a day to see what happened">
                 {all.map((d) => (
                   <Tip key={d.date} tip={`${shortDate(d.date)} · ${num(d.prompts_given_memories)} recalls · ${num(d.saved)} saved`}>
@@ -120,7 +120,7 @@ export function Activity() {
                           <td className="mono">{new Date(r.t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</td>
                           <td>
                             <span className="ev-ic">
-                              {r.event === "pack" ? <PlayCircle size={13} strokeWidth={1.9} /> : <MessageSquareText size={13} strokeWidth={1.9} />}
+                              {r.event === "pack" ? <PlayCircle size={13} strokeWidth={1.9} aria-hidden="true" /> : <MessageSquareText size={13} strokeWidth={1.9} aria-hidden="true" />}
                               {r.event === "pack" ? "Session start" : "Prompt"}
                             </span>
                           </td>
@@ -152,7 +152,7 @@ export function Activity() {
 
           {data.most_used?.length > 0 && (
             <section className="tbl-card surface sq" aria-labelledby="most-title">
-              <h2 id="most-title"><Sparkle size={14} strokeWidth={1.9} className="ok" /> Most recalled</h2>
+              <h2 id="most-title"><Sparkle size={14} strokeWidth={1.9} className="ok" aria-hidden="true" /> Most recalled</h2>
               <table className="gtbl">
                 <colgroup><col style={{ width: 64 }} /><col style={{ width: 40 }} /><col /><col style={{ width: 160 }} /><col style={{ width: 80 }} /></colgroup>
                 <thead><tr><th scope="col">#</th><th scope="col"><span className="sr-only">Kind</span></th><th scope="col">Memory</th><th scope="col">Scope</th><th scope="col" className="num">Times</th></tr></thead>

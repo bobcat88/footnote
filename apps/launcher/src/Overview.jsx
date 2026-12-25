@@ -131,7 +131,7 @@ function Agents({ list, loading, refresh }) {
   const pict = (on, Icon, what) => (
     <Tip tip={`${what}: ${on ? "connected" : "missing"}`}>
       <span className={`stat idle${on ? " on" : " miss"}`} role="img" aria-label={`${what} ${on ? "connected" : "missing"}`} tabIndex={0}>
-        <span className="stat-ic"><Icon size={13} strokeWidth={1.9} /></span>
+        <span className="stat-ic"><Icon size={13} strokeWidth={1.9} aria-hidden="true" /></span>
       </span>
     </Tip>
   );
@@ -148,7 +148,7 @@ function Agents({ list, loading, refresh }) {
               <Tip tip={`${name} has not trusted Footnote's hooks yet, so it skips them: no memories and no lean commands. Click to open ${name}: it lists the hooks that need review at start; trust Footnote's.`}>
                 <button type="button" className="stat idle warn" onClick={() => openCodex().catch((e) => toast(String(e), "warn"))}
                   aria-label={`Memory hooks not trusted by ${name}. Open ${name} to review and trust them`}>
-                  <span className="stat-ic"><Webhook size={13} strokeWidth={1.9} /></span>
+                  <span className="stat-ic"><Webhook size={13} strokeWidth={1.9} aria-hidden="true" /></span>
                 </button>
               </Tip>
             ) : pict(a.hooks, Webhook, "Memory hooks")}
@@ -157,7 +157,7 @@ function Agents({ list, loading, refresh }) {
               <Tip tip={busy ? "Reconnecting…" : `Reconnect: install the missing ${missing.join(" and ")} for ${name}`}>
                 <button type="button" className="ic-btn fix" disabled={busy} onClick={() => repair(a.agent, name)}
                   aria-label={`Reconnect ${name}: install the missing ${missing.join(" and ")}`}>
-                  {busy ? <RefreshCw size={14} strokeWidth={1.9} className="spin" /> : <Wrench size={14} strokeWidth={1.9} />}
+                  {busy ? <RefreshCw size={14} strokeWidth={1.9} className="spin" aria-hidden="true" /> : <Wrench size={14} strokeWidth={1.9} aria-hidden="true" />}
                 </button>
               </Tip>
             )}

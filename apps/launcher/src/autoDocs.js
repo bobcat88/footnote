@@ -68,10 +68,16 @@ export function autoDocsConsentLabel(consent) {
   return "Needs answer";
 }
 
-/** Format a list of library objects (`name`, `version`) with a cap for compact inline display. */
+/** Format a list of library names or objects (`name`, `version`) with a cap for compact inline display. */
 export function formatLibList(libraries, max = 6) {
-  const list = libraries ?? [];
-  const head = list.slice(0, max).map((l) => (l.version ? `${l.name}@${l.version}` : l.name));
+  const list = (libraries ?? [])
+    .map((l) => {
+      if (typeof l === "string") return l.trim();
+      if (l && typeof l === "object" && l.name) return l.version ? `${l.name}@${l.version}` : String(l.name);
+      return "";
+    })
+    .filter(Boolean);
+  const head = list.slice(0, max);
   const rest = list.length - head.length;
   return rest > 0 ? `${head.join(", ")} +${rest} more` : head.join(", ");
 }

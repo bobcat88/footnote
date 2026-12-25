@@ -79,6 +79,8 @@ def _inspect_page_objects(pdfium_c, page, page_area):
                     child_scale = area_scale * det
             child_count = pdfium_c.FPDFFormObj_CountObjects(obj_handle)
             for idx in range(max(child_count, 0)):
+                if visits >= MAX_FORM_VISITS:
+                    break
                 child = pdfium_c.FPDFFormObj_GetObject(obj_handle, idx)
                 if child:
                     visit(child, child_scale, depth + 1)
@@ -87,6 +89,8 @@ def _inspect_page_objects(pdfium_c, page, page_area):
 
     top_count = pdfium_c.FPDFPage_CountObjects(page)
     for idx in range(max(top_count, 0)):
+        if visits >= MAX_FORM_VISITS:
+            break
         obj = pdfium_c.FPDFPage_GetObject(page, idx)
         if obj:
             visit(obj, 1.0, 0)
@@ -188,13 +192,21 @@ def extract(path):
                     if page_needs_ocr(text, has_images, max_ratio, has_non_text):
                         # abs(): a negative or flipped page box must not turn the scale into a complex number.
                         scale = min(2.0, (MAX_PIXELS / max(page_area, 1.0)) ** 0.5 * 0.9)
+                        scaled_w = abs(width_f) * scale
+                        scaled_h = abs(height_f) * scale
                         # Check the size before PDFium allocates the bitmap, not after.
                         if (
                             not math.isfinite(scale)
                             or scale <= 0.0
+                            or not math.isfinite(scaled_w)
+                            or not math.isfinite(scaled_h)
                             or not math.isfinite(page_area * scale * scale)
                             or page_area * scale * scale > MAX_PIXELS
                         ):
+                            raise ValueError('image pixel limit exceeded')
+                        px_w = math.ceil(scaled_w)
+                        px_h = math.ceil(scaled_h)
+                        if px_w < 1 or px_h < 1 or px_w * px_h > MAX_PIXELS:
                             raise ValueError('image pixel limit exceeded')
                         bitmap = page.render(scale=scale)
                         try:

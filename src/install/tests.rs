@@ -1080,6 +1080,92 @@ trust = true
         }
     }
 
+    /// Run `run` while another writer replaces `file` with `text` at `at`, the named point in the writer under test.
+    fn with_concurrent_write<T>(at: &'static str, text: String, run: impl FnOnce() -> T) -> T {
+        super::REPLACE_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |stage, file| {
+                if stage == at {
+                    std::fs::write(file, &text).unwrap();
+                }
+                Ok(())
+            }));
+        });
+        let out = run();
+        super::REPLACE_HOOK.with(|h| *h.borrow_mut() = None);
+        out
+    }
+
+    #[test]
+    fn uninstall_keeps_a_file_that_changed_before_it_could_be_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let config = t.path().join("AGENTS.md");
+        std::fs::write(&config, "managed\n").unwrap();
+        let other = "managed\nuser = 1\n".to_string();
+        let err = with_concurrent_write("before-check", other.clone(), || {
+            super::try_edit_text(&config, false, |_| Ok(Some("\n".into())))
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed while it was being updated"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), other);
+    }
+
+    #[test]
+    fn uninstall_empties_a_symlinked_file_and_keeps_the_link() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("dotfiles-AGENTS.md");
+        let link = t.path().join("AGENTS.md");
+        std::fs::write(&real, "managed\n").unwrap();
+        if !super::create_file_symlink(&real, &link) {
+            return;
+        }
+        let status = super::try_edit_text(&link, false, |_| Ok(Some(String::new()))).unwrap();
+        assert_eq!(status, "removed");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "");
+    }
+
+    #[test]
+    fn codex_server_does_not_add_a_table_written_after_its_read() {
+        let t = tempfile::tempdir().unwrap();
+        let config = t.path().join("config.toml");
+        std::fs::write(&config, "user = 1\n").unwrap();
+        let other = "user = 1\n[mcp_servers.footnote]\ncommand = \"other\"\n".to_string();
+        let result = with_concurrent_write("after-read", other.clone(), || {
+            super::codex_server(&config, "footnote", Path::new("/h/db"), false)
+        });
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed while it was being updated"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), other);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn upsert_dsh_block_does_not_add_a_block_written_after_its_read() {
+        let t = tempfile::tempdir().unwrap();
+        let patch = t.path().join("cordis.patch.yml");
+        std::fs::write(&patch, "a: 1\n").unwrap();
+        let block = "# start\nnew\n# end\n";
+        let other = format!("a: 1\n{block}");
+        let result = with_concurrent_write("after-read", other.clone(), || {
+            super::upsert_dsh_block(&patch, "# start", "# end\n", block, false)
+        });
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed while it was being updated"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), other);
+    }
+
     #[cfg(feature = "memory")]
     #[test]
     fn deepseek_yaml_round_trips_hostile_paths() {

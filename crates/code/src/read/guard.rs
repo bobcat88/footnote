@@ -1,7 +1,7 @@
 //! Path normalization, repository containment guards, and bounded source slicing.
 
 use super::MAX_SOURCE_FILE_BYTES;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -305,6 +305,31 @@ impl<'a> GuardCtx<'a> {
     pub(super) fn read_checked(
         checked: CheckedPath,
     ) -> std::result::Result<GuardedFile, GuardReason> {
+        let (norm, buf) = Self::read_checked_bytes(checked)?;
+        let sha256 = footnote_core::hash(&buf);
+        let bytes = buf.len();
+        let text = String::from_utf8(buf).map_err(|_| GuardReason::InvalidUtf8)?;
+        Ok(GuardedFile {
+            rel_path: norm,
+            text,
+            bytes,
+            sha256,
+        })
+    }
+
+    /// [`Self::read`] for legacy sources: the same path, size and binary guards on one read, with
+    /// invalid UTF-8 replaced instead of refused.
+    pub(crate) fn read_lossy(&self, rel_path: &str) -> std::result::Result<String, GuardReason> {
+        let (_, buf) = Self::read_checked_bytes(self.check(rel_path)?)?;
+        Ok(String::from_utf8(buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    }
+
+    /// The one guarded disk read behind [`Self::read_checked`] and [`Self::read_lossy`]: no-follow open,
+    /// byte cap and NUL probe. Returns the normalized path and the raw bytes.
+    fn read_checked_bytes(
+        checked: CheckedPath,
+    ) -> std::result::Result<(String, Vec<u8>), GuardReason> {
         let CheckedPath {
             norm,
             path: current,
@@ -313,7 +338,7 @@ impl<'a> GuardCtx<'a> {
         #[cfg(test)]
         GUARDED_READS.with_borrow_mut(|reads| reads.push(norm.clone()));
         let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-        File::open(&current)
+        footnote_core::state::open_regular_read(&current)
             .map_err(|_| GuardReason::IoError)?
             .take(MAX_SOURCE_FILE_BYTES + 1)
             .read_to_end(&mut buf)
@@ -325,15 +350,7 @@ impl<'a> GuardCtx<'a> {
         if probe.contains(&0) {
             return Err(GuardReason::BinaryFile);
         }
-        let sha256 = footnote_core::hash(&buf);
-        let bytes = buf.len();
-        let text = String::from_utf8(buf).map_err(|_| GuardReason::InvalidUtf8)?;
-        Ok(GuardedFile {
-            rel_path: norm,
-            text,
-            bytes,
-            sha256,
-        })
+        Ok((norm, buf))
     }
 }
 

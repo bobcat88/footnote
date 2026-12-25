@@ -100,9 +100,15 @@ use quoting::{posix_path_entry, posix_path_line};
 #[cfg(windows)]
 use quoting::{windows_path_entry, windows_task_command};
 
+fn skip_daemon_env_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 fn register_daemon(db: &Path, dry_run: bool) -> Value {
     let endpoint = crate::daemon::endpoint_name(db);
     let task = format!("footnote-{}", endpoint.trim_start_matches("footnote-"));
+    let skip_daemon =
+        skip_daemon_env_enabled(std::env::var_os("FOOTNOTE_INSTALL_SKIP_DAEMON").as_deref());
     #[cfg(windows)]
     {
         let exe = match std::env::current_exe() {
@@ -115,6 +121,9 @@ fn register_daemon(db: &Path, dry_run: bool) -> Value {
         };
         if dry_run {
             return json!({"task": task, "status": "dry-run", "command": command});
+        }
+        if skip_daemon {
+            return json!({"task": task, "status": "skipped", "command": command});
         }
         let schtasks = match footnote_core::windows_system_executable("schtasks.exe") {
             Ok(exe) => exe,
@@ -162,6 +171,9 @@ fn register_daemon(db: &Path, dry_run: bool) -> Value {
     #[cfg(not(windows))]
     {
         let _ = dry_run; // nothing is registered here, so a dry run and a real run answer the same
+        if !dry_run && skip_daemon {
+            return json!({"task": task, "status": "skipped"});
+        }
         json!({
             "task": task,
             "status": "manual on this platform",
@@ -420,5 +432,67 @@ Write-Output 'ADDED'
             "targets": targets,
             "note": "open a new shell or source your profile so PATH takes effect",
         }))
+    }
+}
+
+#[cfg(test)]
+mod skip_daemon_tests {
+    use super::{register_daemon, skip_daemon_env_enabled};
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        prev: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn set(value: &str) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("FOOTNOTE_INSTALL_SKIP_DAEMON");
+            // SAFETY: serialized by `ENV_LOCK`; nothing else in `install::` reads this var during tests.
+            unsafe { std::env::set_var("FOOTNOTE_INSTALL_SKIP_DAEMON", value) };
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                // SAFETY: serialized by `self._lock`, restoring the prior environment state.
+                Some(v) => unsafe { std::env::set_var("FOOTNOTE_INSTALL_SKIP_DAEMON", v) },
+                // SAFETY: serialized by `self._lock`, restoring the prior environment state.
+                None => unsafe { std::env::remove_var("FOOTNOTE_INSTALL_SKIP_DAEMON") },
+            }
+        }
+    }
+
+    #[test]
+    fn register_daemon_honors_skip_daemon_env() {
+        assert!(skip_daemon_env_enabled(Some(OsStr::new("1"))));
+        assert!(skip_daemon_env_enabled(Some(OsStr::new("true"))));
+        assert!(skip_daemon_env_enabled(Some(OsStr::new("TRUE"))));
+        assert!(!skip_daemon_env_enabled(Some(OsStr::new("0"))));
+        assert!(!skip_daemon_env_enabled(Some(OsStr::new(""))));
+        assert!(!skip_daemon_env_enabled(None));
+
+        for val in ["1", "true", "TRUE"] {
+            let _guard = EnvGuard::set(val);
+            let db = if cfg!(windows) {
+                Path::new("C:/footnote-test/corpus.sqlite")
+            } else {
+                Path::new("/tmp/footnote-test/corpus.sqlite")
+            };
+            let out = register_daemon(db, false);
+            assert_eq!(out["status"], "skipped", "value={val}, out={out}");
+            if cfg!(windows) {
+                assert!(out["command"].is_string(), "value={val}, out={out}");
+            } else {
+                assert!(out.get("command").is_none(), "value={val}, out={out}");
+            }
+        }
     }
 }

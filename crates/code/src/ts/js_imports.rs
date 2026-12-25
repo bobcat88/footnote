@@ -13,6 +13,7 @@ pub(super) fn relative(from: &str, module: &str) -> Option<String> {
 pub(crate) const JS_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
 
 /// A relative JS/TS import resolved to a repo file.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JsImportTarget {
     /// The repo file the specifier names.
@@ -21,29 +22,22 @@ pub(crate) struct JsImportTarget {
     pub wrote_ext: bool,
 }
 
-/// Resolve the relative specifier `spec` of `importer` to the first repo file `is_file` accepts, trying the specifier as
-/// written, then (when it wrote an extension) the same stem with any JS/TS extension (`./a.js` names `a.ts`, as in Node16
-/// TypeScript), else `<spec>.<ext>` and `<spec>/index.<ext>`. Bare specifiers (packages, aliases) are not resolved.
-pub(crate) fn resolve_relative_js_import(
-    importer: &str,
-    spec: &str,
-    is_file: impl Fn(&str) -> bool,
-) -> Option<JsImportTarget> {
-    if !spec.starts_with('.') {
-        return None;
-    }
-    let base = normalize_repo_path(dir_of(importer), spec)?;
-    let stem = strip_js_ext(&base);
-    let wrote_ext = stem.len() != base.len();
-    let hit = |file: String| Some(JsImportTarget { file, wrote_ext });
-    if !base.is_empty() && is_file(&base) {
-        return hit(base);
+/// Resolve a repo-relative path (already normalized, without leading `.`) against `is_file`, trying exact match,
+/// `<stem>.<ext>`, and (when `!wrote_ext`) `<base>/index.<ext>`. Returns `(file, via_index)`.
+fn resolve_js_candidate_file(
+    base: &str,
+    wrote_ext: bool,
+    is_file: &impl Fn(&str) -> bool,
+) -> Option<(String, bool)> {
+    let stem = strip_js_ext(base);
+    if !base.is_empty() && is_file(base) {
+        return Some((base.to_string(), false));
     }
     for ext in JS_EXTENSIONS {
         if !stem.is_empty() {
             let direct = format!("{stem}.{ext}");
             if is_file(&direct) {
-                return hit(direct);
+                return Some((direct, false));
             }
         }
         if !wrote_ext {
@@ -53,11 +47,62 @@ pub(crate) fn resolve_relative_js_import(
                 format!("{base}/index.{ext}")
             };
             if is_file(&index) {
-                return hit(index);
+                return Some((index, true));
             }
         }
     }
     None
+}
+
+/// Resolve the relative specifier `spec` of `importer` to the first repo file `is_file` accepts, trying the specifier as
+/// written, then (when it wrote an extension) the same stem with any JS/TS extension (`./a.js` names `a.ts`, as in Node16
+/// TypeScript), else `<spec>.<ext>` and `<spec>/index.<ext>`. Bare specifiers (packages, aliases) are not resolved.
+#[cfg(test)]
+pub(crate) fn resolve_relative_js_import(
+    importer: &str,
+    spec: &str,
+    is_file: impl Fn(&str) -> bool,
+) -> Option<JsImportTarget> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let base = normalize_repo_path(dir_of(importer), spec)?;
+    let wrote_ext = strip_js_ext(&base).len() != base.len();
+    let (file, _) = resolve_js_candidate_file(&base, wrote_ext, &is_file)?;
+    Some(JsImportTarget { file, wrote_ext })
+}
+
+/// How a JS/TS import specifier resolved to a workspace file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JsImportKind {
+    Relative,
+    /// Matched `cfg.paths[rule_idx]` target `target_idx` in the nearest `tsconfig.json`/`jsconfig.json`.
+    PathsRule {
+        rule_idx: usize,
+        target_idx: usize,
+    },
+    /// Matched `compilerOptions.baseUrl`.
+    BaseUrl,
+}
+
+/// A resolved JS/TS import specifier (relative or `tsconfig`/`jsconfig` alias).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JsResolvedImport {
+    pub file: String,
+    pub wrote_ext: bool,
+    pub via_index: bool,
+    pub kind: JsImportKind,
+}
+
+/// Outcome of resolving a JS/TS import specifier with `tsconfig`/`jsconfig` alias support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JsAliasResolution {
+    /// Not a local import matching this config (e.g. external npm package).
+    None,
+    /// Unambiguously resolved to a single workspace file.
+    Resolved(JsResolvedImport),
+    /// May reference the target file, but cannot be unambiguously resolved.
+    Ambiguous(String),
 }
 pub(super) const MAX_TSCONFIG_BYTES: usize = 256 * 1024;
 pub(super) const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 8;
@@ -197,14 +242,24 @@ pub(super) struct PathRule {
 pub(super) struct TsConfig {
     base_url: Option<String>,
     paths: Vec<PathRule>,
+    /// True when the config file, any `extends` parent, or any `paths` entry could not be fully parsed.
+    incomplete: bool,
 }
 
 #[derive(Default)]
-pub(super) struct TsConfigMap {
+pub(crate) struct TsConfigMap {
     by_dir: FxHashMap<String, TsConfig>,
 }
 
 pub(super) fn load_tsconfigs(root: &Path, all: &[String]) -> TsConfigMap {
+    let guard = crate::read::GuardCtx::new(root);
+    load_tsconfigs_with_guard(&guard, all)
+}
+
+pub(crate) fn load_tsconfigs_with_guard(
+    guard: &crate::read::GuardCtx<'_>,
+    all: &[String],
+) -> TsConfigMap {
     let mut files_by_dir: FxHashMap<String, &str> = FxHashMap::default();
     for rel in all {
         let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -216,12 +271,15 @@ pub(super) fn load_tsconfigs(root: &Path, all: &[String]) -> TsConfigMap {
                 .or_insert(rel.as_str());
         }
     }
-    let guard = crate::read::GuardCtx::new(root);
     let mut by_dir = FxHashMap::default();
     for (dir, rel) in files_by_dir {
         let mut visited = FxHashSet::default();
         // A config with no `baseUrl` or `paths` still ends the search: files under it do not use a parent's aliases.
-        let cfg = parse_tsconfig_file(&guard, rel, 0, &mut visited).unwrap_or_default();
+        let cfg = parse_tsconfig_file(guard, rel, 0, &mut visited).unwrap_or(TsConfig {
+            base_url: None,
+            paths: Vec::new(),
+            incomplete: true,
+        });
         by_dir.insert(dir, cfg);
     }
     TsConfigMap { by_dir }
@@ -264,7 +322,10 @@ pub(super) fn parse_tsconfig_file(
         let parents: Vec<&str> = match ext {
             serde_json::Value::String(s) => vec![s.as_str()],
             serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
-            _ => Vec::new(),
+            _ => {
+                cfg.incomplete = true;
+                Vec::new()
+            }
         };
         for p in parents {
             if let Some(parent_rel) = resolve_extends_path(guard, cfg_dir, p)
@@ -277,23 +338,33 @@ pub(super) fn parse_tsconfig_file(
                 if !parent_cfg.paths.is_empty() {
                     cfg.paths = parent_cfg.paths;
                 }
+                if parent_cfg.incomplete {
+                    cfg.incomplete = true;
+                }
+            } else {
+                cfg.incomplete = true;
             }
         }
     }
 
     if let Some(opts) = obj.get("compilerOptions").and_then(|v| v.as_object()) {
         let mut local_base = None;
-        if let Some(b) = opts.get("baseUrl").and_then(|v| v.as_str())
-            && let Some(norm) = normalize_repo_path(cfg_dir, b)
-        {
-            local_base = Some(norm.clone());
-            cfg.base_url = Some(norm);
+        if let Some(b) = opts.get("baseUrl").and_then(|v| v.as_str()) {
+            if let Some(norm) = normalize_repo_path(cfg_dir, b) {
+                local_base = Some(norm.clone());
+                cfg.base_url = Some(norm);
+            } else {
+                cfg.incomplete = true;
+            }
         }
         if let Some(paths_obj) = opts.get("paths").and_then(|v| v.as_object()) {
-            let paths_base = local_base.unwrap_or_else(|| cfg_dir.to_string());
+            let paths_base = local_base
+                .or_else(|| cfg.base_url.clone())
+                .unwrap_or_else(|| cfg_dir.to_string());
             let mut rules = Vec::new();
             for (pattern, targets_val) in paths_obj {
                 let Some(arr) = targets_val.as_array() else {
+                    cfg.incomplete = true;
                     continue;
                 };
                 let targets: Vec<String> = arr
@@ -309,6 +380,7 @@ pub(super) fn parse_tsconfig_file(
                 if let Some((pre, suf)) = pat.split_once('*') {
                     // Only single-wildcard TS patterns are valid in tsconfig.json.
                     if suf.contains('*') {
+                        cfg.incomplete = true;
                         continue;
                     }
                     rules.push(PathRule {
@@ -355,6 +427,337 @@ pub(super) fn match_js_stem(cand: String, js_stems: &FxHashSet<String>) -> Optio
     js_stems.contains(&idx).then_some(idx)
 }
 
+fn tsconfig_for_file<'a>(configs: &'a TsConfigMap, from_file: &str) -> Option<&'a TsConfig> {
+    if configs.by_dir.is_empty() {
+        return None;
+    }
+    let mut cur: Option<&str> = Some(dir_of(from_file));
+    loop {
+        let d = cur?;
+        if let Some(c) = configs.by_dir.get(d) {
+            return Some(c);
+        }
+        cur = if d.is_empty() { None } else { Some(dir_of(d)) };
+    }
+}
+
+fn match_path_rule<'a>(rule: &PathRule, module: &'a str) -> Option<&'a str> {
+    if !rule.wildcard {
+        (module == rule.prefix || strip_js_ext(module) == rule.prefix).then_some("")
+    } else if module.len() >= rule.prefix.len() + rule.suffix.len()
+        && module.starts_with(&rule.prefix)
+        && module.ends_with(&rule.suffix)
+    {
+        Some(&module[rule.prefix.len()..module.len() - rule.suffix.len()])
+    } else {
+        None
+    }
+}
+
+fn expand_path_target(rule: &PathRule, target: &str, matched: &str) -> Option<String> {
+    if !rule.wildcard {
+        return Some(target.to_string());
+    }
+    if let Some((t_pre, t_suf)) = target.split_once('*') {
+        if t_suf.contains('*') {
+            return None;
+        }
+        Some(format!("{t_pre}{matched}{t_suf}"))
+    } else {
+        Some(target.to_string())
+    }
+}
+
+/// True when the tail segment of `spec` matches `target_file`'s stem (or parent dir for `index.*`).
+pub(crate) fn spec_could_name_js_file(spec: &str, target_file: &str) -> bool {
+    let spec_clean = spec.trim().replace('\\', "/");
+    let spec_clean = spec_clean.trim_end_matches('/');
+    let spec_tail = spec_clean.rsplit('/').next().unwrap_or("");
+    let spec_stem = strip_js_ext(spec_tail);
+    if spec_stem.is_empty() {
+        return false;
+    }
+    let target_stem_path = strip_js_ext(target_file);
+    let target_tail = target_stem_path.rsplit('/').next().unwrap_or("");
+    if spec_stem == target_tail {
+        return true;
+    }
+    if target_tail == "index"
+        && let Some(parent_dir) = target_stem_path.rsplit_once('/').map(|(d, _)| d)
+        && let Some(parent_name) = parent_dir.rsplit('/').next()
+    {
+        return spec_stem == parent_name;
+    }
+    false
+}
+
+fn looks_like_unconfigured_alias(spec: &str) -> bool {
+    spec.starts_with("@/") || spec.starts_with("~/")
+}
+
+/// Resolve a relative or `tsconfig`/`jsconfig` alias/baseUrl JS/TS specifier against `is_file`.
+/// When `target_hint` is set, fails closed (`JsAliasResolution::Ambiguous`) if an alias or incomplete
+/// config could plausibly name `target_hint` without resolving unambiguously.
+pub(crate) fn resolve_js_import(
+    configs: &TsConfigMap,
+    importer: &str,
+    spec: &str,
+    target_hint: Option<&str>,
+    is_file: impl Fn(&str) -> bool,
+) -> JsAliasResolution {
+    let spec_norm = spec.trim().replace('\\', "/");
+    if spec_norm.is_empty() {
+        return JsAliasResolution::None;
+    }
+    if spec_norm.starts_with('.') {
+        let Some(base) = normalize_repo_path(dir_of(importer), &spec_norm) else {
+            return JsAliasResolution::None;
+        };
+        let wrote_ext = strip_js_ext(&base).len() != base.len();
+        let Some((file, via_index)) = resolve_js_candidate_file(&base, wrote_ext, &is_file) else {
+            return JsAliasResolution::None;
+        };
+        return JsAliasResolution::Resolved(JsResolvedImport {
+            file,
+            wrote_ext,
+            via_index,
+            kind: JsImportKind::Relative,
+        });
+    }
+
+    let Some(cfg) = tsconfig_for_file(configs, importer) else {
+        if looks_like_unconfigured_alias(&spec_norm)
+            && target_hint.is_some_and(|t| spec_could_name_js_file(&spec_norm, t))
+        {
+            return JsAliasResolution::Ambiguous(format!(
+                "path alias `{spec}` may reference `{}` but no tsconfig.json or jsconfig.json covers `{importer}`",
+                target_hint.unwrap_or("")
+            ));
+        }
+        return JsAliasResolution::None;
+    };
+
+    let spec_wrote_ext = strip_js_ext(&spec_norm).len() != spec_norm.len();
+    let mut matched_any_rule = false;
+    for (rule_idx, rule) in cfg.paths.iter().enumerate() {
+        let Some(matched) = match_path_rule(rule, &spec_norm) else {
+            continue;
+        };
+        matched_any_rule = true;
+        let mut hits: Vec<JsResolvedImport> = Vec::new();
+        let mut had_invalid_target = false;
+        for (target_idx, target) in rule.targets.iter().enumerate() {
+            let Some(expanded) = expand_path_target(rule, target, matched) else {
+                had_invalid_target = true;
+                continue;
+            };
+            let Some(norm) = normalize_repo_path(&rule.paths_base, &expanded) else {
+                continue;
+            };
+            let cand_wrote_ext = spec_wrote_ext || strip_js_ext(&norm).len() != norm.len();
+            if let Some((file, via_index)) =
+                resolve_js_candidate_file(&norm, cand_wrote_ext, &is_file)
+                && !hits.iter().any(|h| h.file == file)
+            {
+                hits.push(JsResolvedImport {
+                    file,
+                    wrote_ext: spec_wrote_ext,
+                    via_index,
+                    kind: JsImportKind::PathsRule {
+                        rule_idx,
+                        target_idx,
+                    },
+                });
+            }
+        }
+        if hits.len() > 1 {
+            if target_hint.is_none_or(|t| hits.iter().any(|h| h.file == t)) {
+                let paths: Vec<&str> = hits.iter().map(|h| h.file.as_str()).collect();
+                return JsAliasResolution::Ambiguous(format!(
+                    "path alias `{spec}` in `{importer}` matches multiple targets ({})",
+                    paths.join(", ")
+                ));
+            }
+            return JsAliasResolution::None;
+        }
+        if let Some(hit) = hits.into_iter().next() {
+            if had_invalid_target && target_hint.is_none_or(|t| hit.file == t) {
+                return JsAliasResolution::Ambiguous(format!(
+                    "path alias `{spec}` in `{importer}` matched a rule with unsupported wildcard targets"
+                ));
+            }
+            return JsAliasResolution::Resolved(hit);
+        }
+        if had_invalid_target && target_hint.is_some_and(|t| spec_could_name_js_file(&spec_norm, t))
+        {
+            return JsAliasResolution::Ambiguous(format!(
+                "path alias `{spec}` in `{importer}` has unsupported wildcard targets and may reference `{}`",
+                target_hint.unwrap_or("")
+            ));
+        }
+    }
+
+    if let Some(base) = &cfg.base_url
+        && let Some(norm) = normalize_repo_path(base, &spec_norm)
+        && let Some((file, via_index)) = resolve_js_candidate_file(&norm, spec_wrote_ext, &is_file)
+    {
+        return JsAliasResolution::Resolved(JsResolvedImport {
+            file,
+            wrote_ext: spec_wrote_ext,
+            via_index,
+            kind: JsImportKind::BaseUrl,
+        });
+    }
+
+    if let Some(t) = target_hint
+        && spec_could_name_js_file(&spec_norm, t)
+    {
+        if cfg.incomplete {
+            return JsAliasResolution::Ambiguous(format!(
+                "import `{spec}` in `{importer}` may reference `{t}`, but the governing tsconfig/jsconfig is incomplete or has an unresolved `extends`"
+            ));
+        }
+        if !matched_any_rule && looks_like_unconfigured_alias(&spec_norm) {
+            return JsAliasResolution::Ambiguous(format!(
+                "path alias `{spec}` in `{importer}` may reference `{t}` but matches no rule in tsconfig/jsconfig"
+            ));
+        }
+    }
+    JsAliasResolution::None
+}
+
+/// Rewrite a non-relative `tsconfig`/`jsconfig` alias or `baseUrl` import specifier from `from_norm` to `to_norm`,
+/// verifying that the rewritten specifier round-trips unambiguously to `to_norm` in the post-move workspace.
+pub(crate) fn rewrite_js_alias_specifier(
+    configs: &TsConfigMap,
+    importer: &str,
+    spec: &str,
+    hit: &JsResolvedImport,
+    from_norm: &str,
+    to_norm: &str,
+    post_move_is_file: impl Fn(&str) -> bool,
+) -> std::result::Result<String, String> {
+    let new_target_path = if hit.wrote_ext {
+        let written = &spec[strip_js_ext(spec).len()..];
+        if written == &from_norm[strip_js_ext(from_norm).len()..] {
+            to_norm.to_string()
+        } else {
+            format!("{}{written}", strip_js_ext(to_norm))
+        }
+    } else {
+        let stem = strip_js_ext(to_norm);
+        if hit.via_index {
+            if stem == "index" {
+                String::new()
+            } else if let Some(dir) = stem.strip_suffix("/index") {
+                dir.to_string()
+            } else {
+                stem.to_string()
+            }
+        } else {
+            stem.to_string()
+        }
+    };
+
+    let cfg = tsconfig_for_file(configs, importer).ok_or_else(|| {
+        format!("no tsconfig.json or jsconfig.json covers `{importer}` for alias `{spec}`")
+    })?;
+
+    let candidate = match hit.kind {
+        JsImportKind::PathsRule {
+            rule_idx,
+            target_idx,
+        } => {
+            let rule = cfg
+                .paths
+                .get(rule_idx)
+                .ok_or_else(|| format!("missing path rule for alias `{spec}`"))?;
+            if !rule.wildcard {
+                return Err(format!(
+                    "exact path alias `{spec}` in tsconfig/jsconfig cannot be rewritten when moving `{from_norm}` to `{to_norm}`"
+                ));
+            }
+            let target = rule
+                .targets
+                .get(target_idx)
+                .ok_or_else(|| format!("missing path target for alias `{spec}`"))?;
+            let (t_pre, t_suf) = target.split_once('*').ok_or_else(|| {
+                format!("path alias `{spec}` target `{target}` has no wildcard and cannot be rewritten for `{to_norm}`")
+            })?;
+            if t_suf.contains('*') {
+                return Err(format!(
+                    "path alias `{spec}` target `{target}` has multiple wildcards"
+                ));
+            }
+            let norm_pre = normalize_repo_path(&rule.paths_base, t_pre).ok_or_else(|| {
+                format!("path alias `{spec}` target prefix `{t_pre}` escapes repository root")
+            })?;
+            let full_pre = if (t_pre.is_empty() || t_pre.ends_with('/')) && !norm_pre.is_empty() {
+                format!("{norm_pre}/")
+            } else {
+                norm_pre
+            };
+            let rest = new_target_path.strip_prefix(&full_pre).ok_or_else(|| {
+                format!(
+                    "moved target `{to_norm}` falls outside path alias `{spec}` prefix `{full_pre}`"
+                )
+            })?;
+            let captured = rest.strip_suffix(t_suf).ok_or_else(|| {
+                format!(
+                    "moved target `{to_norm}` does not match path alias `{spec}` suffix `{t_suf}`"
+                )
+            })?;
+            format!("{}{}{}", rule.prefix, captured, rule.suffix)
+        }
+        JsImportKind::BaseUrl => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .ok_or_else(|| format!("missing baseUrl for import `{spec}` in `{importer}`"))?;
+            if base.is_empty() {
+                new_target_path
+            } else {
+                let prefix = format!("{base}/");
+                new_target_path
+                    .strip_prefix(&prefix)
+                    .ok_or_else(|| {
+                        format!(
+                            "moved target `{to_norm}` falls outside baseUrl `{base}` for import `{spec}`"
+                        )
+                    })?
+                    .to_string()
+            }
+        }
+        JsImportKind::Relative => {
+            return Err(format!("relative import `{spec}` is not a path alias"));
+        }
+    };
+
+    if candidate.is_empty() || candidate.starts_with('.') {
+        return Err(format!(
+            "rewritten alias `{candidate}` for `{spec}` -> `{to_norm}` is not a valid path alias"
+        ));
+    }
+
+    match resolve_js_import(
+        configs,
+        importer,
+        &candidate,
+        Some(to_norm),
+        post_move_is_file,
+    ) {
+        JsAliasResolution::Resolved(rt) if rt.file == to_norm => Ok(candidate),
+        JsAliasResolution::Resolved(rt) => Err(format!(
+            "rewritten alias `{candidate}` resolves to `{}` instead of `{to_norm}`",
+            rt.file
+        )),
+        JsAliasResolution::Ambiguous(msg) => Err(msg),
+        JsAliasResolution::None => Err(format!(
+            "rewritten alias `{candidate}` does not resolve back to `{to_norm}`"
+        )),
+    }
+}
+
 pub(super) fn resolve_js_alias(
     configs: &TsConfigMap,
     from_file: &str,
@@ -365,40 +768,15 @@ pub(super) fn resolve_js_alias(
         return None;
     }
     let module = module.trim().replace('\\', "/");
-    let start_dir = dir_of(from_file);
-    let mut cur: Option<&str> = Some(start_dir);
-    let cfg = loop {
-        let d = cur?;
-        if let Some(c) = configs.by_dir.get(d) {
-            break c;
-        }
-        cur = if d.is_empty() { None } else { Some(dir_of(d)) };
-    };
+    let cfg = tsconfig_for_file(configs, from_file)?;
 
     for rule in &cfg.paths {
-        let matched = if !rule.wildcard {
-            if module == rule.prefix || strip_js_ext(&module) == rule.prefix {
-                ""
-            } else {
-                continue;
-            }
-        } else if module.len() >= rule.prefix.len() + rule.suffix.len()
-            && module.starts_with(&rule.prefix)
-            && module.ends_with(&rule.suffix)
-        {
-            &module[rule.prefix.len()..module.len() - rule.suffix.len()]
-        } else {
+        let Some(matched) = match_path_rule(rule, &module) else {
             continue;
         };
         for target in &rule.targets {
-            let expanded = if rule.wildcard {
-                if let Some((t_pre, t_suf)) = target.split_once('*') {
-                    format!("{t_pre}{matched}{t_suf}")
-                } else {
-                    target.clone()
-                }
-            } else {
-                target.clone()
+            let Some(expanded) = expand_path_target(rule, target, matched) else {
+                continue;
             };
             if let Some(norm) = normalize_repo_path(&rule.paths_base, &expanded)
                 && let Some(hit) = match_js_stem(norm, js_stems)

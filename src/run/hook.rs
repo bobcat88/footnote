@@ -1,5 +1,9 @@
 use super::*;
 
+/// The `--max-bytes` of an Antigravity rewrite. It moves a tool output of about 10 KB, JSON-escaped, to a file the agent
+/// then has to read back: 8,800 bytes (9,200 escaped) leaves room for what it adds around the output (#1003).
+pub(super) const AGY_MAX_OUTPUT_BYTES: usize = 8_800;
+
 /// Whether Lean's `PreToolUse` hook is enabled in `usage` product settings (default: `true`). Fails closed on policy or
 /// user-settings errors.
 #[cfg(any(feature = "memory", test))]
@@ -200,7 +204,15 @@ pub(super) fn hook_decision_in(
         _ => "footnote".to_string(),
     };
     let program = logged_program(&cmd_str[points[0].0..]);
-    let rewritten = render_rewrite(cmd_str, &bin_cmd, points);
+    let rewritten = if agent == "antigravity" {
+        // `render_rewrite` writes `<bin> run `: a NUL stands for the binary, so the cap lands right after each `run`.
+        render_rewrite(cmd_str, "\0", points).replace(
+            "\0 run ",
+            &format!("{bin_cmd} run --max-bytes {AGY_MAX_OUTPUT_BYTES} "),
+        )
+    } else {
+        render_rewrite(cmd_str, &bin_cmd, points)
+    };
     if quoted_len(&rewritten) > REWRITE_MAX_LEN {
         return (Pass("too-long"), logged_program(cmd_str));
     }

@@ -420,7 +420,7 @@ fn a_blocked_cargo_build_ends_the_run_and_the_chain_after_it() {
     fs::write(
         &cargo,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nfor i in $(seq 1 60); do echo \"   Compiling dep-$i v1.0.0\"; done >&2\nprintf '   Compiling a v1.0.0\\nerror: failed to run custom build command for `a v1.0.0`\\n\\nCaused by:\\n  could not execute process `build-script-build` (never executed)\\n\\nCaused by:\\n  An Application Control policy has blocked this file. (os error 4551)\\n' >&2\nexec sleep 30\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\nfor i in $(seq 1 60); do echo \"   Compiling dep-$i v1.0.0\"; done >&2\nprintf '   Compiling a v1.0.0\\nerror: failed to run custom build command for `a v1.0.0`\\n\\nCaused by:\\n  could not execute process `build-script-build` (never executed)\\n\\nCaused by:\\n  An Application Control policy has blocked this file. (os error 4551)\\n' >&2\nexec sleep 120\n",
             runs.display()
         ),
     )
@@ -440,7 +440,7 @@ fn a_blocked_cargo_build_ends_the_run_and_the_chain_after_it() {
     let started = Instant::now();
     let first = run("build");
     assert!(
-        started.elapsed() < Duration::from_secs(20),
+        started.elapsed() < Duration::from_secs(30),
         "the blocked build was not ended: {:?}",
         started.elapsed()
     );

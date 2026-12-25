@@ -1535,6 +1535,17 @@ fn compute_prune_floor(
     }
 }
 
+/// `(chunk id, tag)` for the tags in `?1` carried by the chunks `ph` lists: a `chunks` primary key seek per ID, then a
+/// `memory_tags` seek, so rows of other memories are never read (#1016).
+fn borderline_boost_tags_sql(ph: &str) -> String {
+    format!(
+        "SELECT c.id, t.tag
+         FROM chunks c
+         CROSS JOIN memory_tags t ON t.source_id=c.source_id
+         WHERE c.id IN ({ph}) AND t.tag IN (SELECT value FROM json_each(?1))"
+    )
+}
+
 /// Exact branch-and-bound pruning of 1-hop associative neighbor IDs before full metadata+tags hydration (#970).
 #[allow(clippy::too_many_arguments)]
 fn prune_neighbor_ids(
@@ -1580,8 +1591,7 @@ fn prune_neighbor_ids(
         return Ok(survivors);
     }
 
-    // Narrow borderline survivors using covering index lookups on `memory_tags_by_tag` and `memory_scope_norm`.
-    let borderline_set: FxHashSet<i64> = borderline.iter().map(|&(id, _)| id).collect();
+    // Narrow borderline survivors with tag seeks for their chunks only, then `memory_scope_norm` for `fix`.
     let mut boosts: FxHashMap<i64, (bool, usize)> = FxHashMap::default();
     if tagged && (max_locked > 0.0 || !matching_tags.is_empty()) {
         let mut boost_tags: Vec<String> = Vec::with_capacity(matching_tags.len() + 1);
@@ -1589,27 +1599,22 @@ fn prune_neighbor_ids(
             boost_tags.push("locked".to_string());
         }
         boost_tags.extend(matching_tags);
+        let boost_tags = crate::metadata::encode_json_keys(&boost_tags)?;
+        // Each ID once, so no tag row is counted twice.
+        let mut borderline_ids: Vec<i64> = borderline.iter().map(|&(id, _)| id).collect();
+        borderline_ids.sort_unstable();
+        borderline_ids.dedup();
         hydrate_chunked(
             c,
-            &[],
-            &boost_tags,
-            |ph| {
-                format!(
-                    "SELECT c.id, t.tag
-                     FROM memory_tags t
-                     CROSS JOIN chunks c ON c.source_id=t.source_id
-                     WHERE t.tag IN ({ph})"
-                )
-            },
+            &[&boost_tags],
+            &borderline_ids,
+            borderline_boost_tags_sql,
             |r| {
-                let id: i64 = r.get(0)?;
-                if borderline_set.contains(&id) {
-                    let entry = boosts.entry(id).or_insert((false, 0));
-                    if r.get_ref(1)?.as_str()? == "locked" {
-                        entry.0 = true;
-                    } else {
-                        entry.1 += 1;
-                    }
+                let entry = boosts.entry(r.get(0)?).or_insert((false, 0));
+                if r.get_ref(1)?.as_str()? == "locked" {
+                    entry.0 = true;
+                } else {
+                    entry.1 += 1;
                 }
                 Ok(())
             },
@@ -3033,6 +3038,85 @@ mod tests {
         assert!(
             !filtered.contains_key("big-s"),
             "oversized session (df > 8) should be skipped early"
+        );
+    }
+
+    #[test]
+    fn neighbor_pruning_reads_tags_of_borderline_chunks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let memory = |scope: &str, text: &str, tags: &[&str]| json!({"kind": "fact", "scope": scope, "text": text, "observed_at": "2026-12-01", "tags": tags});
+        let own = json!([
+            memory("alpha", "plain neighbor", &["common"]),
+            memory("alpha", "locked neighbor", &["common", "locked"]),
+            memory("alpha", "tagged neighbor", &["common", "wal"]),
+        ]);
+        crate::write::remember(&mut c, &own, &[], "cli").unwrap();
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids.len(), 3);
+        let assoc: FxHashMap<i64, f64> = ids.iter().map(|&id| (id, 0.001)).collect();
+        let q_set = query_tokens_from_lower("wal checkpoint");
+        // Just above the shared association: only a `locked` or query-tag boost clears it.
+        let prune = |c: &Connection| {
+            prune_neighbor_ids(
+                c,
+                "alpha",
+                &ids,
+                &assoc,
+                &q_set,
+                false,
+                &ActivationConfig::DEFAULT,
+                PruneFloor::Strict(0.002),
+                0,
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(prune(&c), ids[1..]);
+
+        let unrelated = json!([
+            memory("beta", "other project locked", &["locked"]),
+            memory("beta", "other project matching", &["wal", "locked"]),
+            memory("personal", "private locked", &["locked"]),
+            memory("personal", "private matching", &["wal"]),
+        ]);
+        crate::write::remember(&mut c, &unrelated, &[], "cli").unwrap();
+        assert_eq!(prune(&c), ids[1..]);
+
+        let tags = r#"["locked","wal"]"#;
+        let keys = crate::metadata::encode_json_keys(&ids).unwrap();
+        let mut read = Vec::new();
+        hydrate_chunked(&c, &[&tags], &ids, borderline_boost_tags_sql, |r| {
+            read.push(r.get::<_, i64>(0)?);
+            Ok(())
+        })
+        .unwrap();
+        read.sort_unstable();
+        assert_eq!(read, ids[1..], "the query must return borderline rows only");
+
+        let sql = borderline_boost_tags_sql("SELECT value FROM json_each(?2)");
+        let plan = explain(&c, &sql, &[&tags, &keys]);
+        assert!(
+            plan.first()
+                .is_some_and(|d| d.contains("SEARCH c USING INTEGER PRIMARY KEY")),
+            "tag lookup should drive from the chunks primary key, got: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|d| d.starts_with("SEARCH t USING") && d.contains("source_id=?")),
+            "tag lookup should seek memory_tags by source, got: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.starts_with("SCAN t") || d.starts_with("SCAN c")),
+            "tag lookup should scan neither memory_tags nor chunks, got: {plan:?}"
         );
     }
 

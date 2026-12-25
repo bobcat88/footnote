@@ -283,3 +283,17 @@ fn code_boundaries_parses_default_root_and_migrated() {
         _ => panic!("expected Action::CodeBoundaries"),
     }
 }
+
+#[test]
+fn run_max_bytes_parses_with_a_floor() {
+    let cli = parse(&["run", "--max-bytes", "8800", "--", "ls"]).expect("run --max-bytes");
+    assert!(matches!(
+        cli.command,
+        Action::Run {
+            max_bytes: Some(8800),
+            ..
+        }
+    ));
+    assert!(parse(&["run", "--max-bytes", "511", "--", "ls"]).is_err());
+    assert!(parse(&["run", "--max-bytes", "lots", "--", "ls"]).is_err());
+}

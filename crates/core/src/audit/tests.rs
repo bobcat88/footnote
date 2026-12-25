@@ -1575,3 +1575,27 @@ fn append_prepared_chains_the_same_hashes_as_append() {
     assert_eq!(second.result_sha256, first.result_sha256);
     assert_eq!(verify(&path, None).unwrap().0, 2);
 }
+
+#[test]
+fn load_key_and_verify_reject_non_regular_files() {
+    let (_t, root) = clean_tempdir();
+    let dir = root.join("not_a_file");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(load_key(&dir).is_err(), "load_key must reject a directory");
+    assert!(
+        verify(&dir, None).is_err(),
+        "verify must reject a directory"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let fifo = root.join("pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        assert!(load_key(&fifo).is_err(), "load_key must reject a FIFO");
+        assert!(verify(&fifo, None).is_err(), "verify must reject a FIFO");
+    }
+}

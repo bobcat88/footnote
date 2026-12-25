@@ -18,9 +18,10 @@ use super::graph::{
 };
 use super::{
     BTreeSet, CodeLang, DefEntry, FileAction, FilePlan, GraphData, HashMap, HashSet, LiveFile,
-    REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result, Tree,
-    blocked_plan, discover_rust_crates, node_text, normalize_rel_path, parse_symbol_query,
-    rust_module_path, sort_dedup_conflicts, validate_identifier, validate_non_overlapping_edits,
+    PyWorkspaceCtx, REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result,
+    Tree, TsConfigMap, blocked_plan, discover_rust_crates, load_tsconfigs_with_guard, node_text,
+    normalize_rel_path, parse_symbol_query, rust_module_path, sort_dedup_conflicts,
+    validate_identifier, validate_non_overlapping_edits,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -355,6 +356,20 @@ fn collect_rename_file_plans(
     let def = &resolved.def;
     let crates = discover_rust_crates(root, &graph.files);
     let def_mod = rust_module_path(&crates, &def.path);
+    let tsconfigs = if matches!(
+        resolved.def_lang,
+        CodeLang::Ts | CodeLang::Tsx | CodeLang::Js
+    ) {
+        load_tsconfigs_with_guard(guard, &graph.files)
+    } else {
+        TsConfigMap::default()
+    };
+    let js_files: HashSet<&str> = graph.files.iter().map(String::as_str).collect();
+    let py_ctx = if resolved.def_lang == CodeLang::Python {
+        PyWorkspaceCtx::with_extra(&graph.files, &def.path)
+    } else {
+        PyWorkspaceCtx::default()
+    };
 
     // Collect DB reference lines per file for this symbol_id.
     let mut ref_lines_by_file: HashMap<String, BTreeSet<usize>> = HashMap::new();
@@ -424,6 +439,9 @@ fn collect_rename_file_plans(
                 def_info: &resolved.def_info,
                 def_mod: def_mod.as_ref(),
                 crates: &crates,
+                tsconfigs: &tsconfigs,
+                js_files: &js_files,
+                py_ctx: &py_ctx,
                 new_name: trimmed_to,
                 db_lines,
                 overload_lines: &resolved.overload_lines,

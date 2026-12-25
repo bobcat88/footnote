@@ -315,20 +315,27 @@ pub(super) fn claude_reply_value(line: &[u8]) -> Option<ClaudeReply> {
 
 /// Claude Code: assistant lines carry `message.usage`; one request is written once per content block, so dedupe on ids.
 pub(crate) fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
-    if has(line, b"\"rate_limit_info\"") {
+    if has(line, b"\"rate_limit_info\"")
+        && let Ok(v) = serde_json::from_slice::<Value>(line)
+        && let Some(r) = v
+            .get("apiErrorParams")
+            .and_then(|p| p.get("rate_limit_info"))
+            .and_then(Value::as_object)
+        && let Some(rate_limit_type) = r.get("rateLimitType").and_then(Value::as_str)
+        && let Some(resets_at) = r.get("resetsAt").and_then(Value::as_i64)
+        && let Some(seen) = v.get("timestamp").and_then(Value::as_str).and_then(unix)
+    {
         // A refused request: Claude Code writes the limit that was hit and when it resets, never the share used before.
-        let v: Value = serde_json::from_slice(line).ok()?;
         record_claude_meta_value(&v, st);
-        let r = &v["apiErrorParams"]["rate_limit_info"];
-        let window = match r["rateLimitType"].as_str()? {
+        let window = match rate_limit_type {
             "five_hour" => "5h",
             "seven_day" => "weekly",
             other => other,
         };
         let l = Limit {
-            seen: unix(v["timestamp"].as_str()?)?,
+            seen,
             used_percent: 100.0,
-            resets_at: r["resetsAt"].as_i64()?,
+            resets_at,
         };
         st.limit("claude-code", window, l);
         return None;
@@ -1011,5 +1018,75 @@ mod w4b_parser_tests {
         .to_string();
         let (codex_date, _, _) = codex_line(codex.as_bytes(), &mut codex_st).unwrap();
         assert_eq!(codex_date, "2026-12-17");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_input_rate_limit_info_keeps_usage_and_real_event_records_limit() {
+        let mut st = FileState::default();
+        let assistant = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-20T12:00:00Z",
+            "requestId": "req-rl-1",
+            "message": {
+                "id": "msg-rl-1",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 1000, "output_tokens": 200},
+                "content": [{"type": "tool_use", "input": {"rate_limit_info": {}}}]
+            }
+        })
+        .to_string();
+        let (date, model, tokens) = claude_line(assistant.as_bytes(), &mut st).unwrap();
+        assert_eq!(date, "2026-12-20");
+        assert_eq!(model, "claude-sonnet-4-5");
+        assert_eq!(tokens.input, 1000);
+        assert_eq!(tokens.output, 200);
+        assert!(tokens.api_price_usd > 0.0);
+        assert!(st.limits.is_empty());
+
+        let event = serde_json::json!({
+            "type": "system",
+            "timestamp": "2026-12-20T12:05:00Z",
+            "apiErrorParams": {
+                "rate_limit_info": {
+                    "rateLimitType": "five_hour",
+                    "resetsAt": 1797775200
+                }
+            }
+        })
+        .to_string();
+        assert!(claude_line(event.as_bytes(), &mut st).is_none());
+        let limit = st.limits.get("claude-code|5h").unwrap();
+        assert_eq!(limit.used_percent, 100.0);
+        assert_eq!(limit.resets_at, 1797775200);
+        assert_eq!(limit.seen, unix("2026-12-20T12:05:00Z").unwrap());
+    }
+
+    #[test]
+    fn incomplete_api_error_rate_limit_info_falls_through_to_usage() {
+        let mut st = FileState::default();
+        let partial = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-20T12:00:00Z",
+            "message": {
+                "id": "msg-rl-2",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 50, "output_tokens": 10}
+            },
+            "apiErrorParams": {
+                "rate_limit_info": {
+                    "rateLimitType": "five_hour"
+                }
+            }
+        })
+        .to_string();
+        let (_, _, tokens) = claude_line(partial.as_bytes(), &mut st).unwrap();
+        assert_eq!(tokens.input, 50);
+        assert_eq!(tokens.output, 10);
+        assert!(st.limits.is_empty());
     }
 }

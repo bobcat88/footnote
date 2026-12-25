@@ -2,9 +2,14 @@
 
 use crate::rulefile::{SCHEMA, sanitize};
 use crate::toml::{self, Value};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_BYTES: u64 = 256 * 1024;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 #[derive(Debug, Default)]
 pub struct Settings {
@@ -14,14 +19,78 @@ pub struct Settings {
     pub packs: Vec<PathBuf>,
 }
 
+/// Read a regular file of at most `max` bytes without a separate path metadata check.
+pub(crate) fn read_bounded(path: &Path, max: u64, too_large: &str) -> Result<Vec<u8>, String> {
+    let fail = |what: String| format!("{}: {what}", sanitize(&path.display().to_string()));
+    let file = File::open(path).map_err(|e| fail(e.to_string()))?;
+    if !file.metadata().map_err(|e| fail(e.to_string()))?.is_file() {
+        return Err(fail("not a regular file".to_owned()));
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| fail(e.to_string()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        return Err(fail(too_large.to_owned()));
+    }
+    Ok(bytes)
+}
+
 /// Read a config or rule pack: a regular file of at most 256 KiB.
 pub fn read_small(path: &Path) -> Result<String, String> {
     let fail = |what: String| format!("{}: {what}", sanitize(&path.display().to_string()));
-    let meta = std::fs::metadata(path).map_err(|e| fail(e.to_string()))?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return Err(fail("not a file of at most 256 KiB".to_owned()));
+    let bytes = read_bounded(path, MAX_BYTES, "not a file of at most 256 KiB")?;
+    String::from_utf8(bytes).map_err(|e| fail(e.to_string()))
+}
+
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
-    std::fs::read_to_string(path).map_err(|e| fail(e.to_string()))
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Verify a repository pack path stays inside `folder`, traverses no symlinks or reparse points,
+/// and ends at a regular file.
+fn check_repo_pack(folder: &Path, pack: &Path) -> Result<PathBuf, String> {
+    let mut parts = Vec::new();
+    for component in pack.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part),
+            _ => return Err("a pack path must stay in the repository".to_owned()),
+        }
+    }
+    if parts.is_empty() {
+        return Err("a pack path must be a regular file".to_owned());
+    }
+    let mut cur = folder.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            format!(
+                "a pack path cannot be inspected: {}",
+                sanitize(&e.to_string())
+            )
+        })?;
+        if is_link_or_reparse(&meta) {
+            return Err("a pack path must not use symlinks or reparse points".to_owned());
+        }
+        let is_leaf = i + 1 == parts.len();
+        if is_leaf {
+            if !meta.is_file() {
+                return Err("a pack path must be a regular file".to_owned());
+            }
+        } else if !meta.is_dir() {
+            return Err("a pack path parent is not a directory".to_owned());
+        }
+    }
+    Ok(cur)
 }
 
 fn env_dir(name: &str) -> Option<PathBuf> {
@@ -76,20 +145,188 @@ impl Settings {
                 }
                 ("disable", Value::List(ids)) => self.disable.extend(ids.iter().cloned()),
                 ("packs", Value::List(packs)) => {
-                    let folder = path.parent().unwrap_or(Path::new("."));
+                    let folder = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
                     for pack in packs {
-                        let inside = Path::new(pack)
-                            .components()
-                            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-                        if from_repository && !inside {
-                            return Err(fail("a pack path must stay in the repository".to_owned()));
-                        }
-                        self.packs.push(folder.join(pack));
+                        let resolved = if from_repository {
+                            check_repo_pack(folder, Path::new(pack)).map_err(fail)?
+                        } else {
+                            folder.join(pack)
+                        };
+                        self.packs.push(resolved);
                     }
                 }
                 _ => return Err(fail(format!("unknown key or type `{}`", sanitize(key)))),
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::{MAX_BYTES, Settings, read_small};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "footnote-prose-lint-cfg-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SAMPLE_PACK: &str = r#"schema = 1
+name = "sample"
+[[rule]]
+id = "S1-sample"
+verb = "cut"
+message = "Avoid circle back."
+phrases = ["circle back"]
+positive = ["We circle back tomorrow."]
+negative = ["We review tomorrow."]
+"#;
+
+    #[test]
+    fn normal_repo_pack_loads() {
+        let dir = TempDir::new("normal");
+        let packs_dir = dir.0.join("packs");
+        fs::create_dir_all(&packs_dir).unwrap();
+        let pack_path = packs_dir.join("sample.toml");
+        fs::write(&pack_path, SAMPLE_PACK).unwrap();
+        let cfg = dir.0.join(".prose-lint.toml");
+        fs::write(&cfg, "schema = 1\npacks = [\"./packs/sample.toml\"]\n").unwrap();
+
+        let mut settings = Settings::default();
+        settings.apply(&cfg, true).unwrap();
+        assert_eq!(settings.packs, vec![pack_path]);
+        let loaded = crate::load_pack(&settings.packs[0]).unwrap();
+        assert_eq!(loaded.name, "sample");
+        assert_eq!(loaded.rules.len(), 1);
+    }
+
+    #[test]
+    fn repo_pack_rejects_traversal_and_directory_leaf() {
+        let dir = TempDir::new("bad-path");
+        let sub = dir.0.join("packs");
+        fs::create_dir_all(&sub).unwrap();
+
+        let cfg = dir.0.join(".prose-lint.toml");
+        for bad in ["../escape.toml", "packs", "."] {
+            fs::write(&cfg, format!("schema = 1\npacks = [\"{bad}\"]\n")).unwrap();
+            let mut settings = Settings::default();
+            assert!(
+                settings.apply(&cfg, true).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_pack_rejects_symlink_or_junction_dir() {
+        let root = TempDir::new("link-dir");
+        let repo = root.0.join("repo");
+        let outside = root.0.join("outside");
+        fs::create_dir_all(repo.join("packs")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.toml"), SAMPLE_PACK).unwrap();
+
+        let link = repo.join("packs").join("escape");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+
+        let cfg = repo.join(".prose-lint.toml");
+        fs::write(&cfg, "schema = 1\npacks = [\"packs/escape/secret.toml\"]\n").unwrap();
+        let mut settings = Settings::default();
+        let err = settings.apply(&cfg, true).unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("reparse"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn repo_pack_rejects_symlink_file() {
+        let root = TempDir::new("link-file");
+        let repo = root.0.join("repo");
+        let outside = root.0.join("outside");
+        fs::create_dir_all(repo.join("packs")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("secret.toml");
+        fs::write(&target, SAMPLE_PACK).unwrap();
+
+        let link = repo.join("packs").join("link.toml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        {
+            if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
+                // Unprivileged Windows accounts without Developer Mode cannot create file symlinks.
+                if err.raw_os_error() == Some(1314) {
+                    return;
+                }
+                panic!("symlink_file failed unexpectedly: {err}");
+            }
+        }
+
+        let cfg = repo.join(".prose-lint.toml");
+        fs::write(&cfg, "schema = 1\npacks = [\"packs/link.toml\"]\n").unwrap();
+        let mut settings = Settings::default();
+        let err = settings.apply(&cfg, true).unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("reparse"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn read_small_bounds_at_max_plus_one() {
+        let dir = TempDir::new("cfg-bound");
+        let max_len = usize::try_from(MAX_BYTES).unwrap();
+        let exact = dir.0.join("exact.toml");
+        fs::write(&exact, vec![b'a'; max_len]).unwrap();
+        assert_eq!(read_small(&exact).unwrap().len(), max_len);
+
+        let over = dir.0.join("over.toml");
+        fs::write(&over, vec![b'a'; max_len + 1]).unwrap();
+        let err = read_small(&over).unwrap_err();
+        assert!(err.contains("256 KiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn read_small_rejects_directory() {
+        let dir = TempDir::new("cfg-dir");
+        let sub = dir.0.join("subdir");
+        fs::create_dir(&sub).unwrap();
+        assert!(read_small(&sub).is_err());
     }
 }

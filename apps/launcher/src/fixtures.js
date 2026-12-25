@@ -290,11 +290,14 @@ const usage = {
     { agent: "codex", window: "weekly", used_percent: 93, resets_at: 0, resets_in_minutes: 4100 }] },
   by_day: usageDays.filter((d) => d.requests > 0),
   by_model: [
-    { model: "claude-opus-5-5", requests: 2600, api_price_usd: 171.2 },
-    { model: "claude-sonnet-5-5", requests: 1450, api_price_usd: 63.4 },
-    { model: "gpt-6.1-terra", requests: 580, api_price_usd: 22.4 },
+    { model: "claude-opus-5-5", requests: 2600, input: 104_000, output: 2_420_000, cache_read: 392_000_000, cache_write_5m: 0, cache_write_1h: 2_340_000, api_price_usd: 171.2 },
+    { model: "claude-sonnet-5-5", requests: 1450, input: 58_000, output: 1_340_000, cache_read: 217_000_000, cache_write_5m: 0, cache_write_1h: 1_305_000, api_price_usd: 63.4 },
+    { model: "gpt-6.1-terra", requests: 580, input: 23_200, output: 540_000, cache_read: 87_000_000, cache_write_5m: 0, cache_write_1h: 522_000, api_price_usd: 22.4 },
   ],
-  by_agent: [{ agent: "claude-code", requests: 4050 }, { agent: "codex", requests: 580 }],
+  by_agent: [
+    { agent: "claude-code", requests: 4050, input: 162_000, output: 3_760_000, cache_read: 609_000_000, cache_write_5m: 0, cache_write_1h: 3_645_000, api_price_usd: 234.6 },
+    { agent: "codex", requests: 580, input: 23_200, output: 540_000, cache_read: 87_000_000, cache_write_5m: 0, cache_write_1h: 522_000, api_price_usd: 22.4 },
+  ],
   unpriced_models: [],
   measured_savings: {
     source: "Footnote Lean (usage/lean.jsonl)",
@@ -535,8 +538,8 @@ export const fixtures = {
       enabled: true,
       crawler_enabled: true,
       projects: [
-        { name: "harbor-web", root: "D:/work/harbor-web", consent: "pending", libraries: ["vite", "lucide-react"], hosts: ["github.com"] },
-        { name: "atlas-api", root: "D:/work/atlas-api", consent: "yes", libraries: ["axum", "tokio"], hosts: ["docs.rs"] },
+        { name: "harbor-web", root: "D:/work/harbor-web", consent: "pending", libraries: [{ name: "vite", version: "6.0" }, { name: "lucide-react", version: "0.460" }], hosts: ["github.com"] },
+        { name: "atlas-api", root: "D:/work/atlas-api", consent: "yes", libraries: [{ name: "axum", version: "0.8" }, { name: "tokio", version: "1.42" }], hosts: ["docs.rs"] },
       ],
     },
     "docs auto --yes": { ok: true },

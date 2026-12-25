@@ -275,6 +275,117 @@ pub(super) fn is_commit_header_line(line: &str) -> bool {
     })
 }
 
+enum HunkRemaining {
+    None,
+    Unified { old: usize, new: usize },
+    Combined { parents: Vec<usize>, new: usize },
+}
+
+impl HunkRemaining {
+    fn has_remaining(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Unified { old, new } => *old > 0 || *new > 0,
+            Self::Combined { parents, new } => *new > 0 || parents.iter().any(|&n| n > 0),
+        }
+    }
+
+    fn consume_line(&mut self, line: &str) {
+        if line.starts_with('\\') {
+            return;
+        }
+        match self {
+            Self::None => {}
+            Self::Unified { old, new } => {
+                if line.starts_with('+') {
+                    *new = new.saturating_sub(1);
+                } else if line.starts_with('-') {
+                    *old = old.saturating_sub(1);
+                } else if line.starts_with(' ') || line.is_empty() {
+                    *old = old.saturating_sub(1);
+                    *new = new.saturating_sub(1);
+                }
+                if *old == 0 && *new == 0 {
+                    *self = Self::None;
+                }
+            }
+            Self::Combined { parents, new } => {
+                let n_parents = parents.len();
+                let prefix = line.as_bytes();
+                if prefix.len() >= n_parents
+                    && prefix[..n_parents]
+                        .iter()
+                        .all(|&b| matches!(b, b' ' | b'+' | b'-'))
+                {
+                    let in_result = prefix[..n_parents].contains(&b'+')
+                        || prefix[..n_parents].iter().all(|&b| b == b' ');
+                    if in_result {
+                        *new = new.saturating_sub(1);
+                        for (j, &b) in prefix[..n_parents].iter().enumerate() {
+                            if b == b' ' {
+                                parents[j] = parents[j].saturating_sub(1);
+                            }
+                        }
+                    } else {
+                        for (j, &b) in prefix[..n_parents].iter().enumerate() {
+                            if b == b'-' {
+                                parents[j] = parents[j].saturating_sub(1);
+                            }
+                        }
+                    }
+                    if *new == 0 && parents.iter().all(|&n| n == 0) {
+                        *self = Self::None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_hunk_count(spec: &str) -> Option<usize> {
+    match spec.split_once(',') {
+        Some((_start, count)) => count.parse::<usize>().ok(),
+        None => spec.parse::<usize>().ok().map(|_| 1),
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<HunkRemaining> {
+    if let Some(rest) = line.strip_prefix("@@ ") {
+        let (ranges, _) = rest.split_once(" @@")?;
+        let mut parts = ranges.split_whitespace();
+        let old = parse_hunk_count(parts.next()?.strip_prefix('-')?)?;
+        let new = parse_hunk_count(parts.next()?.strip_prefix('+')?)?;
+        return Some(if old == 0 && new == 0 {
+            HunkRemaining::None
+        } else {
+            HunkRemaining::Unified { old, new }
+        });
+    }
+    if let Some(rest) = line.strip_prefix("@@@ ") {
+        let (ranges, _) = rest.split_once(" @@@")?;
+        let mut parents = Vec::new();
+        let mut new_count = None;
+        for tok in ranges.split_whitespace() {
+            if let Some(p) = tok.strip_prefix('-') {
+                parents.push(parse_hunk_count(p)?);
+            } else {
+                let n = tok.strip_prefix('+')?;
+                new_count = Some(parse_hunk_count(n)?);
+            }
+        }
+        let new = new_count?;
+        if parents.is_empty() {
+            return None;
+        }
+        return Some(if new == 0 && parents.iter().all(|&n| n == 0) {
+            HunkRemaining::None
+        } else {
+            HunkRemaining::Combined { parents, new }
+        });
+    }
+    None
+}
+
 pub(super) fn is_stat_summary_line(line: &str) -> bool {
     let t = line.trim();
     t.bytes().next().is_some_and(|b| b.is_ascii_digit())
@@ -317,6 +428,55 @@ pub(super) fn status_paths_ignored(
     is_git_path_ignored(ignore, canon_root, &p, false)
 }
 
+/// The option tokens, up to the `--` separator: what follows it is a path even when it looks like a flag.
+fn before_separator<'a, 'b>(args: &'a [&'b str]) -> &'a [&'b str] {
+    let end = args.iter().position(|a| *a == "--").unwrap_or(args.len());
+    &args[..end]
+}
+
+/// Whether this query prints patches. Only then may the output filter trust `diff --git` and `@@` lines.
+fn prints_patch(sub: &str, flags: &[&str]) -> bool {
+    let flags = before_separator(flags);
+    match sub {
+        "diff" => true,
+        "log" => flags.iter().any(|f| matches!(*f, "-p" | "--patch")),
+        "show" => !flags.iter().any(|f| {
+            matches!(
+                *f,
+                "-s" | "--no-patch" | "--stat" | "--name-only" | "--name-status"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// A `--format`/`--pretty` value can print arbitrary unindented lines, which forge diff headers in front of a real
+/// patch. Next to patch, stat or name output only the presets that indent the message (or keep it behind the hash) pass.
+fn validate_git_format(sub: &str, args: &[&str]) -> Result<()> {
+    const SAFE_PRESETS: &[&str] = &["oneline", "short", "medium", "full", "fuller", "reference"];
+    let flags = before_separator(args);
+    let prints_diff = prints_patch(sub, flags)
+        || flags
+            .iter()
+            .any(|f| matches!(*f, "--stat" | "--name-only" | "--name-status"));
+    if !prints_diff {
+        return Ok(());
+    }
+    for tok in flags {
+        if let Some(value) = tok
+            .strip_prefix("--format=")
+            .or_else(|| tok.strip_prefix("--pretty="))
+            && !SAFE_PRESETS.contains(&value)
+        {
+            bail!(
+                "git:{sub} disallowed custom format with diff output: {tok} (use {}, or drop the diff output)",
+                SAFE_PRESETS.join("|")
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn filter_git_output(
     canon_root: &Path,
     sub: &str,
@@ -327,6 +487,8 @@ pub(super) fn filter_git_output(
     if !matches!(sub, "status" | "ls-files" | "diff" | "show" | "log") || text.is_empty() {
         return text.to_string();
     }
+    let flags = before_separator(flags);
+    let has_patch = prints_patch(sub, flags);
     let ends_with_nl = text.ends_with('\n');
     let mut out: Vec<&str> = Vec::new();
 
@@ -400,15 +562,32 @@ pub(super) fn filter_git_output(
         let has_stat = flags.contains(&"--stat");
         let has_summary = flags.contains(&"--summary");
         fn strip_graph(s: &str, has_graph: bool) -> &str {
-            if has_graph {
-                s.trim_start_matches(['*', '|', '/', '\\', '_', ' '])
-            } else {
-                s
+            if !has_graph {
+                return s;
             }
+            let bytes = s.as_bytes();
+            let mut last_graph_end = 0;
+            let mut i = 0;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'*' | b'|' | b'/' | b'\\' | b'_' => {
+                        i += 1;
+                        last_graph_end = i;
+                    }
+                    b' ' => i += 1,
+                    _ => break,
+                }
+            }
+            if last_graph_end == 0 {
+                return s;
+            }
+            let after = &s[last_graph_end..];
+            after.strip_prefix(' ').unwrap_or(after)
         }
 
         let mut in_diff = false;
         let mut in_hunk = false;
+        let mut hunk = HunkRemaining::None;
         let mut diff_lines: Vec<&str> = Vec::new();
         let mut diff_paths: Vec<String> = Vec::new();
         let mut dropped_stat = false;
@@ -434,9 +613,15 @@ pub(super) fn filter_git_output(
 
         for line in text.lines() {
             let logical = strip_graph(line, has_graph);
-            let is_diff_start = logical.starts_with("diff --git ")
-                || logical.starts_with("diff --cc ")
-                || logical.starts_with("diff --combined ");
+            if in_diff && hunk.has_remaining() {
+                hunk.consume_line(logical);
+                diff_lines.push(line);
+                continue;
+            }
+            let is_diff_start = has_patch
+                && (logical.starts_with("diff --git ")
+                    || logical.starts_with("diff --cc ")
+                    || logical.starts_with("diff --combined "));
             if is_diff_start {
                 if in_diff {
                     flush_diff(
@@ -449,6 +634,7 @@ pub(super) fn filter_git_output(
                 }
                 in_diff = true;
                 in_hunk = false;
+                hunk = HunkRemaining::None;
                 if let Some(rest) = logical.strip_prefix("diff --git ") {
                     push_diff_git_header_paths(rest, &mut diff_paths);
                 } else if let Some(rest) = logical
@@ -471,16 +657,18 @@ pub(super) fn filter_git_output(
                     );
                     in_diff = false;
                     in_hunk = false;
+                    hunk = HunkRemaining::None;
                 }
                 dropped_stat = false;
                 out.push(line);
                 continue;
             }
             if in_diff {
-                if !in_hunk {
-                    if logical.starts_with("@@ ") || logical.starts_with("@@@ ") {
-                        in_hunk = true;
-                    } else if let Some(p) = logical
+                if let Some(parsed) = parse_hunk_header(logical) {
+                    in_hunk = true;
+                    hunk = parsed;
+                } else if !in_hunk {
+                    if let Some(p) = logical
                         .strip_prefix("rename from ")
                         .or_else(|| logical.strip_prefix("rename to "))
                         .or_else(|| logical.strip_prefix("copy from "))
@@ -579,7 +767,8 @@ pub(super) fn filter_git_output(
             }
             if has_name_status {
                 let parts: Vec<&str> = logical.split('\t').collect();
-                if parts.len() >= 2 && is_git_status_code(parts[0]) {
+                // `--graph` pads the lines of a root commit with spaces only, which `strip_graph` keeps.
+                if parts.len() >= 2 && is_git_status_code(parts[0].trim_start()) {
                     if parts[1..]
                         .iter()
                         .map(|p| unquote_git_path(p))
@@ -595,7 +784,7 @@ pub(super) fn filter_git_output(
                 let trimmed = logical.trim();
                 let is_meta = trimmed.is_empty()
                     || (sub != "diff"
-                        && (logical.starts_with("    ")
+                        && ((!has_graph && logical.starts_with("    "))
                             || [
                                 "Merge:",
                                 "Author:",
@@ -652,6 +841,10 @@ pub(super) fn validate_git_pathspec(
     {
         bail!("git: disallowed pathspec outside repository: {tok}");
     }
+    // `HEAD^{/:}:path` and `HEAD@{10:00}:path` hide the path from the split on the first `:` below.
+    if tok.contains('{') && tok.contains(':') {
+        bail!("git: disallowed ':' combined with '{{' in {tok}");
+    }
     let path = tok.split_once(':').map_or(tok, |(_, path)| path);
     if is_outside_git_path_arg(path) {
         bail!("git: disallowed pathspec outside repository: {tok}");
@@ -662,6 +855,77 @@ pub(super) fn validate_git_pathspec(
     let candidate = canon_root.join(path);
     footnote_core::no_links(&candidate)?;
     Ok(())
+}
+
+/// The object type `spec` names, or `None` when git does not resolve it to an object.
+fn git_object_type(canon_root: &Path, spec: &str) -> Result<Option<String>> {
+    let cmd = footnote_core::git_command(canon_root).context("failed to configure git")?;
+    match crate::git_query::run_git_command(
+        cmd,
+        &["cat-file", "-t", spec],
+        std::time::Duration::from_secs(3),
+    ) {
+        Some((Some(0), out)) => Ok(Some(out.trim().to_string())),
+        Some((Some(_), _)) => Ok(None),
+        _ => bail!("git: could not check the object type of {spec}"),
+    }
+}
+
+/// `git diff` on trees or blobs prints paths relative to the tree, or bare object ids, which `.footnoteignore` cannot
+/// match. Only commits may be compared; a token git does not resolve is a worktree path, which the filter handles.
+fn validate_git_diff_target(canon_root: &Path, tok: &str) -> Result<()> {
+    if tok.starts_with('^') {
+        bail!("git:diff disallowed revision exclusion: {tok}");
+    }
+    let mut specs = vec![tok];
+    // Split like git: at the first `..`, then one more `.` for the symmetric form.
+    if let Some((from, to)) = tok.split_once("..") {
+        specs.push(from);
+        specs.push(to.strip_prefix('.').unwrap_or(to));
+    }
+    for spec in specs.into_iter().filter(|s| !s.is_empty()) {
+        let mut obj_type = git_object_type(canon_root, spec)?;
+        if obj_type.as_deref() == Some("tag") {
+            obj_type = git_object_type(canon_root, &format!("{spec}^{{}}"))?;
+        }
+        if let Some(other) = obj_type.filter(|t| t != "commit") {
+            bail!("git:diff disallowed {other} target: {tok} (compare commits, then `-- <path>`)");
+        }
+    }
+    Ok(())
+}
+
+/// Checks a `git:show` target and returns its object type: `commit`, `tag` (of a commit) or `blob`.
+fn validate_git_show_target(
+    canon_root: &Path,
+    tok: &str,
+    ignore: &mut crate::grep::FootnoteIgnore,
+) -> Result<String> {
+    let Some(obj_type) = git_object_type(canon_root, tok)? else {
+        bail!("git:show disallowed or unrecognized target: {tok}");
+    };
+    match obj_type.as_str() {
+        "commit" => Ok(obj_type),
+        "tag" => {
+            let peeled = format!("{tok}^{{}}");
+            let peeled_type = git_object_type(canon_root, &peeled)?.unwrap_or_default();
+            if peeled_type == "commit" {
+                Ok(obj_type)
+            } else {
+                bail!("git:show disallowed tag target of type {peeled_type}: {tok}");
+            }
+        }
+        "blob" => {
+            let Some((_, path)) = tok.split_once(':') else {
+                bail!("git:show disallowed raw blob target: {tok}");
+            };
+            if path.is_empty() || is_git_path_ignored(ignore, canon_root, path, false) {
+                bail!("git:show disallowed path matching .footnoteignore: {tok}");
+            }
+            Ok(obj_type)
+        }
+        other => bail!("git:show disallowed object type {other}: {tok}"),
+    }
 }
 
 pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
@@ -688,6 +952,11 @@ pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<Stri
     }
     let mut ignore = crate::grep::FootnoteIgnore::with_root(canon_root.to_path_buf());
     let mut after_sep = false;
+    let mut has_log_graph = false;
+    let mut has_log_patch = false;
+    let mut args: Vec<String> = tokens[1..].iter().map(ToString::to_string).collect();
+    let mut show_targets = 0;
+    let mut show_blob = false;
     let mut i = 1;
     while i < tokens.len() {
         let tok = tokens[i];
@@ -726,7 +995,6 @@ pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<Stri
                     "--shortstat",
                     "--numstat",
                     "--summary",
-                    "--word-diff",
                 ],
                 "show" => &["--stat", "--name-only", "--name-status", "--no-patch", "-s"],
                 "rev-parse" => &[
@@ -789,13 +1057,43 @@ pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<Stri
                 if !valid {
                     bail!("git:{sub} disallowed flag {tok}");
                 }
+                if sub == "log" {
+                    if tok == "--graph" {
+                        has_log_graph = true;
+                    } else if matches!(tok, "-p" | "--patch") {
+                        has_log_patch = true;
+                    }
+                }
             }
         } else {
             validate_git_pathspec(canon_root, tok, &mut ignore)?;
+            if sub == "show" && !after_sep {
+                show_targets += 1;
+                match validate_git_show_target(canon_root, tok, &mut ignore)?.as_str() {
+                    "blob" => show_blob = true,
+                    // A tag message is printed unindented, so it could forge diff headers: show the commit alone.
+                    "tag" if prints_patch(sub, &tokens[1..]) => {
+                        args[i - 1] = format!("{tok}^{{commit}}");
+                    }
+                    _ => {}
+                }
+            } else if sub == "diff" && !after_sep {
+                validate_git_diff_target(canon_root, tok)?;
+            }
         }
         i += 1;
     }
-    if matches!(sub, "status" | "diff") {
+    if show_blob && show_targets > 1 {
+        // File content is printed unindented too, so it must not come before a commit's patch.
+        bail!("git:show disallowed file target combined with other targets");
+    }
+    if matches!(sub, "log" | "show") {
+        validate_git_format(sub, &tokens[1..])?;
+    }
+    if has_log_graph && has_log_patch {
+        bail!("git:log disallowed --graph combined with -p/--patch");
+    }
+    if matches!(sub, "status" | "diff" | "ls-files") {
         let untrusted = crate::git_query::has_untrusted_filter(|cfg_args| {
             let cmd = footnote_core::git_command(canon_root).ok()?;
             crate::git_query::run_git_command(cmd, cfg_args, std::time::Duration::from_secs(3))
@@ -804,15 +1102,19 @@ pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<Stri
             bail!("git:{sub} refused in repository with custom git filter.* driver");
         }
     }
-    let mut args = vec!["--no-pager", sub];
+    let mut git_args = vec!["--no-pager", sub];
     if matches!(sub, "diff" | "show" | "log") {
-        args.push("--no-ext-diff");
-        args.push("--no-textconv");
+        git_args.push("--no-ext-diff");
+        git_args.push("--no-textconv");
     }
-    args.extend_from_slice(&tokens[1..]);
+    if matches!(sub, "show" | "log") && prints_patch(sub, &tokens[1..]) {
+        // Overrides a custom `format.pretty` from git config; a preset in the query still wins.
+        git_args.push("--pretty=medium");
+    }
+    git_args.extend(args.iter().map(String::as_str));
     let cmd = footnote_core::git_command(canon_root).context("failed to configure git")?;
     let Some((_code, text)) =
-        crate::git_query::run_git_command(cmd, &args, std::time::Duration::from_secs(3))
+        crate::git_query::run_git_command(cmd, &git_args, std::time::Duration::from_secs(3))
     else {
         bail!("git:{sub} failed or timed out after 3s");
     };

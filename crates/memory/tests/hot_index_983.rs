@@ -143,6 +143,7 @@ fn assert_same(label: &str, got: &[Value], want: &[Value]) {
 
 #[test]
 fn reads_are_identical_with_and_without_the_hot_index() {
+    let _cache = crate::cache_lock();
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let rw = seed(&dir.path().join("mem.db"));
@@ -168,6 +169,7 @@ fn reads_are_identical_with_and_without_the_hot_index() {
 
 #[test]
 fn another_connection_changing_a_mirrored_table_is_seen_at_once() {
+    let _cache = crate::cache_lock();
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let writer = seed(&dir.path().join("mem.db"));
@@ -240,6 +242,7 @@ fn another_connection_changing_a_mirrored_table_is_seen_at_once() {
 
 #[test]
 fn clearing_the_candidate_cache_drops_the_hot_index() {
+    let _cache = crate::cache_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let c = seed(&dir.path().join("mem.db"));
     assert!(warm_hot_index(&c));
@@ -255,6 +258,7 @@ fn clearing_the_candidate_cache_drops_the_hot_index() {
 #[cfg(feature = "encryption")]
 #[test]
 fn encrypted_personal_databases_never_hold_a_hot_index() {
+    let _cache = crate::cache_lock();
     let key = [0x42u8; 32];
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("personal.db");
@@ -304,6 +308,7 @@ fn encrypted_personal_databases_never_hold_a_hot_index() {
 #[test]
 #[ignore = "manual release benchmark for #983"]
 fn bench_warm_recall_983() {
+    let _cache = crate::cache_lock();
     use std::time::Instant;
 
     let n: usize = std::env::var("HOT_INDEX_BENCH_ROWS")
