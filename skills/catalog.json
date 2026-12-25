@@ -6,13 +6,13 @@
   "repository": "https://gitlab.com/johanproust/footnote",
   "curation_policy": "docs/SKILLS-CURATION.md",
   "corpus_cap": 100,
-  "skill_count": 25,
+  "skill_count": 26,
   "themes": {
     "ai-and-data": 4,
     "docs-and-process": 5,
     "engineering": 7,
     "ops-and-web": 5,
-    "ui-design": 4
+    "ui-design": 5
   },
   "marketplace": {
     "name": "footnote-skills",
@@ -377,6 +377,35 @@
       "has_references": true,
       "references": [
         "references/by-stack.md"
+      ],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "make-launch-video",
+      "theme": "ui-design",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when creating or polishing a short product launch, release, or demo video (10-25 s) locally from real app screenshots, live captures, and brand tokens: storyboards at human reading pace, smooth transitions, balanced audio, zero-dependency video_check.py validation, and mandatory ffmpeg contact-sheet inspection.",
+      "path": "skills/make-launch-video",
+      "skill_md": "skills/make-launch-video/SKILL.md",
+      "content_sha256": "f3e17a803d7df633dd983cc490f89b9ba74a1e33daa6459fb34e8992fe474c3f",
+      "skill_hash": "f3e17a803d7df633",
+      "proof_status": "measured",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-12-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 32,
+      "file_count": 4,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/video-check/video_check.py"
+      ],
+      "has_references": true,
+      "references": [
+        "references/pacing-and-audio.md"
       ],
       "has_assets": false,
       "assets": []

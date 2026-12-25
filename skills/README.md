@@ -28,6 +28,7 @@ Full OS-specific install commands and security review checklist: [`docs/SKILLS-C
 | `hunt-code-optimizations` | multi-pass optimization, research transfer, dependency, and robustness audits | scan_hotspots, audit_deps |
 | `launch-website` | pre-launch and live-site audits | launch-check |
 | `make-code-faster` | profiling and proving a speed-up | bench-gate |
+| `make-launch-video` | short human-paced product launch/demo videos from real captures and brand tokens | video-check |
 | `make-slides-and-reports` | decks, reports and spreadsheets for other people | office_check |
 | `manage-databases` | schemas, queries, indexes, migrations, backups | sqlite_health |
 | `review-code` | reviewing a diff or PR, acting on review feedback | sarif-diff |

@@ -5,6 +5,12 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+
+- **Curated `make-launch-video` skill:** Added `skills/make-launch-video/` (`SKILL.md`, `references/pacing-and-audio.md`, zero-dependency `scripts/video-check/video_check.py` with unit and `ffmpeg` smoke tests, and `_sources.md`) covering human-paced storyboards, smooth transitions, framed live captures, authentic fonts, balanced EBU R128 loudness, and `V1–V7` automated checks.
+
 ## 0.40.0 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.40.0.html) (Wave 41, MR !744; 13 issues closed).
