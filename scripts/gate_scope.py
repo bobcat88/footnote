@@ -19,6 +19,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common  # noqa: E402
+from _common import is_docs_only, norm_path as _norm  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 
 RELEASE_PREP_MANIFESTS = frozenset(
@@ -61,6 +65,7 @@ CRATE_DIR_TO_PACKAGE = {
 
 FORCE_FULL_EXACT = frozenset(
     {
+        "scripts/_common.py",
         "scripts/check.sh",
         "scripts/gate_scope.py",
         "scripts/pre_push.py",
@@ -91,19 +96,6 @@ TOML_VERSION_RE = re.compile(r'^version = "\d+\.\d+\.\d+"$')
 JSON_VERSION_RE = re.compile(r'^\s*"version":\s*"\d+\.\d+\.\d+",?\s*$')
 LOCK_NAME_RE = re.compile(r'^\s*name = "([^"]+)"\s*$')
 TOML_SECTION_RE = re.compile(r'^\s*\[([^\]]+)\]\s*$')
-
-
-def _norm(path: str) -> str:
-    p = path.replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    return p
-
-
-def is_docs_only(paths: list[str]) -> bool:
-    """Top-level Markdown and docs/ are never compiled; rules/ and skills/ are (include_str!)."""
-    normed = [_norm(p) for p in paths]
-    return bool(normed) and all(p.startswith("docs/") or ("/" not in p and p.endswith(".md")) for p in normed)
 
 
 def _is_release_prep_doc(path: str) -> bool:
@@ -373,16 +365,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=False,
-    )
+    return _common.git(*args, cwd=cwd, timeout=30)
 
 
 def detect_from_git(root: Path = ROOT, base: str = "origin/main") -> dict[str, object]:

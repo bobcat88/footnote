@@ -211,7 +211,7 @@ class TestGateScope(unittest.TestCase):
         self.assertFalse(plan["run_launcher"])
 
         # Gate/CI scripts escalate to full.
-        for path in ("scripts/check.sh", "scripts/gate_scope.py", "scripts/pre_push.py", ".gitlab-ci.yml", ".githooks/pre-push", "scripts/lint-baseline.json"):
+        for path in ("scripts/_common.py", "scripts/check.sh", "scripts/gate_scope.py", "scripts/pre_push.py", ".gitlab-ci.yml", ".githooks/pre-push", "scripts/lint-baseline.json"):
             self.assertEqual(gate_scope.classify([path])["mode"], "full", f"{path} must escalate to full")
 
         # Launcher lint script routes to launcher-only, not python-only.

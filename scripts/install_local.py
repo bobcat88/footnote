@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import file_sha256  # noqa: E402
 
 BINARY_MARKERS = (b"llama.dll", b"ggml-vulkan.dll", b"footnote_gguf")
 # What installers and local builds before #458 put beside the engine; the engine no longer loads them from there.
@@ -248,16 +250,6 @@ def runtime_build_files(target_dir: Path, platform: str = sys.platform) -> dict[
     if missing:
         raise RuntimeError(f"missing runtime build files: {', '.join(missing)}")
     return files
-
-
-def file_sha256(path: Path) -> str:
-    import hashlib
-
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _reject_symlink(path: Path) -> None:

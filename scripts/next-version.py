@@ -15,6 +15,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 CRATES = {"footnote", "footnote-code", "footnote-core", "footnote-fellowship", "footnote-library", "footnote-memory", "footnote-prose-lint",
           "footnote-search", "footnote-sqlcipher-rust", "footnote-launcher"}
@@ -46,14 +49,13 @@ def bump(version: str, kinds: list[str]) -> str | None:
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    return _common.git(*args, cwd=ROOT, check=True).stdout
 
 
 def manifests() -> dict[str, str]:
     """Each manifest's version, by path."""
     found = {}
-    cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    found["Cargo.toml"] = re.search(r'\[workspace\.package\]\s*\nversion = "([^"]+)"', cargo)[1]
+    found["Cargo.toml"] = _common.workspace_version(ROOT)
     launcher = (ROOT / "apps/launcher/src-tauri/Cargo.toml").read_text(encoding="utf-8")
     found["apps/launcher/src-tauri/Cargo.toml"] = re.search(r'^version = "([^"]+)"', launcher, re.M)[1]
     for path in ("apps/launcher/src-tauri/tauri.conf.json", "apps/launcher/package.json"):

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
 import re
@@ -24,6 +23,10 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common  # noqa: E402
+from _common import file_sha256  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KEY_FILE = Path("~/.footnote-signing/release-signing-key.hex")
@@ -61,22 +64,15 @@ class ReleaseError(Exception):
 
 def normalize_version(version: str) -> str:
     """Drop an optional leading 'v' and validate X.Y.Z semver."""
-    cleaned = version.strip()
-    if cleaned.startswith("v"):
-        cleaned = cleaned[1:]
-    if not VERSION_RE.fullmatch(cleaned):
-        raise ReleaseError(f"invalid release version {version!r}; expected X.Y.Z or vX.Y.Z")
-    return cleaned
+    return _common.normalize_version(
+        version, pattern=VERSION_RE, error_cls=ReleaseError,
+        message="invalid release version {!r}; expected X.Y.Z or vX.Y.Z",
+    )
 
 
 def workspace_version(root: Path = ROOT) -> str:
     """Read [workspace.package].version from Cargo.toml."""
-    cargo_toml = root / "Cargo.toml"
-    text = cargo_toml.read_text(encoding="utf-8")
-    match = re.search(r'\[workspace\.package\]\s*\nversion = "([^"]+)"', text)
-    if not match:
-        raise ReleaseError(f"could not find [workspace.package] version in {cargo_toml}")
-    return normalize_version(match.group(1))
+    return normalize_version(_common.workspace_version(root, error_cls=ReleaseError))
 
 
 def extract_changelog_notes(changelog_path: Path, version: str) -> str:
@@ -285,15 +281,6 @@ def find_inno_setup(which_fn: Callable[[str], str | None] = shutil.which) -> Pat
     return None
 
 
-def file_sha256(path: Path) -> str:
-    """Return lowercase hex SHA-256 of `path`."""
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def write_sha256_file(path: Path) -> Path:
     """Write `<file>.sha256` beside `path` and return its path."""
     digest = file_sha256(path)
@@ -311,27 +298,9 @@ def _run(
     check: bool = True,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> subprocess.CompletedProcess[str]:
-    merged_env = dict(os.environ)
-    if env:
-        merged_env.update(env)
-    try:
-        proc = runner(
-            list(cmd),
-            cwd=str(cwd),
-            env=merged_env,
-            text=True,
-            encoding="utf-8",
-            capture_output=capture,
-            check=False,
-        )
-    except OSError as err:
-        raise ReleaseError(f"failed to run {cmd[0]}: {err}") from None
-    if check and proc.returncode != 0:
-        detail = ""
-        if capture and proc.stderr:
-            detail = f": {proc.stderr.strip()}"
-        raise ReleaseError(f"command failed ({proc.returncode}): {' '.join(cmd)}{detail}")
-    return proc
+    return _common.run_cmd(
+        cmd, error_cls=ReleaseError, cwd=cwd, env=env, capture=capture, check=check, runner=runner,
+    )
 
 
 def validate_preconditions(

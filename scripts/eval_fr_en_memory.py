@@ -31,6 +31,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import file_sha256 as sha256_file  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATASET = ROOT / "bench" / "datasets" / "fr_en_memory_eval_v1.json"
 DEFAULT_MANIFEST = ROOT / "bench" / "datasets" / "fr_en_memory_eval_v1.sha256.json"
@@ -41,14 +44,6 @@ QUERY_CLIP_BYTES = 500
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def clip_query(text: str) -> str:

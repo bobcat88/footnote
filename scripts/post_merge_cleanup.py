@@ -9,18 +9,18 @@ It stops no process: close a dev server running from the worktree first (git can
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common  # noqa: E402
 from gitlab_api import GitLab, detect_project, project_ref  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def git(cwd: Path | str, *args: str) -> tuple[int, str]:
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    p = _common.git(*args, cwd=cwd)
     return p.returncode, (p.stdout if p.returncode == 0 else p.stderr or p.stdout).strip()
 
 

@@ -20,7 +20,6 @@ States, each repeated --runs times (median reported):
 """
 import argparse
 import ctypes
-import hashlib
 import json
 import os
 import queue
@@ -34,6 +33,9 @@ import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import file_sha256_and_size as sha256_file  # noqa: E402
 
 MB = 1024 * 1024
 PAIR = ("bekko-a8m", "gte-small")
@@ -269,18 +271,6 @@ def mem(pid):
     if sys.platform.startswith("linux"):
         return mem_linux(pid)
     return None
-
-
-def sha256_file(path):
-    """Return (hex_sha256, size_bytes) for `path` using 1 MiB streaming reads."""
-    p = Path(path)
-    h = hashlib.sha256()
-    size = 0
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-            size += len(chunk)
-    return h.hexdigest(), size
 
 
 def check_engine_binary(path, assert_not_sha256=None):

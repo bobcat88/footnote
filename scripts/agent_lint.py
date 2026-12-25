@@ -19,6 +19,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import git_ls_files  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = ROOT / "scripts" / "lint-baseline.json"
 
@@ -32,13 +35,6 @@ class Finding:
 
     def render(self) -> str:
         return f"{self.path}:{self.line}: {self.rule}: {self.message}"
-
-
-def git_ls_files(root: Path = ROOT) -> list[str]:
-    proc = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True, timeout=30
-    )
-    return [p.decode("utf-8").replace("\\", "/") for p in proc.stdout.split(b"\0") if p]
 
 
 def load_baseline(path: Path = BASELINE_PATH) -> dict[str, dict[str, int]]:
