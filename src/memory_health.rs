@@ -18,7 +18,7 @@ fn file(state: &Path) -> std::path::PathBuf {
 
 /// The last recorded run, or `null`.
 fn read_last(state: &Path) -> Value {
-    std::fs::read(file(state))
+    footnote_core::bounded_read(&file(state))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .filter(Value::is_object)
@@ -164,5 +164,38 @@ mod tests {
         assert_eq!(last["trigger"], "daemon");
         record_error(dir.path(), 5, "cli", &anyhow::anyhow!("locked"));
         assert_eq!(read_last(dir.path())["error"], "locked");
+    }
+
+    #[test]
+    fn read_last_refuses_links_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-state");
+        std::fs::create_dir_all(&real).unwrap();
+        let report =
+            json!({"handoffs": 1, "sessions": 0, "handoff_ttl_hours": 48, "session_ttl_days": 14});
+        record(&real, &report, 1_700_000_000, "cli").unwrap();
+        assert_eq!(read_last(&real)["ran_at"], 1_700_000_000);
+
+        let linked = dir.path().join("linked-state");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+        }
+        assert_eq!(read_last(&linked), Value::Null);
+
+        let f = std::fs::File::create(file(&real)).unwrap();
+        f.set_len(footnote_core::MAX_FILE + 1).unwrap();
+        drop(f);
+        assert_eq!(read_last(&real), Value::Null);
     }
 }

@@ -70,6 +70,11 @@ pub fn note_embed_device(state: &Path) {
     }
 }
 
+fn read_embed_device(state: &Path) -> Option<String> {
+    let bytes = footnote_core::bounded_read(&state.join(DEVICE_FILE)).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// Which device embeds documents: hardware readiness, installed module, setting, and what the last bulk run used.
 fn embedding_device(state: &Path) -> Value {
     let hw = crate::hardware::detect();
@@ -112,7 +117,7 @@ fn embedding_device(state: &Path) -> Value {
         "enabled": enabled,
         "workers_running": crate::gpu::workers_running(state),
         "cpu_forced": cpu_forced,
-        "last_run": std::fs::read_to_string(state.join(DEVICE_FILE)).ok(),
+        "last_run": read_embed_device(state),
         "queries": "CPU",
     })
 }
@@ -272,7 +277,7 @@ fn write_cache_file(state: &Path, cache: &ProbeCache) {
 }
 
 fn read_cache_file(state: &Path) -> Option<ProbeCache> {
-    let bytes = std::fs::read(state.join(PROBE_CACHE_FILE)).ok()?;
+    let bytes = footnote_core::bounded_read(&state.join(PROBE_CACHE_FILE)).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     cache_from_json(&v)
 }
@@ -1083,5 +1088,47 @@ exit 1
         // Unblock the listener thread cleanly without having opened any session during `status`.
         let _unblock = Stream::connect(name).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn embed_device_and_probe_cache_refuse_links_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-state");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(DEVICE_FILE), "Vulkan").unwrap();
+        write_cache_file(
+            &real,
+            &ProbeCache {
+                path_key: "k".into(),
+                entries: HashMap::new(),
+            },
+        );
+        assert_eq!(read_embed_device(&real).as_deref(), Some("Vulkan"));
+        assert!(read_cache_file(&real).is_some());
+
+        let linked = dir.path().join("linked-state");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+        }
+        assert!(read_embed_device(&linked).is_none());
+        assert!(read_cache_file(&linked).is_none());
+
+        for name in [DEVICE_FILE, PROBE_CACHE_FILE] {
+            let f = std::fs::File::create(real.join(name)).unwrap();
+            f.set_len(footnote_core::MAX_FILE + 1).unwrap();
+        }
+        assert!(read_embed_device(&real).is_none());
+        assert!(read_cache_file(&real).is_none());
     }
 }

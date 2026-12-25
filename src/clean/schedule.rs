@@ -1,7 +1,7 @@
 //! Clean state file, locking, scheduling backoff, and status reporting.
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::process::Command;
 
@@ -27,15 +27,8 @@ impl Drop for CleanRunLock {
 
 /// Exclude other clean runs while leaving the short-lived scheduler state lock available.
 pub(super) fn try_lock_clean_run(state: &Path) -> Result<Option<CleanRunLock>> {
-    let path = state.join("memory-clean-run.lock");
-    footnote_core::no_links(&path)?;
     footnote_core::state::ensure_private_dir(state)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let file = footnote_core::state::open_lock_file(&state.join("memory-clean-run.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(CleanRunLock(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -44,7 +37,7 @@ pub(super) fn try_lock_clean_run(state: &Path) -> Result<Option<CleanRunLock>> {
 }
 
 pub(super) fn read_state(state: &Path) -> Value {
-    std::fs::read(file(state))
+    footnote_core::bounded_read(&file(state))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_else(|| json!({}))
@@ -148,4 +141,41 @@ pub(crate) fn status(state: &Path) -> Value {
         "retired_last_run": st["report"]["retired"].as_array().map(Vec::len),
         "stale_anchors_last_run": st["report"]["stale_anchors"]["counts"]["stale_memories"],
         "merge_approval_pending": crate::clean::merge::proposal_file(state).is_file()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_state_and_try_lock_clean_run_refuse_links_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-state");
+        std::fs::create_dir_all(&real).unwrap();
+        write_state(&real, &json!({"next_due": "2026-12-30"})).unwrap();
+        assert_eq!(read_state(&real)["next_due"], "2026-12-30");
+
+        let linked = dir.path().join("linked-state");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+        }
+        assert_eq!(read_state(&linked), json!({}));
+        assert!(try_lock_clean_run(&linked).is_err());
+
+        let f = std::fs::File::create(file(&real)).unwrap();
+        f.set_len(footnote_core::MAX_FILE + 1).unwrap();
+        drop(f);
+        assert_eq!(read_state(&real), json!({}));
+    }
 }

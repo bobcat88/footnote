@@ -343,10 +343,19 @@ pub(super) fn save_proposal(state: &Path, groups: &[Group], remaining_cap: usize
 pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) -> Result<Value> {
     let db = crate::status::memory_db(state)?;
     let path = proposal_file(state);
-    footnote_core::no_links(&path)?;
-    let saved: Value = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    let bytes = match footnote_core::bounded_read(&path) {
+        Ok(b) => b,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            anyhow::bail!(
+                "no saved merge proposal: run `footnote memory-clean --merge --dry-run` first"
+            );
+        }
+        Err(e) => return Err(e),
+    };
+    let saved: Value = serde_json::from_slice(&bytes)
         .context("no saved merge proposal: run `footnote memory-clean --merge --dry-run` first")?;
     let all: Vec<Proposal> = saved["groups"]
         .as_array()
@@ -465,4 +474,66 @@ pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) ->
         let _ = std::fs::remove_file(&path);
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_merges_refuses_linked_and_oversized_proposal_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-state");
+        std::fs::create_dir_all(&real).unwrap();
+
+        // Missing proposal keeps the user-facing NotFound message.
+        let missing = review_merges(&real, &json!({}), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("no saved merge proposal"), "{missing}");
+
+        // Oversized proposal file is refused rather than read into memory.
+        let prop = proposal_file(&real);
+        let f = std::fs::File::create(&prop).unwrap();
+        f.set_len(footnote_core::MAX_FILE + 1).unwrap();
+        drop(f);
+        let big = review_merges(&real, &json!({}), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(big.contains("exceeds 16 MiB"), "{big}");
+
+        // Linked state dir and linked proposal path are both refused without reading through links.
+        std::fs::write(&prop, r#"{"groups":[]}"#).unwrap();
+        let linked = dir.path().join("linked-state");
+        let make_link = |target: &Path, link: &Path| {
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mklink /J failed");
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).unwrap();
+            }
+        };
+        make_link(&real, &linked);
+        let link_err = format!("{:#}", review_merges(&linked, &json!({}), &[]).unwrap_err());
+        assert!(link_err.contains("symlinks/reparse"), "{link_err}");
+
+        // Replacing the proposal file itself with a link reaches bounded_read(&path) directly.
+        std::fs::remove_file(&prop).unwrap();
+        let target_dir = dir.path().join("target-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        make_link(&target_dir, &prop);
+        let prop_link_err = format!("{:#}", review_merges(&real, &json!({}), &[]).unwrap_err());
+        assert!(
+            prop_link_err.contains("symlinks/reparse"),
+            "{prop_link_err}"
+        );
+    }
 }
