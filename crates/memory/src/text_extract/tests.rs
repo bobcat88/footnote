@@ -379,6 +379,9 @@ fn build_log() -> String {
 #[test]
 fn text_extraction_allocation_report() {
     let log = build_log();
+    // Warm one-time process-wide OnceLock<AhoCorasick> automata so cold nextest
+    // processes measure steady-state per-call allocations consistently with cargo test.
+    let _ = extract_error_signatures("test_warmup fail exit code 1");
     let (sigs, sig_allocs) = count_allocs(|| extract_error_signatures(&log));
     let (anchors, anchor_allocs) = count_allocs(|| extract_text_anchors(&log));
     let cleaned = strip_urls(&log);
