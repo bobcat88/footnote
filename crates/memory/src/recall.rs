@@ -3549,7 +3549,9 @@ mod tests {
         // 4. Populated hybrid candidates propagate dense_strategy, with_vectors, and lexical_fallback=false.
         let (pool, _) = crate::metadata::candidate_pool_arc(&c, Some("alpha"), &[]).unwrap();
         let chunk_id: i64 = c
-            .query_row("SELECT id FROM chunks ORDER BY id LIMIT 1", [], |r| r.get(0))
+            .query_row("SELECT id FROM chunks ORDER BY id LIMIT 1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         let populated = records::RecallCandidates {
             mode: "hybrid_cc",

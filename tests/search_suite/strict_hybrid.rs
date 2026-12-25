@@ -87,7 +87,13 @@ fn strict_hybrid_rejects_lexical_mode_empty_models_zero_vectors_and_mixed_ensemb
     // 1. --strict-hybrid combined with --mode lexical exits non-zero.
     let err = run_err(
         &db,
-        &["search", "write-ahead", "--mode", "lexical", "--strict-hybrid"],
+        &[
+            "search",
+            "write-ahead",
+            "--mode",
+            "lexical",
+            "--strict-hybrid",
+        ],
     );
     assert!(
         err.contains("--strict-hybrid") && err.contains("--mode lexical"),
