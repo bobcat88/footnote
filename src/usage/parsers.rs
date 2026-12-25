@@ -68,6 +68,12 @@ impl<'a> Lax<'a> {
             _ => None,
         }
     }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Lax::Str(s) => Some(s),
+            _ => None,
+        }
+    }
     pub(super) fn num(&self) -> u64 {
         match self {
             Lax::Num(n) => *n,
@@ -157,62 +163,73 @@ pub(super) fn claude_tokens(input: u64, output: u64, read: u64, write: u64, w1h:
     }
 }
 
-pub(super) fn record_claude_meta_typed(l: &ClaudeLine<'_>, st: &mut FileState) {
-    if let Lax::Str(s) = &l.cwd {
+/// The metadata of one Claude Code line, borrowed from either reader. A field that is not a JSON string (or, for the
+/// two flags, not `true`) is absent.
+struct ClaudeMetaView<'a> {
+    cwd: Option<&'a str>,
+    git_branch: Option<&'a str>,
+    agent_type: Option<&'a str>,
+    /// `subagent`: a name, or `true`.
+    subagent_name: Option<&'a str>,
+    subagent_flag: bool,
+    agent_id: Option<&'a str>,
+    is_sidechain: bool,
+}
+
+/// The order of the labels is part of the report output.
+fn record_claude_meta(m: ClaudeMetaView<'_>, st: &mut FileState) {
+    if let Some(s) = m.cwd {
         st.meta.set_cwd(s);
     }
-    if let Lax::Str(s) = &l.git_branch {
+    if let Some(s) = m.git_branch {
         st.meta.set_branch(s);
     }
-    if let Lax::Str(s) = &l.agent_type {
+    if let Some(s) = m.agent_type {
         st.meta.add_label(s);
     }
-    match &l.subagent {
-        Lax::Str(s) => {
-            st.meta.add_label("subagent");
-            st.meta.add_label(s);
-        }
-        Lax::Bool(true) => st.meta.add_label("subagent"),
-        _ => {}
+    if let Some(s) = m.subagent_name {
+        st.meta.add_label("subagent");
+        st.meta.add_label(s);
+    } else if m.subagent_flag {
+        st.meta.add_label("subagent");
     }
-    if let Lax::Str(s) = &l.agent_id
+    if let Some(s) = m.agent_id
         && !s.trim().is_empty()
     {
         st.meta.add_label("subagent");
         st.meta.add_label(s);
     }
-    if l.is_sidechain.bool() == Some(true) {
+    if m.is_sidechain {
         st.meta.add_label("subagent");
     }
 }
 
+pub(super) fn record_claude_meta_typed(l: &ClaudeLine<'_>, st: &mut FileState) {
+    let view = ClaudeMetaView {
+        cwd: l.cwd.as_str(),
+        git_branch: l.git_branch.as_str(),
+        agent_type: l.agent_type.as_str(),
+        subagent_name: l.subagent.as_str(),
+        subagent_flag: l.subagent.bool() == Some(true),
+        agent_id: l.agent_id.as_str(),
+        is_sidechain: l.is_sidechain.bool() == Some(true),
+    };
+    record_claude_meta(view, st);
+}
+
 pub(super) fn record_claude_meta_value(v: &Value, st: &mut FileState) {
-    if let Some(s) = v.get("cwd").and_then(Value::as_str) {
-        st.meta.set_cwd(s);
-    }
-    if let Some(s) = v.get("gitBranch").and_then(Value::as_str) {
-        st.meta.set_branch(s);
-    }
-    if let Some(s) = v.get("agentType").and_then(Value::as_str) {
-        st.meta.add_label(s);
-    }
-    if let Some(sub) = v.get("subagent") {
-        if let Some(s) = sub.as_str() {
-            st.meta.add_label("subagent");
-            st.meta.add_label(s);
-        } else if sub.as_bool() == Some(true) {
-            st.meta.add_label("subagent");
-        }
-    }
-    if let Some(s) = v.get("agentId").and_then(Value::as_str)
-        && !s.trim().is_empty()
-    {
-        st.meta.add_label("subagent");
-        st.meta.add_label(s);
-    }
-    if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-        st.meta.add_label("subagent");
-    }
+    let str_of = |key: &str| v.get(key).and_then(Value::as_str);
+    let is_true = |key: &str| v.get(key).and_then(Value::as_bool) == Some(true);
+    let view = ClaudeMetaView {
+        cwd: str_of("cwd"),
+        git_branch: str_of("gitBranch"),
+        agent_type: str_of("agentType"),
+        subagent_name: str_of("subagent"),
+        subagent_flag: is_true("subagent"),
+        agent_id: str_of("agentId"),
+        is_sidechain: is_true("isSidechain"),
+    };
+    record_claude_meta(view, st);
 }
 
 pub(super) fn claude_has_meta(line: &[u8]) -> bool {
