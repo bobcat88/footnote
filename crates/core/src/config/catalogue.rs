@@ -152,7 +152,7 @@ fn build_catalogue() -> Vec<OptionSpec> {
             "memory.resident",
             true,
             "Recall by meaning on each prompt, not only by keyword",
-            "A background process keeps the models in RAM until idle_seconds pass; about 280 MB on Windows and 300 MB on Linux with the default pair (BENCHMARKS.md INF-35, #403); some companies forbid resident processes. Recall@3 on real memories 0.91 against keyword 0.77, +13 ms per prompt at p95 (MEMORY-RECALL-SWITCH.md)",
+            "A background process keeps the models in RAM until idle_seconds pass; about 280 MB on Windows and 300 MB on Linux with the default pair (BENCHMARKS.md INF-35, #403); some companies forbid resident processes. Recall@3 on real memories 0.91 against keyword 0.77, +13 ms per prompt at p95",
         ),
         bool_opt(
             "memory.infer_tags",

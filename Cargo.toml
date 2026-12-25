@@ -44,7 +44,7 @@ aho-corasick = "1"
 ignore = "0.4"
 grep-searcher = "0.1"
 grep-regex = "0.1"
-# DeepSeek Harness keeps its sessions zstd-compressed (src/usage.rs); already in the tree through tantivy.
+# DeepSeek Harness keeps its sessions zstd-compressed (src/usage.rs); direct engine dependency (tantivy only enables mmap, stemmer, lz4-compression).
 zstd = { version = "0.14", default-features = false }
 tempfile = "3"
 wait-timeout = "0.2"
