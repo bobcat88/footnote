@@ -217,11 +217,10 @@ fn apply_ignore_rules(
 
 fn read_small_git_pointer(path: &Path) -> Option<String> {
     footnote_core::no_links(path).ok()?;
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 4096 {
+    let f = footnote_core::state::open_regular_read(path).ok()?;
+    if f.metadata().ok()?.len() > 4096 {
         return None;
     }
-    let f = File::open(path).ok()?;
     let mut raw = Vec::new();
     f.take(4097).read_to_end(&mut raw).ok()?;
     if raw.len() > 4096 {
@@ -570,7 +569,11 @@ fn is_binary_prefix(b: &[u8]) -> bool {
 /// 64 KiB from each end for binary bytes / secret patterns and counts lines in one pass unless huge. `None` for a
 /// binary file (`Read` answers those itself) or an I/O error.
 fn inspect_file(path: &Path, size: u64) -> Option<FileCheck> {
-    let mut file = File::open(path).ok()?;
+    footnote_core::no_links(path).ok()?;
+    let mut file = footnote_core::state::open_regular_read(path).ok()?;
+    if file.metadata().ok()?.len() != size {
+        return None;
+    }
     if size <= 2 * EDGE {
         let mut buf = Vec::new();
         file.take(2 * EDGE + 1).read_to_end(&mut buf).ok()?;
@@ -618,11 +621,15 @@ fn inspect_file(path: &Path, size: u64) -> Option<FileCheck> {
 
 /// Newlines in the file, plus one when the last line has none.
 fn count_lines(file: &mut File, unterminated: bool) -> Option<usize> {
+    let mut limited = file.take(COUNT_MAX + 1);
     let mut buf = vec![0; 1 << 20];
     let mut n = 0;
     loop {
-        let read = file.read(&mut buf).ok()?;
+        let read = limited.read(&mut buf).ok()?;
         if read == 0 {
+            if limited.limit() == 0 {
+                return None;
+            }
             return Some(n + usize::from(unterminated));
         }
         n += buf[..read].iter().filter(|&&b| b == b'\n').count();
@@ -1274,5 +1281,38 @@ mod tests {
                 "/dev/zero blocked or was read"
             );
         }
+    }
+
+    #[test]
+    fn read_small_git_pointer_and_inspect_file_reject_links_and_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let pointer = real_dir.join("ptr");
+        fs::write(&pointer, "gitdir: ../repo\n").unwrap();
+        let huge_ptr = real_dir.join("huge");
+        fs::write(&huge_ptr, vec![b'a'; 4097]).unwrap();
+
+        assert_eq!(
+            read_small_git_pointer(&pointer).as_deref(),
+            Some("gitdir: ../repo\n")
+        );
+        assert_eq!(read_small_git_pointer(&huge_ptr), None);
+        assert_eq!(read_small_git_pointer(&real_dir), None);
+
+        let link_dir = tmp.path().join("linked");
+        make_dir_link(&real_dir, &link_dir);
+        assert_eq!(read_small_git_pointer(&link_dir.join("ptr")), None);
+
+        let log = real_dir.join("sample.log");
+        let content = numbered_lines(10);
+        fs::write(&log, &content).unwrap();
+        let size = content.len() as u64;
+        let check = inspect_file(&log, size).unwrap();
+        assert_eq!(check.lines, Some(10));
+        assert!(!check.has_secret);
+        // Size mismatch or link traversal fails open (`None`).
+        assert!(inspect_file(&log, size + 1).is_none());
+        assert!(inspect_file(&link_dir.join("sample.log"), size).is_none());
     }
 }

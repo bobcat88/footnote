@@ -6,8 +6,6 @@ use super::ctx::Ctx;
 #[cfg(feature = "code")]
 use std::collections::BTreeMap;
 #[cfg(feature = "code")]
-use std::fs::File;
-#[cfg(feature = "code")]
 use std::io::Read;
 #[cfg(feature = "code")]
 use std::path::Path;
@@ -22,13 +20,8 @@ const MAX_GRAPH_HASHES: usize = 64;
 #[cfg(feature = "code")]
 fn hash_regular_file(ctx: &Ctx, rel: &str) -> Option<String> {
     let abs = ctx.abs(rel)?;
-    let meta = std::fs::symlink_metadata(&abs).ok()?;
-    if !meta.is_file() || meta.len() > HASH_MAX_BYTES {
-        return None;
-    }
-    let file = File::open(&abs).ok()?;
-    let opened_meta = file.metadata().ok()?;
-    if !opened_meta.is_file() || opened_meta.len() > HASH_MAX_BYTES {
+    let file = footnote_core::state::open_regular_read(&abs).ok()?;
+    if file.metadata().ok()?.len() > HASH_MAX_BYTES {
         return None;
     }
     let mut limited = file.take(HASH_MAX_BYTES + 1);
@@ -213,4 +206,47 @@ pub(super) fn query_code_graph(_ctx: &Ctx) -> (&'static str, Finding) {
             "this build has no Footnote Code, so function sizes are not measured",
         ),
     )
+}
+
+#[cfg(all(test, feature = "code"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_regular_file_hashes_regular_and_rejects_links_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("ext.rs"), "fn ext() {}\n").unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+
+        let huge = dir.path().join("huge.rs");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(HASH_MAX_BYTES + 1)
+            .unwrap();
+
+        let link_dir = dir.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(outside.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let ctx = Ctx::open(dir.path()).unwrap();
+        assert_eq!(
+            hash_regular_file(&ctx, "main.rs"),
+            Some(footnote_core::hash(b"fn main() {}\n"))
+        );
+        assert_eq!(hash_regular_file(&ctx, "folder"), None);
+        assert_eq!(hash_regular_file(&ctx, "huge.rs"), None);
+        assert_eq!(hash_regular_file(&ctx, "linked/ext.rs"), None);
+    }
 }

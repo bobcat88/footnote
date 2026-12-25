@@ -61,6 +61,8 @@ pub(crate) struct CodeGraphPool {
 struct PoolState {
     /// Idle handles per graph, oldest first. All handles of one graph share its stamp.
     entries: HashMap<PathBuf, Vec<PooledConn>>,
+    /// Bumped on `evict` and `clear` so a checkout spanning an eviction is dropped instead of re-pooled.
+    generation: u64,
     closed: bool,
 }
 
@@ -175,9 +177,10 @@ impl CodeGraphPool {
         let key = pool_key(db);
         let stamp_before = read_stamp(db);
         let (lock, changed) = &*self.inner;
-        let pooled = {
+        let (pooled, generation) = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.entries.remove(&key).and_then(|mut handles| {
+            let generation = guard.generation;
+            let pooled = guard.entries.remove(&key).and_then(|mut handles| {
                 changed.notify_one();
                 // The newest handle: a stale stamp or an expired newest one drops the whole bucket.
                 let entry = handles.pop().filter(|h| {
@@ -188,7 +191,8 @@ impl CodeGraphPool {
                     guard.entries.insert(key.clone(), handles);
                 }
                 Some(entry.conn)
-            })
+            });
+            (pooled, generation)
         };
 
         let conn = match pooled {
@@ -205,17 +209,25 @@ impl CodeGraphPool {
         match stamp_after {
             None => self.evict(db),
             Some(stamp) if out.is_ok() => {
-                self.ensure_reaper();
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(
-                    key,
-                    PooledConn {
-                        conn,
-                        stamp,
-                        last_used: Instant::now(),
-                    },
-                );
-                changed.notify_one();
+                let mut inserted = false;
+                {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.generation == generation {
+                        guard.insert(
+                            key,
+                            PooledConn {
+                                conn,
+                                stamp,
+                                last_used: Instant::now(),
+                            },
+                        );
+                        changed.notify_one();
+                        inserted = true;
+                    }
+                }
+                if inserted {
+                    self.ensure_reaper();
+                }
             }
             Some(_) => {}
         }
@@ -232,16 +244,16 @@ impl CodeGraphPool {
         if key != db {
             guard.entries.remove(db);
         }
+        guard.generation = guard.generation.wrapping_add(1);
         changed.notify_one();
     }
 
     /// Drop all pooled connections (e.g. when the daemon enters idle unload).
     pub(crate) fn clear(&self) {
         let (lock, changed) = &*self.inner;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .clear();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.clear();
+        guard.generation = guard.generation.wrapping_add(1);
         changed.notify_one();
     }
 
@@ -714,5 +726,57 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn evict_or_clear_during_with_conn_prevents_reinsertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        write_test_sqlite(&db, "gen");
+        let pool = CodeGraphPool::new(Duration::from_secs(60));
+
+        // Warm the pool so `with_conn` pops a cached handle, then evict while `f` is running.
+        pool.with_conn(&db, |_| Ok(())).unwrap();
+        assert_eq!(pool.len(), 1);
+        pool.with_conn(&db, |_| {
+            pool.evict(&db);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            pool.len(),
+            0,
+            "evict during with_conn must drop the popped handle"
+        );
+
+        // Evict while a freshly opened handle is checked out.
+        pool.with_conn(&db, |_| {
+            pool.evict(&db);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            pool.len(),
+            0,
+            "evict during with_conn must drop a fresh handle"
+        );
+
+        // Warm again, then clear while `f` is running.
+        pool.with_conn(&db, |_| Ok(())).unwrap();
+        assert_eq!(pool.len(), 1);
+        pool.with_conn(&db, |_| {
+            pool.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            pool.len(),
+            0,
+            "clear during with_conn must drop the popped handle"
+        );
+
+        // Subsequent checkout without eviction pools normally.
+        pool.with_conn(&db, |_| Ok(())).unwrap();
+        assert_eq!(pool.len(), 1);
     }
 }
