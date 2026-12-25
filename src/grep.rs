@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -38,9 +38,13 @@ fn has_git_segment(path: &Path) -> bool {
         .any(|c| is_git_segment(&c.as_os_str().to_string_lossy()))
 }
 
+/// `.footnoteignore` rules that apply under one directory, nearest first.
+type IgnoreChain = Arc<[Arc<Gitignore>]>;
+
 #[derive(Default)]
 pub(crate) struct FootnoteIgnore {
-    directories: HashMap<PathBuf, Option<Gitignore>>,
+    /// Per directory: its rules and those of every directory above it, up to the filesystem root.
+    chains: HashMap<PathBuf, IgnoreChain>,
 }
 
 impl FootnoteIgnore {
@@ -50,26 +54,50 @@ impl FootnoteIgnore {
 
     // Apply these exclusions separately so an explicit path or --glob cannot override them.
     pub(crate) fn ignores(&mut self, path: &Path, is_dir: bool) -> bool {
-        for parent in path.ancestors().skip(1) {
-            if !self.directories.contains_key(parent) {
-                let file = parent.join(".footnoteignore");
-                let rules = (file.is_file() && !footnote_core::is_link(&file)).then(|| {
-                    let mut builder = GitignoreBuilder::new(parent);
-                    let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
-                    builder.add(file);
-                    builder.build().unwrap_or_else(|_| Gitignore::empty())
-                });
-                self.directories.insert(parent.to_path_buf(), rules);
-            }
-            if self.directories[parent]
-                .as_ref()
-                .is_some_and(|rules| rules.matched_path_or_any_parents(path, is_dir).is_ignore())
-            {
-                return true;
-            }
-        }
-        false
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        self.chain(parent)
+            .iter()
+            .any(|rules| rules.matched_path_or_any_parents(path, is_dir).is_ignore())
     }
+
+    fn chain(&mut self, dir: &Path) -> IgnoreChain {
+        if let Some(chain) = self.chains.get(dir) {
+            return Arc::clone(chain);
+        }
+        let mut missing = Vec::new();
+        let mut chain: IgnoreChain = Arc::from(Vec::new());
+        for ancestor in dir.ancestors() {
+            if let Some(known) = self.chains.get(ancestor) {
+                chain = Arc::clone(known);
+                break;
+            }
+            missing.push(ancestor);
+        }
+        for dir in missing.into_iter().rev() {
+            if let Some(own) = load_footnote_ignore(dir) {
+                chain = std::iter::once(Arc::new(own))
+                    .chain(chain.iter().cloned())
+                    .collect();
+            }
+            self.chains.insert(dir.to_path_buf(), Arc::clone(&chain));
+        }
+        chain
+    }
+}
+
+/// The rules of `dir/.footnoteignore`; a link or reparse point is never followed.
+fn load_footnote_ignore(dir: &Path) -> Option<Gitignore> {
+    let file = dir.join(".footnoteignore");
+    let meta = std::fs::symlink_metadata(&file).ok()?;
+    if footnote_core::is_link_meta(&meta) || !meta.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
+    builder.add(file);
+    Some(builder.build().unwrap_or_else(|_| Gitignore::empty()))
 }
 
 pub struct Options<'a> {
@@ -542,6 +570,25 @@ mod tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn cached_ignore_chains_keep_every_ancestor_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let deep = root.join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(dir.path().join(".footnoteignore"), "above.rs\n").unwrap();
+        std::fs::write(root.join("a").join(".footnoteignore"), "mid.rs\n").unwrap();
+        let mut ignore = FootnoteIgnore::with_root(root.clone());
+        // Twice: the second round answers from the cached chains.
+        for _ in 0..2 {
+            assert!(ignore.ignores(&root.join("above.rs"), false));
+            assert!(ignore.ignores(&deep.join("above.rs"), false));
+            assert!(ignore.ignores(&deep.join("mid.rs"), false));
+            assert!(!ignore.ignores(&root.join("mid.rs"), false));
+            assert!(!ignore.ignores(&deep.join("kept.rs"), false));
+        }
+    }
 
     #[test]
     fn grep_blocks_git_explicit_targets_and_symlink_ignore() {

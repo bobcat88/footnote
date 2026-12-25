@@ -223,6 +223,7 @@ CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL UNIQUE, name TEX
   signature TEXT NOT NULL, file_id INTEGER REFERENCES files(id), line INTEGER, end_line INTEGER);
 CREATE INDEX symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS symbols_file_line ON symbols(file_id, line);
+CREATE INDEX IF NOT EXISTS symbols_module_file ON symbols(file_id, name, line, end_line) WHERE kind = 'module';
 CREATE TABLE refs(symbol_id INTEGER NOT NULL REFERENCES symbols(id), file_id INTEGER NOT NULL REFERENCES files(id),
   line INTEGER NOT NULL, caller_id INTEGER REFERENCES symbols(id), origin TEXT NOT NULL);
 CREATE INDEX refs_symbol ON refs(symbol_id, caller_id, file_id, line, origin);

@@ -61,6 +61,21 @@ pub(super) fn is_git_component(seg: &std::ffi::OsStr) -> bool {
     footnote_code::read::is_git_segment(&seg.to_string_lossy())
 }
 
+/// Link or reparse point, told from what the walker already holds: on Windows the directory listing carries the
+/// attributes; elsewhere the entry's type says "symlink".
+fn walked_link(entry: &ignore::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        entry
+            .metadata()
+            .is_ok_and(|m| footnote_core::is_link_meta(&m))
+    }
+    #[cfg(not(windows))]
+    {
+        entry.path_is_symlink()
+    }
+}
+
 pub(super) fn code_search(
     root: &Path,
     patterns: &[String],
@@ -79,29 +94,41 @@ pub(super) const MAX_SEARCH_FILES: usize = 50_000;
 
 pub(super) const MAX_SEARCH_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// One file's regex hits per pattern index, each capped at `max` (the most the merge can ever keep).
+/// [`scan_file_hits_into`] with a buffer of its own.
+#[cfg(test)]
 pub(super) fn scan_file_hits(
     path: &Path,
     res: &[Option<&regex::Regex>],
     max: usize,
     read: &std::sync::atomic::AtomicUsize,
 ) -> Vec<Vec<(usize, String)>> {
+    scan_file_hits_into(path, res, max, read, &mut Vec::new())
+}
+
+/// One file's regex hits per pattern index, each capped at `max` (the most the merge can ever keep). `bytes` is scratch
+/// space reused across files. The one link, type and size check of a read file happens here, next to the open.
+pub(super) fn scan_file_hits_into(
+    path: &Path,
+    res: &[Option<&regex::Regex>],
+    max: usize,
+    read: &std::sync::atomic::AtomicUsize,
+    bytes: &mut Vec<u8>,
+) -> Vec<Vec<(usize, String)>> {
     use std::io::Read as _;
     const SCAN_NONE: Vec<(usize, String)> = Vec::new();
     let mut hits = vec![SCAN_NONE; res.len()];
-    if footnote_core::is_link(path)
-        || !std::fs::symlink_metadata(path)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-    {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| {
+        !footnote_core::is_link_meta(&m) && m.is_file() && m.len() <= MAX_SEARCH_FILE_BYTES
+    }) {
         return hits;
     }
     let Ok(file) = std::fs::File::open(path) else {
         return hits;
     };
-    let mut bytes = Vec::new();
+    bytes.clear();
     if file
         .take(MAX_SEARCH_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
+        .read_to_end(bytes)
         .is_err()
         || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
     {
@@ -111,7 +138,7 @@ pub(super) fn scan_file_hits(
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return hits;
     }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
+    let Ok(text) = std::str::from_utf8(bytes) else {
         return hits;
     };
     for (idx, re) in res.iter().enumerate() {
@@ -227,7 +254,11 @@ pub(super) fn code_search_with_limits(
             .follow_links(false)
             .hidden(false)
             .filter_entry(move |e| {
-                if std::time::Instant::now() >= deadline {
+                // The clock is read per directory; the chunk and scan loops check it for files.
+                let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                if walk_timed_out.load(std::sync::atomic::Ordering::Relaxed)
+                    || (is_dir && std::time::Instant::now() >= deadline)
+                {
                     walk_timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
@@ -238,10 +269,9 @@ pub(super) fn code_search_with_limits(
                 if p.components().any(|c| is_git_component(c.as_os_str())) {
                     return false;
                 }
-                if footnote_core::is_link(p) {
+                if walked_link(e) {
                     return false;
                 }
-                let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
                 !walk_ignore
                     .lock()
                     .map(|mut ig| ig.ignores(p, is_dir))
@@ -258,23 +288,21 @@ pub(super) fn code_search_with_limits(
             .collect();
         let chunk = chunk.max(1);
         let threads = threads.max(1);
+        // One read buffer per thread, kept across chunks.
+        let mut buffers: Vec<Vec<u8>> = vec![Vec::new(); threads];
         let mut files = walker.filter_map(|entry| {
-            let path = entry.path();
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) || footnote_core::is_link(path) {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 return None;
             }
             // The walk starts at the canonical root, skips links and applies the ignore rules to this same path in
             // `filter_entry`, so the entry's path is already canonical and checked: no second canonicalize or ignore pass.
+            let path = entry.path();
             let rel = path
                 .strip_prefix(&canon_root)
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let readable = needs_read
-                && entry
-                    .metadata()
-                    .is_ok_and(|m| m.len() <= MAX_SEARCH_FILE_BYTES);
-            Some((rel, entry.into_path(), readable))
+            Some((rel, entry.into_path()))
         });
         'walk: loop {
             if timed_out.load(std::sync::atomic::Ordering::Relaxed)
@@ -301,28 +329,39 @@ pub(super) fn code_search_with_limits(
             }
             files_walked = files_walked.saturating_add(batch.len());
             // Read and match in parallel; the hits are independent of other files and capped at `max_matches`.
-            let scan = |(_, path, readable): &(String, PathBuf, bool)| {
+            let scan = |(_, path): &(String, PathBuf), bytes: &mut Vec<u8>| {
                 if timed_out.load(std::sync::atomic::Ordering::Relaxed)
                     || std::time::Instant::now() >= deadline
                 {
                     timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
                     return None;
                 }
-                Some(if *readable {
-                    scan_file_hits(path, &regexes, max_matches, &files_read)
+                Some(if needs_read {
+                    scan_file_hits_into(path, &regexes, max_matches, &files_read, bytes)
                 } else {
                     Vec::new()
                 })
             };
             type FileHits = Vec<Vec<(usize, String)>>;
             let hits: Vec<Option<FileHits>> = if threads == 1 || batch.len() == 1 {
-                batch.iter().map(scan).collect()
+                batch
+                    .iter()
+                    .map(|file| scan(file, &mut buffers[0]))
+                    .collect()
             } else {
                 let per = batch.len().div_ceil(threads);
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = batch
                         .chunks(per)
-                        .map(|part| scope.spawn(|| part.iter().map(scan).collect::<Vec<_>>()))
+                        .zip(&mut buffers)
+                        .map(|(part, bytes)| {
+                            let scan = &scan;
+                            scope.spawn(move || {
+                                part.iter()
+                                    .map(|file| scan(file, bytes))
+                                    .collect::<Vec<_>>()
+                            })
+                        })
                         .collect();
                     handles
                         .into_iter()
@@ -331,7 +370,7 @@ pub(super) fn code_search_with_limits(
                 })
             };
             // Merge in walk order, with the same per-file steps and cut-off as a sequential search.
-            for ((rel, _, _), maybe_hits) in batch.iter().zip(hits) {
+            for ((rel, _), maybe_hits) in batch.iter().zip(hits) {
                 let Some(file_hits) = maybe_hits else {
                     walk_truncated = true;
                     break 'walk;

@@ -6,7 +6,7 @@ use super::lex::{
     parse_rust_enum_variant, parse_rust_fn_name, strip_comments_lang, to_kebab_case,
 };
 use super::mainframe::{scan_cobol_exec_io, scan_jcl_dd_io};
-use super::sql::extract_sql_tables;
+use super::sql::{extract_sql_tables, looks_like_sql_context};
 use super::{Collector, Direction, IoCategory};
 use aho_corasick::AhoCorasick;
 use std::sync::OnceLock;
@@ -54,6 +54,17 @@ pub(super) fn analyze_source_file_mode(
     );
     let is_go = ext == "go";
     let is_java = ext == "java";
+
+    // A bridge pass keeps HTTP routes and tables. Outside `.sql`, both need a quoted route or a SQL keyword somewhere;
+    // the Rust CLI and Tauri routes need neither.
+    if routes_and_tables_only
+        && !is_sql_file
+        && !text.contains(['"', '\'', '`'])
+        && !looks_like_sql_context(text)
+        && !(is_rust && (text.contains("Subcommand") || text.contains("tauri::command")))
+    {
+        return;
+    }
 
     let mut in_block_comment = false;
     let mut in_rust_subcommand_enum = false;

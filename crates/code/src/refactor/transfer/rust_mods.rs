@@ -1,7 +1,6 @@
 //! Rust cross-boundary visibility checks and parent mod declaration editing.
 
 use super::super::decls::is_top_decl_kind;
-use super::super::graph::read_live_file_with_guard;
 use super::super::rust_mod::{
     RustCrate, RustModPath, find_rust_parent_files, flatten_rust_path_nodes, resolve_rust_segs,
     resolved_matches_mod, rust_crate_for_file, rust_module_path,
@@ -27,11 +26,10 @@ pub(super) fn remove_dissolved_rust_mod_decls(
     conflicts: &mut Vec<RefactorConflict>,
 ) -> Result<()> {
     for parent_file in find_rust_parent_files(root, crates, old_mod, files) {
-        let Ok(plive) = read_live_file_with_guard(guard, &parent_file) else {
+        let Ok(parent) = plan_cache.load(guard, &parent_file, CodeLang::Rust) else {
             continue;
         };
-        let ptree =
-            plan_cache.parse_text(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
+        let (plive, ptree) = (&parent.live, parent.tree()?);
         let old_name = old_mod.segments.last().map(String::as_str).unwrap_or("");
         if let Some(RustModDecl { span, attrs, .. }) =
             find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
@@ -106,11 +104,10 @@ pub(super) fn check_rust_cross_boundary_visibility(
     }
 
     // 1. Check `pub(super)` or private items inside `from_live` referenced by other files.
-    let tree = plan_cache.parse_text(
-        CodeLang::Rust,
-        &from_live.guarded.rel_path,
-        &from_live.guarded.text,
-    )?;
+    let from_file = plan_cache
+        .load(guard, &from_live.guarded.rel_path, CodeLang::Rust)
+        .map_err(|c| anyhow::anyhow!(c.detail))?;
+    let tree = from_file.tree()?;
     let mut pub_super_items: Vec<(String, usize)> = Vec::new();
     let mut private_items: Vec<(String, usize)> = Vec::new();
     let mut cur = tree.root_node().walk();
@@ -139,18 +136,20 @@ pub(super) fn check_rust_cross_boundary_visibility(
 
     // Check DB refs from outside `from_live` pointing to `pub(super)` / private defs in `from_live`.
     let from_rel = &from_live.guarded.rel_path;
-    for d in graph.defs.iter().filter(|d| d.path == *from_rel) {
-        let is_restricted = pub_super_items
-            .iter()
-            .any(|(n, l)| n == &d.name && *l == d.line)
-            || private_items
+    let restricted: Vec<_> = graph
+        .defs_in_file(from_rel)?
+        .into_iter()
+        .filter(|d| {
+            pub_super_items
                 .iter()
-                .any(|(n, l)| n == &d.name && *l == d.line);
-        if !is_restricted {
-            continue;
-        }
-        if let Some(ext_ref) = graph
-            .refs
+                .chain(&private_items)
+                .any(|(n, l)| n == &d.name && *l == d.line)
+        })
+        .collect();
+    let restricted_ids: Vec<i64> = restricted.iter().map(|d| d.id).collect();
+    let refs = graph.refs_to(&restricted_ids)?;
+    for d in &restricted {
+        if let Some(ext_ref) = refs
             .iter()
             .find(|r| r.symbol_id == d.id && r.path != *from_rel)
         {
@@ -492,14 +491,10 @@ pub(super) fn plan_rust_mod_updates_on_move(
     if old_mod.crate_src_dir == new_mod.crate_src_dir && old_parent_segs == new_parent_segs {
         // Same parent module: simply rename `mod old_name;` -> `mod new_name;` in parent file(s).
         for pf in old_parents {
-            let Ok(plive) = read_live_file_with_guard(guard, &pf) else {
+            let Ok(parent) = plan_cache.load(guard, &pf, CodeLang::Rust) else {
                 continue;
             };
-            let ptree = plan_cache.parse_text(
-                CodeLang::Rust,
-                &plive.guarded.rel_path,
-                &plive.guarded.text,
-            )?;
+            let (plive, ptree) = (&parent.live, parent.tree()?);
             if let Some(((sb, eb, line), _vis)) =
                 find_rust_mod_name_span(ptree.root_node(), plive.bytes(), old_name)
             {
@@ -528,14 +523,10 @@ pub(super) fn plan_rust_mod_updates_on_move(
         let sub_dir_mod = &new_mod.segments[0];
         let new_mod_rs = format!("{}/{sub_dir_mod}/mod.rs", new_mod.crate_src_dir);
         for pf in &old_parents {
-            let Ok(plive) = read_live_file_with_guard(guard, pf) else {
+            let Ok(parent) = plan_cache.load(guard, pf, CodeLang::Rust) else {
                 continue;
             };
-            let ptree = plan_cache.parse_text(
-                CodeLang::Rust,
-                &plive.guarded.rel_path,
-                &plive.guarded.text,
-            )?;
+            let (plive, ptree) = (&parent.live, parent.tree()?);
             if let Some(RustModDecl { span, vis, attrs }) =
                 find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
                 && let Some(((sb, eb, line), _)) =
@@ -577,11 +568,10 @@ pub(super) fn plan_rust_mod_updates_on_move(
 
     // Remove `mod old_name;` from old parent files.
     for pf in old_parents {
-        let Ok(plive) = read_live_file_with_guard(guard, &pf) else {
+        let Ok(parent) = plan_cache.load(guard, &pf, CodeLang::Rust) else {
             continue;
         };
-        let ptree =
-            plan_cache.parse_text(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
+        let (plive, ptree) = (&parent.live, parent.tree()?);
         if let Some(RustModDecl { span, vis, attrs }) =
             find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
         {
@@ -613,7 +603,7 @@ pub(super) fn plan_rust_mod_updates_on_move(
     }
 
     if let Some(npf) = new_parents.first() {
-        let Ok(nlive) = read_live_file_with_guard(guard, npf) else {
+        let Ok(parent) = plan_cache.load(guard, npf, CodeLang::Rust) else {
             conflicts.push(RefactorConflict::at(
                 "io_error",
                 npf,
@@ -622,8 +612,7 @@ pub(super) fn plan_rust_mod_updates_on_move(
             ));
             return Ok(());
         };
-        let ntree =
-            plan_cache.parse_text(CodeLang::Rust, &nlive.guarded.rel_path, &nlive.guarded.text)?;
+        let (nlive, ntree) = (&parent.live, parent.tree()?);
         if let Some(inline_line) = has_inline_rust_mod(ntree.root_node(), nlive.bytes(), new_name) {
             conflicts.push(RefactorConflict::at(
                 "name_collision",
