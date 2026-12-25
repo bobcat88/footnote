@@ -91,8 +91,7 @@ pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<
     lock_file.lock()?;
     let _guard = FileUnlockGuard(lock_file);
 
-    crate::no_links(path).map_err(std::io::Error::other)?;
-    let should_rotate = match std::fs::symlink_metadata(path) {
+    let should_rotate = match crate::no_links_leaf_meta(path).map_err(std::io::Error::other)? {
         Ok(m) => {
             if crate::is_link_meta(&m) {
                 return Err(std::io::Error::other(
@@ -246,7 +245,9 @@ fn reject_parent_dir(path: &Path) -> Result<()> {
 /// the user and SYSTEM keep access; files created inside inherit that.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     reject_parent_dir(dir)?;
-    crate::no_links(dir)?;
+    if crate::no_links_leaf_meta(dir)?.is_ok_and(|meta| meta.is_dir()) {
+        return Ok(());
+    }
     let mut missing = Vec::new();
     let mut cur = dir;
     while !cur.as_os_str().is_empty() {
@@ -315,9 +316,8 @@ fn create_private_dir_unix(dir: &Path) -> Result<()> {
 /// for secrets written outside the private state folder, such as a `docs keygen` signing key.
 pub fn make_file_private(path: &Path) -> Result<()> {
     reject_parent_dir(path)?;
-    crate::no_links(path)?;
     let meta =
-        std::fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+        crate::no_links_leaf_meta(path)?.with_context(|| format!("inspect {}", path.display()))?;
     if crate::is_link_meta(&meta) {
         bail!(
             "symlinks/reparse points are not allowed: {}",
@@ -354,8 +354,7 @@ pub fn make_file_private(path: &Path) -> Result<()> {
 /// inherited ACEs (`INHERITED_ACE`).
 pub fn fix_private_dir(dir: &Path) -> Result<()> {
     reject_parent_dir(dir)?;
-    crate::no_links(dir)?;
-    let meta = match std::fs::symlink_metadata(dir) {
+    let meta = match crate::no_links_leaf_meta(dir)? {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
@@ -1014,8 +1013,7 @@ fn write_private_lazy<'a>(
     path: &Path,
     make_bytes: impl FnOnce() -> Result<std::borrow::Cow<'a, [u8]>>,
 ) -> Result<bool> {
-    crate::no_links(path)?;
-    match std::fs::symlink_metadata(path) {
+    match crate::no_links_leaf_meta(path)? {
         Ok(meta) if meta.is_file() => {
             #[cfg(windows)]
             {

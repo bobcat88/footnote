@@ -184,22 +184,55 @@ pub(crate) fn root(state: &Path) -> PathBuf {
 
 /// Every `(site, version, db)` in the cache, oldest version first within a site.
 pub(crate) fn entries(state: &Path) -> Vec<(String, String, PathBuf)> {
+    let dir = root(state);
+    footnote_core::stamped::get_or_load(&dir, |watch| {
+        watch.path(&dir);
+        footnote_core::no_links(&dir)?;
+        Ok(scan_entries(&dir, watch))
+    })
+    .map(|found| (*found).clone())
+    .unwrap_or_default()
+}
+
+/// [`entries`] read from disk. A listing that failed part way is returned as it is and not cached.
+fn scan_entries(
+    dir: &Path,
+    watch: &mut footnote_core::stamped::Watch,
+) -> Vec<(String, String, PathBuf)> {
     let mut out: Vec<(String, String, PathBuf)> = Vec::new();
-    for site in std::fs::read_dir(root(state))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let sites = match std::fs::read_dir(dir) {
+        Ok(sites) => Some(sites),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                watch.uncacheable();
+            }
+            None
+        }
+    };
+    for site in sites.into_iter().flatten() {
+        let Ok(site) = site else {
+            watch.uncacheable();
+            continue;
+        };
         // Site names Footnote writes are ASCII (`safe`). A lossy copy of any other name could make two folders one site,
         // and `prune` would delete the database of one of them (#910).
         let Ok(name) = site.file_name().into_string() else {
             continue;
         };
-        for f in std::fs::read_dir(site.path())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+        // A plain file holds no versions; a link is followed below, and watching it keeps the listing out of the cache.
+        if site.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        watch.path(&site.path());
+        let Ok(files) = std::fs::read_dir(site.path()) else {
+            watch.uncacheable();
+            continue;
+        };
+        for f in files {
+            let Ok(f) = f else {
+                watch.uncacheable();
+                continue;
+            };
             let p = f.path();
             if let Some(v) = p
                 .file_name()

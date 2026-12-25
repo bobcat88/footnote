@@ -9,6 +9,7 @@
 //! suggested in place of the curated skill of the same name, its project's version first.
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -129,12 +130,12 @@ fn collect_skill_entries(folders: &[PathBuf]) -> Result<(Map<String, Value>, usi
     Ok((found, skipped))
 }
 
-fn count_skills_in(folders: &[PathBuf]) -> usize {
+/// The distinct skill file stems under `folders` (folders that are not there hold none).
+fn skill_stems(folders: &[PathBuf]) -> HashSet<String> {
     let existing: Vec<PathBuf> = folders.iter().filter(|p| p.is_dir()).cloned().collect();
-    if existing.is_empty() {
-        return 0;
-    }
-    collect_skill_entries(&existing).map_or(0, |(found, _)| found.len())
+    collect_skill_entries(&existing)
+        .map(|(found, _)| found.into_iter().map(|(stem, _)| stem).collect())
+        .unwrap_or_default()
 }
 
 /// `footnote skills index <theme> <folders>`: every SKILL.md under the folders, the first of each name kept.
@@ -352,9 +353,8 @@ pub(crate) fn clear_index(state: &Path, theme: &str) -> Result<()> {
         let n = e.file_name().to_string_lossy().into_owned();
         if n == format!("{theme}.json") || n.starts_with(&format!("{theme}.db")) {
             let p = e.path();
-            footnote_core::no_links(&p)?;
             // The keyword index keeps a folder next to the database.
-            if p.is_dir() {
+            if footnote_core::no_links_leaf_meta(&p)?.is_ok_and(|m| m.is_dir()) {
                 fs::remove_dir_all(&p)
             } else {
                 fs::remove_file(&p)
@@ -386,7 +386,16 @@ pub fn discover_in(home: &Path) -> Vec<DetectedTheme> {
         .filter(|p| p.is_dir())
         .collect();
     if !cc_folders.is_empty() {
-        let combined = count_skills_in(&cc_folders);
+        // Each folder is walked once: the split below reuses what the combined count read.
+        let stems: Vec<(PathBuf, HashSet<String>)> = cc_folders
+            .iter()
+            .map(|f| (f.clone(), skill_stems(std::slice::from_ref(f))))
+            .collect();
+        let combined = stems
+            .iter()
+            .flat_map(|(_, s)| s)
+            .collect::<HashSet<_>>()
+            .len();
         if combined > 0 && combined <= MAX_SKILLS {
             detected.push(DetectedTheme {
                 theme: "claude-codex".into(),
@@ -395,15 +404,16 @@ pub fn discover_in(home: &Path) -> Vec<DetectedTheme> {
             });
         } else if combined > MAX_SKILLS {
             for (theme, dir_path) in [("claude", claude), ("codex", codex)] {
-                if dir_path.is_dir() {
-                    let count = count_skills_in(std::slice::from_ref(&dir_path));
-                    if count > 0 {
-                        detected.push(DetectedTheme {
-                            theme: theme.into(),
-                            folders: vec![dir_path],
-                            skills: count,
-                        });
-                    }
+                let count = stems
+                    .iter()
+                    .find(|(f, _)| *f == dir_path)
+                    .map_or(0, |(_, s)| s.len());
+                if count > 0 {
+                    detected.push(DetectedTheme {
+                        theme: theme.into(),
+                        folders: vec![dir_path],
+                        skills: count,
+                    });
                 }
             }
         }
@@ -411,7 +421,7 @@ pub fn discover_in(home: &Path) -> Vec<DetectedTheme> {
 
     let agents = home.join(".agents").join("skills");
     if agents.is_dir() {
-        let count = count_skills_in(std::slice::from_ref(&agents));
+        let count = skill_stems(std::slice::from_ref(&agents)).len();
         if count > 0 {
             detected.push(DetectedTheme {
                 theme: "agents".into(),
@@ -441,7 +451,7 @@ pub fn discover_in(home: &Path) -> Vec<DetectedTheme> {
         agy_folders.extend(extra);
     }
     if !agy_folders.is_empty() {
-        let count = count_skills_in(&agy_folders);
+        let count = skill_stems(&agy_folders).len();
         if count > 0 {
             detected.push(DetectedTheme {
                 theme: "antigravity".into(),
@@ -523,8 +533,7 @@ pub fn remove(state: &Path, theme: &str) -> Result<Value> {
             n == theme || n == format!("{theme}.json") || n.starts_with(&format!("{theme}.db"));
         if ours {
             let p = e.path();
-            footnote_core::no_links(&p)?;
-            if p.is_dir() {
+            if footnote_core::no_links_leaf_meta(&p)?.is_ok_and(|m| m.is_dir()) {
                 fs::remove_dir_all(&p)
             } else {
                 fs::remove_file(&p)
@@ -550,8 +559,13 @@ pub(crate) fn themes_on(state: &Path) -> Vec<(String, Map<String, Value>)> {
                 .strip_suffix(".json")?
                 .to_string();
             root.join(format!("{theme}.db")).is_file().then_some(())?;
-            let map = serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
-            Some((theme, map))
+            let path = e.path();
+            let map = footnote_core::stamped::get_or_load(&path, |watch| {
+                watch.path(&path);
+                read_theme_map(&path)?.context("theme map removed")
+            })
+            .ok()?;
+            Some((theme, (*map).clone()))
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -761,12 +775,33 @@ fn lock_mutes(state: &Path) -> Result<fs::File> {
 /// `{"muted": {name: time}, "unmuted": {name: time}}`, times in milliseconds since the epoch.
 pub(crate) fn mutes(state: &Path) -> Value {
     let path = mutes_path(state);
-    footnote_core::no_links(&path)
-        .and_then(|()| footnote_core::bounded_read(&path))
+    if footnote_core::no_links(&path).is_err() {
+        return no_mutes();
+    }
+    footnote_core::stamped::get_or_load(&path, |watch| {
+        watch.path(&path);
+        if !path.try_exists()? {
+            return Ok(no_mutes());
+        }
+        let v: Value = serde_json::from_slice(&footnote_core::bounded_read(&path)?)?;
+        ensure!(v.is_object(), "muted.json is not an object");
+        Ok(v)
+    })
+    .map_or_else(|_| no_mutes(), |v| (*v).clone())
+}
+
+fn no_mutes() -> Value {
+    json!({"muted": {}, "unmuted": {}})
+}
+
+/// [`mutes`] read from disk, for a writer that holds the lock: a cached copy could lose another process's change.
+fn read_mutes(state: &Path) -> Value {
+    // `bounded_read` walks `no_links` itself.
+    footnote_core::bounded_read(&mutes_path(state))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({"muted": {}, "unmuted": {}}))
+        .unwrap_or_else(no_mutes)
 }
 
 use footnote_core::now_ms;
@@ -786,7 +821,7 @@ pub(crate) fn mute_unread_with_rows(
     rows: &[crate::skill_outcomes::OutcomeRow],
 ) -> Result<Vec<String>> {
     let _lock = lock_mutes(state)?;
-    let mut m = mutes(state);
+    let mut m = read_mutes(state);
     let todo: Vec<&String> = names
         .iter()
         .filter(|n| m["muted"].get(n.as_str()).is_none())
@@ -831,7 +866,7 @@ pub(crate) fn mute_unread_with_rows(
 /// `footnote skills unmute <name>`: suggest the skill again; only unread suggestions after now count toward a new mute.
 pub fn unmute(state: &Path, name: &str) -> Result<Value> {
     let _lock = lock_mutes(state)?;
-    let mut m = mutes(state);
+    let mut m = read_mutes(state);
     let was = m["muted"]
         .as_object_mut()
         .and_then(|o| o.remove(name))

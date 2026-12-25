@@ -12,6 +12,7 @@ use crate::cli::{CodeIndexOfferAction, StackWrite};
 use crate::cli::{DocsAction, SkillsAction};
 #[cfg(feature = "memory")]
 use crate::cli::{ExperimentAction, MemoryAction, ProjectsAction};
+use crate::cli::{ProseLintAction, ProsePackAction};
 use anyhow::{Result, bail};
 use clap::Parser;
 use serde_json::{Value, json};
@@ -327,6 +328,7 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         #[cfg(all(feature = "encryption", windows))]
         Action::Personal { .. } => false,
         Action::Serve { .. }
+        | Action::ProseLint { .. }
         | Action::Mcp
         | Action::Install { .. }
         | Action::Update { .. }
@@ -997,6 +999,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
                 status,
                 per_source: per_source.map(usize::from),
                 only: None,
+                only_set: None,
             };
             let models = search_models(&c, mode.as_deref(), model)?;
             if models.is_empty() {
@@ -2640,6 +2643,7 @@ fn action_name(a: &Action) -> &'static str {
         Action::Grep { .. } => "grep",
         Action::Readiness { .. } => "readiness",
         Action::AuditPrefix { .. } => "audit-prefix",
+        Action::ProseLint { .. } => "prose-lint",
     }
 }
 /// Models for a search; empty means lexical. Hybrid is the default whenever the corpus has vectors from installed models
@@ -2882,6 +2886,54 @@ fn parse_cli() -> Option<Cli> {
     }
 }
 
+/// `footnote prose-lint`: 0 clean, 1 on a `FAIL` finding, 2 on a usage or read error.
+fn prose_lint_command(action: &ProseLintAction) -> i32 {
+    use std::io::Write;
+    let report = match action {
+        ProseLintAction::Check {
+            paths,
+            profile,
+            against,
+            pack,
+            max_words,
+            json,
+            sarif,
+            no_config,
+        } => footnote_prose_lint::check(&footnote_prose_lint::Check {
+            paths: paths.clone(),
+            profile: profile.clone(),
+            packs: pack.clone(),
+            against: against.clone(),
+            max_words: *max_words,
+            format: match (*json, *sarif) {
+                (_, true) => footnote_prose_lint::Format::Sarif,
+                (true, false) => footnote_prose_lint::Format::Json,
+                (false, false) => footnote_prose_lint::Format::Text,
+            },
+            config: !*no_config,
+        }),
+        ProseLintAction::Brief { profile } => footnote_prose_lint::brief(profile.as_deref()),
+        ProseLintAction::Explain { id, pack } => footnote_prose_lint::explain(id, pack),
+        ProseLintAction::Pack {
+            action: ProsePackAction::Test { file },
+        } => footnote_prose_lint::pack_test(file),
+    };
+    match report {
+        Ok(report) => match std::io::stdout().write_all(report.stdout.as_bytes()) {
+            // A reader that closed the pipe (`| head`) has what it wanted.
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                eprintln!("footnote: write prose-lint report: {e}");
+                2
+            }
+            _ => report.code,
+        },
+        Err(e) => {
+            eprintln!("footnote prose-lint: {e}");
+            2
+        }
+    }
+}
+
 fn run_cli(cli: Cli) {
     #[cfg(all(feature = "encryption", windows))]
     if let Action::Personal { action } = &cli.command {
@@ -2894,6 +2946,10 @@ fn run_cli(cli: Cli) {
     if let Action::Hook { step } = &cli.command {
         run_hook(step.as_ref());
         return;
+    }
+    // Plain reports and their own exit codes, like `run`: no JSON envelope, no database.
+    if let Action::ProseLint { action } = &cli.command {
+        std::process::exit(prose_lint_command(action));
     }
     #[cfg(feature = "library")]
     {

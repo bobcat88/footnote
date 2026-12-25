@@ -546,7 +546,10 @@ mod query;
 mod tests;
 
 use diff::hunk_symbol_indexes;
-pub use diff::{DiffFile, DiffHunk, DiffStatus, impact_diff, impact_from_diff, parse_unified_diff};
+pub use diff::{
+    DiffFile, DiffHunk, DiffStatus, impact_diff, impact_from_diff, parse_unified_diff,
+    unquote_git_path,
+};
 
 use indexer::{Build, build_locked, project_name, replace_db, roots, write_known};
 pub use indexer::{

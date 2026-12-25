@@ -30,9 +30,12 @@ pub(super) struct ScannedChunk {
     pub(in crate::semantic) signature: String,
 }
 
+/// `CROSS JOIN` keeps `chunks` outer, so rows come in id order without a temp sort (#965).
+const SCAN_CHUNKS_SQL: &str = "SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c CROSS JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id";
+
 /// Every chunk of an indexed source in id order, with its embedding text and signature.
 pub(super) fn scan_chunks(c: &Connection, mut each: impl FnMut(ScannedChunk)) -> Result<()> {
-    let mut s = c.prepare("SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id")?;
+    let mut s = c.prepare(SCAN_CHUNKS_SQL)?;
     let mut rows = s.query([])?;
     while let Some(r) = rows.next()? {
         let (id, sha, revision, heading, text): (i64, String, i64, String, String) =
@@ -371,4 +374,26 @@ pub(super) fn plan_model(
         },
         unmatched,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_chunks_reads_in_id_order_without_a_temp_sort() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&dir.path().join("scan.db"), true).unwrap();
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {SCAN_CHUNKS_SQL}"))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
 }

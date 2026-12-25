@@ -81,6 +81,7 @@ fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Opti
         footnote_search::lexical::flush_idle_tails();
         footnote_search::semantic::unload();
         crate::app::reader_pool::clear();
+        footnote_core::stamped::clear();
         #[cfg(feature = "code")]
         crate::code_pool::global_pool().clear();
         #[cfg(feature = "code")]

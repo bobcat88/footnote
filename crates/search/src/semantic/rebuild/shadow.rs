@@ -443,7 +443,7 @@ pub fn missing_shadow_entries(c: &Connection, model_id: &str) -> Result<Vec<Miss
     {
         let mut s = c.prepare(
             "SELECT c.id, c.heading, c.text
-             FROM chunks c JOIN sources s ON s.id=c.source_id
+             FROM chunks c CROSS JOIN sources s ON s.id=c.source_id
              WHERE s.status='indexed'
              ORDER BY c.id",
         )?;
@@ -714,7 +714,7 @@ fn stage_shadow_batch_impl(
 }
 
 fn evaluate_queries(
-    vectors: &[(i64, Vec<u8>)],
+    vectors: &[(i64, &[u8])],
     dim: usize,
     queries: &[HeldOutQuery],
     use_baseline_query: bool,
@@ -955,9 +955,9 @@ pub fn verify_shadow_space(
         quality_ok = false;
         failures.push("held-out query set must not be empty".to_owned());
     } else if integrity_ok {
-        let mut chunk_vecs: Vec<(i64, Vec<u8>)> = staged_chunks
-            .into_iter()
-            .map(|(id, (_, blob))| (id, blob))
+        let mut chunk_vecs: Vec<(i64, &[u8])> = staged_chunks
+            .iter()
+            .map(|(id, (_, blob))| (*id, blob.as_slice()))
             .collect();
         chunk_vecs.sort_by_key(|(id, _)| *id);
         match evaluate_queries(&chunk_vecs, info.dimension, cfg.held_out, false) {
@@ -986,6 +986,7 @@ pub fn verify_shadow_space(
         }
 
         drop(chunk_vecs);
+        drop(staged_chunks);
         if let Some(bm) = baseline_model {
             let base_dim: Option<i64> = c
                 .query_row(
@@ -1002,7 +1003,9 @@ pub fn verify_shadow_space(
                     ));
                 }
                 Some(bd) if bd > 0 => {
-                    let mut base_vecs = Vec::new();
+                    // All blobs share one buffer; `spans` holds each row's id and end offset.
+                    let mut buffer: Vec<u8> = Vec::new();
+                    let mut spans: Vec<(i64, usize)> = Vec::new();
                     let mut s = c.prepare(
                         "SELECT e.id, e.vector FROM embeddings e
                          JOIN chunks c ON c.id=e.id
@@ -1012,8 +1015,19 @@ pub fn verify_shadow_space(
                     )?;
                     let mut rows = s.query([bm])?;
                     while let Some(r) = rows.next()? {
-                        base_vecs.push((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?));
+                        let id = r.get::<_, i64>(0)?;
+                        buffer.extend_from_slice(r.get_ref(1)?.as_blob()?);
+                        spans.push((id, buffer.len()));
                     }
+                    let mut start = 0;
+                    let base_vecs: Vec<(i64, &[u8])> = spans
+                        .iter()
+                        .map(|&(id, end)| {
+                            let blob = &buffer[start..end];
+                            start = end;
+                            (id, blob)
+                        })
+                        .collect();
                     match evaluate_queries(&base_vecs, bd as usize, cfg.held_out, true) {
                         Ok((b_recall, b_mrr)) => {
                             quality.baseline_recall_at_k = Some(b_recall);

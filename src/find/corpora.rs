@@ -294,10 +294,19 @@ pub(super) fn is_transient_corpus_path(path: &Path) -> bool {
 
 /// The Library corpora this machine knows: every database `footnote index` built or `footnote install` registered.
 pub fn corpora(state: &Path) -> Vec<PathBuf> {
-    std::fs::read(state.join(LIST))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Vec<PathBuf>>(&b).ok())
-        .unwrap_or_default()
+    let path = state.join(LIST);
+    footnote_core::stamped::get_or_load(&path, |watch| {
+        watch.path(&path);
+        footnote_core::no_links(&path)?;
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_slice::<Vec<PathBuf>>(&std::fs::read(
+            &path,
+        )?)?)
+    })
+    .map(|list| (*list).clone())
+    .unwrap_or_default()
 }
 
 pub(super) fn should_skip_auto_corpus(db: &Path, state: &Path) -> bool {

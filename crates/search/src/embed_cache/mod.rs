@@ -29,7 +29,8 @@ pub const DEFAULT_MAX_ENTRIES: usize = 250_000;
 /// Default maximum logical cached bytes (~256 MiB).
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-const CACHE_SCHEMA_VERSION: i64 = 1;
+/// Version 2 stores `embed_cache` `WITHOUT ROWID` with a covering LRU index (#965).
+const CACHE_SCHEMA_VERSION: i64 = 2;
 const LOOKUP_CHUNK: usize = 500;
 const EVICT_BATCH: usize = 256;
 /// Occupancy (percent of either cap) below which cache hits do not refresh LRU recency.
@@ -50,10 +51,13 @@ CREATE TABLE IF NOT EXISTS embed_cache(
     bytes INTEGER NOT NULL,
     last_used INTEGER NOT NULL,
     PRIMARY KEY(model_sha256, content_key)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_embed_cache_lru
-    ON embed_cache(last_used ASC, model_sha256 ASC, content_key ASC);
+    ON embed_cache(last_used ASC, model_sha256 ASC, content_key ASC, bytes);
 ";
+
+const EVICT_CANDIDATES_SQL: &str = "SELECT model_sha256, content_key, bytes FROM embed_cache
+    ORDER BY last_used ASC, model_sha256 ASC, content_key ASC LIMIT ?1";
 
 /// Capacity bounds for [`EmbedCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +284,36 @@ fn write_meta(tx: &Connection, seq: i64, count: usize, bytes: u64) -> Result<()>
     Ok(())
 }
 
+/// Create the current schema. A version 1 table keeps its entries; any other version starts empty.
+fn upgrade_schema(tx: &Connection, version: i64) -> Result<()> {
+    let keep_v1 = version == 1
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='embed_cache')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if keep_v1 {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_embed_cache_lru;
+             ALTER TABLE embed_cache RENAME TO embed_cache_v1;",
+        )?;
+        tx.execute_batch(SCHEMA_SQL)?;
+        tx.execute_batch(
+            "INSERT INTO embed_cache(model_sha256,content_key,recipe,dim,vector,checksum,bytes,last_used)
+             SELECT model_sha256,content_key,recipe,dim,vector,checksum,bytes,last_used FROM embed_cache_v1;
+             DROP TABLE embed_cache_v1;",
+        )?;
+    } else {
+        if version != 0 {
+            tx.execute_batch("DROP TABLE IF EXISTS embed_cache; DROP TABLE IF EXISTS cache_meta;")?;
+        }
+        tx.execute_batch(SCHEMA_SQL)?;
+        write_meta(tx, 0, 0, 0)?;
+    }
+    tx.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
+    Ok(())
+}
+
 fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
     footnote_core::no_links(path)?;
     if let Some(parent) = path.parent()
@@ -293,6 +327,7 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
     )
     .with_context(|| format!("open embed cache {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    conn.set_prepared_statement_cache_capacity(64);
     // Configure incremental auto-vacuum on new databases so evictions reclaim disk pages.
     let av: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
     let uv: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -318,17 +353,12 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
         write_tx(&conn, |tx| {
             let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
             if version != CACHE_SCHEMA_VERSION {
-                if version != 0 {
-                    tx.execute_batch(
-                        "DROP TABLE IF EXISTS embed_cache; DROP TABLE IF EXISTS cache_meta;",
-                    )?;
-                }
-                tx.execute_batch(SCHEMA_SQL)?;
-                write_meta(tx, 0, 0, 0)?;
-                tx.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
+                upgrade_schema(tx, version)?;
             }
             Ok(())
         })?;
+        // Give back the pages of a migrated version 1 table.
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
     }
     // A valid page-one version says nothing about the schema or the other B-trees.
     // Step each access path without scanning every vector or taking a migration write lock.
@@ -612,12 +642,10 @@ impl EmbedCache {
 
             let mut evicted = 0usize;
             while count > self.config.max_entries || total_bytes > self.config.max_bytes {
-                let candidates: Vec<(i64, u64)> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT rowid, bytes FROM embed_cache ORDER BY last_used ASC, model_sha256 ASC, content_key ASC LIMIT ?1",
-                    )?;
+                let candidates: Vec<(String, String, u64)> = {
+                    let mut stmt = tx.prepare_cached(EVICT_CANDIDATES_SQL)?;
                     stmt.query_map([EVICT_BATCH as i64], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+                        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))
                     })?
                     .collect::<rusqlite::Result<_>>()?
                 };
@@ -626,12 +654,14 @@ impl EmbedCache {
                     total_bytes = 0;
                     break;
                 }
-                let mut del = tx.prepare_cached("DELETE FROM embed_cache WHERE rowid=?1")?;
-                for (rowid, b) in candidates {
+                let mut del = tx.prepare_cached(
+                    "DELETE FROM embed_cache WHERE model_sha256=?1 AND content_key=?2",
+                )?;
+                for (model, key, b) in candidates {
                     if count <= self.config.max_entries && total_bytes <= self.config.max_bytes {
                         break;
                     }
-                    del.execute([rowid])?;
+                    del.execute(params![model, key])?;
                     count = count.saturating_sub(1);
                     total_bytes = total_bytes.saturating_sub(b);
                     evicted += 1;
@@ -671,6 +701,52 @@ mod tests;
 #[cfg(test)]
 mod batch_accounting_tests {
     use super::*;
+
+    #[test]
+    fn version_1_cache_migrates_with_its_entries_and_evicts_from_a_covering_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CACHE_FILENAME);
+        let blob = crate::semantic::quantize_vector(&[1.0, 0.0]);
+        let size = entry_size_bytes("m", "k", "r", &blob);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                &SCHEMA_SQL
+                    .replace(" WITHOUT ROWID", "")
+                    .replace("content_key ASC, bytes)", "content_key ASC)"),
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embed_cache VALUES('m','k','r',2,?1,?2,?3,7)",
+                params![
+                    blob,
+                    entry_checksum("m", "k", &blob).as_slice(),
+                    size as i64
+                ],
+            )
+            .unwrap();
+            write_meta(&c, 7, 1, size).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+        assert_eq!(cache.get_batch("m", "r", 2, &["k"]).hits["k"], blob);
+        assert_eq!(cache.stats().unwrap().entries, 1);
+        assert!(cache.conn.prepare("SELECT rowid FROM embed_cache").is_err());
+        let plan: Vec<String> = cache
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {EVICT_CANDIDATES_SQL}"))
+            .unwrap()
+            .query_map([1], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("COVERING INDEX idx_embed_cache_lru"))
+                && !plan.iter().any(|s| s.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
 
     #[test]
     fn duplicate_keys_across_lookup_chunks_count_once() {

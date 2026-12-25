@@ -47,32 +47,50 @@ pub struct DiffFile {
 pub(crate) const MAX_HUNK_LINES_PER_FILE: usize = 512;
 pub(crate) const MAX_HUNK_LINE_BYTES: usize = 512;
 
-pub(crate) fn unquote_git_path(raw: &str) -> String {
+/// Undo git's C-style quoting of a path (`core.quotePath`), including octal byte escapes. An unquoted path is only
+/// trimmed. An escape git does not write keeps the escaped character and drops the backslash.
+#[must_use]
+pub fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return trimmed.to_string();
     };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+    let mut bytes = Vec::with_capacity(inner.len());
+    let src = inner.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'\\' && i + 1 < src.len() {
+            i += 1;
+            match src[i] {
+                b'n' => bytes.push(b'\n'),
+                b'r' => bytes.push(b'\r'),
+                b't' => bytes.push(b'\t'),
+                b'\\' => bytes.push(b'\\'),
+                b'"' => bytes.push(b'"'),
+                b'a' => bytes.push(0x07),
+                b'b' => bytes.push(0x08),
+                b'f' => bytes.push(0x0c),
+                b'v' => bytes.push(0x0b),
+                d @ b'0'..=b'7' => {
+                    let mut val = u16::from(d - b'0');
+                    for _ in 0..2 {
+                        if i + 1 < src.len() && (b'0'..=b'7').contains(&src[i + 1]) {
+                            i += 1;
+                            val = val * 8 + u16::from(src[i] - b'0');
+                        } else {
+                            break;
+                        }
+                    }
+                    bytes.push(val as u8);
                 }
-                None => out.push('\\'),
+                other => bytes.push(other),
             }
         } else {
-            out.push(c);
+            bytes.push(src[i]);
         }
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 pub(crate) fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
@@ -892,5 +910,15 @@ diff --git a/x.rs b/x.rs
                 "mismatch for ({start}, {count})"
             );
         }
+    }
+    #[test]
+    fn unquote_git_path_decodes_git_quoting() {
+        assert_eq!(unquote_git_path("  src/a b.rs "), "src/a b.rs");
+        assert_eq!(unquote_git_path(r#""caf\303\251.rs""#), "café.rs");
+        assert_eq!(
+            unquote_git_path(r#""\a\b\f\v\t\n\r\"\\""#),
+            "\x07\x08\x0c\x0b\t\n\r\"\\"
+        );
+        assert_eq!(unquote_git_path(r#""a\qb""#), "aqb");
     }
 }

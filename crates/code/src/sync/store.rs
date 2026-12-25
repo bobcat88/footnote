@@ -52,6 +52,7 @@ impl GlobalCache {
         let mut c = Connection::open(path)?;
         c.busy_timeout(GLOBAL_CACHE_BUSY)?;
         c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        crate::query::tune(&c);
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
@@ -99,11 +100,17 @@ impl GlobalCache {
             &self.c,
             "SELECT body FROM facts WHERE lang = ?1 AND sha = ?2 AND fp = ?3",
             &[lang, sha, fp],
+            <[u8]>::to_vec,
         )
     }
 
     fn macros(&self, sha: &str) -> Option<Vec<u8>> {
-        read_blob(&self.c, "SELECT body FROM macros WHERE sha = ?1", &[sha])
+        read_blob(
+            &self.c,
+            "SELECT body FROM macros WHERE sha = ?1",
+            &[sha],
+            <[u8]>::to_vec,
+        )
     }
 
     fn facts_batch<'a>(
@@ -555,6 +562,7 @@ impl Store {
         let mut c = Connection::open(path)?;
         c.busy_timeout(busy)?;
         c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        crate::query::tune(&c);
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
@@ -711,22 +719,23 @@ impl Store {
         count_queried(1);
         if let Ok(mut q) = self.c.prepare("SELECT path, sha, body FROM macros")
             && let Ok(rows) = q.query_map([], |r| {
+                let b = r.get_ref(2)?.as_blob()?;
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
+                    b.len() as u64,
+                    serde_json::from_slice::<MacroEntry>(b).ok(),
                 ))
             })
         {
-            for (p, s, b) in rows.flatten() {
-                let len = b.len() as u64;
+            for (p, s, len, m) in rows.flatten() {
                 macro_bytes = macro_bytes.saturating_add(len);
                 budget_used = budget_used.saturating_add(len);
                 if budget_used > budget {
                     overflowed = true;
                     break;
                 }
-                if let Ok(m) = serde_json::from_slice(&b) {
+                if let Some(m) = m {
                     self.preloaded_macros.insert((p, s), m);
                 }
             }
@@ -851,26 +860,26 @@ impl Store {
         set.contains(&(path.to_string(), sha.to_string()))
     }
 
-    fn blob(&self, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
-        read_blob(&self.c, sql, p)
+    fn blob<T>(&self, sql: &str, p: &[&str], f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        read_blob(&self.c, sql, p, f)
     }
 
     /// The parser facts of `path` with content `sha`, under any macro set: its definitions before a change.
     pub fn any_facts(&self, path: &str, sha: &str) -> Option<FileFacts> {
-        let b = self.blob(
+        self.blob(
             "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 LIMIT 1",
             &[path, sha],
-        )?;
-        serde_json::from_slice(&b).ok()
+            |b| serde_json::from_slice(b).ok(),
+        )?
     }
 
     /// A compiler document stored by the last precise build for `path` with content `sha`.
     pub fn compiler(&self, path: &str, sha: &str) -> Option<scip::Document> {
-        let b = self.blob(
+        self.blob(
             "SELECT body FROM compiler WHERE path = ?1 AND sha = ?2",
             &[path, sha],
-        )?;
-        serde_json::from_slice(&b).ok()
+            |b| serde_json::from_slice(b).ok(),
+        )?
     }
 
     /// Replace every stored compiler document with `docs` (path, content hash, document).
@@ -889,17 +898,22 @@ impl Store {
 
     /// The compiler document the last precise build stored for `path`, whatever the file holds now, and its content hash.
     pub fn compiler_base(&self, path: &str) -> Option<(String, scip::Document)> {
-        let (sha, b): (String, Vec<u8>) = self
+        let (sha, doc) = self
             .c
             .query_row(
                 "SELECT sha, body FROM compiler WHERE path = ?1 LIMIT 1",
                 [path],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        serde_json::from_slice(r.get_ref(1)?.as_blob()?).ok(),
+                    ))
+                },
             )
             .optional()
             .ok()
             .flatten()?;
-        Some((sha, serde_json::from_slice(&b).ok()?))
+        Some((sha, doc?))
     }
 
     /// Keep only the compiler documents of `keep` (path, content hash), and those of `paths` whatever their hash: files
@@ -1003,11 +1017,11 @@ impl FactsCache for Store {
         if !self.fresh {
             self.ensure_preloaded();
             if self.preload_overflowed {
-                if let Some(b) = self.blob(
+                if let Some(Ok(f)) = self.blob(
                     "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 AND fp = ?3",
                     &[path, sha, fp],
-                ) && let Ok(f) = serde_json::from_slice::<FileFacts>(&b)
-                {
+                    |b| serde_json::from_slice::<FileFacts>(b),
+                ) {
                     count_deserialized(1);
                     return Some(f);
                 }
@@ -1099,11 +1113,11 @@ impl FactsCache for Store {
         if !self.fresh {
             self.ensure_preloaded();
             if self.preload_overflowed {
-                if let Some(b) = self.blob(
+                if let Some(Ok(m)) = self.blob(
                     "SELECT body FROM macros WHERE path = ?1 AND sha = ?2",
                     &[path, sha],
-                ) && let Ok(m) = serde_json::from_slice::<MacroEntry>(&b)
-                {
+                    |b| serde_json::from_slice::<MacroEntry>(b),
+                ) {
                     return Some(m);
                 }
             } else if let Some(m) = self

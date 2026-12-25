@@ -33,8 +33,7 @@ pub fn session_id() -> String {
 /// Load a MAC key. Accepts 64 hex characters or raw bytes of at least 32 bytes.
 pub fn load_key(path: &Path) -> Result<Vec<u8>> {
     const MAX_KEY_BYTES: u64 = 1024;
-    crate::no_links(path)?;
-    let leaf_meta = std::fs::symlink_metadata(path)
+    let leaf_meta = crate::no_links_leaf_meta(path)?
         .with_context(|| format!("stat MAC key {}", path.display()))?;
     if !leaf_meta.file_type().is_file() {
         bail!("MAC key {} must be a regular file", path.display());
@@ -110,21 +109,19 @@ fn canonical_hash(value: &Value) -> Result<String> {
     Ok(crate::hex_lower(&hasher.finalize()))
 }
 
-/// The chain link: SHA-256 of `"{prev}|{canonical(entry)}"`, serialized through reusable `buf`.
-fn entry_hash_with_buf(prev: &str, entry: &Value, buf: &mut Vec<u8>) -> Result<String> {
-    buf.clear();
-    serde_json::to_writer(&mut *buf, entry).context("serialize audit entry")?;
+/// The chain link of an encoded entry: SHA-256 of `"{prev}|{encoded}"`.
+fn chain_hash(prev: &str, encoded: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(prev);
     hasher.update(b"|");
-    hasher.update(&buf);
-    Ok(crate::hex_lower(&hasher.finalize()))
+    hasher.update(encoded);
+    crate::hex_lower(&hasher.finalize())
 }
 
-/// The chain link: SHA-256 of `"{prev}|{canonical(entry)}"`, streamed.
+/// The chain link: SHA-256 of `"{prev}|{canonical(entry)}"`.
 fn entry_hash(prev: &str, entry: &Value) -> Result<String> {
-    let mut buf = Vec::new();
-    entry_hash_with_buf(prev, entry, &mut buf)
+    let buf = serde_json::to_vec(entry).context("serialize audit entry")?;
+    Ok(chain_hash(prev, &buf))
 }
 
 fn hmac_key(key: &[u8]) -> ring::hmac::Key {
@@ -149,25 +146,30 @@ fn mac_version(entry: &Value) -> Result<MacVersion> {
     }
 }
 
-/// The entry body includes `prev` and `mac_version` and excludes `mac` and `hash`.
-fn full_entry_mac_with_buf(
-    key: &ring::hmac::Key,
-    body: &mut Value,
-    buf: &mut Vec<u8>,
-) -> Result<String> {
-    body.sort_all_objects();
-    buf.clear();
-    serde_json::to_writer(&mut *buf, body).context("serialize audit entry for MAC")?;
+/// The v2 MAC of an encoded entry body.
+fn mac_of_encoded(key: &ring::hmac::Key, encoded: &[u8]) -> String {
     let mut ctx = ring::hmac::Context::with_key(key);
     ctx.update(b"footnote.audit.v2\0");
-    ctx.update(buf);
-    Ok(crate::hex_lower(ctx.sign().as_ref()))
+    ctx.update(encoded);
+    crate::hex_lower(ctx.sign().as_ref())
 }
 
-/// The entry body includes `prev` and `mac_version` and excludes `mac` and `hash`.
-fn full_entry_mac(key: &ring::hmac::Key, body: &mut Value) -> Result<String> {
-    let mut buf = Vec::new();
-    full_entry_mac_with_buf(key, body, &mut buf)
+/// The entry body includes `prev` and `mac_version` and excludes `mac` and `hash`. Maps are key-sorted (`serde_json`
+/// without `preserve_order`), so encoding is canonical.
+fn full_entry_mac(key: &ring::hmac::Key, body: &Value) -> Result<String> {
+    let buf = serde_json::to_vec(body).context("serialize audit entry for MAC")?;
+    Ok(mac_of_encoded(key, &buf))
+}
+
+/// Add `"name":"<hex>"` to an encoded object, before the key `anchor` (given as `,"key":`) that sorts after `name`.
+/// Quotes inside string values are escaped, so `anchor` can only match a key.
+fn insert_field(encoded: &mut Vec<u8>, anchor: &str, name: &str, hex: &str) -> Result<()> {
+    let at = encoded
+        .windows(anchor.len())
+        .position(|w| w == anchor.as_bytes())
+        .context("audit entry layout")?;
+    encoded.splice(at..at, format!(",\"{name}\":\"{hex}\"").into_bytes());
+    Ok(())
 }
 
 /// `body` excludes `hash`, and its version and chain fields have been checked.
@@ -187,7 +189,7 @@ fn verify_entry_mac(key: &ring::hmac::Key, version: MacVersion, mut body: Value)
             crate::hex_lower(tag.as_ref())
         }
         // Fails closed: an entry that cannot be serialized does not verify.
-        MacVersion::FullEntry => match full_entry_mac(key, &mut body) {
+        MacVersion::FullEntry => match full_entry_mac(key, &body) {
             Ok(mac) => mac,
             Err(_) => return false,
         },
@@ -376,8 +378,7 @@ fn open_audit_file(path: &Path) -> Result<File> {
 fn path_matches_open_file(path: &Path, known_id: Option<FileId>) -> Result<bool> {
     // The leaf id survives a swapped ancestor (a rename plus a link keeps the same inode / file index), so the full
     // `no_links` walk always runs, whatever the id comparison says.
-    crate::no_links(path)?;
-    let meta = match std::fs::symlink_metadata(path) {
+    let meta = match crate::no_links_leaf_meta(path)? {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -422,8 +423,7 @@ fn path_matches_open_file(path: &Path, known_id: Option<FileId>) -> Result<bool>
 
 #[cfg(not(any(unix, windows)))]
 fn path_matches_open_file(path: &Path, _known_id: Option<()>) -> Result<bool> {
-    crate::no_links(path)?;
-    let meta = match std::fs::symlink_metadata(path) {
+    let meta = match crate::no_links_leaf_meta(path)? {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -634,8 +634,8 @@ impl Audit {
         } = hashes;
         // Several processes share one log (an MCP server per agent session). Under an exclusive lock, continue from the line that is
         // really last, not from the one this process saw: otherwise two sessions both write the next number and the chain forks.
-        // The `no_links` walk runs when the log is (re)opened below, and `path_matches_open_file` re-verifies under `file.lock()`
-        // so a rotation or swap while waiting for the lock is detected before appending.
+        // The `no_links` walk runs when the log is (re)opened below, and `path_matches_open_file` verifies under `file.lock()`
+        // so a rotation or swap before or while waiting for the lock is detected before appending.
         let mut attempts = 0_u8;
         let locked = loop {
             attempts += 1;
@@ -644,14 +644,6 @@ impl Audit {
                     "audit log {} changed repeatedly under lock",
                     self.path.display()
                 );
-            }
-            if self.file.is_some() && !path_matches_open_file(&self.path, self.known_id)? {
-                self.file = None;
-                self.known_len = None;
-                #[cfg(any(unix, windows))]
-                {
-                    self.known_id = None;
-                }
             }
             if self.file.is_none() {
                 crate::no_links(&self.path)?;
@@ -716,24 +708,28 @@ impl Audit {
             entry["error_category"] =
                 json!(error_category.unwrap_or(ErrorCategory::Unknown).as_str());
         }
-        let mut buf = Vec::with_capacity(256);
+        if self.key.is_some() {
+            entry["mac_version"] = json!(FULL_ENTRY_MAC_VERSION);
+        }
+        // Encoded once: the MAC and then the chain hash are spliced in where their keys sort.
+        let mut payload = serde_json::to_vec(&entry).context("serialize audit entry")?;
         let mac = match &self.key {
             Some(key) => {
-                entry["mac_version"] = json!(FULL_ENTRY_MAC_VERSION);
-                let mac = full_entry_mac_with_buf(key, &mut entry, &mut buf)?;
-                entry["mac"] = json!(mac);
-                entry.sort_all_objects();
+                let mac = mac_of_encoded(key, &payload);
+                insert_field(&mut payload, ",\"mac_version\":", "mac", &mac)?;
                 Some(mac)
             }
             None => None,
         };
-        // Hash covers the previous link plus the entry body (mac included), reusing `buf`.
-        let entry_hash = entry_hash_with_buf(&self.head.hash, &entry, &mut buf)?;
-        entry["hash"] = json!(entry_hash);
-        buf.clear();
-        serde_json::to_writer(&mut buf, &entry).context("serialize audit entry")?;
-        buf.push(b'\n');
-        let payload = buf;
+        // Hash covers the previous link plus the entry body (mac included).
+        let entry_hash = chain_hash(&self.head.hash, &payload);
+        let anchor = if mac.is_some() {
+            ",\"mac\":"
+        } else {
+            ",\"ok\":"
+        };
+        insert_field(&mut payload, anchor, "hash", &entry_hash)?;
+        payload.push(b'\n');
         self.known_len = None;
         // Not opened for append (Windows refuses `set_len` on such a handle), so land at the end explicitly.
         let cur_len = locked.0.seek(SeekFrom::End(0))?;
@@ -856,23 +852,20 @@ fn verify_entry_body(
     declared_hash: String,
     version: MacVersion,
     key: Option<&ring::hmac::Key>,
-    label: &str,
+    label: &dyn Fn() -> String,
 ) -> Result<String> {
     let Some(obj) = entry.as_object_mut() else {
-        bail!("{label}: not a JSON object");
+        bail!("{}: not a JSON object", label());
     };
     obj.remove("hash");
-    if version == MacVersion::FullEntry {
-        entry.sort_all_objects();
-    }
     let expected = entry_hash(prev, &entry)?;
     if expected != declared_hash {
-        bail!("{label}: hash mismatch (line was modified)");
+        bail!("{}: hash mismatch (line was modified)", label());
     }
     if let Some(key) = key
         && !verify_entry_mac(key, version, entry)
     {
-        bail!("{label}: MAC mismatch (wrong key or tampered entry)");
+        bail!("{}: MAC mismatch (wrong key or tampered entry)", label());
     }
     Ok(declared_hash)
 }
@@ -931,7 +924,8 @@ fn last_entry(file: &mut File, key: Option<&ring::hmac::Key>) -> Result<Option<A
     }
     let declared_hash = declared_hash.to_string();
     let prev = prev.to_string();
-    let hash = verify_entry_body(entry, &prev, declared_hash, version, key, "last audit line")?;
+    let label = || "last audit line".to_string();
+    let hash = verify_entry_body(entry, &prev, declared_hash, version, key, &label)?;
     Ok(Some(AuditHead {
         seq,
         hash,
@@ -1039,7 +1033,7 @@ fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<(AuditH
             bail!("audit line {number}: legacy entry after versioned MAC");
         }
         let declared = entry["hash"].as_str().unwrap_or("").to_string();
-        let label = format!("audit line {number}");
+        let label = || format!("audit line {number}");
         let hash = verify_entry_body(entry, &head.hash, declared, version, key.as_ref(), &label)?;
         if key.is_some() && version == MacVersion::Legacy {
             legacy_partial += 1;
@@ -1056,6 +1050,26 @@ fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<(AuditH
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appended_lines_are_canonical_json() {
+        let (_t, root) = clean_tempdir();
+        for (name, key) in [("keyed", Some(vec![7_u8; 32])), ("plain", None)] {
+            let path = root.join(name);
+            let mut audit = Audit::open(&path, key.clone()).unwrap();
+            let odd = ",\"ok\":,\"mac\":,\"mac_version\":";
+            for ok in [true, false] {
+                audit
+                    .append(odd, odd, &json!({}), ok, &json!({}), 1)
+                    .unwrap();
+            }
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                let parsed: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(parsed.to_string(), line);
+            }
+            assert_eq!(verify(&path, key.as_deref()).unwrap().0, 2);
+        }
+    }
 
     fn clean_tempdir() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
@@ -1131,7 +1145,7 @@ mod tests {
             "session": "session", "tool": "tool", "args_sha256": hash(b"args"),
             "ok": true, "result_sha256": hash(b"result"), "elapsed_ms": 7,
         });
-        let mac = full_entry_mac(&hmac_key(&key), &mut body).unwrap();
+        let mac = full_entry_mac(&hmac_key(&key), &body).unwrap();
         let mut signed = body.clone();
         signed["mac"] = json!(mac);
         assert!(verify_entry_mac(
@@ -1155,7 +1169,7 @@ mod tests {
             let mut changed = body.clone();
             changed[field] = value;
             assert_ne!(
-                full_entry_mac(&hmac_key(&key), &mut changed).unwrap(),
+                full_entry_mac(&hmac_key(&key), &changed).unwrap(),
                 mac,
                 "{field}"
             );
@@ -1251,7 +1265,7 @@ mod tests {
             "session": "session", "tool": "tool", "args_sha256": hash(b"args"),
             "ok": true, "result_sha256": hash(b"result"), "elapsed_ms": 7,
         });
-        let mac = full_entry_mac(&hmac_key(&key), &mut body).unwrap();
+        let mac = full_entry_mac(&hmac_key(&key), &body).unwrap();
         assert_eq!(
             mac,
             "0a3d11da663dc54f8b7c970c5d0fa4eccc490fa1015cc9a83103d51733d7fe7e"
@@ -2564,7 +2578,7 @@ mod single_pass_tests {
             "prev": GENESIS,
             "mac_version": FULL_ENTRY_MAC_VERSION,
         });
-        let mac = full_entry_mac(&hmac_key(&key), &mut entry).unwrap();
+        let mac = full_entry_mac(&hmac_key(&key), &entry).unwrap();
         entry["mac"] = json!(mac);
         entry.sort_all_objects();
         let h = entry_hash(GENESIS, &entry).unwrap();

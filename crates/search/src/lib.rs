@@ -7,6 +7,7 @@ pub mod device;
 pub mod embed_cache;
 pub mod encoder;
 pub mod lexical;
+pub use lexical::IdSet;
 #[cfg(feature = "llama")]
 pub mod llama;
 

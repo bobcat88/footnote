@@ -49,8 +49,7 @@ CREATE INDEX IF NOT EXISTS async_embed_queue_status_retry
     ON async_embed_queue(status, next_retry_at, id);
 CREATE INDEX IF NOT EXISTS async_embed_queue_model_status
     ON async_embed_queue(model_identity, status, chunk_id);
-CREATE INDEX IF NOT EXISTS async_embed_queue_chunk
-    ON async_embed_queue(chunk_id);
+DROP INDEX IF EXISTS async_embed_queue_chunk;
 CREATE INDEX IF NOT EXISTS async_embed_queue_batch
     ON async_embed_queue(batch_id, chunk_id);
 ";
@@ -63,7 +62,7 @@ CREATE TABLE IF NOT EXISTS memory_recurrences(
     seen_at INTEGER NOT NULL,
     PRIMARY KEY(source_id, session_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS memory_recurrences_by_source ON memory_recurrences(source_id);
+DROP INDEX IF EXISTS memory_recurrences_by_source;
 CREATE TABLE IF NOT EXISTS memory_guarded_at(
     source_id INTEGER PRIMARY KEY REFERENCES sources(id),
     sessions_at_guard INTEGER NOT NULL,
@@ -1707,4 +1706,75 @@ pub fn drain_async_embed_queue_with_models(
 ) -> Result<AsyncEmbedDrainReport> {
     let resolved = resolve_drain_models(models);
     drain_async_embed_queue_with_resolved_models(c, &resolved, config, now)
+}
+
+#[cfg(test)]
+mod index_tests {
+    /// The dropped `async_embed_queue_chunk` only repeated the first column of `UNIQUE(chunk_id, model_identity)`.
+    #[test]
+    fn queue_plans_match_the_old_index_with_the_unique_index_in_its_place() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE sources(id INTEGER PRIMARY KEY,status TEXT);
+             CREATE TABLE chunks(id INTEGER PRIMARY KEY,source_id INTEGER);",
+        )
+        .unwrap();
+        super::ensure_async_embed_queue(&c).unwrap();
+        let queries = [
+            "SELECT hints_json FROM async_embed_queue
+             WHERE chunk_id = ?1 AND status = 'completed' AND hints_json IS NOT NULL
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+            "UPDATE async_embed_queue SET updated_at = ?1
+             WHERE chunk_id IN (SELECT value FROM json_each(?2)) AND status IN ('pending', 'in_progress')",
+            "SELECT id, batch_id, chunk_id, model_identity, status FROM async_embed_queue
+             WHERE chunk_id IN (SELECT value FROM json_each(?1))",
+            "SELECT DISTINCT q.chunk_id FROM async_embed_queue q
+             CROSS JOIN chunks ch ON ch.id = q.chunk_id CROSS JOIN sources s ON s.id = ch.source_id
+             WHERE q.chunk_id IN (SELECT value FROM json_each(?1))
+               AND q.model_identity IN (SELECT value FROM json_each(?2))
+               AND q.status IN ('pending', 'in_progress') AND s.status = 'indexed'
+             ORDER BY q.chunk_id ASC",
+            "UPDATE async_embed_queue SET hints_json = ?1
+             WHERE batch_id = ?2 AND chunk_id = ?3 AND id <> ?4 AND status = 'completed'",
+        ];
+        let plans = || -> Vec<Vec<String>> {
+            queries
+                .iter()
+                .map(|sql| {
+                    let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                    let params = vec![1i64; stmt.parameter_count()];
+                    stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap()
+                })
+                .collect()
+        };
+        let without = plans();
+        c.execute_batch("CREATE INDEX async_embed_queue_chunk ON async_embed_queue(chunk_id)")
+            .unwrap();
+        let with: Vec<Vec<String>> = plans()
+            .into_iter()
+            .map(|plan| {
+                plan.into_iter()
+                    .map(|d| {
+                        d.replace(
+                            "async_embed_queue_chunk ",
+                            "sqlite_autoindex_async_embed_queue_1 ",
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(with, without);
+        super::ensure_async_embed_queue(&c).unwrap();
+        let left: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'async_embed_queue_chunk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "the old index is dropped from existing stores");
+    }
 }

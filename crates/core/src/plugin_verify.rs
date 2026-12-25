@@ -76,8 +76,7 @@ pub fn hash_sidecar_path(path: &Path) -> PathBuf {
 #[must_use]
 pub fn read_hash_sidecar(path: &Path) -> Option<String> {
     let sidecar = hash_sidecar_path(path);
-    crate::no_links(&sidecar).ok()?;
-    if !std::fs::symlink_metadata(&sidecar).ok()?.is_file() {
+    if !crate::no_links_leaf_meta(&sidecar).ok()?.ok()?.is_file() {
         return None;
     }
     let mut raw = String::new();
@@ -328,10 +327,9 @@ pub fn verify_single_file_plugin_at(
     policy_file: Option<PathBuf>,
 ) -> std::result::Result<PluginReceipt, VerifyPluginError> {
     check_plugin_policy_at(policy_file, plugin_id).map_err(VerifyPluginError::Policy)?;
-    crate::no_links(lib_path)
+    let meta = crate::no_links_leaf_meta(lib_path)
         .with_context(|| format!("plugin {plugin_id} path failed symlink check"))
-        .map_err(VerifyPluginError::Other)?;
-    let meta = std::fs::symlink_metadata(lib_path)
+        .map_err(VerifyPluginError::Other)?
         .with_context(|| format!("{} is missing", lib_path.display()))
         .map_err(VerifyPluginError::Other)?;
     if !meta.is_file() {

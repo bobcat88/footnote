@@ -220,8 +220,8 @@ fn worker_loop_with_runner<F>(
                     state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
                     continue;
                 };
-                let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
-                if wake_ts <= now {
+                let now = now_i64();
+                let wait = if wake_ts <= now {
                     if last_pass.claimed > 0 {
                         drop(state);
                         std::thread::yield_now();
@@ -234,42 +234,36 @@ fn worker_loop_with_runner<F>(
                         }
                         break (state.models.clone(), false);
                     }
-                    let (guard, wait_res) = cvar
-                        .wait_timeout(state, config.idle_retry_wait)
-                        .unwrap_or_else(|e| e.into_inner());
-                    state = guard;
-                    if state.dirty {
-                        continue;
-                    }
-                    if state.shutdown {
-                        return;
-                    }
-                    if wait_res.timed_out() {
-                        break (state.models.clone(), false);
-                    }
+                    config.idle_retry_wait
                 } else {
                     let wait_secs = u64::try_from(wake_ts.saturating_sub(now))
                         .unwrap_or(u64::MAX)
                         .min(MAX_WAKE_WAIT_SECS);
-                    let (guard, wait_res) = cvar
-                        .wait_timeout(state, Duration::from_secs(wait_secs))
-                        .unwrap_or_else(|e| e.into_inner());
-                    state = guard;
-                    if state.dirty {
-                        continue;
-                    }
-                    if state.shutdown {
-                        return;
-                    }
-                    if wait_res.timed_out() {
-                        break (state.models.clone(), false);
-                    }
+                    Duration::from_secs(wait_secs)
+                };
+                let (guard, wait_res) = cvar
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if state.dirty {
+                    continue;
+                }
+                if state.shutdown {
+                    return;
+                }
+                if wait_res.timed_out() {
+                    break (state.models.clone(), false);
                 }
             }
         };
         last_pass = drain_pass(&db, &models, backfill, config.queue);
         has_run = true;
     }
+}
+
+/// Unix seconds as the queue stores them.
+fn now_i64() -> i64 {
+    i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX)
 }
 
 /// Reclaim stale in-flight rows and drain up to `MAX_DRAIN_BATCHES` batches from `async_embed_queue`.
@@ -298,7 +292,7 @@ fn drain_db_once_with_config(
         }
     };
     if backfill {
-        let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+        let now = now_i64();
         if let Err(err) = crate::memory::requeue_failed_for_models(&mut conn, models, now) {
             eprintln!("footnote: async embed failed-row requeue failed: {err}");
         }
@@ -400,7 +394,7 @@ where
     let mut total_claimed = 0usize;
     let mut last_now: Option<i64> = None;
     for _ in 0..MAX_DRAIN_BATCHES {
-        let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+        let now = now_i64();
         if last_now != Some(now) {
             crate::memory::reclaim_stale_inflight(conn, now, config.stale_inflight_secs)?;
             last_now = Some(now);
@@ -606,7 +600,7 @@ mod tests {
             crate::memory::AsyncEmbedMode::OptInAsync,
         )
         .unwrap();
-        let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+        let now = now_i64();
         conn.execute(
             "UPDATE async_embed_queue SET status = 'in_progress', attempts = 1, started_at = ?1, updated_at = ?1",
             [now],
@@ -873,7 +867,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
+        let now = now_i64();
         assert!(
             next_retry_at > now + 30,
             "expected future retry backoff, got next_retry_at={next_retry_at}, now={now}"

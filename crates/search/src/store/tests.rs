@@ -1445,4 +1445,46 @@ mod apple_sqlite_apfs_tests {
             "personal_chunk_ids must use memory_scope_norm covering index: {plan:?}"
         );
     }
+
+    #[test]
+    fn dropping_the_raw_memory_scope_index_changes_no_memory_query_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan_scope.db");
+        let c = open(&path, true).unwrap();
+        let exists = |c: &Connection| -> bool {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='memory_scope')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!exists(&c), "new stores must not build memory_scope");
+        let scope = super::MEMORY_SCOPE;
+        let queries = [
+            PERSONAL_CHUNK_IDS_SQL.to_string(),
+            format!("SELECT m.source_id FROM memories m WHERE {scope}='p'"),
+            format!(
+                "SELECT m.source_id FROM memories m WHERE {scope} IN ('global','p') AND m.kind='fix'"
+            ),
+            format!(
+                "SELECT count(*) FROM memories m WHERE {}",
+                super::PUBLIC_MEMORY
+            ),
+            "SELECT m.kind, m.scope FROM memories m WHERE m.source_id=1".to_string(),
+        ];
+        let plans = |c: &Connection| -> Vec<Vec<String>> {
+            queries
+                .iter()
+                .map(|sql| explain_plan(c, sql, &[]))
+                .collect()
+        };
+        let without = plans(&c);
+        c.execute_batch("CREATE INDEX memory_scope ON memories(scope,kind)")
+            .unwrap();
+        assert_eq!(plans(&c), without);
+        drop(c);
+        let c = open(&path, true).unwrap();
+        assert!(!exists(&c), "a writable open drops the old index");
+    }
 }

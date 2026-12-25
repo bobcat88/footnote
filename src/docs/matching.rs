@@ -1,6 +1,9 @@
-use super::{Path, Result, Value, effort, entries, is_paused, json, now, status_with_conn};
 #[cfg(feature = "memory")]
-use super::{PathBuf, now_with_queue, status};
+use super::status;
+use super::{
+    Path, PathBuf, Result, Value, chunk_count, effort, entries, is_paused, json, now_with_queue,
+    ordered_queue_with, status_with_conn,
+};
 use footnote_library::crawl;
 
 pub(crate) type ProjectLibs = Vec<(String, Vec<(String, String)>)>;
@@ -19,12 +22,24 @@ pub(crate) fn project_libs(state: &Path) -> Option<ProjectLibs> {
             ))
         })
         .collect();
+    // At most `WORKERS` threads, however many projects are registered; results keep the list's order.
+    const WORKERS: usize = 8;
     Some(std::thread::scope(|s| {
         let runs: Vec<_> = roots
-            .iter()
-            .map(|(name, root)| s.spawn(move || (name.clone(), crate::stack::manifest_libs(root))))
+            .chunks(roots.len().div_ceil(WORKERS).max(1))
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(name, root)| (name.clone(), crate::stack::manifest_libs(root)))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
-        runs.into_iter().filter_map(|h| h.join().ok()).collect()
+        runs.into_iter()
+            .filter_map(|h| h.join().ok())
+            .flatten()
+            .collect()
     }))
 }
 
@@ -235,7 +250,8 @@ pub(crate) fn ready_direct_sites_from(
 }
 
 pub fn list(state: &Path) -> Result<Value> {
-    let now = now(state);
+    // Unordered: the queue is ordered below from the chunk counts read while each database is open anyway.
+    let mut now = now_with_queue(state, false);
     let projects = project_libs(state);
     let tokenized_projects: Option<Vec<TokenizedProject<'_>>> = projects.as_ref().map(|ps| {
         ps.iter()
@@ -244,21 +260,53 @@ pub fn list(state: &Path) -> Result<Value> {
     });
     let mut usage_cache: std::collections::HashMap<String, (Option<String>, Vec<String>)> =
         std::collections::HashMap::new();
-    let rows: Vec<Value> = entries(state)
+    // One open per database. A queued one is read without its position, which needs every queued size first.
+    let mut sizes: std::collections::HashMap<PathBuf, i64> = std::collections::HashMap::new();
+    let unordered = std::mem::take(&mut now.queue);
+    let probed: Vec<_> = entries(state)
         .into_iter()
         .map(|(site, version, db)| {
             let conn = crate::app::open(&db, false).ok();
             let pages: Option<i64> = conn.as_ref().and_then(|c| {
-                c.query_row("SELECT count(*) FROM sources WHERE status='indexed'", [], |r| r.get(0))
-                    .ok()
+                c.query_row(
+                    "SELECT count(*) FROM sources WHERE status='indexed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
             });
             // The keyword index, read without building it (#425): `null` when the database cannot be read.
             let index = conn
                 .as_ref()
                 .and_then(|c| crate::lexical::index_state(c).ok().flatten())
                 .map(crate::lexical::IndexState::as_str);
+            if unordered.contains(&db) {
+                let chunks = conn.as_ref().and_then(|c| {
+                    c.query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
+                        .ok()
+                });
+                sizes.insert(db.clone(), chunks.unwrap_or(0));
+            }
             let progress = status_with_conn(&db, &now, conn.as_ref(), false).0;
-            drop(conn);
+            (site, version, db, pages, index, progress)
+        })
+        .collect();
+    if !unordered.is_empty() {
+        now.queue = ordered_queue_with(state, |db| {
+            sizes.get(db).copied().unwrap_or_else(|| chunk_count(db))
+        });
+        now.queue.retain(|db| unordered.contains(db));
+    }
+    let rows: Vec<Value> = probed
+        .into_iter()
+        .map(|(site, version, db, pages, index, mut progress)| {
+            // `status_with_conn`'s order: a running job wins, then the queue, then the database's own counts.
+            if progress.0 != "embedding"
+                && now.has_running_embed()
+                && let Some(pos) = now.queue.iter().position(|q| q == &db)
+            {
+                progress = ("queued", Some((pos as u64 + 1, now.queue.len() as u64)));
+            }
             let meta = std::fs::metadata(&db).ok();
             let date = meta
                 .as_ref()

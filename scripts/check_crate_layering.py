@@ -16,6 +16,7 @@ import agent_lint
 # (library, memory, code) never depend on each other and nothing depends on the binary.
 LAYERS: dict[str, int] = {
     "footnote-fellowship": 0,  # Lean routing, serde only
+    "footnote-prose-lint": 0,  # prose linter, no dependency at all
     "footnote-sqlcipher-rust": 0,  # SQLCipher crypto patch, no workspace dependency
     "footnote-core": 1,  # state, keys, audit log, safe file access
     "footnote-search": 2,  # schema, keyword and vector search
@@ -26,7 +27,7 @@ LAYERS: dict[str, int] = {
 }
 
 INSTRUCTION = (
-    "Dependencies point one way: fellowship, sqlcipher-rust -> core -> search -> library, memory, code "
+    "Dependencies point one way: fellowship, prose-lint, sqlcipher-rust -> core -> search -> library, memory, code "
     "-> the footnote binary. Move the shared code down into the lower crate (or pass it in as a "
     "parameter or trait) instead of adding an upward or sideways dependency. A new crate gets its "
     "layer in LAYERS (scripts/check_crate_layering.py) and in docs/ARCHITECTURE.md in the same MR. "

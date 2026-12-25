@@ -5,6 +5,7 @@ use super::{
     agent_memory_source, bail, json, live_where, memory_source, normalize_padded, normalize_scope,
     params,
 };
+use footnote_search::IdSet;
 
 /// A tag is one short lowercase word or hyphenated phrase: `rust`, `windows`, `bugfix`, `daemon`, `resolved`.
 pub(crate) fn tag(t: &str) -> Result<&str> {
@@ -802,6 +803,8 @@ struct CandidateCacheEntry {
     generation: i64,
     conn_checks: Vec<(u32, i64, i64, u64)>,
     pool: std::sync::Arc<CandidatePool>,
+    /// `pool.ids` packed once, so a warm recall neither copies nor repacks them (#971).
+    ids: std::sync::Arc<IdSet>,
 }
 
 #[derive(Default)]
@@ -1140,9 +1143,46 @@ pub fn candidate_pool(
     scope: Option<&str>,
     tags: &[String],
 ) -> Result<CandidatePool> {
+    Ok(std::sync::Arc::unwrap_or_clone(
+        shared_pool(c, scope, tags)?.0,
+    ))
+}
+
+/// [`candidate_pool`] without the copy: the pool and its include-set, shared with the cache on a warm call (#971).
+pub fn candidate_pool_arc(
+    c: &Connection,
+    scope: Option<&str>,
+    tags: &[String],
+) -> Result<(std::sync::Arc<CandidatePool>, std::sync::Arc<IdSet>)> {
+    let (pool, ids) = shared_pool(c, scope, tags)?;
+    let ids = ids.unwrap_or_else(|| std::sync::Arc::new(IdSet::new_public_verified(&pool.ids)));
+    Ok((pool, ids))
+}
+
+/// Whether `c` may be a keyed SQLCipher database, whose ids are not kept in process-wide caches. Plain SQLite returns
+/// no row for the pragma; anything else than an explicit "0", including an error, counts as encrypted.
+fn may_be_encrypted(c: &Connection) -> bool {
+    use rusqlite::OptionalExtension;
+    let plain = c.prepare_cached("PRAGMA cipher_status").and_then(|mut s| {
+        s.query_row([], |r| Ok(r.get_ref(0)?.as_str()? == "0"))
+            .optional()
+    });
+    !matches!(plain, Ok(None | Some(true)))
+}
+
+/// A pool, with its include-set when the cache already holds one.
+type SharedPool = (std::sync::Arc<CandidatePool>, Option<std::sync::Arc<IdSet>>);
+
+fn unshared_pool(c: &Connection, scope: Option<&str>, tags: &[String]) -> Result<SharedPool> {
+    let pool = candidate_pool_uncached(c, scope, tags)?;
+    Ok((std::sync::Arc::new(pool), None))
+}
+
+fn shared_pool(c: &Connection, scope: Option<&str>, tags: &[String]) -> Result<SharedPool> {
     let db_path = c.path().unwrap_or_default();
-    if db_path.is_empty() || !c.is_autocommit() {
-        return candidate_pool_uncached(c, scope, tags);
+    // An encrypted database reads neither this cache nor the hot index below.
+    if db_path.is_empty() || !c.is_autocommit() || may_be_encrypted(c) {
+        return unshared_pool(c, scope, tags);
     }
     let app_id: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let norm_scope = scope.map(normalize_scope);
@@ -1166,18 +1206,18 @@ pub fn candidate_pool(
             && entry.conn_checks.contains(&conn_check)
         {
             entry.used = tick;
-            return Ok((*entry.pool).clone());
+            return Ok((entry.pool.clone(), Some(entry.ids.clone())));
         }
     }
 
     // Slow path: verify generation table/triggers are intact before consulting persisted generation.
     if !has_candidate_generation_ready(c) {
-        return candidate_pool_uncached(c, scope, &norm_tags);
+        return unshared_pool(c, scope, &norm_tags);
     }
 
     // Check persisted generation + instance_id across connections and OS processes.
     let Some((generation, instance_id)) = read_candidate_generation(c)? else {
-        return candidate_pool_uncached(c, scope, &norm_tags);
+        return unshared_pool(c, scope, &norm_tags);
     };
     {
         let mut cache = candidate_cache()
@@ -1195,7 +1235,7 @@ pub fn candidate_pool(
             }
             entry.conn_checks.push(conn_check);
             entry.used = tick;
-            return Ok((*entry.pool).clone());
+            return Ok((entry.pool.clone(), Some(entry.ids.clone())));
         }
     }
 
@@ -1210,10 +1250,11 @@ pub fn candidate_pool(
     };
     let post_gen = read_candidate_generation(c)?;
     if post_gen != Some((generation, instance_id)) {
-        return Ok(pool);
+        return Ok((std::sync::Arc::new(pool), None));
     }
     let post_check = conn_state_key(c)?;
-    let arc_pool = std::sync::Arc::new(pool.clone());
+    let ids = std::sync::Arc::new(IdSet::new_public_verified(&pool.ids));
+    let pool = std::sync::Arc::new(pool);
     {
         let mut cache = candidate_cache()
             .lock()
@@ -1242,11 +1283,12 @@ pub fn candidate_pool(
                 instance_id,
                 generation,
                 conn_checks: vec![post_check],
-                pool: arc_pool,
+                pool: pool.clone(),
+                ids: ids.clone(),
             },
         );
     }
-    Ok(pool)
+    Ok((pool, Some(ids)))
 }
 
 /// Add and remove tags on one memory (ids are those recall and `memory-list` show). Tags can change as a memory turns out to
@@ -1701,5 +1743,50 @@ mod tests {
         );
         let huge_all = format!("{filler} {all_tags_prompt}");
         assert_eq!(prompt_tags(&c, &huge_all, Some("proj")).unwrap(), expected);
+    }
+
+    fn remember_one(c: &mut Connection) {
+        crate::write::remember(
+            c,
+            &json!([{"kind": "fact", "scope": "proj", "text": "shared pool note", "observed_at": "2026-12-01"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn candidate_pool_arc_shares_the_cached_pool_and_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("arc.db"), true).unwrap();
+        remember_one(&mut c);
+        assert!(!may_be_encrypted(&c));
+
+        let (pool, ids) = candidate_pool_arc(&c, Some("proj"), &[]).unwrap();
+        let (warm_pool, warm_ids) = candidate_pool_arc(&c, Some("proj"), &[]).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&pool, &warm_pool));
+        assert!(std::sync::Arc::ptr_eq(&ids, &warm_ids));
+        assert!(ids.public_verified());
+        assert_eq!(ids.len(), pool.ids.len());
+        assert!(pool.ids.iter().all(|&id| ids.contains_i64(id)));
+        assert_eq!(candidate_pool(&c, Some("proj"), &[]).unwrap().ids, pool.ids);
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_database_bypasses_the_candidate_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sealed.db");
+        let mut c = footnote_search::store::open_encrypted(&path, true, &[7; 32]).unwrap();
+        remember_one(&mut c);
+        assert!(may_be_encrypted(&c));
+
+        let (first, _) = candidate_pool_arc(&c, Some("proj"), &[]).unwrap();
+        let (second, _) = candidate_pool_arc(&c, Some("proj"), &[]).unwrap();
+        assert_eq!(first.ids.len(), 1);
+        assert_eq!(first.ids, second.ids);
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        let cached = candidate_cache_conn_checks_for_test(&c, Some("proj"), &[]).unwrap();
+        assert!(cached.is_empty());
     }
 }

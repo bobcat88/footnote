@@ -52,8 +52,7 @@ BEGIN
     SELECT id,text,CASE WHEN title = '' THEN heading ELSE title || ' ' || heading END
     FROM chunks WHERE source_id = new.id AND new.status = 'indexed';
 END;";
-pub const MEMORY_MIGRATION: &str = "CREATE TABLE memories(source_id INTEGER PRIMARY KEY REFERENCES sources(id),kind TEXT NOT NULL CHECK(kind IN ('preference','fact','fix','session')),scope TEXT NOT NULL,observed_at TEXT NOT NULL,session TEXT,supersedes INTEGER REFERENCES sources(id));
-CREATE INDEX memory_scope ON memories(scope,kind);";
+pub const MEMORY_MIGRATION: &str = "CREATE TABLE memories(source_id INTEGER PRIMARY KEY REFERENCES sources(id),kind TEXT NOT NULL CHECK(kind IN ('preference','fact','fix','session')),scope TEXT NOT NULL,observed_at TEXT NOT NULL,session TEXT,supersedes INTEGER REFERENCES sources(id));";
 /// Source paths of agent memories start with this marker (no file behind them).
 pub const MEMORY_PREFIX: &str = "memory:";
 
@@ -203,15 +202,18 @@ const OPEN_BUSY: Duration = Duration::from_secs(30);
 
 const SOURCE_STATUS_INDEX: &str = "CREATE INDEX IF NOT EXISTS source_status ON sources(status)";
 
-/// Build `memory_scope_norm`, `source_status`, and `memory_session` once on files that predate them. The lookup keeps later opens from taking a write lock.
+/// Build `memory_scope_norm`, `source_status`, and `memory_session` once on files that predate them, and drop the raw
+/// `memory_scope` index no query uses (#965). The lookup keeps later opens from taking a write lock.
 fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
     let (mut scope_present, mut status_present, mut session_present) = (false, false, false);
+    let mut raw_scope_present = false;
     {
         let mut stmt = c.prepare_cached(
-            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('memory_scope_norm','source_status','memory_session')",
+            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('memory_scope','memory_scope_norm','source_status','memory_session')",
         )?;
         for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
             match name?.as_str() {
+                "memory_scope" => raw_scope_present = true,
                 "memory_scope_norm" => scope_present = true,
                 "source_status" => status_present = true,
                 "memory_session" => session_present = true,
@@ -221,6 +223,10 @@ fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
     }
     if !scope_present {
         c.execute_batch(MEMORY_SCOPE_NORM_INDEX)?;
+    }
+    if raw_scope_present {
+        // Only saves write cost, so a busy database keeps the index until a later open.
+        let _ = c.execute_batch("DROP INDEX IF EXISTS memory_scope");
     }
     if !status_present {
         c.execute_batch(SOURCE_STATUS_INDEX)?;
@@ -240,6 +246,7 @@ fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
 
 fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
     c.busy_timeout(BUSY)?;
+    c.set_prepared_statement_cache_capacity(128);
     let encrypted = is_encrypted_conn(&c);
     let writable = !c.is_readonly(rusqlite::MAIN_DB)?;
     // Encrypted stores keep the rollback journal, so every open waits on any writer: a long wait there would stall hooks.

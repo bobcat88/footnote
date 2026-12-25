@@ -840,6 +840,7 @@ dependencies = [
  "footnote-fellowship",
  "footnote-library",
  "footnote-memory",
+ "footnote-prose-lint",
  "footnote-search",
  "grep-regex",
  "grep-searcher",
@@ -965,6 +966,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
 ]
+
+[[package]]
+name = "footnote-prose-lint"
+version = "0.35.6"
 
 [[package]]
 name = "footnote-search"

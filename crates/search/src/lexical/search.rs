@@ -1,4 +1,5 @@
 use super::{Open, analyzer};
+use crate::records::Include;
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 use std::{
@@ -47,83 +48,137 @@ impl SegmentCache {
     }
 }
 
-enum IdBounds {
-    Empty,
-    Dense { max: usize },
-    Sparse { count: usize },
+/// Packed bits of a dense [`IdSet`]: bit `id` is set when the set holds `id`.
+pub(super) struct BitWords {
+    words: Box<[u64]>,
+    len: usize,
 }
 
-fn classify_ids(ids: &HashSet<i64>) -> IdBounds {
-    let mut non_neg_count = 0usize;
-    let mut max_non_neg = 0i64;
-    for &i in ids {
-        if i >= 0 {
-            non_neg_count += 1;
-            if i > max_non_neg {
-                max_non_neg = i;
-            }
-        }
-    }
-    if non_neg_count == 0 {
-        IdBounds::Empty
-    } else if (max_non_neg as u64) < (non_neg_count as u64).saturating_mul(64) + 4096 {
-        IdBounds::Dense {
-            max: max_non_neg as usize,
-        }
-    } else {
-        IdBounds::Sparse {
-            count: non_neg_count,
-        }
-    }
-}
-
-fn build_bitset(ids: &HashSet<i64>, max: usize) -> Vec<u64> {
-    let mut words = vec![0_u64; max / 64 + 1];
-    for &i in ids {
-        if i >= 0 {
-            words[i as usize / 64] |= 1 << (i % 64);
-        }
-    }
-    words
-}
-
-/// Chunk ids a query keeps, built once per query and shared by the collector's per-segment copies.
-/// Ids are dense row ids in practice, so one bit per id answers with one load; negative ids, or ids spread over a range far
-/// wider than their count, fall back to a sorted list.
+/// Storage of an [`IdSet`]. Ids are dense row ids in practice, so one bit per id answers with one load; negative ids, or ids
+/// spread over a range far wider than their count, fall back to a sorted list.
 pub(super) enum IdFilter {
-    Bits(Vec<u64>),
-    Sorted(Vec<i64>),
+    Bits(BitWords),
+    Sorted(Box<[i64]>),
 }
 
 impl IdFilter {
     pub(super) fn new(ids: &HashSet<i64>) -> Self {
-        match classify_ids(ids) {
-            IdBounds::Empty => Self::Bits(Vec::new()),
-            IdBounds::Dense { max } => Self::Bits(build_bitset(ids, max)),
-            IdBounds::Sparse { count } => {
-                let mut values = Vec::with_capacity(count);
-                values.extend(ids.iter().copied().filter(|&i| i >= 0));
-                values.sort_unstable();
-                Self::Sorted(values)
+        let (mut max, mut negative) = (0_i64, false);
+        for &id in ids {
+            negative |= id < 0;
+            max = max.max(id);
+        }
+        if ids.is_empty() {
+            Self::Bits(BitWords {
+                words: Box::default(),
+                len: 0,
+            })
+        } else if !negative && (max as u64) < (ids.len() as u64).saturating_mul(64) + 4096 {
+            let mut words = vec![0_u64; max as usize / 64 + 1];
+            for &id in ids {
+                words[id as usize / 64] |= 1 << (id % 64);
             }
+            Self::Bits(BitWords {
+                words: words.into_boxed_slice(),
+                len: ids.len(),
+            })
+        } else {
+            let mut values: Box<[i64]> = ids.iter().copied().collect();
+            values.sort_unstable();
+            Self::Sorted(values)
         }
     }
 
+    /// True when the set can match no chunk row (row ids are never negative).
     #[inline]
-    fn is_empty_bits(&self) -> bool {
-        matches!(self, Self::Bits(words) if words.is_empty())
+    fn has_no_rows(&self) -> bool {
+        match self {
+            Self::Bits(bits) => bits.words.is_empty(),
+            Self::Sorted(values) => values.last().is_none_or(|&id| id < 0),
+        }
     }
 
     #[inline]
     pub(super) fn contains(&self, id: u64) -> bool {
         match self {
-            Self::Bits(words) => words
+            Self::Bits(bits) => bits
+                .words
                 .get((id / 64) as usize)
                 .is_some_and(|word| (word >> (id % 64)) & 1 == 1),
             Self::Sorted(values) => {
                 i64::try_from(id).is_ok_and(|value| values.binary_search(&value).is_ok())
             }
         }
+    }
+}
+
+/// An immutable set of chunk ids, built once and shared behind an `Arc` by every query that ranks within it (#971).
+pub struct IdSet {
+    repr: IdFilter,
+    public_verified: bool,
+}
+
+impl IdSet {
+    /// A set from unverified ids: searches still exclude private memory from it.
+    pub fn new(ids: &HashSet<i64>) -> Self {
+        Self {
+            repr: IdFilter::new(ids),
+            public_verified: false,
+        }
+    }
+
+    /// A set whose builder selected the ids with a query that excludes private memory. The tag records that; searches
+    /// keep their own private-id exclusion either way.
+    pub fn new_public_verified(ids: &HashSet<i64>) -> Self {
+        Self {
+            public_verified: true,
+            ..Self::new(ids)
+        }
+    }
+
+    pub fn public_verified(&self) -> bool {
+        self.public_verified
+    }
+
+    #[inline]
+    pub fn contains_i64(&self, id: i64) -> bool {
+        match &self.repr {
+            IdFilter::Bits(_) => u64::try_from(id).is_ok_and(|id| self.repr.contains(id)),
+            IdFilter::Sorted(values) => values.binary_search(&id).is_ok(),
+        }
+    }
+
+    #[inline]
+    pub fn contains_u64(&self, id: u64) -> bool {
+        self.repr.contains(id)
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.repr {
+            IdFilter::Bits(bits) => bits.len,
+            IdFilter::Sorted(values) => values.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The ids in ascending order.
+    pub fn iter_sorted(&self) -> impl Iterator<Item = i64> + '_ {
+        let (words, values): (&[u64], &[i64]) = match &self.repr {
+            IdFilter::Bits(bits) => (&bits.words, &[]),
+            IdFilter::Sorted(values) => (&[], values),
+        };
+        words
+            .iter()
+            .enumerate()
+            .flat_map(|(index, &word)| {
+                (0..64_usize)
+                    .filter(move |bit| (word >> bit) & 1 == 1)
+                    .map(move |bit| (index * 64 + bit) as i64)
+            })
+            .chain(values.iter().copied())
     }
 }
 
@@ -136,15 +191,15 @@ fn segment_top_n_limit(limit: usize, segment_num_docs: u32) -> usize {
 struct IdFilteredTopDocs<'a> {
     limit: usize,
     id_cols: &'a FxHashMap<SegmentId, Arc<dyn ColumnValues<u64>>>,
-    only: Option<Arc<IdFilter>>,
-    except: Option<Arc<IdFilter>>,
+    only: Option<Arc<IdSet>>,
+    except: Option<Arc<IdSet>>,
 }
 
 struct IdFilteredSegmentCollector {
     segment_ord: SegmentOrdinal,
     ids: Arc<dyn ColumnValues<u64>>,
-    only: Option<Arc<IdFilter>>,
-    except: Option<Arc<IdFilter>>,
+    only: Option<Arc<IdSet>>,
+    except: Option<Arc<IdSet>>,
     computer: TopNComputer<HitKey, DocAddress, NaturalComparator>,
 }
 
@@ -207,8 +262,8 @@ impl SegmentCollector for IdFilteredSegmentCollector {
         if id == u64::MAX {
             return;
         }
-        if self.only.as_ref().is_some_and(|f| !f.contains(id))
-            || self.except.as_ref().is_some_and(|f| f.contains(id))
+        if self.only.as_ref().is_some_and(|f| !f.contains_u64(id))
+            || self.except.as_ref().is_some_and(|f| f.contains_u64(id))
         {
             return;
         }
@@ -282,7 +337,7 @@ pub(super) fn tail_hits(
     seq: i64,
     query: &str,
     n: usize,
-    only: Option<&HashSet<i64>>,
+    only: Option<Include<'_>>,
     except: Option<&HashSet<i64>>,
 ) -> Result<Vec<(i64, f32)>> {
     use tantivy::query::Bm25StatisticsProvider;
@@ -341,7 +396,8 @@ pub(super) fn tail_hits(
     }
     let mut hits = query_hits_with_searcher(open, searcher, query, n, only, except)?;
     for (id, body, url) in &tail {
-        if only.is_some_and(|ids| !ids.contains(id)) || except.is_some_and(|ids| ids.contains(id)) {
+        if only.is_some_and(|ids| !ids.contains(*id)) || except.is_some_and(|ids| ids.contains(id))
+        {
             continue;
         }
         let mut score = 0.0;
@@ -368,7 +424,7 @@ pub(super) fn query_hits(
     open: &Open,
     query: &str,
     n: usize,
-    only: Option<&HashSet<i64>>,
+    only: Option<Include<'_>>,
     except: Option<&HashSet<i64>>,
 ) -> Result<Vec<(i64, f32)>> {
     query_hits_with_searcher(open, &open.reader.searcher(), query, n, only, except)
@@ -379,7 +435,7 @@ fn query_hits_with_searcher(
     searcher: &tantivy::Searcher,
     query: &str,
     n: usize,
-    only: Option<&HashSet<i64>>,
+    only: Option<Include<'_>>,
     except: Option<&HashSet<i64>>,
 ) -> Result<Vec<(i64, f32)>> {
     if n == 0 {
@@ -428,8 +484,12 @@ fn query_hits_with_searcher(
 
     let query = BooleanQuery::new(clauses);
 
-    let only_filter = only.map(|ids| Arc::new(IdFilter::new(ids)));
-    if only_filter.as_ref().is_some_and(|f| f.is_empty_bits()) {
+    // A shared set is used as is; a raw include-list is packed for this query.
+    let only_filter = only.map(|include| match include {
+        Include::Set(set) => Arc::clone(set),
+        Include::Hash(ids) => Arc::new(IdSet::new(ids)),
+    });
+    if only_filter.as_ref().is_some_and(|f| f.repr.has_no_rows()) {
         for segment in searcher.segment_readers() {
             if !open.segments.id_cols.contains_key(&segment.segment_id()) {
                 segment.fast_fields().u64("id")?;
@@ -438,8 +498,8 @@ fn query_hits_with_searcher(
         return Ok(vec![]);
     }
     let except_filter = except
-        .map(IdFilter::new)
-        .filter(|f| !f.is_empty_bits())
+        .map(IdSet::new)
+        .filter(|f| !f.repr.has_no_rows())
         .map(Arc::new);
 
     let collector = IdFilteredTopDocs {
@@ -469,7 +529,7 @@ mod tests {
     fn zero_limit_returns_no_hits_with_or_without_filters() {
         let open = build_test_open(8, 1);
         let ids = HashSet::from([0, 4]);
-        for only in [None, Some(&ids)] {
+        for only in [None, Some(Include::Hash(&ids))] {
             assert!(
                 !query_hits(&open, "alpha", 1, only, None)
                     .unwrap()
@@ -619,7 +679,7 @@ mod tests {
                 let (only, except) = if is_excl {
                     (None, Some(&ids))
                 } else {
-                    (Some(&ids), None)
+                    (Some(Include::Hash(&ids)), None)
                 };
                 let (exec_p50, exec_p95, exec_max) = measure_us(warmups, runs, || {
                     let hits = query_hits(&open, "alpha beta", 20, only, except).unwrap();
@@ -687,9 +747,25 @@ mod tests {
                 })
                 .take(20)
                 .collect();
-            let actual =
-                query_hits(&open, "alpha beta", 20, only.as_ref(), except.as_ref()).unwrap();
+            let raw = only.as_ref().map(Include::Hash);
+            let actual = query_hits(&open, "alpha beta", 20, raw, except.as_ref()).unwrap();
             assert_eq!(actual, expected, "case {name}");
+            // A prebuilt shared set ranks exactly as the raw include-list does.
+            if let Some(ids) = only.as_ref() {
+                let set = Arc::new(IdSet::new(ids));
+                let shared = Some(Include::Set(&set));
+                let actual = query_hits(&open, "alpha beta", 20, shared, except.as_ref()).unwrap();
+                assert_eq!(actual, expected, "case {name} (shared set)");
+                let mut sorted: Vec<i64> = ids.iter().copied().collect();
+                sorted.sort_unstable();
+                assert_eq!(set.iter_sorted().collect::<Vec<_>>(), sorted, "case {name}");
+                assert_eq!(set.len(), ids.len(), "case {name}");
+                assert_eq!(set.is_empty(), ids.is_empty(), "case {name}");
+                for &id in &sorted {
+                    assert!(set.contains_i64(id), "case {name} id {id}");
+                }
+                assert!(!set.contains_i64(i64::MIN) && !set.contains_u64(u64::MAX));
+            }
         }
     }
 
@@ -725,8 +801,8 @@ mod tests {
         };
         let empty = HashSet::new();
         let neg: HashSet<i64> = [-1, -2].into_iter().collect();
-        assert!(query_hits(&open, "alpha", 10, Some(&empty), None).is_err());
-        assert!(query_hits(&open, "alpha", 10, Some(&neg), None).is_err());
+        assert!(query_hits(&open, "alpha", 10, Some(Include::Hash(&empty)), None).is_err());
+        assert!(query_hits(&open, "alpha", 10, Some(Include::Hash(&neg)), None).is_err());
     }
 
     #[test]

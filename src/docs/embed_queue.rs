@@ -2,7 +2,7 @@ use super::{Add, Context, Job, Path, PathBuf, Result, Value, bail, entries, jobs
 
 /// Whether background document embedding is paused (`library.embed_paused`, #632).
 pub fn is_paused(state: &Path) -> bool {
-    footnote_core::config::product_settings(state, "library")
+    footnote_core::config::product_settings_arc(state, "library")
         .ok()
         .and_then(|v| v["embed_paused"].as_bool())
         .unwrap_or(false)
@@ -10,11 +10,13 @@ pub fn is_paused(state: &Path) -> bool {
 
 /// Configured CPU effort for background document embedding (`library.embed_effort`, default `medium`, #632).
 pub(crate) fn effort(state: &Path) -> crate::cores::Effort {
-    let raw = footnote_core::config::product_settings(state, "library")
-        .ok()
-        .and_then(|v| v["embed_effort"].as_str().map(String::from))
-        .unwrap_or_else(|| "medium".to_string());
-    crate::cores::Effort::parse(&raw)
+    let settings = footnote_core::config::product_settings_arc(state, "library").ok();
+    crate::cores::Effort::parse(
+        settings
+            .as_ref()
+            .and_then(|v| v["embed_effort"].as_str())
+            .unwrap_or("medium"),
+    )
 }
 
 /// `footnote docs pause`: stop background document embedding after the batch in flight (#632).
@@ -88,6 +90,14 @@ pub(crate) struct Now {
     pub(crate) queue: Vec<PathBuf>,
 }
 
+impl Now {
+    pub(crate) fn has_running_embed(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|j| j["kind"] == "docs.embed" && j["state"] == "running")
+    }
+}
+
 // Test-only counters of job-list reads and corpus opens, so tests can prove a probe skipped them (#536).
 #[cfg(test)]
 thread_local! {
@@ -129,6 +139,7 @@ pub(crate) fn now_with_queue(state: &Path, order_queue: bool) -> Now {
     Now { jobs, queue }
 }
 
+#[cfg(test)]
 pub(crate) fn now(state: &Path) -> Now {
     now_with_queue(state, true)
 }
@@ -215,7 +226,7 @@ pub(crate) fn status_with_conn(
     // shortcut: "a docs.embed job is running" stands for "the worker is alive"; between two libraries this reads
     // keyword-only for an instant. Upgrade if the Library list ever flickers.
     if let Some(pos) = now.queue.iter().position(|q| q == db)
-        && now.jobs.iter().any(|j| running(&j))
+        && now.has_running_embed()
     {
         return (
             ("queued", Some((pos as u64 + 1, now.queue.len() as u64))),
