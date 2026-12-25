@@ -5,6 +5,37 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.39.0 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.39.0.html) (Wave 40, MR !741; 45 issues closed).
+
+### Added
+
+- **Bounded post-exit pipe drain on Windows (`footnote run`):** Added a watcher thread that waits for the child process exit, gives stdout/stderr readers 150 ms to drain remaining bytes, and cancels stuck reads so background children no longer hang `footnote run` (#1002, !741).
+- **Host-aware inline output cap (`footnote lean`):** Rewrote Antigravity shell commands with `--max-bytes 8800` so tool output stays inline without truncation, and allowed `--max-bytes <digits>` in `argv_is_read_only` (#1003, !741).
+
+### Performance
+
+- **Indexed `GlobalCache::facts_batch` lookup:** Replaced full table scans with `lang`-scoped `json_each` lookups in `crates/code/src/sync/store.rs` (#1006, !741).
+- **Early `MAX_INDEX_BYTES` bail in `hot_index::build`:** Added incremental lower-bound resident byte accounting so oversized stores return `Ok(None)` before reading remaining tables (#1015, !741).
+- **Borderline-scoped tag pruning in `recall::prune_neighbor_ids`:** Started tag filtering from borderline chunk IDs instead of scanning every matching tag row in Rust (#1016, !741).
+- **Bounded & early-filtered `browse_folders_at`:** Filtered early and capped directory traversal in the Launcher folder picker (#1017, !741).
+- **Deduplicated pending chunk signatures in `rebuild-embeddings`:** Coalesced matching `(kind, signature, text)` pending entries so each unique text encodes once per rebuild while preserving `cacheable=false` privacy and pause/resume journal ordering (#1050, !741).
+
+### Security & Hardening
+
+- **Symlink/reparse rejection and bounded reads across crates & CLI:** Hardened `prose-lint` repo pack reads (#1005), `usage::read_delta` (#1011), `crates/core` `open_regular_read` & `metrics.jsonl` rotation (#1031), `pack`/`code`/`session`/`find` `no_links` opens (#1056), `projects`/`clean`/status agent I/O (#1055), `docs`/`refresh.json` keys & sidecar caps (#1054), `stack` version validation & manifest caps (#1053), and `install` delete/TOML/YAML upsert races (#1030, !741).
+- **Closed `.footnoteignore` and filter bypasses in MCP git search:** Fixed forged hunk headers, diff-blob handling, and brace-colon pathspecs in `src/mcp/code/git.rs` (#1026, !741).
+- **Enforced caller-window IPC allowlists in Launcher:** Passed `WebviewWindow` into `footnote` IPC and enforced per-window allowlists for `main`, `mini`, and `palette` (#1020, !741).
+- **Hardened crawlers, OOXML, GGUF reloads, skills & scripts:** Capped PPTX `notesSlide` zip-alias re-inflation (#1010), enforced `robots.txt` on redirects & decoded `.xml.gz` sitemaps (#1042), re-verified `model.gguf` SHA-256 on lazy reloads (#1043), tightened `sensitive.rs` token-name & Kelvin checks (#1037), hardened `choose-visual-direction`/`sqlite_health`/`office_check`/`robots-check` (#1021), bounded `extract.py` pixel visits & hardened `provision_embeddings.py` (#1038), and hardened `flow.py` worktrees & atomic `install_local.py` (#1039, !741).
+
+### Fixed
+
+- **Launcher QLoop-UI findings 1–15:** Resolved the Launcher UI review findings including row alignment, styling, and accessibility polish (#16, !741).
+- **Thread, pipe & cache reliability:** Stopped `relay_io` thread leaks on early return (#1008), closed Windows `CancelIoEx` TOCTOU in Launcher daemon pipe (#1013), treated `embed_cache` recipe mismatches as cache misses (#1014), bypassed `ConnScopedCache` in write transactions & guarded non-finite scores (#1036), refreshed source status after recursive `undo_merges` (#1012), included hot-index triggers in `ensure_write_tables` (#1019), and guarded `FileStamp` caches against same-tick writes (#1027, !741).
+- **Code, library, usage, bundle & GGUF correctness:** Fixed Python/TS path-alias refactor imports & blocked unsafe Go/Java moves (#1041), single-read lossy COBOL files with binary NUL probe (#1007), word-boundary `aria-label` chrome hints (#1035), `usage` `rate_limit_info`/tail boundary/`index.json` cap (#1022), scoped npm site names in `bundle` install (#1028), and absolute backend path & single-pass tokenize in `gguf-runtime` (#1023, !741).
+- **Release DLL packaging, tests & docs:** Collected prebuilt `pdfium.dll`/`onnxruntime.dll` and hardened catalog/`check.sh` (#1029), declared `rusqlite/trace` in `footnote-code` dev-dependencies (#1018), shared the cache lock across `memory_crate_suite` (#1034), skipped live Windows `schtasks` in daemon install tests (#1040), stopped `OnceLock<TempDir>` leaks & fixed suite flakes (#1045), isolated daemon install & fixed `code_suite` temp leak (#1057), and corrected search, PDF, Rust 1.100, config & zstd docs drift (#1024, !741).
+
 ## 0.38.3 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.38.3.html) (Wave 39, MR !738; 2 issues closed).
