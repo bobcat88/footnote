@@ -3,14 +3,11 @@
 //! Every read below runs twice: on a connection whose database has a resident hot index, and on an oracle connection
 //! held inside a transaction, which is never eligible for the index and so always reads SQLite. The two must agree,
 //! including right after another connection changed `memory_anchors`, `memory_handoff_context` or `memory_origin`.
+//! Typed-relation recall is compared the same way in the unit tests of `src/hot_index.rs`, because `relations` is gated (#940).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::Path;
 
-use footnote_memory::relations::{
-    NewRelation, RelationKind, RelationMode, RelationRecallConfig, add_relation,
-    recall_with_relations,
-};
 use footnote_memory::{
     ActivationConfig, PackMode, PprParams, Spread, anchored_in_scope,
     anchored_in_scope_with_anchor, candidate_pool, clear_candidate_cache, hot_index_hits,
@@ -51,34 +48,6 @@ fn source_of(c: &Connection, like: &str) -> i64 {
         |r| r.get(0),
     )
     .expect("source")
-}
-
-fn add_edges(c: &Connection) {
-    for (from, to, kind) in [
-        (
-            "Fix the lock timeout",
-            "The daemon in src",
-            RelationKind::Rationale,
-        ),
-        (
-            "The daemon idle timer",
-            "Release builds",
-            RelationKind::Exception,
-        ),
-    ] {
-        add_relation(
-            c,
-            &NewRelation {
-                from_source_id: source_of(c, from),
-                to_source_id: source_of(c, to),
-                relation: kind,
-                observed_at: "2026-12-10".into(),
-                source_origin: "test".into(),
-                evidence_note: Some("because".into()),
-            },
-        )
-        .expect("relation");
-    }
 }
 
 /// A copy of `c` as it is now, read through a transaction so no hot index can ever serve it.
@@ -159,18 +128,6 @@ fn view(c: &Connection) -> Vec<Value> {
                 .expect("pack");
         out.push(json!({"pack": pack, "handoff": handoff}));
     }
-    let rel = recall_with_relations(
-        c,
-        "daemon lock timeout",
-        Some("proj"),
-        6,
-        &[],
-        &[],
-        RelationMode::OneHopTyped,
-        &RelationRecallConfig::DEFAULT,
-    )
-    .expect("relations");
-    out.push(rel.to_json());
     out
 }
 
@@ -189,7 +146,6 @@ fn reads_are_identical_with_and_without_the_hot_index() {
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let rw = seed(&dir.path().join("mem.db"));
-    add_edges(&rw);
     let want = view(&oracle(&rw, dir.path(), 0));
     assert!(want.iter().any(|v| !v.is_null()));
 
@@ -215,7 +171,6 @@ fn another_connection_changing_a_mirrored_table_is_seen_at_once() {
     clear_candidate_cache();
     let dir = tempfile::tempdir().expect("tempdir");
     let writer = seed(&dir.path().join("mem.db"));
-    add_edges(&writer);
     let reader = store::open(&dir.path().join("mem.db"), false).expect("open ro");
     assert!(warm_hot_index(&reader));
     let mut previous = view(&reader);

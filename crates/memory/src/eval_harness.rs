@@ -4,6 +4,7 @@
 //! Test-only helpers shared by the `eval` harnesses. Each harness keeps its own report types,
 //! fixtures and percentile formula.
 
+pub(crate) use crate::round4;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -68,10 +69,6 @@ pub(crate) fn lookup_id(map: &[(&'static str, i64)], tag: &str) -> Option<i64> {
 
 pub(crate) fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
-}
-
-pub(crate) fn round4(v: f64) -> f64 {
-    (v * 10_000.0).round() / 10_000.0
 }
 
 /// `num` as a percentage of `den`; an empty denominator counts as 0%.

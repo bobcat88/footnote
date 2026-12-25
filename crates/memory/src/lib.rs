@@ -146,7 +146,9 @@ const HANDOFF_CONTEXT: &str = "CREATE TABLE IF NOT EXISTS memory_handoff_context
 const MAX_ANCHORS: usize = 20;
 const MAX_AUTO_ANCHORS: usize = 16;
 
+#[cfg(any(test, feature = "experimental-memory"))]
 pub mod abstention;
+#[cfg(any(test, feature = "experimental-memory"))]
 pub mod adaptive_depth;
 mod anchored;
 mod dates;
@@ -155,13 +157,23 @@ mod eval_harness;
 mod experiment;
 mod health;
 mod hot_index;
+#[cfg(any(test, feature = "experimental-memory"))]
 pub mod intent;
 mod merge;
 mod metadata;
 mod pack;
+#[cfg(any(test, feature = "experimental-memory"))]
 pub mod provenance;
+#[cfg_attr(
+    not(any(test, feature = "experimental-memory")),
+    expect(
+        dead_code,
+        reason = "recall_ranked serves only the gated adaptive_depth"
+    )
+)]
 mod recall;
 mod recurrence;
+#[cfg(any(test, feature = "experimental-memory"))]
 pub mod relations;
 mod rescope;
 mod scope;
@@ -196,6 +208,51 @@ pub use supersedes::*;
 pub use sweep::*;
 pub use text_extract::*;
 pub use write::*;
+
+#[cfg(any(test, feature = "experimental-memory"))]
+pub(crate) fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+/// English stopwords shared by the lexical fallbacks of `abstention` and `adaptive_depth`.
+#[cfg(any(test, feature = "experimental-memory"))]
+pub(crate) fn is_en_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "can"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "how"
+            | "in"
+            | "is"
+            | "it"
+            | "of"
+            | "on"
+            | "or"
+            | "that"
+            | "the"
+            | "this"
+            | "to"
+            | "was"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "why"
+            | "with"
+    )
+}
 
 #[cfg(test)]
 mod tests;

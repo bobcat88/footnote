@@ -10,6 +10,8 @@ autotests = false
 
 [features]
 encryption = ["footnote-search/encryption", "dep:getrandom", "dep:zeroize", "dep:windows-sys"]
+# Unwired recall prototypes (#67): abstention, adaptive_depth, intent, provenance, relations.
+experimental-memory = []
 
 [dependencies]
 footnote-core.workspace = true

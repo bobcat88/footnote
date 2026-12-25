@@ -260,6 +260,7 @@ pub(crate) struct HotAnchored {
 }
 
 /// What `endpoint_meta_sql` reads about one memory source.
+#[cfg(any(test, feature = "experimental-memory"))]
 pub(crate) struct HotEndpoint {
     pub(crate) chunk_id: Option<i64>,
     pub(crate) kind: String,
@@ -635,6 +636,7 @@ impl MemoryHotIndex {
     }
 
     /// `endpoint_meta_sql` for one memory source.
+    #[cfg(any(test, feature = "experimental-memory"))]
     pub(crate) fn endpoint(&self, source: i64) -> Option<HotEndpoint> {
         let row = *self.first_row_of_source.get(&source)? as usize;
         let f = self.flags_of(row);
@@ -662,6 +664,7 @@ impl MemoryHotIndex {
     }
 
     /// The source behind each chunk id (`chunk_to_source_map`), for the ids the index knows.
+    #[cfg(any(test, feature = "experimental-memory"))]
     pub(crate) fn sources_for_chunks(&self, ids: &[i64]) -> HashMap<i64, i64> {
         ids.iter()
             .filter_map(|&id| {
@@ -1968,6 +1971,122 @@ pub(crate) mod tests {
         }
         assert_eq!(strings.find("zz"), None);
         assert_eq!(strings.find(""), None);
+        Ok(())
+    }
+
+    /// Typed-relation recall in every shape the hot index serves: seed chunks, endpoints and expansions.
+    fn relation_view(c: &Connection) -> Result<Vec<crate::Value>> {
+        use crate::relations::{RelationMode, RelationRecallConfig, recall_with_relations};
+        [
+            ("daemon lock timeout", 6),
+            ("daemon tokio runtime", 1),
+            ("untagged caching", 1),
+        ]
+        .into_iter()
+        .map(|(query, limit)| {
+            let found = recall_with_relations(
+                c,
+                query,
+                Some("proj"),
+                limit,
+                &[],
+                &[],
+                RelationMode::OneHopTyped,
+                &RelationRecallConfig::DEFAULT,
+            )?;
+            Ok(found.to_json())
+        })
+        .collect()
+    }
+
+    /// The relation half of `tests/hot_index_983.rs`: relations are gated (#940), so an integration test cannot
+    /// name them under default features. The oracle is a copy read inside a transaction, which never uses the index.
+    #[test]
+    fn relation_recall_is_identical_with_and_without_the_hot_index() -> Result<()> {
+        use crate::relations::{NewRelation, RelationKind, add_relation};
+        let dir = tempfile::tempdir()?;
+        let writer = seeded(dir.path())?;
+        let source_of = |like: &str| -> Result<i64> {
+            Ok(writer.query_row(
+                "SELECT source_id FROM chunks WHERE text LIKE ?1",
+                [format!("{like}%")],
+                |r| r.get(0),
+            )?)
+        };
+        let daemon = source_of("The daemon in src")?;
+        let fix = source_of("Fix the lock timeout")?;
+        let untagged = source_of("Untagged project")?;
+        for (from, to, relation) in [
+            (fix, daemon, RelationKind::Rationale),
+            (daemon, untagged, RelationKind::Exception),
+        ] {
+            add_relation(
+                &writer,
+                &NewRelation {
+                    from_source_id: from,
+                    to_source_id: to,
+                    relation,
+                    observed_at: "2026-12-10".into(),
+                    source_origin: "test".into(),
+                    evidence_note: Some("because".into()),
+                },
+            )?;
+        }
+        let oracle_view = |n: usize| -> Result<Vec<crate::Value>> {
+            let path = dir.path().join(format!("oracle-{n}.db"));
+            writer.execute("VACUUM INTO ?1", [path.to_string_lossy()])?;
+            let oracle = store::open(&path, false)?;
+            oracle.execute_batch("BEGIN")?;
+            relation_view(&oracle)
+        };
+
+        let reader = store::open(&dir.path().join("mem.db"), false)?;
+        assert!(
+            !hot_index_resident(&reader),
+            "nothing is resident before the first warm-up"
+        );
+        let want = oracle_view(0)?;
+        assert!(warm_hot_index(&reader));
+        let hits = hot_index_hits();
+        let mut previous = relation_view(&reader)?;
+        assert_eq!(previous, want, "warm");
+        assert!(hot_index_hits() > hits, "the snapshot served the reads");
+        assert_eq!(relation_view(&writer)?, want, "writer");
+        assert!(
+            want.iter().any(|v| v.to_string().contains("because")),
+            "a relation expands: {want:?}"
+        );
+
+        let steps = [
+            format!("INSERT INTO memory_anchors(source_id,anchor) VALUES({fix},'src/new.rs')"),
+            format!("DELETE FROM memory_anchors WHERE source_id={fix} AND anchor='src/new.rs'"),
+            format!("UPDATE memory_origin SET origin='mcp' WHERE source_id={daemon}"),
+            format!("INSERT INTO memory_handoff_context(source_id,context) VALUES({fix},'wt-a')"),
+            format!("DELETE FROM memory_handoff_context WHERE source_id={fix}"),
+            format!("UPDATE memories SET session='s9' WHERE source_id={fix}"),
+            format!("UPDATE sources SET status='pending' WHERE id={fix}"),
+        ];
+        let mut changed = 0;
+        for (n, sql) in steps.iter().enumerate() {
+            writer.execute_batch(sql)?;
+            let want = oracle_view(n + 1)?;
+            // The very next read never serves the old snapshot.
+            let got = relation_view(&reader)?;
+            assert_eq!(got, want, "{sql}");
+            assert!(warm_hot_index(&reader), "{sql}: rebuilds after the change");
+            let hits = hot_index_hits();
+            assert_eq!(relation_view(&reader)?, want, "{sql}: rebuilt");
+            assert!(
+                hot_index_hits() > hits,
+                "{sql}: the rebuilt snapshot serves"
+            );
+            changed += usize::from(got != previous);
+            previous = got;
+        }
+        assert!(
+            changed >= 4,
+            "the mutations must be visible to reads, saw {changed} changes"
+        );
         Ok(())
     }
 }
