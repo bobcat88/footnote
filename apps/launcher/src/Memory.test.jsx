@@ -37,13 +37,13 @@ afterEach(() => {
   bridge.renders.length = 0;
 });
 
-const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 0)));
 const renderedDuring = async (action) => {
   bridge.renders.length = 0;
   await act(async () => { action(); });
   return [...new Set(bridge.renders)];
 };
 const name = (id) => screen.getByRole("button", { name: `Memory number ${id}` });
+const shown = (id) => screen.findByRole("button", { name: `Memory number ${id}` }, { timeout: 10_000 });
 
 describe("memo(Row)", () => {
   it("renders only the rows that change on the Memory page", async () => {
@@ -52,9 +52,8 @@ describe("memo(Row)", () => {
       "memory-review": { pending: [memory(9)] },
     };
     render(<Memory />);
-    await settle();
-    expect(name(5)).toBeTruthy();
-    expect(name(9)).toBeTruthy();
+    await shown(5);
+    await shown(9);
 
     const filter = screen.getByRole("textbox", { name: "Filter the memories on this page" });
     expect(await renderedDuring(() => fireEvent.change(filter, { target: { value: "memory" } }))).toEqual([]);
@@ -66,8 +65,7 @@ describe("memo(Row)", () => {
   it("renders only the row that opens in the review inbox", async () => {
     bridge.answers = { "memory-review": { pending: [memory(1), memory(2), memory(3)], counts: { pending: 3 } } };
     const { rerender } = render(<ReviewInbox initialTab="memories" projects={{ projects: [] }} />);
-    await settle();
-    expect(name(3)).toBeTruthy();
+    await shown(3);
 
     expect(await renderedDuring(() => fireEvent.click(name(2)))).toEqual([2]);
     // A new project list rebuilds the inbox; the same memories do not render again.
