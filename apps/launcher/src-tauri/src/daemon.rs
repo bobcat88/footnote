@@ -99,6 +99,13 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// How often `PipeCancel::cancel` retries `CancelIoEx` while the worker still holds registered handles.
+#[cfg(windows)]
+const CANCEL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+/// Upper bound on `PipeCancel::cancel` retries so a stalled worker cannot block timeout handling forever.
+#[cfg(windows)]
+const CANCEL_RETRY_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Coordinates cancelling in-flight Windows pipe I/O when the caller times out.
 ///
 /// The mutex ensures `CancelIoEx` never observes a closed or reused handle: the worker
@@ -108,27 +115,50 @@ struct PipeCancel {
     cancelled: AtomicBool,
     #[cfg(windows)]
     handles: std::sync::Mutex<Option<(isize, isize)>>,
+    #[cfg(windows)]
+    cleared: std::sync::Condvar,
 }
 
 impl PipeCancel {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        if self.is_cancelled() {
+            Err(std::io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    }
+
     #[cfg(windows)]
     fn cancel(&self) {
+        unsafe extern "system" {
+            fn CancelIoEx(
+                h_file: *mut std::ffi::c_void,
+                lp_overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
         self.cancelled.store(true, Ordering::Release);
-        let Ok(guard) = self.handles.lock() else {
-            return;
-        };
-        if let Some((reader, writer)) = *guard {
-            unsafe extern "system" {
-                fn CancelIoEx(
-                    h_file: *mut std::ffi::c_void,
-                    lp_overlapped: *mut std::ffi::c_void,
-                ) -> i32;
-            }
+        let deadline = Instant::now() + CANCEL_RETRY_TIMEOUT;
+        let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some((reader, writer)) = *guard {
             for raw in [reader, writer] {
                 // SAFETY: both handles remain open until the worker clears them under this
                 // mutex. A null overlapped pointer cancels all pending I/O on the handle.
                 let _ = unsafe { CancelIoEx(raw as *mut std::ffi::c_void, std::ptr::null_mut()) };
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait = remaining.min(CANCEL_RETRY_INTERVAL);
+            guard = self
+                .cleared
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -143,8 +173,10 @@ struct PipeCancelGuard<'a>(&'a PipeCancel);
 impl Drop for PipeCancelGuard<'_> {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Ok(mut guard) = self.0.handles.lock() {
+        {
+            let mut guard = self.0.handles.lock().unwrap_or_else(|e| e.into_inner());
             *guard = None;
+            self.0.cleared.notify_all();
         }
         #[cfg(not(windows))]
         let _ = self.0;
@@ -381,6 +413,7 @@ fn pooled_exchange(
     if !valid_endpoint(endpoint) || token.len() < 32 {
         return Err(Failure::Absent);
     }
+    cancel.check().map_err(|_| Failure::Unusable)?;
     let mut pipe = WindowPipe::connect(state, endpoint, token, cancel)?;
     let reply = pipe.request(args, cancel).map_err(|_| Failure::Unusable)?;
     if reply.is_some() && DiscoveryStamp::read(state).as_ref() == Some(&stamp) {
@@ -406,18 +439,14 @@ impl WindowPipe {
         {
             use std::os::windows::io::AsRawHandle;
             let mut handles = cancel.handles.lock().unwrap_or_else(|e| e.into_inner());
-            if cancel.cancelled.load(Ordering::Acquire) {
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
+            cancel.check()?;
             *handles = Some((
                 self.reader.get_ref().as_raw_handle() as isize,
                 self.writer.as_raw_handle() as isize,
             ));
         }
         #[cfg(not(windows))]
-        if cancel.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
+        cancel.check()?;
         Ok(PipeCancelGuard(cancel))
     }
 
@@ -431,7 +460,7 @@ impl WindowPipe {
         let mut pipe = Self { reader, writer };
         {
             let _guard = pipe.register(cancel).map_err(|_| Failure::Unusable)?;
-            authenticate(&mut pipe.reader, &mut pipe.writer, token)?;
+            authenticate(&mut pipe.reader, &mut pipe.writer, token, cancel)?;
         }
         Ok(pipe)
     }
@@ -440,7 +469,9 @@ impl WindowPipe {
         let _guard = self.register(cancel)?;
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": "footnote/read", "params": {"args": args}});
+        cancel.check()?;
         send(&mut self.writer, &request)?;
+        cancel.check()?;
         let reply = line(&mut self.reader)?;
         if reply["id"] != 1 {
             return Err(std::io::ErrorKind::InvalidData.into());
@@ -463,8 +494,10 @@ fn authenticate(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     token: &str,
+    cancel: &PipeCancel,
 ) -> Result<(), Failure> {
     let bad = |_| Failure::Unusable;
+    cancel.check().map_err(bad)?;
     let hello = line(reader).map_err(bad)?;
     let server_nonce = hello["footnote"]["hello"]["nonce"]
         .as_str()
@@ -478,7 +511,9 @@ fn authenticate(
         "proof": proof(token, "c", server_nonce, &client_nonce),
         "role": "window",
     });
+    cancel.check().map_err(bad)?;
     send(writer, &json!({"footnote": {"auth": auth}})).map_err(bad)?;
+    cancel.check().map_err(bad)?;
     let ready = line(reader).map_err(bad)?;
     let provided = ready["footnote"]["ready"]["proof"]
         .as_str()
@@ -1073,6 +1108,166 @@ mod tests {
             "cancelled writer did not exit before server closed"
         );
         assert_eq!(slots, 0, "cancelled writer did not release its slot");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_server_after_write_times_out_and_releases_in_flight_reads() {
+        use std::os::windows::io::AsRawHandle;
+
+        unsafe extern "system" {
+            fn ConnectNamedPipe(
+                pipe: *mut std::ffi::c_void,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+
+        let endpoint = format!("footnote-silent-after-write-{}", std::process::id());
+        let token = "b".repeat(64);
+        let mut pipe = test_server_pipe(&endpoint);
+        let (done_tx, done_rx) = mpsc::channel();
+        let server_token = token.clone();
+        let server = std::thread::spawn(move || {
+            // SAFETY: `pipe` stays live through the synchronous ConnectNamedPipe call.
+            let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) };
+            if ok == 0 {
+                assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(535));
+            }
+            let nonce = "a".repeat(64);
+            send(&mut pipe, &json!({"footnote": {"hello": {"nonce": nonce}}})).unwrap();
+            let mut reader = BufReader::new(pipe.try_clone().unwrap());
+            let auth = line(&mut reader).unwrap();
+            let client_nonce = auth["footnote"]["auth"]["nonce"].as_str().unwrap();
+            let server_proof = proof(&server_token, "s", &nonce, client_nonce);
+            send(
+                &mut pipe,
+                &json!({"footnote": {"ready": {"proof": server_proof}}}),
+            )
+            .unwrap();
+            // Consume the request, then stay silent past EXCHANGE_TIMEOUT.
+            let request = line(&mut reader).unwrap();
+            assert_eq!(request["method"], "footnote/read");
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("fn-launcher-silent-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("daemon.endpoint"), &endpoint).unwrap();
+        std::fs::write(dir.join("daemon.token"), &token).unwrap();
+
+        let args = vec!["jobs".to_string()];
+        static POOL: Mutex<Option<PooledPipe>> = Mutex::new(None);
+        let skip = AtomicU64::new(0);
+        let start = Instant::now();
+        let reply = read_in_with_pool(&dir, &args, &POOL, &skip, &IN_FLIGHT_READS);
+        let elapsed = start.elapsed();
+
+        assert_eq!(reply, None, "silent server must fall back to spawn");
+        assert!(
+            elapsed < EXCHANGE_TIMEOUT + Duration::from_secs(2),
+            "silent server exceeded deadline: {elapsed:?}"
+        );
+
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        while IN_FLIGHT_READS.load(Ordering::Acquire) != 0 && Instant::now() < settle_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            IN_FLIGHT_READS.load(Ordering::Acquire),
+            0,
+            "cancelled reader thread must release its IN_FLIGHT_READS slot"
+        );
+
+        let _ = done_tx.send(());
+        server.join().unwrap();
+        drop(POOL.lock().unwrap_or_else(|e| e.into_inner()).take());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_retries_cancel_io_ex_when_read_starts_after_cancel() {
+        use std::os::windows::io::AsRawHandle;
+
+        unsafe extern "system" {
+            fn ConnectNamedPipe(
+                pipe: *mut std::ffi::c_void,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let endpoint = format!("footnote-cancel-toctou-{}", std::process::id());
+        let token = "b".repeat(64);
+        let mut pipe = test_server_pipe(&endpoint);
+        let (close_tx, close_rx) = mpsc::channel();
+        let server_token = token.clone();
+        let server = std::thread::spawn(move || {
+            // SAFETY: `pipe` stays live through the synchronous ConnectNamedPipe call.
+            let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) };
+            if ok == 0 {
+                assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(535));
+            }
+            let nonce = "a".repeat(64);
+            send(&mut pipe, &json!({"footnote": {"hello": {"nonce": nonce}}})).unwrap();
+            let mut reader = BufReader::new(pipe.try_clone().unwrap());
+            let auth = line(&mut reader).unwrap();
+            let client_nonce = auth["footnote"]["auth"]["nonce"].as_str().unwrap();
+            let server_proof = proof(&server_token, "s", &nonce, client_nonce);
+            send(
+                &mut pipe,
+                &json!({"footnote": {"ready": {"proof": server_proof}}}),
+            )
+            .unwrap();
+            let _ = line(&mut reader).unwrap();
+            let _ = close_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        assert!(try_acquire_slot(&SLOTS, 1));
+        let cancel = Arc::new(PipeCancel::default());
+        let worker_cancel = Arc::clone(&cancel);
+        let (wrote_tx, wrote_rx) = mpsc::channel();
+        let (cancel_started_tx, cancel_started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = InFlightGuard(&SLOTS);
+            let Ok(mut pipe) =
+                WindowPipe::connect(Path::new(""), &endpoint, &token, &worker_cancel)
+            else {
+                panic!("connect failed");
+            };
+            let _cancel_guard = pipe.register(&worker_cancel).unwrap();
+            let request = json!({"jsonrpc": "2.0", "id": 1, "method": "footnote/read", "params": {"args": ["jobs"]}});
+            send(&mut pipe.writer, &request).unwrap();
+            wrote_tx.send(()).unwrap();
+            cancel_started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            // Let cancel() issue its initial CancelIoEx before ReadFile starts (mimics preemption
+            // right after cancel.check() returned Ok).
+            std::thread::sleep(Duration::from_millis(20));
+            let res = line(&mut pipe.reader);
+            assert!(res.is_err(), "late ReadFile should be cancelled");
+            drop(_cancel_guard);
+            drop(_guard);
+            let _ = done_tx.send(());
+        });
+
+        wrote_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel_started_tx.send(()).unwrap();
+        cancel.cancel();
+        assert!(cancel.check().is_err());
+        let finished = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let slots = SLOTS.load(Ordering::Acquire);
+        let _ = close_tx.send(());
+        server.join().unwrap();
+        worker.join().unwrap();
+        assert!(
+            finished,
+            "worker blocked in late ReadFile despite cancel retry"
+        );
+        assert_eq!(slots, 0, "worker leaked its slot after TOCTOU cancel");
     }
 
     #[test]
