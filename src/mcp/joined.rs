@@ -386,6 +386,21 @@ pub(super) fn joined_recall_response(
     args: &Value,
     session_meta: &SessionMeta,
 ) -> Result<Value> {
+    // The all-products search takes none of the single-product filters: refuse rather than drop them.
+    for key in [
+        "mode",
+        "technology",
+        "tested_version",
+        "status",
+        "per_source",
+        "per_session",
+        "model",
+    ] {
+        ensure!(
+            args[key].is_null(),
+            "`{key}` is not supported with all=true"
+        );
+    }
     let outcome = joined_find(db, args, session_meta)?;
     let out = compact_find(outcome.value, args);
     #[cfg(feature = "memory")]

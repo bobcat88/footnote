@@ -246,14 +246,9 @@ pub(super) fn route_outcome_tool(shared: &Shared, args: &Value) -> Result<Value>
         }
         Ok(value)
     };
-    // Unlike the others, an explicit `null` is refused here.
     let opt_u32 = |key: &str, default: u32| -> Result<u32> {
-        let Some(v) = args.get(key) else {
-            return Ok(default);
-        };
-        v.as_u64()
-            .and_then(|x| u32::try_from(x).ok())
-            .ok_or_else(|| anyhow::anyhow!("{key} must be a non-negative integer"))
+        let get = |v: &Value| v.as_u64().and_then(|x| u32::try_from(x).ok());
+        Ok(optional_as(args, key, "a non-negative integer", get)?.unwrap_or(default))
     };
     let opt_u64 = |key: &str| optional_as(args, key, "a non-negative integer", Value::as_u64);
     let opt_f64 = |key: &str| optional_as(args, key, "a number", Value::as_f64);

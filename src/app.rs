@@ -1589,16 +1589,7 @@ fn docs_command(action: &DocsAction) -> Result<Value> {
             },
             *max_pages,
         ),
-        DocsAction::Embed { model, skip, dbs } => {
-            if !skip.is_empty() && dbs.is_empty() && model.is_empty() {
-                crate::docs::skip_embed(&state, skip)
-            } else {
-                if !skip.is_empty() {
-                    let _ = crate::docs::skip_embed(&state, skip);
-                }
-                crate::docs::embed(&state, dbs, model)
-            }
-        }
+        DocsAction::Embed { model, skip, dbs } => docs_embed(&state, model, skip, dbs),
         DocsAction::List => crate::docs::list(&state),
         #[cfg(feature = "code")]
         DocsAction::Auto {
@@ -1660,6 +1651,32 @@ fn docs_command(action: &DocsAction) -> Result<Value> {
     }
 }
 
+/// `docs embed`: drops the `--skip` libraries first (a failed skip stops the command), then embeds; `--skip` alone
+/// embeds nothing.
+#[cfg(feature = "library")]
+fn docs_embed(state: &Path, model: &[PathBuf], skip: &[String], dbs: &[PathBuf]) -> Result<Value> {
+    if !skip.is_empty() {
+        let skipped = crate::docs::skip_embed(state, skip)?;
+        if dbs.is_empty() && model.is_empty() {
+            return Ok(skipped);
+        }
+    }
+    crate::docs::embed(state, dbs, model)
+}
+
+/// Largest `skills revise` input: a skill holds 2 MiB and JSON escaping can grow that about six times.
+#[cfg(feature = "library")]
+const MAX_REVISE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read at most `max` bytes of UTF-8; longer input is refused, never cut short.
+#[cfg(feature = "library")]
+fn read_capped(reader: impl std::io::Read, max: u64) -> Result<String> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(reader, max + 1), &mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= max, "stdin exceeds {max} bytes");
+    Ok(String::from_utf8(bytes)?)
+}
+
 #[cfg(feature = "library")]
 fn skills_command(action: &SkillsAction) -> Result<Value> {
     let state = crate::state::state_dir()?;
@@ -1681,8 +1698,7 @@ fn skills_command(action: &SkillsAction) -> Result<Value> {
             project,
             reason,
         } => {
-            let mut input = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            let input = read_capped(std::io::stdin(), MAX_REVISE_BYTES)?;
             let changes: serde_json::Map<String, Value> = anyhow::Context::context(
                 serde_json::from_str(&input),
                 "stdin: a JSON object of path -> new text",
@@ -3174,6 +3190,34 @@ mod crash_report_tests {
         let hr = unsafe { WerGetFlags(GetCurrentProcess(), &mut flags) };
         assert_eq!(hr, 0);
         assert_ne!(flags & WER_FAULT_REPORTING_FLAG_NOHEAP, 0);
+    }
+}
+
+#[cfg(all(test, feature = "library"))]
+mod stdin_and_embed_tests {
+    use super::*;
+
+    #[test]
+    fn capped_input_is_refused_past_the_limit_and_never_cut() {
+        assert_eq!(read_capped(&b"abcd"[..], 4).unwrap(), "abcd");
+        let err = read_capped(&b"abcde"[..], 4).unwrap_err();
+        assert!(err.to_string().contains("exceeds 4 bytes"), "{err:#}");
+        assert!(read_capped(std::io::repeat(b'x'), 4).is_err());
+    }
+
+    #[test]
+    fn a_failed_skip_is_reported_even_with_libraries_to_embed() {
+        let t = tempfile::tempdir().unwrap();
+        let skip = ["no-such-library".to_string()];
+        let dbs = [t.path().join("docs.db")];
+        for dbs in [&dbs[..], &[]] {
+            let err = docs_embed(t.path(), &[], &skip, dbs).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no running or queued embedding job"),
+                "{err:#}"
+            );
+        }
     }
 }
 

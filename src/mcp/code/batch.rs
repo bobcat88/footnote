@@ -113,6 +113,15 @@ pub(super) fn code_batch(
     if !matches!(op, "outline" | "read" | "symbol" | "impact") {
         bail!("array `target` is only supported for op=outline, read, symbol, impact, or search");
     }
+    if op == "impact" {
+        ensure!(
+            super::base_ref_arg(args)?.is_none(),
+            "`base` applies only to diff impact (omit `target` or set `target=\"diff\"`)"
+        );
+    }
+    if op == "symbol" && args["body"] == true && args["targeted"] == true {
+        bail!("use only one of `body` and `targeted`");
+    }
     let db = app::code_db_fresh(root)?;
     if op == "outline" {
         let limit = number("limit", 200, 150)?;
