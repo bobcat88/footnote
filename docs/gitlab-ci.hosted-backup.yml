@@ -48,9 +48,9 @@ variables:
   WINDOWS_RUNNER: saas-windows-medium-amd64
   CARGO_TERM_COLOR: always
   # Images, pinned by version and digest.
-  UBUNTU_IMAGE: ubuntu:noble-20261110.1@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
-  DEBIAN_IMAGE: debian:13.8@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
-  ALPINE_IMAGE: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  UBUNTU_IMAGE: ubuntu:noble-20261214@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+  DEBIAN_IMAGE: debian:13.8@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+  ALPINE_IMAGE: alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   # Pinned Ed25519 release public key: sign:release, the install smoke tests and the docker push all verify against it.
   RELEASE_PUBLIC_KEY: 4a08bd33adfabb61a2965677d0bf6fdd1ad6419a1643683b79acd028800d4e41
   DOCKER_IMAGE: docker:29.10.0-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d
@@ -72,19 +72,19 @@ variables:
   CARGO_DENY_LINUX_URL: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
   CARGO_DENY_LINUX_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
   # libclang for llama.cpp's bindings (bindgen); the hosted Windows image has no LLVM.
-  LLVM_WINDOWS_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-win64.msi
-  LLVM_WINDOWS_SHA256: 288ab326377157a9e02e6fb9724914cc2b55963882d493a405f31dc66e837c12
+  LLVM_WINDOWS_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-win64.msi
+  LLVM_WINDOWS_SHA256: cd0b22824b56c238f1049d87d62e849469b1cc8e8101b594e1d96d66d12ddbac
   # The launcher's Vite 8 needs Node 20.19+ or 22.12+; the hosted Windows image has Node 21.
-  NODE_WINDOWS_URL: https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip
-  NODE_WINDOWS_SHA256: e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f
+  NODE_WINDOWS_URL: https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip
+  NODE_WINDOWS_SHA256: 97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc
   INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
   INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
-  # Vulkan SDK 1.4.363.1; hash from sdk.lunarg.com/sdk/sha/1.4.363.1/windows/vulkansdk-windows-X64-1.4.363.1.exe.json
-  VULKAN_SDK_URL: https://sdk.lunarg.com/sdk/download/1.4.363.1/windows/vulkansdk-windows-X64-1.4.363.1.exe
-  VULKAN_SDK_SHA256: c02932bd9a968b22d404536108adaacac908c081cd6b0113f5bfefc523dd0a6a
-  # LunarG publishes no hash for this file; taken on 2026-11-24.
-  VULKAN_RT_URL: https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/vulkan-runtime-components.zip
-  VULKAN_RT_SHA256: a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a
+  # Vulkan SDK 1.4.370.0; hash from sdk.lunarg.com/sdk/sha/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe.json
+  VULKAN_SDK_URL: https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe
+  VULKAN_SDK_SHA256: 05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102
+  # LunarG publishes no hash for this file; taken on 2026-12-25.
+  VULKAN_RT_URL: https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkan-runtime-components.zip
+  VULKAN_RT_SHA256: c6da9e9a9cd77302e93fa4d1c5e1bbe7587abad80108d5dbebebe0d9ee9dd82f
   # Ninja avoids MSBuild's .tlog FileTracker / MAX_PATH crash (MSB6003) and shader-generator race inside llama.cpp's nested vulkan-shaders-gen build.
   NINJA_WINDOWS_URL: https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip
   NINJA_WINDOWS_SHA256: 07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65

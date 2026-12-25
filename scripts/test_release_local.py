@@ -1442,6 +1442,73 @@ class TestReleaseLocal(unittest.TestCase):
                 self.assertEqual(rc_no, 0)
                 m_collect.assert_not_called()
 
+    def test_clean_stale_artifacts_removes_so_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for name in ("libfootnote_gguf.so", "libfootnote_gguf.so.sig", "keep.txt"):
+                (out / name).write_bytes(b"x")
+            removed = release_local.clean_stale_artifacts(out)
+            self.assertEqual([p.name for p in removed], ["libfootnote_gguf.so", "libfootnote_gguf.so.sig"])
+            self.assertTrue((out / "keep.txt").is_file())
+
+    def test_plugin_manifest_specs_include_linux_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for name in (
+                "footnote-lang-cpp-x86_64-unknown-linux-gnu.so",
+                "libfootnote_gguf.so",
+                "libllama.so",
+                "libggml.so",
+                "libggml-base.so",
+                "libggml-cpu-haswell.so",
+            ):
+                (out / name).write_bytes(b"so")
+            specs = release_local._plugin_manifest_specs(out)
+            self.assertIn(f"lang-cpp:linux-x64:{out / 'footnote-lang-cpp-x86_64-unknown-linux-gnu.so'}", specs)
+            self.assertIn(f"gguf-runtime:linux-x64:{out / 'libfootnote_gguf.so'}", specs)
+            self.assertIn(f"gguf-runtime:linux-x64:{out / 'libllama.so'}", specs)
+            self.assertIn(f"gguf-runtime:linux-x64:{out / 'libggml-cpu-haswell.so'}", specs)
+
+    def test_win_to_wsl_path_and_build_linux_plugins(self) -> None:
+        self.assertEqual(
+            release_local._win_to_wsl_path(Path(r"D:\Projets\Footnote")),
+            "/mnt/d/Projets/Footnote",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            root.mkdir()
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                calls.append(list(cmd))
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "libfootnote_gguf.so").write_bytes(b"elf")
+                (out / "libggml-cpu-x64.so").write_bytes(b"elf")
+                (out / "footnote-lang-cpp-x86_64-unknown-linux-gnu.so").write_bytes(b"elf")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            produced = release_local.build_linux_plugins(
+                root,
+                out,
+                which_fn=lambda name: r"C:\Windows\System32\wsl.exe" if name in ("wsl", "wsl.exe") else None,
+                runner=fake_runner,
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:4], ["wsl", "-e", "bash", "-lc"])
+            self.assertIn("libllama-common", calls[0][4])
+            self.assertEqual(
+                sorted(p.name for p in produced),
+                [
+                    "footnote-lang-cpp-x86_64-unknown-linux-gnu.so",
+                    "libfootnote_gguf.so",
+                    "libggml-cpu-x64.so",
+                ],
+            )
+
+            with self.assertRaises(release_local.ReleaseError):
+                release_local.build_linux_plugins(root, out, which_fn=lambda _: None, runner=fake_runner)
+
 
 if __name__ == "__main__":
     unittest.main()

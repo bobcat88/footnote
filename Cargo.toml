@@ -74,7 +74,7 @@ tendril = "0.5"
 # Pure-Rust Office (.docx, .pptx, .xlsx/.xls/.ods) extraction (#370; all MIT).
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 quick-xml = { version = "0.42", default-features = false }
-calamine = { version = "0.40", default-features = false }
+calamine = { version = "0.41", default-features = false }
 cfb = "0.17"
 # Dynamic PDFium bindings for in-process digital PDF extraction (ADR 0004, #109; MIT OR Apache-2.0).
 pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfium_latest", "thread_safe"] }

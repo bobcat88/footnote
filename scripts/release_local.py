@@ -14,6 +14,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -152,7 +153,7 @@ def clean_stale_artifacts(out_dir: Path) -> list[Path]:
         return []
     removed: list[Path] = []
     seen: set[Path] = set()
-    for pattern in ("Footnote-Setup-*.exe*", "footnote-x86_64-*.zip*", "*.dll*", "sha256.sum", "plugins-manifest.json*"):
+    for pattern in ("Footnote-Setup-*.exe*", "footnote-x86_64-*.zip*", "*.dll*", "*.so*", "sha256.sum", "plugins-manifest.json*"):
         for path in sorted(out_dir.glob(pattern)):
             if path not in seen and path.is_file():
                 seen.add(path)
@@ -552,6 +553,79 @@ def _find_gguf_out_dirs(build_roots: Sequence[Path]) -> tuple[Path | None, Path 
     return None, None, None
 
 
+def _win_to_wsl_path(path: Path) -> str:
+    """Convert an absolute Windows drive path (`D:\\foo\\bar`) to its WSL mount path (`/mnt/d/foo/bar`)."""
+    raw = str(path.resolve())
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        drive = raw[0].lower()
+        rest = raw[2:].replace("\\", "/").lstrip("/")
+        return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
+    return raw.replace("\\", "/")
+
+
+def build_linux_plugins(
+    root: Path,
+    out_dir: Path,
+    *,
+    dry_run: bool = False,
+    allow_missing_plugins: bool = False,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[Path]:
+    """Build Linux x86_64 `gguf-runtime` and `lang-cpp` plugins inside WSL and copy stripped `.so` files to `out_dir`."""
+    if dry_run:
+        print(f"[dry-run] build Linux plugins (gguf-runtime, lang-cpp) via WSL into {out_dir}")
+        return []
+    if which_fn("wsl") is None and which_fn("wsl.exe") is None:
+        msg = "wsl not found on PATH; cannot build Linux plugins"
+        if allow_missing_plugins:
+            print(f"warning: {msg} (--allow-missing-plugins)", file=sys.stderr)
+            return []
+        raise ReleaseError(msg)
+
+    wsl_root = _win_to_wsl_path(root)
+    wsl_out = _win_to_wsl_path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Use a fixed /tmp target dir cleaned via trap so Windows MAX_PATH and NTFS overhead stay out of the CMake build.
+    script = (
+        "set -euo pipefail; "
+        'export PATH="$HOME/.cargo/bin:$PATH"; '
+        "tmp=/tmp/footnote-release-linux; "
+        'trap "rm -rf $tmp" EXIT; '
+        'rm -rf "$tmp" && mkdir -p "$tmp/release/build/deps"; '
+        f"cd {shlex.quote(wsl_root)}; "
+        f"out_dir={shlex.quote(wsl_out)}; "
+        'CARGO_TARGET_DIR="$tmp" cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml; '
+        'out="$(find "$tmp/release/build" -maxdepth 4 -type d -path "*/out" -exec test -d {}/backends \\; -print | head -n 1)"; '
+        'test -n "$out" || { echo "missing gguf-runtime out/backends" >&2; exit 1; }; '
+        'cp -L "$tmp/release/libfootnote_gguf.so" "$out/lib/libggml-base.so" "$out/lib/libggml.so" "$out/lib/libllama.so" "$out_dir/"; '
+        'cp -L "$out"/backends/libggml-cpu-*.so "$out_dir/"; '
+        'if readelf -d "$out_dir/libfootnote_gguf.so" | grep -q "libllama-common"; then '
+        'echo "unexpected libllama-common NEEDED in libfootnote_gguf.so" >&2; exit 1; fi; '
+        'strip --strip-unneeded "$out_dir"/libfootnote_gguf.so "$out_dir"/libggml*.so "$out_dir"/libllama.so; '
+        'CARGO_TARGET_DIR="$tmp" cargo build --release --locked --manifest-path crates/lang-cpp/Cargo.toml; '
+        'cp -L "$tmp/release/libfootnote_lang_cpp.so" "$out_dir/footnote-lang-cpp-x86_64-unknown-linux-gnu.so"; '
+        'strip --strip-unneeded "$out_dir/footnote-lang-cpp-x86_64-unknown-linux-gnu.so"'
+    )
+    try:
+        _run(["wsl", "-e", "bash", "-lc", script], cwd=root, runner=runner)
+    except ReleaseError as err:
+        if not allow_missing_plugins:
+            raise ReleaseError(
+                f"Linux plugin build via WSL failed (pass --allow-missing-plugins to override): {err}"
+            ) from err
+        print(f"warning: optional Linux plugin build skipped/failed: {err}", file=sys.stderr)
+        return []
+
+    produced: list[Path] = []
+    for name in ("libfootnote_gguf.so", "libllama.so", "libggml.so", "libggml-base.so", "footnote-lang-cpp-x86_64-unknown-linux-gnu.so"):
+        candidate = out_dir / name
+        if candidate.is_file():
+            produced.append(candidate)
+    produced.extend(sorted(p for p in out_dir.glob("libggml-cpu-*.so") if p.is_file()))
+    return produced
+
+
 def build_artifacts(
     root: Path,
     version: str,
@@ -561,6 +635,7 @@ def build_artifacts(
     allow_missing_plugins: bool = False,
     smoke_test: bool = False,
     install_local_after: bool = False,
+    build_linux_plugins_after: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> list[Path]:
@@ -588,6 +663,8 @@ def build_artifacts(
         else:
             print("[dry-run] skip launcher/installer build (ISCC.exe missing)")
         print("[dry-run] verify built engine (llvm-objdump + pinned Vulkan SHA-256 when enabled)")
+        if build_linux_plugins_after:
+            print(f"[dry-run] build Linux plugins (gguf-runtime, lang-cpp) via WSL into {out_dir}")
         if install_local_after:
             print("[dry-run] install built binaries locally without rebuilding")
         return [out_dir / zip_name] + ([out_dir / setup_name] if iscc is not None else [])
@@ -798,6 +875,18 @@ def build_artifacts(
                 runner=runner,
             )
 
+    if build_linux_plugins_after:
+        built.extend(
+            build_linux_plugins(
+                root,
+                out_dir,
+                dry_run=dry_run,
+                allow_missing_plugins=allow_missing_plugins,
+                which_fn=which_fn,
+                runner=runner,
+            )
+        )
+
     if install_local_after:
         install_built_locally(
             root,
@@ -844,6 +933,17 @@ def _plugin_manifest_specs(out_dir: Path) -> list[str]:
     gguf_files.extend(sorted(out_dir.glob("ggml-cpu-*.dll")))
     for p in gguf_files:
         specs.extend(["--plugin", f"gguf-runtime:windows-x64:{p}"])
+    linux_cpp = out_dir / "footnote-lang-cpp-x86_64-unknown-linux-gnu.so"
+    if linux_cpp.is_file():
+        specs.extend(["--plugin", f"lang-cpp:linux-x64:{linux_cpp}"])
+    linux_gguf: list[Path] = []
+    for name in ("libfootnote_gguf.so", "libllama.so", "libggml.so", "libggml-base.so"):
+        p = out_dir / name
+        if p.is_file():
+            linux_gguf.append(p)
+    linux_gguf.extend(sorted(out_dir.glob("libggml-cpu-*.so")))
+    for p in linux_gguf:
+        specs.extend(["--plugin", f"gguf-runtime:linux-x64:{p}"])
     return specs
 
 
@@ -1325,6 +1425,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Rotate and install the just-built binaries locally without recompiling",
     )
+    parser.add_argument(
+        "--build-linux-plugins",
+        action="store_true",
+        help="Also build Linux x86_64 gguf-runtime and lang-cpp .so plugins via WSL",
+    )
     parser.add_argument("--skip-publish", action="store_true", help="Skip wiki, GitLab, and GitHub publishing")
     parser.add_argument(
         "--out-dir",
@@ -1354,6 +1459,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_missing_plugins=args.allow_missing_plugins,
                 smoke_test=args.smoke_test,
                 install_local_after=args.install_local,
+                build_linux_plugins_after=args.build_linux_plugins,
             )
 
         if not args.no_plugins:
