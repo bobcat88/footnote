@@ -5,6 +5,28 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.38.0 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.38.0.html) (Wave 36, MR !728; 5 issues closed, 1 referenced).
+
+### Added
+
+- **UI prose-slop check and zero-reflow `CSS.highlights` overlay in `slop-scan`:** Added `prose`, `highlightProse`, and `clearProseHighlights` modes to `skills/review-ui-quality/scripts/slop-scan` running `footnote prose-lint check <tmpFile> --profile web --json --no-config` over visible UI copy (skipping `code`, `pre`, `kbd`, `script`, `style`, `noscript`, `template`, `svg`, and hidden/sr-only text) with a `PROSE-LINT NOT RUN` fallback when `footnote` is absent. Added `--annotate-prose <png>` to paint amber/red wavy `::highlight()` underlines without layout shift or font swap (`15/15` tests, visually inspected; uses a cleaned-up temp `.txt` file because `0.37.1` does not accept `-` for stdin) (#987, !728).
+
+### Performance
+
+- **`AhoCorasick` intent matching and single-fetch adaptive-depth recall:** Replaced repeated intent scans with static `OnceLock<AhoCorasick>` automatons over a shared padded buffer with whole-word checks on overlapping matches, switched `fold_accents` to `Cow` and abstention/adaptive-depth fallbacks to shared scratch buffers, and sliced initial and expanded depths (up to depth `20`) from one ranking pass (`94 → 49` SQLite statements, `-48%`; heap allocations `-79%` to `-97%` across 40,000 EN/FR/Unicode parity cases, `0` output diffs; no wall-clock latency claim due to parallel build load) (#973, !728).
+
+### Fixed
+
+- **Hardened core file opens, scratch ACLs, and `audit-prefix` probe checks:** Switched hash sidecars, job records, and bounded reads to `state::open_regular_read`, secured fallback scratch directories with `state::ensure_private_dir`, skipped PATH entries and programs below cwd during `audit-prefix --probe-mcp`, and reused `footnote_core::is_executable_file` for explicit program paths (#831, !728).
+- **Synchronized `embed-queue.lock`, transient error retention, and bounded UTF-8 PDF extraction:** Aligned `read_queue` on `embed-queue.lock`, returned `"error"` and `"missing"` details from `embed_one` so transient failures stay queued without spinning, rejected non-finite/non-positive PDF page dimensions/areas in `tools/extract.py`, and switched `tools/extract.py` and `WARM_DRIVER` to bounded UTF-8 JSON (`ensure_ascii=False`) so astral-Unicode `MAX_CHARS` output stays within `MAX_OUTPUT_BYTES` (#853, !728).
+- **Restored clean Linux compilation and workspace clippy:** Gated Windows-only imports in `src/install/mod.rs` and added Unix `add_to_path` imports, widened pure path-merge helpers in `src/install/quoting.rs` to `#[cfg(test)]`, updated `hook_decision_in` in `src/run/tests.rs`, gated Windows-only test helpers (`src/clean/anchors.rs`, `src/run/runner.rs`), and cleared 5 Linux-only clippy lints (`crates/core/src/path_map.rs`, `src/docs_auto.rs`, `src/gpu.rs`, `src/read_cap.rs`, `src/wsl.rs`). WSL Linux `cargo clippy --locked --workspace --all-targets -- -D warnings` now passes `0/0` (#999, !728).
+
+### CI & Build
+
+- **PGO scorecard and opt-in `mimalloc` feature (not promoted):** Added `scripts/pgo_build.py` (`FOOTNOTE_RELEASE_PGO=0` rollback) comparing ThinLTO, FatLTO, ThinLTO+PGO, and opt-in `--features mimalloc` (off by default, `THIRD-PARTY-NOTICES.md` updated) plus `footnote_search::semantic::register_heap_trim_hook` wiring `mi_collect(true)` into `trim_allocator_heap()` (`57/57` daemon tests). Windows `gpu-module` scorecard (3×5 runs vs ThinLTO): PGO `+1.2%` real-profile (fails `+8%` gate), FatLTO `-0.7%`, `mimalloc` `-5.9%` / idle RAM `3.6 → 14.3 MB`. ThinLTO remains default; CI and `release_local.py` are unchanged (Refs #964, !728).
+
 ## 0.37.1 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.37.1.html) (Wave 35, MR !725; 9 issues closed, 1 referenced).

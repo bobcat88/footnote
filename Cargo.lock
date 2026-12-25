@@ -828,7 +828,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "footnote"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -868,7 +868,7 @@ dependencies = [
 
 [[package]]
 name = "footnote-code"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "footnote-core"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "constant_time_eq",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "footnote-fellowship"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "footnote-library"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "calamine",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "footnote-memory"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -970,11 +970,11 @@ dependencies = [
 
 [[package]]
 name = "footnote-prose-lint"
-version = "0.37.1"
+version = "0.38.0"
 
 [[package]]
 name = "footnote-search"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "anyhow",
  "footnote-core",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "footnote-sqlcipher-rust"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "aes",
  "cbc",
