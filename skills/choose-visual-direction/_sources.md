@@ -1,6 +1,6 @@
 ---
-skill_hash: 0c80f39624e35180
-reviewed: 2026-11-21
+skill_hash: 86b0d2e712dbdb1b
+reviewed: 2026-12-25
 ---
 # choose-visual-direction: sources
 

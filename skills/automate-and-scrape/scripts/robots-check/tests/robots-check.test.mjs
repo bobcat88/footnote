@@ -33,3 +33,19 @@ test('a named group replaces *; consecutive user-agent lines share a group', () 
   assert.equal(groupFor(robots, '*').delay, 5);
   assert.deepEqual(robots.sitemaps, ['https://example.com/sitemap.xml']);
 });
+
+test('many wildcards finish fast without backtracking', () => {
+  const pattern = '/' + 'a*'.repeat(28) + 'z';
+  const target = '/' + 'a'.repeat(30) + '!';
+  const start = performance.now();
+  assert.equal(allowed([{ allow: false, path: pattern }], target).allowed, true);
+  assert.ok(performance.now() - start < 200, 'matcher took too long');
+});
+
+test('wildcard matcher handles literal metacharacters, $, and repeated suffixes', () => {
+  assert.equal(allowed([{ allow: false, path: '/*.pdf$' }], '/docs/a.pdf/b.pdf').allowed, false);
+  assert.equal(allowed([{ allow: false, path: '/*.pdf$' }], '/docs/axpdf').allowed, true);
+  assert.equal(allowed([{ allow: false, path: '/$price?a+b' }], '/$price?a+b/more').allowed, false);
+  assert.equal(allowed([{ allow: false, path: '/a$$' }], '/a$').allowed, false);
+  assert.equal(allowed([{ allow: false, path: '/a$$' }], '/a$x').allowed, true);
+});

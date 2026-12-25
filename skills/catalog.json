@@ -79,12 +79,12 @@
       "description": "Use when collecting web data or automating a repeated task: scraping, crawling, browser automation (login, forms, pagination), API sync jobs, scheduled scripts, spreadsheet or Apps Script automation, open-data downloads. API before scraping, robots.txt and rate limits, idempotent resume, no double writes on retry. Runs robots-check.",
       "path": "skills/automate-and-scrape",
       "skill_md": "skills/automate-and-scrape/SKILL.md",
-      "content_sha256": "e358dc7de33129e57edc69b0aab607853066e62628fc0f1b06e20ab1dd9b3362",
-      "skill_hash": "e358dc7de33129e5",
+      "content_sha256": "58da168875d46789bf0b0b3c0fb8c5840f451e535432886abd0d4c94205d8c77",
+      "skill_hash": "58da168875d46789",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-11-25",
+        "reviewed": "2026-12-25",
         "source_hash_matches": true
       },
       "skill_md_lines": 44,
@@ -161,16 +161,16 @@
       "description": "Use when a new app, screen, product page or site has no design yet (no DESIGN.md, brand system or finished mockup), when the user wants to pick a look before building, or wants an existing site's design captured as tokens and references. Captures references from leading products, builds four genuinely different mock directions, lets the user pick and tune one in an interactive studio, then writes DESIGN.md. Use it before inventing a look from scratch.",
       "path": "skills/choose-visual-direction",
       "skill_md": "skills/choose-visual-direction/SKILL.md",
-      "content_sha256": "0c80f39624e35180d65655c13886bb1201ab9f109e9c8f915f0f4541c3e0a36a",
-      "skill_hash": "0c80f39624e35180",
+      "content_sha256": "86b0d2e712dbdb1b1bdc6eb818e4266804945ce2a9edc4cd45790740a63ca3d8",
+      "skill_hash": "86b0d2e712dbdb1b",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-11-21",
+        "reviewed": "2026-12-25",
         "source_hash_matches": true
       },
       "skill_md_lines": 54,
-      "file_count": 8,
+      "file_count": 9,
       "has_scripts": true,
       "scripts": [
         "scripts/studio/build.py",
@@ -389,12 +389,12 @@
       "description": "Use when producing a deck, report, memo or spreadsheet for other people (PPTX, DOCX, XLSX, ODP, PDF), above all from source documents or contracts: purpose and audience first, one message per slide, claims traceable and labelled, content kept editable, every page rendered and checked, nothing private shipped. Runs office_check.",
       "path": "skills/make-slides-and-reports",
       "skill_md": "skills/make-slides-and-reports/SKILL.md",
-      "content_sha256": "578b2e41c7011a4c553b487dfdc4a61202660c639a7af522664aeb08506627da",
-      "skill_hash": "578b2e41c7011a4c",
+      "content_sha256": "7d2d1e4fb967a3f3027e29832ed7e2befb2a0b07578eb4e410f7dc9a34475f80",
+      "skill_hash": "7d2d1e4fb967a3f3",
       "proof_status": "field-evidence",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-11-25",
+        "reviewed": "2026-12-25",
         "source_hash_matches": true
       },
       "skill_md_lines": 45,
@@ -416,12 +416,12 @@
       "description": "Use when designing a schema, writing or tuning queries, adding indexes, writing migrations, setting up backups, or choosing a store, for SQLite, Postgres or analytics files (DuckDB, Parquet, Polars): EXPLAIN plans, N+1 and pagination, WAL and locking, connection pooling, row-level security, safe migrations and tested restores. Runs sqlite-health for a read-only SQLite checkup.",
       "path": "skills/manage-databases",
       "skill_md": "skills/manage-databases/SKILL.md",
-      "content_sha256": "1a1391813771dc249fa14fe10707c1a492e448e5845f104a404c49e0d7ad000a",
-      "skill_hash": "1a1391813771dc24",
+      "content_sha256": "4e9386974cd5f1310511367c46b68ca4be1dad95f4b2066a450a5d87c1a20d36",
+      "skill_hash": "4e9386974cd5f131",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-11-25",
+        "reviewed": "2026-12-25",
         "source_hash_matches": true
       },
       "skill_md_lines": 44,

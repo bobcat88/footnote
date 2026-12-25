@@ -17,17 +17,50 @@ RULES = [
 ]
 TEXT = re.compile(r"<(?:a|w):t(?:\s[^>]*)?>([^<]*)</(?:a|w):t>|<t(?:\s[^>]*)?>([^<]*)</t>")
 PIC = re.compile(r"<p:pic>.*?</p:pic>", re.S)
+MAX_ENTRY_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_BYTES = 64 * 1024 * 1024
+CHUNK_BYTES = 64 * 1024
 
 
-def check(path):
+class _LimitExceeded(Exception):
+    pass
+
+
+def _read_xml(z, name, remaining, max_entry=MAX_ENTRY_BYTES):
+    limit = min(max_entry, remaining)
+    chunks = []
+    size = 0
+    with z.open(name) as f:
+        while True:
+            chunk = f.read(min(CHUNK_BYTES, limit - size + 1))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                kind = "entry" if size > max_entry else "cumulative XML"
+                raise _LimitExceeded(f"decompressed {kind} size exceeds limit")
+            chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", "replace"), size
+
+
+def check(path, max_entry=MAX_ENTRY_BYTES, max_total=MAX_TOTAL_BYTES):
     out = []
     add = lambda rid, level, part, msg: out.append({"id": rid, "severity": level, "file": path, "part": part, "msg": msg})
+    total = 0
+    core = None
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
         for name in names:
             if not name.endswith(".xml"):
                 continue
-            xml = z.read(name).decode("utf-8", "replace")
+            try:
+                xml, size = _read_xml(z, name, max_total - total, max_entry=max_entry)
+            except _LimitExceeded as e:
+                add("O0-unreadable", "FAIL", name, str(e))
+                return out
+            total += size
+            if name == "docProps/core.xml":
+                core = xml
             text = " ".join(a or b for a, b in TEXT.findall(xml))
             for rid, level, rx, msg in RULES:
                 m = rx.search(text)
@@ -46,8 +79,7 @@ def check(path):
         notes = [n for n in names if re.match(r"ppt/notesSlides/notesSlide\d+\.xml$", n)]
         if notes:
             add("O6-notes", "INFO", notes[0], f"{len(notes)} slides have speaker notes: they ship with the file, read them")
-        if "docProps/core.xml" in names:
-            core = z.read("docProps/core.xml").decode("utf-8", "replace")
+        if core is not None:
             who = re.findall(r"<(?:dc:creator|cp:lastModifiedBy)>([^<]+)<", core)
             if who:
                 add("O7-metadata", "INFO", "docProps/core.xml", f"author metadata: {', '.join(sorted(set(who)))}")

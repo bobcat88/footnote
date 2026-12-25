@@ -7,12 +7,14 @@ Opens the file read-only (never changes it). Exit 1 if integrity or foreign-key 
 import argparse
 import json
 import os
+from pathlib import Path
 import sqlite3
 import sys
 
 
 def health(path, queries=()):
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True)
     q = lambda sql: con.execute(sql).fetchall()
     r = {"sqlite": sqlite3.sqlite_version, "bytes": os.path.getsize(path), "findings": []}
     add = lambda sev, msg: r["findings"].append({"severity": sev, "msg": msg})
@@ -32,16 +34,19 @@ def health(path, queries=()):
         add("FAIL", f"{len(fk)} foreign-key violations, first: {fk[0]}")
     r["tables"] = {}
     for (name,) in q("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+        qname = '"' + name.replace('"', '""') + '"'
         # Virtual tables (FTS5 and friends) can need modules this build lacks; count what we can.
         try:
-            rows = q(f'SELECT count(*) FROM "{name}"')[0][0]
+            rows = q(f"SELECT count(*) FROM {qname}")[0][0]
         except sqlite3.Error as e:
             r["tables"][name] = {"rows": None, "note": str(e)}
             continue
-        idx = [i[1] for i in q(f'PRAGMA index_list("{name}")')]
+        idx = [i[1] for i in q(f"PRAGMA index_list({qname})")]
         r["tables"][name] = {"rows": rows, "indexes": idx}
-        if rows > 10_000 and not idx and q(f'PRAGMA table_info("{name}")') and not any(c[5] for c in q(f'PRAGMA table_info("{name}")')):
-            add("WARN", f'"{name}" has {rows} rows, no primary key and no index')
+        if rows > 10_000 and not idx:
+            cols = q(f"PRAGMA table_info({qname})")
+            if cols and not any(c[5] for c in cols):
+                add("WARN", f'"{name}" has {rows} rows, no primary key and no index')
     if r["journal_mode"] != "wal" and r["tables"]:
         add("INFO", f"journal_mode={r['journal_mode']}; WAL lets readers run during a write (not on network filesystems)")
     r["plans"] = []

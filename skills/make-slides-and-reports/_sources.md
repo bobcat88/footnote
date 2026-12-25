@@ -1,6 +1,6 @@
 ---
-skill_hash: 578b2e41c7011a4c
-reviewed: 2026-11-25
+skill_hash: 7d2d1e4fb967a3f3
+reviewed: 2026-12-25
 ---
 # make-slides-and-reports: sources
 

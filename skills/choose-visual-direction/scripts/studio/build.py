@@ -7,9 +7,12 @@ directions, each with an id, a name, a one-line description, the references it c
 path (relative to the config file) and its starting tokens. Images are embedded as data URIs (shrunk with ffmpeg when large), so the
 published page is one self-contained file.
 """
-import base64, json, pathlib, re, shutil, subprocess, sys, tempfile
+import base64, html, json, pathlib, re, shutil, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).parent
+TITLE_MARKER = "/*TITLE*/Design Studio"
+CONFIG_MARKER = "/*CONFIG*/{}"
+MARKER_RE = re.compile(re.escape(TITLE_MARKER) + "|" + re.escape(CONFIG_MARKER))
 TOKEN_KEYS = {"theme", "accent", "warmth", "tint", "radius", "density", "scale", "display", "dweight", "body", "motion"}
 FONTS = {"Hanken Grotesk", "Geist", "Instrument Sans", "Manrope", "Figtree", "Plus Jakarta Sans", "Sora", "Bricolage Grotesque",
          "DM Sans", "Outfit", "Montserrat", "Fraunces", "Newsreader", "Source Serif 4", "JetBrains Mono"}
@@ -30,9 +33,25 @@ def check_tokens(d):
     return [f"{d.get('id', '?')}: {e}" for e in errs]
 
 
+def json_for_script(obj):
+    return (
+        json.dumps(obj)
+        .replace("<", "\\u003c")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def embed(path, base):
-    p = base / path  # relative paths resolve from the config's folder
-    if not p.exists(): sys.exit(f"image not found: {p}")
+    base_dir = pathlib.Path(base).resolve()
+    raw = pathlib.Path(path)
+    if raw.is_absolute() or raw.drive or raw.root:
+        sys.exit(f"image path must be relative: {path}")
+    p = (base_dir / raw).resolve()  # relative paths resolve from the config's folder
+    if not p.is_relative_to(base_dir):
+        sys.exit(f"image path escapes config folder: {path}")
+    if not p.exists():
+        sys.exit(f"image not found: {p}")
     data, mime = p.read_bytes(), "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
     if len(data) > 350_000 and shutil.which("ffmpeg"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -54,10 +73,13 @@ def main():
     for d in dirs:
         if d.get("image"): d["image"] = embed(d["image"], src.parent)
     page = (HERE / "studio.template.html").read_text(encoding="utf-8")
-    for marker in ("/*CONFIG*/{}", "/*TITLE*/Design Studio"):
+    for marker in (TITLE_MARKER, CONFIG_MARKER):
         if marker not in page: sys.exit(f"template marker missing: {marker}")
-    title = (cfg.get("project") or "Design") + " Studio"
-    page = page.replace("/*TITLE*/Design Studio", title).replace("/*CONFIG*/{}", json.dumps(cfg))
+    replacements = {
+        TITLE_MARKER: html.escape((cfg.get("project") or "Design") + " Studio"),
+        CONFIG_MARKER: json_for_script(cfg),
+    }
+    page = MARKER_RE.sub(lambda m: replacements[m.group(0)], page)
     out = pathlib.Path(sys.argv[2])
     out.write_text(page, encoding="utf-8")
     print(f"{out} written: {len(dirs)} directions, {len(page) // 1024} KB")

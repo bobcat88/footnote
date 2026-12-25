@@ -1,9 +1,11 @@
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 
-from sqlite_health import health
+sys.path.insert(0, os.path.dirname(__file__))
+from sqlite_health import health  # noqa: E402
 
 
 class SqliteHealthTest(unittest.TestCase):
@@ -46,6 +48,24 @@ class SqliteHealthTest(unittest.TestCase):
     def test_bad_query_is_reported(self):
         r = health(self.path, ["SELECT nope FROM missing"])
         self.assertTrue(any("failed to plan" in f["msg"] for f in r["findings"]))
+
+    def test_hash_path_readonly_and_double_quote_table_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "ro#check.db")
+            truncated = os.path.join(tmp, "ro")
+            con = sqlite3.connect(db_path)
+            con.execute('CREATE TABLE "t""x"(val TEXT)')
+            con.executemany('INSERT INTO "t""x" VALUES (?)', [(str(i),) for i in range(10_001)])
+            con.commit()
+            con.close()
+
+            before = os.path.getmtime(db_path)
+            r = health(db_path)
+            self.assertFalse(os.path.exists(truncated))
+            self.assertEqual(os.path.getmtime(db_path), before)
+            self.assertEqual(r["tables"]['t"x']["rows"], 10_001)
+            self.assertEqual(r["tables"]['t"x']["indexes"], [])
+            self.assertTrue(any(f["severity"] == "WARN" and 't"x' in f["msg"] for f in r["findings"]))
 
 
 if __name__ == "__main__":
