@@ -571,3 +571,78 @@ fn try_get_batch_lru_update_uses_primary_key_lookup_and_preserves_order() {
     assert!(last_used("k3") < last_used("k1"));
     assert!(last_used("k1") < last_used("k4"));
 }
+
+thread_local! {
+    static REPAIR: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Busy handler of the reader: the writer that holds the lock commits its repair, then the reader retries.
+fn commit_repair(_: i32) -> bool {
+    REPAIR.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .is_some_and(|writer| writer.execute_batch("COMMIT").is_ok())
+    })
+}
+
+/// #890: the reader sees a corrupt row, another connection repairs it before the reader's cleanup gets the write lock.
+#[test]
+fn an_entry_repaired_between_read_and_cleanup_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(CACHE_FILENAME);
+    let mut cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+    let valid = unit_blob(8, 1);
+    cache
+        .put_batch("model", "recipe", 8, &[("key", &valid)])
+        .unwrap();
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute("UPDATE embed_cache SET vector=x'00'", [])
+        .unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer
+        .execute("UPDATE embed_cache SET vector=?1", [&valid])
+        .unwrap();
+    REPAIR.with(|slot| *slot.borrow_mut() = Some(writer));
+    cache.conn.busy_handler(Some(commit_repair)).unwrap();
+
+    let stale = cache.get_batch("model", "recipe", 8, &["key"]);
+
+    assert_eq!(stale.corrupt, 1, "the read saw the corrupt row");
+    assert!(
+        REPAIR.with(|slot| slot.borrow().is_none()),
+        "cleanup met the writer's lock"
+    );
+    assert_eq!(cache.stats().unwrap().entries, 1);
+    assert_eq!(
+        cache.get_batch("model", "recipe", 8, &["key"]).hits["key"],
+        valid
+    );
+}
+
+/// #890: a column of the wrong type fails extraction; the row is still purged by its key.
+#[test]
+fn wrong_type_rows_are_purged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(CACHE_FILENAME);
+    let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+    let valid = unit_blob(8, 1);
+    let keys = ["recipe", "dim", "vector", "checksum", "good"];
+    let entries: Vec<(&str, &[u8])> = keys.iter().map(|k| (*k, valid.as_slice())).collect();
+    cache.put_batch("model", "recipe", 8, &entries).unwrap();
+    let raw = Connection::open(&path).unwrap();
+    for sql in [
+        "UPDATE embed_cache SET recipe=x'00' WHERE content_key='recipe'",
+        "UPDATE embed_cache SET dim='eight' WHERE content_key='dim'",
+        "UPDATE embed_cache SET vector=7 WHERE content_key='vector'",
+        "UPDATE embed_cache SET checksum=7 WHERE content_key='checksum'",
+    ] {
+        raw.execute(sql, []).unwrap();
+    }
+
+    let found = cache.get_batch("model", "recipe", 8, &keys);
+
+    assert_eq!((found.hits.len(), found.corrupt), (1, 4));
+    assert_eq!(cache.stats().unwrap().entries, 1);
+    assert_eq!(read_meta(&cache.conn).unwrap().1, 1);
+}

@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:mock": "vite build --mode mock",
     "test": "node --test \"src/**/*.test.js\"",
     "test:components": "vitest run",
     "tauri": "tauri"

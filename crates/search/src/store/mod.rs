@@ -241,12 +241,12 @@ fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
 fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
     c.busy_timeout(BUSY)?;
     let encrypted = is_encrypted_conn(&c);
+    let writable = !c.is_readonly(rusqlite::MAIN_DB)?;
     // Encrypted stores keep the rollback journal, so every open waits on any writer: a long wait there would stall hooks.
-    // Only an unencrypted store goes through the WAL switch that needs it.
-    if !encrypted {
+    // Only a writable open of an unencrypted store goes through the WAL switch that needs it (#910).
+    if write && writable && !encrypted {
         c.busy_timeout(OPEN_BUSY)?;
     }
-    let writable = !c.is_readonly(rusqlite::MAIN_DB)?;
     if writable && !encrypted {
         let initial_version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if let Some(page_size) = preferred_page_size(initial_version, encrypted) {

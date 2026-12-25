@@ -594,6 +594,21 @@ mod fastpath_tests {
         assert_eq!(ms, BUSY.as_millis() as i64);
     }
 
+    /// #910: a read-only open switches nothing to WAL, so it waits `BUSY`, not `OPEN_BUSY`, on a locked store.
+    #[test]
+    fn read_only_open_of_a_locked_store_waits_only_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("locked.db");
+        let holder = Connection::open(&db).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t(x); BEGIN EXCLUSIVE")
+            .unwrap();
+        let start = std::time::Instant::now();
+        assert!(open(&db, false).is_err());
+        let waited = start.elapsed();
+        assert!(waited < OPEN_BUSY / 2, "read-only open waited {waited:?}");
+    }
+
     #[test]
     fn open_probe_opens_current_schema_read_only_and_rejects_unmigrated() {
         let dir = tempfile::tempdir().unwrap();

@@ -34,6 +34,9 @@ export default function Code({ projects, status = null, view, go, exec = footnot
   const bodyRef = useRef(null);
   const mapSnapshotRef = useRef({ trail: ["engine"], selectedNodeId: null, mapView: null });
   const restoreSeqRef = useRef(0);
+  const onSnapshot = useCallback((snap) => {
+    mapSnapshotRef.current = snap;
+  }, []);
   const [mapRestore, setMapRestore] = useState(null);
   const [nav, setNav] = useState(() => ({
     entries: [
@@ -326,9 +329,7 @@ export default function Code({ projects, status = null, view, go, exec = footnot
             openSource={openSource}
             restore={mapRestore}
             ioRequested={effectiveView === "io"}
-            onSnapshot={(snap) => {
-              mapSnapshotRef.current = snap;
-            }}
+            onSnapshot={onSnapshot}
             onNavigate={(snap) => {
               mapSnapshotRef.current = snap;
               pushHistory({

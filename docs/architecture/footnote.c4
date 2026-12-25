@@ -69,7 +69,7 @@ model {
 
     cli_mcp = component 'CLI, MCP Server & Hooks' {
       technology 'Rust · MCP stdio · Hooks'
-      description 'Single entrypoint (8 tools, <5 KB); docs stay read-only'
+      description 'Single entrypoint (10 tools, <4 KB); docs stay read-only'
       style {
         icon tech:rust
         shape component

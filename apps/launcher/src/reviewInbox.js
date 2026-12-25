@@ -78,11 +78,8 @@ export function buildReviewInbox({
   const autoLocked = Boolean(autoOpt?.locked);
   const crawlerEnabled = Boolean(crawlerOpt?.value ?? autoDocs?.crawler_enabled ?? true);
 
-  const memories = (review?.pending ?? []).map((m) => ({
-    ...m,
-    id: m.id,
-    tags: Array.isArray(m.tags) ? m.tags : [],
-  }));
+  // The same object when nothing needs filling in, so an inbox row's `memo` holds across rebuilds.
+  const memories = (review?.pending ?? []).map((m) => (Array.isArray(m.tags) ? m : { ...m, tags: [] }));
 
   const skills = (review?.skills_pending ?? []).map((s) => ({
     ...s,

@@ -197,6 +197,8 @@ const WINDOW_READS: &[&[&str]] = &[
     &["docs", "auto"],
     &["options"],
     &["memory", "health", "--last"],
+    &["memory-review"],
+    &["config", "get", "launcher.update_check"],
 ];
 
 /// Whether the window may ask for this read over the daemon.
@@ -265,6 +267,13 @@ fn window_read_action(args: &[&str]) -> Option<Action> {
                 handoff_ttl: None,
                 dry_run: false,
                 last: true,
+            },
+        },
+        #[cfg(feature = "memory")]
+        ["memory-review"] => Action::MemoryReview { limit: 20 },
+        ["config", "get", "launcher.update_check"] => Action::Config {
+            action: ConfigAction::Get {
+                key: Some("launcher.update_check".into()),
             },
         },
         _ => return None,
@@ -3104,6 +3113,16 @@ mod bypass_clap_tests {
                 (Action::Jobs { action: None }, Action::Jobs { action: None }) => true,
                 (Action::Corpora { action: None }, Action::Corpora { action: None }) => true,
                 (Action::Options, Action::Options) => true,
+                (
+                    Action::Config {
+                        action: ConfigAction::Get { key: a },
+                    },
+                    Action::Config {
+                        action: ConfigAction::Get { key: b },
+                    },
+                ) => a == b,
+                #[cfg(feature = "memory")]
+                (Action::MemoryReview { limit: a }, Action::MemoryReview { limit: b }) => a == b,
                 #[cfg(feature = "memory")]
                 (
                     Action::Projects {
@@ -3192,6 +3211,10 @@ mod bypass_clap_tests {
             &["docs", "add"],
             &["memory", "health"],
             &["memory", "health", "--dry-run"],
+            &["memory-review", "--limit", "200"],
+            &["config", "get"],
+            &["config", "get", "memory.enabled"],
+            &["config", "set", "launcher.update_check", "false"],
             &[],
         ] {
             assert!(window_read_action(args).is_none(), "{args:?}");

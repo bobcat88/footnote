@@ -26,7 +26,7 @@ The Rust executable handles scope, filesystem hashes, transactions, lexical retr
 
 ## Schema migrations
 
-`PRAGMA user_version` is the migration authority. Writes initialize/migrate under SQLite transactions; reads refuse an old schema rather than upgrading it implicitly. Unknown future versions fail closed. Current schema: **4**.
+`PRAGMA user_version` is the migration authority. Writes initialize/migrate under SQLite transactions; reads accept schema 5 or 6 and refuse older ones rather than upgrading them implicitly. Unknown future versions fail closed. Current schema: **6**.
 
 | Version | Objects |
 |---|---|
@@ -35,6 +35,7 @@ The Rust executable handles scope, filesystem hashes, transactions, lexical retr
 | 3 | Indexes on source content hash/status and chunk source ID for provenance joins/deduplication |
 | 4 | Derived `embedding_models(identity, manifest, helper_sha256, dimension)` and `embeddings(model, kind, id, signature, vector)`; authoritative records/history unchanged |
 | 5 | `memories(source_id FK, kind CHECK, scope, observed_at, session, supersedes FK)`: agent memories, stored as sources with a `memory:` path and one chunk each |
+| 6 | `search_fts` and `records_fts` rebuilt as external-content FTS5 tables kept by triggers; adds `chunks.title` |
 
 SQLite foreign keys are enabled on every connection. Readers use `SQLITE_OPEN_READ_ONLY`, without a WAL mode change. Default rollback journal avoids a background service and live-WAL synchronization concerns. Writers use `BEGIN IMMEDIATE` plus a five-second busy timeout. Corpus mutation is one transaction per scan: traversal/read/bound errors roll back the corpus batch. Initial schema migrations can already have committed before a later allowlist failure; no documents have then been imported.
 
@@ -56,7 +57,7 @@ Proposal insertion/deduplication and validation/history insertion are transactio
 
 ## Hybrid: shipped as an explicit experimental mode
 
-Verified hybrid retrieval measurements, embedding model comparisons, and caveats are recorded in [`BENCHMARKS.md`](../BENCHMARKS.md) (with the retrieval decision rules in [`bench/DECISION.md`](../bench/DECISION.md)). Search defaults to hybrid when the corpus has vectors from installed models, otherwise FTS5. Explicit `rebuild-embeddings --model LOCAL_DIR` stores derived 384-dimensional CPU ONNX embeddings in SQLite JSON float64 arrays; `search --mode hybrid --model LOCAL_DIR` fuses lexical top20 and cosine top60 with RRF k=60. This is an exact bounded scan, not sqlite-vec or ANN. Model/recipe/item identities prevent stale vector reuse; structured filters precede ranking. Read commands never rebuild implicitly.
+Verified hybrid retrieval measurements, embedding model comparisons, and caveats are recorded in [`BENCHMARKS.md`](../BENCHMARKS.md) (with the retrieval decision rules in [`bench/DECISION.md`](../bench/DECISION.md)). Search defaults to hybrid when the corpus has vectors from installed models, otherwise FTS5. Explicit `rebuild-embeddings --model LOCAL_DIR` stores derived CPU ONNX embeddings (384 dimensions for the shipped models) in SQLite as int8 BLOBs, `[scale: f32 LE][dim x i8]`; `search --mode hybrid --model LOCAL_DIR` fuses lexical top20 and cosine top60 with RRF k=60. This is an exact bounded scan, not sqlite-vec or ANN. Model/recipe/item identities prevent stale vector reuse; structured filters precede ranking. Read commands never rebuild implicitly.
 
 Both pinned multilingual candidates (E5-small and MiniLM) improved macro recall@5 on the fixed synthetic holdout, with fresh-process p50 near one second and no abstention on missing answers. The benchmark retained raw outputs and checked citation metadata/hashes against the source/corpus snapshot. MiniLM had better early-result ordering in this small run; no universal model selection or rollout is justified. Document compatibility, source authority and withdrawn advice are not inferred from similarity.
 

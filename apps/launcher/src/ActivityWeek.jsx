@@ -1,19 +1,19 @@
 // Overview "Activity this week" column (#635): a 7-day × 24-hour bubble grid. The grid is one focusable chart
 // (like the Usage chart): hover a cell or use the arrow keys to read it, instead of 168 tiny tab stops.
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { num } from "./data.js";
 
 const cellLabel = (row, dot, formatNum) =>
   `${row.wd} ${row.short} ${hh(dot.h)}:00: ${formatNum(dot.saved)} saved, ${formatNum(dot.recalls)} recalls${dot.busiest ? ", busiest hour" : ""}`;
 
-export default function ActivityWeek({ activity, formatNum = num }) {
+export default function ActivityWeek({ activity, formatNum = num, buildGrid = buildActivityGrid }) {
   // { kind: "info" } | { kind: "cell", d, h, key?: true } | null; `key` marks keyboard moves for the live region.
   const [tip, setTip] = useState(null);
   const colRef = useRef(null);
   const tipRef = useRef(null);
   const tipId = useId();
-  const grid = useMemo(() => activity ? buildActivityGrid(activity) : null, [activity]);
+  const grid = useMemo(() => activity ? buildGrid(activity) : null, [activity, buildGrid]);
 
   useLayoutEffect(() => {
     const col = colRef.current;
@@ -115,7 +115,8 @@ export default function ActivityWeek({ activity, formatNum = num }) {
             onKeyDown={onGridKey}
           >
             {grid.rows.map((row, di) => (
-              <WeekRow key={row.date} row={row} di={di} tip={tip} setTip={setTip} />
+              <WeekRow key={row.date} row={row} di={di} litDay={tip?.kind === "cell" && tip.d === di}
+                litHour={tip?.kind === "cell" ? tip.h : null} setTip={setTip} />
             ))}
           </div>
           <span className="sr-only" aria-live="polite">
@@ -167,31 +168,34 @@ export default function ActivityWeek({ activity, formatNum = num }) {
   );
 }
 
-function WeekRow({ row, di, tip, setTip }) {
+// Hovering lights a day and an hour: every row sees the hour change, but only the dots whose look changes render.
+const WeekRow = memo(function WeekRow({ row, di, litDay, litHour, setTip }) {
   return (
     <>
       <div className={`act-day${row.today ? " today" : ""}`} aria-hidden="true">{row.wd}</div>
       <svg width={GRID_W} height={ROW_H} aria-hidden="true">
-        {row.dots.map((dot) => {
-          const lit = tip?.kind === "cell" && (tip.d === di || tip.h === dot.h);
-          const active = tip?.kind === "cell" && tip.d === di && tip.h === dot.h;
-          return (
-            <g key={dot.h} onPointerEnter={() => setTip({ kind: "cell", d: di, h: dot.h })}>
-              <rect className="act-hit" x={dot.cx - SLOT / 2} y={0} width={SLOT} height={ROW_H} fill="transparent" />
-              <circle
-                className={`h${lit ? " on" : ""}${active ? " active" : ""}`}
-                data-d={di}
-                data-h={dot.h}
-                cx={dot.cx}
-                cy={dot.cy}
-                r={dot.r}
-                fill={dot.fill}
-              />
-              {dot.busiest && <circle className="act-ring" cx={dot.cx} cy={dot.cy} r={dot.ringR} />}
-            </g>
-          );
-        })}
+        {row.dots.map((dot) => (
+          <Dot key={dot.h} dot={dot} di={di} lit={litDay || litHour === dot.h} active={litDay && litHour === dot.h} setTip={setTip} />
+        ))}
       </svg>
     </>
   );
-}
+});
+
+const Dot = memo(function Dot({ dot, di, lit, active, setTip }) {
+  return (
+    <g onPointerEnter={() => setTip({ kind: "cell", d: di, h: dot.h })}>
+      <rect className="act-hit" x={dot.cx - SLOT / 2} y={0} width={SLOT} height={ROW_H} fill="transparent" />
+      <circle
+        className={`h${lit ? " on" : ""}${active ? " active" : ""}`}
+        data-d={di}
+        data-h={dot.h}
+        cx={dot.cx}
+        cy={dot.cy}
+        r={dot.r}
+        fill={dot.fill}
+      />
+      {dot.busiest && <circle className="act-ring" cx={dot.cx} cy={dot.cy} r={dot.ringR} />}
+    </g>
+  );
+});

@@ -190,6 +190,11 @@ pub(crate) fn entries(state: &Path) -> Vec<(String, String, PathBuf)> {
         .flatten()
         .flatten()
     {
+        // Site names Footnote writes are ASCII (`safe`). A lossy copy of any other name could make two folders one site,
+        // and `prune` would delete the database of one of them (#910).
+        let Ok(name) = site.file_name().into_string() else {
+            continue;
+        };
         for f in std::fs::read_dir(site.path())
             .into_iter()
             .flatten()
@@ -201,7 +206,7 @@ pub(crate) fn entries(state: &Path) -> Vec<(String, String, PathBuf)> {
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.strip_suffix(".db"))
             {
-                out.push((site.file_name().to_string_lossy().into(), v.to_string(), p));
+                out.push((name.clone(), v.to_string(), p));
             }
         }
     }
@@ -407,6 +412,26 @@ mod tests {
             std::fs::write(&db, i.to_string()).unwrap();
             assert_eq!(find_entry(t.path(), name, None).unwrap().2, db);
         }
+    }
+
+    /// #910: a lossy site name would make two folders one site, and `prune` would delete the database of one of them.
+    #[cfg(windows)]
+    #[test]
+    fn prune_keeps_databases_under_site_folders_that_are_not_unicode() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        let dir = tempfile::tempdir().unwrap();
+        let dbs: Vec<PathBuf> = [(0xD800_u16, "1.db"), (0xD801, "2.db")]
+            .into_iter()
+            .map(|(unit, name)| {
+                let site = root(dir.path()).join(OsString::from_wide(&[u16::from(b'a'), unit]));
+                std::fs::create_dir_all(&site).unwrap();
+                let db = site.join(name);
+                std::fs::write(&db, b"db").unwrap();
+                db
+            })
+            .collect();
+        prune(dir.path()).unwrap();
+        assert!(dbs.iter().all(|db| db.is_file()));
     }
 
     #[test]

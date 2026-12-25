@@ -94,8 +94,7 @@ Filename: "{app}\footnote-launcher.exe"; Description: "Open Footnote"; Flags: no
 Filename: "{app}\footnote-launcher.exe"; Parameters: "--tray"; Flags: nowait skipifnotsilent; Tasks: startup
 
 [UninstallRun]
-; Stop the launcher and any in-flight engine/WebView2 helpers it spawned before uninstalling or deleting files.
-Filename: "{sys}\taskkill.exe"; Parameters: "/IM footnote-launcher.exe /T /F"; Flags: runhidden waituntilterminated; RunOnceId: "StopLauncher"
+; The launcher is stopped before these run (CurUninstallStepChanged, usUninstall).
 ; Take Footnote out of the agents first, so their hooks do not point at a missing program. Data and settings are kept.
 Filename: "{app}\footnote.exe"; Parameters: "uninstall --memory --lean"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAgentHooks"
 ; Stop any remaining footnote.exe running from {app} (e.g. resident daemon or launcher-spawned check)
@@ -110,6 +109,10 @@ Type: files; Name: "{app}\*.replaced-*"
 [Code]
 const
   EnvKey = 'Environment';
+  { AddedToPath holds the folder this installer added to PATH, or '' when the entry is not ours. }
+  OwnerKey = 'Software\Footnote One';
+  OwnerValue = 'AddedToPath';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F1D2C4B-8E57-4C1A-9B3E-2D7F0A5C9E41}_is1';
 
 function SetEnvironmentVariableW(lpName: String; lpValue: String): BOOL;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
@@ -202,12 +205,22 @@ begin
       Log('Kept ' + Names[I] + ' (still in use)');
 end;
 
-{ The launcher is ours: close it for an upgrade, so the new one starts clean. }
+{ Close our launcher, with the helpers it spawned, before an upgrade or uninstall. Only the one run from the install folder:
+  a launcher from another folder is left alone. The folder goes through an environment variable, so apostrophes, spaces,
+  brackets or $ in it never reach the PowerShell source. }
 procedure StopLauncher;
 var
   Code: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM footnote-launcher.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  SetEnvironmentVariableW('FOOTNOTE_APP_DIR', ExpandConstant('{app}'));
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
+    '$t = Join-Path $env:FOOTNOTE_APP_DIR ''footnote-launcher.exe''; ' +
+    'Get-Process -Name footnote-launcher -ErrorAction SilentlyContinue | Where-Object Path -EQ $t | ForEach-Object { ' +
+    '& (Join-Path $env:SystemRoot ''System32\taskkill.exe'') /PID $_.Id /T /F; ' +
+    'Wait-Process -Id $_.Id -Timeout 5 -ErrorAction SilentlyContinue }"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log('Could not stop the launcher: ' + SysErrorMessage(Code));
 end;
 
 function PathHas(const Paths, Dir: String): Boolean;
@@ -215,14 +228,46 @@ begin
   Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Paths) + ';') > 0;
 end;
 
-procedure AddToPath(const Dir: String);
+function OnPath(const Dir: String): Boolean;
 var
   Paths: String;
 begin
-  if not RegQueryStringValue(HKCU, EnvKey, 'Path', Paths) then Paths := '';
-  if PathHas(Paths, Dir) then exit;
-  if (Paths <> '') and (Copy(Paths, Length(Paths), 1) <> ';') then Paths := Paths + ';';
-  RegWriteExpandStringValue(HKCU, EnvKey, 'Path', Paths + Dir);
+  Result := RegQueryStringValue(HKCU, EnvKey, 'Path', Paths) and PathHas(Paths, Dir);
+end;
+
+procedure SetOwner(const Dir: String);
+begin
+  RegWriteStringValue(HKCU, OwnerKey, OwnerValue, Dir);
+end;
+
+{ Installers up to 0.35.4 kept no ownership record. If the previous run had the addtopath task, the entry for our own program
+  folder is taken as ours (that uninstaller would have removed it too); without the task it is the user's. Must run before
+  Inno rewrites the uninstall key with this run's tasks. }
+procedure AdoptLegacyPathEntry(const Dir: String);
+var
+  Tasks: String;
+begin
+  if RegValueExists(HKCU, OwnerKey, OwnerValue) then exit;
+  if not RegQueryStringValue(HKCU, UninstallKey, 'Inno Setup: Selected Tasks', Tasks) then exit;
+  if (Pos(',addtopath,', ',' + Tasks + ',') > 0) and OnPath(Dir) then SetOwner(Dir);
+end;
+
+{ Adds the entry when wanted and keeps the record across upgrades. An entry that is gone is no longer ours, so one the user
+  adds later stays theirs. }
+procedure UpdatePath(const Dir: String; Wanted: Boolean);
+var
+  Paths: String;
+begin
+  if not OnPath(Dir) then
+  begin
+    SetOwner('');
+    if not Wanted then exit;
+    if not RegQueryStringValue(HKCU, EnvKey, 'Path', Paths) then Paths := '';
+    if (Paths <> '') and (Copy(Paths, Length(Paths), 1) <> ';') then Paths := Paths + ';';
+    if RegWriteExpandStringValue(HKCU, EnvKey, 'Path', Paths + Dir) then SetOwner(Dir);
+  end
+  else if not RegValueExists(HKCU, OwnerKey, OwnerValue) then
+    SetOwner('');
 end;
 
 procedure RemoveFromPath(const Dir: String);
@@ -244,6 +289,7 @@ begin
   if CurStep = ssInstall then
   begin
     StopLauncher;
+    AdoptLegacyPathEntry(ExpandConstant('{app}'));
     { Copies from earlier upgrades are dead weight; the files set aside next become the only generation. }
     PruneReplaced(False);
     SetAside('footnote.exe');
@@ -255,7 +301,7 @@ begin
   begin
     { The launcher and DLL copies of the previous version are no longer needed; the old footnote.exe stays for rollback. }
     PruneReplaced(True);
-    if WizardIsTaskSelected('addtopath') then AddToPath(ExpandConstant('{app}'));
+    UpdatePath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));
     { Unchecking "start with Windows" on a reinstall removes the entry a previous install made. }
     if not WizardIsTaskSelected('startup') then
       RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Footnote');
@@ -263,8 +309,19 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Owned: String;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     SetEnvironmentVariableW('FOOTNOTE_UNINSTALL_DIR', ExpandConstant('{app}'));
-  if CurUninstallStep = usPostUninstall then RemoveFromPath(ExpandConstant('{app}'));
+    StopLauncher;
+  end;
+  if CurUninstallStep = usPostUninstall then
+  begin
+    if RegQueryStringValue(HKCU, OwnerKey, OwnerValue, Owned) and (CompareText(Owned, ExpandConstant('{app}')) = 0) then
+      RemoveFromPath(Owned);
+    RegDeleteValue(HKCU, OwnerKey, OwnerValue);
+    RegDeleteKeyIfEmpty(HKCU, OwnerKey);
+  end;
 end;

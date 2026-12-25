@@ -30,6 +30,7 @@ pub use crate::http::{
     pinned_agent, pinned_agent_with_loopback, pinned_host_for,
 };
 pub use client::{Client, Found, Recheck, key_of};
+pub(crate) use html::Fence;
 pub use html::sanitize_text;
 pub use runner::crawl;
 pub use transport::{Options, QuarantinedPage, Validators};

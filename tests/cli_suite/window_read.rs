@@ -124,6 +124,8 @@ fn the_window_reads_the_same_bytes_over_the_daemon_as_from_a_spawned_command() {
         &["docs", "list"],
         &["docs", "auto"],
         &["options"],
+        &["memory-review"],
+        &["config", "get", "launcher.update_check"],
     ];
     let mut window = Client::connect(&state, true);
     let mut outcome = Ok(());

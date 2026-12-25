@@ -12,7 +12,7 @@ WORKSPACE_DIR=/workspace
 WORKSPACES_DIR=/workspaces
 DB_PATH="${STATE_DIR}/memory.db"
 EXPECTED_UID=10001
-EXPECTED_TOOLS=9 # The official image includes the default `code` feature.
+EXPECTED_TOOLS=10 # The official image includes the default `code` feature.
 HOST_PREFIX='C:\work\repos'
 HOST_REPO="${HOST_PREFIX}\\footnote"
 HOST_TRANSCRIPT='C:\Users\smoke\.claude\projects\footnote\smoke.jsonl'
@@ -90,7 +90,7 @@ docker run --rm "${HARDENED_ARGS[@]}" \
   -v "${REPO_MOUNT}:${WORKSPACE_DIR}:ro" \
   "${IMAGE}" grep "map_host_path" "${WORKSPACE_DIR}" --glob "*.rs" >/dev/null
 
-echo "[4/10] Verify MCP tools/list byte budget (<= 5,000 B, ${EXPECTED_TOOLS} tools) over serve --mcp"
+echo "[4/10] Verify MCP tools/list byte budget (<= 4,000 B, ${EXPECTED_TOOLS} tools) over serve --mcp"
 mcp_out="$(printf '%s\n%s\n' "${INIT}" "${TOOLS_LIST}" \
   | docker run --rm -i "${HARDENED_ARGS[@]}" \
       -v "${STATE_VOL}:${STATE_DIR}" \
@@ -103,8 +103,8 @@ tools="$(printf '%s' "${tools_reply}" | { grep -o '"inputSchema"' || true; } | w
 envelope='{"jsonrpc":"2.0","id":2,"result":'
 size=$(($(printf '%s' "${tools_reply}" | LC_ALL=C wc -c | tr -d ' ') - ${#envelope} - 1))
 [ "${tools}" = "${EXPECTED_TOOLS}" ] || { echo "expected ${EXPECTED_TOOLS} tools, got ${tools}" >&2; exit 1; }
-[ "${size}" -le 5000 ] || { echo "tools/list exceeded 5000 B: ${size}" >&2; exit 1; }
-echo "MCP tools/list OK: ${tools} tools, ${size} B <= 5000 B"
+[ "${size}" -le 4000 ] || { echo "tools/list exceeded 4000 B: ${size}" >&2; exit 1; }
+echo "MCP tools/list OK: ${tools} tools, ${size} B <= 4000 B"
 
 echo "[5/10] Verify cross-container memory persistence (remember -> recall)"
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories":[{"kind":"fact","scope":"footnote","tags":["project-context"],"text":"Docker smoke persistence marker %s","observed_at":"%s"}]}}}\n' "${MARKER}" "${TODAY}" \

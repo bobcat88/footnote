@@ -98,13 +98,14 @@ const zoneOf = (engine, n) => (!engine ? null : n.kind === "actor" ? "in" : n.ki
 export const clipLabel = (s, max = 28) => (!s || s.length <= max ? s : `${s.slice(0, max - 1)}…`);
 
 const canvas = typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null;
-function textWidth(t) {
-  if (!canvas) return t.length * 7;
+/** A measurer for edge labels in the map's label font; the styles are read once, not per label. */
+function labelMeasurer() {
+  if (!canvas) return (t) => t.length * 7;
   const styles = typeof getComputedStyle === "function" ? getComputedStyle(document.documentElement) : null;
   const size = styles?.getPropertyValue("--codemap-label-size").trim();
   const family = styles?.getPropertyValue("--f-mono").trim() || "monospace";
   if (size) canvas.font = `${size} ${family}`;
-  return Math.ceil(canvas.measureText(t).width);
+  return (t) => Math.ceil(canvas.measureText(t).width);
 }
 
 async function layout(L, engine, measure, layoutEngine, langLayout = "split") {
@@ -177,6 +178,7 @@ async function layout(L, engine, measure, layoutEngine, langLayout = "split") {
   // One line joins the code zone to "Calls out"; which block uses which package shows on selection.
   if (holder["g:out"] && holder["g:code"]) root.edges.push({ id: "ez", sources: ["g:code"], targets: ["g:out"] });
   const place = {};
+  const textWidth = labelMeasurer();
   L.edges.forEach((e, i) => {
     if (engine && e.outside) return;
     const c = lca(parent[e.from], parent[e.to]);
@@ -591,7 +593,7 @@ export default function CodeMap({
   const drag = useRef(null);
   const nodeOf = (t) => {
     const c = t.closest?.(".card");
-    return c && level.L?.nodes.find((n) => n.id === c.dataset.id);
+    return c && nodeById.get(c.dataset.id);
   };
   useEffect(() => {
     const s = stage.current;
@@ -606,7 +608,8 @@ export default function CodeMap({
   const center = () => { const r = stage.current.getBoundingClientRect(); return [r.width / 2, r.height / 2]; };
 
   const L = level.L;
-  const node = sel && L?.nodes.find((n) => n.id === sel);
+  const nodeById = useMemo(() => new Map(L?.nodes.map((n) => [n.id, n])), [L]);
+  const node = sel && nodeById.get(sel);
   const activeScopeNode = node && (node.kind === "block" || node.kind === "file") ? node : null;
   const activeScopeId = activeScopeNode && ioScoped ? activeScopeNode.id : null;
   const filteredIo = useMemo(
@@ -648,12 +651,21 @@ export default function CodeMap({
     navigator?.clipboard?.writeText?.(cite).catch(() => {});
   };
   const nodeBridges = sel ? (L?.bridges ?? []).filter((b) => b.from === sel || b.to === sel) : [];
-  const edgeTo = (id) => edges.find((x) => (x.from === sel && x.to === id) || (x.to === sel && x.from === id));
+  // The selection's first edge to each neighbour, in either direction.
+  const edgeByNeighbor = useMemo(() => {
+    const byId = new Map();
+    for (const x of edges) {
+      if (x.from !== sel && x.to !== sel) continue;
+      const other = x.from === sel ? x.to : x.from;
+      if (!byId.has(other)) byId.set(other, x);
+    }
+    return byId;
+  }, [edges, sel]);
   const rows = (ids, color) =>
     ids.length === 0 ? <p className="hint">None.</p> : (
       <ul className="rows">
         {ids.map((id) => {
-          const n = L.nodes.find((x) => x.id === id), e = edgeTo(id);
+          const n = nodeById.get(id), e = edgeByNeighbor.get(id);
           return (
             <li key={id}>
               <button type="button" onClick={() => { setSel(id); drawn.current?.cards[id]?.focus({ preventScroll: true }); }}>

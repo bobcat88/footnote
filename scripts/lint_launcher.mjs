@@ -409,6 +409,7 @@ export function lintSource(source, filePath = "<input>") {
 const DEFAULT_GLOBALS = new Set([
   // ECMAScript built-ins
   "globalThis", "undefined", "NaN", "Infinity",
+  "__MOCK__", // replaced at build time (apps/launcher/vite.config.js)
   "Object", "Function", "Boolean", "Symbol", "Error", "AggregateError", "EvalError",
   "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError",
   "Number", "BigInt", "Math", "Date", "String", "RegExp", "Array",

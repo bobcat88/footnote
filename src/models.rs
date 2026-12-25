@@ -1304,7 +1304,7 @@ pub fn recommend(
         .is_some_and(|b| b > 0 && b < 8 * 1024 * 1024 * 1024)
     {
         reasons.push(json!(
-            "Constrained RAM (< 8 GiB): use `footnote config set memory.resident false` (drops daemon footprint from ~137 MB warm to ~26 MB unloaded, INF-21) or rely on lexical-only Tantivy retrieval (0 MB model RAM, 3.79 ms p50)."
+            "Constrained RAM (< 8 GiB): use `footnote config set memory.resident false` (no resident daemon, which holds about 280 MB with the default models loaded, INF-35) or rely on lexical-only Tantivy retrieval (0 MB model RAM, 3.79 ms p50)."
         ));
     }
     Ok(json!({

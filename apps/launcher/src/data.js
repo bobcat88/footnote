@@ -1,9 +1,13 @@
 // Reads from the engine. In the app, through the Tauri `footnote` command (read-only allowlist in src-tauri/src/main.rs).
-// In a plain browser, only with `?mock=1&state=ok|empty|missing|loading`: invented sample data for the QLoop screenshots.
+// In a plain browser, only with `?mock=1&state=ok|empty|missing|loading`: invented sample data for the QLoop screenshots,
+// left out of the app's build (`__MOCK__`, vite.config.js).
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { compactNum, num, shortDate } from "./format.js";
 export { compactNum, num, shortDate };
 
 export const inApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+const MOCK = typeof __MOCK__ === "undefined" || __MOCK__; // `node --test` runs this file without Vite
 
 let tauriInvokePromise = null;
 function invokeTauri(command, payload) {
@@ -277,6 +281,7 @@ export function createFootnoteClient({
 
 async function execEngine(args) {
   if (inApp) return invokeTauri("footnote", { args });
+  if (!MOCK) return Promise.reject("ENGINE_MISSING");
   const mockState = getMockState();
   if (mockState === "loading") return new Promise(() => {});
   if (mockState === "missing") return Promise.reject("ENGINE_MISSING");
@@ -500,7 +505,6 @@ export function readDeadCode(root, { exec = footnote } = {}) {
 /** Run an async poller on `ms` cadence while visible, pausing on `document.hidden` with an in-flight guard. */
 export async function windowIsVisible() {
   if (!inApp) return true;
-  const { getCurrentWindow } = await import("@tauri-apps/api/window");
   return getCurrentWindow().isVisible();
 }
 
@@ -625,6 +629,7 @@ let mockMemorySeq = 319;
 /** Read the opt-in global Ctrl+Shift+Space hotkey status (always off by default). */
 export function getQuickPaletteHotkey() {
   if (inApp) return invokeTauri("get_quick_palette_hotkey");
+  if (!MOCK) return Promise.reject("ENGINE_MISSING");
   const mockState = getMockState();
   if (mockState === "off") {
     return Promise.resolve({
@@ -651,6 +656,7 @@ export function getQuickPaletteHotkey() {
 /** Toggle the opt-in global Ctrl+Shift+Space hotkey, registering or unregistering cleanly with the OS. */
 export function setQuickPaletteHotkey(enabled) {
   if (inApp) return invokeTauri("set_quick_palette_hotkey", { enabled: Boolean(enabled) });
+  if (!MOCK) return Promise.reject("ENGINE_MISSING");
   const mockState = getMockState();
   if (mockState === "off") {
     return Promise.reject("`launcher.quick_palette_hotkey` is set by your company policy: global hotkeys are disabled on managed laptops");
@@ -671,7 +677,7 @@ export function setQuickPaletteHotkey(enabled) {
 export function rememberMemory({ text, scope = "global", kind = "fact", tags = [] }) {
   const run = inApp
     ? invokeTauri("remember_memory", { text, scope, kind, tags })
-    : (() => {
+    : !MOCK ? Promise.reject("ENGINE_MISSING") : (() => {
         const mockState = getMockState();
         if (mockState === "loading") return new Promise(() => {});
         if (mockState === "missing") return Promise.reject("ENGINE_MISSING");
@@ -732,7 +738,7 @@ export async function browseFolders(path, opts = false) {
     ? { path, extensions: opts }
     : { path, gguf: Boolean(opts) };
   if (inApp) return invokeTauri("browse_folders", params);
-  if (!getMockState()) return Promise.reject("ENGINE_MISSING");
+  if (!MOCK || !getMockState()) return Promise.reject("ENGINE_MISSING");
   const { mockFolders } = await loadFixtures();
   return mockFolders(path, opts);
 }

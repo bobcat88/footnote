@@ -71,4 +71,29 @@ describe("Overview activity grid (WCAG 2.5.8)", () => {
     fireEvent.pointerLeave(container.querySelector(".act-col"));
     expect(tooltip().className).not.toContain(" on");
   });
+
+  it("renders only the dots whose look changes on hover", () => {
+    let renders = 0;
+    // `fill` is read by a dot's render alone, so each read is one dot rendered.
+    const counting = (a) => {
+      const built = buildActivityGrid(a);
+      for (const row of built.rows) {
+        row.dots = row.dots.map((dot) => Object.defineProperty({ ...dot }, "fill", { get: () => (renders++, dot.fill) }));
+      }
+      return built;
+    };
+    const { container } = render(<ActivityWeek activity={activity} formatNum={fmtNum} buildGrid={counting} />);
+    const days = grid.rows.length;
+    expect(renders).toBe(days * 24);
+    const hover = (d, h) => {
+      renders = 0;
+      fireEvent.pointerEnter(container.querySelector(`circle.h[data-d="${d}"][data-h="${h}"]`).parentNode);
+      return renders;
+    };
+    expect(hover(2, 5)).toBe(24 + days - 1); // the day's row, and the hour's column
+    expect(hover(2, 6)).toBe(2 + 2 * (days - 1)); // two dots in the row, two columns
+    expect(hover(2, 6)).toBe(0);
+    expect(container.querySelectorAll("circle.h.on")).toHaveLength(24 + days - 1);
+    expect(active(container)[0].dataset).toMatchObject({ d: "2", h: "6" });
+  });
 });

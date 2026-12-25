@@ -65,7 +65,6 @@ const ProjectsScreen = lazy(() => import("./Projects.jsx"));
 const Models = lazy(() => import("./Models.jsx"));
 const Plugins = lazy(() => import("./Plugins.jsx"));
 const ActivityScreen = lazy(() => import("./Activity.jsx"));
-const ProjectCard = lazy(() => import("./ProjectCard.jsx"));
 
 const ALL_SCOPES = ["status", "projects", "activity"];
 const SCREEN_SCOPES = {

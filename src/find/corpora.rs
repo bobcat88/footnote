@@ -535,11 +535,28 @@ pub(super) fn validate_corpus_file(state: &Path, db: &Path) -> Result<()> {
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    raw.busy_timeout(std::time::Duration::from_secs(5))?;
     let ok = has_columns(&raw, "sources", &["path", "status"])?
         && has_columns(&raw, "chunks", &["source_id", "text"])?;
     ensure!(
         ok,
         "{} is not a Footnote corpus database (only Footnote-indexed .db files are supported; use `footnote corpora index <folder>` to index local documents, or `footnote docs install` for `.fnbundle` bundles)",
+        db.display()
+    );
+    // The versions search can read: anything else would register here and fail at every query (#910).
+    let version: i64 = raw.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let (min, max) = (
+        footnote_search::store::MIN_READ_SCHEMA,
+        footnote_search::store::SCHEMA,
+    );
+    ensure!(
+        version <= max,
+        "{} has schema version {version}, newer than the {max} this build reads; update Footnote",
+        db.display()
+    );
+    ensure!(
+        version >= min,
+        "{} has schema version {version}, older than the {min} this build reads; run `footnote corpora index <folder>` to build it again",
         db.display()
     );
     let has_memory: bool = raw.query_row(
@@ -1089,4 +1106,31 @@ fn write_retries_a_held_corpora_file() {
         serde_json::from_slice::<Vec<PathBuf>>(&std::fs::read(path).unwrap()).unwrap(),
         list
     );
+}
+
+/// #910: a corpus whose schema this build cannot read is refused at registration, not at query time.
+#[cfg(test)]
+#[test]
+fn a_corpus_of_an_unreadable_schema_version_is_refused() {
+    use footnote_search::store::{MIN_READ_SCHEMA, SCHEMA};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("corpus.db");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE sources(path TEXT, status TEXT);
+         CREATE TABLE chunks(source_id INTEGER, text TEXT);
+         INSERT INTO sources VALUES('a.md','indexed');",
+    )
+    .unwrap();
+    let check = |version: i64| {
+        c.pragma_update(None, "user_version", version).unwrap();
+        validate_corpus_file(dir.path(), &db).map_err(|e| e.to_string())
+    };
+    for version in MIN_READ_SCHEMA..=SCHEMA {
+        assert_eq!(check(version), Ok(()));
+    }
+    let old = check(MIN_READ_SCHEMA - 1).unwrap_err();
+    assert!(old.contains("footnote corpora index"), "{old}");
+    let new = check(SCHEMA + 1).unwrap_err();
+    assert!(new.contains("update Footnote"), "{new}");
 }

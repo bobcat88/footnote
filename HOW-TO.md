@@ -451,7 +451,7 @@ try {
 }
 ```
 
-### Step 3 — Verify MCP `tools/list` Byte Budget (`<= 5,000 B`)
+### Step 3 — Verify MCP `tools/list` Byte Budget (`<= 4,000 B`)
 
 Verify the MCP server responds to JSON-RPC `initialize` + `tools/list` cleanly on your OS:
 
@@ -461,7 +461,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
   | footnote --db "$HOME/.local/state/footnote/memory.db" serve --mcp
 ```
 
-Expected: two JSON-RPC `2.0` responses, with 8 tools in `tools/list` totaling about 3,979 bytes (`<= 5,000`, see `MCP-61` in `BENCHMARKS.md`).
+Expected: two JSON-RPC `2.0` responses, with 10 tools in `tools/list` totaling about 3,881 bytes (cap `4,000`, enforced by a test).
 
 ---
 

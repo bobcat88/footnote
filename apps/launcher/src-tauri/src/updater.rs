@@ -229,16 +229,27 @@ fn clear_update_error(path: &Path) -> Result<(), String> {
     }
 }
 
+// Both walk the path for links and touch the disk, so they run off the main thread.
 #[tauri::command]
-pub(crate) fn get_update_error(window: tauri::WebviewWindow) -> Result<Option<Value>, String> {
+pub(crate) async fn get_update_error(
+    window: tauri::WebviewWindow,
+) -> Result<Option<Value>, String> {
     require_window(&window, MAIN_ONLY)?;
-    read_update_error(&launcher_state_dir()?.join("update-error.json"))
+    tauri::async_runtime::spawn_blocking(|| {
+        read_update_error(&launcher_state_dir()?.join("update-error.json"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn dismiss_update_error(window: tauri::WebviewWindow) -> Result<(), String> {
+pub(crate) async fn dismiss_update_error(window: tauri::WebviewWindow) -> Result<(), String> {
     require_window(&window, MAIN_ONLY)?;
-    clear_update_error(&launcher_state_dir()?.join("update-error.json"))
+    tauri::async_runtime::spawn_blocking(|| {
+        clear_update_error(&launcher_state_dir()?.join("update-error.json"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub(crate) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {

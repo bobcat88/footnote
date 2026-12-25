@@ -64,6 +64,23 @@ pub fn record_recurrence(
     if session_id.is_empty() {
         return Ok(0);
     }
+    // A caller's open transaction already makes the steps one unit, and SQLite refuses to nest another.
+    if !c.is_autocommit() {
+        return record_recurrence_in(c, chunk_id, session_id, signal);
+    }
+    // Immediate: the lookup comes first, so a deferred transaction could fail to upgrade to a writer.
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let count = record_recurrence_in(&tx, chunk_id, session_id, signal)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+fn record_recurrence_in(
+    c: &Connection,
+    chunk_id: i64,
+    session_id: &str,
+    signal: &str,
+) -> Result<usize> {
     let Some(source_id) = live_fix_source(c, chunk_id)? else {
         return Ok(0);
     };
@@ -815,5 +832,56 @@ mod tests {
         );
         assert!(new_reads * 3 <= old_reads, "{new_reads} vs {old_reads}");
         assert!(new_writes < old_writes, "{new_writes} vs {old_writes}");
+    }
+
+    thread_local! {
+        static OTHER: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Busy handler of the recorder: the writer that holds the lock commits, then the recorder retries.
+    fn commit_other(_: i32) -> bool {
+        OTHER.with(|slot| {
+            slot.borrow_mut()
+                .take()
+                .is_some_and(|writer| writer.execute_batch("COMMIT").is_ok())
+        })
+    }
+
+    /// #910: the live-fix lookup runs under the write lock, so a fix retired by the writer ahead gets no row.
+    #[test]
+    fn a_fix_retired_while_waiting_for_the_lock_is_not_recorded() {
+        let (dir, mut c, ids) = seeded();
+        record_recurrence(&mut c, ids[0], "s0", "failed_command").unwrap(); // creates the tables
+        let writer = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "UPDATE sources SET status='superseded' WHERE id=(SELECT source_id FROM chunks WHERE id=?1)",
+                [ids[1]],
+            )
+            .unwrap();
+        OTHER.with(|slot| *slot.borrow_mut() = Some(writer));
+        c.busy_handler(Some(commit_other)).unwrap();
+
+        let count = record_recurrence(&mut c, ids[1], "s1", "failed_command").unwrap();
+
+        assert!(OTHER.with(|slot| slot.borrow().is_none()), "met the lock");
+        assert_eq!(count, 0);
+        assert_eq!(rows(&c).len(), 1);
+        assert!(c.is_autocommit());
+    }
+
+    /// #910: a caller that already holds a transaction keeps it, and its rollback takes the row and the tables.
+    #[test]
+    fn record_recurrence_joins_a_callers_transaction() {
+        let (_dir, mut c, ids) = seeded();
+        c.execute_batch("BEGIN").unwrap();
+        assert_eq!(
+            record_recurrence(&mut c, ids[0], "s1", "failed_command").unwrap(),
+            1
+        );
+        assert!(!c.is_autocommit(), "the caller's transaction stays open");
+        c.execute_batch("ROLLBACK").unwrap();
+        assert!(!has_table(&c, "memory_recurrences").unwrap());
     }
 }

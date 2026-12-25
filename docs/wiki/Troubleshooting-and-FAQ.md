@@ -33,8 +33,10 @@ long without open sessions. The Windows logon task passes `--idle-seconds 1800`.
 
 - On Linux you can start a shared one yourself:
   `footnote --db ~/.local/state/footnote/memory.db serve --mcp --daemon`.
-- It uses about 450 MB of memory with the default models. On a small machine, `footnote config set memory.resident false`
-  keeps nothing resident, at the cost of recall by meaning (keyword recall remains).
+- With the default models loaded it uses about 280 MB of memory on Windows and 300 MB on Linux, and about 45 MB after
+  it unloads them ([BENCHMARKS.md](../../BENCHMARKS.md), `INF-35`, `#403`). On a small machine,
+  `footnote config set memory.resident false` keeps no background process, so the hook recalls by keyword only. An
+  agent's MCP server that recalls by meaning then loads its own copy of the models (about 280 MB on Windows).
 - If hooks fail silently, look at `memory-hook/hook.log` in the state folder. It records the time and the failing stage
   only, never what you typed.
 

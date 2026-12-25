@@ -2540,10 +2540,18 @@ mod shadow_tests {
             }));
         }
 
+        // On a loaded machine the flips can end before a reader starts: hold each space until a reader has seen it once.
+        let wait_seen = |seen: &AtomicUsize| {
+            let start = std::time::Instant::now();
+            while seen.load(Ordering::Relaxed) == 0 && start.elapsed().as_secs() < 30 {
+                std::thread::yield_now();
+            }
+        };
+        wait_seen(&seen_a);
         // Flip active space back and forth repeatedly under concurrent readers.
         for _ in 0..25 {
             activate_shadow_space(&c, &f_b, Some("model-a")).unwrap();
-            std::thread::yield_now();
+            wait_seen(&seen_b);
             rollback_shadow_space(&c, "model-b").unwrap();
             std::thread::yield_now();
         }

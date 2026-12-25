@@ -83,6 +83,9 @@ export default function Memory({ refresh }) {
       setBusyId(null);
     }
   }, [refresh]);
+  // Stable, so `memo(Row)` holds: a row hands its own id back.
+  const remove = useCallback((id) => forget(id), [forget]);
+  const approve = useCallback((id) => forget(id, "memory-restore"), [forget]);
   const flip = useCallback((id) => setOpen((o) => {
     const n = new Set(o);
     if (n.has(id)) n.delete(id); else n.add(id);
@@ -160,9 +163,8 @@ export default function Memory({ refresh }) {
           <p className="dimmed small">Global preferences an agent saved. None is used until you approve it.</p>
           <ul className="memos">
             {pending.map((m) => (
-              <Row key={m.id} m={m} open={open.has(m.id)} flip={() => flip(m.id)} review
-                actions={<Verdict what={`memory #${m.id}`} busy={busyId === m.id} approveTip="Approve: agents may use it"
-                  rejectTip="Reject: forget it" onApprove={() => forget(m.id, "memory-restore")} onReject={() => forget(m.id)} />} />
+              <Row key={m.id} m={m} open={open.has(m.id)} flip={flip} review busy={busyId === m.id}
+                onApprove={approve} onRemove={remove} />
             ))}
           </ul>
         </section>
@@ -177,8 +179,7 @@ export default function Memory({ refresh }) {
       ) : (
         <ul className="memos" aria-label="Memories">
           {memories.map((m) => (
-            <Row key={m.id} m={m} open={open.has(m.id)} flip={() => flip(m.id)}
-              actions={<Trash what={`memory #${m.id}`} busy={busyId === m.id} onConfirm={() => forget(m.id)} />} />
+            <Row key={m.id} m={m} open={open.has(m.id)} flip={flip} busy={busyId === m.id} onRemove={remove} />
           ))}
         </ul>
       )}
@@ -188,11 +189,12 @@ export default function Memory({ refresh }) {
 
 /**
  * One memory: chevron, id, kind, its name, scope, date and the actions; a click opens the full text below.
- * `actions` fills the right-hand slot (trash, or approve/reject); `review` styles the row as pending.
+ * The right-hand slot holds the trash, or for a `review` row (styled as pending) approve and reject, where rejecting is
+ * `onRemove`. `flip`, `onApprove` and `onRemove` get the memory's id: pass stable callbacks so `memo` holds.
  * `date` and `scope` default to the memory's own fields; the inbox passes its fallbacks. `idPrefix` keeps
  * the body id unique when the same memory can show in two lists.
  */
-export const Row = memo(function Row({ m, open, flip, review, actions, date = m.observed_at, scope = m.scope, idPrefix = "memo" }) {
+export const Row = memo(function Row({ m, open, flip, review, busy, onApprove, onRemove, date = m.observed_at, scope = m.scope, idPrefix = "memo" }) {
   const body = `${idPrefix}-${m.id}`;
   return (
     <li className={`memo surface sq lit${review ? " review" : ""}`} data-open={open}>
@@ -201,12 +203,17 @@ export const Row = memo(function Row({ m, open, flip, review, actions, date = m.
         <span className="memo-id">#{m.id}</span>
         <KindIcon kind={m.kind} />
         <button type="button" className="memo-name" aria-expanded={open} aria-controls={body}
-          onClick={flip}>
+          onClick={() => flip(m.id)}>
           {nameOf(m.text)}
         </button>
         <Tip tip={scope.length > 22 ? scope : null}><span className="chip memo-scope">{clip(scope, 22)}</span></Tip>
         <span className="memo-date">{date}</span>
-        <span className="memo-actions">{actions}</span>
+        <span className="memo-actions">
+          {review
+            ? <Verdict what={`memory #${m.id}`} busy={busy} approveTip="Approve: agents may use it" rejectTip="Reject: forget it"
+                onApprove={() => onApprove(m.id)} onReject={() => onRemove(m.id)} />
+            : <Trash what={`memory #${m.id}`} busy={busy} onConfirm={() => onRemove(m.id)} />}
+        </span>
       </div>
       <div className="memo-body" id={body} role="region" aria-label={`Memory #${m.id}`} inert={!open}>
         {open && <div>
