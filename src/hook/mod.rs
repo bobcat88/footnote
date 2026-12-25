@@ -45,14 +45,12 @@ pub(crate) use self::git::{handoff_context_of, handoff_key};
 use self::post_tool::code_sync_after_tool_with_settings;
 use self::post_tool::{BRANCH_CUE_LIMIT, collect_branch_cue_candidates, handle_post_tool_failure};
 use self::pre_tool::handle_pre_tool_use;
-#[cfg(not(feature = "library"))]
-use self::untrusted::scan_skills_in;
+#[cfg(feature = "library")]
+use self::untrusted::watch_skills;
 use self::untrusted::{
     bounded_scan_from, idle_handoff_minutes_hit, read_transcript_from, read_transcript_tail_bytes,
-    transcript_model, transcript_model_in, transcript_tail_in,
+    scan_stop_transcript_in, transcript_model, transcript_model_in, transcript_tail_in,
 };
-#[cfg(feature = "library")]
-use self::untrusted::{scan_stop_transcript_in, watch_skills};
 #[cfg(feature = "code")]
 use self::workspace::{
     WORKSPACE_CAPABILITIES_SCORE, probe_cold_workspace_orientation_with_repo,
@@ -2140,29 +2138,23 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         None
     };
 
-    #[cfg(feature = "library")]
-    if let Some((len, base_from, ref buf)) = transcript_buf {
+    let fix_scan = if let Some((len, base_from, ref buf)) = transcript_buf {
         scan_stop_transcript_in(
             state,
             st,
             e,
             project,
+            len,
             base_from,
             buf,
+            #[cfg(feature = "library")]
             Some(bounded_scan_from(len, st.taint_scan_from)),
             need_skills.then(|| bounded_scan_from(len, st.scan_from)),
-        );
-    }
-    #[cfg(not(feature = "library"))]
-    if need_skills && let Some((_, base_from, ref buf)) = transcript_buf {
-        let len = base_from + buf.len() as u64;
-        let f = bounded_scan_from(len, st.scan_from);
-        if f < len
-            && let Some(slice) = buf.get((f - base_from) as usize..)
-        {
-            scan_skills_in(state, st, project, f, slice);
-        }
-    }
+            need_fix_capture,
+        )
+    } else {
+        None
+    };
     // Trials of agents' skill edits end here, and watched unread skills are muted, reading skill-outcomes.jsonl once (#447, #448).
     #[cfg(feature = "library")]
     {
@@ -2187,11 +2179,7 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
     // failed and then passed after an edit (#693). A Stop that continues for a hook request does not read it, so
     // the agent's reply to a request is counted at the next one.
     let mut recovery = None;
-    if need_fix_capture
-        && let Some((len, base_from, ref buf)) = transcript_buf
-        && let Some(capture) = st.fix_capture.as_mut()
-    {
-        let scan = capture.scan_slice(&e.transcript, &e.cwd, len, base_from, buf);
+    if let Some(scan) = fix_scan {
         recovery = scan.offer;
         if recovery.is_some() {
             write_activity_row(

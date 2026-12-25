@@ -566,8 +566,8 @@ use query::{
 };
 pub use query::{
     SymbolSpan, enclosing_symbols, file_dependents, file_dependents_in, impact, impact_in, lookup,
-    lookup_in, lookup_summary, lookup_summary_in, lookup_targeted, open_reader, outline,
-    outline_in, unresolved, unresolved_in,
+    lookup_in, lookup_in_without_guesses, lookup_summary, lookup_summary_in, lookup_targeted,
+    open_reader, outline, outline_in, unresolved, unresolved_in,
 };
 
 #[cfg(test)]

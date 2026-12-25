@@ -4,7 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Connection, HashMap, HashSet, MemoryMeta, PathBuf, Result, ScopeFilter, Value, anchors_for_ids,
-    bail, hydrate_chunked, json, normalize_scope, parse_days, records, side_tables, tag,
+    bail, hydrate_chunked, json, normalize_scope, parse_days, records, semantic, side_tables, tag,
 };
 
 use smallvec::SmallVec;
@@ -1088,6 +1088,28 @@ pub fn recall_with_options(
     recall_traced_with_options(c, query, project, limit, models, tags, options).map(|(out, _)| out)
 }
 
+/// Like [`recall_with_options`], with embedding models already resolved via [`footnote_search::semantic::resolve`].
+pub fn recall_with_options_resolved(
+    c: &Connection,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+    models: &[semantic::ResolvedModel],
+    tags: &[String],
+    options: RecallOptions,
+) -> Result<Value> {
+    recall_traced_with_options_models(
+        c,
+        query,
+        project,
+        limit,
+        RecallModels::Resolved(models),
+        tags,
+        options,
+    )
+    .map(|(out, _)| out)
+}
+
 /// [`recall_with_config`], also returning what a [`Spread::ForwardPush`] spread did (`None` when it did not run).
 #[cfg(test)]
 pub(crate) fn recall_traced(
@@ -1138,12 +1160,27 @@ fn validate_recall_options(limit: usize, tags: &[String], options: &RecallOption
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum RecallModels<'a> {
+    Paths(&'a [PathBuf]),
+    Resolved(&'a [semantic::ResolvedModel]),
+}
+
+impl RecallModels<'_> {
+    fn is_empty(self) -> bool {
+        match self {
+            Self::Paths(models) => models.is_empty(),
+            Self::Resolved(models) => models.is_empty(),
+        }
+    }
+}
+
 fn search_recall_candidates(
     c: &Connection,
     query: &str,
     limit: usize,
     per_session: Option<usize>,
-    models: &[PathBuf],
+    models: RecallModels<'_>,
     ids: Arc<IdSet>,
 ) -> Result<records::RecallCandidates> {
     let filters = records::Filters {
@@ -1159,10 +1196,14 @@ fn search_recall_candidates(
         limit.clamp(20, footnote_search::MAX_INTERNAL_LIMIT)
     };
     // Ask for the maximum; the scope check below stays as a guard.
-    if models.is_empty() {
-        filters.lexical_recall(c, query, fetch_limit)
-    } else {
-        filters.hybrid_recall(c, query, fetch_limit, models)
+    match models {
+        RecallModels::Paths([]) | RecallModels::Resolved([]) => {
+            filters.lexical_recall(c, query, fetch_limit)
+        }
+        RecallModels::Paths(paths) => filters.hybrid_recall(c, query, fetch_limit, paths),
+        RecallModels::Resolved(recipes) => {
+            filters.hybrid_recall_resolved(c, query, fetch_limit, recipes)
+        }
     }
 }
 
@@ -1767,6 +1808,26 @@ fn recall_traced_with_options(
     tags: &[String],
     options: RecallOptions,
 ) -> Result<(Value, Option<PushStats>)> {
+    recall_traced_with_options_models(
+        c,
+        query,
+        project,
+        limit,
+        RecallModels::Paths(models),
+        tags,
+        options,
+    )
+}
+
+fn recall_traced_with_options_models(
+    c: &Connection,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+    models: RecallModels<'_>,
+    tags: &[String],
+    options: RecallOptions,
+) -> Result<(Value, Option<PushStats>)> {
     validate_recall_options(limit, tags, &options)?;
     let project = normalize_scope(project.unwrap_or(""));
     // A database recalled from repeatedly gets its hot index built here (#983); the first calls stay on SQLite.
@@ -2088,6 +2149,77 @@ mod tests {
         // s1 capped to 1, so second result must be the s2 neighbor hydrated lazily.
         assert_eq!(mems[1]["origin"], json!("mcp"));
         assert_eq!(mems[1]["scope"], json!("global"));
+
+        let resolved_out = recall_with_options_resolved(
+            &c,
+            "parser panic",
+            Some("alpha"),
+            2,
+            &[],
+            &[],
+            RecallOptions {
+                per_session: Some(1),
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved_out, out);
+
+        // Resolved model path keeps limit==0 hybrid mode and propagates recipe errors identically.
+        let model_dir = dir.path().join("model");
+        std::fs::create_dir(&model_dir).unwrap();
+        std::fs::write(model_dir.join("manifest.json"), br#"{"runtime":"onnx"}"#).unwrap();
+        let resolved = [semantic::resolve(&model_dir).unwrap()];
+        let zero_resolved = recall_with_options_resolved(
+            &c,
+            "parser panic",
+            Some("alpha"),
+            0,
+            &resolved,
+            &[],
+            RecallOptions::default(),
+        )
+        .unwrap();
+        let zero_path = recall_with_options(
+            &c,
+            "parser panic",
+            Some("alpha"),
+            0,
+            std::slice::from_ref(&model_dir),
+            &[],
+            RecallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(zero_resolved, zero_path);
+        assert_eq!(zero_resolved["mode"], json!("hybrid"));
+
+        let err_resolved = recall_with_options_resolved(
+            &c,
+            "parser panic",
+            Some("alpha"),
+            2,
+            &resolved,
+            &[],
+            RecallOptions {
+                per_session: Some(1),
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap_err();
+        let err_path = recall_with_options(
+            &c,
+            "parser panic",
+            Some("alpha"),
+            2,
+            std::slice::from_ref(&model_dir),
+            &[],
+            RecallOptions {
+                per_session: Some(1),
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_resolved.to_string(), err_path.to_string());
     }
 
     #[test]
@@ -2796,7 +2928,7 @@ mod tests {
                             query,
                             limit,
                             per_session,
-                            &[],
+                            RecallModels::Paths(&[]),
                             Arc::new(IdSet::new(&pool.ids)),
                         )
                         .unwrap();
@@ -2945,9 +3077,15 @@ mod tests {
         let (pool, ids) = crate::metadata::candidate_pool_arc(&c, Some("alpha"), &[]).unwrap();
 
         for limit in [3_usize, 20, 30] {
-            let typed =
-                search_recall_candidates(&c, "wal checkpoint", limit, None, &[], ids.clone())
-                    .unwrap();
+            let typed = search_recall_candidates(
+                &c,
+                "wal checkpoint",
+                limit,
+                None,
+                RecallModels::Paths(&[]),
+                ids.clone(),
+            )
+            .unwrap();
             let filters = records::Filters {
                 only: Some(pool.ids.clone()),
                 ..Default::default()

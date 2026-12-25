@@ -393,3 +393,109 @@ fn stop_active_returns_early_without_scanning_transcript() {
         before_capture
     );
 }
+
+#[test]
+fn fused_stop_scan_tracks_taint_skills_and_fix_capture_in_one_pass() {
+    let (_t, state, repo) = fixture();
+    let src_dir = repo.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let file = src_dir.join("lib.rs");
+    fs::write(&file, "pub fn ok() {}\n").unwrap();
+
+    let skill_dir = state.join("skills").join("demo");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    fs::write(&skill_md, "# demo\n").unwrap();
+
+    let transcript = repo.join("transcript.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut capture = crate::fix_capture::Capture::default();
+    capture.start(transcript.to_str().unwrap(), repo.to_str().unwrap());
+
+    let cwd_str = repo.to_string_lossy().to_string();
+    let lines = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        json!({
+            "type": "assistant", "cwd": cwd_str, "timestamp": "2026-12-25T10:00:00Z",
+            "message": {"content": [{"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": skill_md.to_string_lossy()}}]}
+        }),
+        json!({
+            "type": "assistant", "cwd": cwd_str, "timestamp": "2026-12-25T10:00:01Z",
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo test"}}]}
+        }),
+        json!({
+            "type": "user", "cwd": cwd_str, "timestamp": "2026-12-25T10:00:02Z",
+            "toolUseResult": {"interrupted": false, "stdout": "FAILED"},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "Exit code 101"}]}
+        }),
+        json!({
+            "type": "assistant", "cwd": cwd_str, "timestamp": "2026-12-25T10:00:03Z",
+            "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/lib.rs"}}]}
+        }),
+        json!({
+            "type": "user", "cwd": cwd_str, "timestamp": "2026-12-25T10:00:04Z",
+            "toolUseResult": {"filePath": file.to_string_lossy()},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": false, "content": "ok"}]}
+        }),
+        json!({
+            "type": "assistant", "cwd": cwd_str, "timestamp": "2026-12-25T10:00:05Z",
+            "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "cargo test"}}]}
+        }),
+        json!({
+            "type": "user", "cwd": cwd_str, "timestamp": "2026-12-25T10:00:06Z",
+            "toolUseResult": {"interrupted": false, "stdout": "ok"},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "is_error": false, "content": "ok"}]}
+        }),
+        json!({
+            "type": "assistant", "cwd": cwd_str, "timestamp": "2026-12-25T10:00:07Z",
+            "message": {"content": [{"type": "tool_use", "id": "w1", "name": "WebFetch", "input": {"url": "https://example.com"}}]}
+        }),
+    );
+    fs::write(&transcript, &lines).unwrap();
+
+    let s = Settings {
+        activity: true,
+        every_turns: 99,
+        every_steps: 99,
+        ..settings()
+    };
+    let event = json!({
+        "hook_event_name": "Stop",
+        "session_id": "ev-fused",
+        "cwd": repo.to_string_lossy(),
+        "transcript_path": transcript.to_string_lossy(),
+    });
+    let mut st = Session {
+        fix_capture: Some(capture),
+        skill_watch: vec![crate::skill_outcomes::Watch {
+            name: "demo".into(),
+            dir: skill_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let out = with_ctx(&state, &s, &event, &mut st, &mut None, handle_stop)
+        .unwrap()
+        .expect("fix recovery ask");
+    assert_eq!(out["decision"], "block");
+    assert!(
+        out["reason"].as_str().unwrap().contains("src/lib.rs"),
+        "expected fix recovery for src/lib.rs: {out}"
+    );
+    assert_eq!(st.steps, 3);
+    assert_eq!(st.touched, vec!["src/lib.rs".to_string()]);
+    assert!(
+        st.skill_watch[0].read,
+        "watched skill read must be recorded"
+    );
+    assert_eq!(st.scan_from, lines.len() as u64);
+    #[cfg(feature = "library")]
+    {
+        assert_eq!(st.taint_scan_from, lines.len() as u64);
+        assert_eq!(
+            crate::agent_skills::session_untrusted_source(&state, "ev-fused").as_deref(),
+            Some("WebFetch")
+        );
+    }
+}

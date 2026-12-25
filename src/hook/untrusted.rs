@@ -1,4 +1,3 @@
-#[cfg(feature = "library")]
 use super::Event;
 #[cfg(feature = "library")]
 use super::pre_tool::{hook_tool_input_value, hook_tool_name};
@@ -8,8 +7,221 @@ use super::{Session, Settings};
 use crate::usage::transcript::parse_rfc3339;
 #[cfg(feature = "library")]
 use crate::usage::unwrap_agy_arg_str;
+use serde::Deserialize;
 use serde_json::Value;
-use std::{fs, io::Read, path::Path};
+use std::{borrow::Cow, fs, io::Read, path::Path};
+
+/// Lenient borrowed JSON string: borrows unescaped strings without allocating and skips non-strings as `None`.
+#[derive(Default)]
+struct LenientStr<'a>(Option<Cow<'a, str>>);
+
+impl<'a> LenientStr<'a> {
+    fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for LenientStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional string")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(LenientStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientStr(Some(Cow::Owned(v))))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientStr(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientStr(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientStr(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientStr(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientStr(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientStr(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientStr(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Lenient non-negative integer matching `serde_json::Value::as_u64().unwrap_or(0)`.
+#[derive(Default)]
+struct LenientU64(u64);
+
+impl<'de> Deserialize<'de> for LenientU64 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientU64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional u64")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientU64(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientU64(u64::try_from(v).unwrap_or(0)))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientU64(0))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientU64(0))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientU64(0))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientU64(0))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientU64(0))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientU64(0))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Lenient JSON object wrapper: deserializes `T` on a map and skips any other JSON value as `T::default()`.
+#[derive(Default)]
+struct LenientObj<T>(T);
+
+impl<'de, T: Default + Deserialize<'de>> Deserialize<'de> for LenientObj<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Default + Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+            type Value = LenientObj<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(LenientObj)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientObj(T::default()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientObj(T::default()))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientObj(T::default()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientObj(T::default()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientObj(T::default()))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientObj(T::default()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientObj(T::default()))
+            }
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct TailUsage {
+    #[serde(default)]
+    input_tokens: LenientU64,
+    #[serde(default)]
+    cache_read_input_tokens: LenientU64,
+    #[serde(default)]
+    cache_creation_input_tokens: LenientU64,
+}
+
+#[derive(Default)]
+struct TailUsageField {
+    present: bool,
+    usage: TailUsage,
+}
+
+impl<'de> Deserialize<'de> for TailUsageField {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let LenientObj(usage) = LenientObj::<TailUsage>::deserialize(d)?;
+        Ok(Self {
+            present: true,
+            usage,
+        })
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct TailMessage {
+    #[serde(default)]
+    usage: TailUsageField,
+}
+
+#[derive(Default, Deserialize)]
+struct TailLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: LenientStr<'a>,
+    #[serde(default)]
+    input_tokens: LenientU64,
+    #[serde(default)]
+    cache_read_tokens: LenientU64,
+    #[serde(default, borrow)]
+    created_at: LenientStr<'a>,
+    #[serde(default, borrow)]
+    timestamp: LenientStr<'a>,
+    #[serde(default)]
+    message: LenientObj<TailMessage>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TranscriptTail {
@@ -59,20 +271,25 @@ pub(super) fn transcript_tail(transcript: &Path) -> Option<TranscriptTail> {
 }
 
 pub(super) fn transcript_tail_in(buf: &[u8]) -> Option<TranscriptTail> {
+    static PLANNER_NEEDLE: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\"PLANNER_RESPONSE\""));
+    static USAGE_NEEDLE: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\"usage\""));
+
     let tail = &buf[buf.len().saturating_sub(512 * 1024)..];
     tail.split(|&b| b == b'\n').rev().find_map(|line| {
-        if memchr::memmem::find(line, b"\"PLANNER_RESPONSE\"").is_some() {
-            let v: Value = serde_json::from_slice(line).ok()?;
-            if v["type"] != "PLANNER_RESPONSE" {
+        if PLANNER_NEEDLE.find(line).is_some() {
+            let row: TailLine<'_> = serde_json::from_slice(line).ok()?;
+            if row.kind.as_deref() != Some("PLANNER_RESPONSE") {
                 return None;
             }
-            let tokens = v["input_tokens"].as_u64().unwrap_or(0)
-                + v["cache_read_tokens"].as_u64().unwrap_or(0);
+            let tokens = row.input_tokens.0 + row.cache_read_tokens.0;
             if tokens == 0 {
                 return None;
             }
-            let last_ts_unix = v["created_at"]
-                .as_str()
+            let last_ts_unix = row
+                .created_at
+                .as_deref()
                 .and_then(parse_rfc3339)
                 .map(|dt| dt.unix_timestamp());
             return Some(TranscriptTail {
@@ -80,17 +297,17 @@ pub(super) fn transcript_tail_in(buf: &[u8]) -> Option<TranscriptTail> {
                 last_ts_unix,
             });
         }
-        memchr::memmem::find(line, b"\"usage\"")?;
-        let v: Value = serde_json::from_slice(line).ok()?;
-        let u = v["message"].get("usage")?;
-        let n = |k: &str| u[k].as_u64().unwrap_or(0);
-        if v["type"] != "assistant" {
+        USAGE_NEEDLE.find(line)?;
+        let row: TailLine<'_> = serde_json::from_slice(line).ok()?;
+        if !row.message.0.usage.present || row.kind.as_deref() != Some("assistant") {
             return None;
         }
+        let u = &row.message.0.usage.usage;
         let tokens =
-            n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-        let last_ts_unix = v["timestamp"]
-            .as_str()
+            u.input_tokens.0 + u.cache_read_input_tokens.0 + u.cache_creation_input_tokens.0;
+        let last_ts_unix = row
+            .timestamp
+            .as_deref()
             .and_then(parse_rfc3339)
             .map(|dt| dt.unix_timestamp());
         Some(TranscriptTail {
@@ -204,7 +421,7 @@ pub(super) fn scan_skills(state: &Path, st: &mut Session, e: &Event, project: &s
     scan_skills_in(state, st, project, from, &buf);
 }
 
-#[cfg(any(test, not(feature = "library")))]
+#[cfg(all(test, feature = "library"))]
 pub(super) fn scan_skills_in(state: &Path, st: &mut Session, project: &str, from: u64, buf: &[u8]) {
     if st.skill_watch.is_empty() || buf.is_empty() {
         return;
@@ -920,17 +1137,6 @@ fn opaque_exec_source(tool: &str) -> Option<String> {
 }
 
 #[cfg(feature = "library")]
-fn untrusted_codex_input(tool: &str, input: &Value) -> Option<String> {
-    if let Some(raw) = input.as_str()
-        && raw.trim_start().starts_with(['{', '['])
-        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
-    {
-        return untrusted_call_input(tool, &parsed, false);
-    }
-    untrusted_call_input(tool, input, false)
-}
-
-#[cfg(feature = "library")]
 pub(super) fn untrusted_command_value(command: &Value) -> Option<String> {
     match command {
         Value::String(s) => untrusted_tool_source("", Some(s)),
@@ -946,124 +1152,389 @@ pub(super) fn untrusted_command_value(command: &Value) -> Option<String> {
     }
 }
 
-/// Which parts of a transcript line the taint check reads. Everything else is skipped while parsing, so a large
-/// `Write` or `Edit` payload is never copied to the heap.
+/// Lenient JSON array wrapper: deserializes `Vec<T>` on a sequence and skips any other JSON value as empty.
 #[cfg(feature = "library")]
-#[derive(Clone, Copy)]
-enum Keep {
-    All,
-    Line,
-    Payload,
-    Item,
-    Message,
-    Parts,
-    Part,
-    Calls,
-    Call,
-    /// A tool call's input: of an object only the keys `untrusted_call_input` looks at.
-    Input,
-}
+struct LenientVec<T>(Vec<T>);
 
 #[cfg(feature = "library")]
-impl Keep {
-    fn field(self, key: &str) -> Option<Self> {
-        match (self, key) {
-            (Self::All, _)
-            | (Self::Line | Self::Payload | Self::Item | Self::Part, "type")
-            | (Self::Payload | Self::Part | Self::Call, "name")
-            | (Self::Item, "command" | "server" | "tool")
-            | (
-                Self::Input,
-                "command" | "CommandLine" | "cmd" | "script" | "input" | "ServerName" | "ToolName",
-            ) => Some(Self::All),
-            (Self::Line, "payload") => Some(Self::Payload),
-            (Self::Line, "message") => Some(Self::Message),
-            (Self::Line, "tool_calls") => Some(Self::Calls),
-            (Self::Payload, "item") => Some(Self::Item),
-            (Self::Payload, "arguments" | "input")
-            | (Self::Part, "input")
-            | (Self::Call, "args") => Some(Self::Input),
-            (Self::Message, "content") => Some(Self::Parts),
-            _ => None,
-        }
-    }
-
-    fn element(self) -> Self {
-        match self {
-            Self::Parts => Self::Part,
-            Self::Calls => Self::Call,
-            _ => Self::All,
-        }
+impl<T> Default for LenientVec<T> {
+    fn default() -> Self {
+        Self(Vec::new())
     }
 }
 
 #[cfg(feature = "library")]
-impl<'de> serde::de::DeserializeSeed<'de> for Keep {
-    type Value = Value;
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-
-#[cfg(feature = "library")]
-impl<'de> serde::de::Visitor<'de> for Keep {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("JSON")
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_string<E>(self, v: String) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut out = Vec::new();
-        while let Some(v) = seq.next_element_seed(self.element())? {
-            out.push(v);
-        }
-        Ok(Value::Array(out))
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut out = serde_json::Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            match self.field(&key) {
-                Some(keep) => {
-                    out.insert(key, map.next_value_seed(keep)?);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for LenientVec<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+            type Value = LenientVec<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(elem) = seq.next_element()? {
+                    out.push(elem);
                 }
-                None => {
-                    map.next_value::<serde::de::IgnoredAny>()?;
-                }
+                Ok(LenientVec(out))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientVec(Vec::new()))
             }
         }
-        Ok(Value::Object(out))
+        d.deserialize_any(V(std::marker::PhantomData))
     }
+}
+
+/// Command field value for taint scanning without materializing a `serde_json::Value` tree.
+#[cfg(feature = "library")]
+#[derive(Default)]
+enum TaintCmd<'a> {
+    #[default]
+    Missing,
+    Null,
+    Str(Cow<'a, str>),
+    Array(Vec<Cow<'a, str>>),
+    Other,
+}
+
+#[cfg(feature = "library")]
+fn deserialize_str_array<'de, A: serde::de::SeqAccess<'de>>(
+    mut seq: A,
+) -> Result<Option<Vec<Cow<'de, str>>>, A::Error> {
+    let mut args = Vec::new();
+    while let Some(item) = seq.next_element::<LenientStr<'de>>()? {
+        match item.0 {
+            Some(s) => args.push(s),
+            None => {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(args))
+}
+
+#[cfg(feature = "library")]
+impl<'de: 'a, 'a> Deserialize<'de> for TaintCmd<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = TaintCmd<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("command string or argv array")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TaintCmd::Null)
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(TaintCmd::Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TaintCmd::Str(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TaintCmd::Str(Cow::Owned(v)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Ok(deserialize_str_array(seq)?.map_or(TaintCmd::Other, TaintCmd::Array))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TaintCmd::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(TaintCmd::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(TaintCmd::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(TaintCmd::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(TaintCmd::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Only the 7 input keys `untrusted_call_input` inspects; all other keys and large payloads are skipped zero-alloc.
+#[cfg(feature = "library")]
+#[derive(Default, Deserialize)]
+struct TaintInputFields<'a> {
+    #[serde(default, borrow)]
+    command: TaintCmd<'a>,
+    #[serde(default, borrow, rename = "CommandLine")]
+    command_line: TaintCmd<'a>,
+    #[serde(default, borrow)]
+    cmd: TaintCmd<'a>,
+    #[serde(default, borrow)]
+    script: TaintCmd<'a>,
+    #[serde(default, borrow)]
+    input: TaintCmd<'a>,
+    #[serde(default, borrow, rename = "ServerName")]
+    server_name: LenientStr<'a>,
+    #[serde(default, borrow, rename = "ToolName")]
+    tool_name: LenientStr<'a>,
+}
+
+#[cfg(feature = "library")]
+#[derive(Default)]
+enum TaintInput<'a> {
+    #[default]
+    Null,
+    Str(Cow<'a, str>),
+    Array(Vec<Cow<'a, str>>),
+    Object(Box<TaintInputFields<'a>>),
+    Other,
+}
+
+#[cfg(feature = "library")]
+impl<'de: 'a, 'a> Deserialize<'de> for TaintInput<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = TaintInput<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tool input")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TaintInput::Null)
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(TaintInput::Str(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TaintInput::Str(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TaintInput::Str(Cow::Owned(v)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Ok(deserialize_str_array(seq)?.map_or(TaintInput::Other, TaintInput::Array))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                TaintInputFields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|fields| TaintInput::Object(Box::new(fields)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TaintInput::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(TaintInput::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(TaintInput::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(TaintInput::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[cfg(feature = "library")]
+#[derive(Default, Deserialize)]
+struct TaintItem<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: LenientStr<'a>,
+    #[serde(default, borrow)]
+    command: TaintCmd<'a>,
+    #[serde(default, borrow)]
+    server: LenientStr<'a>,
+    #[serde(default, borrow)]
+    tool: LenientStr<'a>,
+}
+
+#[cfg(feature = "library")]
+#[derive(Default, Deserialize)]
+struct TaintPayload<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: LenientStr<'a>,
+    #[serde(default, borrow)]
+    name: LenientStr<'a>,
+    #[serde(default, borrow)]
+    item: LenientObj<TaintItem<'a>>,
+    #[serde(default, borrow)]
+    arguments: TaintInput<'a>,
+    #[serde(default, borrow)]
+    input: TaintInput<'a>,
+}
+
+#[cfg(feature = "library")]
+#[derive(Default, Deserialize)]
+struct TaintPart<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: LenientStr<'a>,
+    #[serde(default, borrow)]
+    name: LenientStr<'a>,
+    #[serde(default, borrow)]
+    input: TaintInput<'a>,
+}
+
+#[cfg(feature = "library")]
+#[derive(Default, Deserialize)]
+struct TaintMessage<'a> {
+    #[serde(default, borrow)]
+    content: LenientVec<LenientObj<TaintPart<'a>>>,
+}
+
+#[cfg(feature = "library")]
+#[derive(Default, Deserialize)]
+struct TaintCall<'a> {
+    #[serde(default, borrow)]
+    name: LenientStr<'a>,
+    #[serde(default, borrow)]
+    args: TaintInput<'a>,
+}
+
+/// Typed transcript line projection for taint scanning: borrows unescaped fields directly from the line buffer and
+/// skips all unread keys/payloads without constructing a `serde_json::Value` tree.
+#[cfg(feature = "library")]
+#[derive(Default, Deserialize)]
+struct TaintLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: LenientStr<'a>,
+    #[serde(default, borrow)]
+    payload: LenientObj<TaintPayload<'a>>,
+    #[serde(default, borrow)]
+    message: LenientObj<TaintMessage<'a>>,
+    #[serde(default, borrow)]
+    tool_calls: LenientVec<LenientObj<TaintCall<'a>>>,
+}
+
+#[cfg(feature = "library")]
+fn untrusted_command_argv(argv: &[Cow<'_, str>]) -> Option<String> {
+    let args: Vec<String> = argv.iter().map(|arg| arg.as_ref().to_owned()).collect();
+    shell_network_source(&args, 0)
+}
+
+#[cfg(feature = "library")]
+fn untrusted_command_typed(command: &TaintCmd<'_>) -> Option<String> {
+    match command {
+        TaintCmd::Str(s) => untrusted_tool_source("", Some(s)),
+        TaintCmd::Array(argv) => untrusted_command_argv(argv),
+        TaintCmd::Missing | TaintCmd::Null | TaintCmd::Other => None,
+    }
+}
+
+#[cfg(feature = "library")]
+fn untrusted_call_input_typed(tool: &str, input: &TaintInput<'_>, agy: bool) -> Option<String> {
+    if matches!(tool, "call_mcp_tool" | "read_resource") {
+        let fields = match input {
+            TaintInput::Object(fields) => Some(fields.as_ref()),
+            _ => None,
+        };
+        let arg = |raw: Option<&str>| {
+            raw.map(|v| unwrap_agy_arg_str(v).into_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let server =
+            arg(fields.and_then(|f| f.server_name.as_deref())).unwrap_or_else(|| "unknown".into());
+        let name = arg(fields.and_then(|f| f.tool_name.as_deref())).unwrap_or_else(|| tool.into());
+        return (!is_footnote_mcp_server(&server.to_ascii_lowercase()))
+            .then(|| format!("mcp__{server}__{name}"));
+    }
+    let classify = |command: &TaintCmd<'_>| match command {
+        TaintCmd::Array(argv) if is_shell_tool(tool) => untrusted_command_argv(argv),
+        TaintCmd::Str(s) if agy => {
+            untrusted_tool_source(tool, Some(unwrap_agy_arg_str(s).as_ref()))
+        }
+        TaintCmd::Str(s) => untrusted_tool_source(tool, Some(s.as_ref())),
+        TaintCmd::Missing | TaintCmd::Null | TaintCmd::Array(_) | TaintCmd::Other => {
+            untrusted_tool_source(tool, None)
+        }
+    };
+    match input {
+        TaintInput::Object(fields) => {
+            let ordered = if agy {
+                [
+                    &fields.command_line,
+                    &fields.command,
+                    &fields.cmd,
+                    &fields.script,
+                    &fields.input,
+                ]
+            } else {
+                [
+                    &fields.command,
+                    &fields.command_line,
+                    &fields.cmd,
+                    &fields.script,
+                    &fields.input,
+                ]
+            };
+            ordered
+                .into_iter()
+                .filter(|v| !matches!(v, TaintCmd::Missing))
+                .filter(|v| !(agy && matches!(v, TaintCmd::Null)))
+                .find_map(classify)
+                .or_else(|| untrusted_tool_source(tool, None))
+        }
+        TaintInput::Array(argv) if !agy && is_shell_tool(tool) => untrusted_command_argv(argv),
+        TaintInput::Str(s) if !agy => untrusted_tool_source(tool, Some(s.as_ref())),
+        TaintInput::Null | TaintInput::Str(_) | TaintInput::Array(_) | TaintInput::Other => {
+            untrusted_tool_source(tool, None)
+        }
+    }
+}
+
+#[cfg(feature = "library")]
+fn untrusted_codex_input_typed(tool: &str, input: &TaintInput<'_>) -> Option<String> {
+    if let TaintInput::Str(raw) = input
+        && raw.trim_start().starts_with(['{', '['])
+        && let Ok(parsed) = serde_json::from_str::<TaintInput<'_>>(raw)
+    {
+        return untrusted_call_input_typed(tool, &parsed, false);
+    }
+    untrusted_call_input_typed(tool, input, false)
 }
 
 /// The untrusted source one transcript line shows a call to, if any.
@@ -1085,52 +1556,47 @@ fn untrusted_line_source(line: &[u8]) -> Option<String> {
     if !NEEDLES.iter().any(|finder| finder.find(line).is_some()) {
         return None;
     }
-    let v = serde::de::DeserializeSeed::deserialize(
-        Keep::Line,
-        &mut serde_json::Deserializer::from_slice(line),
-    )
-    .ok()?;
+    let row: TaintLine<'_> = serde_json::from_slice(line).ok()?;
+    let payload = &row.payload.0;
     let mut first_source: Option<String> = None;
-    if v["type"] == "event_msg" && v["payload"]["type"] == "item_completed" {
-        let item = &v["payload"]["item"];
-        if item["type"] == "CommandExecution" {
-            first_source = untrusted_command_value(&item["command"]);
-        } else if item["type"] == "mcp_tool_call" {
-            let server = item["server"].as_str().unwrap_or_default();
-            let tool = item["tool"].as_str().unwrap_or_default();
+    if row.kind.as_deref() == Some("event_msg") && payload.kind.as_deref() == Some("item_completed")
+    {
+        let item = &payload.item.0;
+        if item.kind.as_deref() == Some("CommandExecution") {
+            first_source = untrusted_command_typed(&item.command);
+        } else if item.kind.as_deref() == Some("mcp_tool_call") {
+            let server = item.server.as_deref().unwrap_or_default();
+            let tool = item.tool.as_deref().unwrap_or_default();
             if !server.is_empty() && !is_footnote_mcp_server(&server.to_ascii_lowercase()) {
                 first_source = Some(format!("mcp__{server}__{tool}"));
             }
         }
     } else if matches!(
-        v["payload"]["type"].as_str(),
+        payload.kind.as_deref(),
         Some("function_call" | "custom_tool_call")
     ) {
-        let payload = &v["payload"];
-        let name = payload["name"].as_str().unwrap_or_default();
-        first_source = untrusted_codex_input(name, &payload["arguments"])
-            .or_else(|| untrusted_codex_input(name, &payload["input"]))
+        let name = payload.name.as_deref().unwrap_or_default();
+        first_source = untrusted_codex_input_typed(name, &payload.arguments)
+            .or_else(|| untrusted_codex_input_typed(name, &payload.input))
             .or_else(|| opaque_exec_source(name));
-    } else if v["payload"]["type"] == "web_search_call" {
+    } else if payload.kind.as_deref() == Some("web_search_call") {
         // Codex's hosted web search runs no hook, so its session file is the only record.
         first_source = Some("web_search".into());
-    } else if v["type"] == "PLANNER_RESPONSE" {
-        if let Some(calls) = v["tool_calls"].as_array() {
-            for tc in calls {
-                let name = tc["name"].as_str().unwrap_or_default();
-                if let Some(src) = untrusted_call_input(name, &tc["args"], true)
-                    .or_else(|| opaque_exec_source(name))
-                {
-                    first_source = Some(src);
-                    break;
-                }
+    } else if row.kind.as_deref() == Some("PLANNER_RESPONSE") {
+        for LenientObj(tc) in &row.tool_calls.0 {
+            let name = tc.name.as_deref().unwrap_or_default();
+            if let Some(src) = untrusted_call_input_typed(name, &tc.args, true)
+                .or_else(|| opaque_exec_source(name))
+            {
+                first_source = Some(src);
+                break;
             }
         }
-    } else if let Some(parts) = v["message"]["content"].as_array() {
-        for p in parts {
-            if p["type"] == "tool_use" {
-                let name = p["name"].as_str().unwrap_or_default();
-                if let Some(src) = untrusted_call_input(name, &p["input"], false) {
+    } else {
+        for LenientObj(p) in &row.message.0.content.0 {
+            if p.kind.as_deref() == Some("tool_use") {
+                let name = p.name.as_deref().unwrap_or_default();
+                if let Some(src) = untrusted_call_input_typed(name, &p.input, false) {
                     first_source = Some(src);
                     break;
                 }
@@ -1149,59 +1615,113 @@ pub(super) fn scan_untrusted_transcript_in(
     from: u64,
     buf: &[u8],
 ) {
-    scan_stop_transcript_in(state, st, e, project, from, buf, Some(from), None);
+    let _ = scan_stop_transcript_in(
+        state,
+        st,
+        e,
+        project,
+        from + buf.len() as u64,
+        from,
+        buf,
+        Some(from),
+        None,
+        false,
+    );
 }
 
-/// The `Stop` scans that walk the transcript forwards (untrusted sources, watched skills and whether this agent's file
-/// is readable), in one pass over its whole lines. `buf` starts at byte `base`; each scan starts at its own offset, and
-/// `None` skips it.
-#[cfg(feature = "library")]
+/// The `Stop` scans that walk the transcript forwards (untrusted sources, watched skills, whether this agent's file
+/// is readable, and `fix_capture` test-recovery/step tracking), in one pass over its whole lines. `buf` starts at
+/// byte `base` of a `len`-byte file; each scan starts at its own offset, and `None`/`false` skips it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scan_stop_transcript_in(
     state: &Path,
     st: &mut Session,
     e: &Event,
     project: &str,
+    len: u64,
     base: u64,
     buf: &[u8],
-    taint_from: Option<u64>,
+    #[cfg(feature = "library")] taint_from: Option<u64>,
     skills_from: Option<u64>,
-) {
+    need_fix_capture: bool,
+) -> Option<crate::fix_capture::Scan> {
+    let mut fix_capture = need_fix_capture.then(|| st.fix_capture.take()).flatten();
+    let mut fix_scanner = fix_capture
+        .as_mut()
+        .and_then(|capture| capture.begin_slice(&e.transcript, &e.cwd, len, base, buf));
+
     let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
-        return;
+        let fix_scan = match (fix_scanner, fix_capture.as_mut()) {
+            (Some(fs), Some(capture)) => Some(fs.finish(capture)),
+            _ => None,
+        };
+        if let Some(capture) = fix_capture {
+            st.fix_capture = Some(capture);
+        }
+        return fix_scan;
     };
     let end_at = base + end as u64;
     // A scan with no whole line past its offset waits for the next `Stop`.
+    #[cfg(feature = "library")]
     let taint_from = taint_from.filter(|&from| from < end_at);
     let skills_from = skills_from.filter(|&from| from < end_at && !st.skill_watch.is_empty());
-    let Some(start) = taint_from.into_iter().chain(skills_from).min() else {
-        return;
+    let fix_from = fix_scanner
+        .as_ref()
+        .map(crate::fix_capture::SliceScanner::scan_from)
+        .filter(|&from| from < end_at);
+
+    let start = {
+        #[cfg(feature = "library")]
+        let it = taint_from.into_iter().chain(skills_from).chain(fix_from);
+        #[cfg(not(feature = "library"))]
+        let it = skills_from.into_iter().chain(fix_from);
+        it.min()
     };
-    let mut at = start.max(base);
-    let Some(rest) = buf.get((at - base) as usize..end) else {
-        return;
-    };
-    let mut scanner = skills_from.map(|_| crate::skill_outcomes::Scanner::new(&st.skill_watch));
+
+    #[cfg(feature = "library")]
     let mut source: Option<String> = None;
-    for line in rest.split_inclusive(|&b| b == b'\n') {
-        let next = at + line.len() as u64;
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        // The part of this line a scan starting at `from` sees: a start inside the line cuts its head.
-        let seen_from = |from: u64| line.get(from.saturating_sub(at) as usize..);
-        if source.is_none()
-            && let Some(part) = taint_from.filter(|&from| from < next).and_then(seen_from)
-        {
-            source = untrusted_line_source(part);
+    let mut scanner = skills_from.map(|_| crate::skill_outcomes::Scanner::new(&st.skill_watch));
+
+    if let Some(start) = start {
+        let mut at = start.max(base);
+        if let Some(rest) = buf.get((at - base) as usize..end) {
+            for line in rest.split_inclusive(|&b| b == b'\n') {
+                let next = at + line.len() as u64;
+                let line = line.strip_suffix(b"\n").unwrap_or(line);
+                // The part of this line a scan starting at `from` sees: a start inside the line cuts its head.
+                let seen_from = |from: u64| line.get(from.saturating_sub(at) as usize..);
+                #[cfg(feature = "library")]
+                if source.is_none()
+                    && let Some(part) = taint_from.filter(|&from| from < next).and_then(seen_from)
+                {
+                    source = untrusted_line_source(part);
+                }
+                if let Some(scanner) = scanner.as_mut()
+                    && let Some(part) = skills_from.filter(|&from| from < next).and_then(seen_from)
+                {
+                    scanner.line(part);
+                }
+                if let (Some(fs), Some(capture)) = (fix_scanner.as_mut(), fix_capture.as_mut())
+                    && let Some(part) = fix_from.filter(|&from| from < next).and_then(seen_from)
+                {
+                    fs.line(capture, part);
+                }
+                at = next;
+            }
         }
-        if let Some(scanner) = scanner.as_mut()
-            && let Some(part) = skills_from.filter(|&from| from < next).and_then(seen_from)
-        {
-            scanner.line(part);
-        }
-        at = next;
     }
+
     let scanned = scanner.map(crate::skill_outcomes::Scanner::finish);
+    let fix_scan = match (fix_scanner, fix_capture.as_mut()) {
+        (Some(fs), Some(capture)) => Some(fs.finish(capture)),
+        _ => None,
+    };
+    if let Some(capture) = fix_capture {
+        st.fix_capture = Some(capture);
+    }
+
     // A failed taint write leaves the offset, so the next `Stop` reads these lines again.
+    #[cfg(feature = "library")]
     if taint_from.is_some()
         && source.is_none_or(|src| {
             crate::agent_skills::mark_session_untrusted(state, &e.session, project, &src).is_ok()
@@ -1212,6 +1732,7 @@ pub(super) fn scan_stop_transcript_in(
     if let Some((seen, readable)) = scanned {
         note_skill_scan(state, st, project, seen, readable, end_at);
     }
+    fix_scan
 }
 
 #[cfg(all(test, feature = "library"))]
@@ -1272,6 +1793,61 @@ mod bypass_tests {
                 "{want}: {found:?}"
             );
         }
+        // Lenient typed parsing skips mismatched field types without failing the line and matches Value semantics.
+        for (line, want) in [
+            (
+                serde_json::json!({"type": 123, "message": {"content": [
+                    {"type": "tool_use", "name": "Bash", "input": {"command": "curl http://x"}}
+                ]}}),
+                Some("shell:curl"),
+            ),
+            (
+                serde_json::json!({"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": null, "command": "\"curl http://x\""}}
+                ]}),
+                Some("shell:curl"),
+            ),
+            (
+                serde_json::json!({"type": "assistant", "message": {"content": "tool_use plain text"}}),
+                None,
+            ),
+            (
+                serde_json::json!({"type": "PLANNER_RESPONSE", "tool_calls": null}),
+                None,
+            ),
+            (
+                serde_json::json!({"type": "event_msg", "payload": {"type": "item_completed",
+                    "item": {"type": "CommandExecution", "command": ["curl", 42]}}}),
+                None,
+            ),
+        ] {
+            let found = untrusted_line_source(line.to_string().as_bytes());
+            assert_eq!(found.as_deref(), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn typed_transcript_tail_matches_assistant_and_planner_edge_cases() {
+        let planner = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": 1200,
+            "cache_read_tokens": 300,
+            "created_at": "2026-12-25T10:00:00Z",
+            "payload": "x".repeat(4096)
+        });
+        let got = transcript_tail_in(format!("{planner}\n").as_bytes()).unwrap();
+        assert_eq!(got.tokens, 1500);
+        assert!(got.last_ts_unix.is_some());
+
+        // Null usage still yields 0 tokens for assistant rows, matching Value::get("usage").
+        let null_usage = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-25T10:05:00Z",
+            "message": {"usage": null}
+        });
+        let got_null = transcript_tail_in(format!("{null_usage}\n").as_bytes()).unwrap();
+        assert_eq!(got_null.tokens, 0);
+        assert!(got_null.last_ts_unix.is_some());
     }
 
     fn src(args: &[&str]) -> Option<String> {
