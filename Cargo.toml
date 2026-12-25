@@ -55,10 +55,13 @@ tantivy = { version = "0.27", default-features = false, features = ["mmap", "ste
 # Embeddings in-process (crates/search/src/encoder.rs): ONNX Runtime 1.31, statically linked; tokenizers 0.23.2 (same ids, type ids, masks and offsets as 0.22.2 on both default models, checked 2026-11-17). Regex backend fancy-regex (pure Rust, no C Oniguruma): ids, type ids, masks and offsets identical to onig on all four models, checked 2026-11-21 (#369).
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-31"] }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_ErrorReporting", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_ErrorReporting", "Win32_Storage_FileSystem"] }
 # Model downloads (src/models.rs), docs bundles (src/bundle.rs), and the documentation crawler (crates/library/src/crawl.rs): single TLS stack (rustls + OS root store); already in the tree through ort. Hold at ~3.5 to keep ring and avoid ureq 3.6's aws-lc-rs/cmake dependency.
 encoding_rs = "0.8"
-ureq = { version = "~3.5", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+ureq = { version = "~3.5", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
+# The crypto provider of every ureq client, set explicitly in its TlsConfig (#967): `ureq/rustls` would link webpki-roots, which
+# nothing uses because every client verifies against the OS roots. Only `ring`: never enable aws-lc-rs.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # Bundle signatures (src/bundle.rs): ed25519 verify and sign; already in the tree through rustls, same locked version.
 ring = "0.17"
 assert_cmd = "2"
@@ -131,7 +134,6 @@ mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 footnote-core.workspace = true
-footnote-fellowship.workspace = true
 footnote-prose-lint.workspace = true
 footnote-search.workspace = true
 footnote-library = { workspace = true, optional = true }
@@ -147,6 +149,7 @@ wait-timeout.workspace = true
 time.workspace = true
 interprocess.workspace = true
 ureq.workspace = true
+rustls.workspace = true
 ring.workspace = true
 regex.workspace = true
 memchr.workspace = true

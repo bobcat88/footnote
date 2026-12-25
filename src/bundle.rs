@@ -618,6 +618,12 @@ mod tests {
             cfg.tls_config().root_certs(),
             ureq::tls::RootCerts::PlatformVerifier
         ));
+        // ureq has no built-in provider here: an unset one panics on the first HTTPS connection.
+        assert!(
+            cfg.tls_config()
+                .unversioned_rustls_crypto_provider()
+                .is_some()
+        );
         assert_eq!(cfg.max_redirects(), 0);
         assert!(cfg.proxy().is_none());
         assert_eq!(cfg.timeouts().global, Some(FETCH_TIMEOUT));

@@ -20,6 +20,15 @@ const MAX_REDIRECTS: usize = 5;
 
 pub(crate) const TLS_PROVIDER: ureq::tls::TlsProvider = ureq::tls::TlsProvider::Rustls;
 
+/// The rustls crypto provider of every agent built here: ring, the only one compiled in.
+#[expect(
+    deprecated,
+    reason = "rustls wants post-quantum key exchange, which needs aws-lc-rs; ring is our only provider"
+)]
+fn ring_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Build an HTTP agent that pins TLS to rustls + platform verifier, disables forward proxies, disables automatic redirects,
 /// and validates every DNS resolution against SSRF private/special IP ranges (failing closed on loopback).
 pub fn pinned_agent(timeout: Duration, user_agent: &str) -> ureq::Agent {
@@ -44,6 +53,7 @@ pub fn pinned_agent_with_loopback(
             TlsConfig::builder()
                 .provider(TLS_PROVIDER)
                 .root_certs(RootCerts::PlatformVerifier)
+                .unversioned_rustls_crypto_provider(ring_provider())
                 .build(),
         )
         .max_idle_connections_per_host(MAX_CONCURRENCY)
@@ -328,6 +338,26 @@ pub fn get_validated_https(
 
 #[cfg(test)]
 mod tests {
+    /// The provider is set by hand (`ureq/rustls-no-provider`); without it ureq panics on the first HTTPS connection.
+    #[test]
+    fn pinned_agent_starts_a_tls_handshake() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut first = [0u8; 1];
+            listener.accept().unwrap().0.read_exact(&mut first).unwrap();
+            first[0]
+        });
+        let agent = super::pinned_agent_with_loopback(
+            std::time::Duration::from_secs(10),
+            "footnote-test",
+            true,
+        );
+        assert!(agent.get(&url).call().is_err());
+        assert_eq!(server.join().unwrap(), 0x16, "a TLS handshake record");
+    }
+
     #[test]
     fn read_text_applies_the_callers_body_limit() {
         let body = || ureq::Body::builder().data(b"fixed text".to_vec());
