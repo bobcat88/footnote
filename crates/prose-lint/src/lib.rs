@@ -163,12 +163,7 @@ fn files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn read_document(path: &Path) -> Result<String, String> {
-    let fail = |e: String| format!("{}: {e}", sanitize(&path.display().to_string()));
-    let meta = std::fs::metadata(path).map_err(|e| fail(e.to_string()))?;
-    if meta.len() > MAX_DOCUMENT {
-        return Err(fail("larger than 8 MiB".to_owned()));
-    }
-    let bytes = std::fs::read(path).map_err(|e| fail(e.to_string()))?;
+    let bytes = config::read_bounded(path, MAX_DOCUMENT, "larger than 8 MiB")?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -260,4 +255,57 @@ pub fn pack_test(path: &Path) -> Result<Report, String> {
     Ok(Report::ok(format!(
         "pack {name} ok: {count} rules, every fixture passes\n"
     )))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod read_tests {
+    use super::{MAX_DOCUMENT, read_document};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "footnote-prose-lint-lib-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_document_bounds_at_max_plus_one() {
+        let dir = TempDir::new("doc-bound");
+        let max_len = usize::try_from(MAX_DOCUMENT).unwrap();
+        let exact = dir.0.join("exact.md");
+        fs::write(&exact, vec![b'a'; max_len]).unwrap();
+        assert_eq!(read_document(&exact).unwrap().len(), max_len);
+
+        let over = dir.0.join("over.md");
+        fs::write(&over, vec![b'a'; max_len + 1]).unwrap();
+        let err = read_document(&over).unwrap_err();
+        assert!(err.contains("larger than 8 MiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn read_document_rejects_directory() {
+        let dir = TempDir::new("doc-dir");
+        let sub = dir.0.join("subdir");
+        fs::create_dir(&sub).unwrap();
+        assert!(read_document(&sub).is_err());
+    }
 }
