@@ -37,6 +37,16 @@ pub(crate) const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 /// A database with more chunks than this cannot fit [`MAX_INDEX_BYTES`]; skip it without reading a row.
 const MAX_ROWS: usize = 250_000;
+const MAP_ENTRY_BYTES: usize = size_of::<(i64, u32)>() * 8 / 7 + 1;
+/// Fixed overhead of an empty [`MemoryHotIndex`] (struct size plus the 5 trailing CSR/posting offset sentinels).
+const BASE_INDEX_BYTES: usize = size_of::<MemoryHotIndex>() + 5 * size_of::<u32>();
+/// Per-row resident bytes of the dense columns plus the per-row `tag_off` and `anchor_off` CSR offsets.
+const ROW_FIXED_BYTES: usize =
+    size_of::<i64>() * 2 + size_of::<i32>() + size_of::<u32>() * 6 + size_of::<u8>() * 4;
+
+fn map_bytes(len: usize) -> usize {
+    len.saturating_mul(MAP_ENTRY_BYTES)
+}
 /// Recalls of one database in one process before its snapshot is built.
 const WARM_CALLS_BEFORE_BUILD: u32 = 3;
 const MAX_BACKOFF: u32 = 512;
@@ -113,6 +123,58 @@ impl Strings {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildPhase {
+    Columns,
+    Sources,
+    Tags,
+    Anchors,
+    Origins,
+    Construct,
+    Final,
+    Built,
+}
+
+/// Incremental lower-bound tracker for the final [`MemoryHotIndex::compute_bytes`] footprint (#1015).
+///
+/// Every charge is a guaranteed lower bound on bytes the finished snapshot would hold, so bailing out
+/// as soon as `used > limit` never rejects a database that would have fit `limit`.
+struct Budget {
+    used: usize,
+    limit: usize,
+    #[cfg(test)]
+    phase: BuildPhase,
+    #[cfg(test)]
+    rows_pushed: usize,
+    #[cfg(test)]
+    pairs_read: usize,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Self {
+        Self {
+            used: BASE_INDEX_BYTES,
+            limit,
+            #[cfg(test)]
+            phase: BuildPhase::Columns,
+            #[cfg(test)]
+            rows_pushed: 0,
+            #[cfg(test)]
+            pairs_read: 0,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> bool {
+        self.used = self.used.saturating_add(bytes);
+        self.used <= self.limit
+    }
+
+    fn exceeded(&self) -> bool {
+        self.used > self.limit
+    }
+}
+
 /// Assigns provisional ids while rows stream in; [`Interner::finish`] ranks them.
 #[derive(Default)]
 struct Interner {
@@ -121,10 +183,7 @@ struct Interner {
 }
 
 impl Interner {
-    fn intern(&mut self, s: &str) -> Result<u32> {
-        if let Some(&id) = self.ids.get(s) {
-            return Ok(id);
-        }
+    fn insert_new(&mut self, s: &str) -> Result<u32> {
         let id = u32::try_from(self.order.len())?;
         if id == NONE_ID {
             bail!("hot index: too many distinct strings");
@@ -132,6 +191,35 @@ impl Interner {
         self.ids.insert(s.to_owned(), id);
         self.order.push(s.to_owned());
         Ok(id)
+    }
+
+    #[cfg(test)]
+    fn intern(&mut self, s: &str) -> Result<u32> {
+        if let Some(&id) = self.ids.get(s) {
+            return Ok(id);
+        }
+        self.insert_new(s)
+    }
+
+    /// Intern `s` only if its minimum resident footprint fits `budget`; returns `Ok(None)` without
+    /// allocating when adding `s` would exceed `budget`.
+    fn intern_bounded(
+        &mut self,
+        s: &str,
+        extra_per_distinct: usize,
+        budget: &mut Budget,
+    ) -> Result<Option<u32>> {
+        if let Some(&id) = self.ids.get(s) {
+            return Ok(Some(id));
+        }
+        let cost = s
+            .len()
+            .saturating_add(size_of::<u32>())
+            .saturating_add(extra_per_distinct);
+        if !budget.charge(cost) {
+            return Ok(None);
+        }
+        self.insert_new(s).map(Some)
     }
 
     /// The strings in byte order and the provisional-id to rank map.
@@ -691,7 +779,6 @@ impl MemoryHotIndex {
         fn v<T>(x: &[T]) -> usize {
             std::mem::size_of_val(x)
         }
-        let map = |len: usize| len.saturating_mul(size_of::<(i64, u32)>() * 8 / 7 + 1);
         v(&self.chunk_id)
             + v(&self.source_id)
             + v(&self.observed_days)
@@ -703,8 +790,8 @@ impl MemoryHotIndex {
             + v(&self.status)
             + v(&self.flags)
             + v(&self.non_meta_tag_len)
-            + map(self.row_by_chunk.len())
-            + map(self.first_row_of_source.len())
+            + map_bytes(self.row_by_chunk.len())
+            + map_bytes(self.first_row_of_source.len())
             + v(&self.tag_off)
             + v(&self.tag_ids)
             + v(&self.anchor_off)
@@ -760,10 +847,24 @@ struct RawMemory<'a> {
 }
 
 impl Columns {
-    fn push(&mut self, row: &RawRow<'_>) -> Result<()> {
+    /// Append one row if its minimum resident footprint fits `budget`; returns `Ok(false)` on overflow.
+    fn push(&mut self, row: &RawRow<'_>, budget: &mut Budget) -> Result<bool> {
+        let mut row_bytes = ROW_FIXED_BYTES;
+        if row.chunk_id != NONE_CHUNK && self.chunk_id.last().copied() != Some(row.chunk_id) {
+            row_bytes = row_bytes.saturating_add(MAP_ENTRY_BYTES);
+        }
+        if row.memory.as_ref().and_then(|m| m.session).is_some() {
+            row_bytes = row_bytes.saturating_add(size_of::<u32>());
+        }
+        if !budget.charge(row_bytes) {
+            return Ok(false);
+        }
         let status = match self.statuses.iter().position(|s| s == row.status) {
             Some(i) => i,
             None => {
+                if !budget.charge(row.status.len()) {
+                    return Ok(false);
+                }
                 self.statuses.push(row.status.to_owned());
                 self.statuses.len() - 1
             }
@@ -790,13 +891,22 @@ impl Columns {
             if m.kind == "session" && m.scope == "global" {
                 flags |= F_SESSION_GLOBAL;
             }
-            scope_id = self.scopes.intern(m.scope)?;
-            observed = self.dates.intern(m.observed_at)?;
+            let Some(sid) = self.scopes.intern_bounded(m.scope, 0, budget)? else {
+                return Ok(false);
+            };
+            scope_id = sid;
+            let Some(obs) = self.dates.intern_bounded(m.observed_at, 0, budget)? else {
+                return Ok(false);
+            };
+            observed = obs;
             days = crate::dates::parse_days(m.observed_at)
                 .and_then(|d| i32::try_from(d).ok())
                 .unwrap_or(i32::MIN);
             if let Some(s) = m.session {
-                session_id = self.sessions.intern(s)?;
+                let Some(sess) = self.sessions.intern_bounded(s, size_of::<u32>(), budget)? else {
+                    return Ok(false);
+                };
+                session_id = sess;
             }
         }
         self.chunk_id.push(row.chunk_id);
@@ -808,7 +918,11 @@ impl Columns {
         self.kind.push(kind);
         self.status.push(u8::try_from(status)?);
         self.flags.push(flags);
-        Ok(())
+        #[cfg(test)]
+        {
+            budget.rows_pushed += 1;
+        }
+        Ok(true)
     }
 }
 
@@ -881,23 +995,71 @@ fn csr_by_row(
     Ok((counts, vals))
 }
 
-fn read_pairs(c: &Connection, sql: &str, interner: &mut Interner) -> Result<Vec<(i64, u32)>> {
+/// Resident byte cost of a side table streamed by [`read_pairs`].
+#[derive(Clone, Copy)]
+struct PairLayout {
+    /// Extra bytes per distinct interned string (posting offset entry when inverted).
+    per_distinct: usize,
+    /// Bytes per `(row, value)` expansion in the final snapshot (CSR + inverted posting list).
+    per_row_hit: usize,
+}
+
+impl PairLayout {
+    const POSTED: Self = Self {
+        per_distinct: size_of::<u32>(),
+        per_row_hit: 2 * size_of::<u32>(),
+    };
+    const COLUMN_ONLY: Self = Self {
+        per_distinct: 0,
+        per_row_hit: 0,
+    };
+}
+
+fn read_pairs(
+    c: &Connection,
+    sql: &str,
+    sources: &SourceRows,
+    interner: &mut Interner,
+    layout: PairLayout,
+    budget: &mut Budget,
+) -> Result<Option<Vec<(i64, u32)>>> {
     let mut s = c.prepare(sql)?;
     let mut rows = s.query([])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
-        out.push((
-            r.get::<_, i64>(0)?,
-            interner.intern(r.get_ref(1)?.as_str()?)?,
-        ));
+        let src = r.get::<_, i64>(0)?;
+        let val = r.get_ref(1)?.as_str()?;
+        let Some(id) = interner.intern_bounded(val, layout.per_distinct, budget)? else {
+            return Ok(None);
+        };
+        if layout.per_row_hit > 0 {
+            let hit_bytes = sources.rows(src).len().saturating_mul(layout.per_row_hit);
+            if !budget.charge(hit_bytes) {
+                return Ok(None);
+            }
+        }
+        #[cfg(test)]
+        {
+            budget.pairs_read += 1;
+        }
+        out.push((src, id));
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Read every table the index mirrors in one snapshot. `Ok(None)`: the database is too large for the budget.
 pub(crate) fn build(c: &Connection) -> Result<Option<MemoryHotIndex>> {
+    build_with_budget(c, MAX_INDEX_BYTES)
+}
+
+fn build_with_budget(c: &Connection, budget_bytes: usize) -> Result<Option<MemoryHotIndex>> {
+    let mut budget = Budget::new(budget_bytes);
+    build_with_budget_state(c, &mut budget)
+}
+
+fn build_with_budget_state(c: &Connection, budget: &mut Budget) -> Result<Option<MemoryHotIndex>> {
     // Every caller checks too; this keeps a new one from copying SQLCipher rows into a plain snapshot (#995).
-    if is_encrypted_conn(c) {
+    if is_encrypted_conn(c) || budget.exceeded() {
         return Ok(None);
     }
     let tx = c.unchecked_transaction()?;
@@ -935,12 +1097,17 @@ pub(crate) fn build(c: &Connection) -> Result<Option<MemoryHotIndex>> {
             } else {
                 None
             };
-            cols.push(&RawRow {
-                chunk_id: r.get(0)?,
-                source_id: r.get(1)?,
-                status: r.get_ref(2)?.as_str()?,
-                memory,
-            })?;
+            if !cols.push(
+                &RawRow {
+                    chunk_id: r.get(0)?,
+                    source_id: r.get(1)?,
+                    status: r.get_ref(2)?.as_str()?,
+                    memory,
+                },
+                budget,
+            )? {
+                return Ok(None);
+            }
         }
     }
     {
@@ -953,49 +1120,94 @@ pub(crate) fn build(c: &Connection) -> Result<Option<MemoryHotIndex>> {
         ))?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
-            cols.push(&RawRow {
-                chunk_id: NONE_CHUNK,
-                source_id: r.get(0)?,
-                status: r.get_ref(1)?.as_str()?,
-                memory: Some(RawMemory {
-                    kind: r.get_ref(2)?.as_str()?,
-                    scope: r.get_ref(3)?.as_str()?,
-                    observed_at: r.get_ref(4)?.as_str()?,
-                    session: r.get_ref(5)?.as_str_or_null()?,
-                }),
-            })?;
+            if !cols.push(
+                &RawRow {
+                    chunk_id: NONE_CHUNK,
+                    source_id: r.get(0)?,
+                    status: r.get_ref(1)?.as_str()?,
+                    memory: Some(RawMemory {
+                        kind: r.get_ref(2)?.as_str()?,
+                        scope: r.get_ref(3)?.as_str()?,
+                        observed_at: r.get_ref(4)?.as_str()?,
+                        session: r.get_ref(5)?.as_str_or_null()?,
+                    }),
+                },
+                budget,
+            )? {
+                return Ok(None);
+            }
         }
     }
     let n_rows = cols.chunk_id.len();
+    #[cfg(test)]
+    {
+        budget.phase = BuildPhase::Sources;
+    }
     let sources = SourceRows::new(&cols.source_id)?;
+    if !budget.charge(map_bytes(sources.range.len())) {
+        return Ok(None);
+    }
 
     let mut tag_interner = Interner::default();
     let mut anchor_interner = Interner::default();
     let mut origin_interner = Interner::default();
+    #[cfg(test)]
+    {
+        budget.phase = BuildPhase::Tags;
+    }
     let tag_pairs = if has_tags {
-        read_pairs(
+        let Some(pairs) = read_pairs(
             &tx,
             "SELECT source_id, tag FROM memory_tags ORDER BY source_id, tag",
+            &sources,
             &mut tag_interner,
+            PairLayout::POSTED,
+            budget,
         )?
+        else {
+            return Ok(None);
+        };
+        pairs
     } else {
         Vec::new()
     };
+    #[cfg(test)]
+    {
+        budget.phase = BuildPhase::Anchors;
+    }
     let anchor_pairs = if has_anchors {
-        read_pairs(
+        let Some(pairs) = read_pairs(
             &tx,
             "SELECT source_id, anchor FROM memory_anchors ORDER BY source_id, anchor",
+            &sources,
             &mut anchor_interner,
+            PairLayout::POSTED,
+            budget,
         )?
+        else {
+            return Ok(None);
+        };
+        pairs
     } else {
         Vec::new()
     };
+    #[cfg(test)]
+    {
+        budget.phase = BuildPhase::Origins;
+    }
     let origin_pairs = if has_origin {
-        read_pairs(
+        let Some(pairs) = read_pairs(
             &tx,
             "SELECT source_id, origin FROM memory_origin ORDER BY source_id",
+            &sources,
             &mut origin_interner,
+            PairLayout::COLUMN_ONLY,
+            budget,
         )?
+        else {
+            return Ok(None);
+        };
+        pairs
     } else {
         Vec::new()
     };
@@ -1008,6 +1220,11 @@ pub(crate) fn build(c: &Connection) -> Result<Option<MemoryHotIndex>> {
         }
     }
     drop(tx);
+
+    #[cfg(test)]
+    {
+        budget.phase = BuildPhase::Construct;
+    }
 
     let (tags, tag_remap) = tag_interner.finish()?;
     let (anchors, anchor_remap) = anchor_interner.finish()?;
@@ -1136,8 +1353,16 @@ pub(crate) fn build(c: &Connection) -> Result<Option<MemoryHotIndex>> {
         bytes: 0,
     };
     index.bytes = index.compute_bytes();
-    if index.bytes > MAX_INDEX_BYTES {
+    #[cfg(test)]
+    {
+        budget.phase = BuildPhase::Final;
+    }
+    if index.bytes > budget.limit || index.bytes > MAX_INDEX_BYTES {
         return Ok(None);
+    }
+    #[cfg(test)]
+    {
+        budget.phase = BuildPhase::Built;
     }
     Ok(Some(index))
 }
@@ -2086,6 +2311,186 @@ pub(crate) mod tests {
         assert!(
             changed >= 4,
             "the mutations must be visible to reads, saw {changed} changes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn side_tables_over_budget_bail_early_before_csr_and_postings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let c = seeded(dir.path())?;
+        let baseline = build(&c)?.expect("seeded DB fits MAX_INDEX_BYTES");
+        let baseline_bytes = baseline.bytes();
+        let total_rows = baseline.rows();
+
+        // Exact boundary behavior for a normal DB under MAX_INDEX_BYTES.
+        let mut exact_budget = Budget::new(baseline_bytes);
+        let exact = build_with_budget_state(&c, &mut exact_budget)?
+            .expect("exact byte budget still builds");
+        assert_eq!(exact_budget.phase, BuildPhase::Built);
+        assert!(
+            exact_budget.used <= exact.bytes(),
+            "incremental estimate {} must not exceed computed bytes {}",
+            exact_budget.used,
+            exact.bytes()
+        );
+        assert!(build_with_budget(&c, baseline_bytes.saturating_sub(1))?.is_none());
+
+        // Columns::push early bailout before finishing the chunk/memory scan.
+        let mut col_budget =
+            Budget::new(BASE_INDEX_BYTES + (ROW_FIXED_BYTES + MAP_ENTRY_BYTES) * 4);
+        assert!(build_with_budget_state(&c, &mut col_budget)?.is_none());
+        assert_eq!(col_budget.phase, BuildPhase::Columns);
+        assert!(
+            col_budget.rows_pushed > 0 && col_budget.rows_pushed < total_rows,
+            "expected partial column scan, got {}/{total_rows}",
+            col_budget.rows_pushed
+        );
+
+        let sources: Vec<i64> = c
+            .prepare("SELECT DISTINCT source_id FROM memories ORDER BY source_id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(!sources.is_empty());
+
+        // Side table 1: oversized memory_tags bails during Tags scan, before Anchors/Origins/CSR/postings.
+        {
+            let tx = c.unchecked_transaction()?;
+            let mut stmt =
+                tx.prepare("INSERT OR IGNORE INTO memory_tags(source_id, tag) VALUES (?1, ?2)")?;
+            for i in 0..200usize {
+                let src = sources[i % sources.len()];
+                stmt.execute(rusqlite::params![
+                    src,
+                    format!("bulk-tag-{i:04}-{}", "x".repeat(48))
+                ])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+        }
+        let total_tags: usize = c.query_row("SELECT count(*) FROM memory_tags", [], |r| {
+            r.get::<_, i64>(0)
+        })? as usize;
+        let full_with_tags = build(&c)?.expect("still well under MAX_INDEX_BYTES");
+        assert!(full_with_tags.bytes() > baseline_bytes + 8_000);
+
+        let tag_limit = baseline_bytes + 1_024;
+        let mut tag_budget = Budget::new(tag_limit);
+        assert!(build_with_budget_state(&c, &mut tag_budget)?.is_none());
+        assert_eq!(
+            tag_budget.phase,
+            BuildPhase::Tags,
+            "must bail while streaming memory_tags, before CSR/posting construction"
+        );
+        assert!(
+            tag_budget.pairs_read < total_tags,
+            "stopped early after reading {}/{total_tags} tag pairs",
+            tag_budget.pairs_read
+        );
+
+        // Side table 2: small tags fit, oversized memory_anchors bails during Anchors scan.
+        c.execute("DELETE FROM memory_tags WHERE tag LIKE 'bulk-tag-%'", [])?;
+        {
+            let tx = c.unchecked_transaction()?;
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO memory_anchors(source_id, anchor) VALUES (?1, ?2)",
+            )?;
+            for i in 0..200usize {
+                let src = sources[i % sources.len()];
+                stmt.execute(rusqlite::params![
+                    src,
+                    format!("src/module_{i:04}/{}.rs", "y".repeat(48))
+                ])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+        }
+        let total_tags_after: usize = c.query_row("SELECT count(*) FROM memory_tags", [], |r| {
+            r.get::<_, i64>(0)
+        })? as usize;
+        let total_anchors: usize = c.query_row("SELECT count(*) FROM memory_anchors", [], |r| {
+            r.get::<_, i64>(0)
+        })? as usize;
+
+        let mut anchor_budget = Budget::new(baseline_bytes + 1_024);
+        assert!(build_with_budget_state(&c, &mut anchor_budget)?.is_none());
+        assert_eq!(
+            anchor_budget.phase,
+            BuildPhase::Anchors,
+            "must bail while streaming memory_anchors, before CSR/posting construction"
+        );
+        assert!(
+            anchor_budget.pairs_read < total_tags_after + total_anchors,
+            "stopped early after reading {}/{} pairs",
+            anchor_budget.pairs_read,
+            total_tags_after + total_anchors
+        );
+
+        // Side table 3: small tags/anchors fit, oversized memory_origin bails during Origins scan.
+        c.execute(
+            "DELETE FROM memory_anchors WHERE anchor LIKE 'src/module_%'",
+            [],
+        )?;
+        {
+            let tx = c.unchecked_transaction()?;
+            let mut stmt =
+                tx.prepare("UPDATE memory_origin SET origin = ?2 WHERE source_id = ?1")?;
+            for (i, &src) in sources.iter().enumerate() {
+                stmt.execute(rusqlite::params![
+                    src,
+                    format!("origin-{i:04}-{}", "z".repeat(512))
+                ])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+        }
+        let mut origin_budget = Budget::new(baseline_bytes + 1_024);
+        assert!(build_with_budget_state(&c, &mut origin_budget)?.is_none());
+        assert_eq!(
+            origin_budget.phase,
+            BuildPhase::Origins,
+            "must bail while streaming memory_origin, before CSR/posting construction"
+        );
+
+        // High CSR/posting fan-out: short tags on a multi-chunk source exceed budget via per-row hits,
+        // not string length alone.
+        c.execute("UPDATE memory_origin SET origin = 'cli'", [])?;
+        let heavy_src = sources[0];
+        {
+            let tx = c.unchecked_transaction()?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO chunks(source_id, heading, page, line, text, title) VALUES (?1, '', NULL, ?2, 'body', '')",
+            )?;
+            for line in 10..110i64 {
+                stmt.execute(rusqlite::params![heavy_src, line])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+        }
+        let multi_chunk_base = build(&c)?.expect("fits before fan-out tags").bytes();
+        {
+            let tx = c.unchecked_transaction()?;
+            let mut stmt =
+                tx.prepare("INSERT OR IGNORE INTO memory_tags(source_id, tag) VALUES (?1, ?2)")?;
+            for i in 0..50usize {
+                stmt.execute(rusqlite::params![heavy_src, format!("t{i:02}")])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+        }
+        let mut fanout_full = Budget::new(MAX_INDEX_BYTES);
+        let built_fanout =
+            build_with_budget_state(&c, &mut fanout_full)?.expect("fits MAX_INDEX_BYTES");
+        assert_eq!(fanout_full.phase, BuildPhase::Built);
+        assert!(fanout_full.used <= built_fanout.bytes());
+
+        // 50 3-byte tags add < 600 string bytes, so only CSR/posting hit accounting crosses +1_024.
+        let mut fanout_budget = Budget::new(multi_chunk_base + 1_024);
+        assert!(build_with_budget_state(&c, &mut fanout_budget)?.is_none());
+        assert_eq!(
+            fanout_budget.phase,
+            BuildPhase::Tags,
+            "must bail on CSR/posting hit charge during memory_tags scan"
         );
         Ok(())
     }
