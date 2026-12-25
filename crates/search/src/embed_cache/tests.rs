@@ -110,7 +110,7 @@ fn corrupt_entries_fail_open_are_purged_and_recover_on_rewrite() {
         params![&short_blob, short_cs.as_slice()],
     )
     .unwrap();
-    // 4. Stale recipe.
+    // 4. Stale recipe (normal miss, not corruption).
     raw.execute(
         "UPDATE embed_cache SET recipe='old-recipe' WHERE content_key='wrongrecipe'",
         [],
@@ -126,9 +126,12 @@ fn corrupt_entries_fail_open_are_purged_and_recover_on_rewrite() {
     );
     assert_eq!(res.hits.len(), 1);
     assert_eq!(res.hits["good"], valid);
-    assert_eq!(res.corrupt, 4);
-    // Corrupt entries were purged, leaving only the valid entry.
-    assert_eq!(cache.stats().unwrap().entries, 1);
+    assert_eq!(res.corrupt, 3);
+    // Only genuinely corrupt entries were purged; good and wrongrecipe survive.
+    assert_eq!(cache.stats().unwrap().entries, 2);
+    let old_recipe_hit = cache.get_batch("model-a", "old-recipe", 384, &["wrongrecipe"]);
+    assert_eq!(old_recipe_hit.corrupt, 0);
+    assert_eq!(old_recipe_hit.hits["wrongrecipe"], valid);
 
     // Rewriting a fresh valid vector for a formerly corrupt key recovers cleanly.
     let fresh = unit_blob(384, 42);
@@ -416,7 +419,7 @@ fn hits_skip_recency_writes_below_threshold_but_touch_near_capacity() {
     // Corrupt rows are still purged even when occupancy is low.
     let raw = Connection::open(&path).unwrap();
     raw.execute(
-        "UPDATE embed_cache SET recipe='old' WHERE content_key='k1'",
+        "UPDATE embed_cache SET vector=x'00' WHERE content_key='k1'",
         [],
     )
     .unwrap();
@@ -645,4 +648,49 @@ fn wrong_type_rows_are_purged() {
     assert_eq!((found.hits.len(), found.corrupt), (1, 4));
     assert_eq!(cache.stats().unwrap().entries, 1);
     assert_eq!(read_meta(&cache.conn).unwrap().1, 1);
+}
+
+#[test]
+fn recipe_mismatch_is_a_miss_without_corruption_or_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(CACHE_FILENAME);
+    let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+    let vec1 = unit_blob(384, 11);
+    let vec2 = unit_blob(384, 22);
+
+    cache
+        .put_batch("model-a", "recipe-1", 384, &[("keep", &vec1)])
+        .unwrap();
+
+    // Querying under a different recipe is a normal miss and leaves the row intact.
+    let miss = cache.get_batch("model-a", "recipe-2", 384, &["keep"]);
+    assert!(miss.hits.is_empty());
+    assert_eq!(miss.corrupt, 0);
+    assert_eq!(cache.stats().unwrap().entries, 1);
+
+    // Querying again under the original recipe still hits the preserved vector.
+    let hit = cache.get_batch("model-a", "recipe-1", 384, &["keep"]);
+    assert_eq!(hit.corrupt, 0);
+    assert_eq!(hit.hits.len(), 1);
+    assert_eq!(hit.hits["keep"], vec1);
+
+    // Genuine corrupt bytes under the matching recipe still increment corrupt and get purged.
+    cache
+        .put_batch("model-a", "recipe-1", 384, &[("corrupt", &vec2)])
+        .unwrap();
+    let raw = Connection::open(&path).unwrap();
+    let mut flipped = vec2.clone();
+    flipped[10] ^= 0x01;
+    raw.execute(
+        "UPDATE embed_cache SET vector=?1 WHERE content_key='corrupt'",
+        [&flipped],
+    )
+    .unwrap();
+    drop(raw);
+
+    let after = cache.get_batch("model-a", "recipe-1", 384, &["keep", "corrupt"]);
+    assert_eq!(after.corrupt, 1);
+    assert_eq!(after.hits.len(), 1);
+    assert_eq!(after.hits["keep"], vec1);
+    assert_eq!(cache.stats().unwrap().entries, 1);
 }

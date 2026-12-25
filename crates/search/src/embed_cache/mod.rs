@@ -194,24 +194,47 @@ fn entry_size_bytes(model_sha256: &str, content_key: &str, recipe: &str, blob: &
     (model_sha256.len() + content_key.len() + recipe.len() + blob.len() + 64) as u64
 }
 
-/// The vector of one `content_key, recipe, dim, vector, checksum` row when every column has its type and the entry
-/// passes all checks for this model, recipe and dimension.
-fn valid_blob<'r>(
+/// Classification of one `content_key, recipe, dim, vector, checksum` row against the lookup key.
+enum RowStatus<'r> {
+    Hit(&'r [u8]),
+    RecipeMismatch,
+    Corrupt,
+}
+
+/// Classify one `content_key, recipe, dim, vector, checksum` row for this model, recipe and
+/// dimension. A different recipe string with valid column types is a normal miss, not corruption.
+fn classify_row<'r>(
     row: &'r rusqlite::Row<'_>,
     model_sha256: &str,
     recipe: &str,
     expected_dim: usize,
-) -> Option<&'r [u8]> {
-    let key = row.get_ref(0).ok()?.as_str().ok()?;
-    let row_recipe = row.get_ref(1).ok()?.as_str().ok()?;
-    let row_dim = row.get::<_, i64>(2).ok()?;
-    let blob = row.get_ref(3).ok()?.as_blob().ok()?;
-    let stored_checksum = row.get_ref(4).ok()?.as_blob().ok()?;
-    let valid = row_recipe == recipe
-        && row_dim == expected_dim as i64
+) -> RowStatus<'r> {
+    let Some(key) = row.get_ref(0).ok().and_then(|v| v.as_str().ok()) else {
+        return RowStatus::Corrupt;
+    };
+    let Some(row_recipe) = row.get_ref(1).ok().and_then(|v| v.as_str().ok()) else {
+        return RowStatus::Corrupt;
+    };
+    let Ok(row_dim) = row.get::<_, i64>(2) else {
+        return RowStatus::Corrupt;
+    };
+    let Some(blob) = row.get_ref(3).ok().and_then(|v| v.as_blob().ok()) else {
+        return RowStatus::Corrupt;
+    };
+    let Some(stored_checksum) = row.get_ref(4).ok().and_then(|v| v.as_blob().ok()) else {
+        return RowStatus::Corrupt;
+    };
+    if row_recipe != recipe {
+        return RowStatus::RecipeMismatch;
+    }
+    let valid = row_dim == expected_dim as i64
         && stored_checksum == entry_checksum(model_sha256, key, blob).as_slice()
         && validate_vector_blob(blob, expected_dim).is_ok();
-    valid.then_some(blob)
+    if valid {
+        RowStatus::Hit(blob)
+    } else {
+        RowStatus::Corrupt
+    }
 }
 
 fn is_corruption_error(err: &anyhow::Error) -> bool {
@@ -439,8 +462,9 @@ impl EmbedCache {
 
     /// Look up quantized int8 vectors for `content_keys` under exact `(model_sha256, recipe, expected_dim)`.
     ///
-    /// Fails open cleanly: corrupt or mismatched entries are ignored (counted in `corrupt` and purged
-    /// best-effort), and valid hits refresh their deterministic LRU sequence number.
+    /// Fails open cleanly: corrupt entries are ignored (counted in `corrupt` and purged
+    /// best-effort), recipe mismatches are treated as normal misses without purging, and valid
+    /// hits refresh their deterministic LRU sequence number.
     pub fn get_batch(
         &self,
         model_sha256: &str,
@@ -497,16 +521,20 @@ impl EmbedCache {
             let mut rows = stmt.query(params![model_sha256, keys_json])?;
             while let Some(row) = rows.next()? {
                 let key = row.get_ref(0).ok().and_then(|value| value.as_str().ok());
-                if let Some(blob) = valid_blob(row, model_sha256, recipe, expected_dim)
-                    && let Some(key) = key
-                {
-                    if let Some(&idx) = order.get(key) {
-                        touched.push(idx);
+                match classify_row(row, model_sha256, recipe, expected_dim) {
+                    RowStatus::Hit(blob) => {
+                        if let Some(key) = key {
+                            if let Some(&idx) = order.get(key) {
+                                touched.push(idx);
+                            }
+                            out.hits.insert(key.to_owned(), blob.to_vec());
+                        }
                     }
-                    out.hits.insert(key.to_owned(), blob.to_vec());
-                } else {
-                    out.corrupt += 1;
-                    corrupt_keys.extend(key.map(str::to_owned));
+                    RowStatus::RecipeMismatch => {}
+                    RowStatus::Corrupt => {
+                        out.corrupt += 1;
+                        corrupt_keys.extend(key.map(str::to_owned));
+                    }
                 }
             }
         }
@@ -529,9 +557,11 @@ impl EmbedCache {
                         // Another connection may have rewritten the row since the unlocked read (#890).
                         let still_bad = recheck
                             .query_row(params![model_sha256, bad], |r| {
-                                Ok(valid_blob(r, model_sha256, recipe, expected_dim)
-                                    .is_none()
-                                    .then(|| r.get::<_, i64>(5).unwrap_or(0)))
+                                Ok(matches!(
+                                    classify_row(r, model_sha256, recipe, expected_dim),
+                                    RowStatus::Corrupt
+                                )
+                                .then(|| r.get::<_, i64>(5).unwrap_or(0)))
                             })
                             .optional()?
                             .flatten();
