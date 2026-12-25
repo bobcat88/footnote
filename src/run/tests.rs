@@ -1685,6 +1685,125 @@ fn spawn_and_capture_with_spools_above_cap_and_preserves_exit_code() {
     assert!(stored.len() > 512);
 }
 
+/// A command that writes to stdout and stderr, starts a grandchild that outlives it by about 8 s and exits with code 7.
+/// The grandchild is a copy of `ping.exe` under a name no other process has, so `kill` finds exactly that one.
+#[cfg(windows)]
+struct LeakyCommand {
+    dir: tempfile::TempDir,
+    grandchild: String,
+}
+
+#[cfg(windows)]
+impl LeakyCommand {
+    /// `redirect` closes one of the grandchild's streams (`>nul`), so that it keeps only the other one open.
+    fn new(name: &str, redirect: &str, lines: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let grandchild = format!("fn-leak-{}-{name}.exe", std::process::id());
+        let ping = footnote_core::windows_system_executable("ping.exe").unwrap();
+        fs::copy(ping, dir.path().join(&grandchild)).unwrap();
+        let script = [
+            format!("@for /L %%i in (1,1,{lines}) do @echo out line %%i"),
+            "@echo err line 1>&2".to_string(),
+            format!("@start \"\" /b \"%~dp0{grandchild}\" -n 9 127.0.0.1 {redirect}"),
+            "@exit /b 7".to_string(),
+        ]
+        .join("\r\n");
+        fs::write(dir.path().join("leak.cmd"), script).unwrap();
+        Self { dir, grandchild }
+    }
+
+    fn cmd(&self) -> Vec<String> {
+        let script = self.dir.path().join("leak.cmd");
+        vec![script.to_string_lossy().into_owned()]
+    }
+
+    /// Ends the grandchild and waits until its program file can be deleted. False if it was no longer running.
+    fn kill(self) -> bool {
+        let taskkill = footnote_core::windows_system_executable("taskkill.exe").unwrap();
+        let killed = Command::new(taskkill)
+            .args(["/F", "/IM", &self.grandchild])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        let program = self.dir.path().join(&self.grandchild);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while let Err(err) = fs::remove_file(&program) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild still runs: {err}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        killed
+    }
+}
+
+/// #1002: a grandchild that inherited stdout or stderr kept the pipe open, and the run waited for it to exit.
+#[cfg(windows)]
+#[test]
+fn leaked_pipe_handle_does_not_outlive_the_command() {
+    for (name, redirect) in [("both", ""), ("err", ">nul"), ("out", "2>nul")] {
+        let leaky = LeakyCommand::new(name, redirect, 1);
+        let started = std::time::Instant::now();
+        let result = spawn_and_capture(&leaky.cmd(), false, false);
+        let elapsed = started.elapsed();
+        let killed = leaky.kill();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "{name}: took {elapsed:?}, grandchild still alive: {killed}"
+        );
+        assert!(killed, "{name}: the grandchild was gone already");
+
+        let (out, code, blocked) = result.unwrap();
+        let out = out.unwrap();
+        assert_eq!(code, 7, "{name}: {out}");
+        assert!(!blocked);
+        assert!(out.contains("out line 1"), "{name}: {out}");
+        assert!(out.contains("err line"), "{name}: {out}");
+    }
+}
+
+/// #1002: output the command wrote before it exited is kept even when the reader gets to it after the grace window.
+#[cfg(windows)]
+#[test]
+fn leaked_pipe_handle_does_not_cut_output_from_a_slow_reader() {
+    struct SlowStart(Vec<u8>);
+    impl Write for SlowStart {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let leaky = LeakyCommand::new("slow", "", 1000);
+    let cfg = CaptureConfig {
+        raw: true,
+        no_store: true,
+        no_footer: true,
+        raw_stderr: false,
+        stop_on_wac: false,
+        family: CommandFamily::Generic,
+        max_store_bytes: 0,
+        outputs_dir: None,
+    };
+    let mut sink = SlowStart(Vec::new());
+    let result = spawn_and_capture_with(&leaky.cmd(), &cfg, &mut sink);
+    assert!(leaky.kill(), "the grandchild was gone already");
+
+    assert_eq!(result.unwrap().1, 7);
+    let out = String::from_utf8_lossy(&sink.0);
+    let kept = out.matches("out line ").count();
+    assert_eq!(kept, 1000, "lost output: {out}");
+    assert!(out.contains("err line"), "{out}");
+}
+
 #[test]
 fn classifies_cbuild_ctest_and_cargo_bench() {
     let v = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();

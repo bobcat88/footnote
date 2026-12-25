@@ -1009,6 +1009,11 @@ pub(super) fn spawn_and_capture(
     spawn_and_capture_with(cmd, &cfg, &mut std::io::stdout().lock())
 }
 
+/// How long after the command exits its output is still read. Its own output is in the pipe by then; only a background
+/// process that inherited stdout or stderr can keep the pipe open longer (#1002).
+#[cfg(windows)]
+const POST_EXIT_DRAIN: std::time::Duration = std::time::Duration::from_millis(150);
+
 pub(super) fn spawn_and_capture_with(
     cmd: &[String],
     cfg: &CaptureConfig<'_>,
@@ -1031,6 +1036,8 @@ pub(super) fn spawn_and_capture_with(
 
     let out = child.stdout.take().context("child stdout")?;
     let err = child.stderr.take();
+    #[cfg(windows)]
+    let (out, err) = footnote_core::pipe_drain::bound_to_exit(&child, out, err, POST_EXIT_DRAIN);
     // Drain both pipes concurrently. Once the combined budget is exceeded, spool
     // to disk and emit a bounded summary instead of holding >8 MiB in RAM.
     let (sender, receiver) = std::sync::mpsc::sync_channel(4);
