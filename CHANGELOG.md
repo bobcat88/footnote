@@ -5,6 +5,22 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.36.1 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.36.1.html) (Wave 32, MR !715; 5 issues closed).
+
+### Performance
+
+- **Bounded `CANDIDATE_CACHE` ID budget:** Tracks total retained IDs across `CANDIDATE_CACHE` and evicts LRU entries past `2,000,000` IDs alongside the 64-pool cap (a single oversized pool stays alone until the next insert), preserving `#971` `Arc<IdSet>` and encrypted database bypass (#868, !715).
+- **Capped Tantivy widening on dead-heavy indexes:** Stops geometric widening at `MAX_WINDOW = 6,400` in shared `ranked_hits` (covering both `search` and `lexical_recall`) and fills remaining slots from live public FTS5 rows without duplicates (#818, !715).
+- **Faster code search, refactor graphs, diff batching, and ignore caching:** Cuts `code_search` link/type/size checks to 1 validated check per read file with thread-local buffer reuse; targets `load_graph` definitions/refs by `RefactorKind`; shares `PlanFileCache` across rename/transfer and skips redundant unindexed parses; batches `impact_from_diff` SQLite lookups in chunks of 500; collapses duplicate `unresolved` `UNION` queries; replaces `io_map` `LIKE` scans with indexed range queries; adds partial covering index `symbols_module_file`; pre-checks markers before comment stripping/SQL tokenizing; and caches ancestor `.footnoteignore` rule chains per directory (#958, !715).
+- **Leaner hook, `Stop`, MCP, and `pack` hot paths:** Shares 1 read-only `memory.db` open across `SessionStart` (`push_startup_pack` and `embed_in_background`), skips starting the embed worker when no model is loadable, skips discarded `load_process_delivery` on reset, caches the canonical `db` key with 1-call parent/grandparent process lookup on Windows and Linux, rate-limits stale process pruning to `SessionStart`/daily, defers `SharedDeliverySync` on pure same-turn/micro-prompts, fuses 3 of 4 `Stop` transcript passes (taint, skills, `readable`), pushes SQL eligibility filtering into `pack`, and pools `pack` `code.db` via `global_pool()` (#981, !715).
+
+### Fixed
+
+- **Piped MCP proxy preserves slow replies after EOF:** Replaces the silent 3 s post-EOF drain in `relay_io` with a 60 s per-reply `DRAIN_LIMIT` starting at EOF (including when a daemon stops reading), returning an error with the dropped reply count and exiting non-zero on timeout or daemon close (#993, !715).
+- **Release scripts track `footnote-prose-lint`:** Registered `footnote-prose-lint` in `scripts/next-version.py` and `scripts/gate_scope.py` so version bumps update `Cargo.lock` automatically and trigger fast `release-prep` (Refs #996, !715).
+
 ## 0.36.0 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.36.0.html) (Wave 31, MR !712; 5 issues closed).
