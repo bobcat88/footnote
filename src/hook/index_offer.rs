@@ -207,18 +207,58 @@ fn normalize_origin(raw: Option<String>) -> String {
         .unwrap_or_else(|| "compiler".to_string())
 }
 
-fn probe_single_code_db(db_path: &Path) -> CodeGraphStatus {
-    use rusqlite::OptionalExtension;
-
+/// The status of a `db_path` that must not be opened; `None` for a regular file worth opening.
+pub(crate) fn code_db_file_status(db_path: &Path) -> Option<CodeGraphStatus> {
     let meta = match std::fs::symlink_metadata(db_path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CodeGraphStatus::Absent,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(CodeGraphStatus::Absent),
         Err(e) => {
-            return CodeGraphStatus::Inaccessible(format!("inaccessible ({})", e.kind()));
+            return Some(CodeGraphStatus::Inaccessible(format!(
+                "inaccessible ({})",
+                e.kind()
+            )));
         }
     };
     if footnote_core::no_links(db_path).is_err() || !meta.is_file() {
-        return CodeGraphStatus::Inaccessible("inaccessible (symlink or non-file)".to_string());
+        return Some(CodeGraphStatus::Inaccessible(
+            "inaccessible (symlink or non-file)".to_string(),
+        ));
+    }
+    None
+}
+
+/// The diagnostic for a graph whose reader failed to open.
+pub(crate) fn classify_open_error(err: &anyhow::Error) -> &'static str {
+    err.downcast_ref::<rusqlite::Error>()
+        .map_or("corrupt or unreadable", classify_sqlite_error)
+}
+
+/// Presence only, on an open graph: no summary is computed, so `files` is never scanned. The counts in
+/// [`CodeGraphStatus::Present`] are zero; use [`probe_code_graph_status`] when they are needed.
+pub(crate) fn probe_code_db_presence_in(c: &rusqlite::Connection) -> CodeGraphStatus {
+    use rusqlite::OptionalExtension;
+
+    let row = |sql: &str| c.query_row(sql, [], |_| Ok(())).optional();
+    match row("SELECT 1 FROM files LIMIT 1") {
+        Ok(None) => CodeGraphStatus::Empty,
+        Ok(Some(())) => match row("SELECT 1 FROM symbols LIMIT 1") {
+            Ok(_) => CodeGraphStatus::Present(CodeGraphSummary {
+                origin: String::new(),
+                files: 0,
+                blocks: 0,
+                symbols: 0,
+            }),
+            Err(e) => CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
+        },
+        Err(e) => CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
+    }
+}
+
+fn probe_single_code_db(db_path: &Path) -> CodeGraphStatus {
+    use rusqlite::OptionalExtension;
+
+    if let Some(status) = code_db_file_status(db_path) {
+        return status;
     }
     let conn = match rusqlite::Connection::open_with_flags(
         db_path,
@@ -361,6 +401,16 @@ pub(crate) fn probe_code_graph_status(
     main_root: &Path,
     cwd: &Path,
 ) -> CodeGraphStatus {
+    probe_code_graph_status_with(state, main_root, cwd, probe_single_code_db)
+}
+
+/// [`probe_code_graph_status`] with the caller's way of probing one graph file.
+pub(crate) fn probe_code_graph_status_with(
+    state: &Path,
+    main_root: &Path,
+    cwd: &Path,
+    probe: impl Fn(&Path) -> CodeGraphStatus,
+) -> CodeGraphStatus {
     if !product_enabled(state, "code") {
         return CodeGraphStatus::Disabled;
     }
@@ -376,7 +426,7 @@ pub(crate) fn probe_code_graph_status(
         let Ok(db_path) = crate::app::code_db_in(state, root) else {
             continue;
         };
-        match probe_single_code_db(&db_path) {
+        match probe(&db_path) {
             CodeGraphStatus::Absent => continue,
             CodeGraphStatus::Empty => {
                 saw_empty = true;

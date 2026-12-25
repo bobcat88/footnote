@@ -3043,3 +3043,82 @@ fn entity_encoded_unicode_tags_are_extracted_and_sanitized() {
         "Unicode tags leaked into sanitized markdown: {md:?}"
     );
 }
+
+/// A site that holds each page request open for a moment and records how many overlapped.
+fn slow_site(robots: &'static str) -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (live, max) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&peak));
+    thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let (live, max) = (Arc::clone(&live), Arc::clone(&max));
+            thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, kind, body) = if path == "/robots.txt" {
+                    ("200 OK", "text/plain", robots.to_string())
+                } else {
+                    max.fetch_max(live.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(60));
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    let prose = format!("Page {path} of the documentation. ").repeat(4);
+                    let body = format!("<main><p>{prose}</p></main>");
+                    ("200 OK", "text/html", body)
+                };
+                // `/docs/0` lands on `/docs/1`, which is queued right behind it.
+                let reply = if path == "/docs/0" {
+                    "HTTP/1.1 302 Found\r\nLocation: /docs/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = c.write_all(reply.as_bytes());
+            });
+        }
+    });
+    let scope = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
+    (scope, peak)
+}
+
+#[test]
+fn fetch_new_runs_side_by_side_only_without_a_crawl_delay() {
+    use std::sync::atomic::Ordering;
+    for (robots, sequential) in [
+        ("User-agent: *\nDisallow: /docs/5\n", false),
+        (
+            "User-agent: *\nCrawl-delay: 0.01\nDisallow: /docs/5\n",
+            true,
+        ),
+    ] {
+        let (scope, peak) = slow_site(robots);
+        let queue: VecDeque<Url> = (0..9)
+            .map(|i| scope.join(&i.to_string()).unwrap())
+            .collect();
+        let known: HashSet<String> =
+            [client::key_of(scope.join("2").unwrap().as_str()).unwrap()].into();
+        let (found, _) = Client::default().fetch_new(&scope, &known, queue, 8, false, true);
+        let paths: Vec<&str> = found.iter().map(|f| f.url.path()).collect();
+        // Queue order; the redirect target is kept once; the known and the disallowed page are left alone.
+        let expected = [
+            "/docs/1", "/docs/3", "/docs/4", "/docs/6", "/docs/7", "/docs/8",
+        ];
+        assert_eq!(paths, expected, "{robots}");
+        let peak = peak.load(Ordering::SeqCst);
+        if sequential {
+            assert_eq!(peak, 1);
+        } else {
+            assert!((2..=4).contains(&peak), "{peak}");
+        }
+    }
+}

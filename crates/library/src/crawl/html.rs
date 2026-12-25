@@ -3,7 +3,10 @@ use super::{Cow, OnceLock, Url};
 use html5ever::tendril::TendrilSink;
 use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use markup5ever::{Attribute, QualName};
-use std::cell::{Ref, RefCell};
+use std::{
+    cell::{Ref, RefCell},
+    collections::HashSet,
+};
 
 #[cfg(test)]
 pub(super) const TEMPLATE_CLOSE: &[u8] = b"</template>";
@@ -656,69 +659,6 @@ fn collect_node_text(nodes: &[HtmlNode], id: usize, buf: &mut String) {
     }
 }
 
-fn walk_hidden_and_main(
-    nodes: &[HtmlNode],
-    id: usize,
-    in_hidden: bool,
-    hidden: &mut Vec<String>,
-    first_main: &mut Option<usize>,
-    text_buf: &mut String,
-) {
-    let mut stack = vec![(id, in_hidden)];
-    while let Some((cur, cur_hidden)) = stack.pop() {
-        match &nodes[cur].data {
-            HtmlNodeData::Document => {
-                for_each_child_rev(nodes, cur, |child| stack.push((child, cur_hidden)));
-            }
-            HtmlNodeData::Comment(text) => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    hidden.push(trimmed.to_string());
-                }
-            }
-            HtmlNodeData::Element {
-                name,
-                attrs,
-                template_contents,
-            } => {
-                let hidden_here = is_hidden_element(name, attrs);
-                if hidden_here {
-                    if !cur_hidden {
-                        text_buf.clear();
-                        collect_node_text(nodes, cur, text_buf);
-                        let trimmed = text_buf.trim();
-                        if !trimmed.is_empty() {
-                            hidden.push(trimmed.to_string());
-                        }
-                    }
-                } else if !cur_hidden && first_main.is_none() && is_main_landmark(name, attrs) {
-                    *first_main = Some(cur);
-                }
-                let child_hidden = cur_hidden || hidden_here;
-                for_each_child_rev(nodes, cur, |child| stack.push((child, child_hidden)));
-                if let Some(tc) = template_contents {
-                    if !cur_hidden && !hidden_here {
-                        text_buf.clear();
-                        collect_node_text(nodes, *tc, text_buf);
-                        let trimmed = text_buf.trim();
-                        if !trimmed.is_empty() {
-                            hidden.push(trimmed.to_string());
-                        }
-                    }
-                    stack.push((*tc, true));
-                }
-            }
-            HtmlNodeData::Text(text) => {
-                let tags = extract_unicode_tags(text);
-                if !tags.is_empty() {
-                    hidden.extend(tags);
-                }
-            }
-            HtmlNodeData::Other => {}
-        }
-    }
-}
-
 fn is_void_html_element(name: &str) -> bool {
     matches!(
         name,
@@ -738,25 +678,34 @@ fn is_void_html_element(name: &str) -> bool {
     )
 }
 
-fn push_escaped_text(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
+/// Appends `s`, replacing the bytes `escape` names (ASCII only) and copying the runs between them whole.
+fn push_escaped(out: &mut String, s: &str, escape: impl Fn(u8) -> Option<&'static str>) {
+    let mut copied = 0;
+    for (i, byte) in s.bytes().enumerate() {
+        if let Some(entity) = escape(byte) {
+            out.push_str(&s[copied..i]);
+            out.push_str(entity);
+            copied = i + 1;
         }
     }
+    out.push_str(&s[copied..]);
+}
+
+fn push_escaped_text(out: &mut String, s: &str) {
+    push_escaped(out, s, |b| match b {
+        b'&' => Some("&amp;"),
+        b'<' => Some("&lt;"),
+        b'>' => Some("&gt;"),
+        _ => None,
+    });
 }
 
 fn push_escaped_attr(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-    }
+    push_escaped(out, s, |b| match b {
+        b'&' => Some("&amp;"),
+        b'"' => Some("&quot;"),
+        _ => None,
+    });
 }
 
 enum SerializeOp<'a> {
@@ -776,11 +725,7 @@ fn serialize_clean_html(nodes: &[HtmlNode], id: usize, out: &mut String) {
     let mut stack = vec![SerializeOp::Enter(id)];
     while let Some(op) = stack.pop() {
         match op {
-            SerializeOp::Close(tag) => {
-                out.push_str("</");
-                out.push_str(tag);
-                out.push('>');
-            }
+            SerializeOp::Close(tag) => push_close_tag(out, tag),
             SerializeOp::Enter(cur) => match &nodes[cur].data {
                 HtmlNodeData::Document => {
                     for_each_child_rev(nodes, cur, |child| stack.push(SerializeOp::Enter(child)));
@@ -790,16 +735,7 @@ fn serialize_clean_html(nodes: &[HtmlNode], id: usize, out: &mut String) {
                         continue;
                     }
                     let tag: &str = &name.local;
-                    out.push('<');
-                    out.push_str(tag);
-                    for attr in attrs {
-                        out.push(' ');
-                        out.push_str(&attr.name.local);
-                        out.push_str("=\"");
-                        push_escaped_attr(out, &attr.value);
-                        out.push('"');
-                    }
-                    out.push('>');
+                    push_open_tag(out, tag, attrs);
                     if !is_void_html_element(tag) {
                         stack.push(SerializeOp::Close(tag));
                         for_each_child_rev(nodes, cur, |child| {
@@ -823,61 +759,176 @@ pub(super) fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
     (source, hidden)
 }
 
-/// `<a href>` values of the elements a reader sees: not in comments, templates, scripts or hidden markup. Collected from
-/// the parsed DOM, so entities in the attribute are already decoded.
-fn visible_hrefs(nodes: &[HtmlNode]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut stack = vec![0usize];
-    while let Some(cur) = stack.pop() {
-        match &nodes[cur].data {
-            HtmlNodeData::Document => {}
-            HtmlNodeData::Element { name, attrs, .. } => {
-                if should_skip_serialized_element(name, attrs) {
-                    continue;
-                }
-                if &*name.local == "a"
-                    && let Some(href) = attrs.iter().find(|a| &*a.name.local == "href")
-                {
-                    out.push(href.value.to_string());
-                }
-            }
-            _ => continue,
-        }
-        for_each_child_rev(nodes, cur, |child| stack.push(child));
-    }
-    out
+enum WalkOp<'a> {
+    Enter {
+        id: usize,
+        /// Inside markup a reader does not see.
+        hidden: bool,
+        /// Inside a subtree the clean HTML drops.
+        dropped: bool,
+    },
+    Close(&'a str),
+    MainEnd,
 }
 
-/// Like [`strip_hidden_html`], plus the visible `<a href>` values of the whole document (navigation included).
+fn push_hidden_text(nodes: &[HtmlNode], id: usize, buf: &mut String, hidden: &mut Vec<String>) {
+    buf.clear();
+    collect_node_text(nodes, id, buf);
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        hidden.push(trimmed.to_string());
+    }
+}
+
+fn push_open_tag(out: &mut String, tag: &str, attrs: &[Attribute]) {
+    out.push('<');
+    out.push_str(tag);
+    for attr in attrs {
+        out.push(' ');
+        out.push_str(&attr.name.local);
+        out.push_str("=\"");
+        push_escaped_attr(out, &attr.value);
+        out.push('"');
+    }
+    out.push('>');
+}
+
+fn push_close_tag(out: &mut String, tag: &str) {
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+}
+
+/// Like [`strip_hidden_html`], plus the `<a href>` values a reader sees in the whole document (navigation included):
+/// not in comments, templates, scripts or hidden markup, with entities already decoded.
+///
+/// One DOM walk collects the hidden text and the links and writes the clean HTML; on reaching the main landmark it
+/// restarts the output there and stops writing when the landmark ends.
 pub(super) fn strip_hidden_html_links(html: &str) -> (String, Vec<String>, Vec<String>) {
     let nodes = html5ever::parse_document(HtmlSink::default(), Default::default()).one(html);
-    let mut hidden = Vec::new();
-    let mut first_main = None;
+    let (mut hidden, mut hrefs) = (Vec::new(), Vec::new());
     let mut text_buf = String::new();
-    walk_hidden_and_main(
-        &nodes,
-        0,
-        false,
-        &mut hidden,
-        &mut first_main,
-        &mut text_buf,
-    );
-    let source = if let Some(main_id) = first_main {
-        let mut main_html = String::with_capacity(html.len() / 2);
-        serialize_clean_html(&nodes, main_id, &mut main_html);
-        if main_html.len() > 100 {
-            main_html
-        } else {
-            let mut doc_html = String::with_capacity(html.len());
-            serialize_clean_html(&nodes, 0, &mut doc_html);
-            doc_html
+    let mut out = String::with_capacity(html.len());
+    let mut emit = true;
+    // The first visible main landmark, and whether `out` holds just that landmark.
+    let mut first_main = None;
+    let mut main_in_out = false;
+    let mut stack = vec![WalkOp::Enter {
+        id: 0,
+        hidden: false,
+        dropped: false,
+    }];
+    while let Some(op) = stack.pop() {
+        let (cur, cur_hidden, dropped) = match op {
+            WalkOp::Enter {
+                id,
+                hidden,
+                dropped,
+            } => (id, hidden, dropped),
+            WalkOp::Close(tag) => {
+                if emit {
+                    push_close_tag(&mut out, tag);
+                }
+                continue;
+            }
+            WalkOp::MainEnd => {
+                emit = false;
+                continue;
+            }
+        };
+        match &nodes[cur].data {
+            HtmlNodeData::Document => {
+                for_each_child_rev(&nodes, cur, |id| {
+                    stack.push(WalkOp::Enter {
+                        id,
+                        hidden: cur_hidden,
+                        dropped,
+                    });
+                });
+            }
+            HtmlNodeData::Comment(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    hidden.push(trimmed.to_string());
+                }
+            }
+            HtmlNodeData::Element {
+                name,
+                attrs,
+                template_contents,
+            } => {
+                let hidden_here = is_hidden_element(name, attrs);
+                let dropped_here = dropped || should_skip_serialized_element(name, attrs);
+                let tag: &str = &name.local;
+                if hidden_here {
+                    if !cur_hidden {
+                        push_hidden_text(&nodes, cur, &mut text_buf, &mut hidden);
+                    }
+                } else if !cur_hidden && first_main.is_none() && is_main_landmark(name, attrs) {
+                    first_main = Some(cur);
+                    if !dropped_here {
+                        out.clear();
+                        main_in_out = true;
+                        stack.push(WalkOp::MainEnd);
+                    }
+                }
+                if !dropped_here {
+                    if tag == "a"
+                        && let Some(href) = attrs.iter().find(|a| &*a.name.local == "href")
+                    {
+                        hrefs.push(href.value.to_string());
+                    }
+                    if emit {
+                        push_open_tag(&mut out, tag, attrs);
+                    }
+                }
+                let void = is_void_html_element(tag);
+                if !dropped_here && !void {
+                    stack.push(WalkOp::Close(tag));
+                }
+                let child_hidden = cur_hidden || hidden_here;
+                for_each_child_rev(&nodes, cur, |id| {
+                    stack.push(WalkOp::Enter {
+                        id,
+                        hidden: child_hidden,
+                        dropped: dropped_here || void,
+                    });
+                });
+                if let Some(tc) = *template_contents {
+                    if !cur_hidden && !hidden_here {
+                        push_hidden_text(&nodes, tc, &mut text_buf, &mut hidden);
+                    }
+                    stack.push(WalkOp::Enter {
+                        id: tc,
+                        hidden: true,
+                        dropped: true,
+                    });
+                }
+            }
+            HtmlNodeData::Text(text) => {
+                hidden.extend(extract_unicode_tags(text));
+                if emit && !dropped {
+                    push_escaped_text(&mut out, text);
+                }
+            }
+            HtmlNodeData::Other => {}
         }
-    } else {
-        let mut doc_html = String::with_capacity(html.len());
-        serialize_clean_html(&nodes, 0, &mut doc_html);
-        doc_html
+    }
+    // A main landmark of 100 bytes or less is not the page: fall back to the whole document.
+    let source = match first_main {
+        Some(_) if main_in_out && out.len() <= 100 => {
+            let mut doc = String::with_capacity(html.len());
+            serialize_clean_html(&nodes, 0, &mut doc);
+            doc
+        }
+        // The landmark sits inside dropped markup, so the walk never wrote it on its own.
+        Some(main_id) if !main_in_out => {
+            let mut main = String::new();
+            serialize_clean_html(&nodes, main_id, &mut main);
+            if main.len() > 100 { main } else { out }
+        }
+        _ => out,
     };
-    let hrefs = visible_hrefs(&nodes);
     (source, hidden, hrefs)
 }
 
@@ -1122,15 +1173,8 @@ pub(super) fn markdown_hidden_links(html: &str, _url: &Url) -> (String, Vec<Stri
         code_block_style: html_to_markdown_rs::options::CodeBlockStyle::Backticks,
         compact_tables: true,
         extract_metadata: false,
-        strip_tags: vec![
-            "script".into(),
-            "style".into(),
-            "nav".into(),
-            "footer".into(),
-            "noscript".into(),
-            "svg".into(),
-            "template".into(),
-        ],
+        // Scripts, styles, `noscript`, SVG and templates never reach the converter: the clean HTML drops them.
+        strip_tags: vec!["nav".into(), "footer".into()],
         preprocessing: html_to_markdown_rs::options::PreprocessingOptions {
             enabled: true,
             preset: html_to_markdown_rs::options::PreprocessingPreset::Aggressive,
@@ -1172,9 +1216,11 @@ pub(super) fn extract_page_text(
 ) -> (String, Vec<Url>, Option<&'static str>) {
     let (text, hidden, found) = if kind.contains("html") {
         let (text, hidden, hrefs) = markdown_hidden_links(body, last);
+        // Navigation repeats links: join and normalize each distinct one once.
+        let mut distinct = HashSet::new();
         let found = hrefs
             .iter()
-            .filter(|h| !h.starts_with('#'))
+            .filter(|h| !h.starts_with('#') && distinct.insert(h.as_str()))
             .filter_map(|h| last.join(h).ok())
             .map(normalize)
             .collect();
@@ -1235,6 +1281,38 @@ mod tests {
         for tag in ["<script", "<style", "<noscript", "<svg"] {
             assert!(!source.contains(tag), "{tag} leaked into source: {source}");
         }
+    }
+
+    #[test]
+    fn one_walk_picks_the_main_landmark_and_every_visible_link() {
+        let long = "Documentation prose. ".repeat(8);
+        let nav = r##"<nav><a href="/nav">n</a><script><a href="/s"></a></script></nav>"##;
+        let foot = r##"<footer><a href="/foot">f</a><a hidden href="/h">h</a></footer>"##;
+        let main = format!(r##"<main><p>{long}&amp;</p><a href="/in?a=1&amp;b=2">i</a></main>"##);
+        let (source, hidden, hrefs) =
+            strip_hidden_html_links(&format!("<body>{nav}{main}<!--c-->{foot}</body>"));
+        assert_eq!(
+            source,
+            format!(r##"<main><p>{long}&amp;</p><a href="/in?a=1&amp;b=2">i</a></main>"##)
+        );
+        assert_eq!(hrefs, ["/nav", "/in?a=1&b=2", "/foot"]);
+        assert_eq!(hidden, ["c", "h"]);
+
+        // Too short to be the page: the whole document, including what follows the landmark.
+        let (source, _, hrefs) =
+            strip_hidden_html_links(&format!("<body>{nav}<main>tiny</main>{foot}</body>"));
+        assert!(
+            source.starts_with("<html>") && source.ends_with("</html>"),
+            "{source}"
+        );
+        assert!(source.contains("<main>tiny</main><footer>"), "{source}");
+        assert_eq!(hrefs, ["/nav", "/foot"]);
+
+        // A landmark inside markup the clean HTML drops is still serialized on its own.
+        let svg = format!(r##"<svg><g role="main"><text>{long}</text></g></svg>"##);
+        let (source, _, _) = strip_hidden_html_links(&format!("<body><p>around</p>{svg}</body>"));
+        assert!(source.starts_with(r##"<g role="main">"##), "{source}");
+        assert!(!source.contains("around"), "{source}");
     }
 
     #[test]

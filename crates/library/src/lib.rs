@@ -215,7 +215,7 @@ struct WorkResult {
     kind: WorkKind,
 }
 
-/// Files larger than `hash_copy`'s internal 1 MiB buffer stream-hash before any full read.
+/// Files larger than the 1 MiB stream-hash buffer may be hashed without reading them whole.
 const STREAM_HASH_THRESHOLD: u64 = 1 << 20;
 
 struct CountingSink(u64);
@@ -228,6 +228,11 @@ impl std::io::Write for CountingSink {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+thread_local! {
+    /// Reused by [`hash_file_bounded`] so each worker allocates its buffer once.
+    static HASH_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 1 << 20]);
 }
 
 fn hash_file_bounded(path: &Path) -> Result<(String, u64)> {
@@ -249,7 +254,9 @@ fn hash_file_bounded(path: &Path) -> Result<(String, u64)> {
         bail!("source exceeds 16 MiB");
     }
     let mut sink = CountingSink(0);
-    let sha = footnote_core::hash_copy(file.take(footnote_core::MAX_FILE + 1), &mut sink)?;
+    let sha = HASH_BUFFER.with_borrow_mut(|buffer| {
+        footnote_core::hash_copy_with_buf(file.take(footnote_core::MAX_FILE + 1), &mut sink, buffer)
+    })?;
     if sink.0 > footnote_core::MAX_FILE {
         bail!("source grew beyond bound");
     }
@@ -260,6 +267,8 @@ fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
     if let Some(k) = &item.old
         && item.stat_len > STREAM_HASH_THRESHOLD
         && is_current_extractor(&item.ext, &k.extractor)
+        // A moved stamp means the content most likely changed: read once below instead of hashing it twice.
+        && item.stamp.zip(k.recorded).is_none_or(|(now, (then, _))| now == then)
     {
         let (sha, bytes_len) = hash_file_bounded(&item.fs_path)?;
         if k.sha256 == sha {
@@ -392,7 +401,7 @@ pub fn index_with(
         apply_item(i, res)
     })
     .and_then(|()| {
-        // Run PDF/OCR items in a dedicated single lane so they never stall fast items and reuse one warm OCR worker.
+        // Run PDF/OCR items in a dedicated single lane so they never stall fast items and reuse warm PDFium and OCR workers.
         stream_workers_with(&work_items[fast_len..], 1, &mut |i, res| {
             apply_item(fast_len + i, res)
         })
@@ -780,7 +789,7 @@ fn stream_workers_with(
         return Ok(());
     }
     if len == 1 || max_workers <= 1 {
-        let _warm_ocr = crate::extract::WarmOcrScope::enter();
+        let _warm = crate::extract::WarmScope::enter();
         for (i, item) in work_items.iter().enumerate() {
             on_result(i, process_work_item(item))?;
         }
@@ -804,7 +813,7 @@ fn stream_workers_with(
                 let (next_idx, gate) = (&next_idx, &gate);
                 s.spawn(move || {
                     let _guard = CancelOnPanic(gate);
-                    let _warm_ocr = crate::extract::WarmOcrScope::enter();
+                    let _warm = crate::extract::WarmScope::enter();
                     loop {
                         let i = next_idx.fetch_add(1, Ordering::Relaxed);
                         if i >= len {
@@ -1266,6 +1275,45 @@ mod tests {
             assert!(status.success(), "mkfifo failed");
             let err = hash_file_bounded(&fifo).unwrap_err();
             assert!(err.to_string().contains("regular file"), "{err}");
+        }
+    }
+
+    #[test]
+    fn large_files_keep_the_hash_verdict_whatever_their_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.txt");
+        let payload = vec![b'x'; STREAM_HASH_THRESHOLD as usize + 1];
+        fs::write(&file, &payload).unwrap();
+        let now = stamp(&fs::metadata(&file).unwrap()).unwrap();
+        let moved = Stamp {
+            mtime_ns: now.mtime_ns - 1,
+            ..now
+        };
+        let run = |recorded, sha256: String| {
+            let item = WorkItem {
+                path: "big.txt".into(),
+                fs_path: file.clone(),
+                ext: "txt".into(),
+                stamp: Some(now),
+                old: Some(Known {
+                    id: 7,
+                    sha256,
+                    extractor: UTF8_EXTRACTOR.into(),
+                    recorded,
+                }),
+                stat_len: payload.len() as u64,
+            };
+            process_work_item(&item).unwrap().kind
+        };
+        for recorded in [None, Some((now, 0)), Some((moved, 0))] {
+            assert!(matches!(
+                run(recorded, hash(&payload)),
+                WorkKind::HashMatched { source_id: 7 }
+            ));
+            assert!(matches!(
+                run(recorded, "old".into()),
+                WorkKind::Extracted { sha, .. } if sha == hash(&payload)
+            ));
         }
     }
 

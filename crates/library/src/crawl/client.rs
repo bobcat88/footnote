@@ -26,6 +26,9 @@ pub struct Found {
     pub validators: Validators,
 }
 
+/// Page and sitemap requests in flight per host when robots.txt sets no `Crawl-delay`.
+const PER_HOST: usize = 4;
+
 /// The crawler's HTTP client for refreshes: conditional requests per page, then link and sitemap discovery of new pages.
 pub struct Client {
     public: ureq::Agent,
@@ -60,6 +63,26 @@ fn crawl_delay(robot: Option<&crate::robots::Robot>) -> Option<Duration> {
     Some(Duration::from_secs_f32(
         secs.clamp(0.0, crate::robots::MAX_CRAWL_DELAY_SECS),
     ))
+}
+
+/// Fetches a batch side by side; the results keep the order of the batch.
+fn fetch_batch(
+    agent: &ureq::Agent,
+    batch: &[(Url, String)],
+    allow_loopback: bool,
+    pinned: Option<&[String]>,
+) -> Vec<Fetch> {
+    let get = |u: &Url| fetch(agent, u, allow_loopback, pinned);
+    if let [(u, _)] = batch {
+        return vec![get(u)];
+    }
+    thread::scope(|s| {
+        let handles: Vec<_> = batch.iter().map(|(u, _)| s.spawn(|| get(u))).collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(Fetch::Failed))
+            .collect()
+    })
 }
 
 /// A fetched body as indexable text, with the links it holds; `None` for anything that is not a page or is quarantined.
@@ -123,8 +146,8 @@ impl Client {
     }
 
     /// Pages in scope that `known` (page keys, see `key_of`) lacks: `seeds` (links from changed pages) and the sitemap, then
-    /// links of the new pages themselves, at most `room` of them, robots.txt honoured. One request at a time. Also returns
-    /// the keys of the pages fetched and found empty, for the caller to skip next time.
+    /// links of the new pages themselves, at most `room` of them, robots.txt honoured. Up to four requests at a time, one
+    /// with a `Crawl-delay`. Also returns the keys of the pages fetched and found empty, for the caller to skip next time.
     pub fn find_new(
         &self,
         scope: &str,
@@ -158,7 +181,7 @@ impl Client {
                 &scope,
                 allow_loopback,
                 pinned.as_deref(),
-                1,
+                if delay.is_some() { 1 } else { PER_HOST },
                 delay,
                 Guard {
                     robots: rules.as_ref(),
@@ -227,7 +250,7 @@ impl Client {
                         &scope,
                         allow_loopback,
                         pinned.as_deref(),
-                        1,
+                        if delay.is_some() { 1 } else { PER_HOST },
                         delay,
                         guard,
                     ),
@@ -296,9 +319,12 @@ impl Client {
         let Ok(robots) = robots(agent, scope, allow_loopback, pinned.as_deref()) else {
             return (Vec::new(), Vec::new());
         };
-        let delay = crawl_delay(robots.as_ref()).filter(|d| !d.is_zero());
+        let robots_delay = crawl_delay(robots.as_ref());
+        // A Crawl-delay, even zero, or a first 429/503 means one request at a time.
+        let mut width = if robots_delay.is_some() { 1 } else { PER_HOST };
+        let delay = robots_delay.filter(|d| !d.is_zero());
         let max_requests = room.saturating_mul(REQUEST_MULTIPLIER);
-        let mut seen: HashSet<String> = known.clone();
+        let mut seen: HashSet<String> = HashSet::new();
         let (mut out, mut empty) = (Vec::new(), Vec::new());
         let mut requests = 0usize;
         let mut slowed = 0usize;
@@ -311,14 +337,27 @@ impl Client {
                     break;
                 };
                 queue = load_fallback();
+                if queue.is_empty() {
+                    break;
+                }
             }
-            let Some(u) = queue.pop_front() else { break };
-            let u = normalize(u);
-            let key = page_key(&u);
-            if !in_scope(&u, scope, &None)
-                || !seen.insert(key.clone())
-                || robots.as_ref().is_some_and(|r| !r.allowed_url(&u))
-            {
+            // Never more in flight than there is room for, so no page is fetched that could not be kept.
+            let limit = width.min(room - out.len()).min(max_requests - requests);
+            let mut batch: Vec<(Url, String)> = Vec::with_capacity(limit);
+            while batch.len() < limit {
+                let Some(u) = queue.pop_front() else { break };
+                let u = normalize(u);
+                let key = page_key(&u);
+                if in_scope(&u, scope, &None)
+                    && !known.contains(&key)
+                    && !seen.contains(&key)
+                    && batch.iter().all(|(_, k)| *k != key)
+                    && robots.as_ref().is_none_or(|r| r.allowed_url(&u))
+                {
+                    batch.push((u, key));
+                }
+            }
+            if batch.is_empty() {
                 continue;
             }
             if let (Some(d), Some(prev)) = (delay, last_req_done) {
@@ -327,58 +366,78 @@ impl Client {
                     thread::sleep(rem);
                 }
             }
-            requests += 1;
-            let fetched = fetch(agent, &u, allow_loopback, pinned.as_deref());
+            requests += batch.len();
+            let results = fetch_batch(agent, &batch, allow_loopback, pinned.as_deref());
             last_req_done = Some(std::time::Instant::now());
-            let FetchedPage {
-                body,
-                last,
-                kind,
-                validators,
-            } = match fetched {
-                Fetch::Page(p) => {
-                    consecutive_slowdowns = 0;
-                    *p
+            let mut retry = Vec::new();
+            let mut wait = Duration::ZERO;
+            // Results are applied in queue order, so the outcome matches one request at a time.
+            for ((u, key), fetched) in batch.into_iter().zip(results) {
+                // An earlier redirect of this batch already covered this page.
+                if seen.contains(&key) {
+                    continue;
                 }
-                Fetch::SlowDown(w) => {
-                    slowed += 1;
-                    consecutive_slowdowns += 1;
-                    if consecutive_slowdowns >= MAX_CONSECUTIVE_SLOWDOWNS
-                        || slowed >= MAX_SLOWDOWNS
-                        || requests >= max_requests
-                    {
-                        break;
+                let FetchedPage {
+                    body,
+                    last,
+                    kind,
+                    validators,
+                } = match fetched {
+                    Fetch::Page(p) => {
+                        consecutive_slowdowns = 0;
+                        seen.insert(key.clone());
+                        *p
                     }
-                    let backoff = w
-                        .saturating_mul(1u32 << (consecutive_slowdowns - 1).min(4))
-                        .min(Duration::from_secs(60))
-                        .max(delay.unwrap_or(Duration::ZERO));
-                    thread::sleep(backoff);
-                    seen.remove(&key);
-                    queue.push_front(u);
+                    Fetch::SlowDown(w) => {
+                        wait = wait.max(w);
+                        retry.push(u);
+                        continue;
+                    }
+                    Fetch::Failed => {
+                        consecutive_slowdowns = 0;
+                        seen.insert(key);
+                        continue;
+                    }
+                };
+                let last = normalize(last);
+                let last_key = page_key(&last);
+                if !in_scope(&last, scope, &None)
+                    || (last_key != key && (known.contains(&last_key) || !seen.insert(last_key)))
+                {
                     continue;
                 }
-                Fetch::Failed => {
-                    consecutive_slowdowns = 0;
-                    continue;
+                if let Some((text, found)) = text_of(body, &last, &kind) {
+                    if expand {
+                        queue.extend(found);
+                    }
+                    out.push(Found {
+                        url: last,
+                        text,
+                        validators,
+                    });
+                } else {
+                    empty.push(key);
                 }
-            };
-            let last = normalize(last);
-            let last_key = page_key(&last);
-            if !in_scope(&last, scope, &None) || (last_key != key && !seen.insert(last_key)) {
+            }
+            if retry.is_empty() {
                 continue;
             }
-            if let Some((text, found)) = text_of(body, &last, &kind) {
-                if expand {
-                    queue.extend(found);
-                }
-                out.push(Found {
-                    url: last,
-                    text,
-                    validators,
-                });
-            } else {
-                empty.push(key);
+            width = 1;
+            slowed += 1;
+            consecutive_slowdowns += 1;
+            if consecutive_slowdowns >= MAX_CONSECUTIVE_SLOWDOWNS
+                || slowed >= MAX_SLOWDOWNS
+                || requests >= max_requests
+            {
+                break;
+            }
+            let backoff = wait
+                .saturating_mul(1u32 << (consecutive_slowdowns - 1).min(4))
+                .min(Duration::from_secs(60))
+                .max(delay.unwrap_or(Duration::ZERO));
+            thread::sleep(backoff);
+            for u in retry.into_iter().rev() {
+                queue.push_front(u);
             }
         }
         (out, empty)

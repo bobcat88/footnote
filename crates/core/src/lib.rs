@@ -290,11 +290,22 @@ pub fn hash(data: &[u8]) -> String {
 }
 
 /// Hash bytes as they are read, optionally copying them to a writer.
-pub fn hash_copy<R: Read, W: Write>(mut reader: R, mut writer: W) -> io::Result<String> {
+pub fn hash_copy<R: Read, W: Write>(reader: R, writer: W) -> io::Result<String> {
+    hash_copy_with_buf(reader, writer, &mut vec![0_u8; 1 << 20])
+}
+
+/// [`hash_copy`] through a caller's scratch buffer, which must not be empty.
+pub fn hash_copy_with_buf<R: Read, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    buffer: &mut [u8],
+) -> io::Result<String> {
+    if buffer.is_empty() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1 << 20];
     loop {
-        let n = reader.read(&mut buffer)?;
+        let n = reader.read(buffer)?;
         if n == 0 {
             break;
         }

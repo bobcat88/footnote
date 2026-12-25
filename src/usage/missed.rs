@@ -185,6 +185,10 @@ impl MissedCall {
     }
 }
 
+/// Most calls per transcript kept waiting for a result; past it the oldest makes room, so calls that never get one
+/// cannot grow the cache.
+const MISSED_MAX_PENDING: usize = 256;
+
 /// What `gain --missed` keeps for one transcript between runs, resumed like the token index (`read_delta`).
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct MissedFileState {
@@ -234,6 +238,35 @@ pub(super) fn read_missed_index(path: &Path, max: u64) -> Option<MissedIndex> {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
+}
+
+/// `index` as `usage/missed.json` bytes that `read_missed_index` accepts under `max`. Whole transcripts are left out,
+/// least recently modified first, until it fits: each is read again next run, the rest stay cached. `None` when even
+/// an empty index is over `max`.
+fn encode_missed_index(index: &mut MissedIndex, max: u64) -> Option<Vec<u8>> {
+    let bytes = serde_json::to_vec(index).ok()?;
+    let mut over = (bytes.len() as u64).saturating_sub(max);
+    if over == 0 {
+        return Some(bytes);
+    }
+    let mut oldest: Vec<_> = index
+        .files
+        .iter()
+        .map(|(key, st)| (st.mtime_secs, st.mtime_ns, key.clone()))
+        .collect();
+    oldest.sort();
+    for (_, _, key) in oldest {
+        if over == 0 {
+            break;
+        }
+        if let Some(st) = index.files.remove(&key) {
+            // `"key":state,` as it stood in the map.
+            let size = serde_json::to_vec(&key).ok()?.len() + serde_json::to_vec(&st).ok()?.len();
+            over = over.saturating_sub(size as u64 + 2);
+        }
+    }
+    let bytes = serde_json::to_vec(index).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
 }
 
 /// `usage/missed.json`: the `--missed` cache, apart from `usage/index.json` so the token index keeps its format.
@@ -342,11 +375,9 @@ pub(super) fn missed_with_sources(
             }
         }
     }
-    if dirty {
-        // Best effort: without the cache, the next run reads the transcripts again.
-        let _ = serde_json::to_vec(&index)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| crate::atomic::write_bytes_atomic(&path, &b));
+    // Best effort: without the cache, the next run reads the transcripts again.
+    if dirty && let Some(b) = encode_missed_index(&mut index, MISSED_INDEX_MAX_BYTES) {
+        let _ = crate::atomic::write_bytes_atomic(&path, &b);
     }
     (
         missed_report(days, first, files_scanned, by_agent, agg),
@@ -563,7 +594,8 @@ pub(super) fn apply_missed_line(
             MissedEvent::Call { id, tool, cmd } => {
                 if let Some(prefix) = shell_prefix(&cmd) {
                     let covered = rules(&cmd, agent, &tool);
-                    st.pending.insert(
+                    insert_pending(
+                        &mut st.pending,
                         id.into_owned(),
                         MissedCall {
                             day: st.date.clone(),
@@ -583,6 +615,24 @@ pub(super) fn apply_missed_line(
             }
         }
     }
+}
+
+/// Add a call waiting for its result, keeping at most `MISSED_MAX_PENDING`. The one evicted has the earliest day, then
+/// the shortest and lowest id (Antigravity ids are step numbers); the new call is never the one evicted.
+fn insert_pending(pending: &mut BTreeMap<String, MissedCall>, id: String, call: MissedCall) {
+    if !pending.contains_key(&id) {
+        while pending.len() >= MISSED_MAX_PENDING {
+            let Some(oldest) = pending
+                .iter()
+                .min_by_key(|(id, c)| (&c.day, id.len(), *id))
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            pending.remove(&oldest);
+        }
+    }
+    pending.insert(id, call);
 }
 
 /// An Antigravity shell call: its result is the step `step + 1 + i`.
@@ -1106,5 +1156,70 @@ pub(super) fn record_missed(
     e.raw_bytes += bytes;
     if bytes > e.max_bytes {
         e.max_bytes = bytes;
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    fn call(date: Option<&'static str>, id: &str) -> MissedLine<'static> {
+        MissedLine {
+            date: date.map(Into::into),
+            events: vec![MissedEvent::Call {
+                id: id.to_owned().into(),
+                tool: "Bash".into(),
+                cmd: "git status".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn pending_calls_are_capped_and_the_oldest_makes_room() {
+        let mut st = MissedFileState::default();
+        for i in 1..=MISSED_MAX_PENDING + 10 {
+            let line = call(Some("2026-12-25"), &i.to_string());
+            apply_missed_line(&mut st, line, "antigravity", |_, _, _| false);
+        }
+        assert_eq!(st.pending.len(), MISSED_MAX_PENDING);
+        assert!(!st.pending.contains_key("10"));
+        assert!(st.pending.contains_key("11"));
+
+        // An earlier day goes first, whatever its id; the new call stays even when it sorts first.
+        st.pending.get_mut("100").unwrap().day = "2026-12-01".into();
+        apply_missed_line(&mut st, call(None, "0"), "antigravity", |_, _, _| false);
+        assert_eq!(st.pending.len(), MISSED_MAX_PENDING);
+        assert!(!st.pending.contains_key("100"));
+        assert!(st.pending.contains_key("0") && st.pending.contains_key("11"));
+    }
+
+    #[test]
+    fn oversized_index_drops_oldest_transcripts_and_stays_loadable() {
+        let mut index = MissedIndex {
+            format: MISSED_FORMAT,
+            ..Default::default()
+        };
+        for (key, mtime) in [("a-new", 30), ("b-old", 10), ("c-mid", 20)] {
+            let st = MissedFileState {
+                mtime_secs: Some(mtime),
+                head: "h".repeat(1000),
+                ..Default::default()
+            };
+            index.files.insert(key.into(), st);
+        }
+        let full = serde_json::to_vec(&index).unwrap().len() as u64;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missed.json");
+        let mut write = |max: u64| {
+            let bytes = encode_missed_index(&mut index, max).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let read = read_missed_index(&path, max).expect("written index loads");
+            read.files.into_keys().collect::<Vec<_>>()
+        };
+        assert_eq!(write(full), ["a-new", "b-old", "c-mid"]);
+        assert_eq!(write(full - 1), ["a-new", "c-mid"]);
+        assert_eq!(write(1500), ["a-new"]);
+        assert!(write(100).is_empty());
+        assert!(encode_missed_index(&mut index, 1).is_none());
     }
 }

@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
@@ -98,6 +99,8 @@ enum AuditSlot {
 pub struct Shared {
     pub db: std::path::PathBuf,
     audit: std::sync::Mutex<AuditSlot>,
+    /// Set once the slot is known to be `Disabled`, so a call with no audit log neither hashes nor locks.
+    audit_off: AtomicBool,
     audit_dir: Option<PathBuf>,
     pub token: Option<String>,
     #[cfg(feature = "memory")]
@@ -108,6 +111,7 @@ impl Shared {
     pub fn new(db: &Path, audit: Option<crate::audit::Audit>, token: Option<String>) -> Self {
         Self {
             db: db.to_path_buf(),
+            audit_off: AtomicBool::new(audit.is_none()),
             audit: std::sync::Mutex::new(audit.map_or(AuditSlot::Disabled, AuditSlot::Open)),
             audit_dir: None,
             token,
@@ -132,6 +136,7 @@ impl Shared {
         Self {
             db: db.to_path_buf(),
             audit: std::sync::Mutex::new(slot),
+            audit_off: AtomicBool::new(false),
             audit_dir,
             token: None,
             #[cfg(feature = "memory")]
@@ -144,6 +149,7 @@ impl Shared {
         Self {
             db: db.to_path_buf(),
             audit: std::sync::Mutex::new(AuditSlot::LazyManaged { path: audit_path }),
+            audit_off: AtomicBool::new(false),
             audit_dir,
             token: None,
             #[cfg(feature = "memory")]
@@ -787,6 +793,32 @@ fn emit(out: &mut impl Write, message: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The length of `serde_json::to_vec(value)`, counted without building it.
+fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    if serde_json::to_writer(&mut count, value).is_ok() {
+        count.0
+    } else {
+        0
+    }
+}
+
+/// Pop the last item and return how many bytes the serialized array, and so every value holding it, lost.
+fn pop_sized(items: &mut Vec<Value>) -> Option<usize> {
+    let item = items.pop()?;
+    Some(json_len(&item) + usize::from(!items.is_empty()))
+}
+
 fn rpc_ok(id: Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
@@ -861,13 +893,21 @@ fn audited(
     mut result: Value,
     elapsed: std::time::Duration,
 ) -> Value {
+    if shared.audit_off.load(Ordering::Relaxed) {
+        return result;
+    }
+    // Hashed before the mutex: a large result must not hold up other sessions' appends.
+    let hashes = crate::audit::Audit::prepare_entry_hashes(args, &result);
     let mut guard = match shared.audit.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
     let audit = match Shared::resolve_audit_slot(&mut guard) {
         Ok(Some(audit)) => audit,
-        Ok(None) => return result,
+        Ok(None) => {
+            shared.audit_off.store(true, Ordering::Relaxed);
+            return result;
+        }
         Err(e) => {
             return tool_envelope(
                 format!("internal error: audit write failed, result withheld ({e:#})"),
@@ -880,16 +920,19 @@ fn audited(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let error_category = (!ok).then(|| classify_mcp_error(&result));
-    match audit.append_with_meta(
-        session,
-        tool,
-        args,
-        ok,
-        &result,
-        elapsed.as_millis() as u64,
-        env!("CARGO_PKG_VERSION"),
-        error_category,
-    ) {
+    let appended = hashes.and_then(|hashes| {
+        audit.append_prepared(
+            session,
+            tool,
+            hashes,
+            ok,
+            elapsed.as_millis() as u64,
+            env!("CARGO_PKG_VERSION"),
+            error_category,
+        )
+    });
+    drop(guard);
+    match appended {
         Ok(entry) => {
             if let Some(object) = result.as_object_mut() {
                 object.insert("_meta".into(), json!({"footnote": entry.to_meta(session)}));
@@ -1740,10 +1783,9 @@ fn dispatch(
         #[cfg(feature = "memory")]
         "footnote_forget" => {
             let id = int_arg(args, "id")?;
-            let report = crate::memory::forget_for_agent(&mut memory_db(db)?, id, session_project)?;
-            if let Ok(c) = read_db(db) {
-                log_mcp_activity(db, &c, "forget", None, session_meta, vec![id]);
-            }
+            let mut conn = memory_db(db)?;
+            let report = crate::memory::forget_for_agent(&mut conn, id, session_project)?;
+            log_mcp_activity(db, &conn, "forget", None, session_meta, vec![id]);
             Ok(report)
         }
         #[cfg(all(feature = "memory", feature = "library"))]
@@ -2696,14 +2738,21 @@ fn model_args(db: &Path, args: &Value) -> Result<Vec<PathBuf>> {
     {
         bail!("`model` takes 1 to 3 directories of at most {MAX_FILTER} bytes");
     }
-    list.iter().map(|m| trusted_model(db, m)).collect()
+    let mut reader = None;
+    list.iter()
+        .map(|m| trusted_model(db, m, &mut reader))
+        .collect()
 }
 
 /// A model folder an MCP client may name: an installed model (by name or by its folder under the models folder), or a
 /// folder whose manifest this database already holds vectors from. The encoder checks the files against the manifest in the
 /// same folder, so a folder chosen freely by the client would bring its own "pinned" hashes; this keeps the pin with the
 /// user. One message for every refusal, so the reply never tells whether a path exists.
-fn trusted_model(db: &Path, given: &str) -> Result<PathBuf> {
+fn trusted_model(
+    db: &Path,
+    given: &str,
+    reader: &mut Option<app::reader_pool::Reader>,
+) -> Result<PathBuf> {
     let models = crate::models::models_dir(&crate::state::state_dir()?);
     let is_name = !given.contains(['/', '\\']) && given != "." && given != "..";
     let path = if is_name {
@@ -2715,11 +2764,18 @@ fn trusted_model(db: &Path, given: &str) -> Result<PathBuf> {
         (Ok(root), Ok(p)) => p != root && p.starts_with(&root),
         _ => false,
     };
-    if inside
-        || (db.exists()
-            && !crate::semantic::embedded_with(&*read_db(db)?, [path.clone()]).is_empty())
-    {
+    if inside {
         return Ok(path);
+    }
+    if db.exists() {
+        // One reader for the whole model list, opened only when a folder is outside the models folder.
+        let c = match reader {
+            Some(c) => c,
+            None => reader.insert(read_db(db)?),
+        };
+        if !crate::semantic::embedded_with(c, [path.clone()]).is_empty() {
+            return Ok(path);
+        }
     }
     bail!(
         "`model` must name an installed model (`footnote models list`) or a model folder this database already has vectors from"
@@ -2884,21 +2940,19 @@ fn compact_find(mut v: Value, args: &Value) -> Value {
             trim_hits(results);
         }
     }
-    // Enforce one size cap across all products.
-    while serde_json::to_vec(&v).is_ok_and(|b| b.len() > MAX_RESPONSE - 4096) {
+    // Enforce one size cap across all products; each pop is subtracted, so the answer is serialized once.
+    let mut size = json_len(&v);
+    while size > MAX_RESPONSE - 4096 {
         let mut shrank = false;
         for product in v["products"].as_array_mut().into_iter().flatten() {
-            if let Some(results) = product["results"].as_array_mut()
-                && results.len() > 1
-            {
-                results.pop();
-                shrank = true;
-            }
-            if let Some(blocks) = product["blocks"].as_array_mut()
-                && blocks.len() > 1
-            {
-                blocks.pop();
-                shrank = true;
+            for key in ["results", "blocks"] {
+                if let Some(items) = product.get_mut(key).and_then(Value::as_array_mut)
+                    && items.len() > 1
+                    && let Some(removed) = pop_sized(items)
+                {
+                    size -= removed;
+                    shrank = true;
+                }
             }
         }
         if !shrank {
@@ -3069,17 +3123,24 @@ fn open_memory_ro_with(
     db: &Path,
     open: impl Fn(&Path) -> Result<app::reader_pool::Reader>,
 ) -> Result<Option<(PathBuf, app::reader_pool::Reader)>> {
+    let mut probed = None;
     if db.is_file()
         && let Ok(conn) = open(db)
-        && is_memory_store(db, &conn).unwrap_or(false)
     {
-        return Ok(Some((db.to_path_buf(), conn)));
+        if is_memory_store(db, &conn).unwrap_or(false) {
+            return Ok(Some((db.to_path_buf(), conn)));
+        }
+        probed = Some(conn);
     }
     let mem_db = crate::status::memory_db(state)?;
     if !mem_db.exists() {
         return Ok(None);
     }
-    let conn = open(&mem_db)?;
+    // The configured memory database may be `db` itself (not recognised as a memory store): one open serves both.
+    let conn = match probed.filter(|_| mem_db == db) {
+        Some(conn) => conn,
+        None => open(&mem_db)?,
+    };
     Ok(Some((mem_db, conn)))
 }
 

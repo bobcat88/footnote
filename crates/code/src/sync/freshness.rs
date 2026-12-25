@@ -224,6 +224,38 @@ pub(super) fn phase<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 /// Per graph: when checked, the shared clean check's time, and the checked result (including the graph file's time).
 type CheckCache = HashMap<PathBuf, (Instant, Option<std::time::SystemTime>, Checked)>;
 
+/// Graphs whose check one process remembers: a long-lived daemon sees many projects.
+const MAX_CHECK_CACHE: usize = 64;
+
+/// Insert within [`MAX_CHECK_CACHE`]: expired checks go first, then the oldest.
+fn remember_check(
+    cache: &mut CheckCache,
+    db: PathBuf,
+    entry: (Instant, Option<std::time::SystemTime>, Checked),
+) {
+    if !cache.contains_key(&db) && cache.len() >= MAX_CHECK_CACHE {
+        cache.retain(|_, (at, ..)| at.elapsed() < CHECK_TTL);
+        if cache.len() >= MAX_CHECK_CACHE
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (at, ..))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(db, entry);
+}
+
+impl Freshness {
+    /// Drop every check this process remembers (the daemon's idle unload). Each graph's shared clean file stays.
+    pub fn clear_check_cache() {
+        if let Ok(mut cache) = check_cache().lock() {
+            *cache = HashMap::new();
+        }
+    }
+}
+
 pub(super) fn check_cache() -> &'static Mutex<CheckCache> {
     static C: OnceLock<Mutex<CheckCache>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
@@ -268,7 +300,8 @@ pub(super) fn checked(db: &Path) -> Result<Checked> {
         }
     };
     if let Ok(mut cache) = check_cache().lock() {
-        cache.insert(
+        remember_check(
+            &mut cache,
             db.to_path_buf(),
             (Instant::now(), clean_stamp(db), c.clone()),
         );
@@ -620,5 +653,39 @@ fn new_files(root: &Path, rel: &str, ig: &ignore::gitignore::Gitignore) -> Vec<S
 pub fn annotate(db: &Path, v: &mut Value) {
     if let (Ok(f), Some(obj)) = (check(db), v.as_object_mut()) {
         obj.insert("graph".into(), f.to_json());
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn entry(at: Instant) -> (Instant, Option<std::time::SystemTime>, Checked) {
+        let checked = Checked {
+            freshness: Freshness::default(),
+            graph: GraphId {
+                mtime: None,
+                stamped_at: None,
+            },
+        };
+        (at, None, checked)
+    }
+
+    #[test]
+    fn check_cache_stays_bounded_and_drops_the_oldest() {
+        let mut cache = CheckCache::new();
+        let start = Instant::now();
+        for i in 0..MAX_CHECK_CACHE + 3 {
+            let at = start + std::time::Duration::from_micros(i as u64);
+            remember_check(&mut cache, PathBuf::from(format!("g{i}")), entry(at));
+        }
+        assert_eq!(cache.len(), MAX_CHECK_CACHE);
+        assert!(!cache.contains_key(Path::new("g0")));
+        assert!(cache.contains_key(Path::new(&format!("g{}", MAX_CHECK_CACHE + 2))));
+
+        // Refreshing a remembered graph evicts nothing.
+        remember_check(&mut cache, PathBuf::from("g5"), entry(Instant::now()));
+        assert_eq!(cache.len(), MAX_CHECK_CACHE);
+        assert!(cache.contains_key(Path::new("g3")));
     }
 }

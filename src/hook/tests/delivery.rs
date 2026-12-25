@@ -2315,6 +2315,36 @@ fn t3_subagent_env_detection_uses_binding_pack_preserves_handoff_and_skips_stop_
 }
 
 #[test]
+fn delegated_session_env_reaches_the_session_start_handler() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let settings = Settings {
+        db: Some(state.join("memory.db")),
+        ..Default::default()
+    };
+    let delegated = |key: &str| match key {
+        "T3_DELEGATED_TASK" => Some("1".into()),
+        "T3_PARENT_THREAD_ID" => Some("parent-thread".into()),
+        "T3_THREAD_ID" => Some("child-thread".into()),
+        "CLAUDECODE" => Some("1".into()),
+        "CLAUDE_CODE_SESSION_ID" => Some("delegated-1".into()),
+        _ => None,
+    };
+    let start = |session: &str| json!({"hook_event_name": "SessionStart", "session_id": session, "cwd": t.path().to_string_lossy()});
+    let saved =
+        |session: &str| load_session(&session_path(&state.join("memory-hook"), session)).subagent;
+
+    handle_with_env(&state, &settings, &start("delegated-1"), &delegated).unwrap();
+    assert!(saved("delegated-1"));
+
+    handle(&state, &settings, &start("coordinator-1")).unwrap();
+    assert!(
+        !saved("coordinator-1"),
+        "`handle` must ignore the host environment"
+    );
+}
+
+#[test]
 fn handoff_with_conversation_id_omits_sessionless_warning_and_subagent_without_id_preserves_parent()
 {
     let t = tempfile::tempdir().unwrap();

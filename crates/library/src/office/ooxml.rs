@@ -65,7 +65,12 @@ pub(super) fn push_para_str(
     text: &str,
 ) -> Result<()> {
     let bytes = budget_bytes.saturating_add(text.len());
-    let chars = budget_chars.saturating_add(text.chars().count());
+    let count = if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    };
+    let chars = budget_chars.saturating_add(count);
     ensure_text_budget(bytes, chars)?;
     para_buf.push_str(text);
     *budget_bytes = bytes;
@@ -302,17 +307,19 @@ pub(super) fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                 "t" => writer.in_text = false,
                 "p" => {
                     if let Some(frame) = writer.para_stack.pop() {
-                        let trimmed = frame.buf.trim();
+                        let head = frame.buf.trim_start();
+                        let trimmed = head.trim_end();
                         writer.budget_bytes = writer
                             .budget_bytes
                             .saturating_sub(frame.buf.len().saturating_sub(trimmed.len()));
-                        writer.budget_chars = writer.budget_chars.saturating_sub(
-                            frame
-                                .buf
-                                .chars()
-                                .count()
-                                .saturating_sub(trimmed.chars().count()),
-                        );
+                        // Only the cut ends are counted, never the whole paragraph.
+                        let lead = frame.buf.len().saturating_sub(head.len());
+                        let cut = [frame.buf.get(..lead), head.get(trimmed.len()..)]
+                            .into_iter()
+                            .flatten()
+                            .map(|s| s.chars().count())
+                            .sum::<usize>();
+                        writer.budget_chars = writer.budget_chars.saturating_sub(cut);
                         if !trimmed.is_empty() {
                             let lvl = if docx {
                                 frame.heading_lvl
@@ -443,8 +450,8 @@ pub(super) fn resolve_pptx_notes_target(rels_xml: &str) -> Result<Option<String>
 pub(super) fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
     let mut archive = open_bounded_zip(bytes, ".pptx")?;
     let mut slides: Vec<(u32, String)> = Vec::new();
-    for i in 0..archive.len() {
-        let Some(Ok(name)) = archive.name_for_index(i) else {
+    for i in 0..archive.archive.len() {
+        let Some(Ok(name)) = archive.archive.name_for_index(i) else {
             continue;
         };
         if let Some(rest) = name

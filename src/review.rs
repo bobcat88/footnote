@@ -202,14 +202,14 @@ fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
         .collect();
 
     // Unused: given to no prompt in the hook's activity log. The log is capped, so its first date bounds what "unused" means.
-    use std::io::BufRead;
     let (mut used, mut since, mut has_log) = (HashSet::new(), None::<String>, false);
-    if let Ok(file) = std::fs::File::open(state.join("memory-hook/activity.jsonl")) {
-        let mut reader = std::io::BufReader::new(file);
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+    let log = state.join("memory-hook/activity.jsonl");
+    if let Ok(bytes) =
+        footnote_core::no_links(&log).and_then(|()| footnote_core::bounded_read(&log))
+    {
+        for line in String::from_utf8_lossy(&bytes).lines() {
             has_log = true;
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
                 if since.is_none() {
                     since = v["t"]
                         .as_i64()
@@ -224,7 +224,6 @@ fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
                         .filter_map(Value::as_i64),
                 );
             }
-            line.clear();
         }
     }
     let unused: Vec<Value> = if !has_log {
@@ -477,6 +476,37 @@ mod tests {
         let b = words("Prune branches after their PR is merged locally and on GitHub");
         let c = words("The daemon falls back to serving in-process when the relay loses it.");
         assert!(overlap(&a, &b) >= SAME && overlap(&a, &c) < 0.2);
+    }
+
+    #[test]
+    fn invalid_utf8_line_does_not_hide_later_memory_use() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let db = crate::status::memory_db(s).unwrap();
+        let mut c = crate::app::open(&db, true).unwrap();
+        let fact = |text: &str| json!({"text": text, "kind": "fact", "scope": "demo", "observed_at": "2020-01-01"});
+        let items = json!([
+            fact("The release script signs each installer."),
+            fact("Tuesday backups go to the second disk."),
+        ]);
+        crate::memory::remember(&mut c, &items, &[], "cli").unwrap();
+        let ids: Vec<i64> = {
+            let mut q = c.prepare("SELECT id FROM chunks ORDER BY id").unwrap();
+            let rows = q.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        drop(c);
+
+        let hook_dir = s.join("memory-hook");
+        std::fs::create_dir_all(&hook_dir).unwrap();
+        let used = json!({"t": 1000, "ids": [ids[1]]}).to_string();
+        let log = [&b"\xff\xfe\n"[..], used.as_bytes(), b"\n"].concat();
+        std::fs::write(hook_dir.join("activity.jsonl"), log).unwrap();
+
+        let out = review_in(s, 20).unwrap();
+        assert_eq!(out["counts"]["unused"], 1, "{out}");
+        assert_eq!(out["unused"][0]["id"], ids[0], "{out}");
+        assert_eq!(out["unused_since"], "1970-01-01", "{out}");
     }
 
     #[cfg(feature = "library")]

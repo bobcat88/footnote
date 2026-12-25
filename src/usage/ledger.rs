@@ -128,7 +128,13 @@ pub(crate) fn lean_ledger(state: &Path, first: &str) -> Value {
     let dir = state.join("usage");
     let texts: Vec<String> = ["lean.jsonl.old", "lean.jsonl"]
         .iter()
-        .filter_map(|file| std::fs::read_to_string(dir.join(file)).ok())
+        .filter_map(|file| {
+            let path = dir.join(file);
+            footnote_core::no_links(&path)
+                .and_then(|()| footnote_core::bounded_read(&path))
+                .ok()
+        })
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
         .collect();
     lean_ledger_from_lines(texts.iter().flat_map(|text| text.lines()), first)
 }
@@ -274,4 +280,23 @@ pub(super) fn lean_ledger_from_lines<'a>(
         "total_saved_bytes": total_saved,
         "total_saved_tokens_estimate": total_saved / 4,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lean_ledger_counts_rows_after_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = dir.path().join("usage");
+        std::fs::create_dir_all(&usage).unwrap();
+        let row = r#"{"t":1000,"tool":"run","before":10,"after":4}"#;
+        let log = [row.as_bytes(), b"\n\xff\xfe\n", row.as_bytes(), b"\n"].concat();
+        std::fs::write(usage.join("lean.jsonl"), log).unwrap();
+
+        let got = lean_ledger(dir.path(), "1970-01-01");
+        assert_eq!(got, lean_ledger_from_lines([row, row], "1970-01-01"));
+        assert_ne!(got, lean_ledger_from_lines([row], "1970-01-01"));
+    }
 }

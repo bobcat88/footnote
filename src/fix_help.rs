@@ -3,7 +3,6 @@
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -44,8 +43,10 @@ pub(crate) fn report_with_transcripts(
     let mut recoveries: HashMap<(String, String), Vec<i64>> = HashMap::new();
 
     let activity_path = state.join("memory-hook").join("activity.jsonl");
-    if let Ok(text) = fs::read_to_string(&activity_path) {
-        for line in text.lines() {
+    if let Ok(bytes) = footnote_core::no_links(&activity_path)
+        .and_then(|()| footnote_core::bounded_read(&activity_path))
+    {
+        for line in String::from_utf8_lossy(&bytes).lines() {
             let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
@@ -175,6 +176,26 @@ pub(crate) fn report_with_transcripts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn invalid_utf8_line_does_not_hide_later_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook_dir = dir.path().join("memory-hook");
+        fs::create_dir_all(&hook_dir).unwrap();
+        let log = [
+            &br#"{"t":2000,"event":"tool_moment","project":"p","session":"s","ids":[1]}"#[..],
+            b"\n\xff\xfe\n",
+            br#"{"t":3000,"event":"fix_recovery","project":"p","session":"s"}"#,
+            b"\n",
+        ]
+        .concat();
+        fs::write(hook_dir.join("activity.jsonl"), log).unwrap();
+
+        let res = report_with_transcripts(dir.path(), 1000, &[]);
+        assert_eq!(res["recalls"], 1);
+        assert_eq!(res["helped"], 1);
+    }
 
     #[test]
     fn empty_activity_returns_zero_recalls_and_null_rate() {

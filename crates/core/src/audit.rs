@@ -195,6 +195,13 @@ fn verify_entry_mac(key: &ring::hmac::Key, version: MacVersion, mut body: Value)
     constant_time_eq::constant_time_eq(declared.as_bytes(), expected.as_bytes())
 }
 
+/// The two payload hashes of one entry. Neither depends on the chain head, so a caller that serializes its appends
+/// behind its own mutex computes them before taking it ([`Audit::prepare_entry_hashes`]).
+pub struct PreparedHashes {
+    args_sha256: String,
+    result_sha256: String,
+}
+
 /// What the caller can quote back to a client to bind evidence to a log line.
 pub struct Appended {
     pub seq: u64,
@@ -588,8 +595,43 @@ impl Audit {
         error_category: Option<ErrorCategory>,
     ) -> Result<Appended> {
         // Neither hash depends on the chain head, so both run before the lock: large tool results no longer hold it.
-        let args_sha256 = canonical_hash(args)?;
-        let result_sha256 = canonical_hash(result)?;
+        let hashes = Self::prepare_entry_hashes(args, result)?;
+        self.append_prepared(
+            session,
+            tool,
+            hashes,
+            ok,
+            elapsed_ms,
+            engine_version,
+            error_category,
+        )
+    }
+
+    /// Hash one call's arguments and result, without the log.
+    pub fn prepare_entry_hashes(args: &Value, result: &Value) -> Result<PreparedHashes> {
+        Ok(PreparedHashes {
+            args_sha256: canonical_hash(args)?,
+            result_sha256: canonical_hash(result)?,
+        })
+    }
+
+    /// Chain and write an entry from hashes made by [`Self::prepare_entry_hashes`]. The head is read, linked and
+    /// appended under one exclusive file lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_prepared(
+        &mut self,
+        session: &str,
+        tool: &str,
+        hashes: PreparedHashes,
+        ok: bool,
+        elapsed_ms: u64,
+        engine_version: &str,
+        error_category: Option<ErrorCategory>,
+    ) -> Result<Appended> {
+        let PreparedHashes {
+            args_sha256,
+            result_sha256,
+        } = hashes;
         // Several processes share one log (an MCP server per agent session). Under an exclusive lock, continue from the line that is
         // really last, not from the one this process saw: otherwise two sessions both write the next number and the chain forks.
         // The `no_links` walk runs when the log is (re)opened below, and `path_matches_open_file` re-verifies under `file.lock()`
@@ -2556,5 +2598,23 @@ mod single_pass_tests {
 
         let report = verify_detailed(&path, Some(&key)).unwrap();
         assert_eq!(report.entries, 2);
+    }
+
+    #[test]
+    fn append_prepared_chains_the_same_hashes_as_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let args = json!({"q": "x"});
+        let result = json!({"rows": [1, 2, 3]});
+        let mut audit = Audit::open(&path, None).unwrap();
+        let prepared = Audit::prepare_entry_hashes(&args, &result).unwrap();
+        // An entry appended between hashing and chaining: the link comes from the head at append time.
+        let first = audit.append("s", "one", &args, true, &result, 1).unwrap();
+        let second = audit
+            .append_prepared("s", "two", prepared, true, 1, "v", None)
+            .unwrap();
+        assert_eq!(second.seq, first.seq + 1);
+        assert_eq!(second.result_sha256, first.result_sha256);
+        assert_eq!(verify(&path, None).unwrap().0, 2);
     }
 }

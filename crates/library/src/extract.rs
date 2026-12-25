@@ -143,51 +143,49 @@ for raw_line in sys.stdin:
     sys.stdout.flush()
 "#;
 
+type WarmSlot<W> = RefCell<Option<Option<W>>>;
+
 thread_local! {
-    static WARM_WORKER: RefCell<Option<Option<WarmWorker>>> = const { RefCell::new(None) };
+    static WARM_WORKER: WarmSlot<WarmWorker> = const { RefCell::new(None) };
+    static WARM_PDF: WarmSlot<WarmPdfWorker> = const { RefCell::new(None) };
 }
 
-pub(crate) struct WarmOcrScope;
+/// While alive, this thread reuses one Python OCR child and one `pdf-extract` child across documents.
+pub(crate) struct WarmScope;
 
-impl WarmOcrScope {
+impl WarmScope {
     pub(crate) fn enter() -> Self {
         WARM_WORKER.with(|cell| {
+            *cell.borrow_mut() = Some(None);
+        });
+        WARM_PDF.with(|cell| {
             *cell.borrow_mut() = Some(None);
         });
         Self
     }
 }
 
-impl Drop for WarmOcrScope {
+impl Drop for WarmScope {
     fn drop(&mut self) {
-        WARM_WORKER.with(|cell| {
-            if let Some(Some(worker)) = cell.borrow_mut().take() {
-                drop(worker);
-            }
-        });
+        WARM_WORKER.with(|cell| drop(cell.borrow_mut().take()));
+        WARM_PDF.with(|cell| drop(cell.borrow_mut().take()));
     }
 }
 
-struct WarmWorker {
+/// A child that answers each request line with one reply line, under a deadline per request.
+struct LineWorker {
     child: Child,
     request_tx: mpsc::Sender<String>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     docs_processed: usize,
 }
 
-impl WarmWorker {
-    fn spawn(python: &Path) -> Result<Self> {
-        Self::spawn_with_helper(python, HELPER)
-    }
-
-    fn spawn_with_helper(python: &Path, helper: &str) -> Result<Self> {
-        let mut cmd = Command::new(python);
-        cmd.args(["-I", "-c", WARM_DRIVER, helper])
-            .stdin(Stdio::piped())
+impl LineWorker {
+    fn spawn(mut cmd: Command) -> Result<Self> {
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        footnote_core::helper_env(&mut cmd);
-        let mut child = cmd.spawn().context("spawning warm OCR worker")?;
+        let mut child = cmd.spawn().context("spawning warm extractor worker")?;
         let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -199,9 +197,9 @@ impl WarmWorker {
         // Both pipe operations are covered by the caller's timeout.
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            while let Ok(path) = request_rx.recv() {
+            while let Ok(request) = request_rx.recv() {
                 let result = (|| {
-                    writeln!(stdin, "{path}")?;
+                    writeln!(stdin, "{request}")?;
                     stdin.flush()?;
                     let mut line = String::new();
                     let read = (&mut reader)
@@ -210,7 +208,7 @@ impl WarmWorker {
                     if read == 0 {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
-                            "warm OCR worker exited",
+                            "warm extractor worker exited",
                         ));
                     }
                     if line.len() > MAX_OUTPUT_BYTES {
@@ -236,18 +234,17 @@ impl WarmWorker {
         })
     }
 
-    fn extract_path(&mut self, source: &Path, timeout: Duration) -> Result<Extraction> {
+    /// Sends `source` and waits for the reply line. A broken pipe is transient; a timeout or an oversized reply is not.
+    fn request(&mut self, source: &Path, timeout: Duration) -> Result<String> {
         let path_str = source.to_str().context("non-UTF-8 snapshot path")?;
-        let encoded_path = serde_json::to_string(path_str)?;
         self.request_tx
-            .send(encoded_path)
-            .context("sending path to warm OCR worker")
+            .send(serde_json::to_string(path_str)?)
+            .context("sending path to warm extractor worker")
             .context(TransientExtraction)?;
-
         let line = match self.stdout_rx.recv_timeout(timeout) {
             Ok(Ok(line)) => line,
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(e).context("invalid warm OCR worker output");
+                return Err(e).context("invalid warm extractor worker output");
             }
             Ok(Err(e)) => return Err(e).context(TransientExtraction),
             Err(mpsc::RecvTimeoutError::Timeout) => bail!("extractor timed out"),
@@ -256,17 +253,100 @@ impl WarmWorker {
             }
         };
         self.docs_processed += 1;
+        Ok(line)
+    }
+}
+
+impl Drop for LineWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct WarmWorker(LineWorker);
+
+impl WarmWorker {
+    fn spawn(python: &Path) -> Result<Self> {
+        Self::spawn_with_helper(python, HELPER)
+    }
+
+    fn spawn_with_helper(python: &Path, helper: &str) -> Result<Self> {
+        let mut cmd = Command::new(python);
+        cmd.args(["-I", "-c", WARM_DRIVER, helper]);
+        footnote_core::helper_env(&mut cmd);
+        LineWorker::spawn(cmd).map(Self)
+    }
+
+    fn extract_path(&mut self, source: &Path, timeout: Duration) -> Result<Extraction> {
+        let line = self.0.request(source, timeout)?;
         let result: Extraction = serde_json::from_str(&line).context(TransientExtraction)?;
         reject_missing_import(&line)?;
         finalize_extraction(result)
     }
 }
 
-impl Drop for WarmWorker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+/// One persistent `pdf-extract --serve` child: PDFium is loaded and its plugin verified once per child, not per file.
+struct WarmPdfWorker(LineWorker);
+
+impl WarmPdfWorker {
+    fn request(&mut self, source: &Path, timeout: Duration) -> Result<PdfEnvelope> {
+        let line = self.0.request(source, timeout)?;
+        let reply: PdfReply = serde_json::from_str(&line).context(TransientExtraction)?;
+        // A reply for any other snapshot means the stream is out of step: never attribute it to this file.
+        if source.to_str() != Some(reply.id.as_str()) {
+            return Err(anyhow::anyhow!("stale PDF extractor reply").context(TransientExtraction));
+        }
+        Ok(reply.envelope)
     }
+}
+
+/// Runs one document on this thread's warm worker. `None` means there is no usable worker: take the one-shot path.
+/// The worker is dropped after an error or [`WARM_MAX_DOCS`] documents, so the next document gets a fresh one.
+fn try_warm<W, T>(
+    slot: &'static std::thread::LocalKey<WarmSlot<W>>,
+    spawn: impl FnOnce() -> Result<W>,
+    lines: impl Fn(&W) -> &LineWorker,
+    run: impl FnOnce(&mut W) -> Result<T>,
+) -> Option<Result<T>> {
+    slot.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let worker_opt = slot.as_mut()?;
+        if worker_opt.is_none() {
+            // Try the one-shot path if the warm worker could not start.
+            *worker_opt = Some(spawn().ok()?);
+        }
+        let worker = worker_opt.as_mut()?;
+        let res = run(worker);
+        if res.is_err() || lines(worker).docs_processed >= WARM_MAX_DOCS {
+            // Drop kills and waits on the child.
+            *worker_opt = None;
+        }
+        match res {
+            Err(ref err) if is_transient(err) => None,
+            res => Some(res),
+        }
+    })
+}
+
+/// The PDF twin of [`try_extract_warm`]. A crash or a garbled reply falls back to a fresh one-shot child, and so does
+/// an error from a child that already served other files, so no verdict depends on what came before. A timeout is final.
+fn try_extract_pdf_warm(
+    command: impl FnOnce() -> Command,
+    source: &Path,
+    timeout: Duration,
+) -> Option<Result<crate::pdf::PdfOutcome>> {
+    try_warm(
+        &WARM_PDF,
+        || LineWorker::spawn(command()).map(WarmPdfWorker),
+        |w| &w.0,
+        |w| match w.request(source, timeout)? {
+            PdfEnvelope::Error { error } if w.0.docs_processed > 1 => {
+                Err(anyhow::anyhow!(error).context(TransientExtraction))
+            }
+            envelope => pdf_outcome(envelope),
+        },
+    )
 }
 
 fn status_of(pages: &[Page]) -> &'static str {
@@ -421,26 +501,12 @@ fn reject_missing_import(raw: &str) -> Result<()> {
 }
 
 fn try_extract_warm(python: &Path, source: &Path, timeout: Duration) -> Option<Result<Extraction>> {
-    WARM_WORKER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let worker_opt = slot.as_mut()?;
-        if worker_opt.is_none() {
-            match WarmWorker::spawn(python) {
-                Ok(w) => *worker_opt = Some(w),
-                Err(_) => return None, // Try the one-shot helper if the warm worker could not start.
-            }
-        }
-        let worker = worker_opt.as_mut()?;
-        let res = worker.extract_path(source, timeout);
-        if res.is_err() || worker.docs_processed >= WARM_MAX_DOCS {
-            // Drop kills and waits on the child so the next document respawns a clean worker.
-            *worker_opt = None;
-        }
-        match res {
-            Err(ref err) if is_transient(err) => None,
-            res => Some(res),
-        }
-    })
+    try_warm(
+        &WARM_WORKER,
+        || WarmWorker::spawn(python),
+        |w| &w.0,
+        |w| w.extract_path(source, timeout),
+    )
 }
 
 /// Marks an unavailable extractor or a broken helper connection. Test with [`is_transient`].
@@ -476,10 +542,16 @@ pub enum PdfEnvelope {
     Error { error: String },
 }
 
-/// Body of the `pdf-extract` child: parses one snapshot with PDFium and returns the compact JSON envelope.
-#[must_use]
-pub fn pdf_child_envelope(path: &Path) -> Vec<u8> {
-    let envelope = (|| -> Result<PdfEnvelope> {
+/// One reply line of `pdf-extract --serve`: the envelope, tagged with the request it answers.
+#[derive(Debug, Serialize, Deserialize)]
+struct PdfReply {
+    id: String,
+    #[serde(flatten)]
+    envelope: PdfEnvelope,
+}
+
+fn pdf_envelope(path: &Path) -> PdfEnvelope {
+    (|| -> Result<PdfEnvelope> {
         footnote_core::no_links(path)?;
         let bytes = footnote_core::bounded_read(path)?;
         Ok(match crate::pdf::try_extract_pdf(&bytes)? {
@@ -490,8 +562,27 @@ pub fn pdf_child_envelope(path: &Path) -> Vec<u8> {
     })()
     .unwrap_or_else(|e| PdfEnvelope::Error {
         error: format!("{e:#}"),
-    });
-    serde_json::to_vec(&envelope).unwrap_or_default()
+    })
+}
+
+/// Body of the `pdf-extract` child: parses one snapshot with PDFium and returns the compact JSON envelope.
+#[must_use]
+pub fn pdf_child_envelope(path: &Path) -> Vec<u8> {
+    serde_json::to_vec(&pdf_envelope(path)).unwrap_or_default()
+}
+
+/// Body of the `pdf-extract --serve` child: one JSON-encoded snapshot path per input line, one reply line each, until
+/// the input closes.
+pub fn serve_pdf_extractor(input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+    for line in input.lines() {
+        let id: String = serde_json::from_str(&line?)?;
+        let envelope = pdf_envelope(Path::new(&id));
+        let mut reply = serde_json::to_vec(&PdfReply { id, envelope })?;
+        reply.push(b'\n');
+        output.write_all(&reply)?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
 /// Runs a prepared child with a deadline and an output cap, then parses its envelope. Timeout, crash, oversized or
@@ -523,13 +614,9 @@ fn run_pdf_child(
     serde_json::from_slice(&fs::read(output)?).context("malformed PDF extractor output")
 }
 
-fn extract_pdf_isolated_at(
-    exe: &Path,
-    dir: &Path,
-    source: &Path,
-) -> Result<crate::pdf::PdfOutcome> {
+fn pdf_child_command(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.arg("pdf-extract").arg(source);
+    cmd.arg("pdf-extract");
     // Untrusted bytes: no agent credentials, only the variables PDFium discovery reads.
     footnote_core::helper_env(&mut cmd);
     for key in [
@@ -545,12 +632,10 @@ fn extract_pdf_isolated_at(
     if let Some(value) = std::env::var_os("FOOTNOTE_POLICY_FILE") {
         cmd.env("FOOTNOTE_POLICY_FILE", value);
     }
-    let envelope = run_pdf_child(
-        cmd,
-        &dir.join("output.json"),
-        EXTRACT_TIMEOUT,
-        MAX_OUTPUT_BYTES as u64,
-    )?;
+    cmd
+}
+
+fn pdf_outcome(envelope: PdfEnvelope) -> Result<crate::pdf::PdfOutcome> {
     Ok(match envelope {
         PdfEnvelope::Extracted { extraction } => {
             Extraction::validate_pages(
@@ -563,6 +648,21 @@ fn extract_pdf_isolated_at(
         PdfEnvelope::Unavailable => crate::pdf::PdfOutcome::Unavailable,
         PdfEnvelope::Error { error } => bail!("{error}"),
     })
+}
+
+fn extract_pdf_isolated_at(
+    exe: &Path,
+    dir: &Path,
+    source: &Path,
+) -> Result<crate::pdf::PdfOutcome> {
+    let mut cmd = pdf_child_command(exe);
+    cmd.arg(source);
+    pdf_outcome(run_pdf_child(
+        cmd,
+        &dir.join("output.json"),
+        EXTRACT_TIMEOUT,
+        MAX_OUTPUT_BYTES as u64,
+    )?)
 }
 
 fn extract_pdf_with_fallback(
@@ -588,7 +688,15 @@ pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
             if let Some(exe) = SELF_PDF_EXTRACTOR.get() {
                 return extract_pdf_with_fallback(
                     bytes,
-                    |dir, source| extract_pdf_isolated_at(exe, dir, source),
+                    |dir, source| {
+                        let serve = || {
+                            let mut cmd = pdf_child_command(exe);
+                            cmd.arg("--serve");
+                            cmd
+                        };
+                        try_extract_pdf_warm(serve, source, EXTRACT_TIMEOUT)
+                            .unwrap_or_else(|| extract_pdf_isolated_at(exe, dir, source))
+                    },
                     |dir, source| {
                         let python = python_interpreter().context(TransientExtraction)?;
                         extract_with_python(&python, dir, source, EXTRACT_TIMEOUT)
@@ -640,11 +748,14 @@ mod tests {
     #[test]
     fn warm_ocr_scope_toggles_thread_local_and_cleans_up() {
         assert!(WARM_WORKER.with(|c| c.borrow().is_none()));
+        assert!(WARM_PDF.with(|c| c.borrow().is_none()));
         {
-            let _scope = WarmOcrScope::enter();
+            let _scope = WarmScope::enter();
             assert!(WARM_WORKER.with(|c| matches!(*c.borrow(), Some(None))));
+            assert!(WARM_PDF.with(|c| matches!(*c.borrow(), Some(None))));
         }
         assert!(WARM_WORKER.with(|c| c.borrow().is_none()));
+        assert!(WARM_PDF.with(|c| c.borrow().is_none()));
     }
 
     #[test]
@@ -699,7 +810,7 @@ def extract(path):
 
     fn run_warm_fixture(python: &Path, helper: &str, timeout: Duration) -> Result<Extraction> {
         let dir = tempfile::tempdir().unwrap();
-        let _scope = WarmOcrScope::enter();
+        let _scope = WarmScope::enter();
         let worker = WarmWorker::spawn_with_helper(python, helper).unwrap();
         WARM_WORKER.with(|slot| *slot.borrow_mut() = Some(Some(worker)));
         // A one-shot retry would create output.json before trying to start Python.
@@ -836,6 +947,105 @@ def extract(path):
         };
         assert_eq!(extraction.pages[0].text, "hello");
         assert!(serde_json::from_slice::<PdfEnvelope>(br#"{"outcome":"needs_ocr"}"#).is_ok());
+    }
+
+    /// Stands in for `pdf-extract --serve`: the page text is the child's pid, and the path picks a fault.
+    const PDF_SERVER: &str = r#"
+import json, os, sys, time
+for line in sys.stdin:
+    path = json.loads(line)
+    reply = {'id': path, 'outcome': 'extracted', 'extraction':
+             {'status': 'indexed', 'extractor': 'f', 'pages': [{'page': 1, 'text': str(os.getpid())}]}}
+    if path == 'crash':
+        sys.exit(3)
+    if path == 'stall':
+        time.sleep(60)
+    if path == 'stale':
+        reply['id'] = 'another file'
+    if path == 'error':
+        reply = {'id': path, 'outcome': 'error', 'error': 'bad xref'}
+    print(json.dumps(reply), flush=True)
+"#;
+
+    fn warm_pdf(python: &Path, name: &str) -> Option<Result<String>> {
+        let serve = || {
+            let mut cmd = Command::new(python);
+            cmd.args(["-I", "-c", PDF_SERVER]);
+            cmd
+        };
+        let timeout = if name == "stall" {
+            Duration::from_millis(500)
+        } else {
+            EXTRACT_TIMEOUT
+        };
+        try_extract_pdf_warm(serve, Path::new(name), timeout).map(|outcome| {
+            outcome.map(|o| match o {
+                crate::pdf::PdfOutcome::Extracted(mut e) => e.pages.remove(0).text,
+                other => panic!("unexpected outcome {other:?}"),
+            })
+        })
+    }
+
+    #[test]
+    fn warm_pdf_worker_is_reused_then_replaced_after_faults_and_the_doc_limit() {
+        let Ok(python) = python_interpreter() else {
+            return;
+        };
+        if !python.is_file() {
+            return;
+        }
+        let pid = |name: &str| warm_pdf(&python, name).unwrap().unwrap();
+        assert!(warm_pdf(&python, "outside-scope").is_none());
+        let _scope = WarmScope::enter();
+
+        let first = pid("a");
+        assert_eq!(pid("b"), first, "one child serves the batch");
+
+        // A crash and a reply for another file hand the document to the one-shot path, then respawn.
+        for fault in ["crash", "stale"] {
+            let before = pid("ok");
+            assert!(warm_pdf(&python, fault).is_none(), "{fault}");
+            assert_ne!(pid("ok"), before, "{fault}");
+        }
+
+        let before = pid("ok");
+        let err = warm_pdf(&python, "stall").unwrap().unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(!is_transient(&err));
+        assert_ne!(pid("ok"), before);
+
+        // An error after earlier files is retried one-shot; on a fresh child it is the file's verdict.
+        assert!(warm_pdf(&python, "error").is_none());
+        let err = warm_pdf(&python, "error").unwrap().unwrap_err();
+        assert!(err.to_string().contains("bad xref"), "{err:#}");
+
+        let first = pid("0");
+        for i in 1..WARM_MAX_DOCS {
+            assert_eq!(pid(&i.to_string()), first);
+        }
+        assert_ne!(pid("next"), first, "doc limit recycles the child");
+    }
+
+    #[test]
+    fn pdf_server_answers_each_request_with_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = [dir.path().join("a.pdf"), dir.path().join("b.pdf")];
+        let input: String = missing
+            .iter()
+            .map(|p| serde_json::to_string(p).unwrap() + "\n")
+            .collect();
+        let mut output = Vec::new();
+        serve_pdf_extractor(input.as_bytes(), &mut output).unwrap();
+        let replies: Vec<PdfReply> = output
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        for (reply, path) in replies.iter().zip(&missing) {
+            assert_eq!(Path::new(&reply.id), path);
+            assert!(matches!(reply.envelope, PdfEnvelope::Error { .. }));
+        }
     }
 
     #[test]

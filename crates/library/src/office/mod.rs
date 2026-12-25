@@ -13,6 +13,7 @@ use crate::extract::{self, Extraction};
 use anyhow::{Context, Result, bail};
 use std::{
     borrow::Cow,
+    collections::HashMap,
     io::{Cursor, Read},
 };
 use zip::ZipArchive;
@@ -40,28 +41,55 @@ pub fn extract_office(bytes: &[u8], ext: &str) -> Result<Extraction> {
     Extraction::from_pages(pages, OFFICE_EXTRACTOR)
 }
 
-fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Option<String>> {
-    let Ok(file) = archive.by_name(name) else {
-        return Ok(None);
+/// A validated archive, holding the parts validation already inflated so the extractor does not inflate them again.
+struct BoundedZip<'a> {
+    archive: ZipArchive<Cursor<&'a [u8]>>,
+    inflated: HashMap<usize, Vec<u8>>,
+}
+
+fn read_zip_entry(zip: &mut BoundedZip<'_>, name: &str) -> Result<Option<String>> {
+    let kept = zip
+        .archive
+        .index_for_name(name)
+        .and_then(|i| zip.inflated.remove(&i));
+    let buf = match kept {
+        Some(buf) => buf,
+        None => {
+            let Ok(file) = zip.archive.by_name(name) else {
+                return Ok(None);
+            };
+            // Cap initial allocation so a forged ZIP header cannot pre-allocate 16 MiB for a tiny entry.
+            let cap = (file.size().min(64 * 1024)) as usize;
+            let mut buf = Vec::with_capacity(cap);
+            file.take(MAX_XML_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)
+                .with_context(|| format!("reading {name}"))?;
+            if buf.len() as u64 > MAX_XML_BYTES {
+                bail!("zip entry {name} exceeded XML size limit");
+            }
+            buf
+        }
     };
-    // Cap initial allocation so a forged ZIP header cannot pre-allocate 16 MiB for a tiny entry.
-    let cap = (file.size().min(64 * 1024)) as usize;
-    let mut buf = Vec::with_capacity(cap);
-    file.take(MAX_XML_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)
-        .with_context(|| format!("reading {name}"))?;
-    if buf.len() as u64 > MAX_XML_BYTES {
-        bail!("zip entry {name} exceeded XML size limit");
-    }
     let text = String::from_utf8(buf).with_context(|| format!("decoding UTF-8 in {name}"))?;
     Ok(Some(text))
 }
 
-fn open_bounded_zip<'a>(bytes: &'a [u8], label: &str) -> Result<ZipArchive<Cursor<&'a [u8]>>> {
+fn open_bounded_zip<'a>(bytes: &'a [u8], label: &str) -> Result<BoundedZip<'a>> {
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).with_context(|| format!("opening {label} zip"))?;
-    validate_zip_bounds(&mut archive, label)?;
-    Ok(archive)
+    let inflated = validate_zip_bounds(&mut archive, label)?;
+    Ok(BoundedZip { archive, inflated })
+}
+
+/// The parts the extractor for `label` reads itself; validation keeps their bytes.
+fn is_read_part(label: &str, name: &str) -> bool {
+    match label {
+        ".docx" => name == "word/document.xml",
+        ".pptx" => name.starts_with("ppt/slides/") || name.starts_with("ppt/notesSlides/"),
+        ".xlsx" => name.ends_with(".rels") || name == "xl/workbook.xml",
+        ".ods" => name == "content.xml",
+        _ => false,
+    }
 }
 
 fn zip_entry_name(
@@ -94,7 +122,10 @@ fn is_unread_media(name: &str) -> bool {
     media_ext || (in_media_dir && !xml_like)
 }
 
-fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> Result<()> {
+fn validate_zip_bounds(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    label: &str,
+) -> Result<HashMap<usize, Vec<u8>>> {
     let entry_count = archive.len();
     if entry_count > MAX_ZIP_ENTRIES {
         bail!("{label} zip exceeds {MAX_ZIP_ENTRIES} entries");
@@ -103,8 +134,9 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> 
     // Pass 1: fail closed on declared header sizes before decompressing any bytes.
     let mut declared_total: u64 = 0;
     for i in 0..entry_count {
+        // Central-directory lookup: nothing is opened or decompressed here.
         let entry = archive
-            .by_index(i)
+            .by_index_data(i)
             .with_context(|| format!("inspecting {label} zip entry #{i}"))?;
         let entry_name = zip_entry_name(entry.name(), i);
         let declared = entry.size();
@@ -117,12 +149,13 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> 
         }
     }
 
-    // Pass 2: verify actual decompressed stream lengths via bounded sink copy so
+    // Pass 2: verify actual decompressed stream lengths via bounded copy so
     // forged ZIP headers cannot bypass the per-entry or cumulative limits.
     // Embedded media is never opened by any extractor or by calamine, so it is
     // not inflated (a forged header there cannot hurt); its declared size still
     // counted in pass 1. Unnamed or unreadable names fail closed (inflated).
     let mut actual_total: u64 = 0;
+    let mut inflated = HashMap::new();
     for i in 0..entry_count {
         if label != ".xlsx"
             && let Some(Ok(name)) = archive.name_for_index(i)
@@ -136,9 +169,15 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> 
         let entry_name = zip_entry_name(entry.name(), i);
         let remaining_total = MAX_ZIP_TOTAL_BYTES.saturating_sub(actual_total);
         let entry_limit = MAX_XML_BYTES.min(remaining_total);
+        let keep = is_read_part(label, &entry_name);
         let mut limited = entry.take(entry_limit.saturating_add(1));
-        let written = std::io::copy(&mut limited, &mut std::io::sink())
-            .with_context(|| format!("decompressing {label} zip entry {entry_name}"))?;
+        let mut kept = Vec::new();
+        let written = if keep {
+            limited.read_to_end(&mut kept).map(|n| n as u64)
+        } else {
+            std::io::copy(&mut limited, &mut std::io::sink())
+        }
+        .with_context(|| format!("decompressing {label} zip entry {entry_name}"))?;
         if written > MAX_XML_BYTES {
             bail!("{label} zip entry {entry_name} exceeded decompressed size limit");
         }
@@ -146,7 +185,10 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> 
         if actual_total > MAX_ZIP_TOTAL_BYTES {
             bail!("{label} zip total decompressed size exceeded limit");
         }
+        if keep {
+            inflated.insert(i, kept);
+        }
     }
 
-    Ok(())
+    Ok(inflated)
 }

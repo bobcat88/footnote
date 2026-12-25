@@ -2897,10 +2897,18 @@ fn run_cli(cli: Cli) {
     }
     #[cfg(feature = "library")]
     {
-        if let Action::PdfExtract { path } = &cli.command {
+        if let Action::PdfExtract { path, .. } = &cli.command {
             use std::io::Write;
-            let bytes = footnote_library::extract::pdf_child_envelope(path);
-            if let Err(e) = std::io::stdout().write_all(&bytes) {
+            let written = match path {
+                Some(path) => std::io::stdout()
+                    .write_all(&footnote_library::extract::pdf_child_envelope(path)),
+                // Clap allows no path only with `--serve`.
+                None => footnote_library::extract::serve_pdf_extractor(
+                    std::io::stdin().lock(),
+                    std::io::stdout().lock(),
+                ),
+            };
+            if let Err(e) = written {
                 eprintln!("footnote: write pdf-extract output: {e}");
                 std::process::exit(1);
             }
