@@ -302,7 +302,10 @@ pub(super) fn probe_workspace_capabilities_with_code(
     #[cfg(feature = "library")]
     let docs = probe_cached_docs(state, main_root);
     #[cfg(not(feature = "library"))]
-    let docs: Vec<String> = Vec::new();
+    let docs: Vec<String> = {
+        let _ = state;
+        Vec::new()
+    };
     let mut line = format_workspace_capabilities(code, &docs)?;
     for part in collect_orientation_parts(main_root, repo) {
         let candidate = format!("{}; {part}.", line.trim_end_matches('.'));

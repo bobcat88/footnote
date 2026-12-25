@@ -598,7 +598,6 @@ fn memory(state: &Path) -> Result<Value> {
 /// Prompts that received memories this week, from the hook's activity log.
 #[cfg(feature = "memory")]
 fn recalls_last_week(state: &Path) -> Value {
-    use std::io::BufRead;
     #[derive(serde::Deserialize)]
     struct ActivityRecallRow<'a> {
         #[serde(borrow)]
@@ -606,23 +605,23 @@ fn recalls_last_week(state: &Path) -> Value {
         t: Option<u64>,
     }
 
-    let Ok(file) = std::fs::File::open(state.join("memory-hook/activity.jsonl")) else {
+    let path = state.join("memory-hook/activity.jsonl");
+    let Ok(bytes) =
+        footnote_core::no_links(&path).and_then(|()| footnote_core::bounded_read(&path))
+    else {
         return json!(0);
     };
-    let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
     let now_ms = footnote_core::now_ms();
     let since = now_ms.saturating_sub(7 * 24 * 3600 * 1000);
     let mut n = 0usize;
-    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+    for line in String::from_utf8_lossy(&bytes).lines() {
         if line.contains("\"recall\"")
-            && let Ok(row) = serde_json::from_str::<ActivityRecallRow<'_>>(&line)
+            && let Ok(row) = serde_json::from_str::<ActivityRecallRow<'_>>(line)
             && row.event.as_deref() == Some("recall")
             && row.t.is_some_and(|t| t >= since)
         {
             n += 1;
         }
-        line.clear();
     }
     json!(n)
 }
@@ -632,6 +631,23 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn recalls_last_week_reads_past_an_invalid_utf8_byte() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("memory-hook");
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = format!(
+            "{{\"event\":\"recall\",\"t\":{}}}\n",
+            footnote_core::now_ms()
+        );
+        let mut log = row.clone().into_bytes();
+        log.extend_from_slice(b"\xff\n");
+        log.extend_from_slice(row.as_bytes());
+        std::fs::write(dir.join("activity.jsonl"), log).unwrap();
+        assert_eq!(recalls_last_week(state.path()), json!(2));
+    }
 
     fn create_dummy_exec(dir: &Path, base: &str, bytes: &[u8]) -> PathBuf {
         #[cfg(windows)]
