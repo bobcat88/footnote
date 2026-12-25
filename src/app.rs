@@ -2156,14 +2156,16 @@ fn diff_anchored_memories(
             .chars()
             .take(300)
             .collect();
-        json!({
+        let mut item = json!({
             "id": m["id"],
             "kind": m["kind"],
             "scope": m["scope"],
             "observed_at": m["observed_at"],
             "tags": m["tags"],
             "text": text,
-        })
+        });
+        crate::memory::carry_external_origin(m, &mut item);
+        item
     };
     let recency_cmp = |a: &Value, b: &Value| {
         b["observed_at"]

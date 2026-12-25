@@ -462,7 +462,7 @@ fn query_anchored_memories(
                 _ => 0,
             };
             let observed = m["observed_at"].as_str().unwrap_or("").to_string();
-            let item = json!({
+            let mut item = json!({
                 "id": id,
                 "kind": kind,
                 "scope": scope,
@@ -470,6 +470,7 @@ fn query_anchored_memories(
                 "anchor": anchor,
                 "text": super::truncate_chars(m["text"].as_str().unwrap_or(""), MAX_SNIPPET_CHARS),
             });
+            footnote_memory::carry_external_origin(&m, &mut item);
             seen.entry(id).or_insert((priority, observed, id, item));
         }
     }

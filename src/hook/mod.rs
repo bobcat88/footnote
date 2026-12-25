@@ -90,7 +90,7 @@ fn is_prompt_name(name: &str, extra: &[u8]) -> bool {
 const SKILL_EDIT: &str = r#"Footnote: you read the skill "{name}" ({path}) and {failure} failed. Decide whether the skill itself was wrong or missed a step, not your own code or input. If it was, fix it with footnote_skill_edit (MCP server footnote-memory): change only {target}, and add nothing unrelated to this failure; name "{name}", scope "{project}" if the fix only holds for this project or "global", the full new text of each file you change, and one paragraph on what failed and why. Script changes, and rewrites of more than that step, wait for the user's review. If the skill was right, change nothing. Tell the user in one short line what you did. Then stop."#;
 #[cfg(feature = "library")]
 const SKILLS_REVIEW: &str = "Footnote: {n} change(s) an agent made to skill scripts are waiting for the user's review and are not used until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote skills approve <name>` serves one, `footnote skills reject <name>` refuses it).";
-const REVIEW: &str = "Footnote: {n} global preferences that agents saved are waiting for the user's review, and no agent sees them until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote memory-restore <id>` approves one, `footnote forget <id>` rejects it).";
+const REVIEW: &str = "Footnote: {n} memories that agents saved are waiting for the user's review, and no agent sees them until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote memory-restore <id>` approves one, `footnote forget <id>` rejects it).";
 const KEYWORD_ONLY: &str = "Footnote: recall is keyword only, because the configured model {model} runs through the optional GGUF runtime (llama.cpp), which this installation cannot load, and new memories get no vectors. Tell the user in one line, and that `footnote plugins install gguf-runtime --yes` (in a release build, or a local build with `--features llama`) installs it and automatically backfills missing vectors in the background.";
 const KEYWORD_ONLY_OUTDATED: &str = "Footnote: recall is keyword only, because the installed GGUF runtime (llama.cpp) needs updating for this engine to load {model}, and new memories get no vectors. Tell the user in one line, and that `footnote update --refresh-plugins` (or `footnote plugins upgrade --yes`) updates it and automatically backfills missing vectors in the background.";
 
@@ -888,6 +888,29 @@ fn handle_event_with_env(
     event: &Value,
     env: Option<EnvLookup<'_>>,
 ) -> Result<Option<Value>> {
+    // The MCP server reads this when it saves, to know which session is asking (#988).
+    if e.has_session_id
+        && matches!(
+            e.name.as_str(),
+            "SessionStart" | "UserPromptSubmit" | "PreInvocation" | "Stop"
+        )
+        && let Some(process) = crate::session_context::agent_process()
+    {
+        // Claude Code runs one conversation per process and gives its hooks the current session ID, so its `/clear`
+        // and resume replace the session. From another host, a new session ID may be a second conversation.
+        let claude = env.map_or_else(
+            || std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
+            |get| get("CLAUDE_CODE_SESSION_ID"),
+        );
+        let replaces = e.name == "SessionStart"
+            && matches!(e.source.as_str(), "clear" | "resume" | "fork")
+            && claude.as_deref() == Some(e.session.as_str());
+        if let Err(err) =
+            crate::session_context::note_agent_session(state, process, &e.session, replaces)
+        {
+            log_hook_error(state, &err);
+        }
+    }
     if e.name == "PreToolUse" {
         return handle_pre_tool_use(state, s, e, event);
     }

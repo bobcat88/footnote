@@ -187,6 +187,36 @@ With `memory.skill_rewrite` on (off by default), agents get `footnote_skill_edit
 - Footnote resolves all case variants of the root `SKILL.md` to the same file for review and writing. A change must name that file only once.
 - **What remains:** the shell check inspects a bounded amount of literal command text and recognizes known network commands and inline code patterns. A session can still read untrusted content through an unrecognized command or an already-local file. Small Markdown changes from a clean session can go live without review. They stay confined to `skills/agent/`, audited in revision history, graded by a 5-use trial, and reversible. Keep `memory.skill_rewrite` off unless needed, and review pending diffs before approving.
 
+## Memories saved after external reads
+
+A memory an agent saves over MCP is checked against the same session records as its skill edits. When the session is marked as having read external content, or its trust cannot be verified (no session ID while a recent session is marked, or records that cannot be read):
+
+- A `preference` in any scope, a `binding` memory, and a memory that supersedes another wait in `footnote memory-review`. The memory being replaced stays in use until you approve with `footnote memory-restore <id>`; `footnote forget <id>` rejects the proposal. One exception keeps handoffs working: a `session` note that supersedes a `session` note with no `binding`, `locked`, `guarded`, `project-context` or `handoff` tag goes live, labelled.
+- Other memories (`fact`, `fix`, `session`) are saved at once and labelled `mcp, after <source>` or `mcp, unverified` wherever they are recalled or injected into a session. The source name is reduced to plain characters and 32 of them. A merge keeps the label.
+
+A replacement made with `memory-clean --supersede` keeps the label too. Memories written at the command line are not affected. A build without Footnote Library records no external reads, so this check does not apply to it.
+
+**When a read is recorded.** The post-tool hook records web tools, external MCP tools and shell downloads as each one finishes, and the scan of the session file at `Stop` stays as a second record. A save issued in the same batch of parallel calls as a read is not affected by it. Run `footnote install --memory` after an update so that the installed matchers match this version; `footnote status` shows `hooks_outdated` for an agent whose matcher does not.
+
+| Agent | Recorded as the tool finishes |
+|---|---|
+| Claude Code | `WebFetch`, `WebSearch`, external MCP tools, `Bash` and `PowerShell` downloads |
+| Grok | the same, through Claude Code's hooks file |
+| Codex | external MCP tools and shell downloads. Its hosted web search runs no hook, so it is recorded at `Stop`. Codex asks you to review changed hooks before it runs them |
+| Antigravity | `search_web`, `read_url_content`, browser navigation, external MCP tools and resources, `run_command` downloads |
+| DeepSeek Harness | `web_search`, `web_fetch`, external MCP tools, shell downloads |
+
+**Which session is asking.** The hooks record the session each agent process is in, under `<state>/agent-sessions/`, by process ID and start time. When something is saved, the MCP server (its proxy, when the daemon serves it) finds the same agent process and reads that record, so memory review and skill edits use the same session. Records are written when the session changes, and at most 256 are kept for 14 days.
+
+- Claude Code's `/clear` and resume move the record to the new session.
+- From any other agent, a second session ID in one process leaves that process unverified, because it may be a second conversation. This includes an app that holds several conversations in one process.
+- Without a record, the session ID from the server's environment is used; without that, the session is unverified. A record that cannot be read gives no session ID.
+- An unverified session is treated as having read external content when any session of the last seven days did.
+
+The records are not a boundary against a process running as the same user, including an agent's own shell: it can rewrite a record, give the hook a made-up event, or delete the trust records.
+
+**Limits.** Review covers what is saved: `footnote_forget` is not held, so an agent can retire a memory and save another in its place. The new one is labelled, and `footnote memory-restore <id>` brings the old one back.
+
 ## PDF extraction
 
 On Windows, native extraction loads PDFium through the explicit override or

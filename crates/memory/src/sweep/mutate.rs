@@ -211,6 +211,13 @@ pub fn supersede_memory(
     let mut batch = SaveBatch::new(&live, "cli", None);
     let parsed = parse_remember_item(&live, &item, "cli", None)?;
     batch.save(&live, parsed)?;
+    // The replacement of a memory saved after an external read keeps its label (#988).
+    live.execute(
+        "UPDATE memory_origin SET origin=(SELECT origin FROM memory_origin WHERE source_id=?1)
+         WHERE source_id IN (SELECT source_id FROM memories WHERE supersedes=?1)
+           AND EXISTS(SELECT 1 FROM memory_origin WHERE source_id=?1 AND origin LIKE ?2)",
+        params![source, format!("{}%", crate::metadata::EXTERNAL_ORIGIN)],
+    )?;
     live.commit()?;
     let report = post_commit_enrich(c, batch, models);
     let created = report["stored"]

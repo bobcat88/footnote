@@ -5,6 +5,14 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## Unreleased
+
+### Security
+
+- **Review for memories saved after external reads:** when an agent saves memories in a session that read external content, or whose trust cannot be verified, a preference, a `binding` memory or a memory that supersedes another now waits in `footnote memory-review`, and the tool reply says why. A session note that replaces an untagged session note goes live, so handoffs keep working. Other memories are saved as before and carry a short label (`mcp, after <source>` or `mcp, unverified`) wherever they are recalled or injected into a session. Sessions without external reads, and anything you write at the command line, are unchanged.
+- **The memory server knows which session is asking:** the hooks record the session of each agent process, so a session that read nothing external saves as before, including after `/clear` in Claude Code. Skill edits use the same identity.
+- **External reads are recorded as they happen:** the memory hook now runs after web tools, external MCP tools and PowerShell or DeepSeek shell commands, so a read counts in the same turn. Run `footnote install --memory` after updating; `footnote status` shows `hooks_outdated` where the earlier hooks are still installed.
+
 ## 0.35.5 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.35.5.html) (Wave 29, MR !705, 5 issues closed).

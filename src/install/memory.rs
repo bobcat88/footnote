@@ -147,19 +147,101 @@ pub(super) static CLAUDE_PRE_MATCHER: std::sync::LazyLock<String> =
             &["Bash", ".*create_issue$"],
         ])
     });
+/// Web tools whose result comes from outside this machine, as Claude Code, Grok and DeepSeek Harness name them.
+#[cfg(feature = "memory")]
+const WEB_TOOLS: &[&str] = &["WebFetch", "WebSearch", "web_fetch", "web_search"];
+
+/// Footnote's own MCP servers, as a tool name continues after `mcp__`. Their tools never run the post-tool hook.
+#[cfg(feature = "memory")]
+const OWN_MCP: &[&str] = &["footnote__", "footnote-memory__", "footnote_memory__"];
+
+/// A regex for any text that does not start with one of `words`, written without lookaround, which Codex's matcher
+/// does not have.
+#[cfg(feature = "memory")]
+fn not_starting(words: &[&str]) -> String {
+    let mut rest = std::collections::BTreeMap::<char, Vec<&str>>::new();
+    for word in words {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            rest.entry(first).or_default().push(chars.as_str());
+        }
+    }
+    let class: String = rest
+        .keys()
+        .map(|&c| {
+            if c == '-' {
+                "\\-".into()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    let mut alternatives = vec![format!("[^{class}]")];
+    for (first, after) in &rest {
+        if !after.iter().any(|a| a.is_empty()) {
+            alternatives.push(format!("{first}{}", not_starting(after)));
+        }
+    }
+    format!("(?:{})", alternatives.join("|"))
+}
+
+/// Every MCP tool but Footnote's own, as Claude Code and Codex name them.
+#[cfg(feature = "memory")]
+fn external_mcp() -> String {
+    format!("^mcp__{}", not_starting(OWN_MCP))
+}
+
+/// Edits and shell, plus the web and external MCP tools whose reads the hook records when they finish (#988). The
+/// names are anchored: once a matcher holds a regex, a bare `Write` would also match `TodoWrite`.
+#[cfg(feature = "memory")]
+fn claude_post_matcher(shells: &[&str]) -> String {
+    let names = crate::run::join_tool_matcher(&[
+        crate::run::CLAUDE_EDIT_TOOLS,
+        crate::run::AGY_EDIT_TOOLS,
+        shells,
+        WEB_TOOLS,
+    ]);
+    format!("^({names})$|{}", external_mcp())
+}
+
 #[cfg(feature = "memory")]
 pub(super) static CLAUDE_POST_MATCHER: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        crate::run::join_tool_matcher(&[
-            crate::run::CLAUDE_EDIT_TOOLS,
-            crate::run::AGY_EDIT_TOOLS,
-            &["Bash", "run_command"],
-        ])
-    });
-/// Codex's tool hooks, the same before and after the call.
+    std::sync::LazyLock::new(|| claude_post_matcher(&["Bash", "run_command", "PowerShell"]));
+/// DeepSeek Harness's bridge passes its own tool names, whose shells are lower case.
+#[cfg(feature = "memory")]
+pub(super) static DSH_POST_MATCHER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    claude_post_matcher(&["Bash", "run_command", "PowerShell", "bash", "pwsh", "shell"])
+});
+/// Codex's tool hooks before the call.
 #[cfg(feature = "memory")]
 pub(super) static CODEX_MATCHER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     crate::run::join_tool_matcher(&[crate::run::CLAUDE_EDIT_TOOLS, &["Bash"]])
+});
+/// After the call, external MCP tools too. Codex runs its hosted web search without any hook.
+#[cfg(feature = "memory")]
+pub(super) static CODEX_POST_MATCHER: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{}|{}", CODEX_MATCHER.as_str(), external_mcp()));
+/// Antigravity names an eagerly loaded MCP tool `mcp_<server>_<tool>` and reaches the others through `call_mcp_tool`.
+#[cfg(feature = "memory")]
+pub(super) static AGY_POST_MATCHER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let names = crate::run::join_tool_matcher(&[
+        crate::run::AGY_EDIT_TOOLS,
+        &[
+            "run_command",
+            "search_web",
+            "read_url_content",
+            "browser_navigate",
+            "browser_subagent",
+            "call_mcp_tool",
+            "read_resource",
+        ],
+    ]);
+    let own = [
+        "footnote_footnote_",
+        "footnote-memory_footnote_",
+        "footnote_memory_footnote_",
+    ];
+    format!("{names}|^mcp_{}.*", not_starting(&own))
 });
 
 /// The same three events everywhere: pack at start, recall per prompt, and at Stop the request that makes the agent save
@@ -184,9 +266,9 @@ pub(super) const DSH_TAIL: &str = "failOnStartupError: false\n";
 /// The tool hooks a Claude-format hooks file gets, and whether the agent has a `PostToolUseFailure` event.
 #[cfg(feature = "memory")]
 pub(super) struct ToolMatchers {
-    pre: &'static str,
-    post: &'static str,
-    failure_event: bool,
+    pub(super) pre: &'static str,
+    pub(super) post: &'static str,
+    pub(super) failure_event: bool,
 }
 
 #[cfg(feature = "memory")]
@@ -297,7 +379,7 @@ pub(super) fn memory_agents(home: &Path) -> Vec<MemoryAgent> {
         hooks: (
             HookFile::Claude(ToolMatchers {
                 pre: CODEX_MATCHER.as_str(),
-                post: CODEX_MATCHER.as_str(),
+                post: CODEX_POST_MATCHER.as_str(),
                 failure_event: false,
             }),
             codex.join("hooks.json"),
@@ -318,7 +400,10 @@ pub(super) fn memory_agents(home: &Path) -> Vec<MemoryAgent> {
         installable: patch.exists(),
         mcp: (McpFile::DeepSeekPatch, patch),
         hooks: (
-            HookFile::Bridge(claude_matchers()),
+            HookFile::Bridge(ToolMatchers {
+                post: DSH_POST_MATCHER.as_str(),
+                ..claude_matchers()
+            }),
             home.join(".dsh").join("footnote-memory-hooks.json"),
         ),
         remember: None,
@@ -940,6 +1025,23 @@ pub(super) fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
         .exists()
 }
 
+/// Whether the memory hook in `text` still has another post-tool matcher than this version installs, so it would
+/// record an external read late (#988). `events` is where the file keeps its hook events.
+#[cfg(feature = "memory")]
+fn post_matcher_outdated(text: &str, events: &str, want: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|v| {
+        !v[events]["PostToolUse"].as_array().is_some_and(|groups| {
+            groups.iter().any(|g| {
+                g["matcher"] == want
+                    && g["hooks"].as_array().is_some_and(|h| {
+                        h.iter()
+                            .any(|h| h["command"].as_str().is_some_and(is_memory_hook))
+                    })
+            })
+        })
+    })
+}
+
 /// Where Footnote Memory is registered, read-only (`footnote status`).
 #[cfg(feature = "memory")]
 pub fn memory_registrations() -> Result<Value> {
@@ -1018,6 +1120,19 @@ pub(super) fn memory_registrations_in(home: &Path, state: Option<&Path>) -> Resu
             _ => has_hooks(hooks_path),
         };
         let mut row = json!({"agent": agent.name, "mcp_server": mcp_server, "hooks": hooks});
+        let (events, want) = match hook_file {
+            HookFile::Claude(m) | HookFile::Bridge(m) => ("hooks", m.post),
+            HookFile::Shared => ("hooks", CLAUDE_POST_MATCHER.as_str()),
+            HookFile::Antigravity => (MEMORY_SERVER, AGY_POST_MATCHER.as_str()),
+        };
+        if hooks
+            && cached_config_check(hooks_path, 5, |text| {
+                post_matcher_outdated(text, events, want)
+            })
+        {
+            row["hooks_outdated"] = json!(true);
+            row["fix"] = json!("footnote install --memory");
+        }
         if let Some(sessions) = &agent.trust_sessions {
             // With Memory off the hook writes nothing, so its absence would prove nothing.
             let untrusted = hooks

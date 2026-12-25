@@ -1701,7 +1701,7 @@ fn five_pending_global_preferences_remind_the_user_at_session_start() {
     propose(5); // the same four again, plus a fifth
     let start = hook(state, event_in("s2", "SessionStart", ""));
     assert!(
-        start.contains("5 global preferences") && !start.contains("Agent-proposed"),
+        start.contains("5 memories that agents saved") && !start.contains("Agent-proposed"),
         "{start}"
     );
 }

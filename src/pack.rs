@@ -74,6 +74,8 @@ struct MemoryItem {
     tags: Vec<String>,
     text: String,
     reason: &'static str,
+    /// The stored origin of a memory saved after an external read, shown with it.
+    external: Option<String>,
     #[cfg(feature = "memory")]
     tier: u8,
     #[cfg(feature = "memory")]
@@ -996,7 +998,9 @@ fn collect_memories(
         let is_decision = is_decision_memory(&kind, &tags);
         let is_project_scope = effective_scope != "global" && scope == effective_scope;
         let overlap = keyword_overlap(&text, task_tokens);
+        let external = footnote_memory::external_origin(&v["origin"]).map(str::to_string);
         Some(MemoryItem {
+            external,
             id,
             kind,
             scope,
@@ -1224,11 +1228,15 @@ fn format_memory_line(item: &MemoryItem, max_text_bytes: usize) -> String {
         item.kind.as_str()
     };
     let text = truncate_utf8_bytes(&item.text, max_text_bytes);
-    format!("- [#{} {badge} {}] {text}\n", item.id, item.scope)
+    let by = item
+        .external
+        .as_ref()
+        .map_or_else(String::new, |o| format!(" · {o}"));
+    format!("- [#{} {badge} {}{by}] {text}\n", item.id, item.scope)
 }
 
 fn memory_to_json(item: &MemoryItem) -> Value {
-    json!({
+    let mut row = json!({
         "id": item.id,
         "kind": item.kind,
         "scope": item.scope,
@@ -1236,7 +1244,11 @@ fn memory_to_json(item: &MemoryItem) -> Value {
         "tags": item.tags,
         "match": item.reason,
         "text": truncate_utf8_bytes(&item.text, 240),
-    })
+    });
+    if let Some(origin) = &item.external {
+        row["origin"] = json!(origin);
+    }
+    row
 }
 
 fn format_edge_group(list: &[String], total: usize, label: &str) -> Option<String> {
@@ -1731,6 +1743,7 @@ mod tests {
             text: "Locked decision with enough detail to exceed a tight byte budget cleanly."
                 .into(),
             reason: "locked",
+            external: None,
             #[cfg(feature = "memory")]
             tier: 0,
             #[cfg(feature = "memory")]

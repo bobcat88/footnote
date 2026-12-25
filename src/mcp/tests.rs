@@ -1261,6 +1261,8 @@ fn footnote_route_returns_advisory_and_logs_without_raw_task() {
         context_binding: None,
         #[cfg(feature = "memory")]
         handoff_thread: None,
+        #[cfg(feature = "memory")]
+        agent_process: None,
         window: false,
         internal: false,
     };
@@ -1309,6 +1311,8 @@ fn footnote_route_advisory_host_and_unknown_provider() {
         context_binding: None,
         #[cfg(feature = "memory")]
         handoff_thread: None,
+        #[cfg(feature = "memory")]
+        agent_process: None,
         window: false,
         internal: false,
     };
@@ -1532,6 +1536,8 @@ fn footnote_route_golden_output() {
             context_binding: None,
             #[cfg(feature = "memory")]
             handoff_thread: None,
+            #[cfg(feature = "memory")]
+            agent_process: None,
             window: false,
             internal: false,
         };
@@ -1565,6 +1571,8 @@ fn routing_outcome_mcp_tool_links_to_footnote_route_decision() {
         context_binding: None,
         #[cfg(feature = "memory")]
         handoff_thread: None,
+        #[cfg(feature = "memory")]
+        agent_process: None,
         window: false,
         internal: false,
     };
@@ -1671,6 +1679,8 @@ fn footnote_route_estimator_shadow_logs_would_switch_without_changing_pick() {
         context_binding: None,
         #[cfg(feature = "memory")]
         handoff_thread: None,
+        #[cfg(feature = "memory")]
+        agent_process: None,
         window: false,
         internal: false,
     };
