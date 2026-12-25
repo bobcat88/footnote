@@ -50,6 +50,25 @@ const SECRET_PREFIXES: [&str; 10] = [
     "eyJ",
 ];
 
+/// Vendor credential prefixes merged into `secret_prefix_automaton()`, with the minimum tail
+/// length and the extra tail bytes allowed beside ASCII alphanumerics: GitLab, Slack, Google,
+/// npm and Stripe keys.
+const VENDOR_PREFIXES: [(&str, usize, &[u8]); 13] = [
+    ("glpat-", 20, b"_-"),
+    ("xoxb-", 10, b"-"),
+    ("xoxp-", 10, b"-"),
+    ("xoxa-", 10, b"-"),
+    ("xoxs-", 10, b"-"),
+    ("AIza", 35, b"_-"),
+    ("npm_", 30, b""),
+    ("sk_live_", 16, b""),
+    ("sk_test_", 16, b""),
+    ("rk_live_", 16, b""),
+    ("rk_test_", 16, b""),
+    ("pk_live_", 16, b""),
+    ("pk_test_", 16, b""),
+];
+
 #[expect(
     clippy::expect_used,
     reason = "static credential prefix list is infallible"
@@ -59,12 +78,16 @@ fn secret_prefix_automaton() -> &'static aho_corasick::AhoCorasick {
     AC.get_or_init(|| {
         aho_corasick::AhoCorasick::builder()
             .match_kind(aho_corasick::MatchKind::Standard)
-            .build(SECRET_PREFIXES)
+            .build(
+                SECRET_PREFIXES
+                    .into_iter()
+                    .chain(VENDOR_PREFIXES.iter().map(|&(p, _, _)| p)),
+            )
             .expect("static credential prefixes build")
     })
 }
 
-/// Does the credential prefix `SECRET_PREFIXES[pattern]` at the start of `rest` begin a secret?
+/// Does the credential prefix at `pattern` in `secret_prefix_automaton()` begin a secret?
 /// `rest` starts at a word boundary; this holds the length and charset rules of each prefix.
 fn secret_prefix_matches(pattern: usize, rest: &str) -> bool {
     let tail_len = |from: usize, extra: &[u8]| {
@@ -97,7 +120,7 @@ fn secret_prefix_matches(pattern: usize, rest: &str) -> bool {
                 >= 20
         }
         // JWT: three dot-separated base64url parts.
-        _ => {
+        9 => {
             let len = rest
                 .bytes()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'-' | b'.'))
@@ -112,10 +135,14 @@ fn secret_prefix_matches(pattern: usize, rest: &str) -> bool {
                         && p3.len() >= 10
             )
         }
+        _ => {
+            let (prefix, min_tail, extra) = VENDOR_PREFIXES[pattern - SECRET_PREFIXES.len()];
+            tail_len(prefix.len(), extra) >= min_tail
+        }
     }
 }
 
-/// Single pass over `text` for a credential prefix at a left word boundary with a valid tail.
+/// Single pass over `text` for a credential or vendor prefix at a left word boundary with a valid tail.
 fn secret_prefix_scan(text: &str) -> bool {
     let b = text.as_bytes();
     // Overlapping search: a prefix rejected at one position must not hide one starting inside it.
@@ -128,6 +155,130 @@ fn secret_prefix_scan(text: &str) -> bool {
         })
 }
 
+const KW_PEM: u32 = 1 << 0;
+const KW_URL: u32 = 1 << 1;
+const KW_AUTH: u32 = 1 << 2;
+const KW_KV_STEM: u32 = 1 << 3;
+const KW_IBAN: u32 = 1 << 4;
+const KW_CARD_CTX: u32 = 1 << 5;
+const KW_CARD_CVV: u32 = 1 << 6;
+const KW_SSN_CTX: u32 = 1 << 7;
+const KW_SSN_MARKER: u32 = 1 << 8;
+const KW_BANK_STMT: u32 = 1 << 9;
+const KW_BANK_PHRASE: u32 = 1 << 10;
+const KW_BANK_LABEL: u32 = 1 << 11;
+
+const KEYWORD_PREFILTER: &[(&str, u32)] = &[
+    // Credential keywords
+    ("-----begin ", KW_PEM),
+    ("://", KW_URL),
+    ("authorization", KW_AUTH),
+    ("secret", KW_KV_STEM),
+    ("token", KW_KV_STEM),
+    ("password", KW_KV_STEM),
+    ("passwd", KW_KV_STEM),
+    ("credential", KW_KV_STEM),
+    ("api_key", KW_KV_STEM),
+    ("api-key", KW_KV_STEM),
+    ("apikey", KW_KV_STEM),
+    ("private_key", KW_KV_STEM),
+    ("private-key", KW_KV_STEM),
+    ("privatekey", KW_KV_STEM),
+    // IBAN
+    ("iban", KW_IBAN),
+    // Payment card
+    ("credit card", KW_CARD_CTX),
+    ("debit card", KW_CARD_CTX),
+    ("card number", KW_CARD_CTX),
+    ("visa", KW_CARD_CTX),
+    ("mastercard", KW_CARD_CTX),
+    ("amex", KW_CARD_CTX),
+    ("cvv", KW_CARD_CTX | KW_CARD_CVV),
+    ("cvc", KW_CARD_CTX | KW_CARD_CVV),
+    // SSN / Tax ID ("ro fiscal" covers both "numéro fiscal" and "numero fiscal" in any case)
+    ("social security", KW_SSN_CTX | KW_SSN_MARKER),
+    ("ssn", KW_SSN_CTX | KW_SSN_MARKER),
+    ("tax id", KW_SSN_MARKER),
+    ("taxpayer id", KW_SSN_MARKER),
+    ("itin", KW_SSN_MARKER),
+    ("ein", KW_SSN_MARKER),
+    ("tin", KW_SSN_MARKER),
+    ("national insurance", KW_SSN_MARKER),
+    ("ro fiscal", KW_SSN_MARKER),
+    ("siret", KW_SSN_MARKER),
+    ("siren", KW_SSN_MARKER),
+    // Bank account / statement (" bancaire" covers "relevé bancaire", "releve bancaire", "compte bancaire")
+    ("bank statement", KW_BANK_STMT),
+    ("account statement", KW_BANK_STMT),
+    (" bancaire", KW_BANK_STMT | KW_BANK_PHRASE),
+    ("checking account", KW_BANK_PHRASE),
+    ("savings account", KW_BANK_PHRASE),
+    ("bank account", KW_BANK_PHRASE),
+    ("routing number", KW_BANK_PHRASE),
+    ("sort code", KW_BANK_PHRASE),
+    ("account number", KW_BANK_PHRASE),
+    ("wire transfer", KW_BANK_PHRASE),
+    ("direct deposit", KW_BANK_PHRASE),
+    ("swift code", KW_BANK_PHRASE),
+    ("compte courant", KW_BANK_PHRASE),
+    ("livret a", KW_BANK_PHRASE),
+    ("acct #", KW_BANK_PHRASE),
+    ("acct no", KW_BANK_PHRASE),
+    ("swift/bic", KW_BANK_PHRASE),
+    ("bic/swift", KW_BANK_PHRASE),
+    ("account", KW_BANK_LABEL),
+    ("acct", KW_BANK_LABEL),
+    ("routing", KW_BANK_LABEL),
+    ("bsb", KW_BANK_LABEL),
+    ("bic", KW_BANK_LABEL),
+    ("swift", KW_BANK_LABEL),
+];
+
+#[expect(
+    clippy::expect_used,
+    reason = "static keyword prefilter list is infallible"
+)]
+fn keyword_prefilter_automaton() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .match_kind(aho_corasick::MatchKind::Standard)
+            .build(KEYWORD_PREFILTER.iter().map(|&(p, _)| p))
+            .expect("static keyword prefilter builds")
+    })
+}
+
+fn keyword_prefilter_flags(text: &str) -> u32 {
+    let mut flags = 0u32;
+    for m in keyword_prefilter_automaton().find_overlapping_iter(text) {
+        flags |= KEYWORD_PREFILTER[m.pattern().as_usize()].1;
+    }
+    flags
+}
+
+struct LazyLower<'a> {
+    text: &'a str,
+    lower: Option<String>,
+}
+
+impl<'a> LazyLower<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, lower: None }
+    }
+
+    fn get(&mut self) -> &str {
+        self.lower.get_or_insert_with(|| {
+            if self.text.is_ascii() {
+                self.text.to_ascii_lowercase()
+            } else {
+                self.text.to_lowercase()
+            }
+        })
+    }
+}
+
+#[cfg(test)]
 fn contains_private_key_or_token_with_lower(text: &str, lower: &str) -> bool {
     if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
         return true;
@@ -137,8 +288,7 @@ fn contains_private_key_or_token_with_lower(text: &str, lower: &str) -> bool {
     }
     contains_authorization_secret(lower)
         || contains_url_credentials(text)
-        || contains_key_value_secret(text, lower)
-        || contains_vendor_token(text)
+        || contains_key_value_secret(text)
 }
 
 #[cfg(test)]
@@ -207,39 +357,6 @@ fn contains_url_credentials(text: &str) -> bool {
     false
 }
 
-/// Vendor credential prefixes the generic scan does not know, with the minimum tail length and the
-/// extra tail bytes allowed beside ASCII alphanumerics: GitLab, Slack, Google, npm and Stripe keys.
-const VENDOR_PREFIXES: [(&str, usize, &[u8]); 13] = [
-    ("glpat-", 20, b"_-"),
-    ("xoxb-", 10, b"-"),
-    ("xoxp-", 10, b"-"),
-    ("xoxa-", 10, b"-"),
-    ("xoxs-", 10, b"-"),
-    ("AIza", 35, b"_-"),
-    ("npm_", 30, b""),
-    ("sk_live_", 16, b""),
-    ("sk_test_", 16, b""),
-    ("rk_live_", 16, b""),
-    ("rk_test_", 16, b""),
-    ("pk_live_", 16, b""),
-    ("pk_test_", 16, b""),
-];
-
-/// A vendor credential prefix at a left word boundary followed by a long enough key body.
-fn contains_vendor_token(text: &str) -> bool {
-    let b = text.as_bytes();
-    VENDOR_PREFIXES.iter().any(|&(prefix, min_tail, extra)| {
-        text.match_indices(prefix).any(|(i, _)| {
-            (i == 0 || !is_word_byte(b[i - 1]))
-                && b[i + prefix.len()..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_alphanumeric() || extra.contains(c))
-                    .count()
-                    >= min_tail
-        })
-    })
-}
-
 /// Name stems that make an identifier a credential name (`MYSQL_PASSWORD`, `"client_secret"`).
 const SECRET_NAME_STEMS: [&str; 11] = [
     "secret",
@@ -255,29 +372,44 @@ const SECRET_NAME_STEMS: [&str; 11] = [
     "privatekey",
 ];
 
+#[expect(
+    clippy::expect_used,
+    reason = "static credential stem list is infallible"
+)]
+fn kv_stem_automaton() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| {
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .match_kind(aho_corasick::MatchKind::Standard)
+            .build(SECRET_NAME_STEMS)
+            .expect("static credential stems build")
+    })
+}
+
 /// `<name>[quote] (:|=|:=|=>) [quote]<value>` where the name holds a credential stem, with any
 /// env-style prefix or suffix, and the value is 8+ printable non-space bytes (#474).
-fn contains_key_value_secret(text: &str, _lower: &str) -> bool {
-    let ascii_lower = text.to_ascii_lowercase();
-    let lb = ascii_lower.as_bytes();
+fn contains_key_value_secret(text: &str) -> bool {
+    let b = text.as_bytes();
     let name_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
-    for stem in SECRET_NAME_STEMS {
-        let mut from = 0;
-        while let Some(rel) = ascii_lower[from..].find(stem) {
-            let at = from + rel;
-            // Grow the match to the whole identifier around it.
-            let mut start = at;
-            while start > 0 && name_byte(lb[start - 1]) {
-                start -= 1;
-            }
-            let mut end = at + stem.len();
-            while end < lb.len() && name_byte(lb[end]) {
-                end += 1;
-            }
-            from = end.max(at + 1);
-            if secret_value_follows(&text[end..], &ascii_lower[start..end]) {
-                return true;
-            }
+    let mut last_checked_end = 0usize;
+    for m in kv_stem_automaton().find_overlapping_iter(text) {
+        let at = m.start();
+        if at < last_checked_end {
+            continue;
+        }
+        // Grow the match to the whole ASCII identifier around it (keeps exact byte offsets in `text`).
+        let mut start = at;
+        while start > 0 && name_byte(b[start - 1]) {
+            start -= 1;
+        }
+        let mut end = m.end();
+        while end < b.len() && name_byte(b[end]) {
+            end += 1;
+        }
+        last_checked_end = end;
+        if secret_value_follows(&text[end..], &text[start..end]) {
+            return true;
         }
     }
     false
@@ -311,18 +443,25 @@ fn secret_value_follows(after_name: &str, name: &str) -> bool {
         return false;
     }
     // Counts and bare words next to generic names (`max_tokens: 100000000`, `token: refreshed`).
-    let generic = matches!(name, "token" | "tokens" | "credential" | "credentials");
-    if name.contains("token") && val.bytes().all(|c| c.is_ascii_digit()) {
+    let generic = name.eq_ignore_ascii_case("token")
+        || name.eq_ignore_ascii_case("tokens")
+        || name.eq_ignore_ascii_case("credential")
+        || name.eq_ignore_ascii_case("credentials");
+    if name
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"token"))
+        && val.bytes().all(|c| c.is_ascii_digit())
+    {
         return false;
     }
     !(generic && val.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
 }
 
-fn iban_mod97_valid(iban: &str) -> bool {
-    if !(15..=34).contains(&iban.len()) {
+fn iban_mod97_valid(bytes: &[u8]) -> bool {
+    if !(15..=34).contains(&bytes.len()) {
         return false;
     }
-    let bytes = iban.as_bytes();
     if !bytes[0].is_ascii_alphabetic()
         || !bytes[1].is_ascii_alphabetic()
         || !bytes[2].is_ascii_digit()
@@ -344,8 +483,7 @@ fn iban_mod97_valid(iban: &str) -> bool {
     rem == 1
 }
 
-fn contains_iban(text: &str, lower: &str) -> bool {
-    let has_iban_label = has_ascii_word(lower, "iban");
+fn contains_iban_with_label(text: &str, has_iban_label: bool) -> bool {
     let b = text.as_bytes();
     let mut i = 0;
     while i + 15 <= b.len() {
@@ -358,23 +496,24 @@ fn contains_iban(text: &str, lower: &str) -> bool {
             let starts_upper = b[i].is_ascii_uppercase() && b[i + 1].is_ascii_uppercase();
             let mut j = i + 4;
             let mut has_lower = b[i].is_ascii_lowercase() || b[i + 1].is_ascii_lowercase();
-            let mut stripped = Vec::with_capacity(34);
-            stripped.extend_from_slice(&b[i..i + 4]);
-            while j < b.len() && stripped.len() <= 35 {
+            let mut stripped = [0u8; 36];
+            stripped[..4].copy_from_slice(&b[i..i + 4]);
+            let mut stripped_len = 4usize;
+            while j < b.len() && stripped_len <= 35 {
                 let ch = b[j];
                 if ch.is_ascii_alphanumeric() {
                     if ch.is_ascii_lowercase() {
                         has_lower = true;
                     }
-                    stripped.push(ch);
+                    stripped[stripped_len] = ch;
+                    stripped_len += 1;
                     j += 1;
                 } else if (ch == b' ' || ch == b'-')
                     && j + 1 < b.len()
                     && b[j + 1].is_ascii_alphanumeric()
                 {
-                    if (15..=34).contains(&stripped.len())
-                        && let Ok(prefix) = std::str::from_utf8(&stripped)
-                        && iban_mod97_valid(prefix)
+                    if (15..=34).contains(&stripped_len)
+                        && iban_mod97_valid(&stripped[..stripped_len])
                     {
                         break;
                     }
@@ -398,14 +537,14 @@ fn contains_iban(text: &str, lower: &str) -> bool {
                 }
             }
             let end_ok = j >= b.len() || !b[j].is_ascii_alphanumeric();
-            if end_ok && (15..=34).contains(&stripped.len()) {
-                let digit_count = stripped.iter().filter(|c| c.is_ascii_digit()).count();
-                if let Ok(s) = std::str::from_utf8(&stripped)
-                    && ((starts_upper
-                        && !has_lower
-                        && digit_count >= 6
-                        && (iban_mod97_valid(s) || has_iban_label))
-                        || (has_iban_label && digit_count >= 8))
+            if end_ok && (15..=34).contains(&stripped_len) {
+                let cand = &stripped[..stripped_len];
+                let digit_count = cand.iter().filter(|c| c.is_ascii_digit()).count();
+                if (starts_upper
+                    && !has_lower
+                    && digit_count >= 6
+                    && (iban_mod97_valid(cand) || has_iban_label))
+                    || (has_iban_label && digit_count >= 8)
                 {
                     return true;
                 }
@@ -416,45 +555,46 @@ fn contains_iban(text: &str, lower: &str) -> bool {
     false
 }
 
-fn contains_bank_account_or_statement(text: &str, lower: &str) -> bool {
-    for phrase in [
+#[cfg(test)]
+fn contains_iban(text: &str, lower: &str) -> bool {
+    contains_iban_with_label(text, has_ascii_word(lower, "iban"))
+}
+
+fn contains_bank_statement_phrase(lower: &str) -> bool {
+    [
         "bank statement",
         "account statement",
         "relevé bancaire",
         "releve bancaire",
-    ] {
-        if has_ascii_word(lower, phrase) {
-            return true;
-        }
-    }
-    let digit_count = text.bytes().filter(|b| b.is_ascii_digit()).count();
-    if digit_count >= 4 {
-        for phrase in [
-            "checking account",
-            "savings account",
-            "bank account",
-            "routing number",
-            "sort code",
-            "account number",
-            "wire transfer",
-            "direct deposit",
-            "swift code",
-            "compte bancaire",
-            "compte courant",
-            "livret a",
-        ] {
-            if has_ascii_word(lower, phrase) {
-                return true;
-            }
-        }
-        if lower.contains("acct #")
-            || lower.contains("acct no")
-            || lower.contains("swift/bic")
-            || lower.contains("bic/swift")
-        {
-            return true;
-        }
-    }
+    ]
+    .iter()
+    .any(|phrase| has_ascii_word(lower, phrase))
+}
+
+fn contains_bank_account_phrase(lower: &str) -> bool {
+    [
+        "checking account",
+        "savings account",
+        "bank account",
+        "routing number",
+        "sort code",
+        "account number",
+        "wire transfer",
+        "direct deposit",
+        "swift code",
+        "compte bancaire",
+        "compte courant",
+        "livret a",
+    ]
+    .iter()
+    .any(|phrase| has_ascii_word(lower, phrase))
+        || lower.contains("acct #")
+        || lower.contains("acct no")
+        || lower.contains("swift/bic")
+        || lower.contains("bic/swift")
+}
+
+fn contains_bank_account_label(lower: &str) -> bool {
     for label in ["account", "acct", "routing", "bsb", "bic", "swift"] {
         for (_, end) in keyword_spans(lower, label, false) {
             let mut rest = lower[end..].trim_start();
@@ -478,6 +618,18 @@ fn contains_bank_account_or_statement(text: &str, lower: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+fn contains_bank_account_or_statement(text: &str, lower: &str) -> bool {
+    if contains_bank_statement_phrase(lower) {
+        return true;
+    }
+    let digit_count = text.bytes().filter(|b| b.is_ascii_digit()).count();
+    if digit_count >= 4 && contains_bank_account_phrase(lower) {
+        return true;
+    }
+    contains_bank_account_label(lower)
 }
 
 fn luhn_valid(digits: &[u8]) -> bool {
@@ -504,20 +656,22 @@ fn has_card_iin(digits: &[u8]) -> bool {
         b'3' => digits.len() == 15 && digits.len() >= 2 && matches!(digits[1], b'4' | b'7'),
         b'5' => digits.len() == 16 && digits.len() >= 2 && (b'1'..=b'5').contains(&digits[1]),
         b'2' => {
-            digits.len() == 16
-                && digits.len() >= 4
-                && std::str::from_utf8(&digits[..4])
-                    .ok()
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .is_some_and(|n| (2221..=2720).contains(&n))
+            if digits.len() != 16 {
+                return false;
+            }
+            let n = u16::from(digits[0] - b'0') * 1000
+                + u16::from(digits[1] - b'0') * 100
+                + u16::from(digits[2] - b'0') * 10
+                + u16::from(digits[3] - b'0');
+            (2221..=2720).contains(&n)
         }
         b'6' => digits.len() == 16,
         _ => false,
     }
 }
 
-fn contains_payment_card(text: &str, lower: &str) -> bool {
-    let has_card_ctx = [
+fn has_payment_card_ctx(lower: &str) -> bool {
+    [
         "credit card",
         "debit card",
         "card number",
@@ -528,22 +682,27 @@ fn contains_payment_card(text: &str, lower: &str) -> bool {
         "cvc",
     ]
     .iter()
-    .any(|w| has_ascii_word(lower, w));
-    if has_card_ctx {
-        for cv in ["cvv", "cvc"] {
-            for (_, end) in keyword_spans(lower, cv, false) {
-                let after = &lower[end..];
-                if after.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace()) {
-                    let val = after
-                        .trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace());
-                    let d = val.bytes().take_while(|c| c.is_ascii_digit()).count();
-                    if (3..=4).contains(&d) {
-                        return true;
-                    }
+    .any(|w| has_ascii_word(lower, w))
+}
+
+fn contains_card_cvv(lower: &str) -> bool {
+    for cv in ["cvv", "cvc"] {
+        for (_, end) in keyword_spans(lower, cv, false) {
+            let after = &lower[end..];
+            if after.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace()) {
+                let val =
+                    after.trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace());
+                let d = val.bytes().take_while(|c| c.is_ascii_digit()).count();
+                if (3..=4).contains(&d) {
+                    return true;
                 }
             }
         }
     }
+    false
+}
+
+fn contains_payment_card_digits(text: &str, has_card_ctx: bool) -> bool {
     let b = text.as_bytes();
     let bad_boundary = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'/' | b'-' | b'_');
     let mut i = 0;
@@ -551,10 +710,12 @@ fn contains_payment_card(text: &str, lower: &str) -> bool {
         let prev_ok = i == 0 || !bad_boundary(b[i - 1]);
         if prev_ok && b[i].is_ascii_digit() {
             let mut j = i;
-            let mut digits = Vec::with_capacity(20);
-            while j < b.len() && digits.len() <= 20 {
+            let mut digits = [0u8; 21];
+            let mut digits_len = 0usize;
+            while j < b.len() && digits_len <= 20 {
                 if b[j].is_ascii_digit() {
-                    digits.push(b[j]);
+                    digits[digits_len] = b[j];
+                    digits_len += 1;
                     j += 1;
                 } else if (b[j] == b' ' || b[j] == b'-')
                     && j + 1 < b.len()
@@ -567,8 +728,9 @@ fn contains_payment_card(text: &str, lower: &str) -> bool {
             }
             let end_ok = j >= b.len() || !bad_boundary(b[j]);
             if end_ok
-                && (13..=19).contains(&digits.len())
-                && ((has_card_iin(&digits) && luhn_valid(&digits)) || has_card_ctx)
+                && (13..=19).contains(&digits_len)
+                && ((has_card_iin(&digits[..digits_len]) && luhn_valid(&digits[..digits_len]))
+                    || has_card_ctx)
             {
                 return true;
             }
@@ -580,10 +742,20 @@ fn contains_payment_card(text: &str, lower: &str) -> bool {
     false
 }
 
-fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
-    let has_ssn_ctx = has_ascii_word(lower, "ssn") || has_ascii_word(lower, "social security");
+#[cfg(test)]
+fn contains_payment_card(text: &str, lower: &str) -> bool {
+    let has_card_ctx = has_payment_card_ctx(lower);
+    if has_card_ctx && contains_card_cvv(lower) {
+        return true;
+    }
+    contains_payment_card_digits(text, has_card_ctx)
+}
+
+fn contains_ssn_pattern(text: &str, has_ssn_ctx: impl FnOnce() -> bool) -> bool {
     let b = text.as_bytes();
     let bad_adj = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'/' | b'_');
+    let mut ssn_ctx_fn = Some(has_ssn_ctx);
+    let mut ssn_ctx_cached = None;
     for i in 0..b.len().saturating_sub(10) {
         let prev_ok = i == 0 || !bad_adj(b[i - 1]);
         let end = i + 11;
@@ -600,11 +772,19 @@ fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
             let grp: u16 = text[i + 4..i + 6].parse().unwrap_or(0);
             let ser: u16 = text[i + 7..i + 11].parse().unwrap_or(0);
             let plausible = area != 0 && area != 666 && area < 900 && grp != 0 && ser != 0;
-            if plausible || has_ssn_ctx {
+            if plausible {
+                return true;
+            }
+            let ctx = *ssn_ctx_cached.get_or_insert_with(|| ssn_ctx_fn.take().is_some_and(|f| f()));
+            if ctx {
                 return true;
             }
         }
     }
+    false
+}
+
+fn contains_tax_id_marker(lower: &str) -> bool {
     for marker in [
         "social security",
         "ssn",
@@ -620,8 +800,11 @@ fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
         "siren",
     ] {
         for (_, end) in keyword_spans(lower, marker, true) {
-            let tail: String = lower[end..].chars().take(28).collect();
-            let digits = tail.bytes().filter(|c| c.is_ascii_digit()).count();
+            let digits = lower[end..]
+                .chars()
+                .take(28)
+                .filter(char::is_ascii_digit)
+                .count();
             if digits >= 5 {
                 return true;
             }
@@ -630,22 +813,83 @@ fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
+    let has_ssn_ctx = || has_ascii_word(lower, "ssn") || has_ascii_word(lower, "social security");
+    contains_ssn_pattern(text, has_ssn_ctx) || contains_tax_id_marker(lower)
+}
+
 /// Deterministic local sensitive-content detector for non-`personal` MCP writes (#221).
 pub(crate) fn sensitive_content_reason(text: &str) -> Option<&'static str> {
-    let lower = text.to_lowercase();
-    if contains_private_key_or_token_with_lower(text, &lower) {
-        Some("credential")
-    } else if contains_iban(text, &lower) {
-        Some("iban")
-    } else if contains_payment_card(text, &lower) {
-        Some("payment_card")
-    } else if contains_ssn_or_tax_id(text, &lower) {
-        Some("ssn_or_tax_id")
-    } else if contains_bank_account_or_statement(text, &lower) {
-        Some("bank_account")
-    } else {
-        None
+    if secret_prefix_scan(text) {
+        return Some("credential");
     }
+    let flags = keyword_prefilter_flags(text);
+    let mut lower = LazyLower::new(text);
+
+    // 1. Private keys, URL credentials, key-value secrets, and Authorization headers.
+    if ((flags & KW_PEM) != 0 && text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----"))
+        || ((flags & KW_URL) != 0 && contains_url_credentials(text))
+        || ((flags & KW_KV_STEM) != 0 && contains_key_value_secret(text))
+        || ((flags & KW_AUTH) != 0 && contains_authorization_secret(lower.get()))
+    {
+        return Some("credential");
+    }
+
+    let total_digits = text.bytes().filter(u8::is_ascii_digit).count();
+
+    // 2. IBAN (every valid IBAN has at least 6 ASCII digits).
+    if total_digits >= 6 {
+        let has_iban_label = (flags & KW_IBAN) != 0 && has_ascii_word(lower.get(), "iban");
+        if contains_iban_with_label(text, has_iban_label) {
+            return Some("iban");
+        }
+    }
+
+    // 3. Payment card (CVV/CVC needs >= 3 digits; PAN runs need 13..=19 digits).
+    let maybe_cvv = (flags & KW_CARD_CVV) != 0 && total_digits >= 3;
+    if maybe_cvv || total_digits >= 13 {
+        let has_card_ctx =
+            (flags & (KW_CARD_CTX | KW_CARD_CVV)) != 0 && has_payment_card_ctx(lower.get());
+        if (maybe_cvv && has_card_ctx && contains_card_cvv(lower.get()))
+            || (total_digits >= 13 && contains_payment_card_digits(text, has_card_ctx))
+        {
+            return Some("payment_card");
+        }
+    }
+
+    // 4. SSN / Tax ID (DDD-DD-DDDD needs 9 digits; tax markers need >= 5 digits).
+    if total_digits >= 5 {
+        if total_digits >= 9
+            && contains_ssn_pattern(text, || {
+                (flags & KW_SSN_CTX) != 0 && {
+                    let l = lower.get();
+                    has_ascii_word(l, "ssn") || has_ascii_word(l, "social security")
+                }
+            })
+        {
+            return Some("ssn_or_tax_id");
+        }
+        if (flags & (KW_SSN_CTX | KW_SSN_MARKER)) != 0 && contains_tax_id_marker(lower.get()) {
+            return Some("ssn_or_tax_id");
+        }
+    }
+
+    // 5. Bank account or statement.
+    let need_bank_stmt = (flags & KW_BANK_STMT) != 0;
+    let need_bank_phrase = total_digits >= 4 && (flags & KW_BANK_PHRASE) != 0;
+    let need_bank_label = total_digits >= 6 && (flags & KW_BANK_LABEL) != 0;
+    if need_bank_stmt || need_bank_phrase || need_bank_label {
+        let l = lower.get();
+        if (need_bank_stmt && contains_bank_statement_phrase(l))
+            || (need_bank_phrase && contains_bank_account_phrase(l))
+            || (need_bank_label && contains_bank_account_label(l))
+        {
+            return Some("bank_account");
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1114,10 +1358,59 @@ mod keyword_boundaries {
         assert_eq!(sensitive_content_reason("warmup clean ascii input"), None);
         let (reason, allocs) = crate::test_alloc::count_allocs(|| sensitive_content_reason(sample));
         assert_eq!(reason, None);
-        // Calibrated on 043edd09: clean ASCII input = 2 allocs.
-        assert!(
-            allocs <= 4,
-            "sensitive_content_reason clean ASCII allocs={allocs} exceeded ceiling 4"
+        // Calibrated on 043edd09: clean ASCII input = 2 allocs; #979 prefilter + lazy lower = 0.
+        assert_eq!(
+            allocs, 0,
+            "sensitive_content_reason clean ASCII should be zero-alloc, got {allocs}"
         );
+    }
+
+    #[test]
+    fn sensitive_content_reason_benign_hex_and_numbers_are_zero_alloc() {
+        let sample = "Commit ab12cd34ef5678901234567890abcdef12345678 released 2026-12-25 on port 8080 with 123456789012345678901 bytes.";
+        assert_eq!(sensitive_content_reason("warmup"), None);
+        let (reason, allocs) = crate::test_alloc::count_allocs(|| sensitive_content_reason(sample));
+        assert_eq!(reason, None);
+        assert_eq!(
+            allocs, 0,
+            "benign text with hex SHAs/dates/numbers should not heap-allocate, got {allocs}"
+        );
+        let (reason2, allocs2) = crate::test_alloc::count_allocs(|| {
+            sensitive_content_reason("plain prose about visa and account with no digits")
+        });
+        assert_eq!(reason2, None);
+        assert_eq!(
+            allocs2, 0,
+            "keyword prose without digits should not allocate to_lowercase(), got {allocs2}"
+        );
+    }
+
+    #[test]
+    fn sensitive_content_reason_prefilter_parity_across_categories() {
+        // Warm up and verify every sensitive category + non-ASCII cases still trigger.
+        let cases = [
+            (
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----",
+                Some("credential"),
+            ),
+            (
+                "postgres://admin:supersecret99@db.internal:5432/prod",
+                Some("credential"),
+            ),
+            ("Authorization: Bearer abcdefgh12345678", Some("credential")),
+            ("İ privateKey=supersecret123", Some("credential")),
+            ("glpat-0123456789abcdefghij012345", Some("credential")),
+            ("Transfer to GB82 WEST 1234 5698 7654 32", Some("iban")),
+            ("iban de44 5001 0517 5407 3249 31", Some("iban")),
+            ("visa card cvv: 123", Some("payment_card")),
+            ("NUMÉRO FISCAL 1234567890123", Some("ssn_or_tax_id")),
+            ("RELEVÉ BANCAIRE 2026", Some("bank_account")),
+            ("COMPTE BANCAIRE 1234", Some("bank_account")),
+            ("Account Number: 12345678", Some("bank_account")),
+            ("plain prose about visa and account with no digits", None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(sensitive_content_reason(input), want, "input={input:?}");
+        }
     }
 }
