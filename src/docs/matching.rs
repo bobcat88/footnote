@@ -319,8 +319,10 @@ pub fn list(state: &Path) -> Result<Value> {
                 (s, None) => s.to_string(),
             };
             let mut v = json!({"site": site, "version": version, "state": state_text, "pages": pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db, "index": index});
+            let quarantined_path = db.with_extension("pages").join("quarantined.json");
             let quarantined_list: Vec<crawl::QuarantinedPage> =
-                std::fs::read(db.with_extension("pages").join("quarantined.json"))
+                footnote_core::no_links(&quarantined_path)
+                    .and_then(|()| footnote_core::bounded_read(&quarantined_path))
                     .ok()
                     .and_then(|b| serde_json::from_slice(&b).ok())
                     .unwrap_or_default();
@@ -353,4 +355,99 @@ pub fn list(state: &Path) -> Result<Value> {
         "paused": is_paused(state),
         "effort": effort(state).as_str(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn remove_dir_link(link: &Path) {
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(link);
+    }
+
+    fn link_file(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn list_rejects_oversized_and_linked_quarantined_json() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let db = state.join("docs").join("demo").join("1.0.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = crate::app::open(&db, true).unwrap();
+        drop(conn);
+
+        let pages = db.with_extension("pages");
+        std::fs::create_dir_all(&pages).unwrap();
+        let qpath = pages.join("quarantined.json");
+        let valid_payload = serde_json::to_vec(&vec![crawl::QuarantinedPage {
+            url: "https://example.test/bad".into(),
+            sha256: "abc".into(),
+            fetched_at: 1,
+            reason: "prompt injection".into(),
+        }])
+        .unwrap();
+
+        // Sanity check: a normal regular quarantined.json is reported.
+        std::fs::write(&qpath, &valid_payload).unwrap();
+        let out = list(&state).unwrap();
+        assert_eq!(out["docs"][0]["quarantined"], 1);
+        assert!(out["docs"][0].get("quarantined_pages").is_some());
+
+        // Valid JSON padded past `MAX_FILE` is rejected cleanly.
+        let mut oversized = valid_payload.clone();
+        oversized.resize(footnote_core::MAX_FILE as usize + 1, b' ');
+        std::fs::write(&qpath, &oversized).unwrap();
+        let out = list(&state).unwrap();
+        assert_eq!(out["docs"][0]["quarantined"], 0);
+        assert!(out["docs"][0].get("quarantined_pages").is_none());
+
+        // Direct symlink at `quarantined.json` (Unix always; best-effort on Windows).
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_q = outside.join("quarantined.json");
+        std::fs::write(&outside_q, &valid_payload).unwrap();
+        std::fs::remove_file(&qpath).unwrap();
+        if link_file(&outside_q, &qpath) {
+            let out = list(&state).unwrap();
+            assert_eq!(out["docs"][0]["quarantined"], 0);
+            assert!(out["docs"][0].get("quarantined_pages").is_none());
+            std::fs::remove_file(&qpath).unwrap();
+        }
+
+        // Symlinked/junctioned `.pages` directory is rejected on every OS.
+        std::fs::remove_dir_all(&pages).unwrap();
+        assert!(link_dir(&outside, &pages));
+        let out = list(&state).unwrap();
+        assert_eq!(out["docs"][0]["quarantined"], 0);
+        assert!(out["docs"][0].get("quarantined_pages").is_none());
+        remove_dir_link(&pages);
+    }
 }

@@ -29,13 +29,10 @@ pub fn weak(query: &str, hits: &[Value]) -> bool {
 pub fn rescue(db: &Path, query: &str, room: usize) -> Vec<String> {
     let dir = db.with_extension("pages");
     let sidecar_path = dir.join("refresh.json");
-    if footnote_core::no_links(&dir).is_err() || footnote_core::no_links(&sidecar_path).is_err() {
+    if footnote_core::no_links(&dir).is_err() {
         return Vec::new();
     }
-    let Ok(bytes) = std::fs::read(&sidecar_path) else {
-        return Vec::new();
-    };
-    let Ok(side) = serde_json::from_slice::<Sidecar>(&bytes) else {
+    let Ok(side) = Sidecar::load(&sidecar_path) else {
         return Vec::new();
     };
     let found = Client::default().fetch_on_miss(&side.scope, query, &side.known(), room);
@@ -45,13 +42,10 @@ pub fn rescue(db: &Path, query: &str, room: usize) -> Vec<String> {
     let Ok(_entry_lock) = crate::docs::lock_entry(db) else {
         return Vec::new();
     };
-    if footnote_core::no_links(&dir).is_err() || footnote_core::no_links(&sidecar_path).is_err() {
+    if footnote_core::no_links(&dir).is_err() {
         return Vec::new();
     }
-    let Ok(bytes) = std::fs::read(&sidecar_path) else {
-        return Vec::new();
-    };
-    let Ok(mut side) = serde_json::from_slice::<Sidecar>(&bytes) else {
+    let Ok(mut side) = Sidecar::load(&sidecar_path) else {
         return Vec::new();
     };
     let known = side.known();
@@ -86,8 +80,9 @@ pub fn names(db: &Path, query: &str) -> bool {
         haystack.push(' ');
         haystack.push_str(&stem.to_string_lossy().to_lowercase());
     }
-    if let Ok(bytes) = std::fs::read(db.with_extension("pages").join("refresh.json"))
-        && let Ok(side) = serde_json::from_slice::<Sidecar>(&bytes)
+    let dir = db.with_extension("pages");
+    if footnote_core::no_links(&dir).is_ok()
+        && let Ok(side) = Sidecar::load(&dir.join("refresh.json"))
     {
         haystack.push(' ');
         haystack.push_str(&side.scope.to_lowercase());
@@ -152,5 +147,65 @@ mod tests {
         let urls = rescue(&db, "anything", 3);
         assert!(urls.is_empty());
         assert_eq!(std::fs::read(&sidecar_path).unwrap(), raw_sidecar);
+    }
+
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn remove_dir_link(link: &Path) {
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(link);
+    }
+
+    #[test]
+    fn names_and_rescue_reject_oversized_linked_and_invalid_key_sidecars() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("demo.db");
+        let pages = db.with_extension("pages");
+        std::fs::create_dir(&pages).unwrap();
+        let sidecar_path = pages.join("refresh.json");
+
+        // Invalid page key is rejected by Sidecar::load in both `names` and `rescue`.
+        let bad_keys_json = br#"{"scope":"https://docs.rs/tantivy/latest/","max_pages":10,"pages":{"../escape.md":{"url":"https://docs.rs/tantivy/latest/","validators":{"hash":"h","fetched_at":1}}}}"#;
+        std::fs::write(&sidecar_path, bad_keys_json).unwrap();
+        assert!(!names(&db, "tantivy reader reload policy"));
+        assert!(rescue(&db, "tantivy", 1).is_empty());
+
+        // Valid JSON padded past `MAX_FILE` is rejected by `bounded_read`.
+        let mut oversized =
+            br#"{"scope":"https://docs.rs/tantivy/latest/","max_pages":10,"pages":{}}"#.to_vec();
+        oversized.resize(footnote_core::MAX_FILE as usize + 1, b' ');
+        std::fs::write(&sidecar_path, &oversized).unwrap();
+        assert!(!names(&db, "tantivy reader reload policy"));
+        assert!(rescue(&db, "tantivy", 1).is_empty());
+
+        // Symlinked/junctioned `.pages` directory is rejected by `no_links`.
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(
+            outside.join("refresh.json"),
+            br#"{"scope":"https://docs.rs/tantivy/latest/","max_pages":10,"pages":{}}"#,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&pages).unwrap();
+        assert!(link_dir(&outside, &pages));
+        assert!(!names(&db, "tantivy reader reload policy"));
+        assert!(rescue(&db, "tantivy", 1).is_empty());
+        remove_dir_link(&pages);
     }
 }

@@ -219,12 +219,17 @@ fn scan_entries(
         let Ok(name) = site.file_name().into_string() else {
             continue;
         };
-        // A plain file holds no versions; a link is followed below, and watching it keeps the listing out of the cache.
-        if site.file_type().is_ok_and(|t| t.is_file()) {
+        let site_path = site.path();
+        // Only plain site directories hold versions; skip files, symlinks, and junctions.
+        let Ok(ft) = site.file_type() else {
+            watch.uncacheable();
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() || footnote_core::no_links(&site_path).is_err() {
             continue;
         }
-        watch.path(&site.path());
-        let Ok(files) = std::fs::read_dir(site.path()) else {
+        watch.path(&site_path);
+        let Ok(files) = std::fs::read_dir(&site_path) else {
             watch.uncacheable();
             continue;
         };
@@ -735,5 +740,51 @@ mod tests {
             versions,
             ["1.0.0-rc.1+b9", "1.0.0+build.1", "1.0.0+build.2"]
         );
+    }
+
+    #[test]
+    fn scan_entries_skips_symlinked_and_junctioned_site_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let real_site = root(&state).join("real");
+        std::fs::create_dir_all(&real_site).unwrap();
+        std::fs::write(real_site.join("1.0.db"), b"db").unwrap();
+
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("2.0.db"), b"db").unwrap();
+
+        let linked_site = root(&state).join("linked");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked_site)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &linked_site).is_ok();
+        assert!(linked, "failed to create linked site directory");
+
+        #[cfg(windows)]
+        let sym_site = root(&state).join("symlinked");
+        #[cfg(windows)]
+        let sym_created = std::os::windows::fs::symlink_dir(&outside, &sym_site).is_ok();
+
+        let found: Vec<(String, String)> = entries(&state)
+            .into_iter()
+            .map(|(s, v, _)| (s, v))
+            .collect();
+        assert_eq!(found, vec![("real".to_string(), "1.0".to_string())]);
+
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_dir(&linked_site);
+            if sym_created {
+                let _ = std::fs::remove_dir(&sym_site);
+            }
+        }
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&linked_site);
     }
 }
