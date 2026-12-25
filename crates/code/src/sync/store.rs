@@ -113,6 +113,8 @@ impl GlobalCache {
         )
     }
 
+    const FACTS_BATCH_QUERY: &str = "SELECT sha, fp, body FROM facts WHERE lang = ?1 AND sha IN (SELECT value FROM json_each(?2))";
+
     fn facts_batch<'a>(
         &self,
         keys: &[(&'a str, &'a str, &'a str)],
@@ -121,46 +123,39 @@ impl GlobalCache {
         if keys.is_empty() {
             return out;
         }
-        let mut lookup: HashMap<String, Vec<(&'a str, &'a str, &'a str)>> = HashMap::new();
+        // Group by lang so SQLite probes PRIMARY KEY(lang, sha, fp) instead of scanning `facts`.
+        let mut by_lang: HashMap<&'a str, HashMap<&'a str, smallvec::SmallVec<[&'a str; 1]>>> =
+            HashMap::new();
         for &(lang, sha, fp) in keys {
-            lookup
-                .entry(sha.to_string())
-                .or_default()
-                .push((lang, sha, fp));
+            let fps = by_lang.entry(lang).or_default().entry(sha).or_default();
+            if !fps.contains(&fp) {
+                fps.push(fp);
+            }
         }
-        let shas: Vec<&str> = lookup.keys().map(String::as_str).collect();
-        for chunk in shas.chunks(500) {
-            let Ok(json) = serde_json::to_string(chunk) else {
-                continue;
-            };
-            let Ok(mut stmt) = self.c.prepare(
-                "SELECT lang, sha, fp, body FROM facts WHERE sha IN (SELECT value FROM json_each(?1))",
-            ) else {
-                continue;
-            };
-            let Ok(rows) = stmt.query_map([json], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            }) else {
-                continue;
-            };
-            for row in rows.flatten() {
-                let (lang, sha, fp, body) = row;
-                if let Some(cands) = lookup.get(&sha) {
-                    let matches: smallvec::SmallVec<[(&'a str, &'a str, &'a str); 1]> = cands
-                        .iter()
-                        .copied()
-                        .filter(|k| k.0 == lang && k.2 == fp)
-                        .collect();
-                    if let Some((last, head)) = matches.split_last() {
-                        for &k in head {
-                            out.insert(k, body.clone());
-                        }
-                        out.insert(*last, body);
+        let Ok(mut stmt) = self.c.prepare_cached(Self::FACTS_BATCH_QUERY) else {
+            return out;
+        };
+        for (lang, by_sha) in by_lang {
+            let shas: Vec<&str> = by_sha.keys().copied().collect();
+            for chunk in shas.chunks(500) {
+                let Ok(json) = serde_json::to_string(chunk) else {
+                    continue;
+                };
+                let Ok(rows) = stmt.query_map(params![lang, json], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                }) else {
+                    continue;
+                };
+                for row in rows.flatten() {
+                    let (sha, fp, body) = row;
+                    if let Some((&sha_key, fps)) = by_sha.get_key_value(sha.as_str())
+                        && let Some(&fp_key) = fps.iter().find(|&&cand| cand == fp.as_str())
+                    {
+                        out.insert((lang, sha_key, fp_key), body);
                     }
                 }
             }
@@ -450,6 +445,168 @@ mod tests {
         assert_eq!(serde_json::to_vec(&got_facts2).unwrap(), expected_facts);
         assert_eq!(store2.macros("src/a.rs", "sha-a"), Some(macros_a));
         assert_eq!(store2.macros("src/b.rs", "sha-b"), Some(macros_b));
+    }
+
+    #[test]
+    fn facts_batch_query_uses_primary_key_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = GlobalCache::open_once(&dir.path().join("shared.facts-cache")).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", GlobalCache::FACTS_BATCH_QUERY);
+        let mut stmt = cache.c.prepare(&sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(params!["rust", "[\"abc\"]"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let plan = details.join("\n");
+        assert!(
+            !plan.contains("SCAN facts"),
+            "facts_batch must not scan `facts`, got plan:\n{plan}"
+        );
+        assert!(
+            plan.contains("SEARCH facts") && plan.contains("sqlite_autoindex_facts_1"),
+            "expected PRIMARY KEY index search on `facts`, got plan:\n{plan}"
+        );
+    }
+
+    #[test]
+    fn facts_batch_distinguishes_lang_and_fp_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = GlobalCache::open_once(&dir.path().join("shared.facts-cache")).unwrap();
+        let tx = cache.c.unchecked_transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO facts(lang, sha, fp, body, last_used) VALUES(?1, ?2, ?3, ?4, 0)",
+                )
+                .unwrap();
+            ins.execute(params!["rust", "shared", "fp1", b"rs-1".as_slice()])
+                .unwrap();
+            ins.execute(params!["rust", "shared", "fp2", b"rs-2".as_slice()])
+                .unwrap();
+            ins.execute(params![
+                "rust",
+                "shared",
+                "fp-extra",
+                b"rs-extra".as_slice()
+            ])
+            .unwrap();
+            ins.execute(params!["python", "shared", "fp1", b"py-1".as_slice()])
+                .unwrap();
+            ins.execute(params!["ts", "shared", "fp1", b"ts-1".as_slice()])
+                .unwrap();
+            // Add >500 distinct SHAs for one language to exercise chunking.
+            for i in 0..505 {
+                let sha = format!("sha-{i:04}");
+                ins.execute(params!["rust", sha, "fp", i.to_string().into_bytes()])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let owned_shas: Vec<String> = (0..505).map(|i| format!("sha-{i:04}")).collect();
+        let mut keys: Vec<(&str, &str, &str)> = vec![
+            ("rust", "shared", "fp1"),
+            ("rust", "shared", "fp1"), // duplicate request
+            ("rust", "shared", "fp2"),
+            ("python", "shared", "fp1"),
+            ("rust", "shared", "missing-fp"),
+            ("go", "shared", "fp1"),
+        ];
+        for sha in &owned_shas {
+            keys.push(("rust", sha.as_str(), "fp"));
+        }
+
+        let got = cache.facts_batch(&keys);
+        assert_eq!(got.len(), 3 + owned_shas.len());
+        assert_eq!(got.get(&("rust", "shared", "fp1")), Some(&b"rs-1".to_vec()));
+        assert_eq!(got.get(&("rust", "shared", "fp2")), Some(&b"rs-2".to_vec()));
+        assert_eq!(
+            got.get(&("python", "shared", "fp1")),
+            Some(&b"py-1".to_vec())
+        );
+        assert!(!got.contains_key(&("rust", "shared", "fp-extra")));
+        assert!(!got.contains_key(&("ts", "shared", "fp1")));
+        assert!(!got.contains_key(&("rust", "shared", "missing-fp")));
+        assert!(!got.contains_key(&("go", "shared", "fp1")));
+        for (i, sha) in owned_shas.iter().enumerate() {
+            assert_eq!(
+                got.get(&("rust", sha.as_str(), "fp")),
+                Some(&i.to_string().into_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn store_facts_prefetch_handles_multi_lang_and_fp_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        let global_path = global_facts_path(&db).unwrap();
+        let cache = GlobalCache::open_once(&global_path).unwrap();
+        let rust_lang = ts::lang_cache_key("src/a.rs").unwrap();
+        let py_lang = ts::lang_cache_key("src/a.py").unwrap();
+        assert_ne!(rust_lang, py_lang);
+
+        let tagged_facts = |tag: &str| {
+            let mut value = serde_json::to_value(FileFacts::default()).unwrap();
+            value["rust_links"] = serde_json::json!([[tag, tag]]);
+            let parsed: FileFacts = serde_json::from_value(value).unwrap();
+            serde_json::to_vec(&parsed).unwrap()
+        };
+        let rs_fp1 = tagged_facts("rs-fp1");
+        let rs_fp2 = tagged_facts("rs-fp2");
+        let py_fp1 = tagged_facts("py-fp1");
+
+        cache
+            .c
+            .execute(
+                "INSERT INTO facts(lang, sha, fp, body, last_used) VALUES(?1, 'same', 'fp1', ?2, 0)",
+                params![rust_lang, rs_fp1],
+            )
+            .unwrap();
+        cache
+            .c
+            .execute(
+                "INSERT INTO facts(lang, sha, fp, body, last_used) VALUES(?1, 'same', 'fp2', ?2, 0)",
+                params![rust_lang, rs_fp2],
+            )
+            .unwrap();
+        cache
+            .c
+            .execute(
+                "INSERT INTO facts(lang, sha, fp, body, last_used) VALUES(?1, 'same', 'fp1', ?2, 0)",
+                params![py_lang, py_fp1],
+            )
+            .unwrap();
+        drop(cache);
+
+        let mut store = Store::open(&db, false).unwrap();
+        let _guard = PrefetchFactsGuard::install(vec![
+            ("src/a.rs".into(), "same".into(), "fp1".into()),
+            ("src/b.rs".into(), "same".into(), "fp1".into()), // second use of same (lang, sha, fp)
+            ("src/c.rs".into(), "same".into(), "fp2".into()),
+            ("src/a.py".into(), "same".into(), "fp1".into()),
+            ("src/missing.rs".into(), "same".into(), "fp-none".into()),
+        ]);
+
+        assert_eq!(
+            serde_json::to_vec(&store.facts("src/a.rs", "same", "fp1").unwrap()).unwrap(),
+            rs_fp1
+        );
+        assert_eq!(
+            serde_json::to_vec(&store.facts("src/b.rs", "same", "fp1").unwrap()).unwrap(),
+            rs_fp1
+        );
+        assert_eq!(
+            serde_json::to_vec(&store.facts("src/c.rs", "same", "fp2").unwrap()).unwrap(),
+            rs_fp2
+        );
+        assert_eq!(
+            serde_json::to_vec(&store.facts("src/a.py", "same", "fp1").unwrap()).unwrap(),
+            py_fp1
+        );
+        assert!(store.facts("src/missing.rs", "same", "fp-none").is_none());
+        assert_eq!(store.global_hits, 4);
     }
 }
 
@@ -1060,11 +1217,13 @@ impl FactsCache for Store {
                         .iter()
                         .map(|(l, s, f)| (*l, s.as_str(), f.as_str()))
                         .collect();
+                    let langs: HashMap<&str, &'static str> =
+                        miss_keys.iter().map(|(l, _, _)| (*l, *l)).collect();
                     let fetched = g.facts_batch(&refs);
                     self.prefetched_global_facts = fetched
                         .into_iter()
                         .filter_map(|((l, s, f), b)| {
-                            let static_l = miss_keys.iter().find(|(ml, _, _)| *ml == l)?.0;
+                            let static_l = langs.get(l).copied()?;
                             let k = (static_l, s.to_string(), f.to_string());
                             let uses = counts.get(&k).copied().unwrap_or(1);
                             Some((k, (b, uses)))
