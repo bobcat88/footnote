@@ -429,6 +429,19 @@ impl Filters {
     }
 }
 
+/// Largest Tantivy candidate window a keyword search asks for (#818). Without a ceiling, an index full of deleted,
+/// superseded or duplicate chunks made each widening allocate four times more, up to the whole index. When a window of
+/// this size still leaves too few live hits, one FTS5 query (live rows only, no stemming) fills the free places instead.
+/// It must stay above the first window of the largest limit (`MAX_INTERNAL_LIMIT * 30`).
+const MAX_WINDOW: usize = 6_400;
+const _: () = assert!(MAX_WINDOW >= crate::MAX_INTERNAL_LIMIT * 30);
+
+#[cfg(test)]
+thread_local! {
+    /// The Tantivy windows asked for on this thread, so tests can check that widening is bounded.
+    static WINDOWS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A ranked keyword search before formatting. `hits` is `None` when no chunk was ranked at all.
 struct Ranked {
     mode: &'static str,
@@ -472,13 +485,17 @@ fn ranked_hits(
     // The Tantivy index is append-only, so deleted, superseded and duplicate chunks rank with live ones and SQL drops them.
     // Widen the window while hydration leaves too few hits and Tantivy filled the last one (#480); ids already
     // checked are skipped, and equal scores rank by chunk id, so the order of earlier hits does not change.
+    // Widening stops at `MAX_WINDOW` (#818).
     let mut window = (limit * 30).max(100);
     let mut seen = HashSet::new();
     let mut ranked = false;
+    let mut capped = false;
     while let Some(ids) = crate::metrics::timed!(
         "search.keywords",
         crate::lexical::filtered_hits_in(c, q, window, only, Some(&private))
     )? {
+        #[cfg(test)]
+        WINDOWS.with_borrow_mut(|w| w.push(window));
         let full = ids.len() >= window;
         let ids: Vec<_> = ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
         let batch_size = text_limit
@@ -504,50 +521,128 @@ fn ranked_hits(
         }
         ranked = true;
         if selected_ids.len() < text_limit && full {
-            window = window.saturating_mul(4);
-            continue;
+            if window < MAX_WINDOW {
+                window = window.saturating_mul(4).min(MAX_WINDOW);
+                continue;
+            }
+            capped = true;
         }
         break;
     }
     // A later, wider query that finds no index keeps the hits already ranked instead of mixing in FTS5.
+    let mut results = Vec::with_capacity(selected_ids.len());
     if ranked {
         let mut hydrated = fetch_hits_by_ids(c, &selected_ids, false)?;
-        let mut results = Vec::with_capacity(selected_ids.len());
-        for id in selected_ids {
-            if let Some(hit) = hydrated.remove(&id) {
+        results.extend(selected_ids.iter().filter_map(|id| hydrated.remove(id)));
+    }
+    // A capped search that ranked nothing live is answered by FTS5 alone, and says so.
+    let mode = if ranked && !(capped && results.is_empty()) {
+        "lexical_bm25"
+    } else {
+        "lexical_fts5"
+    };
+    // FTS5 answers when there is no Tantivy index, and fills the free places after the ranked hits when capped.
+    if !ranked || capped {
+        let free = text_limit.saturating_sub(results.len());
+        let fetch = if filters.per_source.is_some() {
+            free * 10
+        } else {
+            free
+        };
+        let ids: Vec<i64> = fts5_chunks(c, &expr, fetch, only, Some(&seen), true)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut hydrated = fetch_hits_by_ids(c, &ids, true)?;
+        for id in ids {
+            if results.len() >= text_limit {
+                break;
+            }
+            if let Some(hit) = hydrated.remove(&id)
+                && cap.allow(&hit.path)
+            {
                 results.push(hit);
             }
         }
-        return Ok(Ranked {
-            mode: "lexical_bm25",
-            hits: Some(results),
-            records,
-        });
-    }
-    let fetch = if filters.per_source.is_some() {
-        text_limit * 10
-    } else {
-        text_limit
-    };
-    let ids: Vec<i64> = fts5_chunks(c, &expr, fetch, only, None, true)?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    let mut hydrated = fetch_hits_by_ids(c, &ids, true)?;
-    let mut results = Vec::new();
-    for id in ids {
-        if results.len() >= text_limit {
-            break;
-        }
-        if let Some(hit) = hydrated.remove(&id)
-            && cap.allow(&hit.path)
-        {
-            results.push(hit);
-        }
     }
     Ok(Ranked {
-        mode: "lexical_fts5",
+        mode,
         hits: Some(results),
         records,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(c: &Connection, path: &str) -> i64 {
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('r',?1,?1,1,'indexed','md')",
+            [path],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    fn chunk(c: &Connection, source_id: i64, text: &str) -> i64 {
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(?1,'h',1,?2)",
+            params![source_id, text],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    /// Leaves more than `MAX_WINDOW` deleted chunks in Tantivy that outrank a longer live chunk.
+    fn bury(c: &Connection) {
+        let old = source(c, "old.md");
+        let tx = c.unchecked_transaction().unwrap();
+        for _ in 0..MAX_WINDOW + 100 {
+            chunk(&tx, old, "zebrafish zebrafish zebrafish");
+        }
+        tx.commit().unwrap();
+        assert!(crate::lexical::sync(c).unwrap().is_some());
+        c.execute("DELETE FROM chunks WHERE source_id=?1", [old])
+            .unwrap();
+    }
+
+    const BURIED: &str = "a longer note that mentions zebrafish once among many other words";
+
+    fn run(c: &Connection) -> (&'static str, Vec<i64>, Vec<usize>) {
+        WINDOWS.take();
+        let out = Filters::default()
+            .lexical_recall(c, "zebrafish", 5)
+            .unwrap();
+        let ids = out.hits.iter().map(|h| h.id).collect();
+        (out.mode, ids, WINDOWS.take())
+    }
+
+    /// #818: widening stops at `MAX_WINDOW`, and the live match ranked beyond it is still found.
+    #[test]
+    fn widening_is_capped_and_still_finds_the_live_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&dir.path().join("capped.db"), true).unwrap();
+        bury(&c);
+        let live = chunk(&c, source(&c, "live.md"), BURIED);
+
+        let (mode, ids, windows) = run(&c);
+        assert_eq!(windows, [150, 600, 2400, MAX_WINDOW]);
+        assert_eq!((mode, ids), ("lexical_fts5", vec![live]));
+    }
+
+    /// #818: a capped search keeps its BM25 hits first and adds the live matches beyond the window once each.
+    #[test]
+    fn capped_search_keeps_ranked_hits_and_adds_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&dir.path().join("partial.db"), true).unwrap();
+        let best = chunk(&c, source(&c, "best.md"), &"zebrafish ".repeat(8));
+        bury(&c);
+        let buried = chunk(&c, source(&c, "buried.md"), BURIED);
+
+        let (mode, ids, windows) = run(&c);
+        assert_eq!(windows.last(), Some(&MAX_WINDOW));
+        assert_eq!(windows.len(), 4);
+        assert_eq!((mode, ids), ("lexical_bm25", vec![best, buried]));
+    }
 }
