@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, RefreshCw, RotateCcw, ShieldAlert } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FolderGit2, RefreshCw, RotateCcw, ShieldAlert } from "lucide-react";
 import { footnote, num } from "./data.js";
-import { PathPill, toast } from "./ui.jsx";
+import { PathPill, Select, toast } from "./ui.jsx";
 
 /** Classify readiness `summary.code_graph` + `code_graph` criterion into distinct UI states. */
 export function classifyGraphHealth(readiness) {
@@ -262,25 +262,17 @@ export default function ProjectHealth({ projects, exec = footnote, onIndexProjec
         <h3>Readiness &amp; Stale Code Anchors</h3>
         <div className="health-controls">
           {localProjects.length > 0 && (
-            <label className="health-select-label">
-              <span className="sr-only">Project</span>
-              <select
-                aria-label="Project"
-                className="health-select"
-                value={selectedRoot}
-                onChange={(e) => handleSelectProject(e.target.value)}
-              >
-                {localProjects.map((p) => (
-                  <option key={p.root} value={p.root}>
-                    {p.name || p.root}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <Select
+              value={selectedRoot}
+              options={localProjects.map((p) => ({ value: p.root, label: p.name || p.root }))}
+              onChange={handleSelectProject}
+              label="Project"
+              icon={FolderGit2}
+            />
           )}
           <button
             type="button"
-            className="btn primary"
+            className="btn primary icon-btn"
             disabled={!selectedRoot || loading}
             onClick={runDiagnostics}
           >

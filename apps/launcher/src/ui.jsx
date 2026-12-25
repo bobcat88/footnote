@@ -373,10 +373,10 @@ export function Scroll({ children, className = "", label, compact = false }) {
       if (p.anim?.playState === "running" && now - p.t < 120) return;
       p.n = now - p.t < 500 ? Math.min(p.n + 1, 4) : 1;
       p.t = now;
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
       const g = glow.current;
       g.dataset.edge = down ? "end" : "start";
-      g.animate([{ opacity: 0 }, { opacity: 0.25 + p.n * 0.15 }, { opacity: 0 }], { duration: 560, easing: "ease-out" });
-      if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      g.animate([{ opacity: 0 }, { opacity: 0.25 + p.n * 0.15 }, { opacity: 0 }], { duration: 320, easing: "ease-out" });
       const px = (2 + p.n * 1.5) * (down ? -1 : 1);
       p.anim = el.animate([{ translate: "0 0" }, { translate: `0 ${px}px` }, { translate: "0 0" }],
         { duration: 320, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" });

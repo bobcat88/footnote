@@ -286,7 +286,7 @@ export default function App({ loadScopes = load } = {}) {
               aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
               aria-expanded={!collapsed}
             >
-              {collapsed ? <PanelLeftOpen size={15} strokeWidth={1.75} /> : <PanelLeftClose size={15} strokeWidth={1.75} />}
+              {collapsed ? <PanelLeftOpen size={15} strokeWidth={1.75} aria-hidden="true" /> : <PanelLeftClose size={15} strokeWidth={1.75} aria-hidden="true" />}
             </button>
           </Tip>
         </div>
@@ -297,17 +297,17 @@ export default function App({ loadScopes = load } = {}) {
         <div className="end">
           <Tip tip="Quick Palette (search & capture)" side="bottom">
             <button type="button" className="ic-btn top-ctl" onClick={() => showPalette().catch(() => {})} aria-label="Open Quick Palette">
-              <Command size={15} strokeWidth={1.75} />
+              <Command size={15} strokeWidth={1.75} aria-hidden="true" />
             </button>
           </Tip>
           <Tip tip="Mini window" side="bottom">
             <button type="button" className="ic-btn top-ctl" onClick={() => switchTo("mini")} aria-label="Switch to the mini window">
-              <Minimize2 size={15} strokeWidth={1.75} />
+              <Minimize2 size={15} strokeWidth={1.75} aria-hidden="true" />
             </button>
           </Tip>
           <Tip tip={state.loading ? "Reading…" : "Refresh"} side="bottom">
             <button type="button" className="ic-btn top-ctl" onClick={() => refresh()} disabled={state.loading} aria-label="Refresh data">
-              <RefreshCw size={15} strokeWidth={1.75} className={state.loading ? "spin" : ""} />
+              <RefreshCw size={15} strokeWidth={1.75} className={state.loading ? "spin" : ""} aria-hidden="true" />
             </button>
           </Tip>
           <WindowControls maximized={maximized} />
@@ -428,7 +428,7 @@ export function Options({ version, readHotkey = getQuickPaletteHotkey, run = foo
       <Tip tip="Options" side="right">
         <button type="button" className="ic-btn anchor-self" popoverTarget="options" aria-label="Options" aria-haspopup="dialog"
           style={{ "--anchor": "--options" }}>
-          <Settings2 size={15} strokeWidth={1.75} />
+          <Settings2 size={15} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </Tip>
       <div ref={menu} id="options" popover="auto" role="dialog" aria-label="Options" className="menu options lglass"
@@ -602,7 +602,7 @@ export function Updater({ version }) {
     <Tip tip={view.tip} side="right">
       <button type="button" className={`ic-btn upd-btn${view.on ? " on" : ""}${view.warn ? " warn" : ""}`} onClick={view.act}
         disabled={!view.act} aria-label={typeof view.tip === "string" ? view.tip : `${u.state === "ready" ? "Restart to update to" : "Download"} ${u.latest}`}>
-        <view.Icon size={15} strokeWidth={1.9} className={view.spin ? "spin" : ""} />
+        <view.Icon size={15} strokeWidth={1.9} className={view.spin ? "spin" : ""} aria-hidden="true" />
         {view.ring && (
           <svg className="upd-ring" viewBox="0 0 30 30" aria-hidden="true">
             <rect x="1.5" y="1.5" width="27" height="27" rx="9" pathLength="100" className="track" />
@@ -611,7 +611,7 @@ export function Updater({ version }) {
           </svg>
         )}
         {view.badge === "new" && <span className="badge-dot" aria-hidden="true" />}
-        {view.badge === "ok" && u.state === "ready" && <span className="badge-ok" aria-hidden="true"><Check size={8} strokeWidth={4} /></span>}
+        {view.badge === "ok" && u.state === "ready" && <span className="badge-ok" aria-hidden="true"><Check size={8} strokeWidth={4} aria-hidden="true" /></span>}
       </button>
     </Tip>
   );
@@ -624,13 +624,13 @@ function WindowControls({ maximized }) {
   return (
     <div className="win-ctls" aria-label="Window controls">
       <button type="button" className="win-btn" onClick={minimize} aria-label="Minimize" title="Minimize">
-        <Minus size={14} strokeWidth={1.75} />
+        <Minus size={14} strokeWidth={1.75} aria-hidden="true" />
       </button>
       <button type="button" className="win-btn" onClick={toggleMax} aria-label={maximized ? "Restore" : "Maximize"} title={maximized ? "Restore" : "Maximize"}>
-        {maximized ? <Copy size={12} strokeWidth={1.75} /> : <Square size={12} strokeWidth={1.75} />}
+        {maximized ? <Copy size={12} strokeWidth={1.75} aria-hidden="true" /> : <Square size={12} strokeWidth={1.75} aria-hidden="true" />}
       </button>
       <button type="button" className="win-btn close" onClick={close} aria-label="Hide to tray" title="Hide to tray">
-        <X size={14} strokeWidth={1.75} />
+        <X size={14} strokeWidth={1.75} aria-hidden="true" />
       </button>
     </div>
   );
@@ -638,7 +638,23 @@ function WindowControls({ maximized }) {
 
 /** Top-left Footnote button: opens a single-item popover proposing only the installed Version. */
 function BrandMenu({ version }) {
+  const trigger = useRef(null);
   const pop = useRef(null);
+  const close = (refocus = true) => {
+    pop.current?.hidePopover?.();
+    if (refocus) trigger.current?.focus();
+  };
+  const onToggle = (e) => {
+    if (e.newState === "open") {
+      requestAnimationFrame(() => pop.current?.querySelector("[role='menuitem']")?.focus());
+    }
+  };
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close(true);
+    }
+  };
   const copyVersion = () => {
     if (version) {
       try {
@@ -648,11 +664,12 @@ function BrandMenu({ version }) {
       }
       toast(`Footnote ${version}`);
     }
-    pop.current?.hidePopover?.();
+    close(true);
   };
   return (
     <>
       <button
+        ref={trigger}
         type="button"
         className="brand-btn anchor-self"
         popoverTarget="brand-menu"
@@ -671,6 +688,8 @@ function BrandMenu({ version }) {
         aria-label="Footnote"
         className="menu brand-pop lglass"
         style={{ "--anchor": "--brand-menu" }}
+        onToggle={onToggle}
+        onKeyDown={onKeyDown}
       >
         <button type="button" role="menuitem" className="menu-item brand-ver-item" onClick={copyVersion}>
           <span className="menu-lbl">Version</span>

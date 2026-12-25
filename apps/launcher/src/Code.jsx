@@ -228,9 +228,9 @@ export default function Code({ projects, status = null, view, go, exec = footnot
         }
       }}
     >
-      <div className="bar">
+      <div className="bar wrap">
         {graphs.length > 1 && (
-          <button type="button" className="btn back-btn" onClick={() => setRoot(null)}><ChevronLeft size={14} strokeWidth={2} /> All graphs</button>
+          <button type="button" className="btn back-btn" onClick={() => setRoot(null)}><ChevronLeft size={14} strokeWidth={2} aria-hidden="true" /> All graphs</button>
         )}
         <div className="nav-hist" role="group" aria-label="Navigation history">
           <button
@@ -264,10 +264,9 @@ export default function Code({ projects, status = null, view, go, exec = footnot
           <b>{project.name}</b>
         )}
         <Tabs
-          value={effectiveView}
+          value={effectiveView === "io" ? "map" : effectiveView}
           options={[
             ["map", "Architecture"],
-            ["io", "Inputs & Outputs"],
             ["layers", "Layers"],
             ["symbol", "Symbol"],
             ["impact", "Current changes"],
@@ -577,9 +576,8 @@ function Symbol({
           </>
         )}
       </div>
-      <aside className="panel" aria-label="Symbol details">
-        {s && (
-          <>
+      {s && (
+        <aside className="panel" aria-label="Symbol details">
             {found.length > 1 && (
               <span className="dimmed bar">
                 {found.length} definitions
@@ -656,9 +654,8 @@ function Symbol({
                 })
               }
             />
-          </>
-        )}
-      </aside>
+        </aside>
+      )}
     </div>
   );
 }

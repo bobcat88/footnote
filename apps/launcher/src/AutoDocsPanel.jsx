@@ -120,7 +120,7 @@ export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnable
       ))}
 
       {activeJobs.length > 0 && (
-        <ul className="rows" aria-label="Background library jobs">
+        <ul className="rows auto-docs-jobs" aria-label="Background library jobs">
           {activeJobs.map((j) => (
             <li key={j.id} className="line-row surface sq lit">
               <span className="cell-name">{j.kind === "docs.crawl" ? `Crawling ${j.label}` : `Embedding ${j.label}`}</span>
@@ -133,7 +133,7 @@ export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnable
       )}
 
       {projects.filter((p) => p.consent !== "pending").length > 0 && (
-        <ul className="rows" aria-label="Project auto-docs settings">
+        <ul className="rows auto-docs-projects" aria-label="Project auto-docs settings">
           {projects
             .filter((p) => p.consent !== "pending")
             .map((p) => {
@@ -142,10 +142,12 @@ export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnable
                 <li key={p.root} className="line-row surface sq lit">
                   <span className="cell-name">{p.name}</span>
                   <span className="cell-dim mono">{clip(p.root, 36)}</span>
-                  <span className={`state-dot${p.consent === "yes" ? "" : " idle"}`}>
-                    {autoDocsConsentLabel(p.consent)}
+                  <span className="auto-docs-state">
+                    <span className={`state-dot${p.consent === "yes" ? "" : " idle"}`}>
+                      {autoDocsConsentLabel(p.consent)}
+                    </span>
+                    {pq > 0 && <span className="state-dot warn">{num(pq)} quarantined</span>}
                   </span>
-                  {pq > 0 && <span className="state-dot warn">{num(pq)} quarantined</span>}
                   <button
                     type="button"
                     className="btn"

@@ -243,7 +243,8 @@ export default function Enterprise() {
                     <span className="ent-tile-ic" aria-hidden="true">
                       <p.Mark />
                     </span>
-                      <svg hidden={!isActive} className="ent-contour" viewBox="0 0 80 80" aria-hidden="true">
+                    {isActive && (
+                      <svg key={current.id} className="ent-contour" viewBox="0 0 80 80" aria-hidden="true">
                         <path
                           className="ent-contour-track"
                           d="M 40,2 H 51 C 75.5,2 78,4.5 78,29 V 51 C 78,75.5 75.5,78 51,78 H 29 C 4.5,78 2,75.5 2,51 V 29 C 2,4.5 4.5,2 29,2 Z"
@@ -255,6 +256,7 @@ export default function Enterprise() {
                           pathLength="100"
                         />
                       </svg>
+                    )}
                   </button>
                   <span className="ent-tile-name" aria-hidden="true">
                     {p.name}

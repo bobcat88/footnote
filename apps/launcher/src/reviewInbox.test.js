@@ -107,6 +107,22 @@ describe("buildReviewInbox", () => {
     assert.deepEqual(model.missingCodeGraphs.map((p) => p.root), ["D:/Projets/wefton"]);
   });
 
+  it("maps untrustedAgents from engine agent ids to display names", () => {
+    const model = buildReviewInbox({
+      status: {
+        products: {
+          memory: {
+            agents: [
+              { agent: "codex", hooks: true, hooks_untrusted: true },
+              { agent: "custom-agent", hooks: true, hooks_untrusted: true },
+            ],
+          },
+        },
+      },
+    });
+    assert.deepEqual(model.untrustedAgents.map((a) => a.name), ["Codex", "custom-agent"]);
+  });
+
   it("disables auto-docs approvals when org locks auto_docs off", () => {
     const model = buildReviewInbox({
       autoDocs: {

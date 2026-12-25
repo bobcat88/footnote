@@ -9,6 +9,7 @@ import {
   quarantinedSummary,
 } from "./autoDocs.js";
 import { corpusName, partitionOwnCorpora } from "./corpora.js";
+import { AGENTS } from "./data.js";
 import { countInboxPending } from "./nav.js";
 import { formatProvenance, pendingKey, skillsPrereqState } from "./skills.js";
 
@@ -88,9 +89,9 @@ export function buildReviewInbox({
     changed: Array.isArray(s.changed) ? s.changed : [],
   }));
 
-  const untrustedAgents = (status?.products?.memory?.agents ?? []).filter(
-    (a) => Boolean(a?.hooks && a?.hooks_untrusted),
-  );
+  const untrustedAgents = (status?.products?.memory?.agents ?? [])
+    .filter((a) => Boolean(a?.hooks && a?.hooks_untrusted))
+    .map((a) => ({ ...a, name: a.name || AGENTS[a.agent] || a.agent }));
   const skillPrereq = skillsPrereqState({ rewriteOpt, skillsOpt, skillsList });
 
   const approveAutoAllowed = canApprovePending({ autoEnabled, autoLocked, crawlerEnabled });

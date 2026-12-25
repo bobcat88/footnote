@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -53,7 +53,6 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   const [openDiffs, setOpenDiffs] = useState(() => new Set());
   const [diffCache, diffs] = useSkillDiffs();
   const latestRead = useRef(0);
-  const titleId = useId();
 
   useEffect(() => {
     setTab(initialTab);
@@ -269,10 +268,9 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   const readFailed = readFail.failed.length > 0;
 
   return (
-    <div className="body" aria-labelledby={titleId}>
+    <div className="body" role="region" aria-label="Review Inbox">
       <header className="inbox-head">
         <div>
-          <h1 id={titleId}>Review Inbox</h1>
           <p className="sub">
             Approve agent-proposed memories, skill edits, auto-docs requests, and workspace index actions in one place.
           </p>
@@ -410,12 +408,14 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
               </div>
 
               {model.untrustedAgents.length > 0 && (
-                <p className="confirm" role="alert">
-                  <ShieldAlert size={14} strokeWidth={1.75} aria-hidden="true" />{" "}
-                  <strong>Untrusted hook configuration detected:</strong>{" "}
-                  {model.untrustedAgents.map((a) => a.name).join(", ")}. Review skill scripts or run{" "}
-                  <code>footnote trust</code> before trusting repository hooks.
-                </p>
+                <div className="confirm" role="alert">
+                  <p>
+                    <ShieldAlert size={14} strokeWidth={1.75} aria-hidden="true" />{" "}
+                    <strong>Untrusted hook configuration detected:</strong>{" "}
+                    {model.untrustedAgents.map((a) => a.name).join(", ")}. Review skill scripts or run{" "}
+                    <code>footnote trust</code> before trusting repository hooks.
+                  </p>
+                </div>
               )}
 
               {model.skillPrereq?.needsSetup && model.skillPrereq.message && (
@@ -532,13 +532,15 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
               )}
 
               {model.quarantined.count > 0 && (
-                <p className="confirm" role="status">
-                  <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />{" "}
-                  <span>
-                    {num(model.quarantined.count)} quarantined doc{" "}
-                    {model.quarantined.count === 1 ? "page" : "pages"} across {model.quarantined.sites.join(", ")}.
-                  </span>
-                </p>
+                <div className="confirm" role="status">
+                  <p>
+                    <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />{" "}
+                    <span>
+                      {num(model.quarantined.count)} quarantined doc{" "}
+                      {model.quarantined.count === 1 ? "page" : "pages"} across {model.quarantined.sites.join(", ")}.
+                    </span>
+                  </p>
+                </div>
               )}
 
               {model.autoPrompts.length === 0 ? (

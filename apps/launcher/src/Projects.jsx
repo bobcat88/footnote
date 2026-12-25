@@ -38,10 +38,10 @@ export function Projects({ projects, refresh }) {
           <div className="sub">Every folder where an agent started a session with Memory on.</div>
         </div>
         <div className="kpis">
-          <div className="kpi"><span><Brain size={12} strokeWidth={1.9} /> Memories</span><b>{num(memories)}</b></div>
-          <div className="kpi"><span><GitFork size={12} strokeWidth={1.9} /> Code graphs</span><b>{num(graphs)}<span className="dimmed small"> / {num(shown.length)}</span></b></div>
+          <div className="kpi"><span><Brain size={12} strokeWidth={1.9} aria-hidden="true" /> Memories</span><b>{num(memories)}</b></div>
+          <div className="kpi"><span><GitFork size={12} strokeWidth={1.9} aria-hidden="true" /> Code graphs</span><b>{num(graphs)}<span className="dimmed small"> / {num(shown.length)}</span></b></div>
           <div className="kpi">
-            <span><GitCommitHorizontal size={12} strokeWidth={1.9} /> To commit</span>
+            <span><GitCommitHorizontal size={12} strokeWidth={1.9} aria-hidden="true" /> To commit</span>
             <b className={dirty.length ? "bad" : "ok"}>{dirty.length ? num(dirty.length) : "None"}</b>
           </div>
           <div className="hero-actions">
@@ -90,7 +90,7 @@ function Ignored({ names, refresh }) {
               {clip(n, 32)}
               <Tip tip={`Stop ignoring ${n}`}>
                 <button type="button" className="mw-btn" onClick={() => restore(n)} aria-label={`Stop ignoring ${n}`}>
-                  <Eye size={13} strokeWidth={1.9} />
+                  <Eye size={13} strokeWidth={1.9} aria-hidden="true" />
                 </button>
               </Tip>
             </span>

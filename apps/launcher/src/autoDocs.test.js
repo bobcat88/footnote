@@ -91,5 +91,7 @@ describe("autoDocs helpers", () => {
 
     const libs = Array.from({ length: 8 }, (_, i) => ({ name: `lib${i}`, version: i === 0 ? "1.0" : null }));
     assert.equal(formatLibList(libs, 3), "lib0@1.0, lib1, lib2 +5 more");
+    assert.equal(formatLibList(["vite", "lucide-react"], 6), "vite, lucide-react");
+    assert.equal(formatLibList(["vite", { name: "axum", version: "0.8" }, null, ""], 6), "vite, axum@0.8");
   });
 });
