@@ -7,10 +7,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose, prose-lint\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose, prose-lint\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -71,7 +71,66 @@ pub(crate) enum CodeIndexOfferAction {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum ProseLintAction {
+    /// Lint Markdown and text files; exits 1 on a FAIL finding, 2 on an error.
+    Check {
+        /// Files, or folders searched for `.md`, `.mdx` and `.txt`.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// general (default), agent, readme, changelog, blog, email, social or web
+        #[arg(long)]
+        profile: Option<String>,
+        /// Previous revision of the one checked file: flag dropped facts and flipped negations.
+        #[arg(long)]
+        against: Option<PathBuf>,
+        /// Custom rule pack (TOML); repeatable.
+        #[arg(long)]
+        pack: Vec<PathBuf>,
+        /// Longest sentence in words; 0 turns P9-long off.
+        #[arg(long)]
+        max_words: Option<usize>,
+        /// JSON report.
+        #[arg(long, conflicts_with = "sarif")]
+        json: bool,
+        /// SARIF 2.1.0 report.
+        #[arg(long)]
+        sarif: bool,
+        /// Ignore the user and repository `prose-lint.toml` files.
+        #[arg(long)]
+        no_config: bool,
+    },
+    /// Print the writing rules of a profile, short enough for an agent's context.
+    Brief {
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Explain a rule id (`P2-ai-word`, or `P2`).
+    Explain {
+        id: String,
+        #[arg(long)]
+        pack: Vec<PathBuf>,
+    },
+    /// Work with custom rule packs.
+    Pack {
+        #[command(subcommand)]
+        action: ProsePackAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProsePackAction {
+    /// Check a rule pack's schema and run its positive and negative fixtures.
+    Test { file: PathBuf },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum Action {
+    /// Find machine-written tells in prose (check, brief, explain, pack).
+    #[command(display_order = 92)]
+    ProseLint {
+        #[command(subcommand)]
+        action: ProseLintAction,
+    },
     /// Experimental encrypted personal-store setup, selection and recovery.
     #[cfg(all(feature = "encryption", windows))]
     #[command(display_order = 20)]

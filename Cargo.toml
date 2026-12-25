@@ -25,6 +25,7 @@ footnote-library = { path = "crates/library" }
 footnote-memory = { path = "crates/memory" }
 footnote-code = { path = "crates/code" }
 footnote-fellowship = { path = "crates/fellowship" }
+footnote-prose-lint = { path = "crates/prose-lint" }
 aes = { version = "0.9", features = ["zeroize"] }
 cbc = { version = "0.2", default-features = false, features = ["zeroize"] }
 anyhow = "1"
@@ -125,6 +126,7 @@ ort-dynamic = ["footnote-search/ort-dynamic"]
 [dependencies]
 footnote-core.workspace = true
 footnote-fellowship.workspace = true
+footnote-prose-lint.workspace = true
 footnote-search.workspace = true
 footnote-library = { workspace = true, optional = true }
 footnote-memory = { workspace = true, optional = true }
@@ -212,6 +214,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.zstd-sys]
+opt-level = 3
+
+# The prose linter scans whole documents token by token (#985).
+[profile.release.package.footnote-prose-lint]
 opt-level = 3
 
 # The profile that 'dist' will build with

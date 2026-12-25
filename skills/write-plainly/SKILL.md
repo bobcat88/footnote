@@ -7,24 +7,36 @@ license: MIT
 # Write plainly
 
 ## Run
-`node <skills>/write-plainly/scripts/prose-lint/prose-lint.mjs <files or dirs> [--json]` → Markdown and text; skips front matter, code, inline code, URLs, "quoted" mentions. Exit 1 on FAIL; `prose-ok` on a line keeps it.
+`footnote prose-lint check <files or dirs> [--profile <name>] [--json|--sarif]` → Markdown and text. Exit 1 on FAIL, 2 on error.
+
+- Profiles: `general` (default) / `agent` / `readme` / `changelog` / `blog` / `email` / `social` / `web`
+- After a rewrite: `check <new> --against <old>` → FAIL on a dropped number, code span, URL, flag or identifier, or a flipped negation
+- `brief --profile <name>` → the rules in a few lines, for a drafting prompt; `explain <id>` → one rule with an example
+- Skipped: front matter, code, inline code, URLs, comments, quotes, tables, "quoted" mentions
+- Keep one on purpose: `<!-- stet <id>: reason -->` on the line or above the paragraph; the reason is required
+- Team rules: a TOML pack (`schema = 1`, `[[rule]]` with `id`, `verb`, `phrases`, `positive`, `negative`) via `--pack`, checked by `pack test <file>`
+- Defaults: `.prose-lint.toml` in the repository (`schema = 1`, `profile`, `max_words`, `disable`, `packs`)
+
+No `footnote` with `prose-lint` → `node <skills>/write-plainly/scripts/prose-lint/prose-lint.mjs <files or dirs> [--json]`: P1 to P14 only, no profiles or `--against`, `prose-ok` on a line keeps it.
 
 | Id | Rule | Level |
 |---|---|---|
 | P1 | chatbot phrase: "I hope this helps" / "Great question" / "Certainly!" / "As an AI" | FAIL |
 | P2 | stock AI words: "delve" / "pivotal" / "tapestry" / "testament" / "leverage" / "seamless" / "unlock" | WARN |
 | P3 | filler: "in order to" / "due to the fact that" / "it is worth noting" / "serves as" | WARN |
-| P4 | framing: "not just X, but Y" / "plays a key role" | WARN |
+| P4 | framing: "not just X, but Y" / "It's not about X. It's Y." / "plays a key role" | WARN |
 | P5 | stacked hedge: "could potentially" / "might possibly" | WARN |
 | P6 | em dash, or an en dash used as one (+ density) | WARN |
 | P7 | bold list label restated in its own line | WARN |
 | P8 | curly quotes | WARN |
-| P9 | sentence over 35 words | WARN |
+| P9 | long sentence (35 words; the limit follows the profile) | WARN |
 | P10 | repeated rule-of-three list | WARN |
 | P11 | shallow -ing tail (", highlighting...") | WARN |
 | P12 | vague attribution ("experts argue") | WARN |
 | P13 | knowledge-limit disclaimer | WARN |
 | P14 | decorative emoji in heading or bullet | WARN |
+| P15 | long run of bold-label bullets | WARN |
+| P16 | flat sentence rhythm | WARN |
 
 The linter sees words, not meaning. Read the text back.
 
@@ -53,6 +65,6 @@ The linter sees words, not meaning. Read the text back.
 - Skill files: `write-a-skill`
 
 ## Review pass
-1. `prose-lint` → fix FAILs, judge WARNs
+1. `footnote prose-lint check` → fix FAILs, judge WARNs
 2. Ask "what makes this read as machine-written?" → fix what remains
 3. Read it aloud once; where you stumble, split the sentence

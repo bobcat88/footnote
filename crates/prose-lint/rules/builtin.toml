@@ -1,0 +1,268 @@
+# Built-in rules, compiled into the binary by build.rs. Pattern syntax: src/pattern.rs.
+# Rules without `phrases` are implemented in src/engine.rs and src/facts.rs.
+schema = 1
+name = "builtin"
+
+[[rule]]
+id = "P1-chatbot"
+severity = "fail"
+verb = "cut"
+message = "chatbot phrase"
+phrases = [
+    "i hope this helps",
+    "great question",
+    "you're absolutely right",
+    "certainly !",
+    "of course !",
+    "as an ai",
+    "let me know if you",
+    "happy to help",
+]
+bad = "Great question! I hope this helps."
+good = "The loader reads the file once."
+
+[[rule]]
+id = "P2-ai-word"
+verb = "state-directly"
+message = "AI vocabulary: use the plain word"
+phrases = [
+    "delve|delves|delved",
+    "pivotal",
+    "tapestry",
+    "testament",
+    "underscore|underscores",
+    "showcase|showcases|showcasing",
+    "fostering",
+    "garner",
+    "interplay",
+    "intricate",
+    "vibrant",
+    "seamless|seamlessly",
+    "leverage|leverages|leveraging",
+    "utilize|utilizes|utilizing",
+    "facilitate|facilitates|facilitating",
+    "elevate",
+    "empower|empowers|empowering",
+    "unlock|unlocks|unlocking",
+    "game-changer|gamechanger",
+    "cutting-edge",
+    "groundbreaking",
+    "realm",
+    "embark",
+    "holistic",
+    "synergy",
+    "paradigm",
+    "boasts",
+    "additionally",
+    "bolster|bolsters|bolstered|bolstering",
+    "deep dive",
+    "enduring",
+    "enhance|enhances|enhancing",
+    "exemplify|exemplifies|exemplifying",
+    "meticulous|meticulously",
+    "nestled",
+    "renowned",
+    "breathtaking",
+    "must-visit",
+    "stunning",
+    "profound|profoundly",
+    "quietly",
+    "indelible",
+]
+exclude_near = ["ratio", "ratios", "buyout", "financial", "operating", "character", "prefix", "suffix", "privilege", "privileges", "mutex"]
+bad = "We leverage a seamless pipeline."
+good = "We use one pipeline."
+
+[[rule]]
+id = "P3-filler"
+verb = "cut"
+message = "filler: cut it or say \"to\" / \"because\" / \"is\""
+phrases = [
+    "in order to",
+    "due to the fact that",
+    "it is important|worth to note|noting that",
+    "it's worth noting",
+    "serves as",
+    "stands as",
+    "at the end of the day",
+    "in today's",
+    "functions as",
+    "operates as",
+    "setting the stage for",
+    "evolving landscape",
+    "indelible mark",
+    "continues to thrive",
+    "the future looks bright",
+    "exciting times ahead",
+    "step in the right direction",
+    "in the heart of",
+    "diverse array",
+    "here's the thing",
+    "the hard part is",
+]
+bad = "We cache it in order to save time."
+good = "We cache it to save time."
+
+[[rule]]
+id = "P4-framing"
+verb = "state-directly"
+message = "framing device: state the point"
+phrases = [
+    "not just|only|merely ~12 but",
+    "play|plays|played|playing a|an crucial|key|vital|pivotal|important role",
+    "it|this|that is not about|just|merely . it|it's|this|that",
+    "it's|that's not about|just|merely . it|it's|this|that",
+    "it|this|that isn't about|just|merely . it|it's|this|that",
+]
+bad = "It is not just fast, but reliable."
+good = "It is fast and reliable."
+
+[[rule]]
+id = "P5-hedge"
+verb = "cut"
+message = "stacked hedge: one is enough"
+phrases = ["could|might|may potentially|possibly", "potentially could"]
+bad = "This could potentially break."
+good = "This can break."
+
+[[rule]]
+id = "P6-dash"
+verb = "state-directly"
+message = "em dash: use a period or comma"
+bad = "It works — mostly."
+good = "It works, mostly."
+
+[[rule]]
+id = "P6-dash-density"
+verb = "vary"
+message = "too many em dashes"
+bad = "A — b — c — d."
+good = "A, b, c and d."
+
+[[rule]]
+id = "P7-label"
+verb = "merge"
+message = "bold label restated in its line: write it as a sentence"
+bad = "- **Speed:** speed went up."
+good = "- Speed went up 2x."
+
+[[rule]]
+id = "P8-quotes"
+verb = "state-directly"
+message = "curly quotes: use straight quotes"
+bad = "“Quoted”"
+good = "\"Quoted\""
+
+[[rule]]
+id = "P9-long"
+verb = "cut"
+message = "long sentence: split it"
+bad = "One sentence that runs past the word limit."
+good = "Two short sentences."
+
+[[rule]]
+id = "P10-triad"
+verb = "vary"
+message = "repeated rule-of-three list: vary sentence structure"
+bad = "Speed, safety, and clarity. Logs, traces, and metrics."
+good = "It is fast. It logs each request."
+
+[[rule]]
+id = "P11-ing-tail"
+verb = "specify"
+message = "shallow -ing tail: state the concrete effect"
+phrases = [
+    ", highlighting|underscoring|emphasizing|ensuring|reflecting|symbolizing|cultivating|fostering|encompassing|showcasing",
+    ", contributing to",
+]
+bad = "We added a cache, highlighting speed."
+good = "The cache halves load time."
+
+[[rule]]
+id = "P12-vague-attr"
+verb = "add-specific"
+message = "vague attribution: name the source or cut"
+phrases = [
+    "experts|observers|critics|researchers|analysts argue|believe|cite|suggest|note|say",
+    "industry reports suggest|show|indicate",
+    "several publications",
+]
+bad = "Experts argue it matters."
+good = "The 2024 audit found 12 failures."
+
+[[rule]]
+id = "P13-cutoff"
+verb = "specify"
+message = "knowledge-limit disclaimer: state what is missing or verify"
+phrases = [
+    "while specific details are limited",
+    "as of my cutoff",
+    "as of my knowledge cutoff",
+    "as of my last cutoff",
+    "as of my last knowledge cutoff",
+    "up to my last training",
+    "based on available information",
+]
+bad = "Based on available information, it works."
+good = "The release date is not published."
+
+[[rule]]
+id = "P14-emoji"
+verb = "cut"
+message = "decorative emoji in heading or bullet"
+bad = "## Launch 🚀"
+good = "## Launch"
+
+[[rule]]
+id = "P15-bold-bullets"
+verb = "vary"
+message = "long run of bold-label bullets: write some as prose"
+bad = "Eight bullets in a row, each with a bold label."
+good = "A short paragraph and a plain list."
+
+[[rule]]
+id = "P16-rhythm"
+verb = "vary"
+message = "flat sentence rhythm: vary sentence length"
+bad = "Eight sentences of the same length in a row."
+good = "Short. Then a longer one that explains why."
+
+[[rule]]
+id = "D1-number"
+severity = "fail"
+verb = "add-specific"
+message = "number or unit dropped by the revision"
+bad = "old: It takes 8 ms. new: It is quick."
+good = "new: It takes 8 ms."
+
+[[rule]]
+id = "D2-code"
+severity = "fail"
+verb = "add-specific"
+message = "inline code dropped by the revision"
+bad = "old: Run `footnote status`. new: Run the status command."
+good = "new: Run `footnote status`."
+
+[[rule]]
+id = "D3-url"
+severity = "fail"
+verb = "add-specific"
+message = "URL dropped by the revision"
+bad = "old: See https://example.org/a. new: See the docs."
+good = "new: See https://example.org/a."
+
+[[rule]]
+id = "D4-identifier"
+severity = "fail"
+verb = "add-specific"
+message = "flag or identifier dropped by the revision"
+bad = "old: Pass --dry-run. new: Pass the preview flag."
+good = "new: Pass --dry-run."
+
+[[rule]]
+id = "D5-negation"
+severity = "fail"
+verb = "specify"
+message = "negation changed by the revision"
+bad = "old: It does not retry. new: It retries."
+good = "new: It does not retry."
