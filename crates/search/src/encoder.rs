@@ -162,6 +162,7 @@ struct LlamaSlots {
     /// Made on first use when a GPU may take the documents, otherwise at load (as before).
     cpu: Option<crate::llama::Gguf>,
     gpu: crate::device::Slot<crate::llama::Gguf>,
+    gpu_last_used: Option<std::time::Instant>,
 }
 
 /// The model files a manifest of this runtime must list and hash.
@@ -293,6 +294,10 @@ impl LlamaSlots {
         if done.is_some() {
             // Drop cached CPU weights once the GPU session is active so both copies do not stay in RAM (#687).
             self.cpu = None;
+            self.gpu_last_used = Some(std::time::Instant::now());
+        } else if self.gpu.why_off().is_some() {
+            // Slot turned Off on open or run failure; clear any stale timestamp.
+            self.gpu_last_used = None;
         }
         done
     }
@@ -554,6 +559,7 @@ impl Encoder {
                 file,
                 cpu,
                 gpu: crate::device::Slot::Untried,
+                gpu_last_used: None,
             })),
             m,
         })
@@ -576,21 +582,28 @@ impl Encoder {
         }
     }
 
-    /// Drop the `bulk` ONNX session if it has been idle for at least `max_idle`, keeping `query` resident (#687).
+    /// Drop idle bulk resources if unused for at least `max_idle`: the `bulk` ONNX session (keeping
+    /// `query` resident, #687) or an active GGUF GPU session (resetting `Slot::On` to
+    /// `Slot::Untried`, never resetting `Slot::Off`, #817).
     pub fn drop_idle_bulk(&mut self, max_idle: std::time::Duration) -> bool {
-        if let Backend::Onnx {
-            bulk,
-            bulk_last_used,
-            ..
-        } = &mut self.backend
-            && bulk.is_some()
-            && bulk_last_used.is_some_and(|t| t.elapsed() >= max_idle)
-        {
-            *bulk = None;
-            *bulk_last_used = None;
-            return true;
+        match &mut self.backend {
+            Backend::Onnx {
+                bulk,
+                bulk_last_used,
+                ..
+            } => {
+                if bulk.is_some() && bulk_last_used.is_some_and(|t| t.elapsed() >= max_idle) {
+                    *bulk = None;
+                    *bulk_last_used = None;
+                    return true;
+                }
+                false
+            }
+            #[cfg(feature = "llama")]
+            Backend::Llama(slots) => {
+                drop_idle_gpu_slot(&mut slots.gpu, &mut slots.gpu_last_used, max_idle)
+            }
         }
-        false
     }
 
     pub fn encode(&mut self, texts: &[String], kind: &str) -> Result<Encoded> {
@@ -627,6 +640,24 @@ impl Encoder {
             Backend::Llama(slots) => slots.encode(&self.m, texts, prefix, kind),
         }
     }
+}
+
+/// Reset an active (`Slot::On`) GPU slot back to `Slot::Untried` once idle for at least `max_idle`,
+/// preserving `Slot::Off` so failed or unavailable GPUs stay disabled for the process (#817).
+#[cfg(any(feature = "llama", test))]
+fn drop_idle_gpu_slot<G>(
+    gpu: &mut crate::device::Slot<G>,
+    gpu_last_used: &mut Option<std::time::Instant>,
+    max_idle: std::time::Duration,
+) -> bool {
+    if matches!(gpu, crate::device::Slot::On(..))
+        && gpu_last_used.is_some_and(|t| t.elapsed() >= max_idle)
+    {
+        *gpu = crate::device::Slot::Untried;
+        *gpu_last_used = None;
+        return true;
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1216,5 +1247,62 @@ mod tests {
             OnnxSlotTarget::Bulk,
             "when bulk ONNX session is already loaded and query is None, queries must reuse bulk instead of allocating a duplicate session"
         );
+    }
+
+    #[test]
+    fn drop_idle_gpu_slot_resets_idle_on_and_retains_active() {
+        let mut gpu = crate::device::Slot::On((), "Test GPU (Vulkan)".into());
+        let mut last_used = Some(std::time::Instant::now());
+
+        // Not yet idle: retained.
+        assert!(!drop_idle_gpu_slot(
+            &mut gpu,
+            &mut last_used,
+            std::time::Duration::from_secs(3600)
+        ));
+        assert!(matches!(gpu, crate::device::Slot::On(..)));
+        assert!(last_used.is_some());
+
+        // Missing timestamp on an active slot: retained.
+        last_used = None;
+        assert!(!drop_idle_gpu_slot(
+            &mut gpu,
+            &mut last_used,
+            std::time::Duration::ZERO
+        ));
+        assert!(matches!(gpu, crate::device::Slot::On(..)));
+
+        // Idle past threshold: reset to Untried and timestamp cleared.
+        last_used = Some(std::time::Instant::now());
+        assert!(drop_idle_gpu_slot(
+            &mut gpu,
+            &mut last_used,
+            std::time::Duration::ZERO
+        ));
+        assert!(gpu.is_untried());
+        assert!(last_used.is_none());
+
+        // Already Untried: second drop is a no-op even with a timestamp.
+        last_used = Some(std::time::Instant::now());
+        assert!(!drop_idle_gpu_slot(
+            &mut gpu,
+            &mut last_used,
+            std::time::Duration::ZERO
+        ));
+        assert!(gpu.is_untried());
+    }
+
+    #[test]
+    fn drop_idle_gpu_slot_preserves_off() {
+        let mut gpu: crate::device::Slot<()> = crate::device::Slot::Off("no device".into());
+        let mut last_used = Some(std::time::Instant::now());
+
+        assert!(!drop_idle_gpu_slot(
+            &mut gpu,
+            &mut last_used,
+            std::time::Duration::ZERO
+        ));
+        assert_eq!(gpu.why_off(), Some("no device"));
+        assert!(!gpu.is_untried());
     }
 }
