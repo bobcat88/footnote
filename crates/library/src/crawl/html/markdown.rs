@@ -13,21 +13,18 @@ const MAX_PREFIXES: usize = 32;
 /// The largest `colspan` or `rowspan` read: a few bytes of markup must not write kilobytes of `|`.
 const MAX_SPAN: usize = 64;
 
-/// Class and id tokens of page chrome: navigation, then advertising and consent.
-const CHROME: &[&str] = &[
+/// Class and id tokens that always denote page chrome: navigation, then advertising and consent.
+const STRONG_CHROME: &[&str] = &[
     "nav",
-    "navigation",
     "navbar",
     "breadcrumbs",
     "breadcrumb",
     "toc",
     "sidebar",
     "sidenav",
-    "menu",
     "menubar",
     "mainmenu",
     "subnav",
-    "tabs",
     "tablist",
     "toolbar",
     "pager",
@@ -59,6 +56,12 @@ const CHROME: &[&str] = &[
     "newsletter-signup",
 ];
 
+/// Tokens that commonly appear both on chrome containers and on legitimate documentation sections or tabs.
+const AMBIGUOUS_CHROME: &[&str] = &["navigation", "menu", "tabs"];
+
+/// Maximum nodes inspected when checking whether an ambiguous chrome container holds prose content.
+const MAX_PROSE_PROBE_NODES: usize = 512;
+
 fn attr<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a str> {
     attrs
         .iter()
@@ -66,21 +69,23 @@ fn attr<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a str> {
         .map(|a| &*a.value)
 }
 
-/// Whether the element is page chrome by its role, label, class or id.
-fn is_chrome(attrs: &[Attribute]) -> bool {
+fn matches_token_list(value: &str, list: &[&str]) -> bool {
+    value.split_whitespace().any(|token| {
+        list.iter().any(|c| {
+            token.len() == c.len()
+                && token.bytes().zip(c.bytes()).all(|(t, c)| {
+                    let t = if b"_:./".contains(&t) { b'-' } else { t };
+                    t.eq_ignore_ascii_case(&c)
+                })
+        })
+    })
+}
+
+/// Whether the element's ARIA role or label explicitly marks it as page chrome.
+fn is_chrome_aria(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
         let value: &str = &a.value;
         match &*a.name.local {
-            "class" | "id" => value.split_whitespace().any(|token| {
-                let same = |c: &&str| {
-                    token.len() == c.len()
-                        && token.bytes().zip(c.bytes()).all(|(t, c)| {
-                            let t = if b"_:./".contains(&t) { b'-' } else { t };
-                            t.eq_ignore_ascii_case(&c)
-                        })
-                };
-                CHROME.iter().any(same)
-            }),
             "role" => value.split_whitespace().any(|token| {
                 ["navigation", "menubar", "tablist", "toolbar"]
                     .iter()
@@ -95,6 +100,44 @@ fn is_chrome(attrs: &[Attribute]) -> bool {
             _ => false,
         }
     })
+}
+
+enum ChromeHint {
+    None,
+    Strong,
+    Ambiguous,
+}
+
+/// Class/id chrome classification, avoiding heading-slug `id` drops on sections, articles, main, and headings.
+fn chrome_attr_hint(tag: &str, attrs: &[Attribute]) -> ChromeHint {
+    let check_id = match tag {
+        "main" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => return ChromeHint::None,
+        "section" | "article" => false,
+        _ => true,
+    };
+    let mut ambiguous = false;
+    for a in attrs {
+        let matched_name = match &*a.name.local {
+            "class" => true,
+            "id" => check_id,
+            _ => false,
+        };
+        if !matched_name {
+            continue;
+        }
+        let value: &str = &a.value;
+        if matches_token_list(value, STRONG_CHROME) {
+            return ChromeHint::Strong;
+        }
+        if matches_token_list(value, AMBIGUOUS_CHROME) {
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        ChromeHint::Ambiguous
+    } else {
+        ChromeHint::None
+    }
 }
 
 /// The element's name, or the one a `<span data-as="p">` (Mintlify) stands for.
@@ -680,7 +723,7 @@ pub(super) fn to_markdown(nodes: &[HtmlNode], root: usize) -> String {
             HtmlNodeData::Text(text) => e.w.text(text),
             HtmlNodeData::Element { name, attrs, .. } => {
                 let tag = effective_tag(&name.local, attrs);
-                if should_skip_serialized_element(name, attrs) || e.is_chrome(tag, attrs) {
+                if should_skip_serialized_element(name, attrs) || e.is_chrome(id, tag, attrs) {
                     continue;
                 }
                 if let Some(leave) = e.enter(id, tag, attrs) {
@@ -726,13 +769,67 @@ impl<'a> Emitter<'a> {
         self.children(id).filter_map(|child| self.element(child))
     }
 
-    fn is_chrome(&self, tag: &str, attrs: &[Attribute]) -> bool {
+    fn has_prose_content(&self, root: usize) -> bool {
+        let mut stack = Vec::new();
+        for_each_child_rev(self.nodes, root, |child| stack.push((child, false, false)));
+        let mut visited = 0usize;
+        while let Some((cur, in_p, in_a)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_PROSE_PROBE_NODES {
+                return false;
+            }
+            match &self.nodes[cur].data {
+                HtmlNodeData::Text(text) => {
+                    if in_p && !in_a && text.chars().any(char::is_alphanumeric) {
+                        return true;
+                    }
+                }
+                HtmlNodeData::Element { name, attrs, .. } => {
+                    let tag = effective_tag(&name.local, attrs);
+                    if should_skip_serialized_element(name, attrs)
+                        || matches!(
+                            tag,
+                            "head"
+                                | "title"
+                                | "nav"
+                                | "footer"
+                                | "aside"
+                                | "form"
+                                | "rp"
+                                | "annotation"
+                                | "annotation-xml"
+                        )
+                        || is_chrome_aria(attrs)
+                    {
+                        continue;
+                    }
+                    if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre") {
+                        return true;
+                    }
+                    let next_p = in_p || tag == "p";
+                    let next_a = in_a || tag == "a";
+                    for_each_child_rev(self.nodes, cur, |child| {
+                        stack.push((child, next_p, next_a));
+                    });
+                }
+                HtmlNodeData::Document | HtmlNodeData::Comment(_) | HtmlNodeData::Other => {}
+            }
+        }
+        false
+    }
+
+    fn is_chrome(&self, id: usize, tag: &str, attrs: &[Attribute]) -> bool {
         match tag {
             "html" | "body" => false,
             "head" | "title" | "nav" | "footer" | "aside" | "form" | "rp" | "annotation"
             | "annotation-xml" => true,
             "header" if self.sections == 0 => true,
-            _ => is_chrome(attrs),
+            _ if is_chrome_aria(attrs) => true,
+            _ => match chrome_attr_hint(tag, attrs) {
+                ChromeHint::None => false,
+                ChromeHint::Strong => true,
+                ChromeHint::Ambiguous => !self.has_prose_content(id),
+            },
         }
     }
 
@@ -1068,7 +1165,9 @@ impl<'a> Emitter<'a> {
                 HtmlNodeData::Text(text) => out.push_str(text),
                 HtmlNodeData::Element { name, attrs, .. } => {
                     let tag: &str = &name.local;
-                    if should_skip_serialized_element(name, attrs) || self.is_chrome(tag, attrs) {
+                    if should_skip_serialized_element(name, attrs)
+                        || self.is_chrome(cur, tag, attrs)
+                    {
                         continue;
                     }
                     if tag == "br" {
@@ -1478,6 +1577,45 @@ mod tests {
              <div id=\"cookie\">ck</div><form><p>f</p></form><p hidden>h</p><footer>ft</footer>",
             "Kept",
         )]);
+    }
+
+    #[test]
+    fn prose_sections_matching_chrome_tokens_are_kept() {
+        check(&[
+            (
+                "<main><section id=\"navigation\"><h2>Navigation</h2><p>How routing works in the app.</p></section></main>",
+                "## Navigation\n\nHow routing works in the app.",
+            ),
+            (
+                "<section id=\"cookie\"><h2>Cookies</h2><p>Set HttpOnly.</p></section>\
+                 <section class=\"cookie\"><p>Accept cookies</p></section><div id=\"cookie\">ck</div>",
+                "## Cookies\n\nSet HttpOnly.",
+            ),
+            (
+                "<section class=\"menu\"><h2>Menu API</h2><p>Open a context menu.</p></section>\
+                 <article class=\"tabs\"><p>Tab content here.</p></article>",
+                "## Menu API\n\nOpen a context menu.\n\nTab content here.",
+            ),
+            (
+                "<div class=\"tabs\"><div role=\"tablist\"><button>npm</button></div>\
+                 <div role=\"tabpanel\"><pre>npm i pkg</pre></div></div>",
+                "```\nnpm i pkg\n```",
+            ),
+            (
+                "<div class=\"navigation\"><a href=\"/\">Home</a><a href=\"/api\">API</a></div>\
+                 <div class=\"navigation\"><p><a href=\"/\">Home</a> | <a href=\"/api\">API</a></p></div>\
+                 <div id=\"menu\"><ul><li><a href=\"/a\">A</a></li></ul></div><p>Kept</p>",
+                "Kept",
+            ),
+            (
+                "<h2 id=\"navigation\">Navigation</h2><p>Details.</p><h2 id=\"cookie\">Cookies</h2>",
+                "## Navigation\n\nDetails.\n\n## Cookies",
+            ),
+            (
+                "<section role=\"navigation\"><h2>Nav</h2><p>Links</p></section><nav><p>Prose in nav</p></nav><p>Kept</p>",
+                "Kept",
+            ),
+        ]);
     }
 
     #[test]
