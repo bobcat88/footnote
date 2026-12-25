@@ -3,7 +3,7 @@ use super::super::BATCH;
 use super::super::pool::check_identity;
 use super::super::quant::quantize_into;
 use super::EncodeFn;
-use super::plan::{ModelSyncPlan, verify_model_files};
+use super::plan::{ModelSyncPlan, PendingEntry, verify_model_files};
 use super::state::{
     invalidate_needs_rebuild_clean, is_embedding_state_clean, mark_dirty_embedding_state,
     rebuild_fingerprint, record_needs_rebuild_clean, save_clean_embedding_state,
@@ -11,7 +11,58 @@ use super::state::{
 use crate::store::write_tx;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
+use std::collections::HashMap;
 use std::path::Path;
+
+/// Pending entries sharing the same `(kind, signature)` and exact `text`, encoded once and fanned
+/// out to every matching target row inside the same batch transaction (#1050).
+struct PendingGroup {
+    /// First index in `plan.pending` for this group (canonical text and lowest journal `seq`).
+    primary: usize,
+    /// Additional indices in `plan.pending` matching `primary`'s `(kind, signature)` and `text`.
+    duplicates: Vec<usize>,
+    /// True only when `kind == "chunk"` and every target in the group is `cacheable`.
+    cacheable: bool,
+}
+
+impl PendingGroup {
+    fn target_count(&self) -> usize {
+        1 + self.duplicates.len()
+    }
+
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.primary).chain(self.duplicates.iter().copied())
+    }
+}
+
+/// Coalesce duplicate `(kind, signature)` pending entries in first-seen order so each unique text
+/// is encoded once while preserving `plan.pending`'s minimum-`seq` ordering for journal pauses.
+fn coalesce_pending(pending: &[PendingEntry]) -> Vec<PendingGroup> {
+    let mut groups: Vec<PendingGroup> = Vec::with_capacity(pending.len());
+    let mut by_key: HashMap<(&str, &str), usize> = HashMap::with_capacity(pending.len());
+    for (idx, entry) in pending.iter().enumerate() {
+        let key = (entry.kind.as_str(), entry.signature.as_str());
+        if let Some(&group_idx) = by_key.get(&key) {
+            let group = &mut groups[group_idx];
+            if pending[group.primary].text == entry.text {
+                group.duplicates.push(idx);
+                group.cacheable &= entry.cacheable;
+                continue;
+            }
+            if !entry.cacheable {
+                group.cacheable = false;
+            }
+        } else {
+            by_key.insert(key, groups.len());
+        }
+        groups.push(PendingGroup {
+            primary: idx,
+            duplicates: Vec::new(),
+            cacheable: entry.cacheable && entry.kind == "chunk",
+        });
+    }
+    groups
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_model_writes(
@@ -195,12 +246,13 @@ pub(super) fn embed_pending(
             header_written,
         });
     }
+    let groups = coalesce_pending(&plan.pending);
     let (mut embedded, mut truncated) = (0usize, 0usize);
     let mut marked_clean = true;
     let mut texts: Vec<String> = Vec::with_capacity(BATCH);
     let mut quantized: Vec<u8> = Vec::new();
     let mut blobs = Vec::with_capacity(BATCH);
-    for (n, batch) in plan.pending.chunks(BATCH).enumerate() {
+    for (n, batch) in groups.chunks(BATCH).enumerate() {
         if *batches >= max_batches {
             mark_dirty_embedding_state(c, db_path, identity)?;
             if journal_meta.is_none() {
@@ -209,8 +261,8 @@ pub(super) fn embed_pending(
             bail!("stopped after {batches} batches");
         }
         texts.resize_with(batch.len(), String::new);
-        for (text, entry) in texts.iter_mut().zip(batch) {
-            text.clone_from(&entry.text);
+        for (text, group) in texts.iter_mut().zip(batch) {
+            text.clone_from(&plan.pending[group.primary].text);
         }
         let encoded = encode_fn(model, &texts, "passage")?;
         check_identity(identity, &encoded)?;
@@ -228,8 +280,8 @@ pub(super) fn embed_pending(
                 .step_by(width)
                 .map(|start| start..start + width),
         );
-        let next_idx = (n + 1) * BATCH;
-        let is_last_batch = next_idx >= plan.pending.len();
+        let next_group_idx = (n + 1) * BATCH;
+        let is_last_batch = next_group_idx >= groups.len();
         write_tx(c, |tx| {
             if !header_written {
                 plan.write_header(tx, helper)?;
@@ -248,18 +300,22 @@ pub(super) fn embed_pending(
             }
             let mut stmt =
                 tx.prepare_cached("INSERT OR REPLACE INTO embeddings VALUES(?1,?2,?3,?4,?5)")?;
-            for (entry, blob) in batch.iter().zip(&blobs) {
-                stmt.execute(params![
-                    identity,
-                    entry.kind,
-                    entry.id,
-                    entry.signature,
-                    &quantized[blob.clone()]
-                ])?;
-                if let Some(meta) = journal_meta
-                    && !meta.had_vector_for(entry)
-                {
-                    committed_live += 1;
+            for (group, blob) in batch.iter().zip(&blobs) {
+                let vector = &quantized[blob.clone()];
+                for entry_idx in group.indices() {
+                    let entry = &plan.pending[entry_idx];
+                    stmt.execute(params![
+                        identity,
+                        entry.kind,
+                        entry.id,
+                        entry.signature,
+                        vector
+                    ])?;
+                    if let Some(meta) = journal_meta
+                        && !meta.had_vector_for(entry)
+                    {
+                        committed_live += 1;
+                    }
                 }
             }
             if let Some(meta) = journal_meta {
@@ -284,7 +340,15 @@ pub(super) fn embed_pending(
                         marked_clean = false;
                     }
                 } else {
-                    let safe_last_seq = meta.seq_for(&plan.pending[next_idx]) - 1;
+                    let next_min_seq = meta.seq_for(&plan.pending[groups[next_group_idx].primary]);
+                    debug_assert!(
+                        groups[next_group_idx..]
+                            .iter()
+                            .flat_map(PendingGroup::indices)
+                            .all(|i| meta.seq_for(&plan.pending[i]) >= next_min_seq),
+                        "coalesced groups must stay ordered by minimum journal seq"
+                    );
+                    let safe_last_seq = next_min_seq - 1;
                     super::super::journal::upsert_cursor(
                         tx,
                         identity,
@@ -300,17 +364,27 @@ pub(super) fn embed_pending(
             let to_cache: Vec<(&str, &[u8])> = batch
                 .iter()
                 .zip(&blobs)
-                .filter(|(entry, _)| entry.cacheable && entry.kind == "chunk")
-                .map(|(entry, blob)| (entry.signature.as_str(), &quantized[blob.clone()]))
+                .filter(|(group, _)| group.cacheable)
+                .map(|(group, blob)| {
+                    (
+                        plan.pending[group.primary].signature.as_str(),
+                        &quantized[blob.clone()],
+                    )
+                })
                 .collect();
             if !to_cache.is_empty() {
                 let _ = cache.put_batch(identity, helper, plan.dim, &to_cache);
             }
         }
+        let batch_embedded: usize = batch
+            .iter()
+            .zip(&blobs)
+            .map(|(group, _)| group.target_count())
+            .sum();
         header_written = true;
-        embedded += batch.len();
+        embedded += batch_embedded;
         *batches += 1;
-        let done = first + n * BATCH + batch.len();
+        let done = first + embedded;
         if !keep_going(done, total) && done < total {
             return Ok(Embedded::Paused {
                 embedded,
