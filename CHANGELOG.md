@@ -5,6 +5,23 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.36.2 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.36.2.html) (Wave 33, MR !718; 7 issues closed).
+
+### Performance
+
+- **Single `/robots.txt` fetch per crawl discovery:** `find_new` and `fetch_on_miss` pass their parsed rules to the fetch loop through `FetchPlan`, cutting `/robots.txt` requests from 2 to 1 per discovery call (#850, !718).
+- **Faster store dedup, record filtering, WAL bound, and off-transaction chunking:** Switches dedup to `NOT EXISTS` seeking the new `chunk_source_line` index, emits only active record filter predicates backed by two new covering indexes (`records_status`, `records_tech_proj`), caps writable unencrypted WAL files at `64 MiB`, counts each chunk line once, and runs `plan_chunks` on library workers before the write transaction (#952, !718).
+- **Coalesced recall SQL, schema probes, and allocations:** Reads side tables and candidate-generation triggers in one cached `sqlite_master` probe (bypassing encrypted, in-memory, and transactional connections), fuses metadata and tag loading into one query, encodes JSON keys once with zero-clone `Hydrated`, scans `memory_tags` once per candidate, checks agent read access in one cached statement (now comparing normalized scope so session notes scoped `"user"` stay unreadable too), and normalizes non-ASCII text in one allocation except text containing a capital sigma (#972, !718).
+
+### Fixed
+
+- **Encrypted `hot_index::build()` bypass and regression coverage:** `hot_index::build()` now returns nothing on SQLCipher connections so callers cannot snapshot encrypted rows, with regression tests covering anchors, tags, and metadata (#995, !718).
+- **Isolated `hot_index` test registry:** Gives each test thread its own `#[cfg(test)]` registry so parallel tests cannot clear another test's snapshot mid-check; production keeps the single registry (#994, !718).
+- **Bounded lossy activity log reads and feature-build warning:** `trim_activity` (reading the newest `16 MiB` tail) and `status.rs` read `activity.jsonl` via `no_links` with a `16 MiB` bound and lossy UTF-8 so one invalid byte no longer blocks trimming or weekly recall counts; fixes the unused `state` warning when built without `library` (#996, !718).
+- **Bounded post-EOF proxy reconnect:** A daemon write failure after stdin EOF no longer reconnects into a relay waiting for a second EOF; it drains pending replies within `DRAIN_LIMIT` and reports any remainder as dropped (#998, !718).
+
 ## 0.36.1 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.36.1.html) (Wave 32, MR !715; 5 issues closed).
