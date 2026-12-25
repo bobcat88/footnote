@@ -872,11 +872,15 @@ pub fn corpora_index_with(
         )?;
         let total_docs =
             report["indexed"].as_u64().unwrap_or(0) + report["unchanged"].as_u64().unwrap_or(0);
-        ensure!(
-            total_docs > 0,
-            "no supported documents found in {}",
-            canonical.display()
-        );
+        if total_docs == 0 {
+            if let Some(warning) = report["warning"].as_str() {
+                anyhow::bail!(
+                    "no supported documents found in {} ({warning})",
+                    canonical.display()
+                );
+            }
+            anyhow::bail!("no supported documents found in {}", canonical.display());
+        }
         let lexical_state = match crate::lexical::sync(&c) {
             Ok(Some(_)) => "ready".to_string(),
             Ok(None) => "not_applicable".to_string(),
@@ -924,19 +928,48 @@ pub fn corpora_index_with(
             },
         )?
     };
-    Ok(json!({
+    Ok(corpora_index_reply(
+        &db,
+        &dir,
+        resolved.locked,
+        &slug,
+        &canonical,
+        &report,
+        &lexical_state,
+        embedding,
+    ))
+}
+
+#[cfg(feature = "library")]
+#[allow(clippy::too_many_arguments)]
+fn corpora_index_reply(
+    db: &Path,
+    corpora_dir: &Path,
+    policy_locked: bool,
+    slug: &str,
+    folder: &Path,
+    report: &Value,
+    lexical_state: &str,
+    embedding: Value,
+) -> Value {
+    let mut out = json!({
         "db": db,
-        "corpora_dir": dir,
-        "policy_locked": resolved.locked,
+        "corpora_dir": corpora_dir,
+        "policy_locked": policy_locked,
         "name": slug,
-        "folder": canonical,
+        "folder": folder,
         "indexed": report["indexed"],
         "unchanged": report["unchanged"],
         "chunks": report["chunks"],
+        "excluded_entries": report["excluded_entries"],
         "previous_scan_partial": report["previous_scan_partial"],
         "lexical_index": lexical_state,
         "embedding": embedding,
-    }))
+    });
+    if let Some(warning) = report.get("warning").filter(|v| !v.is_null()) {
+        out["warning"] = warning.clone();
+    }
+    out
 }
 
 /// Build one corpus's keyword index now (#425), after any build or search holding it.
@@ -1282,4 +1315,58 @@ fn corpora_reads_and_validate_refuse_links_oversized_and_case_folded_memory_db()
             );
         }
     }
+}
+
+#[cfg(all(test, feature = "library"))]
+#[test]
+fn corpora_index_preserves_excluded_entries_and_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let folder = dir.path().join("docs_with_hidden");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    std::fs::create_dir_all(folder.join("secrets")).unwrap();
+    std::fs::write(folder.join(".git/config.md"), "# Git\nignored\n").unwrap();
+    std::fs::write(folder.join("secrets/tok.md"), "# Secret\nignored\n").unwrap();
+
+    // All entries excluded -> error carries the warning diagnostic (without leaking names).
+    let err = corpora_index_with(&state, &folder, &[], 1_000, 64, false, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no supported documents found"), "{err}");
+    assert!(err.contains("2 entries excluded"), "{err}");
+    assert!(!err.contains(".git"), "{err}");
+    assert!(!err.contains("secrets"), "{err}");
+
+    // With a visible doc, corpora_index_with preserves excluded_entries and omits warning.
+    std::fs::write(folder.join("readme.md"), "# Guide\nsearchable content\n").unwrap();
+    let ok = corpora_index_with(&state, &folder, &[], 1_000, 64, false, true).unwrap();
+    assert_eq!(ok["indexed"], 1, "{ok}");
+    assert_eq!(ok["excluded_entries"], 2, "{ok}");
+    assert!(ok.get("warning").is_none(), "{ok}");
+
+    // Reply builder preserves warning whenever the underlying report carries one.
+    let synthetic = json!({
+        "indexed": 0,
+        "unchanged": 0,
+        "chunks": 0,
+        "excluded_entries": 3,
+        "previous_scan_partial": false,
+        "warning": "no files indexed; 3 entries excluded by name rules"
+    });
+    let reply = corpora_index_reply(
+        Path::new("a.db"),
+        Path::new("corpora"),
+        false,
+        "slug",
+        Path::new("folder"),
+        &synthetic,
+        "ready",
+        json!("skipped"),
+    );
+    assert_eq!(reply["excluded_entries"], 3, "{reply}");
+    assert_eq!(
+        reply["warning"], "no files indexed; 3 entries excluded by name rules",
+        "{reply}"
+    );
 }

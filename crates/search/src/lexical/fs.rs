@@ -1,7 +1,65 @@
 use anyhow::{Context, Result};
-use std::{fs, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use super::{ANALYZER, META, SCHEMA_VERSION};
+
+/// Normalize `path` to a Windows extended-length (`\\?\` or `\\?\UNC\`) path so
+/// directory creation, Tantivy create/open, temp-file persist, and renames work
+/// beyond `MAX_PATH` (260 chars). Never calls `canonicalize` (the target may not
+/// exist yet) and never double-prefixes paths already starting with `\\?\` or `\\.\`.
+pub(crate) fn extended(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::path::{Component, Prefix};
+
+        let raw = path.as_os_str().as_encoded_bytes();
+        if raw.starts_with(br"\\?\") || raw.starts_with(br"\\.\") {
+            return Ok(path.to_path_buf());
+        }
+        let abs = std::path::absolute(path)?;
+        let Some(Component::Prefix(prefix)) = abs.components().next() else {
+            return Ok(abs);
+        };
+        match prefix.kind() {
+            Prefix::Verbatim(_)
+            | Prefix::VerbatimUNC(_, _)
+            | Prefix::VerbatimDisk(_)
+            | Prefix::DeviceNS(_) => Ok(abs),
+            Prefix::UNC(server, share) => {
+                let mut out = OsString::from(r"\\?\UNC\");
+                out.push(server);
+                out.push(r"\");
+                out.push(share);
+                for comp in abs.components().skip(1) {
+                    match comp {
+                        Component::RootDir => out.push(r"\"),
+                        Component::Normal(part) => {
+                            if !out.as_encoded_bytes().ends_with(b"\\") {
+                                out.push(r"\");
+                            }
+                            out.push(part);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(PathBuf::from(out))
+            }
+            Prefix::Disk(_) => {
+                let mut out = OsString::from(r"\\?\");
+                out.push(abs.as_os_str());
+                Ok(PathBuf::from(out))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_path_buf())
+    }
+}
 
 /// State of the derived Tantivy directory on disk.
 #[derive(Clone, Copy)]
@@ -18,8 +76,9 @@ pub(super) enum MetaState {
 }
 
 pub(super) fn leaf_no_link(path: &Path) -> Result<()> {
+    let check = extended(path).unwrap_or_else(|_| path.to_path_buf());
     anyhow::ensure!(
-        !footnote_core::is_link(path),
+        !footnote_core::is_link(&check),
         "symlinks/reparse points are not allowed"
     );
     Ok(())
@@ -125,7 +184,9 @@ pub(super) fn read_built_with(
     no_link: impl Fn(&Path) -> Result<()>,
     id: Option<i64>,
 ) -> Result<MetaState> {
-    match fs::symlink_metadata(dir) {
+    let ext_dir = extended(dir)
+        .with_context(|| format!("inspect derived lexical index {}", dir.display()))?;
+    match fs::symlink_metadata(&ext_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Absent),
         Err(e) => {
             return Err(e)
@@ -140,8 +201,9 @@ pub(super) fn read_built_with(
         Ok(_) => {}
     }
     let meta = dir.join(META);
-    no_link(&meta)?;
-    let bytes = match read_meta_bytes(&meta) {
+    let ext_meta = ext_dir.join(META);
+    no_link(&ext_meta)?;
+    let bytes = match read_meta_bytes(&ext_meta) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Incomplete),
         Err(e) => {
@@ -163,7 +225,8 @@ pub(super) fn read_built_with(
 }
 
 pub(super) fn cleanup_stale_meta_temps(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let ext_dir = extended(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(entries) = fs::read_dir(&ext_dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -179,41 +242,48 @@ pub(super) fn cleanup_stale_meta_temps(dir: &Path) {
 }
 
 fn write_meta_payload(dir: &Path, payload: &str, cleanup_temps: bool) -> Result<()> {
+    let ext_dir =
+        extended(dir).with_context(|| format!("create temp metadata in {}", dir.display()))?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".footnote.json.")
         .suffix(".tmp")
-        .tempfile_in(dir)
+        .tempfile_in(&ext_dir)
         .with_context(|| format!("create temp metadata in {}", dir.display()))?;
     use std::io::Write as _;
     tmp.write_all(payload.as_bytes())?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
     let target = dir.join(META);
+    let ext_target = ext_dir.join(META);
     #[cfg(windows)]
     let persist_res = retry_windows_delete_pending(
         50,
         tmp.into_temp_path(),
-        |temp_path| temp_path.persist(&target).map_err(|e| (e.path, e.error)),
+        |temp_path| {
+            temp_path
+                .persist(&ext_target)
+                .map_err(|e| (e.path, e.error))
+        },
         retryable_meta_error,
     )
     .with_context(|| format!("persist {}", target.display()));
     #[cfg(not(windows))]
     let persist_res = tmp
         .into_temp_path()
-        .persist(&target)
+        .persist(&ext_target)
         .map_err(|e| e.error)
         .with_context(|| format!("persist {}", target.display()));
     if let Err(err) = persist_res {
-        cleanup_stale_meta_temps(dir);
+        cleanup_stale_meta_temps(&ext_dir);
         return Err(err);
     }
     #[cfg(not(windows))]
-    if let Ok(d) = fs::File::open(dir) {
+    if let Ok(d) = fs::File::open(&ext_dir) {
         // lint-ignore: let-underscore-write - best-effort parent directory sync after atomic persist
         let _ = d.sync_all();
     }
     if cleanup_temps {
-        cleanup_stale_meta_temps(dir);
+        cleanup_stale_meta_temps(&ext_dir);
     }
     Ok(())
 }
@@ -241,7 +311,8 @@ pub(super) fn write_built_fresh(dir: &Path, seq: i64, id: Option<i64>) -> Result
 /// A Windows reader can pin a segment after earlier files have been removed. Keep the
 /// marker until every other entry is gone so another reader can still recognize a stale index.
 pub(super) fn remove_index(dir: &Path) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir)? {
+    let ext_dir = extended(dir)?;
+    for entry in fs::read_dir(&ext_dir)? {
         let entry = entry?;
         if entry.file_name() == META {
             continue;
@@ -252,23 +323,25 @@ pub(super) fn remove_index(dir: &Path) -> std::io::Result<()> {
             fs::remove_file(entry.path())?;
         }
     }
-    match fs::remove_file(dir.join(META)) {
+    match fs::remove_file(ext_dir.join(META)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    fs::remove_dir(dir)
+    fs::remove_dir(&ext_dir)
 }
 
 /// Atomically overwrite `dir/footnote.json` with a stale marker so concurrent readers evict
 /// open readers and fall back to FTS5 if cleanup hits a Windows sharing violation.
 pub(super) fn mark_stale(dir: &Path) -> Result<()> {
-    match fs::symlink_metadata(dir) {
+    let ext_dir =
+        extended(dir).with_context(|| format!("inspect lexical dir {}", dir.display()))?;
+    match fs::symlink_metadata(&ext_dir) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("inspect lexical dir {}", dir.display())),
     }
-    leaf_no_link(&dir.join(META))?;
+    leaf_no_link(&ext_dir.join(META))?;
     let payload = serde_json::json!({
         "built_seq": 0,
         "db_id": serde_json::Value::Null,

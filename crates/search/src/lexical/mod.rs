@@ -80,9 +80,10 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 fn read_meta_stamp(dir: &Path) -> Option<MetaStamp> {
+    let ext_dir = filesystem::extended(dir).ok()?;
     Some(MetaStamp {
-        footnote: file_stamp(&dir.join(META))?,
-        tantivy_meta: file_stamp(&dir.join("meta.json"))?,
+        footnote: file_stamp(&ext_dir.join(META))?,
+        tantivy_meta: file_stamp(&ext_dir.join("meta.json"))?,
     })
 }
 
@@ -408,8 +409,12 @@ fn open_with_state(
             let known_has_sources = cached.as_ref().and_then(|o| o.has_sources);
             let index = match &cached {
                 Some(c_open) => c_open.reader.searcher().index().clone(),
-                None => Index::open_in_dir(&dir)
-                    .with_context(|| corrupt_index_msg("", &dir, &dir, None))?,
+                None => {
+                    let open_dir = filesystem::extended(&dir)
+                        .with_context(|| corrupt_index_msg("", &dir, &dir, None))?;
+                    Index::open_in_dir(&open_dir)
+                        .with_context(|| corrupt_index_msg("", &dir, &dir, None))?
+                }
             };
             if meta_seq >= seq && (!locked || is_ready_only()) {
                 (index, meta_seq, known_has_sources)
@@ -542,7 +547,11 @@ fn is_building(dir: &Path) -> bool {
     }
     // A shared lock for an instant: it fails only while a holder has the exclusive one. A missing lock file: nobody built.
     // The caller checked the lock path is no link.
-    let Ok(file) = fs::File::open(lock_path_of(dir)) else {
+    let lock_path = lock_path_of(dir);
+    let Ok(open_path) = filesystem::extended(&lock_path) else {
+        return false;
+    };
+    let Ok(file) = fs::File::open(&open_path) else {
         return false;
     };
     matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))

@@ -12,7 +12,7 @@ use tantivy::{
 
 use super::{
     ANALYZER, SCHEMA_VERSION, analyzer, db_identity,
-    filesystem::{corrupt_index_msg, write_built_fresh},
+    filesystem::{corrupt_index_msg, extended, write_built_fresh},
 };
 
 /// Writer heap of a bulk build.
@@ -215,8 +215,9 @@ impl Drop for StagingGuard {
 }
 
 fn cleanup_stale_staging(dir: &Path) {
-    let parent = parent_dir(dir);
-    let prefix = staging_prefix(dir);
+    let ext_dir = extended(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let parent = parent_dir(&ext_dir);
+    let prefix = staging_prefix(&ext_dir);
     let prefix_bytes = prefix.as_encoded_bytes();
     let Ok(entries) = fs::read_dir(parent) else {
         return;
@@ -232,8 +233,9 @@ fn cleanup_stale_staging(dir: &Path) {
 }
 
 fn next_staging_dir(dir: &Path) -> Result<PathBuf> {
-    let parent = parent_dir(dir);
-    let prefix = staging_prefix(dir);
+    let ext_dir = extended(dir)?;
+    let parent = parent_dir(&ext_dir);
+    let prefix = staging_prefix(&ext_dir);
     let pid = std::process::id();
     loop {
         let n = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -248,7 +250,8 @@ fn next_staging_dir(dir: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn is_writer_locked(dir: &Path) -> bool {
-    let lock_path = dir.join(".tantivy-writer.lock");
+    let ext_dir = extended(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let lock_path = ext_dir.join(".tantivy-writer.lock");
     let Ok(file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
         return false;
     };
@@ -324,8 +327,10 @@ pub(super) fn build_fresh_in_staging(
     fields: SchemaFields,
     seq: i64,
 ) -> Result<(Index, Option<bool>)> {
-    cleanup_stale_staging(dir);
-    let staging = next_staging_dir(dir)?;
+    let ext_dir = extended(dir)
+        .with_context(|| format!("publish derived lexical index at {}", dir.display()))?;
+    cleanup_stale_staging(&ext_dir);
+    let staging = next_staging_dir(&ext_dir)?;
     let mut guard = StagingGuard(Some(staging.clone()));
     crate::state::ensure_private_dir(&staging)?;
     let has_sources = {
@@ -334,15 +339,20 @@ pub(super) fn build_fresh_in_staging(
         index_chunks_and_commit(c, &index, fields, 0, seq, None)?.has_sources
     };
     write_built_fresh(&staging, seq, db_identity(c)?)?;
-    footnote_core::state::rename_retrying(&staging, dir, std::time::Duration::from_millis(250))
-        .with_context(|| format!("publish derived lexical index at {}", dir.display()))?;
+    footnote_core::state::rename_retrying(
+        &staging,
+        &ext_dir,
+        std::time::Duration::from_millis(250),
+    )
+    .with_context(|| format!("publish derived lexical index at {}", dir.display()))?;
     guard.disarm();
     #[cfg(not(windows))]
-    if let Ok(d) = fs::File::open(parent_dir(dir)) {
+    if let Ok(d) = fs::File::open(parent_dir(&ext_dir)) {
         // lint-ignore: let-underscore-write - best-effort parent directory sync after atomic index publish
         let _ = d.sync_all();
     }
-    let index = Index::open_in_dir(dir).with_context(|| corrupt_index_msg("", dir, dir, None))?;
+    let index =
+        Index::open_in_dir(&ext_dir).with_context(|| corrupt_index_msg("", dir, dir, None))?;
     index.tokenizers().register(ANALYZER, analyzer());
     Ok((index, has_sources))
 }

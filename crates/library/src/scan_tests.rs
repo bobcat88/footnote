@@ -352,6 +352,7 @@ fn paths_under_a_skipped_entry_are_not_marked_deleted() {
         seen: std::collections::HashSet::new(),
         unchanged: 0,
         hashed: 0,
+        excluded_entries: 0,
         problems,
     };
     let root = fs::canonicalize(&s.root).unwrap().to_string_lossy().into();
@@ -685,6 +686,7 @@ fn an_earlier_start_time_does_not_fake_a_finished_scan() {
             seen: std::collections::HashSet::new(),
             unchanged: 0,
             hashed: 0,
+            excluded_entries: 0,
             problems: Problems::default(),
         })
         .unwrap();
@@ -744,4 +746,103 @@ fn display_scan_root_handles_windows_verbatim_prefixes_safely() {
         );
         assert_eq!(display_scan_root("/tmp/notes"), "/tmp/notes");
     }
+}
+
+#[test]
+fn excluded_entries_counted_and_warn_only_when_nothing_indexed() {
+    let s = share();
+    fs::create_dir(s.root.join(".hidden")).unwrap();
+    fs::write(s.root.join(".hidden/note.md"), "# Hidden\nignored\n").unwrap();
+    fs::create_dir(s.root.join("my_secrets")).unwrap();
+    fs::write(s.root.join("my_secrets/key.md"), "# Secret\nignored\n").unwrap();
+
+    // Only excluded entries exist: count reported (without names), skipped stays 0, warning emitted.
+    let zero = s.index("k.db", NO_VERIFY);
+    assert_eq!(
+        counts(
+            &zero,
+            &["indexed", "unchanged", "skipped", "excluded_entries"]
+        ),
+        [0, 0, 0, 2],
+        "{zero}"
+    );
+    assert_eq!(zero["failures"], json!([]), "{zero}");
+    let warning = zero["warning"]
+        .as_str()
+        .expect("warning expected when 0 files indexed with excluded entries");
+    assert!(warning.contains("2 entries"), "{warning}");
+    assert!(
+        !warning.contains(".hidden"),
+        "never leak excluded names: {warning}"
+    );
+    assert!(
+        !warning.contains("my_secrets"),
+        "never leak excluded names: {warning}"
+    );
+    let serialized = zero.to_string();
+    assert!(
+        !serialized.contains(".hidden"),
+        "never leak names: {serialized}"
+    );
+    assert!(
+        !serialized.contains("my_secrets"),
+        "never leak names: {serialized}"
+    );
+
+    // Adding a normal file indexes it, keeps excluded_entries count and skipped=0, and omits warning.
+    s.write("visible.md", "# Visible\nhello\n", Some(DAY));
+    let first = s.index("k.db", NO_VERIFY);
+    assert_eq!(
+        counts(
+            &first,
+            &["indexed", "unchanged", "skipped", "excluded_entries"]
+        ),
+        [1, 0, 0, 2],
+        "{first}"
+    );
+    assert!(
+        first.get("warning").is_none(),
+        "no warning when indexed > 0: {first}"
+    );
+
+    // Re-scan with 1 unchanged file also omits warning while keeping excluded_entries count.
+    let second = s.index("k.db", NO_VERIFY);
+    assert_eq!(
+        counts(
+            &second,
+            &["indexed", "unchanged", "skipped", "excluded_entries"]
+        ),
+        [0, 1, 0, 2],
+        "{second}"
+    );
+    assert!(
+        second.get("warning").is_none(),
+        "no warning when unchanged > 0: {second}"
+    );
+
+    // Confirm privacy protection still excluded the hidden/secret files from the database.
+    let c = s.open("k.db");
+    let indexed_count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM sources WHERE status='indexed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed_count, 1);
+}
+
+#[test]
+fn empty_folder_without_exclusions_emits_no_warning() {
+    let s = share();
+    let report = s.index("k.db", NO_VERIFY);
+    assert_eq!(
+        counts(
+            &report,
+            &["indexed", "unchanged", "skipped", "excluded_entries"]
+        ),
+        [0, 0, 0, 0],
+        "{report}"
+    );
+    assert!(report.get("warning").is_none(), "{report}");
 }

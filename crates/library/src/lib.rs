@@ -406,6 +406,7 @@ pub fn index_with(
     let Collected {
         seen,
         unchanged,
+        excluded_entries,
         mut total_bytes,
         mut limit_bytes,
         mut work_items,
@@ -469,6 +470,7 @@ pub fn index_with(
         seen,
         unchanged,
         hashed,
+        excluded_entries,
         problems,
     })?;
     report["previous_scan_partial"] = json!(previous_partial);
@@ -648,6 +650,7 @@ fn collect_work_items(
     let mut problems = Problems::default();
     let mut seen = std::collections::HashSet::new();
     let mut unchanged = 0;
+    let mut excluded_entries = 0_usize;
     let mut total_bytes = 0_u64;
     // Unchanged and changed files by stat size: the limit is checked before anything is read.
     let mut limit_bytes = 0_u64;
@@ -658,11 +661,16 @@ fn collect_work_items(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            e.path() == root
-                || (!excluded_name(e.file_name())
-                    // Only directories are checked here, to keep a junction from being entered. A file is
-                    // checked once below, on the metadata the scan needs anyway.
-                    && (!e.file_type().is_dir() || !is_link(e.path())))
+            if e.path() == root {
+                return true;
+            }
+            if excluded_name(e.file_name()) {
+                excluded_entries += 1;
+                return false;
+            }
+            // Only directories are checked here, to keep a junction from being entered. A file is
+            // checked once below, on the metadata the scan needs anyway.
+            !e.file_type().is_dir() || !is_link(e.path())
         })
     {
         let e = match entry {
@@ -740,6 +748,7 @@ fn collect_work_items(
     Ok(Collected {
         seen,
         unchanged,
+        excluded_entries,
         total_bytes,
         limit_bytes,
         work_items,
@@ -761,12 +770,14 @@ struct Outcome {
     seen: std::collections::HashSet<String>,
     unchanged: usize,
     hashed: u64,
+    excluded_entries: usize,
     problems: Problems,
 }
 
 struct Collected {
     seen: std::collections::HashSet<String>,
     unchanged: usize,
+    excluded_entries: usize,
     total_bytes: u64,
     limit_bytes: u64,
     work_items: Vec<WorkItem>,
@@ -970,6 +981,7 @@ impl<'a> Applier<'a> {
             seen,
             unchanged,
             hashed,
+            excluded_entries,
             problems,
         } = outcome;
         let deleted = self.write_batch(Some((&seen, &problems)))?;
@@ -991,9 +1003,27 @@ impl<'a> Applier<'a> {
         failures.extend(self.failures.drain(..).take(room));
         let failed = problems.failed.len() + self.failed;
         let (indexed, unchanged) = (self.indexed, unchanged + self.hash_matched);
-        Ok(
-            json!({"indexed":indexed,"unchanged":unchanged,"deleted":deleted,"failed":failed,"failures":failures,"skipped":skipped,"hashed":hashed}),
-        )
+        let mut report = json!({
+            "indexed": indexed,
+            "unchanged": unchanged,
+            "deleted": deleted,
+            "failed": failed,
+            "failures": failures,
+            "skipped": skipped,
+            "excluded_entries": excluded_entries,
+            "hashed": hashed,
+        });
+        if indexed + unchanged == 0 && excluded_entries > 0 {
+            let unit = if excluded_entries == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            report["warning"] = json!(format!(
+                "no files indexed; {excluded_entries} {unit} excluded by name rules (dot-prefixed, build, or private/secret names)"
+            ));
+        }
+        Ok(report)
     }
 
     /// Commits the pending batch. With `last`, the same transaction also bumps the run counter
@@ -1592,6 +1622,7 @@ never via link
                 seen: ["scan.png".to_string()].into(),
                 unchanged: 0,
                 hashed: 1,
+                excluded_entries: 0,
                 problems: Problems {
                     failed: vec![],
                     skipped: vec![],
@@ -1800,6 +1831,7 @@ never via link
                 seen: std::collections::HashSet::new(),
                 unchanged: 0,
                 hashed: 0,
+                excluded_entries: 0,
                 problems: Problems {
                     failed: vec![],
                     skipped: vec![(PathBuf::from(&kept_s), "permission denied".into())],
