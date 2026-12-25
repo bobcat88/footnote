@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.38.0 release gains</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 7px;
+  }
+  .legend-item {
+    display: block;
+    line-height: 1.38;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-height: 168px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.6px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.4px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .pill.info {
+    background: color-mix(in srgb, var(--info) 16%, transparent);
+    color: var(--info);
+  }
+  .pill.warn {
+    background: color-mix(in srgb, var(--warning) 18%, transparent);
+    color: var(--warning);
+  }
+  .pill.bad {
+    background: color-mix(in srgb, var(--destructive) 16%, transparent);
+    color: var(--destructive);
+  }
+  .bar-track {
+    position: relative;
+    height: 8px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .trend {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+    align-items: end;
+    height: 168px;
+    padding: 10px 4px 4px;
+  }
+  .trend-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    height: 100%;
+  }
+  .trend-num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--foreground);
+  }
+  .trend-bar {
+    width: 100%;
+    max-width: 48px;
+    border-radius: 5px 5px 2px 2px;
+    background: color-mix(in srgb, var(--chart-1) 48%, transparent);
+    border: 1px solid color-mix(in srgb, var(--chart-1) 55%, transparent);
+  }
+  .trend-bar.current {
+    background: var(--success);
+    border-color: var(--success);
+  }
+  .trend-label {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.6px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .score-cell {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .div-track {
+    position: relative;
+    width: 96px;
+    height: 8px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 80%, transparent);
+    flex-shrink: 0;
+  }
+  .div-zero {
+    position: absolute;
+    left: 44%;
+    top: -1px;
+    bottom: -1px;
+    width: 1px;
+    background: color-mix(in srgb, var(--muted-foreground) 65%, transparent);
+  }
+  .div-gate {
+    position: absolute;
+    left: 88%;
+    top: -2px;
+    bottom: -2px;
+    width: 1.5px;
+    background: var(--success);
+    opacity: 0.75;
+  }
+  .div-bar {
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    border-radius: 3px;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 122px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.6px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.6px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.6px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.2px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.5px;
+    min-width: 540px;
+  }
+  th, td {
+    text-align: left;
+    padding: 5px 7px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.9px;
+    white-space: nowrap;
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.2px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.6px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">94 → 49</div>
+      <div class="kpi-label">Expanded recall SQL</div>
+      <div class="kpi-sub">-48% stmts (#973)</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">-79%..-97%</div>
+      <div class="kpi-label">Heap allocations</div>
+      <div class="kpi-sub">40k parity cases, 0 diff</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">3,162</div>
+      <div class="kpi-label">Default Rust tests</div>
+      <div class="kpi-sub">+15 vs v0.37.1 · 27 bins</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">0 / 0</div>
+      <div class="kpi-label">Linux clippy lints</div>
+      <div class="kpi-sub">all targets, -D warnings</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Query &amp; allocation cuts (<code>#973</code>)</h2>
+        <span class="section-meta">Wave 36 · 0 output diffs</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Classify intent heap allocs</span>
+            <span class="speed-nums">9.29M → <strong>0.25M</strong> <span class="pill">-97%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:2.7%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Abstention confidence allocs</span>
+            <span class="speed-nums">2.62M → <strong>0.18M</strong> <span class="pill">-93%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:6.9%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Adaptive-depth confidence allocs</span>
+            <span class="speed-nums">1.40M → <strong>0.17M</strong> <span class="pill">-88%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:12.5%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Intent rerank heap allocs</span>
+            <span class="speed-nums">7.15M → <strong>1.53M</strong> <span class="pill info">-79%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:21.4%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Expanded recall SQLite stmts</span>
+            <span class="speed-nums">94 → <strong>49</strong> <span class="pill info">-48%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:52.1%; background:var(--info)"></div></div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">Allocation counts from a 40,000-case EN/FR/Unicode parity check (0 output diffs). No wall-clock speedup claimed: parallel Wave 36 builds shared the CPU.</span></div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Default Rust gate trend</h2>
+        <span class="section-meta">0 skipped every release</span>
+      </div>
+      <div class="trend" role="img" aria-label="Rust gate test counts: v0.36.1 3073, v0.36.2 3086, v0.37.0 3127, v0.37.1 3147, v0.38.0 3162">
+        <div class="trend-col">
+          <div class="trend-num">3,073</div>
+          <div class="trend-bar" style="height:56%"></div>
+          <div class="trend-label">v0.36.1</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,086</div>
+          <div class="trend-bar" style="height:63%"></div>
+          <div class="trend-label">v0.36.2</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,127</div>
+          <div class="trend-bar" style="height:83%"></div>
+          <div class="trend-label">v0.37.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,147</div>
+          <div class="trend-bar" style="height:93%"></div>
+          <div class="trend-label">v0.37.1</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,162</div>
+          <div class="trend-bar current" style="height:100%"></div>
+          <div class="trend-label">v0.38.0</div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">Encryption suite grew 368 → 373 → 390 → 394 → <strong>403 passed</strong> (337 skipped by filter) alongside 197 Launcher JS (15 + 182), 103 component, 75 Launcher Rust (2 ignored), and <strong>382 Python</strong> tests.</span></div>
+    </div>
+  </div>
+
+  <div class="card" style="padding:12px 16px">
+    <div class="section-head">
+      <h2 class="section-title">Release build scorecard (<code>#964</code> · Windows <code>gpu-module</code>)</h2>
+      <span class="section-meta">3 rounds × 5 runs · ThinLTO stays default</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Variant</th><th>Real profile vs ThinLTO (gate +8%)</th><th>Small</th><th>Size</th><th>Clean build</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono"><strong>ThinLTO</strong></td>
+            <td><div class="score-cell"><div class="div-track" aria-hidden="true"><div class="div-zero"></div><div class="div-gate"></div></div><span class="mono">baseline</span></div></td>
+            <td class="mono">baseline</td>
+            <td class="mono">58.52 MB</td>
+            <td class="mono">345 s</td>
+            <td><span class="pill">default kept</span></td>
+          </tr>
+          <tr>
+            <td class="mono">FatLTO</td>
+            <td><div class="score-cell"><div class="div-track" aria-hidden="true"><div class="div-zero"></div><div class="div-gate"></div><div class="div-bar" style="left:40%; width:4%; background:var(--warning)"></div></div><span class="mono">-0.7%</span></div></td>
+            <td class="mono">+0.6%</td>
+            <td class="mono">-1.1%</td>
+            <td class="mono">276 s</td>
+            <td><span class="pill warn">not promoted</span></td>
+          </tr>
+          <tr>
+            <td class="mono">ThinLTO+PGO</td>
+            <td><div class="score-cell"><div class="div-track" aria-hidden="true"><div class="div-zero"></div><div class="div-gate"></div><div class="div-bar" style="left:44%; width:6.6%; background:var(--info)"></div></div><span class="mono">+1.2%</span></div></td>
+            <td class="mono">+4.1%</td>
+            <td class="mono">+2.3%</td>
+            <td class="mono">562 s</td>
+            <td><span class="pill bad">fails +8% gate</span></td>
+          </tr>
+          <tr>
+            <td class="mono">ThinLTO+mimalloc</td>
+            <td><div class="score-cell"><div class="div-track" aria-hidden="true"><div class="div-zero"></div><div class="div-gate"></div><div class="div-bar" style="left:11.5%; width:32.5%; background:var(--destructive)"></div></div><span class="mono">-5.9%</span></div></td>
+            <td class="mono">n/r</td>
+            <td class="mono">-0.1%</td>
+            <td class="mono">174 s</td>
+            <td><span class="pill bad">opt-in only</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="legend"><span class="legend-item">Search keys were identical across all four variants. PGO passed size (+2.3% ≤ +5%) and build time (+3.6 min ≤ +15 min) but missed the +8% speedup gate (green tick). <code>mimalloc</code> raised idle daemon RAM 3.6 → 14.3 MB (<code>register_heap_trim_hook</code> now wires <code>mi_collect(true)</code> into <code>trim_allocator_heap()</code>; 57/57 daemon tests pass). Baseline idle daemon was 3.8 MB, so warm ONNX unload RAM stays open under <code>Refs #964</code>.</span></div>
+  </div>
+
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">What changed for you</h2>
+      <span class="section-meta">before → after</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">UI prose check<span>#987</span></div>
+        <div class="pipe-box before"><code>slop-scan</code> checked layout and visual tokens only; AI filler copy slipped through reviews unnoticed</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Runs <code>footnote prose-lint --profile web --json</code> over visible copy (skips code/pre/kbd/svg) + zero-reflow <code>CSS.highlights</code> PNG overlay</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Intent &amp; depth<span>#973</span></div>
+        <div class="pipe-box before">Adaptive-depth recall ran SQL twice on expand; intent matching allocated millions of temp strings</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Single-fetch ranking pass (<code>94 → 49</code> stmts) + static <code>OnceLock&lt;AhoCorasick&gt;</code> &amp; shared scratch buffers (<code>-79%</code> to <code>-97%</code> allocs)</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Core hardening<span>#831</span></div>
+        <div class="pipe-box before">Sidecars/jobs used raw <code>File::open</code>; fallback scratch lacked private ACLs; probe only skipped exact cwd</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after"><code>state::open_regular_read</code>, <code>ensure_private_dir</code> fallback, cwd-subtree skip &amp; shared <code>is_executable_file</code> validation</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Docs &amp; extract<span>#853</span></div>
+        <div class="pipe-box before"><code>read_queue</code> skipped lock; transient failures dropped DBs; non-finite PDF areas &amp; astral JSON escaped bounds</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after"><code>embed-queue.lock</code> synced, transient errors stay queued, non-finite areas rejected, bounded UTF-8 JSON (<code>ensure_ascii=False</code>)</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Linux builds<span>#999</span></div>
+        <div class="pipe-box before"><code>src/install</code> and <code>src/run/tests.rs</code> failed to compile on Linux; 7 clippy lints broke <code>-D warnings</code></div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Platform-gated imports &amp; test helpers plus 5 Linux clippy cleanups; full WSL Linux workspace clippy passes 0/0</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">PGO &amp; mimalloc<span>#964</span></div>
+        <div class="pipe-box before">No repeatable PGO/FatLTO/<code>mimalloc</code> scorecard or way to hook custom allocator trims into search unloads</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after"><code>scripts/pgo_build.py</code>, opt-in <code>--features mimalloc</code> (off by default), <code>THIRD-PARTY-NOTICES.md</code> &amp; <code>register_heap_trim_hook</code></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="padding:12px 16px">
+    <div class="section-head"><h2 class="section-title">Issues in v0.38.0</h2><span class="section-meta">Wave 36 · MR !728</span></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Issue</th><th>Area</th><th>Change</th><th style="text-align:right">Proof</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">#987</td><td>Skills</td><td><code>slop-scan</code> prose-lint pass + <code>--annotate-prose</code> zero-reflow <code>CSS.highlights</code></td><td class="mono" style="text-align:right">15/15 · PNG ok</td></tr>
+          <tr><td class="mono">#973</td><td>Memory</td><td>Static <code>AhoCorasick</code> intent rules/cues &amp; single-fetch adaptive-depth recall</td><td class="mono" style="text-align:right">94→49 · 363 mem</td></tr>
+          <tr><td class="mono">#831</td><td>Core</td><td><code>open_regular_read</code>, private fallback scratch ACLs, cwd-subtree probe skip</td><td class="mono" style="text-align:right">208 core · 29 bin</td></tr>
+          <tr><td class="mono">#853</td><td>Docs/PDF</td><td><code>embed-queue.lock</code>, transient retry, finite PDF areas, UTF-8 byte bound</td><td class="mono" style="text-align:right">291 lib · 46 docs</td></tr>
+          <tr><td class="mono">#999</td><td>Linux</td><td>Fix <code>install</code>/<code>run</code> Linux compile, gate test helpers &amp; clear 5 clippy lints</td><td class="mono" style="text-align:right">WSL clippy 0/0</td></tr>
+          <tr><td class="mono">#964</td><td>CI/Build</td><td>PGO scorecard + opt-in <code>mimalloc</code> + trim hook (<em>Refs #964</em>, not promoted)</td><td class="mono" style="text-align:right">57/57 daemon</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card footer-card">
+    <span><strong>Verified:</strong> <code>scripts/check.sh --full</code> (<code>92a8f536</code>, run twice incl. pre-push): 3,162 Rust (0 skipped, 27 bins), 403 encryption, 197 Launcher JS, 103 component, 75 Launcher Rust (2 ignored), 382 Python, 0 hygiene violations (1,133 tracked files), WSL Linux clippy 0/0, <code>mimalloc</code> 57/57.</span>
+    <span><strong>Notes:</strong> Offline GitLab runner <code>61136969</code>; MR !728 merged pinned. <code>Optional .venv missing</code> prevented gate stamping. <code>#964</code> stays open pending Linux/warm-model data. <code>slop-scan</code> uses a cleaned temp <code>.txt</code> file because <code>footnote 0.37.1</code> rejects <code>-</code> stdin.</span>
+  </div>
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--destructive':'#f85149','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--destructive':'#cf222e','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
