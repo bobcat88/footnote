@@ -429,7 +429,13 @@ pub(crate) enum Action {
     /// crash only this child (#495).
     #[cfg(feature = "library")]
     #[command(hide = true)]
-    PdfExtract { path: PathBuf },
+    PdfExtract {
+        #[arg(required_unless_present = "serve")]
+        path: Option<PathBuf>,
+        /// Stay alive and answer one snapshot path per stdin line, so PDFium loads once per batch.
+        #[arg(long, conflicts_with = "path")]
+        serve: bool,
+    },
     /// Vectors for a JSON array of texts on stdin, with the shipped recipe (benchmarks and checks; not needed for normal use).
     #[command(hide = true, display_order = 111)]
     Embed {

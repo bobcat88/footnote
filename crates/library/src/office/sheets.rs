@@ -1,13 +1,15 @@
 use super::{
-    MAX_PAGES, MAX_UTF8_BYTES, MAX_ZIP_TOTAL_BYTES, is_unread_media, open_bounded_zip,
+    BoundedZip, MAX_PAGES, MAX_UTF8_BYTES, MAX_ZIP_TOTAL_BYTES, is_unread_media, open_bounded_zip,
     read_zip_entry,
 };
 use crate::extract::Page;
 use anyhow::{Context, Result, bail};
 use calamine::{CellType, Data, DataRef, Ods, Range, Reader, ReaderRef, Xls, Xlsx, XlsxError};
 use quick_xml::{Reader as XmlReader, events::Event};
-use std::io::{Cursor, Read};
-use zip::ZipArchive;
+use std::{
+    fmt::Write as _,
+    io::{Cursor, Read},
+};
 
 pub(super) const MAX_WORKBOOK_STRING_BYTES: u64 = MAX_ZIP_TOTAL_BYTES;
 // calamine materializes a dense grid over a sheet's bounding box (32 bytes per cell).
@@ -63,20 +65,17 @@ pub(super) fn is_cell_empty<'a>(cell: impl Into<CellView<'a>>) -> bool {
 }
 
 pub(super) fn write_formatted_cell<'a>(cell: impl Into<CellView<'a>>, out: &mut String) {
-    match cell.into() {
-        CellView::Empty => {}
-        CellView::Text(s) => out.push_str(s.trim()),
-        CellView::Float(f) => {
-            if f.fract() == 0.0 && f.abs() < 1e15 {
-                out.push_str(&(f as i64).to_string());
-            } else {
-                out.push_str(&f.to_string());
-            }
-        }
-        CellView::Int(i) => out.push_str(&i.to_string()),
-        CellView::Bool(b) => out.push_str(if b { "true" } else { "false" }),
-        CellView::Other(v) => out.push_str(&v.to_string()),
-    }
+    // Formatting straight into `out` allocates nothing per cell.
+    // lint-ignore: let-underscore-write - writing to a String cannot fail
+    let _ = match cell.into() {
+        CellView::Empty => Ok(()),
+        CellView::Text(s) => out.write_str(s.trim()),
+        CellView::Float(f) if f.fract() == 0.0 && f.abs() < 1e15 => write!(out, "{}", f as i64),
+        CellView::Float(f) => write!(out, "{f}"),
+        CellView::Int(i) => write!(out, "{i}"),
+        CellView::Bool(b) => write!(out, "{b}"),
+        CellView::Other(v) => write!(out, "{v}"),
+    };
 }
 
 pub(super) fn sheet_area(rows: (u32, u32), cols: (u32, u32)) -> u64 {
@@ -277,7 +276,7 @@ impl OdsSheetGrid {
     }
 }
 
-pub(super) fn ensure_ods_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
+pub(super) fn ensure_ods_bounds(archive: &mut BoundedZip<'_>) -> Result<()> {
     let Some(xml) = read_zip_entry(archive, "content.xml")? else {
         bail!("missing content.xml in .ods archive");
     };
@@ -863,15 +862,13 @@ pub(super) fn contain_xls_panic<T>(
 
 const MAX_XLSX_DEFINED_NAMES: usize = 4_096;
 
-fn read_zip_entry_ci(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
-    target: &str,
-) -> Result<Option<String>> {
+fn read_zip_entry_ci(archive: &mut BoundedZip<'_>, target: &str) -> Result<Option<String>> {
     if let Some(xml) = read_zip_entry(archive, target)? {
         return Ok(Some(xml));
     }
-    let matched = (0..archive.len()).find_map(|i| {
+    let matched = (0..archive.archive.len()).find_map(|i| {
         archive
+            .archive
             .name_for_index(i)
             .and_then(std::result::Result::ok)
             .filter(|name| name.eq_ignore_ascii_case(target))
@@ -958,7 +955,7 @@ fn rel_allows_unread_media(rel_type: &str, include_non_sheet_parts: bool) -> boo
         || (include_non_sheet_parts && EXTRA_ALLOWED.iter().any(|s| rel_type.ends_with(s)))
 }
 
-fn ensure_xlsx_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
+fn ensure_xlsx_bounds(archive: &mut BoundedZip<'_>) -> Result<()> {
     let mut wb_path = "xl/workbook.xml".to_string();
     if let Some(root_rels_xml) = read_zip_entry_ci(archive, "_rels/.rels")? {
         for (_id, rel_type, target, external) in parse_ooxml_rels(&root_rels_xml)? {
@@ -1049,9 +1046,10 @@ fn ensure_xlsx_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
         }
     }
 
-    let other_rels: Vec<String> = (0..archive.len())
+    let other_rels: Vec<String> = (0..archive.archive.len())
         .filter_map(|i| {
             archive
+                .archive
                 .name_for_index(i)
                 .and_then(std::result::Result::ok)
                 .map(std::borrow::Cow::into_owned)
