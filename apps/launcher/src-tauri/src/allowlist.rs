@@ -266,9 +266,25 @@ pub(crate) fn allowed(args: &[String]) -> bool {
     }
 }
 
+/// The engine commands the calling window may run (#1020). The full window has the whole allowlist; the mini bubble and the
+/// Quick Palette only the reads their views make (`Mini.jsx`, `Palette.jsx`); any other label is refused.
+pub(crate) fn allowed_for_window(label: &str, args: &[String]) -> bool {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let in_view = match label {
+        "main" => true,
+        "mini" => matches!(
+            a.as_slice(),
+            ["status", "--memory"] | ["usage", "--days", _] | ["projects"] | ["options"]
+        ),
+        "palette" => matches!(a.as_slice(), ["projects", "--quick"] | ["find", "--", _]),
+        _ => false,
+    };
+    in_view && allowed(args)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::allowed;
+    use super::{allowed, allowed_for_window};
     use crate::allowed_browse_file;
     use crate::tests::ok;
 
@@ -575,5 +591,95 @@ mod tests {
                 && !ok("memory-clean --undo-reanchor -1")
                 && !ok("memory-clean --undo-reanchor abc")
         );
+    }
+
+    /// `allowed_for_window` over a space-separated command line.
+    fn ok_in(label: &str, line: &str) -> bool {
+        let args: Vec<String> = line.split(' ').map(String::from).collect();
+        allowed_for_window(label, &args)
+    }
+
+    const MINI_READS: &[&str] = &["status --memory", "usage --days 1", "projects", "options"];
+    const PALETTE_READS: &[&str] = &["projects --quick", "find -- daemon", "find -- --db"];
+    /// Commands the full window may run and the compact windows may not.
+    const MAIN_ONLY_COMMANDS: &[&str] = &[
+        "config set memory.enabled false",
+        "config set library.corpora_dir D:/corpora",
+        "config get launcher.update_check",
+        "agent-commit footnote",
+        "agent-ask footnote",
+        "plugins install gpu-vulkan",
+        "plugins install gpu-vulkan --yes",
+        "gpu enable",
+        "forget 12",
+        "memory-restore 12",
+        "skills approve review",
+        "skills approve review --project footnote",
+        "models install jina-v5-nano",
+        "models install jina-v5-nano --yes",
+        "docs install D:/bundles/react.fnbundle",
+        "corpora remove D:/old/k.db",
+        "projects add D:/work/shop",
+        "projects ignore scratch",
+        "usage --days 7 --sync-prices",
+        "update --download",
+        "install --memory",
+        "memory-list",
+        "status",
+    ];
+
+    #[test]
+    fn main_window_keeps_the_whole_allowlist() {
+        for line in MINI_READS
+            .iter()
+            .chain(PALETTE_READS)
+            .chain(MAIN_ONLY_COMMANDS)
+        {
+            assert!(ok(line) && ok_in("main", line), "main refused: {line}");
+        }
+        for line in ["uninstall --memory", "rollback", "usage --days x", ""] {
+            assert!(!ok_in("main", line), "main allowed: {line}");
+        }
+    }
+
+    #[test]
+    fn compact_windows_run_only_their_own_reads() {
+        for (label, own, other) in [
+            ("mini", MINI_READS, PALETTE_READS),
+            ("palette", PALETTE_READS, MINI_READS),
+        ] {
+            for line in own {
+                assert!(ok_in(label, line), "{label} refused: {line}");
+            }
+            for line in other.iter().chain(MAIN_ONLY_COMMANDS) {
+                assert!(!ok_in(label, line), "{label} allowed: {line}");
+            }
+            assert!(!allowed_for_window(label, &[]));
+        }
+    }
+
+    #[test]
+    fn compact_windows_keep_the_argument_checks() {
+        for line in ["usage --days x", "usage --days", "options --bad"] {
+            assert!(!ok_in("mini", line), "mini allowed: {line}");
+        }
+        for line in ["find -- ", "find daemon", "find -- a b"] {
+            assert!(!ok_in("palette", line), "palette allowed: {line}");
+        }
+        let long = ["find".into(), "--".into(), "x".repeat(501)];
+        assert!(!allowed_for_window("palette", &long));
+    }
+
+    #[test]
+    fn unknown_windows_run_nothing() {
+        for label in ["", "other", "Main", "main ", "mini2", "palette-2"] {
+            for line in MINI_READS
+                .iter()
+                .chain(PALETTE_READS)
+                .chain(MAIN_ONLY_COMMANDS)
+            {
+                assert!(!ok_in(label, line), "{label:?} allowed: {line}");
+            }
+        }
     }
 }
