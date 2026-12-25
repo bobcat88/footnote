@@ -144,8 +144,19 @@ pub(crate) fn stream_transcript_tail_lines(
     let mut reader = if len > max_bytes {
         file.seek(SeekFrom::Start(len - max_bytes))?;
         let mut br = BufReader::new(file.take(max_bytes));
-        let mut discard = Vec::new();
-        let _ = read_capped_line(&mut br, &mut discard, max_line_bytes)?;
+        // Discard only the partial first line up to and including its first `\n`, even when longer than `max_line_bytes`.
+        loop {
+            let available = br.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                br.consume(pos + 1);
+                break;
+            }
+            let n = available.len();
+            br.consume(n);
+        }
         br
     } else {
         BufReader::new(file.take(max_bytes))
@@ -435,5 +446,24 @@ mod tests {
             5
         );
         assert_eq!(tool_result_bytes(&json!({})), 0);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn stream_transcript_tail_lines_preserves_line_after_oversized_boundary_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tail.jsonl");
+        let long_line = "x".repeat(40);
+        let content = format!("head\n{long_line}\n{{\"ok\":true}}\n");
+        std::fs::write(&path, &content).unwrap();
+
+        // Seek lands inside `long_line`, leaving > max_line_bytes (16) before its `\n`.
+        let max_bytes = (30 + 1 + r#"{"ok":true}"#.len() + 1) as u64;
+        let mut lines = Vec::new();
+        stream_transcript_tail_lines(&path, max_bytes, 16, |line| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(lines, vec![r#"{"ok":true}"#]);
     }
 }
