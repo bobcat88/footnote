@@ -5,6 +5,24 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.36.0 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.36.0.html) (Wave 31, MR !712; 5 issues closed).
+
+### Added
+
+- **Native zero-dependency `footnote prose-lint` command:** Added layer-0 crate `footnote-prose-lint` (`0` external dependencies, `+242.5 KiB` stripped release binary) wired as `footnote prose-lint check | brief | explain | pack test`. Features a Markdown-aware scanner (skips front matter, code, URLs, comments, quotes, tables, and quoted mentions), build-time static rule tables (`P1`–`P16`), 8 profiles (`general`, `agent`, `readme`, `changelog`, `blog`, `email`, `social`, `web`), `--against <old>` revision fact-preservation diffs (dropped numbers, code spans, URLs, flags/identifiers, flipped negations), rule-scoped `<!-- stet <id>: reason -->` suppressions, JSON/SARIF output, native config resolution, and hardened TOML rulepacks. Measured `README.md` (`readme` profile) `15 → 4` findings (`0 FAIL`), `CHANGELOG.md` (`changelog` profile) `216 → 2` findings (`0 FAIL`), and `8.59 ms` p50 on a 10 KB fixture (`3.8×` faster than `32.2–33.7 ms` Node.js; `footnote --version` alone is `7.47 ms`). `skills/write-plainly/SKILL.md` now runs `footnote prose-lint` first and keeps `prose-lint.mjs` as fallback (#985, !712).
+
+### Performance
+
+- **SQLite statement caches, covering indexes, and zero-copy blob reads:** Raised `rusqlite` prepared-statement cache capacity from `16` to `128` on main/memory stores and `64` on `embed_cache` and `code` readers, aligned `code` sync/reader pragmas (leaving `PRAGMA analysis_limit` and `PRAGMA optimize` untouched), made `embeddings_model_sig` cover `id`, pinned `CROSS JOIN` in `scan_chunks` to drop temp sorts, migrated `embed_cache` to `WITHOUT ROWID` with a covering LRU index (switching between pre-`v0.36.0` and `v0.36.0` empties v2 `embed_cache`), switched hot blob reads to `get_ref()?.as_blob()?` with a flat `shadow.rs` buffer, and dropped 3 verified redundant indexes (`memory_scope`, `async_embed_queue_chunk`, `memory_recurrences_by_source`; `memory_scope_norm` stays intact) (#965, !712).
+- **Shared `Arc<IdSet>` and encrypted candidate-cache bypass:** Added immutable `footnote_search::IdSet`, returned `Arc<CandidatePool>` + `Arc<IdSet>` on warm recalls without cloning the pool or rebuilding Tantivy bitsets, short-circuited `public_chunk_filter` with zero allocation when disjoint, added a typed recall candidate path avoiding 12-field JSON maps, and skipped `CANDIDATE_CACHE` and its hot-index lookup on encrypted SQLCipher databases (#971, !712).
+- **Fail-closed stamped caches and leaner audit/docs/refresh I/O:** Added `footnote_core::stamped` (cleared on daemon idle unload) while keeping ancestor `no_links` checks on every call for served skills, mutes, model identities, and base hashes; dropped redundant audit path checks, sorts, and JSON encodes; exposed `no_links_leaf_meta`; added single-pass skill discovery; avoided settings clones/reopens in `embed_queue` and double DB opens in `docs::list`; capped `project_libs` threads; fast-pathed `TokenDiff::is_material`; and parallelized `refresh::run` across distinct hosts (#960, !712).
+
+### Refactored
+
+- **Split MCP monoliths into focused modules:** Split `src/mcp/code.rs` and `src/mcp/mod.rs` into `args.rs`, `route.rs`, `joined.rs`, and `code/{mod,git,batch,search,tests}.rs` (largest prod file in `mcp/code`: `4,283 → 826` lines), consolidated `TOOL_REGISTRY` and `Shared::from_slot`, unified `footnote_code::unquote_git_path`, collapsed duplicate `wait_timeout` branches, and preserved all Wave 30 `#954` optimizations (#941, !712).
+
 ## 0.35.6 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.35.6.html) (Wave 30, MR !709; 5 issues closed).
