@@ -87,6 +87,39 @@ pub(super) fn has_sources_table(c: &Connection) -> bool {
     .unwrap_or(false)
 }
 
+pub(super) fn has_title_column(c: &Connection) -> bool {
+    c.prepare_cached("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='title')")
+        .and_then(|mut s| s.query_row([], |r| r.get(0)))
+        .unwrap_or(false)
+}
+
+pub(super) fn chunks_range_sql(has_sources: bool, has_title: bool) -> &'static str {
+    match (has_sources, has_title) {
+        (true, true) => {
+            "SELECT c.id, COALESCE(c.title, ''), c.heading, c.text, COALESCE(s.path, '') \
+             FROM chunks c LEFT JOIN sources s ON s.id = c.source_id \
+             WHERE c.id > ?1 AND c.id <= ?2 ORDER BY c.id"
+        }
+        (true, false) => {
+            "SELECT c.id, '', c.heading, c.text, COALESCE(s.path, '') \
+             FROM chunks c LEFT JOIN sources s ON s.id = c.source_id \
+             WHERE c.id > ?1 AND c.id <= ?2 ORDER BY c.id"
+        }
+        (false, true) => {
+            "SELECT id, COALESCE(title, ''), heading, text, '' \
+             FROM chunks WHERE id > ?1 AND id <= ?2 ORDER BY id"
+        }
+        (false, false) => {
+            "SELECT id, '', heading, text, '' FROM chunks WHERE id > ?1 AND id <= ?2 ORDER BY id"
+        }
+    }
+}
+
+pub(super) fn indexed_body(title: &str, heading: &str, text: &str) -> String {
+    let heading = crate::store::canonical_heading(title, heading);
+    format!("{heading}\n{text}")
+}
+
 fn add_chunks(
     c: &Connection,
     writer: &mut IndexWriter,
@@ -99,45 +132,28 @@ fn add_chunks(
         return Ok(());
     }
     let SchemaFields { id, body, url } = fields;
+    let has_title = has_title_column(c);
     let mut urls = crate::store::Urls::new();
-    if has_sources {
-        let mut s = c.prepare_cached(
-            "SELECT c.id, c.heading, c.text, COALESCE(s.path, '') \
-             FROM chunks c LEFT JOIN sources s ON s.id = c.source_id \
-             WHERE c.id > ?1 AND c.id <= ?2 ORDER BY c.id",
-        )?;
-        let mut rows = s.query([after, up_to])?;
-        while let Some(r) = rows.next()? {
-            let cid = r.get::<_, i64>(0)?;
-            let heading = r.get_ref(1)?.as_str()?;
-            let text = r.get_ref(2)?.as_str()?;
-            let path = r.get_ref(3)?.as_str()?;
-            let slug = if path.is_empty() {
-                String::new()
-            } else {
-                crate::store::source_url(path, &mut urls)
-                    .map(|u| url_slug(&u))
-                    .unwrap_or_default()
-            };
-            writer.add_document(doc!(
-                id => cid as u64,
-                body => format!("{heading}\n{text}"),
-                url => slug
-            ))?;
-        }
-    } else {
-        let mut s = c.prepare_cached(
-            "SELECT id,heading,text FROM chunks WHERE id>?1 AND id<=?2 ORDER BY id",
-        )?;
-        let mut rows = s.query([after, up_to])?;
-        while let Some(r) = rows.next()? {
-            let cid = r.get::<_, i64>(0)?;
-            let heading = r.get_ref(1)?.as_str()?;
-            let text = r.get_ref(2)?.as_str()?;
-            writer.add_document(
-                doc!(id => cid as u64, body => format!("{heading}\n{text}"), url => ""),
-            )?;
-        }
+    let mut s = c.prepare_cached(chunks_range_sql(has_sources, has_title))?;
+    let mut rows = s.query([after, up_to])?;
+    while let Some(r) = rows.next()? {
+        let cid = r.get::<_, i64>(0)?;
+        let title = r.get_ref(1)?.as_str()?;
+        let heading = r.get_ref(2)?.as_str()?;
+        let text = r.get_ref(3)?.as_str()?;
+        let path = r.get_ref(4)?.as_str()?;
+        let slug = if path.is_empty() {
+            String::new()
+        } else {
+            crate::store::source_url(path, &mut urls)
+                .map(|u| url_slug(&u))
+                .unwrap_or_default()
+        };
+        writer.add_document(doc!(
+            id => cid as u64,
+            body => indexed_body(title, heading, text),
+            url => slug
+        ))?;
     }
     Ok(())
 }

@@ -1579,4 +1579,265 @@ mod apple_sqlite_apfs_tests {
         let c = open(&path, true).unwrap();
         assert!(!exists(&c), "a writable open drops the old index");
     }
+
+    #[test]
+    fn canonical_heading_matches_sql_view_and_avoids_double_counting_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("canonical_title.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','doc.md','h1',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+
+        let cases = [
+            ("", "", "body empty"),
+            ("", "OnlyHeading", "body heading only"),
+            ("OnlyTitle", "", "body intro level zero"),
+            ("SameName", "SameName", "body level one"),
+            ("Quasar", "Quasar > Orbit", "body level two"),
+            ("Quasar", "Quasar SpaceSub", "body space prefixed"),
+            ("UniquePageTitle", "Section", "body direct add chunk"),
+            ("Auth", "Authentication", "body word prefix"),
+            ("Café", "Café > Résumé", "body unicode prefixed"),
+            ("Longer Page Title", "Short", "body shorter heading"),
+        ];
+        for (i, (title, heading, text)) in cases.iter().enumerate() {
+            add_chunk(&c, 1, heading, None, i as i64 + 1, text, title).unwrap();
+            let id = c.last_insert_rowid();
+            let view_heading: String = c
+                .query_row(
+                    "SELECT heading FROM search_fts_content WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                view_heading,
+                canonical_heading(title, heading).as_ref(),
+                "SQL view and Rust canonical_heading must match for title={title:?}, heading={heading:?}"
+            );
+        }
+
+        // Verify plan_chunks/text_chunks intro (level 0), level 1, and level > 1 behavior.
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,'r','guide.md','h2',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        let doc = format!(
+            "IntroLead {}\n\n# QuasarGuide\nMainBody {}\n\n## SubOrbit\nSectionBody\n",
+            "intro ".repeat(110),
+            "main ".repeat(110),
+        );
+        text_chunks(&c, 2, &doc, None).unwrap();
+        let rows: Vec<(i64, String, String, String)> = c
+            .prepare(
+                "SELECT c.id, c.title, c.heading, v.heading \
+                 FROM chunks c JOIN search_fts_content v ON v.id = c.id \
+                 WHERE c.source_id = 2 ORDER BY c.id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        // Intro chunk (level == 0): heading is empty on disk, indexed as title.
+        assert_eq!(rows[0].1, "QuasarGuide");
+        assert_eq!(rows[0].2, "");
+        assert_eq!(rows[0].3, "QuasarGuide");
+        // Level 1 chunk: not duplicated.
+        assert_eq!(rows[1].2, "QuasarGuide");
+        assert_eq!(rows[1].3, "QuasarGuide");
+        // Level 2 chunk: heading already starts with title, not duplicated.
+        assert_eq!(rows[2].2, "QuasarGuide > SubOrbit");
+        assert_eq!(rows[2].3, "QuasarGuide > SubOrbit");
+
+        let guide_hits: Vec<i64> = fts5_chunks(&c, "\"QuasarGuide\"", 10, None, None, true)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for (id, _, _, _) in &rows {
+            assert!(
+                guide_hits.contains(id),
+                "FTS5 must match chunk {id} for QuasarGuide: {guide_hits:?}"
+            );
+        }
+
+        // BM25 non-duplication check: level > 1 chunk with title == prefix gets identical BM25 score as title == "".
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(3,'r','bm25.md','h3',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        add_chunk(
+            &c,
+            3,
+            "NebulaToken > Core",
+            None,
+            1,
+            "identical bm25 filler payload",
+            "NebulaToken",
+        )
+        .unwrap();
+        let with_title_id = c.last_insert_rowid();
+        add_chunk(
+            &c,
+            3,
+            "NebulaToken > Core",
+            None,
+            2,
+            "identical bm25 filler payload",
+            "",
+        )
+        .unwrap();
+        let without_title_id = c.last_insert_rowid();
+        let bm25_hits = fts5_chunks(&c, "\"NebulaToken\"", 10, None, None, false).unwrap();
+        let score_with = bm25_hits
+            .iter()
+            .find(|(id, _)| *id == with_title_id)
+            .expect("with_title hit")
+            .1;
+        let score_without = bm25_hits
+            .iter()
+            .find(|(id, _)| *id == without_title_id)
+            .expect("without_title hit")
+            .1;
+        assert!(
+            (score_with - score_without).abs() < 1e-12,
+            "level > 1 chunk must not double-count title in FTS5 BM25: with={score_with}, without={score_without}"
+        );
+
+        c.execute_batch("INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1);")
+            .unwrap();
+    }
+
+    #[test]
+    fn pre_819_v6_store_upgrades_search_fts_canonical_heading_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre819_v6.db");
+        {
+            let c = open(&path, true).unwrap();
+            // Simulate a pre-#819 v6 database with the old duplicating search_fts_content view and triggers.
+            c.execute_batch(
+                "DROP TRIGGER IF EXISTS chunks_ai;
+                 DROP TRIGGER IF EXISTS chunks_ad;
+                 DROP TRIGGER IF EXISTS chunks_au;
+                 DROP TRIGGER IF EXISTS sources_status_au;
+                 DROP VIEW IF EXISTS search_fts_content;
+                 CREATE VIEW search_fts_content AS
+                 SELECT c.id, c.text,
+                        CASE WHEN c.title = '' THEN c.heading ELSE c.title || ' ' || c.heading END AS heading
+                 FROM chunks c
+                 JOIN sources s ON s.id = c.source_id
+                 WHERE s.status = 'indexed';
+                 CREATE TRIGGER chunks_ai AFTER INSERT ON chunks
+                 WHEN (SELECT status FROM sources WHERE id = new.source_id) = 'indexed'
+                 BEGIN
+                     INSERT INTO search_fts(rowid,text,heading)
+                     VALUES(new.id,new.text,CASE WHEN new.title = '' THEN new.heading ELSE new.title || ' ' || new.heading END);
+                 END;
+                 CREATE TRIGGER chunks_ad AFTER DELETE ON chunks
+                 WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'
+                 BEGIN
+                     INSERT INTO search_fts(search_fts,rowid,text,heading)
+                     VALUES('delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END);
+                 END;
+                 CREATE TRIGGER chunks_au AFTER UPDATE OF text,heading,title,source_id ON chunks
+                 WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'
+                   OR (SELECT status FROM sources WHERE id = new.source_id) = 'indexed'
+                 BEGIN
+                     INSERT INTO search_fts(search_fts,rowid,text,heading)
+                     SELECT 'delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END
+                     WHERE (SELECT status FROM sources WHERE id = old.source_id) = 'indexed';
+                     INSERT INTO search_fts(rowid,text,heading)
+                     SELECT new.id,new.text,CASE WHEN new.title = '' THEN new.heading ELSE new.title || ' ' || new.heading END
+                     WHERE (SELECT status FROM sources WHERE id = new.source_id) = 'indexed';
+                 END;
+                 CREATE TRIGGER sources_status_au AFTER UPDATE OF status ON sources
+                 WHEN old.status <> new.status
+                 BEGIN
+                     INSERT INTO search_fts(search_fts,rowid,text,heading)
+                     SELECT 'delete',id,text,CASE WHEN title = '' THEN heading ELSE title || ' ' || heading END
+                     FROM chunks WHERE source_id = old.id AND old.status = 'indexed';
+                     INSERT INTO search_fts(rowid,text,heading)
+                     SELECT id,text,CASE WHEN title = '' THEN heading ELSE title || ' ' || heading END
+                     FROM chunks WHERE source_id = new.id AND new.status = 'indexed';
+                 END;",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','a.md','h1',1,'indexed','md')",
+                [],
+            )
+            .unwrap();
+            add_chunk(&c, 1, "", None, 1, "intro body", "LegacyTitle").unwrap();
+            add_chunk(
+                &c,
+                1,
+                "LegacyTitle > Sub",
+                None,
+                2,
+                "same body",
+                "LegacyTitle",
+            )
+            .unwrap();
+            add_chunk(&c, 1, "LegacyTitle > Sub", None, 3, "same body", "").unwrap();
+            let old_heading: String = c
+                .query_row(
+                    "SELECT heading FROM search_fts_content WHERE id = 2",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(old_heading, "LegacyTitle LegacyTitle > Sub");
+        }
+
+        // Reopening writable upgrades the view/triggers and rebuilds search_fts without bumping user_version.
+        let c = open(&path, true).unwrap();
+        let uv: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, SCHEMA);
+        let upgraded_intro: String = c
+            .query_row(
+                "SELECT heading FROM search_fts_content WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let upgraded_sub: String = c
+            .query_row(
+                "SELECT heading FROM search_fts_content WHERE id = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(upgraded_intro, "LegacyTitle");
+        assert_eq!(upgraded_sub, "LegacyTitle > Sub");
+
+        let hits = fts5_chunks(&c, "\"LegacyTitle\"", 10, None, None, false).unwrap();
+        let s2 = hits.iter().find(|(id, _)| *id == 2).unwrap().1;
+        let s3 = hits.iter().find(|(id, _)| *id == 3).unwrap().1;
+        assert!(
+            (s2 - s3).abs() < 1e-12,
+            "upgraded FTS5 must no longer double-count title: s2={s2}, s3={s3}"
+        );
+
+        // Mutations after upgrade keep FTS5 triggers and integrity-check healthy.
+        c.execute(
+            "UPDATE chunks SET heading = 'LegacyTitle > Renamed' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        c.execute("UPDATE sources SET status = 'deleted' WHERE id = 1", [])
+            .unwrap();
+        c.execute("UPDATE sources SET status = 'indexed' WHERE id = 1", [])
+            .unwrap();
+        c.execute("DELETE FROM chunks WHERE id = 3", []).unwrap();
+        c.execute_batch("INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1);")
+            .unwrap();
+    }
 }

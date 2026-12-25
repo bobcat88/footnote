@@ -2,7 +2,7 @@
 use anyhow::{Result, bail};
 use footnote_core::Sha256;
 use footnote_core::no_links;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
@@ -12,46 +12,112 @@ pub const SCHEMA: i64 = 6;
 /// and adds `chunks.title` for the FTS view; all read-only queries work identically on v5, while writable opens
 /// still migrate v5 -> v6 atomically.
 pub const MIN_READ_SCHEMA: i64 = 5;
-const SEARCH_FTS_SQL: &str = "CREATE VIEW IF NOT EXISTS search_fts_content AS
-SELECT c.id, c.text,
-       CASE WHEN c.title = '' THEN c.heading ELSE c.title || ' ' || c.heading END AS heading
-FROM chunks c
-JOIN sources s ON s.id = c.source_id
-WHERE s.status = 'indexed';
-CREATE VIRTUAL TABLE search_fts USING fts5(text,heading,content='search_fts_content',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
-CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks
-WHEN (SELECT status FROM sources WHERE id = new.source_id) = 'indexed'
-BEGIN
-    INSERT INTO search_fts(rowid,text,heading)
-    VALUES(new.id,new.text,CASE WHEN new.title = '' THEN new.heading ELSE new.title || ' ' || new.heading END);
-END;
-CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks
-WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'
-BEGIN
-    INSERT INTO search_fts(search_fts,rowid,text,heading)
-    VALUES('delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END);
-END;
-CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text,heading,title,source_id ON chunks
-WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'
-  OR (SELECT status FROM sources WHERE id = new.source_id) = 'indexed'
-BEGIN
-    INSERT INTO search_fts(search_fts,rowid,text,heading)
-    SELECT 'delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END
-    WHERE (SELECT status FROM sources WHERE id = old.source_id) = 'indexed';
-    INSERT INTO search_fts(rowid,text,heading)
-    SELECT new.id,new.text,CASE WHEN new.title = '' THEN new.heading ELSE new.title || ' ' || new.heading END
-    WHERE (SELECT status FROM sources WHERE id = new.source_id) = 'indexed';
-END;
-CREATE TRIGGER IF NOT EXISTS sources_status_au AFTER UPDATE OF status ON sources
-WHEN old.status <> new.status
-BEGIN
-    INSERT INTO search_fts(search_fts,rowid,text,heading)
-    SELECT 'delete',id,text,CASE WHEN title = '' THEN heading ELSE title || ' ' || heading END
-    FROM chunks WHERE source_id = old.id AND old.status = 'indexed';
-    INSERT INTO search_fts(rowid,text,heading)
-    SELECT id,text,CASE WHEN title = '' THEN heading ELSE title || ' ' || heading END
-    FROM chunks WHERE source_id = new.id AND new.status = 'indexed';
-END;";
+/// Canonical non-duplicated heading SQL expression shared by `search_fts_content`, FTS5 triggers,
+/// and [`canonical_heading`] (#819).
+macro_rules! fts_heading_sql {
+    ($title:literal, $heading:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $title,
+            " = '' THEN ",
+            $heading,
+            " WHEN ",
+            $heading,
+            " = '' THEN ",
+            $title,
+            " WHEN ",
+            $heading,
+            " = ",
+            $title,
+            " OR substr(",
+            $heading,
+            ", 1, length(",
+            $title,
+            ") + 1) = ",
+            $title,
+            " || ' ' THEN ",
+            $heading,
+            " ELSE ",
+            $title,
+            " || ' ' || ",
+            $heading,
+            " END"
+        )
+    };
+}
+const CANONICAL_FTS_VIEW_MARKER: &str = "substr(c.heading, 1, length(c.title) + 1)";
+macro_rules! search_fts_view_sql {
+    () => {
+        concat!(
+            "CREATE VIEW IF NOT EXISTS search_fts_content AS\n",
+            "SELECT c.id, c.text,\n",
+            "       ",
+            fts_heading_sql!("c.title", "c.heading"),
+            " AS heading\n",
+            "FROM chunks c\n",
+            "JOIN sources s ON s.id = c.source_id\n",
+            "WHERE s.status = 'indexed';\n"
+        )
+    };
+}
+macro_rules! search_fts_triggers_sql {
+    () => {
+        concat!(
+            "CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks\n",
+            "WHEN (SELECT status FROM sources WHERE id = new.source_id) = 'indexed'\n",
+            "BEGIN\n",
+            "    INSERT INTO search_fts(rowid,text,heading)\n",
+            "    VALUES(new.id,new.text,",
+            fts_heading_sql!("new.title", "new.heading"),
+            ");\n",
+            "END;\n",
+            "CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks\n",
+            "WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'\n",
+            "BEGIN\n",
+            "    INSERT INTO search_fts(search_fts,rowid,text,heading)\n",
+            "    VALUES('delete',old.id,old.text,",
+            fts_heading_sql!("old.title", "old.heading"),
+            ");\n",
+            "END;\n",
+            "CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text,heading,title,source_id ON chunks\n",
+            "WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'\n",
+            "  OR (SELECT status FROM sources WHERE id = new.source_id) = 'indexed'\n",
+            "BEGIN\n",
+            "    INSERT INTO search_fts(search_fts,rowid,text,heading)\n",
+            "    SELECT 'delete',old.id,old.text,",
+            fts_heading_sql!("old.title", "old.heading"),
+            "\n",
+            "    WHERE (SELECT status FROM sources WHERE id = old.source_id) = 'indexed';\n",
+            "    INSERT INTO search_fts(rowid,text,heading)\n",
+            "    SELECT new.id,new.text,",
+            fts_heading_sql!("new.title", "new.heading"),
+            "\n",
+            "    WHERE (SELECT status FROM sources WHERE id = new.source_id) = 'indexed';\n",
+            "END;\n",
+            "CREATE TRIGGER IF NOT EXISTS sources_status_au AFTER UPDATE OF status ON sources\n",
+            "WHEN old.status <> new.status\n",
+            "BEGIN\n",
+            "    INSERT INTO search_fts(search_fts,rowid,text,heading)\n",
+            "    SELECT 'delete',id,text,",
+            fts_heading_sql!("title", "heading"),
+            "\n",
+            "    FROM chunks WHERE source_id = old.id AND old.status = 'indexed';\n",
+            "    INSERT INTO search_fts(rowid,text,heading)\n",
+            "    SELECT id,text,",
+            fts_heading_sql!("title", "heading"),
+            "\n",
+            "    FROM chunks WHERE source_id = new.id AND new.status = 'indexed';\n",
+            "END;"
+        )
+    };
+}
+const SEARCH_FTS_SQL: &str = concat!(
+    search_fts_view_sql!(),
+    "CREATE VIRTUAL TABLE search_fts USING fts5(text,heading,content='search_fts_content',content_rowid='id',tokenize='unicode61 remove_diacritics 2');\n",
+    search_fts_triggers_sql!()
+);
+const SEARCH_FTS_VIEW_AND_TRIGGERS_SQL: &str =
+    concat!(search_fts_view_sql!(), search_fts_triggers_sql!());
 pub const MEMORY_MIGRATION: &str = "CREATE TABLE memories(source_id INTEGER PRIMARY KEY REFERENCES sources(id),kind TEXT NOT NULL CHECK(kind IN ('preference','fact','fix','session')),scope TEXT NOT NULL,observed_at TEXT NOT NULL,session TEXT,supersedes INTEGER REFERENCES sources(id));";
 /// Source paths of agent memories start with this marker (no file behind them).
 pub const MEMORY_PREFIX: &str = "memory:";
@@ -108,7 +174,9 @@ mod platform;
 mod search;
 
 use self::chunks::fetch_candidate_paths_by_ids;
-pub(crate) use self::chunks::{FIRST_COPY_DEDUP, fetch_hits_by_ids, public_chunk_filter};
+pub(crate) use self::chunks::{
+    FIRST_COPY_DEDUP, canonical_heading, fetch_hits_by_ids, public_chunk_filter,
+};
 pub use self::chunks::{
     HIT, TRUST, add_chunk, is_memory_db, personal_chunk_ids, public_chunk, public_chunk_sql,
     text_chunks,
@@ -224,28 +292,67 @@ const SOURCE_STATUS_INDEX: &str = "CREATE INDEX IF NOT EXISTS source_status ON s
 const CHUNK_SOURCE_LINE_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS chunk_source_line ON chunks(source_id,line,page,heading)";
 
-/// Build the `memories` indexes, `source_status`, `chunk_source_line` and the `records` filter indexes once on files that predate them, and drop the raw `memory_scope` index no query uses (#965). The lookup keeps later opens from taking a write lock.
+/// Upgrade pre-#819 v6 `search_fts_content` view and triggers in place without bumping `SCHEMA` (keeps v5 read compatibility).
+fn upgrade_search_fts_canonical_heading(c: &Connection) -> Result<()> {
+    write_tx(c, |tx| {
+        let view_sql: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='view' AND name='search_fts_content'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if view_sql.is_none_or(|sql| sql.contains(CANONICAL_FTS_VIEW_MARKER)) {
+            return Ok(());
+        }
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS chunks_ai;
+             DROP TRIGGER IF EXISTS chunks_ad;
+             DROP TRIGGER IF EXISTS chunks_au;
+             DROP TRIGGER IF EXISTS sources_status_au;
+             DROP VIEW IF EXISTS search_fts_content;",
+        )?;
+        tx.execute_batch(SEARCH_FTS_VIEW_AND_TRIGGERS_SQL)?;
+        tx.execute_batch("INSERT INTO search_fts(search_fts) VALUES('rebuild');")?;
+        Ok(())
+    })
+}
+
+/// Build the `memories` indexes, `source_status`, `chunk_source_line` and the `records` filter indexes once on files that predate them, drop the raw `memory_scope` index no query uses (#965), and upgrade pre-#819 v6 FTS5 heading views/triggers in place. The lookup keeps later opens from taking a write lock.
 fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
     let (mut scope_present, mut status_present, mut session_present) = (false, false, false);
     let mut raw_scope_present = false;
     let (mut pack_order_present, mut sessions_by_obs_present) = (false, false);
     let (mut chunk_line_present, mut record_status_present, mut record_tech_present) =
         (false, false, false);
+    let mut search_fts_needs_canonical_heading = false;
     {
         let mut stmt = c.prepare_cached(
-            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('memory_scope','memory_scope_norm','memory_scope_norm_kind_obs','memory_sessions_by_obs','source_status','memory_session','chunk_source_line','records_status','records_tech_proj')",
+            "SELECT type, name, COALESCE(sql, '') FROM sqlite_master \
+             WHERE (type='index' AND name IN ('memory_scope','memory_scope_norm','memory_scope_norm_kind_obs','memory_sessions_by_obs','source_status','memory_session','chunk_source_line','records_status','records_tech_proj')) \
+                OR (type='view' AND name='search_fts_content')",
         )?;
-        for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
-            match name?.as_str() {
-                "memory_scope" => raw_scope_present = true,
-                "memory_scope_norm" => scope_present = true,
-                "memory_scope_norm_kind_obs" => pack_order_present = true,
-                "memory_sessions_by_obs" => sessions_by_obs_present = true,
-                "source_status" => status_present = true,
-                "memory_session" => session_present = true,
-                "chunk_source_line" => chunk_line_present = true,
-                "records_status" => record_status_present = true,
-                "records_tech_proj" => record_tech_present = true,
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (kind, name, sql) = row?;
+            match (kind.as_str(), name.as_str()) {
+                ("index", "memory_scope") => raw_scope_present = true,
+                ("index", "memory_scope_norm") => scope_present = true,
+                ("index", "memory_scope_norm_kind_obs") => pack_order_present = true,
+                ("index", "memory_sessions_by_obs") => sessions_by_obs_present = true,
+                ("index", "source_status") => status_present = true,
+                ("index", "memory_session") => session_present = true,
+                ("index", "chunk_source_line") => chunk_line_present = true,
+                ("index", "records_status") => record_status_present = true,
+                ("index", "records_tech_proj") => record_tech_present = true,
+                ("view", "search_fts_content") if !sql.contains(CANONICAL_FTS_VIEW_MARKER) => {
+                    search_fts_needs_canonical_heading = true;
+                }
                 _ => {}
             }
         }
@@ -285,6 +392,9 @@ fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
         if has_session_col {
             c.execute_batch("CREATE INDEX IF NOT EXISTS memory_session ON memories(session)")?;
         }
+    }
+    if search_fts_needs_canonical_heading {
+        upgrade_search_fts_canonical_heading(c)?;
     }
     Ok(())
 }

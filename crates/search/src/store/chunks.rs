@@ -3,6 +3,7 @@ use super::{HitFields, PUBLIC_MEMORY, hit};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -65,6 +66,25 @@ pub fn is_memory_db(c: &Connection) -> Result<bool> {
     .query_row([], |r| r.get(0))?)
 }
 
+/// Canonical non-duplicated heading text indexed by both FTS5 (`search_fts_content`) and Tantivy (#819).
+/// Keeps `chunks.heading` untouched on disk while avoiding double-counting `title` when `heading` already
+/// equals `title` or begins with `"{title} "` (such as [`plan_chunks`]'s `"{title} > ..."`).
+pub(crate) fn canonical_heading<'a>(title: &'a str, heading: &'a str) -> Cow<'a, str> {
+    if title.is_empty() {
+        return Cow::Borrowed(heading);
+    }
+    if heading.is_empty() {
+        return Cow::Borrowed(title);
+    }
+    if heading
+        .strip_prefix(title)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    {
+        return Cow::Borrowed(heading);
+    }
+    Cow::Owned(format!("{title} {heading}"))
+}
+
 /// Markdown heading level and text (`## Title` -> 2, "Title"); `#hashtag` and `#!/bin/sh` are not headings.
 pub(super) fn heading_of(s: &str) -> Option<(usize, &str)> {
     let level = s.chars().take_while(|&c| c == '#').count();
@@ -107,6 +127,7 @@ pub fn plan_chunks(text: &str, page: Option<i64>) -> Vec<PlannedChunk> {
         .lines()
         .find_map(|l| l.strip_prefix("# "))
         .unwrap_or("")
+        .trim()
         .chars()
         .take(500)
         .collect::<String>();
