@@ -11,7 +11,12 @@
 
 # trixie (glibc 2.41, GCC 14): the static ONNX Runtime that ort-sys downloads
 # fails to link on bookworm (undefined __isoc23_strtoll).
-FROM rust:1-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8 AS build
+FROM rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
+
+# Pin Rust 1.101.0 via preinstalled rustup until Docker Hub publishes rust:1.101.0-trixie (#1000).
+ARG RUST_VERSION=1.101.0
+RUN rustup toolchain install --profile minimal "${RUST_VERSION}" && \
+    rustup default "${RUST_VERSION}"
 
 ARG CARGO_FEATURES=""
 
