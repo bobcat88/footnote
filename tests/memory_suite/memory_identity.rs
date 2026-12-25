@@ -75,14 +75,29 @@ fn agent_process() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
             .write_all(request["stdin"].as_str().unwrap().as_bytes())
             .unwrap();
-        let out = child.wait_with_output().unwrap();
+        let mut seen = Vec::new();
+        if args.contains(&"mcp") {
+            // An agent keeps the proxy's input open while it waits: once closed, the proxy drops a slow reply.
+            stdin.flush().unwrap();
+            let mut replies = BufReader::new(child.stdout.as_mut().unwrap());
+            loop {
+                let start = seen.len();
+                if replies.read_until(b'\n', &mut seen).unwrap() == 0
+                    || serde_json::from_slice::<Value>(&seen[start..]).is_ok_and(|v| v["id"] == 2)
+                {
+                    break;
+                }
+            }
+        }
+        drop(stdin);
+        let mut out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
+        seen.append(&mut out.stdout);
+        out.stdout = seen;
         println!(
             "\nREPLY:{}",
             json!({"out": String::from_utf8(out.stdout).unwrap(), "err": String::from_utf8_lossy(&out.stderr)})
