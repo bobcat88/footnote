@@ -60,7 +60,7 @@ memories get no vectors. The default ONNX models need neither.
 - **Runtime files:** `footnote_gguf.dll` (`libfootnote_gguf.so`), `llama`, `ggml`, `ggml-base` and one `ggml-cpu-<variant>`
   module, the one ggml would choose for the processor (`footnote plugins list` names it). `llama-common` is not used.
 - **Check:** `FOOTNOTE_GGUF_RUNTIME_DIR=<folder with the runtime build's files> cargo test -p footnote-search --features llama
-  --test gguf_runtime` installs that runtime in a test state folder and embeds with a tiny BERT model written by the test.
+  --test search_crate_suite gguf_runtime::` installs that runtime in a test state folder and embeds with a tiny BERT model written by the test.
 
 `footnote update --from` warns when the new binary has no GGUF loader while Memory uses a GGUF model, and `footnote models
 use` refuses such a model without the runtime. After switching builds, `footnote rebuild-embeddings` gives every memory its
@@ -95,7 +95,7 @@ on the CPU (`#657`; see `BENCHMARKS.md`).
   `bin/` holds `llama.dll`, `ggml.dll` and `ggml-base.dll`, `backends/` the modules; `footnote_gguf.dll` is in
   `target/release/`. Copy `ggml-vulkan.dll` into `<state dir>\gpu\` to run it.
 - **Check:** with `FOOTNOTE_GPU_TEST_MODEL` set to a jina-v5-nano folder, the GGUF runtime installed and `ggml-vulkan.dll` in
-  `target/test-state/`, `cargo test -p footnote-search --features vulkan --test gpu_embedding` compares GPU and CPU vectors (it
+  `target/test-state/`, `cargo test -p footnote-search --features vulkan --test search_crate_suite gpu_embedding::` compares GPU and CPU vectors (it
   passes without a GPU).
 
 

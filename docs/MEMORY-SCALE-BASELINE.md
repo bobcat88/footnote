@@ -81,12 +81,12 @@ From a clean checkout:
 
 ```bash
 # Fast verification tests (200-record plaintext and encrypted smoke tests + protocol checks)
-cargo nextest run --locked -p footnote-memory --test scale_baseline_bench
-cargo nextest run --locked -p footnote-memory --features encryption --test scale_baseline_bench
+cargo nextest run --locked -p footnote-memory --test memory_crate_suite scale_baseline_bench::
+cargo nextest run --locked -p footnote-memory --features encryption --test memory_crate_suite scale_baseline_bench::
 
 # Full 10-cell baseline matrix (1k..500k × plaintext/encrypted, isolated subprocess per cell)
 FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked --features encryption \
-  -p footnote-memory --test scale_baseline_bench bench_memory_scale_baselines_736 \
+  -p footnote-memory --test memory_crate_suite scale_baseline_bench::bench_memory_scale_baselines_736 \
   -- --ignored --nocapture
 ```
 
@@ -95,7 +95,7 @@ By default the combined JSON receipt is written to `docs/benchmarks/memory-scale
 ```bash
 FOOTNOTE_RUN_BENCHES=1 FOOTNOTE_SCALE_ONLY=1000:plaintext FOOTNOTE_CELL_OUT=cell.json \
   cargo test --release --locked --features encryption \
-  -p footnote-memory --test scale_baseline_bench bench_memory_scale_baselines_736 \
+  -p footnote-memory --test memory_crate_suite scale_baseline_bench::bench_memory_scale_baselines_736 \
   -- --ignored --nocapture
 ```
 
@@ -181,7 +181,7 @@ All 10 cells passed every preregistered gate: `COUNT(*) == N`, `scope_leak_rate 
 
 Measured warm `CandidatePool` `HashSet<i64>` clone cost (`(*entry.pool).clone()` in `crates/memory/src/metadata.rs:761,789`, consumed at `crates/memory/src/recall.rs:1132`) across `10k`, `50k`, and `100k` candidate pools in `--release` using `crates/memory/tests/candidate_pool_clone_781.rs`.
 
-- **Command**: `cargo test --release --locked -p footnote-memory --test candidate_pool_clone_781 -- --ignored --nocapture`
+- **Command**: `cargo test --release --locked -p footnote-memory --test memory_crate_suite candidate_pool_clone_781:: -- --ignored --nocapture`
 - **Build profile**: `release` (`--locked`, `windows` `x86_64`)
 
 | Scale | Iters | Warm `candidate_pool()` p50/p95/p99 (ms) | Direct `HashSet` clone p50/p95 (µs) | `Arc::clone` p50 (µs) | `pool_len` | `pool_cap` | Est. copy (`cap * 9 B`) |

@@ -168,7 +168,7 @@ End-to-end A/B comparing release binaries (`origin/main` baseline vs `footnote_s
 
 ```bash
 FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search \
-  --test bilingual_stemming_bench bench_preregistered_ab_79 -- --ignored --nocapture
+  --test search_crate_suite bilingual_stemming_bench::bench_preregistered_ab_79 -- --ignored --nocapture
 ```
 
 

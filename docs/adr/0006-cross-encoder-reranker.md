@@ -61,12 +61,12 @@ Ten INT8 ONNX cross-encoder models spanning ultra-tiny English (`5.2 MB`), canon
 # Latency & determinism check (any directory containing model.onnx + tokenizer.json + config.json):
 FOOTNOTE_RUN_BENCHES=1 FOOTNOTE_RERANK_MODEL_DIR=/path/to/model \
   FOOTNOTE_RERANK_THREADS=8 FOOTNOTE_RERANK_MAX_LEN=384 FOOTNOTE_RERANK_BATCH=5 FOOTNOTE_RERANK_SORT=1 \
-  cargo test --release --locked -p footnote-search --test reranker_bench bench_cross_encoder_top15_latency -- --ignored --nocapture
+  cargo test --release --locked -p footnote-search --test search_crate_suite reranker_bench::bench_cross_encoder_top15_latency -- --ignored --nocapture
 
 # Batch scoring over harvested top-15 JSONL candidates:
 FOOTNOTE_RUN_BENCHES=1 FOOTNOTE_RERANK_MODEL_DIR=/path/to/model \
   FOOTNOTE_RERANK_INPUT=candidates.jsonl FOOTNOTE_RERANK_OUTPUT=scores.jsonl \
-  cargo test --release --locked -p footnote-search --test reranker_bench bench_cross_encoder_eval_batch -- --ignored --nocapture
+  cargo test --release --locked -p footnote-search --test search_crate_suite reranker_bench::bench_cross_encoder_eval_batch -- --ignored --nocapture
 ```
 
 - **Exact shipped-baseline candidate harvest:** All 8 corpora were indexed and embedded into isolated temp databases (`FOOTNOTE_EMBED_CACHE=0`, isolated `FOOTNOTE_STATE_DIR`) using the shipped release binary with the default model pair (`bekko-a8m` + `gte-small`). Top-15 hybrid candidates were harvested over resident MCP (`footnote_recall` / `footnote_memory_recall`) and verified to reproduce `BENCHMARKS.md` baselines before any reranking ran:

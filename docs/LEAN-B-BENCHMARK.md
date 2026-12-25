@@ -121,7 +121,7 @@ Measured directly from the built `footnote hook` binary (`SessionStart`, isolate
 
 ```bash
 # Deterministic rule invariants, default-off check, SessionStart hook determinism, and TurnAllocator caps
-cargo test --locked --test lean_b
+cargo test --locked --test lean_suite lean_b::
 cargo test --locked --bin footnote render_lean_rules_preserves_routing_and_exclusions_across_all_levels
 cargo test --locked --test hook lean_b_rules_are_opt_in_and_cache_stable_at_session_start
 ```
