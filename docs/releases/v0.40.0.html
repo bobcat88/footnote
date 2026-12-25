@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.40.0 release gains</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 7px;
+  }
+  .legend-item {
+    display: block;
+    line-height: 1.38;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-height: 168px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.6px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.4px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .pill.info {
+    background: color-mix(in srgb, var(--info) 16%, transparent);
+    color: var(--info);
+  }
+  .bar-track {
+    position: relative;
+    height: 8px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .trend {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+    align-items: end;
+    height: 168px;
+    padding: 10px 4px 4px;
+  }
+  .trend-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    height: 100%;
+  }
+  .trend-num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--foreground);
+  }
+  .trend-bar {
+    width: 100%;
+    max-width: 48px;
+    border-radius: 5px 5px 2px 2px;
+    background: color-mix(in srgb, var(--chart-1) 48%, transparent);
+    border: 1px solid color-mix(in srgb, var(--chart-1) 55%, transparent);
+  }
+  .trend-bar.current {
+    background: var(--success);
+    border-color: var(--success);
+  }
+  .trend-label {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.6px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 126px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.6px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.6px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.6px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.2px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.4px;
+    table-layout: fixed;
+  }
+  th, td {
+    text-align: left;
+    padding: 5px 7px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    white-space: nowrap;
+  }
+  td.issues {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.4px;
+    line-height: 1.38;
+    white-space: normal;
+    word-break: break-word;
+    color: var(--muted-foreground);
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.2px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.6px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">13</div>
+      <div class="kpi-label">Issues closed</div>
+      <div class="kpi-sub">Wave 41 · MR !744</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">3,348</div>
+      <div class="kpi-label">Default Rust tests</div>
+      <div class="kpi-sub">+55 vs v0.39.0 · 0 skip</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">16.52 kB</div>
+      <div class="kpi-label">Launcher entry CSS</div>
+      <div class="kpi-sub">-86.7% vs 124.19 kB</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">416</div>
+      <div class="kpi-label">Encryption tests</div>
+      <div class="kpi-sub">410 py · 184 JS · 107 UI</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Wave 41 headline wins</h2>
+        <span class="section-meta">Rust 1.101.0 · Vite 8.4.4</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Launcher eager CSS (<code>#1044</code>)</span>
+            <span class="speed-nums">124.19 → <strong>16.52 kB</strong> <span class="pill">-86.7%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:13.3%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Lazy <code>elk-worker</code></span>
+            <span class="speed-nums">eager → <strong>1.44 MB lazy</strong> <span class="pill info">CodeMap only</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:10%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">WSL <code>daemon::</code> soak</span>
+            <span class="speed-nums">5–7/200 → <strong>0 / 200</strong> <span class="pill">clean</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:2%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Static &amp; UI gates</span>
+            <span class="speed-nums">432 rs · 97 py · 138 UI <span class="pill">0 / 0</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:100%; background:var(--success)"></div></div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">All 5 pre-integration reviews (<code>W41-A..E</code>) cleared with zero remaining blockers before landing <code>a4696868</code> into <code>main</code> (<code>307977f1</code>).</span></div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Default Rust gate trend</h2>
+        <span class="section-meta">0 skipped every release</span>
+      </div>
+      <div class="trend" role="img" aria-label="Rust gate test counts: v0.38.1 3166, v0.38.2 3176, v0.38.3 3177, v0.39.0 3293, v0.40.0 3348">
+        <div class="trend-col">
+          <div class="trend-num">3,166</div>
+          <div class="trend-bar" style="height:40%"></div>
+          <div class="trend-label">v0.38.1</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,176</div>
+          <div class="trend-bar" style="height:44%"></div>
+          <div class="trend-label">v0.38.2</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,177</div>
+          <div class="trend-bar" style="height:45%"></div>
+          <div class="trend-label">v0.38.3</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,293</div>
+          <div class="trend-bar" style="height:82%"></div>
+          <div class="trend-label">v0.39.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,348</div>
+          <div class="trend-bar current" style="height:100%"></div>
+          <div class="trend-label">v0.40.0</div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">107 files changed (<code>+7,805 / −2,226</code>), plus <code>a48d4abe</code> (mandatory <code>ffmpeg</code> motion inspection in <code>review-ui-quality</code>).</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">What changed for you</h2>
+      <span class="section-meta">before → after</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Asset overrides<span>#1047</span></div>
+        <div class="pipe-box before">Isolating <code>FOOTNOTE_STATE_DIR</code> hid signed plugins and models, forcing 50–70 MB copies per run</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Read-only <code>FOOTNOTE_RUNTIME_DIR</code>, <code>FOOTNOTE_PLUGINS_DIR</code> &amp; <code>FOOTNOTE_MODELS_DIR</code> with full <code>no_links</code> &amp; SHA-256 checks</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Hybrid &amp; batch<span>#1048 · #1049</span></div>
+        <div class="pipe-box before">Empty vectors silently returned lexical hits as <code>hybrid_cc</code>; one DB per CLI call reloaded models</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after"><code>--strict-hybrid</code>, <code>dense_strategy</code>/<code>lexical_fallback</code>, and multi-DB JSONL <code>search --batch -</code> reusing resident encoders</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Windows reliability<span>#1051 · #1052</span></div>
+        <div class="pipe-box before">Tantivy staging failed past 260 chars; excluded dirs vanished; MSVC CRT destructors raced live ORT threads</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after"><code>\\?\</code> extended paths, <code>excluded_entries</code> count/warning, MSVC <code>exit(0)</code> helper, and explicit 512 KiB stdin cap</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Launcher &amp; safety<span>#1044 · #1058 · #1061</span></div>
+        <div class="pipe-box before">124 kB eager CSS, eager <code>elkjs</code>, taint FIFO eviction bypass, unverified SQLCipher memory security</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">16.52 kB entry CSS, lazy <code>elkjs</code>, persisted <code>evicted_through_unix</code> watermark, and verified <code>cipher_memory_security</code> &amp; <code>temp_store=2</code></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="padding:12px 16px">
+    <div class="section-head"><h2 class="section-title">Wave 41 changes (13 issues)</h2><span class="section-meta">MR !744 · 107 files</span></div>
+    <div class="table-wrap">
+      <table>
+        <colgroup>
+          <col style="width:18%">
+          <col style="width:26%">
+          <col style="width:46%">
+          <col style="width:10%">
+        </colgroup>
+        <thead>
+          <tr><th>Theme</th><th>Issues</th><th>Summary</th><th style="text-align:right">Scope</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">Benchmark</td><td class="issues">#1047 #1048 #1049 #1051 #1052</td><td>Read-only overrides, <code>--strict-hybrid</code>, JSONL <code>--batch -</code>, <code>\\?\</code> Tantivy paths, MSVC exit fix</td><td class="mono" style="text-align:right">5</td></tr>
+          <tr><td class="mono">Launcher</td><td class="issues">#1044</td><td>CSS split (<code>124.19 → 16.52 kB</code>), lazy <code>elkjs</code>, <code>Plugins.jsx</code> token race + cascade fixes</td><td class="mono" style="text-align:right">1</td></tr>
+          <tr><td class="mono">Security</td><td class="issues">#1046 #1058 #1060 #1061</td><td>Git diff/stat/graph hardening, taint watermark, <code>CodeGraphPool</code> gen guard, SQLCipher pragmas</td><td class="mono" style="text-align:right">4</td></tr>
+          <tr><td class="mono">Reliability</td><td class="issues">#1009 #1025 #1032</td><td><code>quick_git_timeout</code> test floor, RO failure DB, <code>FileUnlockGuard</code>, MCP <code>-32000</code> &amp; embed respawn</td><td class="mono" style="text-align:right">3</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card footer-card">
+    <span><strong>Verified:</strong> <code>scripts/check.sh --full</code> (<code>3b50fefa</code>, Rust <code>1.101.0</code>): 3,348 Rust (2 slow, 0 skipped), 416 encryption (353 skipped), 184 Launcher Node, 107 Vitest, 84 Launcher Rust (2 ignored), 15 lint (138 files 0/0), 410 Python, <code>dep-duplicates</code> ok, <code>network-boundary</code> ok, <code>crate-layering</code> ok, <code>rust-rules</code> 432 files 0/0, <code>python-rules</code> 97 files 0/0, hygiene CLEAN (1,161 files), WSL Linux clippy 0/0. Pre-push on rebased <code>a4696868</code> also passed (3,348/3,348, 416/416, 410/410; zero <code>--no-verify</code>).</span>
+    <span><strong>Notes:</strong> <code>Optional .venv missing</code> skipped Python env check. GitLab runner <code>61136969</code> offline; <code>release_local.py</code> builds, signs, and installs locally.</span>
+  </div>
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--destructive':'#f85149','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--destructive':'#cf222e','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
