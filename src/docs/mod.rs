@@ -542,11 +542,11 @@ mod tests {
             let f = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(root(state).join("embed-queue"))
+                .open(root(state).join("embed-queue.lock"))
                 .unwrap();
             assert!(
                 f.try_lock().is_ok(),
-                "embed-queue file lock must be released before inspecting SQLite DBs"
+                "embed-queue.lock must be released before inspecting SQLite DBs"
             );
         };
 
@@ -659,6 +659,13 @@ mod tests {
         let mut eff = None;
         let out = embed_one(state, &missing, &[], &mut eff);
         assert_eq!(out["ok"], false);
+        assert_eq!(out["missing"], true);
+        assert!(
+            out["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("no longer exists")),
+            "{out}"
+        );
         assert!(!missing.exists(), "embed_one created a ghost db file");
     }
 

@@ -412,19 +412,41 @@ pub(crate) fn enqueue(state: &Path, dbs: impl IntoIterator<Item = (usize, PathBu
 }
 
 pub(crate) fn read_queue(state: &Path) -> Vec<(usize, PathBuf)> {
-    use std::io::Read;
-    let queue_path = root(state).join("embed-queue");
+    let dir = root(state);
+    let queue_path = dir.join("embed-queue");
+    let lock_path = dir.join("embed-queue.lock");
+    if footnote_core::no_links(&lock_path).is_err() || footnote_core::no_links(&queue_path).is_err()
+    {
+        return Vec::new();
+    }
+    if !lock_path.exists() && !queue_path.exists() {
+        return Vec::new();
+    }
+    let lock = match std::fs::File::open(&lock_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                Err(_) => return Vec::new(),
+            }
+        }
+        Err(_) => return Vec::new(),
+    };
+    if lock.lock_shared().is_err() {
+        return Vec::new();
+    }
     if footnote_core::no_links(&queue_path).is_err() {
         return Vec::new();
     }
-    let Ok(mut file) = std::fs::File::open(&queue_path) else {
+    let Ok(text) = std::fs::read_to_string(&queue_path) else {
         return Vec::new();
     };
-    let _ = file.lock_shared();
-    let mut text = String::new();
-    if file.read_to_string(&mut text).is_err() {
-        return Vec::new();
-    }
     parse_queue(&text)
 }
 
@@ -693,6 +715,7 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
     let mut done = Vec::new();
     let mut current_effort = None;
     let mut retries: std::collections::HashMap<PathBuf, u8> = std::collections::HashMap::new();
+    let mut failed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     loop {
         match lock.try_lock() {
             Ok(()) => {}
@@ -702,11 +725,17 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
         let mut paused = false;
         let mut chunk_counts: std::collections::HashMap<PathBuf, i64> =
             std::collections::HashMap::new();
-        while let Some(db) = pick(&read_queue(state), |p| {
-            *chunk_counts
-                .entry(p.to_path_buf())
-                .or_insert_with(|| chunk_count(p))
-        }) {
+        while let Some(db) = {
+            let pending: Vec<(usize, PathBuf)> = read_queue(state)
+                .into_iter()
+                .filter(|(_, p)| !failed.contains(p))
+                .collect();
+            pick(&pending, |p| {
+                *chunk_counts
+                    .entry(p.to_path_buf())
+                    .or_insert_with(|| chunk_count(p))
+            })
+        } {
             if is_paused(state) {
                 paused = true;
                 break;
@@ -715,6 +744,10 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
             let entry_lock = super::store::lock_entry(&db)?;
             let out = embed_one(state, &db, models, &mut current_effort);
             let stopped_for_pause = out["paused"] == true;
+            let cancelled = out["cancelled"] == true;
+            let missing = out["missing"] == true;
+            let transient_failure =
+                out["ok"] != true && !stopped_for_pause && !cancelled && !missing;
             // A concurrent write may have added chunks after the embed pass read them: keep the library queued.
             let left_unembedded =
                 out["ok"] == true && !stopped_for_pause && queue_counts(&db).1 > 0;
@@ -729,7 +762,9 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
                 paused = true;
                 break;
             }
-            if !retry_later {
+            if transient_failure {
+                failed.insert(db);
+            } else if !retry_later {
                 with_queue(state, |q| q.retain(|e| e.1 != db))?;
             }
         }
@@ -738,7 +773,7 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
             return Ok(json!({"paused": true, "embedded": done}));
         }
         // A library queued after the last pick found the lock taken and its worker left: take it now.
-        if with_queue(state, |q| q.is_empty())? {
+        if with_queue(state, |q| q.iter().all(|(_, p)| failed.contains(p)))? {
             break;
         }
     }
@@ -751,19 +786,23 @@ pub(crate) fn embed_one(
     models: &[PathBuf],
     current_effort: &mut Option<crate::cores::Effort>,
 ) -> Value {
-    let Ok(mut job) = Job::start(state, "docs.embed", &db.to_string_lossy(), "chunks") else {
-        return json!({"db": db, "ok": false});
+    let mut job = match Job::start(state, "docs.embed", &db.to_string_lossy(), "chunks") {
+        Ok(job) => job,
+        Err(err) => {
+            return json!({
+                "db": db,
+                "ok": false,
+                "error": format!("{err:#}"),
+            });
+        }
     };
     let job_id = job.id().to_string();
     let mut total = 0;
     let mut paused = false;
     let mut cancelled = false;
+    let missing = !db.is_file();
     let r = (|| {
-        anyhow::ensure!(
-            db.is_file(),
-            "docs database no longer exists: {}",
-            db.display()
-        );
+        anyhow::ensure!(!missing, "docs database no longer exists: {}", db.display());
         let mut c = crate::app::open(db, true)?;
         footnote_search::semantic::rebuild_while_in_state(&mut c, models, state, &mut |d, t| {
             total = t as u64;
@@ -798,10 +837,18 @@ pub(crate) fn embed_one(
     job.finish(&r);
     crate::status::note_embed_device(state);
     let mut out = json!({"db": db, "ok": r.is_ok(), "device": footnote_search::device::used()});
-    if let Ok(ref rep) = r {
-        out["embedded"] = rep["embedded"].clone();
-        out["cache_hits"] = rep["cache_hits"].clone();
-        out["cache_misses"] = rep["cache_misses"].clone();
+    match &r {
+        Ok(rep) => {
+            out["embedded"] = rep["embedded"].clone();
+            out["cache_hits"] = rep["cache_hits"].clone();
+            out["cache_misses"] = rep["cache_misses"].clone();
+        }
+        Err(err) => {
+            out["error"] = json!(format!("{err:#}"));
+            if missing {
+                out["missing"] = json!(true);
+            }
+        }
     }
     if paused {
         out["paused"] = json!(true);
@@ -936,5 +983,109 @@ mod tests {
         let (st, total) = status_with_conn(Path::new("legacy.db"), &now, Some(&conn), true);
         assert_eq!(st, ("keyword-only", None));
         assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn read_queue_synchronizes_with_writer_on_embed_queue_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().to_path_buf();
+        let first = PathBuf::from("first.db");
+        let second = PathBuf::from("second.db");
+        enqueue(&state, [(1, first.clone())]).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_state = state.clone();
+        let writer_second = second.clone();
+        let writer = std::thread::spawn(move || {
+            with_queue(&writer_state, |q| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                q.push((2, writer_second));
+            })
+            .unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+        let reader_state = state.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let entries = read_queue(&reader_state);
+            done_tx.send(entries).unwrap();
+        });
+
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "read_queue must block while with_queue holds embed-queue.lock"
+        );
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+        let observed = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        reader.join().unwrap();
+        assert_eq!(observed, vec![(1, first), (2, second)]);
+    }
+
+    #[test]
+    fn embed_one_reports_job_start_error_and_embed_keeps_transient_failures_queued() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+
+        // Force Job::start to fail by blocking `<state>/jobs` with a regular file.
+        let blocked_state = tempfile::tempdir().unwrap();
+        std::fs::write(blocked_state.path().join("jobs"), b"not-a-dir").unwrap();
+        let some_db = blocked_state.path().join("docs").join("a").join("1.0.db");
+        let mut eff = None;
+        let start_err = embed_one(blocked_state.path(), &some_db, &[], &mut eff);
+        assert_eq!(start_err["ok"], false);
+        assert!(start_err["missing"].is_null(), "{start_err}");
+        assert!(
+            start_err["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "Job::start failure must include error details: {start_err}"
+        );
+
+        // Distinguish missing DB (dropped from queue) from transient failure on existing DB (retained).
+        let missing_db = root(state).join("gone").join("1.0.db");
+        let corrupt_db = root(state).join("broken").join("1.0.db");
+        std::fs::create_dir_all(corrupt_db.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt_db, b"not a sqlite database").unwrap();
+        enqueue(state, [(1, missing_db.clone()), (0, corrupt_db.clone())]).unwrap();
+
+        let report = embed(state, &[], &[]).unwrap();
+        let rows = report["embedded"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{report}");
+
+        let missing_row = rows
+            .iter()
+            .find(|r| r["db"] == missing_db.to_string_lossy().as_ref())
+            .unwrap();
+        assert_eq!(missing_row["ok"], false);
+        assert_eq!(missing_row["missing"], true);
+        assert!(
+            missing_row["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("no longer exists")),
+            "{missing_row}"
+        );
+
+        let corrupt_row = rows
+            .iter()
+            .find(|r| r["db"] == corrupt_db.to_string_lossy().as_ref())
+            .unwrap();
+        assert_eq!(corrupt_row["ok"], false);
+        assert!(corrupt_row["missing"].is_null(), "{corrupt_row}");
+        assert!(
+            corrupt_row["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{corrupt_row}"
+        );
+
+        assert_eq!(
+            read_queue(state),
+            vec![(0, corrupt_db)],
+            "missing DB should be dropped while transient failure remains queued"
+        );
     }
 }
