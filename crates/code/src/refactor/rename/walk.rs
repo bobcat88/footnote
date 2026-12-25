@@ -365,7 +365,11 @@ pub(super) fn should_rename_ident(
         return p
             .child_by_field_name("object")
             .or_else(|| p.child_by_field_name("operand"))
-            .is_some_and(|o| imp_binding.module_aliases.contains(node_text(o, bytes)));
+            .is_some_and(|o| {
+                let txt = node_text(o, bytes);
+                let root = txt.split('.').next().unwrap_or(txt);
+                imp_binding.module_aliases.contains(txt) && !is_name_shadowed(shadow_stack, root)
+            });
     }
 
     // Never match field/property nodes for top-level non-member symbols.

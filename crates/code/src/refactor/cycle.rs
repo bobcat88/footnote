@@ -1,15 +1,13 @@
 //! Import-cycle detection after proposed move/dissolve rewrites.
 
-use super::imports::{
-    js_import_sources, python_module_name, resolve_python_from_in_files, strip_quotes,
-};
+use super::imports::{PyModuleResolution, js_import_sources, strip_quotes};
 use super::rust_mod::{
     RustUseLeaf, resolve_rust_segs, rust_crate_for_file, rust_module_path, visit_rust_use_leaves,
 };
 use super::transfer::TransferSpec;
 use super::{
-    BTreeMap, BTreeSet, CodeLang, HashMap, HashSet, Node, ParseDepthExceeded, ParseFailure,
-    PlanFileCache, RefactorConflict, node_text, resolve_relative_js_import,
+    BTreeMap, BTreeSet, CodeLang, HashMap, HashSet, JsAliasResolution, Node, ParseDepthExceeded,
+    ParseFailure, PlanFileCache, RefactorConflict, node_text, resolve_js_import,
 };
 use std::path::Path;
 
@@ -42,6 +40,8 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
     let from_norm = spec.from_norm;
     let to_norm = spec.to_norm;
     let is_dissolve = spec.is_dissolve;
+    let tsconfigs = spec.tsconfigs;
+    let py_ctx = spec.py_ctx;
     let mod_to_file: HashMap<(String, Vec<String>), String> = files
         .iter()
         .filter_map(|f| {
@@ -49,16 +49,6 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
         })
         .collect();
     let js_set: HashSet<&str> = files.iter().map(String::as_str).collect();
-    let py_set: HashSet<&str> = files
-        .iter()
-        .filter(|f| f.ends_with(".py"))
-        .map(String::as_str)
-        .collect();
-    let py_to_file: HashMap<String, String> = files
-        .iter()
-        .filter(|f| f.ends_with(".py"))
-        .map(|f| (python_module_name(f), f.clone()))
-        .collect();
 
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let remap = |p: String| -> String {
@@ -92,8 +82,10 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
 
         if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js) {
             for src_node in js_import_sources(tree.root_node()) {
-                let spec = strip_quotes(node_text(src_node, live.bytes()));
-                if let Some(tf) = resolve_relative_js_import(f, spec, |c| js_set.contains(c)) {
+                let spec_txt = strip_quotes(node_text(src_node, live.bytes()));
+                if let JsAliasResolution::Resolved(tf) =
+                    resolve_js_import(tsconfigs, f, spec_txt, None, |c| js_set.contains(c))
+                {
                     let dst = remap(tf.file);
                     if !(is_dissolve && dst == src) && dst != src {
                         edges.entry(src.clone()).or_default().insert(dst);
@@ -147,9 +139,10 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
                                 None
                             };
                             if let Some(m) = mod_txt
-                                && let Some(tf) = py_to_file.get(m)
+                                && let PyModuleResolution::Resolved { file: tf, .. } =
+                                    py_ctx.resolve_module(dir, m, None)
                             {
-                                let dst = remap(tf.clone());
+                                let dst = remap(tf);
                                 if !(is_dissolve && dst == src) && dst != src {
                                     edges.entry(src.clone()).or_default().insert(dst);
                                 }
@@ -159,9 +152,9 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
                         && let Some(mnode) = node.child_by_field_name("module_name")
                     {
                         let mtxt = node_text(mnode, live.bytes());
-                        let tf = resolve_python_from_in_files(dir, mtxt, |c| py_set.contains(c))
-                            .or_else(|| py_to_file.get(mtxt).cloned());
-                        if let Some(tf) = tf {
+                        if let PyModuleResolution::Resolved { file: tf, .. } =
+                            py_ctx.resolve_module(dir, mtxt, None)
+                        {
                             let dst = remap(tf);
                             if !(is_dissolve && dst == src) && dst != src {
                                 edges.entry(src.clone()).or_default().insert(dst);
@@ -187,12 +180,9 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
                                 } else {
                                     format!("{mtxt}.{name}")
                                 };
-                                let sub_tf = resolve_python_from_in_files(dir, &sub_spec, |c| {
-                                    py_set.contains(c)
-                                })
-                                .filter(|cand| py_set.contains(cand.as_str()))
-                                .or_else(|| py_to_file.get(&sub_spec).cloned());
-                                if let Some(tf) = sub_tf {
+                                if let PyModuleResolution::Resolved { file: tf, .. } =
+                                    py_ctx.resolve_module(dir, &sub_spec, None)
+                                {
                                     let dst = remap(tf);
                                     if !(is_dissolve && dst == src) && dst != src {
                                         edges.entry(src.clone()).or_default().insert(dst);

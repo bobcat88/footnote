@@ -621,14 +621,14 @@ use walk::{listed, walk_candidates};
 use walk::{safe_read_repo_bytes, safe_read_repo_file};
 
 #[cfg(test)]
-use js_imports::{JS_EXTENSIONS, rust_use, strip_jsonc};
-use js_imports::{
-    NODE_BUILTINS, PY_STDLIB, PyAll, RUST_STD, TsConfigMap, bindings, first, load_tsconfigs,
-    package_of, py_module_name, python_all, python_imports, qualifier, reexport_of, relative,
-    resolve_js_alias,
-};
+use js_imports::{JS_EXTENSIONS, resolve_relative_js_import, rust_use, strip_jsonc};
 pub(crate) use js_imports::{
-    dir_of, normalize_repo_path, resolve_relative_js_import, strip_js_ext,
+    JsAliasResolution, JsImportKind, TsConfigMap, dir_of, load_tsconfigs_with_guard,
+    normalize_repo_path, resolve_js_import, rewrite_js_alias_specifier, strip_js_ext,
+};
+use js_imports::{
+    NODE_BUILTINS, PY_STDLIB, PyAll, RUST_STD, bindings, first, load_tsconfigs, package_of,
+    py_module_name, python_all, python_imports, qualifier, reexport_of, relative, resolve_js_alias,
 };
 
 #[cfg(test)]

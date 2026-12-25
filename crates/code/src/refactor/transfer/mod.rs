@@ -22,8 +22,9 @@ use super::rust_mod::{
 };
 use super::{
     BTreeMap, CodeLang, Context, FileAction, FilePlan, GraphData, HashMap, LiveFile, PlanFileCache,
-    REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result, TextEdit, Tree,
-    blocked_plan, collect_file_declarations, validate_non_overlapping_edits,
+    PyWorkspaceCtx, REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result,
+    TextEdit, Tree, TsConfigMap, blocked_plan, collect_file_declarations,
+    load_tsconfigs_with_guard, validate_non_overlapping_edits,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -32,7 +33,17 @@ pub(super) struct TransferContext {
     pub(super) crates: Vec<RustCrate>,
     pub(super) old_mod: Option<RustModPath>,
     pub(super) new_mod: Option<RustModPath>,
+    pub(super) tsconfigs: TsConfigMap,
+    pub(super) py_ctx: PyWorkspaceCtx,
     pub(super) plan_cache: PlanFileCache,
+}
+
+fn unsupported_transfer_lang_name(lang: CodeLang) -> Option<&'static str> {
+    match lang {
+        CodeLang::Go => Some("Go"),
+        CodeLang::Java => Some("Java"),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -109,6 +120,8 @@ pub(super) struct TransferSpec<'a> {
     pub(super) old_mod: Option<&'a RustModPath>,
     pub(super) new_mod: Option<&'a RustModPath>,
     pub(super) crates: &'a [RustCrate],
+    pub(super) tsconfigs: &'a TsConfigMap,
+    pub(super) py_ctx: &'a PyWorkspaceCtx,
     pub(super) is_dissolve: bool,
 }
 
@@ -137,6 +150,9 @@ pub(super) struct DissolveBodyCtx<'a> {
     pub(super) old_mod: Option<&'a RustModPath>,
     pub(super) new_mod: Option<&'a RustModPath>,
     pub(super) crates: &'a [RustCrate],
+    pub(super) tsconfigs: &'a TsConfigMap,
+    pub(super) py_ctx: &'a PyWorkspaceCtx,
+    pub(super) files: &'a [String],
 }
 
 pub(super) struct RustModRewriteCtx<'a> {
@@ -178,6 +194,8 @@ pub(super) fn validate_transfer_module_graph(
     let crates = discover_rust_crates_with_guard(guard, &graph.files);
     let old_mod = rust_module_path(&crates, from_norm);
     let new_mod = rust_module_path(&crates, to_norm);
+    let tsconfigs = load_tsconfigs_with_guard(guard, &graph.files);
+    let py_ctx = PyWorkspaceCtx::with_extra(&graph.files, from_norm);
 
     if let (Some(om), Some(nm)) = (&old_mod, &new_mod) {
         check_rust_cross_boundary_visibility(
@@ -204,6 +222,8 @@ pub(super) fn validate_transfer_module_graph(
             old_mod: old_mod.as_ref(),
             new_mod: new_mod.as_ref(),
             crates: &crates,
+            tsconfigs: &tsconfigs,
+            py_ctx: &py_ctx,
             is_dissolve,
         },
         conflicts,
@@ -213,6 +233,8 @@ pub(super) fn validate_transfer_module_graph(
         crates,
         old_mod,
         new_mod,
+        tsconfigs,
+        py_ctx,
         plan_cache,
     })
 }
@@ -311,6 +333,26 @@ pub(super) fn plan_move(
     // Stage 2: Check language compatibility, Rust module visibility, and projected import cycles.
     let from_lang = CodeLang::from_path(&from_norm);
     let to_lang = CodeLang::from_path(&to_norm);
+    if let Some(lang_name) = from_lang
+        .and_then(unsupported_transfer_lang_name)
+        .or_else(|| to_lang.and_then(unsupported_transfer_lang_name))
+    {
+        conflicts.push(RefactorConflict::at(
+            "unsupported_language",
+            &from_norm,
+            None,
+            format!(
+                "move is not supported for {lang_name} files (`{from_norm}`): package declarations, class names, and imports cannot be safely rewritten"
+            ),
+        ));
+        return Ok(blocked_plan(
+            RefactorKind::Move,
+            root_str.to_string(),
+            target,
+            to,
+            conflicts,
+        ));
+    }
     if let (Some(fl), Some(tl)) = (from_lang, to_lang)
         && !fl.same_family(tl)
     {
@@ -447,6 +489,8 @@ fn finalize_transfer_plan(
             old_mod: ctx.old_mod.as_ref(),
             new_mod: ctx.new_mod.as_ref(),
             crates: &ctx.crates,
+            tsconfigs: &ctx.tsconfigs,
+            py_ctx: &ctx.py_ctx,
             is_dissolve: meta.kind == RefactorKind::Dissolve,
         },
         &mut TransferOutputs {
@@ -536,6 +580,23 @@ pub(super) fn plan_dissolve(
             ));
         }
     };
+    if let Some(lang_name) = unsupported_transfer_lang_name(lang) {
+        conflicts.push(RefactorConflict::at(
+            "unsupported_language",
+            &from_norm,
+            None,
+            format!(
+                "dissolve is not supported for {lang_name} files (`{from_norm}`): package declarations, class names, and imports cannot be safely rewritten"
+            ),
+        ));
+        return Ok(blocked_plan(
+            RefactorKind::Dissolve,
+            root_str.to_string(),
+            target,
+            to,
+            conflicts,
+        ));
+    }
     let from_live = Rc::new(from_live);
     let to_live = Rc::new(to_live);
     let from_file = plan_cache.adopt(&from_norm, lang, Rc::clone(&from_live));
@@ -629,6 +690,9 @@ pub(super) fn plan_dissolve(
             old_mod: ctx.old_mod.as_ref(),
             new_mod: ctx.new_mod.as_ref(),
             crates: &ctx.crates,
+            tsconfigs: &ctx.tsconfigs,
+            py_ctx: &ctx.py_ctx,
+            files: &graph.files,
         },
         &to_live,
         edits_by_file.entry(to_norm.clone()).or_default(),

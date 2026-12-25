@@ -13,7 +13,10 @@ use crate::read::{
     normalize_rel_path, parse_symbol_query, safe_read_source,
 };
 use crate::scip;
-use crate::ts::{dir_of, normalize_repo_path, resolve_relative_js_import, strip_js_ext};
+use crate::ts::{
+    JsAliasResolution, JsImportKind, TsConfigMap, dir_of, load_tsconfigs_with_guard,
+    normalize_repo_path, resolve_js_import, rewrite_js_alias_specifier, strip_js_ext,
+};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -309,7 +312,7 @@ use graph::{
     blocked_plan, check_root, load_graph, parse_tree, read_live_file, sort_dedup_conflicts,
     validate_identifier, validate_repo_path,
 };
-use imports::{js_import_sources, python_module_name, resolve_python_from_in_files, strip_quotes};
+use imports::{PyModuleResolution, PyWorkspaceCtx, js_import_sources, strip_quotes};
 use rename::{
     ImportBinding, ImportMatchCtx, collect_file_declarations, collect_rust_use_def_refs,
     plan_rename,

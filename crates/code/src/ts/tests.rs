@@ -5028,3 +5028,87 @@ fn java_import_static_and_util_dir_758() {
     // `src/main/java/com/acme/java/util` must NOT make `java.util.Set` claim the local class.
     assert!(!rules.iter().any(|r| r.contains("\tadd\t")), "{rules:?}");
 }
+
+#[test]
+fn resolve_and_rewrite_js_alias_supports_extends_baseurl_and_fails_closed() {
+    let t = tempfile::tempdir().unwrap();
+    let w = |p: &str, s: &str| {
+        let f = t.path().join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, s).unwrap();
+    };
+    w(
+        "tsconfig.base.json",
+        "{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@/*\": [\"src/*\"],\n      \"@exact\": [\"src/lib/old.ts\"]\n    }\n  }\n}\n",
+    );
+    w(
+        "tsconfig.json",
+        "{ \"extends\": \"./tsconfig.base.json\" }\n",
+    );
+    w("src/lib/old.ts", "export const x = 1;\n");
+    w("src/app.ts", "import { x } from '@/lib/old';\n");
+
+    let all = candidates(t.path());
+    let guard = crate::read::GuardCtx::new(t.path());
+    let configs = load_tsconfigs_with_guard(&guard, &all);
+    let files = ["src/lib/old.ts", "src/app.ts"];
+    let is_file = |c: &str| files.contains(&c);
+
+    // Wildcard alias inherited via `extends` resolves and rewrites cleanly with round-trip verification.
+    let res = resolve_js_import(
+        &configs,
+        "src/app.ts",
+        "@/lib/old",
+        Some("src/lib/old.ts"),
+        is_file,
+    );
+    let JsAliasResolution::Resolved(hit) = res else {
+        panic!("expected Resolved, got {res:?}");
+    };
+    assert_eq!(hit.file, "src/lib/old.ts");
+    let rewritten = rewrite_js_alias_specifier(
+        &configs,
+        "src/app.ts",
+        "@/lib/old",
+        &hit,
+        "src/lib/old.ts",
+        "src/utils/new.ts",
+        |c| c == "src/utils/new.ts" || c == "src/app.ts",
+    )
+    .unwrap();
+    assert_eq!(rewritten, "@/utils/new");
+
+    // Moving outside `src/*` fails closed.
+    let err_out = rewrite_js_alias_specifier(
+        &configs,
+        "src/app.ts",
+        "@/lib/old",
+        &hit,
+        "src/lib/old.ts",
+        "outside/new.ts",
+        |c| c == "outside/new.ts" || c == "src/app.ts",
+    );
+    assert!(err_out.is_err(), "expected error outside alias prefix");
+
+    // Exact alias resolves (for rename), but fails closed on rewrite (move).
+    let exact_res = resolve_js_import(
+        &configs,
+        "src/app.ts",
+        "@exact",
+        Some("src/lib/old.ts"),
+        is_file,
+    );
+    let JsAliasResolution::Resolved(exact_hit) = exact_res else {
+        panic!("expected exact Resolved, got {exact_res:?}");
+    };
+    let err_exact = rewrite_js_alias_specifier(
+        &configs,
+        "src/app.ts",
+        "@exact",
+        &exact_hit,
+        "src/lib/old.ts",
+        "src/lib/new.ts",
+        |c| c == "src/lib/new.ts" || c == "src/app.ts",
+    );
+    assert!(err_exact.is_err(), "exact alias rewrite must fail closed");
+}

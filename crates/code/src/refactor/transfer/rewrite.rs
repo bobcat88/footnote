@@ -1,9 +1,9 @@
 //! Moved and dissolved source-file body rewriting for Rust, JS/TS, and Python.
 
 use super::super::imports::{
-    apply_raw_replacements, apply_text_edits, js_dynamic_import_sources,
+    PyModuleResolution, apply_raw_replacements, apply_text_edits, js_dynamic_import_sources,
     js_dynamic_opaque_arguments, js_import_sources, make_python_relative_import,
-    make_relative_specifier, python_module_name, resolve_python_from, strip_quotes,
+    make_relative_specifier, resolve_python_from, strip_quotes,
 };
 use super::super::rust_mod::{
     RustCrate, RustModPath, RustUseLeaf, RustUseScopeAction, flatten_rust_path_nodes,
@@ -11,8 +11,9 @@ use super::super::rust_mod::{
     rust_crate_for_file,
 };
 use super::super::{
-    CodeLang, Node, ParseDepthExceeded, RefactorConflict, Result, TextEdit, Tree, dir_of,
-    node_text, normalize_repo_path, parse_tree, resolve_relative_js_import, walk_ast,
+    CodeLang, HashSet, JsAliasResolution, Node, ParseDepthExceeded, RefactorConflict, Result,
+    TextEdit, Tree, dir_of, node_text, normalize_repo_path, parse_tree, resolve_js_import,
+    walk_ast,
 };
 use super::DissolveBodyCtx;
 use super::rust_mods::expand_to_full_line;
@@ -214,15 +215,19 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
     let new_mod = ctx.new_mod;
     let crates = ctx.crates;
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let to_mod_dot = python_module_name(to_norm);
     let from_dir = from_norm.rsplit_once('/').map_or("", |(d, _)| d);
     let to_dir = to_norm.rsplit_once('/').map_or("", |(d, _)| d);
     let crate_ref = rust_crate_for_file(crates, from_norm);
+    let js_files: HashSet<&str> = ctx.files.iter().map(String::as_str).collect();
 
     if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js) {
         for src in js_import_sources(from_tree.root_node()) {
             let spec = strip_quotes(node_text(src, from_live.bytes()));
-            if resolve_relative_js_import(from_norm, spec, |c| c == to_norm).is_some()
+            if let JsAliasResolution::Resolved(hit) =
+                resolve_js_import(ctx.tsconfigs, from_norm, spec, Some(to_norm), |c| {
+                    c == to_norm || js_files.contains(c)
+                })
+                && hit.file == to_norm
                 && let Some(stmt) = src.parent()
             {
                 let sp = expand_to_full_line(from_live.bytes(), stmt.start_byte(), stmt.end_byte());
@@ -265,10 +270,14 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
             CodeLang::Python => {
                 if ch.kind() == "import_from_statement"
                     && let Some(mnode) = ch.child_by_field_name("module_name")
-                    && (resolve_python_from(from_dir, node_text(mnode, from_live.bytes()))
-                        .as_deref()
-                        == Some(to_norm)
-                        || node_text(mnode, from_live.bytes()) == to_mod_dot)
+                    && matches!(
+                        ctx.py_ctx.resolve_module(
+                            from_dir,
+                            node_text(mnode, from_live.bytes()),
+                            Some(to_norm),
+                        ),
+                        PyModuleResolution::Resolved { ref file, .. } if file == to_norm
+                    )
                 {
                     let sp = expand_to_full_line(from_live.bytes(), ch.start_byte(), ch.end_byte());
                     replacements.push((sp.0, sp.1, String::new()));
