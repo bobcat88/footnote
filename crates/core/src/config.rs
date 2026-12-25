@@ -1473,24 +1473,33 @@ mod tests {
         assert!(super::policy_at(Some(policy_path)).unwrap().is_empty());
     }
 
+    /// `product_settings_arc` against a policy file only this test reads. With the shared system path, parallel tests
+    /// that miss a cold policy cache each store their own `Arc`, which breaks `ptr_eq` between two calls (#989).
+    fn private_policy_settings(
+        state: &std::path::Path,
+        product: &str,
+    ) -> anyhow::Result<std::sync::Arc<serde_json::Value>> {
+        super::product_settings_arc_at(Some(state.join("policy.json")), state, product)
+    }
+
     #[test]
     fn product_settings_arc_is_shared_until_a_source_file_changes() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
         std::fs::write(state.join("memory.json"), r#"{"every_turns": 3}"#).unwrap();
 
-        let a = super::product_settings_arc(state, "memory").unwrap();
-        let b = super::product_settings_arc(state, "memory").unwrap();
+        let a = private_policy_settings(state, "memory").unwrap();
+        let b = private_policy_settings(state, "memory").unwrap();
         // Same allocation: a warm call neither re-read the file nor cloned the merged map.
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert_eq!(a["every_turns"], 3);
         // Another product has its own entry.
-        let other = super::product_settings_arc(state, "library").unwrap();
+        let other = private_policy_settings(state, "library").unwrap();
         assert!(!std::sync::Arc::ptr_eq(&a, &other));
 
         // A different length forces a new stamp even on a coarse mtime clock.
         std::fs::write(state.join("memory.json"), r#"{"every_turns": 11}"#).unwrap();
-        let c = super::product_settings_arc(state, "memory").unwrap();
+        let c = private_policy_settings(state, "memory").unwrap();
         assert!(!std::sync::Arc::ptr_eq(&a, &c));
         assert_eq!(c["every_turns"], 11);
         assert_eq!(a["every_turns"], 3, "old readers keep their snapshot");
@@ -1501,8 +1510,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
         assert!(!super::settings_file(state, "memory").exists());
-        let a = super::product_settings_arc(state, "memory").unwrap();
-        let b = super::product_settings_arc(state, "memory").unwrap();
+        let a = private_policy_settings(state, "memory").unwrap();
+        let b = private_policy_settings(state, "memory").unwrap();
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         let u1 = super::read_user_arc(state, "memory").unwrap();
         let u2 = super::read_user_arc(state, "memory").unwrap();
@@ -1562,10 +1571,10 @@ mod tests {
         let state = temp.path();
         let path = super::settings_file(state, "memory");
         std::fs::write(&path, r#"{"metrics": true}"#).unwrap();
-        let warm = super::product_settings_arc(state, "memory").unwrap();
+        let warm = private_policy_settings(state, "memory").unwrap();
         assert!(std::sync::Arc::ptr_eq(
             &warm,
-            &super::product_settings_arc(state, "memory").unwrap()
+            &private_policy_settings(state, "memory").unwrap()
         ));
 
         let real = state.join("real.json");
@@ -1575,7 +1584,7 @@ mod tests {
         #[cfg(windows)]
         let linked = std::os::windows::fs::symlink_file(&real, &path).is_ok();
         if linked {
-            assert!(super::product_settings_arc(state, "memory").is_err());
+            assert!(private_policy_settings(state, "memory").is_err());
         }
     }
 
