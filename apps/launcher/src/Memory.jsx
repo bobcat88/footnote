@@ -1,3 +1,4 @@
+import "./memory.css";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, ChevronRight as Chev, FolderTree, Heart, Layers, Lightbulb, MessagesSquare, Search, Wrench } from "lucide-react";
 import { footnote, num } from "./data.js";

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fixtures, mockFolders } from "./fixtures.js";
@@ -276,5 +276,175 @@ describe("Plugins screen (#388)", () => {
     await card("Vulkan GPU acceleration");
     await waitFor(() => expect(pollSpy).toHaveBeenCalled());
     expect(pollSpy.mock.calls[0][2]).toEqual(expect.objectContaining({ nativeVisible: true }));
+  });
+
+  it("isolates a restarted download when a cancelled first download unwinds late (#1044)", async () => {
+    const user = userEvent.setup();
+    const deferred = () => {
+      let resolve;
+      let reject;
+      const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+      return { promise, resolve, reject };
+    };
+    const first = deferred();
+    const second = deferred();
+    let attempt = 0;
+    engine("empty", {
+      "plugins install gpu-vulkan --yes": () => {
+        attempt += 1;
+        return attempt === 1 ? first.promise : second.promise;
+      },
+    });
+    renderPlugins();
+    const li = await card("Vulkan GPU acceleration");
+
+    // Start first download
+    await user.click(within(li).getByRole("button", { name: /Install Vulkan GPU acceleration, 44 MB/ }));
+    await user.click(await within(li).findByRole("button", { name: /Download and install/ }));
+    expect(within(li).getByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeTruthy();
+
+    // Cancel first download before its promise rejects, then start a second download
+    await user.click(within(li).getByRole("button", { name: "Cancel" }));
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    expect(within(li).queryByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeNull();
+
+    await user.click(within(li).getByRole("button", { name: /Install Vulkan GPU acceleration, 44 MB/ }));
+    await user.click(await within(li).findByRole("button", { name: /Download and install/ }));
+    expect(within(li).getByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeTruthy();
+    expect(calls().filter((c) => c === "plugins list")).toHaveLength(1);
+
+    // Late rejection from the cancelled first download must not clobber UI state or trigger reload()
+    await act(async () => {
+      first.reject("download cancelled");
+      await Promise.resolve();
+    });
+
+    expect(within(li).getByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeTruthy();
+    expect(within(li).queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("Downloading Vulkan GPU acceleration.");
+    expect(calls().filter((c) => c === "plugins list")).toHaveLength(1);
+
+    // Completing the second download finishes cleanly and reloads once
+    await act(async () => {
+      second.resolve({ installed: true });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(within(li).queryByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeNull());
+    expect(screen.getByRole("status").textContent).toMatch(/was installed: signature and SHA-256 verified/);
+    expect(calls().filter((c) => c === "plugins list")).toHaveLength(2);
+  });
+
+  it("isolates a restarted upgrade when a cancelled upgrade unwinds late (#1044)", async () => {
+    const user = userEvent.setup();
+    const deferred = () => {
+      let resolve;
+      let reject;
+      const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+      return { promise, resolve, reject };
+    };
+    const first = deferred();
+    const second = deferred();
+    let attempt = 0;
+    engine("plugin_abi_mismatch", {
+      "plugins upgrade --yes": () => {
+        attempt += 1;
+        return attempt === 1 ? first.promise : second.promise;
+      },
+    });
+    renderPlugins();
+    const li = await card("Vulkan GPU acceleration");
+
+    await user.click(screen.getByRole("button", { name: "Upgrade installed" }));
+    await user.click(await screen.findByRole("button", { name: /Download and upgrade/ }));
+    expect(within(li).getByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeTruthy();
+
+    await user.click(within(li).getByRole("button", { name: "Cancel" }));
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "Upgrade installed" }));
+    await user.click(await screen.findByRole("button", { name: /Download and upgrade/ }));
+    expect(within(li).getByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeTruthy();
+    expect(calls().filter((c) => c === "plugins list")).toHaveLength(1);
+
+    await act(async () => {
+      first.reject("upgrade cancelled");
+      await Promise.resolve();
+    });
+
+    expect(within(li).getByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(calls().filter((c) => c === "plugins list")).toHaveLength(1);
+
+    await act(async () => {
+      second.resolve(structuredClone(fixtures.plugin_abi_mismatch["plugins upgrade --yes"]));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(within(li).queryByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeNull());
+    expect(await screen.findByText(/Upgraded gpu-vulkan to 0\.18\.0/)).toBeTruthy();
+    expect(calls().filter((c) => c === "plugins list")).toHaveLength(2);
+  });
+
+  it("clears cancelled state when restarting an upgrade while an in-flight job is still present (#1044)", async () => {
+    const user = userEvent.setup();
+    const deferred = () => {
+      let resolve;
+      let reject;
+      const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+      return { promise, resolve, reject };
+    };
+    const first = deferred();
+    const second = deferred();
+    let attempt = 0;
+    let jobActive = false;
+    const runningJob = {
+      jobs: [{ kind: "gpu.download", label: "ggml-vulkan.dll", state: "running", unit: "bytes", done: 18_500_000, total: 44_000_000 }],
+      total: 1,
+      hidden: 0,
+    };
+    engine("plugin_abi_mismatch", {
+      jobs: () => Promise.resolve(jobActive ? structuredClone(runningJob) : { jobs: [], total: 0, hidden: 0 }),
+      "plugins upgrade --yes": () => {
+        attempt += 1;
+        jobActive = true;
+        return attempt === 1 ? first.promise : second.promise;
+      },
+    });
+    renderPlugins();
+    const li = await card("Vulkan GPU acceleration");
+
+    await user.click(screen.getByRole("button", { name: "Upgrade installed" }));
+    await user.click(await screen.findByRole("button", { name: /Download and upgrade/ }));
+    expect(await within(li).findByText("19 MB / 44 MB")).toBeTruthy();
+
+    // Cancel while the engine's jobs list still reports the in-flight download
+    await user.click(within(li).getByRole("button", { name: "Cancel" }));
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    expect(within(li).queryByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeNull();
+
+    // Restart upgrade while the in-flight job entry is still present: progress UI must reappear
+    await user.click(screen.getByRole("button", { name: "Upgrade installed" }));
+    await user.click(await screen.findByRole("button", { name: /Download and upgrade/ }));
+    expect(await within(li).findByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeTruthy();
+    expect(within(li).getByText("19 MB / 44 MB")).toBeTruthy();
+
+    await act(async () => {
+      first.reject("upgrade cancelled");
+      await Promise.resolve();
+    });
+    expect(within(li).getByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(calls().filter((c) => c === "plugins list")).toHaveLength(1);
+
+    await act(async () => {
+      jobActive = false;
+      second.resolve(structuredClone(fixtures.plugin_abi_mismatch["plugins upgrade --yes"]));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(within(li).queryByRole("progressbar", { name: "Downloading Vulkan GPU acceleration" })).toBeNull());
+    expect(await screen.findByText(/Upgraded gpu-vulkan to 0\.18\.0/)).toBeTruthy();
+    expect(calls().filter((c) => c === "plugins list")).toHaveLength(2);
   });
 });

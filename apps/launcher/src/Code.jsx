@@ -1,3 +1,4 @@
+import "./code.css";
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { compactNum, DEFAULT_DIFF_IMPACT_DEPTH, footnote, num, readDeadCode, readDiffImpact } from "./data.js";
 import { Failed, Select, Tabs, Tip, toast, useRead } from "./ui.jsx";

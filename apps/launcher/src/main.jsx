@@ -1,8 +1,6 @@
 import "./fonts.css";
 import "./tokens.css";
-import "./styles.css";
-import "./glass.css";
-import "./glass-screens.css";
+import "./base.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";

@@ -1,3 +1,5 @@
+import "./picker.css";
+import "./inbox.css";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, GitFork, X } from "lucide-react";
 import { footnote } from "./data.js";

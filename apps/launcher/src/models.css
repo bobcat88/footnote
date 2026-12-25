@@ -1,0 +1,39 @@
+/* Models screen (#556): embedding model cards, download bar, and licence popover. */
+
+.model-actions { display: inline-flex; align-items: center; gap: 10px; }
+.model-grid { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.model-card { display: flex; flex-direction: column; gap: 8px; padding: 16px;
+  transition: border-color 200ms var(--ease-out), box-shadow 220ms var(--ease-out); }
+.model-card:hover { box-shadow: var(--obj-shadow-hover); }
+.model-card.on { border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
+.mc-tag { font-weight: 500; }
+.models-legend { display: grid; gap: 4px; }
+.mc-size { margin-left: auto; }
+
+/* A model download: bar, bytes, cancel */
+.dl { display: inline-flex; align-items: center; gap: 8px; }
+.dl progress { width: 140px; height: 6px; accent-color: var(--ok); }
+
+/* Licence chip & popover */
+.lic { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: var(--r-7); font-size: var(--t-xs);
+  color: var(--mute); border: 1px solid var(--line2); max-width: 100%; anchor-name: var(--anchor);
+  transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease); }
+.lic span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lic:hover { color: var(--text); border-color: var(--acc); }
+.lic.nc { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--line2)); }
+.lic-pop { position-anchor: var(--anchor); position-area: bottom span-right; position-try-fallbacks: flip-block; inset: auto; margin: 6px 0;
+  width: 330px; padding: 14px 16px; border-radius: var(--r-menu); color: var(--text); font-size: var(--t-s); line-height: 1.5;
+  background: color-mix(in srgb, var(--panel) 96%, transparent);
+  backdrop-filter: blur(18px) saturate(1.4);
+  opacity: 1; scale: 1; transform-origin: top left;
+  transition: opacity 200ms var(--ease-out), scale 200ms var(--ease-out), display 200ms allow-discrete, overlay 200ms allow-discrete; }
+.lic-pop:popover-open { display: grid; gap: 8px; }
+.lic-pop:not(:popover-open) { opacity: 0; scale: 0.95; }
+@starting-style { .lic-pop:popover-open { opacity: 0; scale: 0.95; } }
+.lic-pop h3 { font: 600 var(--t-ui) var(--f-title); }
+.lic-pop p { color: var(--mute); }
+.lic-pop .btn { justify-self: start; display: inline-flex; align-items: center; gap: 6px; }
+
+@media (prefers-reduced-transparency: reduce) {
+  .lic-pop { backdrop-filter: none !important; background: var(--panel) !important; }
+}

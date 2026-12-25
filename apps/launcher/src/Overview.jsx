@@ -1,3 +1,4 @@
+import "./overview.css";
 import { useEffect, useState } from "react";
 import { Brain, Check, CircleAlert, Copy, FolderGit2, GitCommitHorizontal, GitFork, Plug, RefreshCw, Webhook, Wrench } from "lucide-react";
 import ActivityWeek from "./ActivityWeek.jsx";

@@ -1,3 +1,4 @@
+import "./usage.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Info, Lock, RefreshCw } from "lucide-react";
 import { AGENTS, footnote, mb, num, openSupport, shortDate } from "./data.js";

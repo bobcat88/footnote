@@ -1,3 +1,4 @@
+import "./projects.css";
 import { useEffect, useState } from "react";
 import { Brain, Check, CheckCheck, CircleAlert, EyeOff, GitCommitHorizontal, GitFork, Loader2, ScanSearch, Send } from "lucide-react";
 import { footnote, num, openProjectFolder, seen, shortDate } from "./data.js";

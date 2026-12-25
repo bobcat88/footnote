@@ -1,3 +1,4 @@
+import "./picker.css";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Box, ChevronRight, Database, Folder, FolderGit2, HardDrive, House, Package, X } from "lucide-react";
 import { browseFolders, mb } from "./data.js";

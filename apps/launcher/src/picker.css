@@ -1,0 +1,37 @@
+/* FolderBrowser & IndexOffer modal dialog. */
+
+.picker { margin: auto; width: min(620px, 92vw); padding: 0; color: var(--text); border: 1px solid var(--line2); border-radius: var(--r-20);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  opacity: 1; translate: 0 0; transition: opacity 220ms var(--ease-out), translate 220ms var(--ease-out), display 220ms allow-discrete, overlay 220ms allow-discrete; }
+.picker:not([open]) { opacity: 0; translate: 0 12px; }
+@starting-style { .picker[open] { opacity: 0; translate: 0 12px; } }
+.picker::backdrop { background: var(--scrim-45); backdrop-filter: blur(3px); transition: background-color 220ms, display 220ms allow-discrete, overlay 220ms allow-discrete; }
+@starting-style { .picker[open]::backdrop { background: var(--scrim-0); } }
+.picker-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 14px 6px 18px; }
+.picker-head h2 { font: 600 var(--t-brand) var(--f-title); }
+.picker-note { padding: 0 18px; }
+.picker-drives { display: flex; gap: 6px; padding: 4px 18px 8px; flex-wrap: wrap; }
+.drive-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: var(--r-9); font-size: var(--t-s);
+  color: var(--mute); border: 1px solid var(--line2); transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease); }
+.drive-btn:hover, .drive-btn.on { color: var(--text); border-color: var(--acc); }
+.picker-path { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 0 18px 8px; font: var(--t-s) var(--f-mono); color: var(--dim); }
+.picker-path span { display: inline-flex; align-items: center; gap: 2px; }
+.picker-path button { padding: 2px 6px; border-radius: var(--r-6); color: var(--mute); }
+.picker-path button:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+.picker-path button[aria-current] { color: var(--text); }
+.picker-list { height: 320px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.picker-list ul { list-style: none; padding: 6px; display: grid; gap: 2px; }
+.picker-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%;
+  padding: 7px 10px; border-radius: var(--r-10); color: var(--mute); font-size: var(--t-m); transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease); }
+.picker-row:hover, .picker-row:focus-visible { background: color-mix(in srgb, var(--acc) 12%, transparent); color: var(--text); outline: none; }
+.picker-row.on { background: color-mix(in srgb, var(--acc) 18%, transparent); color: var(--text); }
+.picker-row .git, .picker-current .git { color: var(--acc); }
+.picker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-chev { color: var(--dim); }
+.picker-empty { padding: 16px 18px; }
+.picker-foot { display: flex; align-items: center; gap: 8px; padding: 12px 14px 14px 18px; }
+.picker-current { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 6px; color: var(--mute); overflow: hidden; white-space: nowrap; }
+
+@media (prefers-reduced-transparency: reduce) {
+  .picker::backdrop { backdrop-filter: none !important; background: var(--scrim-60) !important; }
+}

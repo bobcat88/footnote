@@ -1,3 +1,4 @@
+import "./plugins.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Lock, ShieldCheck } from "lucide-react";
 import { cancelInstall, footnote, pollVisible } from "./data.js";
@@ -42,7 +43,7 @@ export default function Plugins({
   const [restart, setRestart] = useState(null); // { id, name } when a removal waits for the workers to restart
   const [header, setHeader] = useState(null); // Verify all result: { ok, text }
   const [live, setLive] = useState(""); // what the screen reader hears
-  const cancelledRef = useRef(false); // the running download was cancelled here: its "cancelled" error is expected
+  const downloadTokenRef = useRef(0); // monotonic token isolating each consented download/upgrade from cancelled ones
   const returnFocusRef = useRef(null);
   const prevModalOpenRef = useRef(false);
 
@@ -148,13 +149,14 @@ export default function Plugins({
   };
 
   const confirmInstall = async (p, { preApproved = false } = {}) => {
+    const token = ++downloadTokenRef.current;
     setPanel(null);
-    cancelledRef.current = false;
     setDownload({ id: p.id });
     setCancelled((s) => { const n = new Set(s); n.delete(p.id); return n; });
     say(`Downloading ${p.name}.`);
     try {
       const r = await exec("plugins", "install", p.id, "--yes");
+      if (downloadTokenRef.current !== token) return;
       if (preApproved || r?.pre_approved) {
         const reason = r?.plugin?.policy?.reason ?? p.policy?.reason;
         say(`${p.name} was installed and verified under your company's pre-approval${reason ? ` (${reason})` : ""}.`);
@@ -162,17 +164,19 @@ export default function Plugins({
         say(`${p.name} was installed: signature and SHA-256 verified.`);
       }
     } catch (e) {
-      if (cancelledRef.current) return;
+      if (downloadTokenRef.current !== token) return;
       setPanel({ id: p.id, type: "error", data: String(e) });
       say(`${p.name} was not installed: ${e}`);
     } finally {
-      setDownload((d) => (d?.id === p.id ? null : d));
-      reload();
+      if (downloadTokenRef.current === token) {
+        setDownload((d) => (d?.id === p.id ? null : d));
+        reload();
+      }
     }
   };
 
   const cancelDownload = (id) => {
-    cancelledRef.current = true;
+    downloadTokenRef.current += 1;
     setCancelled((s) => new Set(s).add(id));
     cancel().catch(() => {});
     say("Download cancelled. Nothing was kept.");
@@ -272,24 +276,31 @@ export default function Plugins({
   };
 
   const confirmUpgrade = async (explicitIds) => {
+    const token = ++downloadTokenRef.current;
     const ids = Array.isArray(explicitIds) ? explicitIds : (upgrade?.pending ?? []).map((u) => u.id);
     setUpgrade(null);
-    cancelledRef.current = false;
     setDownload({ id: UPGRADE, ids });
+    setCancelled((s) => {
+      const n = new Set(s);
+      for (const id of ids) n.delete(id);
+      return n;
+    });
     say("Downloading plugin upgrades.");
     try {
       const res = upgradeSummary(await exec("plugins", "upgrade", "--yes"));
+      if (downloadTokenRef.current !== token) return;
       const failed = res.failed.map((f) => `${f.id}: ${f.error}`).join(" ");
       setHeader(failed ? { ok: false, text: failed } : { ok: true, text: `Upgraded ${res.upgraded.map((u) => `${u.id} to ${u.to}`).join(", ") || "nothing"}; signatures and SHA-256 verified.` });
       say(failed || "Plugins upgraded and verified.");
     } catch (e) {
-      if (!cancelledRef.current) {
-        setHeader({ ok: false, text: String(e) });
-        say(String(e));
-      }
+      if (downloadTokenRef.current !== token) return;
+      setHeader({ ok: false, text: String(e) });
+      say(String(e));
     } finally {
-      setDownload(null);
-      reload();
+      if (downloadTokenRef.current === token) {
+        setDownload(null);
+        reload();
+      }
     }
   };
 

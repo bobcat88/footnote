@@ -1,3 +1,4 @@
+import "./activity.css";
 import { useState } from "react";
 import { Brain, MessageSquareText, PlayCircle, Send, Sparkle } from "lucide-react";
 import { num, seen, shortDate } from "./data.js";

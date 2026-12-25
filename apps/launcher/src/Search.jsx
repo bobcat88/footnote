@@ -1,3 +1,4 @@
+import "./search.css";
 import { useEffect, useRef, useState } from "react";
 import { footnote } from "./data.js";
 

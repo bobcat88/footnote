@@ -1,3 +1,4 @@
+import "./inbox.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, FolderGit2, RefreshCw, RotateCcw, ShieldAlert } from "lucide-react";
 import { footnote, num } from "./data.js";

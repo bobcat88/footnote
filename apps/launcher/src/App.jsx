@@ -1,3 +1,4 @@
+import "./shell.css";
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
