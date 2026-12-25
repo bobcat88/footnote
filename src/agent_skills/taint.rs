@@ -13,8 +13,7 @@ pub(super) const MAX_TAINTED_SESSIONS: usize = 200;
 pub(super) const MAX_SOURCE_LEN: usize = 120;
 
 fn load_sessions(path: &Path) -> Result<Option<Map<String, Value>>> {
-    footnote_core::no_links(path)?;
-    match fs::symlink_metadata(path) {
+    match footnote_core::no_links_leaf_meta(path)? {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
         Ok(_) => {}
@@ -111,7 +110,6 @@ pub(super) fn mark_session_untrusted_at(
     // A link swapped in during the wait must not redirect the writes below.
     footnote_core::no_links(&lock_path)?;
     let path = dir.join(TAINT_FILE);
-    footnote_core::no_links(&path)?;
     let mut sessions = load_sessions(&path)?.unwrap_or_default();
     sessions.retain(|_, v| {
         v["at_unix"]

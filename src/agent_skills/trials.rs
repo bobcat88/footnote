@@ -1,5 +1,5 @@
 //! Skill trial tracking, outcome tallies, listing, serving, and theme reindexing.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -246,13 +246,26 @@ pub(super) fn all(state: &Path) -> Vec<Value> {
     out
 }
 
+/// [`sha256`] of a curated `SKILL.md`, cached while the file is unchanged: every scope's copy shares one base.
+fn base_hash(md: &Path) -> String {
+    if footnote_core::no_links(md).is_err() {
+        return String::new();
+    }
+    footnote_core::stamped::get_or_load(md, |watch| {
+        watch.path(md);
+        sha256(md).context("unreadable skill")
+    })
+    .map(|hash| (*hash).clone())
+    .unwrap_or_default()
+}
+
 /// The agent skills, with `behind` when the curated skill changed since it was copied.
 pub fn list(state: &Path) -> Vec<Value> {
     all(state)
         .into_iter()
         .map(|m| {
             let behind = m["base_path"].as_str().is_some_and(|folder| {
-                let now = sha256(&Path::new(folder).join("SKILL.md")).unwrap_or_default();
+                let now = base_hash(&Path::new(folder).join("SKILL.md"));
                 m["base"]
                     .as_str()
                     .and_then(|b| b.rsplit_once('@'))
@@ -272,25 +285,46 @@ pub fn serving(state: &Path, name: &str, project: &str) -> Option<(PathBuf, Stri
     let stem = crate::skills::file_stem(name);
     [project, "global"].into_iter().find_map(|scope| {
         let meta_file = meta_path(state, scope, &stem);
-        if footnote_core::no_links(&meta_file).is_err() || !meta_file.is_file() {
-            return None;
-        }
-        let lock_path = history(state, scope, &stem).join(SKILL_LOCK);
-        let _lock = footnote_core::no_links(&lock_path)
-            .ok()
-            .and_then(|()| fs::OpenOptions::new().read(true).open(&lock_path).ok())
-            .and_then(|f| f.lock_shared().ok().map(|_| f));
         let md = live(state, scope, &stem).join("SKILL.md");
-        if footnote_core::no_links(&md).is_err() {
-            return None;
-        }
-        let meta = read_json(&meta_file)?;
-        let rev = meta["revision"].as_u64()?;
-        (meta["dropped"] == false
-            && meta["name"] == name
-            && fs::symlink_metadata(&md).is_ok_and(|m| m.is_file()))
-        .then(|| (md, scope.to_string(), rev))
+        let found = footnote_core::stamped::get_or_load(&meta_file, |watch| {
+            watch.path(&meta_file);
+            watch.path(&md);
+            served(state, scope, &stem, &meta_file, &md)
+        })
+        .ok()?;
+        let (served_name, rev) = found.as_ref().as_ref()?;
+        // Walked on every call: an ancestor turned into a link keeps both stamps, and the agent opens `md`.
+        (served_name == name
+            && footnote_core::no_links(&meta_file).is_ok()
+            && footnote_core::no_links(&md).is_ok())
+        .then(|| (md, scope.to_string(), *rev))
     })
+}
+
+/// The name and live revision `scope` serves, `None` when it serves none. An error is not cached.
+fn served(
+    state: &Path,
+    scope: &str,
+    stem: &str,
+    meta_file: &Path,
+    md: &Path,
+) -> Result<Option<(String, u64)>> {
+    footnote_core::no_links(meta_file)?;
+    if !meta_file.is_file() {
+        return Ok(None);
+    }
+    let lock_path = history(state, scope, stem).join(SKILL_LOCK);
+    let _lock = footnote_core::no_links(&lock_path)
+        .ok()
+        .and_then(|()| fs::OpenOptions::new().read(true).open(&lock_path).ok())
+        .and_then(|f| f.lock_shared().ok().map(|_| f));
+    footnote_core::no_links(md)?;
+    let meta = read_json(meta_file).context("unreadable skill.json")?;
+    let (Some(rev), Some(name)) = (meta["revision"].as_u64(), meta["name"].as_str()) else {
+        return Ok(None);
+    };
+    let is_live = meta["dropped"] == false && fs::symlink_metadata(md).is_ok_and(|m| m.is_file());
+    Ok(is_live.then(|| (name.to_string(), rev)))
 }
 
 /// Encodes `(scope_dir, stem)` unambiguously so hyphenated scopes and skill names cannot collide.

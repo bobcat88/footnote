@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Decides whether a changed page is worth re-indexing and re-embedding.
-pub trait ChangeJudge {
+pub trait ChangeJudge: Sync {
     fn is_material(&self, old: &str, new: &str) -> bool;
 }
 
@@ -102,6 +102,10 @@ fn reordered(a: &[String], b: &[String], moved: i64) -> bool {
 
 impl ChangeJudge for TokenDiff {
     fn is_material(&self, old: &str, new: &str) -> bool {
+        // Identical text has no moved word; a zero threshold still calls everything material.
+        if self.0 > 0.0 && old == new {
+            return false;
+        }
         let (wa, wb) = (words(old), words(new));
         let (a, b) = (counts(&wa), counts(&wb));
         let total = (wa.len() + wb.len()) as i64;
@@ -235,8 +239,9 @@ pub fn run(
     }
     let client = Client::default();
     let (mut rows, mut touched) = (Vec::new(), Vec::new());
-    for (site, version, db) in wanted {
-        match one(&client, judge, &db, max_pages) {
+    let results = by_host(&wanted, |db| one(&client, judge, db, max_pages));
+    for ((site, version, db), result) in wanted.into_iter().zip(results) {
+        match result {
             Ok(mut v) => {
                 if v["changed"].as_u64().unwrap_or(0)
                     + v["added"].as_u64().unwrap_or(0)
@@ -258,6 +263,65 @@ pub fn run(
     Ok(json!({"refreshed": rows, "embedding": embedding, "model_calls": 0}))
 }
 
+/// Most hosts refreshed at once.
+const HOST_WORKERS: usize = 4;
+
+/// The host (with port) an entry was crawled from; empty for an entry without page data, which asks no server.
+fn host_of(db: &Path) -> String {
+    let sidecar = db.with_extension("pages").join("refresh.json");
+    footnote_core::bounded_read(&sidecar)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Sidecar>(&b).ok())
+        .and_then(|side| {
+            std::iter::once(side.scope.as_str())
+                .chain(side.pages.values().map(|p| p.url.as_str()))
+                .find_map(|u| {
+                    let url = url::Url::parse(u).ok()?;
+                    Some(format!(
+                        "{}:{}",
+                        url.host_str()?.to_ascii_lowercase(),
+                        url.port_or_known_default()?
+                    ))
+                })
+        })
+        .unwrap_or_default()
+}
+
+/// `f` over every entry, results in entry order: entries of one host one after the other, different hosts side by side.
+fn by_host<T: Send>(
+    entries: &[(String, String, PathBuf)],
+    f: impl Fn(&Path) -> T + Sync,
+) -> Vec<T> {
+    let mut hosts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, (_, _, db)) in entries.iter().enumerate() {
+        hosts.entry(host_of(db)).or_default().push(i);
+    }
+    let hosts: Vec<Vec<usize>> = hosts.into_values().collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some(group) = hosts.get(next.fetch_add(1, Ordering::Relaxed)) {
+            done.extend(group.iter().map(|&i| (i, f(&entries[i].2))));
+        }
+        done
+    };
+    let mut done = std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..hosts.len().min(HOST_WORKERS))
+            .map(|_| scope.spawn(work))
+            .collect();
+        let mut done = work();
+        for handle in handles {
+            match handle.join() {
+                Ok(more) => done.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, v)| v).collect()
+}
+
 fn markdown_links(base: &str, text: &str) -> Vec<url::Url> {
     let Ok(base_url) = url::Url::parse(base) else {
         return Vec::new();
@@ -265,8 +329,8 @@ fn markdown_links(base: &str, text: &str) -> Vec<url::Url> {
     crawl::markdown_links(&base_url, text)
 }
 
-/// Most conditional requests in flight while a refresh rechecks the known pages of one entry. Entries are refreshed one after
-/// the other (`run`), so this is also the most to one host; half of the crawler's `MAX_CONCURRENCY`.
+/// Most conditional requests in flight while a refresh rechecks the known pages of one entry. Entries of one host are refreshed
+/// one after the other (`by_host`), so this is also the most to one host; half of the crawler's `MAX_CONCURRENCY`.
 const RECHECK_WORKERS: usize = 4;
 
 /// Recheck every page, at most `RECHECK_WORKERS` at a time. The outcomes come back in the order of `pages`, so applying them
@@ -354,6 +418,8 @@ fn one(
     let mut undo: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let outcomes = recheck_all(client, &side.pages.values().collect::<Vec<_>>())?;
     let files: Vec<String> = side.pages.keys().cloned().collect();
+    // What a page file holds now, for the pages already read or written, so the link scan below does not read them again.
+    let mut current: HashMap<String, String> = HashMap::new();
     for (file, outcome) in files.into_iter().zip(outcomes) {
         match outcome {
             Recheck::Same(v) => {
@@ -364,20 +430,29 @@ fn one(
             }
             Recheck::Changed(text, v, links) => {
                 seeds.extend(links);
-                let old = std::fs::read_to_string(dir.join(&file)).unwrap_or_default();
+                let target = dir.join(&file);
+                let before = std::fs::read(&target).ok();
+                let old = before
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or_default()
+                    .to_string();
                 if let Some(entry) = side.pages.get_mut(&file) {
                     entry.validators = v;
                 }
                 if judge.is_material(&old, &text) {
-                    let target = dir.join(&file);
-                    undo.push((target.clone(), std::fs::read(&target).ok()));
+                    undo.push((target.clone(), before));
                     if let Err(e) = crate::atomic::write_bytes_atomic(&target, text.as_bytes()) {
                         restore_pages(&undo);
                         return Err(e);
                     }
                     changed += 1;
+                    current.insert(file, text);
                 } else {
                     cosmetic += 1;
+                    if !old.is_empty() {
+                        current.insert(file, old);
+                    }
                 }
             }
             Recheck::Gone => {
@@ -394,7 +469,9 @@ fn one(
     let room = side.max_pages.saturating_sub(side.pages.len());
     let (found, empty) = if room > 0 {
         for (file, rec) in &side.pages {
-            if let Ok(md) = std::fs::read_to_string(dir.join(file)) {
+            if let Some(md) = current.get(file) {
+                seeds.extend(markdown_links(&rec.url, md));
+            } else if let Ok(md) = std::fs::read_to_string(dir.join(file)) {
                 seeds.extend(markdown_links(&rec.url, &md));
             }
         }
@@ -490,6 +567,37 @@ mod tests {
                 },
             })
             .collect()
+    }
+
+    #[test]
+    fn entries_of_one_host_run_in_order_and_hosts_run_side_by_side() {
+        let t = tempfile::tempdir().unwrap();
+        let entries: Vec<(String, String, PathBuf)> = ["a", "b", "a", "b"]
+            .iter()
+            .enumerate()
+            .map(|(i, host)| {
+                let db = t.path().join(format!("{i}.db"));
+                let dir = db.with_extension("pages");
+                std::fs::create_dir_all(&dir).unwrap();
+                let side =
+                    json!({"scope": format!("http://{host}.test/"), "max_pages": 1, "pages": {}});
+                std::fs::write(dir.join("refresh.json"), side.to_string()).unwrap();
+                (host.to_string(), i.to_string(), db)
+            })
+            .collect();
+        // Both hosts must be inside `f` at once to pass the barrier.
+        let both = std::sync::Barrier::new(2);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let out = by_host(&entries, |db| {
+            let name = db.file_stem().unwrap().to_string_lossy().into_owned();
+            both.wait();
+            seen.lock().unwrap().push(name.clone());
+            name
+        });
+        assert_eq!(out, ["0", "1", "2", "3"]);
+        let seen = seen.into_inner().unwrap();
+        let at = |n: &str| seen.iter().position(|s| s == n).unwrap();
+        assert!(at("0") < at("2") && at("1") < at("3"), "{seen:?}");
     }
 
     #[test]

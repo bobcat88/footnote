@@ -95,13 +95,12 @@ pub(super) fn check(name: &str, scope: &str) -> Result<String> {
 }
 
 pub(super) fn sha256(path: &Path) -> Option<String> {
-    footnote_core::no_links(path).ok()?;
+    // `bounded_read` walks `no_links` itself.
     let bytes = footnote_core::bounded_read(path).ok()?;
     Some(footnote_core::hash(&bytes))
 }
 
 pub(super) fn read_json(path: &Path) -> Option<Value> {
-    footnote_core::no_links(path).ok()?;
     serde_json::from_slice(&footnote_core::bounded_read(path).ok()?).ok()
 }
 
@@ -175,7 +174,7 @@ pub(super) fn copy_skill(from: &Path, to: &Path) -> Result<()> {
         !n.starts_with('_') && !n.starts_with('.') && n != "node_modules"
     }) {
         let e = e?;
-        footnote_core::no_links(e.path())?;
+        let leaf = footnote_core::no_links_leaf_meta(e.path())?;
         let rel = e.path().strip_prefix(from)?;
         let dst = to.join(rel);
         if e.file_type().is_dir() {
@@ -184,7 +183,7 @@ pub(super) fn copy_skill(from: &Path, to: &Path) -> Result<()> {
         } else if e.file_type().is_file() {
             footnote_core::no_links(&dst)?;
             files += 1;
-            bytes += e.metadata()?.len();
+            bytes += leaf?.len();
             ensure!(
                 files <= MAX_FILES && bytes <= MAX_BYTES,
                 "{}: a skill holds at most {MAX_FILES} files and {} MB",

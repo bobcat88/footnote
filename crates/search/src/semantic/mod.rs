@@ -76,13 +76,22 @@ thread_local! {
 pub fn identity(model: &Path) -> Result<(String, String)> {
     #[cfg(test)]
     IDENTITY_READS.with(|n| n.set(n.get() + 1));
+    // Walked on every call: an ancestor turned into a link keeps every stamp, and the model is loaded from this path.
     footnote_core::no_links(model)?;
-    let manifest = String::from_utf8(footnote_core::bounded_read(&model.join("manifest.json"))?)?;
-    let runtime = ModelManifest::parse(&manifest)?.runtime;
-    for name in crate::encoder::files(&runtime) {
-        footnote_core::no_links(&model.join(name))?;
-    }
-    Ok((footnote_core::hash(manifest.as_bytes()), manifest))
+    let found = footnote_core::stamped::get_or_load(model, |watch| {
+        watch.path(model);
+        let path = model.join("manifest.json");
+        watch.path(&path);
+        let manifest = String::from_utf8(footnote_core::bounded_read(&path)?)?;
+        let runtime = ModelManifest::parse(&manifest)?.runtime;
+        for name in crate::encoder::files(&runtime) {
+            let file = model.join(name);
+            watch.path(&file);
+            footnote_core::no_links(&file)?;
+        }
+        Ok((footnote_core::hash(manifest.as_bytes()), manifest))
+    })?;
+    Ok((*found).clone())
 }
 /// Identity of the embedding recipe (code, not model), stored with each model's vectors: when it changes, stored vectors are rebuilt.
 /// It is still the SHA-256 of the last Python helper (`tools/embed.py`, since removed): the Rust encoder gives the same vectors

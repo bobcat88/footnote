@@ -532,6 +532,197 @@ pub fn no_links(p: &Path) -> Result<()> {
     no_links_with_leaf_meta(p).map(|_| ())
 }
 
+/// [`no_links`], handing back the leaf's `symlink_metadata` the walk already took, so a caller that needs it does not
+/// stat the leaf twice. The inner result is what `fs::symlink_metadata(p)` would give.
+pub fn no_links_leaf_meta(p: &Path) -> Result<io::Result<fs::Metadata>> {
+    Ok(match no_links_with_leaf_meta(p)? {
+        Some(meta) => Ok(meta),
+        None => fs::symlink_metadata(p),
+    })
+}
+
+/// In-process caches for small files and folder listings, valid while every path they were built from keeps its stamp.
+///
+/// A hit costs one `symlink_metadata` per watched path. Loaders run [`no_links`] themselves, so the link walk happens on
+/// every miss. A hit does not walk: an ancestor turned into a link keeps the leaf's stamp, so a caller whose answer
+/// sends someone to open a path, or that refused links on every call, runs [`no_links`] around the lookup. Nothing is kept when a watched path is a link, was modified within [`RACY`] (a second write could share
+/// its timestamp), when the loader fails, or when the key is relative.
+pub mod stamped {
+    use super::{Path, Result, fs, is_link_meta};
+    use std::any::{Any, TypeId};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, SystemTime};
+
+    const RACY: Duration = Duration::from_millis(50);
+    const MAX_ENTRIES: usize = 512;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Stamp {
+        len: u64,
+        modified: Option<SystemTime>,
+        created: Option<SystemTime>,
+        dir: bool,
+        /// Device, inode and status-change time on Unix; zero elsewhere.
+        id: (u64, u64, i64, i64),
+    }
+
+    fn stamp(meta: &fs::Metadata) -> Stamp {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let id = (0, 0, 0, 0);
+        Stamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            dir: meta.is_dir(),
+            id,
+        }
+    }
+
+    /// The paths a loader read, stamped before it read them. A missing path is a stamp too.
+    #[derive(Default)]
+    pub struct Watch {
+        seen: Vec<(PathBuf, Option<Stamp>)>,
+        uncacheable: bool,
+    }
+
+    impl Watch {
+        /// Stamp `path`. Call before reading it, so a change made during the read is seen next time.
+        pub fn path(&mut self, path: &Path) {
+            let now = match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    let racy = meta.modified().map_or(true, |m| {
+                        SystemTime::now()
+                            .duration_since(m)
+                            .map_or(true, |age| age < RACY)
+                    });
+                    self.uncacheable |= racy || is_link_meta(&meta);
+                    Some(stamp(&meta))
+                }
+                Err(e) => {
+                    self.uncacheable |= e.kind() != std::io::ErrorKind::NotFound;
+                    None
+                }
+            };
+            self.seen.push((path.to_path_buf(), now));
+        }
+
+        /// Keep this load's value out of the cache (a partial or failed read).
+        pub fn uncacheable(&mut self) {
+            self.uncacheable = true;
+        }
+    }
+
+    type Value = Arc<dyn Any + Send + Sync>;
+    type Seen = Arc<Vec<(PathBuf, Option<Stamp>)>>;
+    static CACHE: Mutex<BTreeMap<(PathBuf, TypeId), (Seen, Value)>> = Mutex::new(BTreeMap::new());
+
+    fn cache() -> MutexGuard<'static, BTreeMap<(PathBuf, TypeId), (Seen, Value)>> {
+        CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The value `load` made for `(key, T)`, reloaded when a path it watched changed.
+    pub fn get_or_load<T: Send + Sync + 'static>(
+        key: &Path,
+        load: impl FnOnce(&mut Watch) -> Result<T>,
+    ) -> Result<Arc<T>> {
+        let id = (key.to_path_buf(), TypeId::of::<T>());
+        let hit = cache().get(&id).cloned();
+        if let Some((seen, value)) = hit
+            && seen
+                .iter()
+                .all(|(path, then)| match fs::symlink_metadata(path) {
+                    Ok(meta) => !is_link_meta(&meta) && *then == Some(stamp(&meta)),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound && then.is_none(),
+                })
+            && let Ok(value) = value.downcast::<T>()
+        {
+            return Ok(value);
+        }
+        let mut watch = Watch::default();
+        let value = Arc::new(load(&mut watch)?);
+        let mut map = cache();
+        if watch.uncacheable || watch.seen.is_empty() || !key.is_absolute() {
+            map.remove(&id);
+        } else {
+            if map.len() >= MAX_ENTRIES && !map.contains_key(&id) {
+                map.clear();
+            }
+            let kept: Value = value.clone();
+            map.insert(id, (Arc::new(watch.seen), kept));
+        }
+        Ok(value)
+    }
+
+    /// Drop every cached value (an idle daemon gives the memory back).
+    pub fn clear() {
+        cache().clear();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        fn age(path: &Path) {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(60))
+                .unwrap();
+        }
+
+        #[test]
+        fn a_value_is_reused_until_a_watched_file_changes() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.txt");
+            let loads = Cell::new(0);
+            let read = || {
+                get_or_load(&path, |watch| {
+                    watch.path(&path);
+                    loads.set(loads.get() + 1);
+                    Ok(fs::read_to_string(&path).unwrap_or_default())
+                })
+                .unwrap()
+            };
+            fs::write(&path, "one").unwrap();
+            assert_eq!(*read(), "one");
+            assert_eq!(*read(), "one");
+            assert_eq!(loads.get(), 2, "a fresh write is never cached");
+            age(&path);
+            read();
+            read();
+            assert_eq!(loads.get(), 3);
+            fs::write(&path, "three").unwrap();
+            assert_eq!(*read(), "three");
+            fs::remove_file(&path).unwrap();
+            assert_eq!(*read(), "");
+            read();
+            assert_eq!(loads.get(), 5, "a missing file is a stamp too");
+        }
+
+        #[test]
+        fn errors_are_not_cached() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("missing");
+            let loads = Cell::new(0);
+            for _ in 0..2 {
+                let got = get_or_load::<u8>(&path, |watch| {
+                    watch.path(&path);
+                    loads.set(loads.get() + 1);
+                    anyhow::bail!("no")
+                });
+                assert!(got.is_err());
+            }
+            assert_eq!(loads.get(), 2);
+        }
+    }
+}
+
 fn no_links_with_leaf_meta(p: &Path) -> Result<Option<fs::Metadata>> {
     use std::path::{Component, PathBuf};
 
