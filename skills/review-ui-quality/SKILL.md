@@ -17,7 +17,7 @@ Pass = gates G1–G8 all pass / mean of 9 categories ≥ 9.0 (≥ 90/100) / ever
 
 ## Run
 ```
-node <skills>/review-ui-quality/scripts/slop-scan/slop-scan.mjs <url|file> --scope app|web [--steps steps.json] --out qloop-ui/pass-N/slop.json
+node <skills>/review-ui-quality/scripts/slop-scan/slop-scan.mjs <url|file> --scope app|web [--steps steps.json] [--annotate-prose prose.png] --out qloop-ui/pass-N/slop.json
 node <skills>/review-ui-quality/scripts/design-check/design-check.mjs <url|file> [--profile generic|apple|material] --out qloop-ui/pass-N/design.json
 node <skills>/review-ui-quality/scripts/ref-capture/ref-capture.mjs <urls> --out refs   # reference screenshots + tokens
 ```

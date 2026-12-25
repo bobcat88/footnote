@@ -119,6 +119,8 @@ pub fn extract_text(bytes: &[u8], ext: &str) -> Extraction {
 
 const HELPER: &str = include_str!("../../../tools/extract.py");
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
+// UTF-8 JSON for MAX_CHARS (1M) is at most 4 MB for astral Unicode or 6 MB for control escapes,
+// plus small JSON envelope overhead; 8 MB bounds replies without rejecting valid Unicode docs.
 const MAX_OUTPUT_BYTES: usize = 8_000_000;
 const WARM_MAX_DOCS: usize = 32;
 
@@ -129,18 +131,27 @@ from pathlib import Path
 ns = {'__name__': 'footnote_extract'}
 exec(sys.argv[1], ns)
 extract_fn = ns['extract']
+encode_json = ns.get('_encode_json') or (
+    lambda value: (json.dumps(value, ensure_ascii=False) + '\n').encode('utf-8')
+)
 
-for raw_line in sys.stdin:
-    raw_line = raw_line.strip()
+for raw_line in sys.stdin.buffer:
+    raw_line = raw_line.decode('utf-8').strip()
     if not raw_line:
         continue
     path = json.loads(raw_line)
     try:
-        value = extract_fn(Path(path))
+        payload = encode_json(extract_fn(Path(path)))
     except Exception as exc:
-        value = {'status': 'failed', 'error': type(exc).__name__, 'extractor': 'local-extractor-v1', 'pages': []}
-    sys.stdout.write(json.dumps(value, ensure_ascii=True) + '\n')
-    sys.stdout.flush()
+        payload = (
+            json.dumps(
+                {'status': 'failed', 'error': type(exc).__name__, 'extractor': 'local-extractor-v1', 'pages': []},
+                ensure_ascii=False,
+            )
+            + '\n'
+        ).encode('utf-8')
+    sys.stdout.buffer.write(payload)
+    sys.stdout.buffer.flush()
 "#;
 
 type WarmSlot<W> = RefCell<Option<Option<W>>>;
@@ -1167,5 +1178,137 @@ for line in sys.stdin:
         assert_eq!(calls.get(), 2);
         assert_eq!(pdf_path.borrow().as_ref(), helper_path.borrow().as_ref());
         assert_eq!(result.pages[0].text, expected.pages[0].text);
+    }
+
+    fn test_python_bin() -> Option<PathBuf> {
+        if let Ok(py) = python_interpreter()
+            && py.is_file()
+        {
+            return Some(py);
+        }
+        for name in ["python", "python3"] {
+            if Command::new(name)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Some(PathBuf::from(name));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn extract_helper_rejects_non_finite_and_non_positive_pdf_page_area() {
+        let Some(python) = test_python_bin() else {
+            return;
+        };
+        let script = r#"
+import sys
+from pathlib import Path
+from unittest import mock
+
+ns = {'__name__': 'footnote_extract'}
+exec(sys.argv[1], ns)
+
+class FakePage:
+    def __init__(self, size):
+        self._size = size
+    def get_textpage(self):
+        return mock.Mock(count_chars=lambda: 0, get_text_range=lambda *a: '')
+    def get_size(self):
+        return self._size
+    def close(self):
+        pass
+
+class FakeDoc:
+    def __init__(self, size):
+        self._pages = [FakePage(size)]
+    def __len__(self):
+        return 1
+    def __getitem__(self, n):
+        return self._pages[n]
+    def close(self):
+        pass
+
+for bad in [(float('nan'), 10.0), (10.0, float('nan')), (float('inf'), 10.0), (float('-inf'), 10.0), (0.0, 10.0), (10.0, 0.0)]:
+    pdfium = mock.MagicMock()
+    pdfium.PdfDocument.return_value = FakeDoc(bad)
+    stubs = {m: mock.MagicMock() for m in ('pypdfium2', 'pypdfium2.raw', 'PIL', 'numpy', 'onnxruntime')}
+    stubs['pypdfium2'] = pdfium
+    with mock.patch.dict(sys.modules, stubs), mock.patch.object(ns['importlib'].metadata, 'version', return_value='0'):
+        try:
+            ns['extract'](Path('bad.pdf'))
+        except ValueError as exc:
+            assert 'page area' in str(exc), (bad, exc)
+        else:
+            raise AssertionError(f'expected ValueError for {bad}')
+"#;
+        let out = Command::new(&python)
+            .args(["-I", "-c", script, HELPER])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn max_chars_astral_unicode_fits_within_max_output_bytes_in_helper_and_warm_worker() {
+        let Some(python) = test_python_bin() else {
+            return;
+        };
+        let astral = "😀".repeat(MAX_CHARS);
+        let extraction = Extraction::from_pages(
+            vec![Page {
+                page: 1,
+                text: astral,
+            }],
+            "test",
+        )
+        .unwrap();
+        let rust_json = serde_json::to_vec(&extraction).unwrap();
+        assert!(
+            rust_json.len() <= MAX_OUTPUT_BYTES,
+            "rust JSON {} > MAX_OUTPUT_BYTES {}",
+            rust_json.len(),
+            MAX_OUTPUT_BYTES
+        );
+
+        let helper = format!(
+            "def extract(path):\n    return {{'status': 'indexed', 'extractor': 'fixture-astral', 'pages': [{{'page': 1, 'text': '\\U0001f600' * {MAX_CHARS}}}]}}\n"
+        );
+        let mut worker = WarmWorker::spawn_with_helper(&python, &helper).unwrap();
+        let warm = worker
+            .extract_path(Path::new("astral.pdf"), EXTRACT_TIMEOUT)
+            .unwrap();
+        assert_eq!(warm.pages[0].text.chars().count(), MAX_CHARS);
+        assert_eq!(warm.pages[0].text.len(), MAX_UTF8_BYTES);
+
+        // Also verify HELPER's own _encode_json stays within MAX_OUTPUT_BYTES for MAX_CHARS astral chars.
+        let check_helper = format!(
+            r#"
+import sys
+ns = {{'__name__': 'footnote_extract'}}
+exec(sys.argv[1], ns)
+payload = ns['_encode_json']({{'status': 'indexed', 'extractor': 'test', 'pages': [{{'page': 1, 'text': '\U0001f600' * {MAX_CHARS}}}]}})
+assert len(payload) <= {MAX_OUTPUT_BYTES}, len(payload)
+assert ns['MAX_OUTPUT_BYTES'] == {MAX_OUTPUT_BYTES}
+"#
+        );
+        let out = Command::new(&python)
+            .args(["-I", "-c", &check_helper, HELPER])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

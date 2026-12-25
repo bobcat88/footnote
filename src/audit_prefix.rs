@@ -1069,7 +1069,7 @@ fn note_send_error(mut outcome: ProbeOutcome, sent: Option<std::io::Error>) -> P
 }
 
 fn trusted_probe_dir(dir: &Path, root: &Path, cwd: &Path) -> bool {
-    dir != cwd && !dir.starts_with(root)
+    !dir.starts_with(cwd) && !dir.starts_with(root)
 }
 
 fn trusted_probe_path(path: &OsStr, root: &Path, cwd: &Path) -> Vec<PathBuf> {
@@ -1099,19 +1099,6 @@ fn resolve_probe_program(
             candidates.push(PathBuf::from(format!("{command}.cmd")));
         }
     }
-    let can_launch = |file: &PathBuf| {
-        let Ok(metadata) = file.metadata() else {
-            return false;
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return false;
-            }
-        }
-        metadata.is_file()
-    };
     let checked_program = |file: PathBuf| {
         // Rust's Windows launcher can append .exe even to an absolute path.
         #[cfg(windows)]
@@ -1123,12 +1110,14 @@ fn resolve_probe_program(
             with_exe.push(".exe");
             let with_exe = PathBuf::from(with_exe);
             match with_exe.symlink_metadata() {
-                Ok(_) => return can_launch(&with_exe).then_some(with_exe),
+                Ok(_) => {
+                    return footnote_core::is_executable_file(&with_exe).then_some(with_exe);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return None,
             }
         }
-        can_launch(&file).then_some(file)
+        footnote_core::is_executable_file(&file).then_some(file)
     };
     if program.is_absolute() {
         return candidates
@@ -1152,7 +1141,7 @@ fn resolve_probe_program(
             command,
             &joined,
             std::env::var_os("PATHEXT").as_deref(),
-            &[root], // `path` already dropped the cwd itself (`trusted_probe_dir`)
+            &[root], // `path` already dropped the cwd and its subfolders (`trusted_probe_dir`)
         );
     }
     candidates
@@ -1895,19 +1884,25 @@ mod tests {
         fs::create_dir(&home).unwrap();
         let root = root.canonicalize().unwrap();
         let cwd = cwd.canonicalize().unwrap();
-        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        // Outside the process cwd, which `probe_command` excludes with its subfolders (`target/` is inside it).
+        let file_name = if cfg!(windows) { "tool.exe" } else { "tool" };
+        let exe = launchable(&temp.path().join("tools"), file_name)
+            .canonicalize()
+            .unwrap();
         let bin = exe.parent().unwrap();
-        let name = if cfg!(windows) {
-            exe.file_stem()
-        } else {
-            exe.file_name()
-        }
-        .unwrap()
-        .to_str()
-        .unwrap();
+        let name = "tool";
+        let below_cwd = cwd.join("sub");
+        fs::create_dir(&below_cwd).unwrap();
 
-        let excluded =
-            std::env::join_paths([Path::new(""), Path::new("."), &root, &nested, &cwd]).unwrap();
+        let excluded = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            &root,
+            &nested,
+            &cwd,
+            &below_cwd,
+        ])
+        .unwrap();
         let path = trusted_probe_path(&excluded, &root, &cwd);
         assert!(path.is_empty());
         assert!(resolve_probe_program(name, &path, &root, &cwd).is_none());
@@ -2063,6 +2058,44 @@ mod tests {
         let agy_report = run_with_home(&root, &home, "antigravity", false, 1).unwrap();
         assert_eq!(agy_report["totals"]["mcp_servers"], 1);
         assert_eq!(agy_report["mcp_servers"][0]["name"], "footnote-memory");
+    }
+
+    /// A file this platform treats as launchable; its content is never run.
+    fn launchable(dir: &Path, name: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let file = dir.join(name);
+        fs::write(&file, b"dummy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        file
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_probe_program_guards_explicit_windows_extensions() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        let cwd = base.join("cwd");
+        let bin = base.join("bin");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&cwd).unwrap();
+        let resolve =
+            |command: &str| resolve_probe_program(command, std::slice::from_ref(&bin), &root, &cwd);
+        for (name, allowed) in [
+            ("ok.cmd", true),
+            ("a%b.cmd", false),
+            ("a%b.bat", false),
+            ("script.ps1", false),
+        ] {
+            let file = launchable(&bin, name);
+            let absolute = resolve(&file.to_string_lossy());
+            assert_eq!(absolute.is_some(), allowed, "absolute {name}");
+            assert_eq!(resolve(name).is_some(), allowed, "on PATH {name}");
+        }
     }
 
     #[test]

@@ -82,6 +82,8 @@ pub use lean::{lean, remove_rtk, uninstall_lean};
 #[cfg(feature = "memory")]
 pub use memory::{memory, memory_registrations, uninstall_memory};
 
+#[cfg(not(windows))]
+use io::append_once;
 #[cfg(all(test, feature = "memory"))]
 use io::remove_matching_hooks;
 #[cfg(test)]
@@ -92,7 +94,11 @@ use lean::*;
 use memory::agy_mcp_entry;
 #[cfg(all(test, feature = "memory"))]
 use memory::*;
-use quoting::{checked, command, windows_path_entry, windows_task_command};
+use quoting::{checked, command};
+#[cfg(not(windows))]
+use quoting::{posix_path_entry, posix_path_line};
+#[cfg(windows)]
+use quoting::{windows_path_entry, windows_task_command};
 
 fn register_daemon(db: &Path, dry_run: bool) -> Value {
     let endpoint = crate::daemon::endpoint_name(db);

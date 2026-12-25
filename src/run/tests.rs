@@ -293,7 +293,7 @@ fn windows_agent_cwd_is_never_rewritten_on_unix() {
     ] {
         let event = shell_event(tool, "git status", cwd);
         let (agent, tool) = hook_agent_tool(&event);
-        let (decision, _) = hook_decision(&event, agent, tool);
+        let (decision, _) = hook_decision_in(None, &event, agent, tool);
         assert!(
             matches!(decision, HookDecision::Pass("windows-agent")),
             "{tool} {cwd}"

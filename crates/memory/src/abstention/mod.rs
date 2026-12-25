@@ -19,8 +19,9 @@
 
 use anyhow::{Result, bail};
 use rusqlite::Connection;
+use rustc_hash::FxHashSet;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use smallvec::SmallVec;
 use std::path::PathBuf;
 
 #[cfg(test)]
@@ -495,23 +496,23 @@ pub fn is_micro_query(prompt: &str) -> bool {
     {
         return false;
     }
-    let words: Vec<String> = trimmed
-        .split_whitespace()
-        .filter_map(|raw| {
-            let w = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
-            (!w.is_empty()).then(|| w.to_lowercase())
-        })
-        .collect();
+    let mut words: SmallVec<[&str; 3]> = SmallVec::new();
+    let mut camel_case = false;
+    for raw in trimmed.split_whitespace() {
+        camel_case = camel_case || has_camel_case(raw);
+        let w = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
+        if w.is_empty() {
+            continue;
+        }
+        if words.len() == 3 {
+            return false;
+        }
+        words.push(w);
+    }
     if words.is_empty() {
         return true;
     }
-    if words.len() > 3 {
-        return false;
-    }
-    if trimmed.split_whitespace().any(has_camel_case) {
-        return false;
-    }
-    words.iter().all(|w| is_micro_ack_word(w))
+    !camel_case && words.iter().all(|w| is_micro_ack_word(&w.to_lowercase()))
 }
 
 fn is_stopword(w: &str) -> bool {
@@ -712,50 +713,62 @@ fn is_framing_word(w: &str) -> bool {
     )
 }
 
-fn fold_ascii_accents(s: &str) -> String {
-    s.chars()
-        .map(|ch| match ch {
-            'à' | 'â' | 'ä' => 'a',
-            'ç' => 'c',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'î' | 'ï' => 'i',
-            'ô' | 'ö' => 'o',
-            'ù' | 'û' | 'ü' => 'u',
-            'ÿ' => 'y',
-            other => other,
-        })
-        .collect()
+/// Append `s` to `buf`, lowercased as [`str::to_lowercase`] does and with French accents folded.
+fn push_folded(buf: &mut String, s: &str) {
+    if s.is_ascii() {
+        let start = buf.len();
+        buf.push_str(s);
+        buf[start..].make_ascii_lowercase();
+        return;
+    }
+    // Lowercase the whole string first: a final sigma depends on its neighbours.
+    buf.extend(s.to_lowercase().chars().map(|ch| match ch {
+        'à' | 'â' | 'ä' => 'a',
+        'ç' => 'c',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'î' | 'ï' => 'i',
+        'ô' | 'ö' => 'o',
+        'ù' | 'û' | 'ü' => 'u',
+        'ÿ' => 'y',
+        other => other,
+    }));
 }
 
-fn tokenize_content(text: &str, drop_framing: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let folded = fold_ascii_accents(&text.to_lowercase());
-    for raw in folded.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-        let tok = raw.trim_matches(|c: char| c == '_' || c == '-');
-        if tok.len() < 2 {
-            continue;
-        }
-        if is_stopword(tok) || (drop_framing && is_framing_word(tok)) {
-            continue;
-        }
-        if seen.insert(tok.to_string()) {
-            out.push(tok.to_string());
-        }
-        // Also index sub-tokens inside snake_case / kebab-case for partial overlap.
-        if tok.contains('_') || tok.contains('-') {
-            for part in tok.split(['_', '-']) {
-                if part.len() >= 2
-                    && !is_stopword(part)
-                    && !(drop_framing && is_framing_word(part))
-                    && seen.insert(part.to_string())
-                {
-                    out.push(part.to_string());
-                }
-            }
-        }
-    }
+fn folded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_folded(&mut out, s);
     out
+}
+
+fn is_content_token(tok: &str, drop_framing: bool) -> bool {
+    tok.len() >= 2 && !is_stopword(tok) && !(drop_framing && is_framing_word(tok))
+}
+
+/// Content tokens of an already [`folded`] text, duplicates included.
+fn content_tokens(folded: &str, drop_framing: bool) -> impl Iterator<Item = &str> {
+    folded
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|raw| raw.trim_matches(['_', '-']))
+        .filter(move |tok| is_content_token(tok, drop_framing))
+}
+
+/// [`content_tokens`], each snake_case or kebab-case one followed by its sub-tokens for partial overlap.
+fn indexed_tokens(folded: &str, drop_framing: bool) -> impl Iterator<Item = &str> {
+    content_tokens(folded, drop_framing).flat_map(move |tok| {
+        let parts = tok
+            .contains(['_', '-'])
+            .then(|| tok.split(['_', '-']))
+            .into_iter()
+            .flatten()
+            .filter(move |part| is_content_token(part, drop_framing));
+        std::iter::once(tok).chain(parts)
+    })
+}
+
+/// Keep the first occurrence of each token.
+fn distinct<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut seen = FxHashSet::default();
+    tokens.filter(|tok| seen.insert(*tok)).collect()
 }
 
 fn tokens_match(query_tok: &str, cand_tok: &str) -> bool {
@@ -782,38 +795,34 @@ fn tokens_match(query_tok: &str, cand_tok: &str) -> bool {
 ///
 /// Only used as a transparent fallback when `dense_cosine` and `score` are absent
 /// (for example, lexical-only recall with no embedding models loaded).
-fn lexical_candidate_score(query_tokens: &[String], mem: &Value) -> f64 {
+/// `hay` is scratch space reused across candidates.
+fn lexical_candidate_score(query_tokens: &[&str], mem: &Value, hay: &mut String) -> f64 {
     if query_tokens.is_empty() {
         return 0.0;
     }
-    let text = mem["text"].as_str().unwrap_or("");
-    let mut combined = String::with_capacity(text.len() + 64);
-    combined.push_str(text);
+    hay.clear();
+    push_folded(hay, mem["text"].as_str().unwrap_or(""));
     if let Some(tags) = mem["tags"].as_array() {
         for tag in tags.iter().filter_map(Value::as_str) {
-            combined.push(' ');
-            combined.push_str(tag);
+            hay.push(' ');
+            push_folded(hay, tag);
         }
     }
-    let cand_tokens = tokenize_content(&combined, false);
-    if cand_tokens.is_empty() {
-        return 0.0;
-    }
-    let mut matched = 0usize;
-    let mut exact_technical = 0usize;
-    let mut total_technical = 0usize;
-    for q in query_tokens {
-        let is_tech = q.contains('_') || q.contains('-') || q.chars().any(|c| c.is_ascii_digit());
-        if is_tech {
-            total_technical += 1;
-        }
-        if cand_tokens.iter().any(|c| tokens_match(q, c)) {
-            matched += 1;
-            if is_tech {
-                exact_technical += 1;
-            }
+    let mut unmatched: SmallVec<[&str; 16]> = SmallVec::from_slice(query_tokens);
+    for cand in indexed_tokens(hay, false) {
+        unmatched.retain(|q| !tokens_match(q, cand));
+        if unmatched.is_empty() {
+            break;
         }
     }
+    let technical = |toks: &[&str]| {
+        toks.iter()
+            .filter(|q| q.contains(|c: char| c == '_' || c == '-' || c.is_ascii_digit()))
+            .count()
+    };
+    let matched = query_tokens.len() - unmatched.len();
+    let total_technical = technical(query_tokens);
+    let exact_technical = total_technical - technical(&unmatched);
     let base_cov = matched as f64 / query_tokens.len() as f64;
     // Penalize mismatches on explicit numeric/identifier terms to curb near-miss distractors.
     let tech_factor = if total_technical > 0 && exact_technical < total_technical {
@@ -829,23 +838,21 @@ fn lexical_candidate_score(query_tokens: &[String], mem: &Value) -> f64 {
 /// preserving every substantive technical, numeric, and identifier term.
 #[must_use]
 pub fn build_rescue_query(query: &str) -> String {
-    let folded = fold_ascii_accents(&query.to_lowercase());
-    let mut terms: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in folded.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-        let tok = raw.trim_matches(|c: char| c == '_' || c == '-');
-        if tok.len() < 2 || is_stopword(tok) || is_framing_word(tok) {
-            continue;
-        }
-        if seen.insert(tok.to_string()) {
-            terms.push(tok.to_string());
-        }
-    }
+    let folded = folded(query);
+    let terms = distinct(content_tokens(&folded, true));
     if terms.is_empty() {
         query.trim().to_string()
     } else {
         terms.join(" ")
     }
+}
+
+/// The finite number at `key` of every memory, or `None` at the first memory without one.
+fn finite_scores(memories: &[Value], key: &str) -> Option<Vec<f64>> {
+    memories
+        .iter()
+        .map(|m| m.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()))
+        .collect()
 }
 
 fn extract_observable_scores(
@@ -855,32 +862,22 @@ fn extract_observable_scores(
     if memories.is_empty() {
         return (ConfidenceSignalSource::None, Vec::new());
     }
-    let dense: Vec<f64> = memories
-        .iter()
-        .filter_map(|m| m.get("dense_cosine").and_then(Value::as_f64))
-        .filter(|v| v.is_finite())
-        .collect();
-    if dense.len() == memories.len() {
+    if let Some(dense) = finite_scores(memories, "dense_cosine") {
         return (ConfidenceSignalSource::DenseCosine, dense);
     }
-    let activation: Vec<f64> = memories
-        .iter()
-        .filter_map(|m| m.get("score").and_then(Value::as_f64))
-        .filter(|v| v.is_finite())
-        .collect();
-    if activation.len() == memories.len() {
+    if let Some(activation) = finite_scores(memories, "score") {
         return (ConfidenceSignalSource::HybridActivation, activation);
     }
     // Use framing-stripped content tokens so filler words don't distort overlap.
-    let q_tokens = tokenize_content(query, true);
-    let q_tokens = if q_tokens.is_empty() {
-        tokenize_content(query, false)
-    } else {
-        q_tokens
-    };
+    let folded = folded(query);
+    let mut q_tokens = distinct(indexed_tokens(&folded, true));
+    if q_tokens.is_empty() {
+        q_tokens = distinct(indexed_tokens(&folded, false));
+    }
+    let mut hay = String::new();
     let lex: Vec<f64> = memories
         .iter()
-        .map(|m| lexical_candidate_score(&q_tokens, m))
+        .map(|m| lexical_candidate_score(&q_tokens, m, &mut hay))
         .collect();
     (ConfidenceSignalSource::LexicalOverlapFallback, lex)
 }
@@ -1168,9 +1165,15 @@ pub fn recall_with_abstention(
     evaluate_with_rescue(query, &baseline, mode, cfg, |rescue_q, cap| {
         let rescue_limit = limit.min(cap).max(1);
         match crate::recall(c, rescue_q, project, rescue_limit, models, tags) {
-            Ok(out) => {
-                let memories = out["memories"].as_array().cloned().unwrap_or_default();
-                let r_mode = out["mode"].as_str().unwrap_or("unknown").to_string();
+            Ok(mut out) => {
+                let memories = match out["memories"].take() {
+                    Value::Array(memories) => memories,
+                    _ => Vec::new(),
+                };
+                let r_mode = match out["mode"].take() {
+                    Value::String(mode) => mode,
+                    _ => "unknown".to_string(),
+                };
                 if memories.is_empty() {
                     RescueAttemptResult::Empty
                 } else {
@@ -1183,4 +1186,36 @@ pub fn recall_with_abstention(
             Err(_) => RescueAttemptResult::ModelUnavailable,
         }
     })
+}
+
+#[cfg(test)]
+mod lexical_tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_folded_split_and_distinct() {
+        let folded = folded("Déjà the snake_case snake ΟΔΟΣ quick");
+        assert_eq!(
+            distinct(indexed_tokens(&folded, true)),
+            ["deja", "snake_case", "snake", "case", "οδος"]
+        );
+        assert_eq!(
+            distinct(content_tokens(&folded, false)),
+            ["deja", "snake_case", "snake", "οδος", "quick"]
+        );
+    }
+
+    #[test]
+    fn missing_technical_terms_lower_the_score() {
+        let score = |query: &[&str], text: &str, tags: &[&str]| {
+            lexical_candidate_score(
+                query,
+                &json!({"text": text, "tags": tags}),
+                &mut "stale".to_string(),
+            )
+        };
+        assert_eq!(score(&["worker", "port_42"], "Workers", &["PORT_42"]), 1.0);
+        assert_eq!(score(&["worker", "port_42"], "worker", &[]), 0.5 * 0.55);
+        assert_eq!(score(&["stale"], "", &[]), 0.0);
+    }
 }

@@ -162,6 +162,7 @@ mod tests {
 
     const ELF: &[u8] = b"\x7fELF\x02\x01\x01\0";
 
+    #[allow(clippy::unwrap_used)]
     fn write_exec(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();

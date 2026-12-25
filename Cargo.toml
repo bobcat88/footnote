@@ -86,6 +86,8 @@ tree-sitter-language = "0.1"
 smallvec = "1.16"
 zeroize = "1"
 rustc-hash = "2.1"
+# Opt-in global allocator of the engine (`--features mimalloc`, #964); MIT.
+mimalloc = { version = "0.1.52", default-features = false }
 
 [package]
 name = "footnote"
@@ -123,6 +125,9 @@ metal = ["gpu-module", "footnote-search/metal"]
 # Opt-in dynamic ONNX Runtime loading (#649): disables static linking and loads onnxruntime from `<state>/plugins/onnxruntime/`
 # (verified #388 plugin) or `ORT_DYLIB_PATH`. Default builds keep ONNX Runtime statically linked.
 ort-dynamic = ["footnote-search/ort-dynamic"]
+# mimalloc as the engine's Rust allocator (#964), for measurements: off by default and in every shipped build. C and C++
+# libraries (ONNX Runtime, SQLite, llama.cpp) stay on the system heap.
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 footnote-core.workspace = true
@@ -152,6 +157,7 @@ grep-searcher.workspace = true
 grep-regex.workspace = true
 zstd.workspace = true
 zeroize.workspace = true
+mimalloc = { workspace = true, optional = true }
 
 # Test targets are listed so that tests/lean_b.rs builds inside lean_suite only (#938).
 # scripts/check_repo_hygiene.py fails on a test file that no target lists.

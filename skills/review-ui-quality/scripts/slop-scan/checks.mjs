@@ -13,6 +13,30 @@ export function inPage(arg) {
   const shown = (e) => { const cs = getComputedStyle(e); return e.getClientRects().length > 0 && cs.display !== 'none' && cs.visibility !== 'hidden'; };
   const ownText = (e) => [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length >= 3);
   const FIELDS = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button]),select,textarea';
+  const PROSE_SKIP = new Set(['CODE', 'PRE', 'KBD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+  const INLINE_DISPLAY = new Set(['inline', 'contents']);
+  const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+  const isProseSkipped = (e) => {
+    for (let a = e; a && a !== document.body; a = a.parentElement) {
+      if (PROSE_SKIP.has(a.tagName)) return true;
+    }
+    return false;
+  };
+  const isVisuallyHidden = (e) => {
+    let op = 1;
+    for (let a = e; a && a !== document.body; a = a.parentElement) {
+      const s = getComputedStyle(a);
+      if (s.clip !== 'auto' || s.clipPath.startsWith('inset(50%')) return true;
+      op *= parseFloat(s.opacity);
+    }
+    return op <= 0.05;
+  };
+  const proseBlockOf = (e) => {
+    for (let a = e; a && a !== document.body; a = a.parentElement) {
+      if (!INLINE_DISPLAY.has(getComputedStyle(a).display)) return a;
+    }
+    return document.body;
+  };
   const fields = () => [...document.querySelectorAll(FIELDS)].filter(shown).slice(0, 20);
   const outermost = (list) => list.filter((e) => !list.some((o) => o !== e && o.contains(e)));
   const jsCands = () => outermost([...document.querySelectorAll('[aria-roledescription="carousel" i],[class*=carousel i],[class*=slider i],[class*=ticker i],[class*=rotator i],marquee')].filter(shown)).slice(0, 6);
@@ -121,6 +145,119 @@ export function inPage(arg) {
       return out;
     }
     case 'page': return { text: document.body.innerText, ipc: window.__slopIpcCalls || 0 };
+    case 'prose': {
+      const byEl = new Map();
+      const order = [];
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let n; (n = walker.nextNode());) {
+        const el = n.parentElement;
+        if (!el) continue;
+        if (isProseSkipped(el)) {
+          // Preserve a word boundary around skipped inline code/kbd without leaking its text.
+          const outer = proseBlockOf(el.closest('code,pre,kbd,script,style,noscript,template,svg')?.parentElement || el);
+          if (outer && byEl.has(outer)) byEl.get(outer).parts.push(' ');
+          continue;
+        }
+        if (!shown(el) || isVisuallyHidden(el)) continue;
+        const raw = n.textContent;
+        if (!raw || !raw.trim()) {
+          const blk = proseBlockOf(el);
+          if (byEl.has(blk)) byEl.get(blk).parts.push(' ');
+          continue;
+        }
+        const blk = proseBlockOf(el);
+        let rec = byEl.get(blk);
+        if (!rec) { rec = { el: blk, parts: [], nodes: [] }; byEl.set(blk, rec); order.push(rec); }
+        rec.parts.push(raw);
+        rec.nodes.push(n);
+      }
+      const blocks = [];
+      const saved = [];
+      for (const rec of order) {
+        const text = rec.parts.join('').replace(/\s+/g, ' ').trim();
+        if (!text || !/[\p{L}\p{N}]/u.test(text)) continue;
+        // Guard against Markdown parser constructs that would drop a UI line (leading >, |, or prose-ok).
+        let lintBody = text.replace(/^[>|]+\s*/, '').trim();
+        if (!lintBody || !/[\p{L}\p{N}]/u.test(lintBody)) continue;
+        // Prefix headings so prose-lint treats them as headings (e.g. P14-emoji, excluding P16-rhythm).
+        const lintText = HEADING_TAGS.has(rec.el.tagName) ? '# ' + lintBody : lintBody;
+        const excerpt = text.slice(0, 120);
+        blocks.push({ selector: P(rec.el), text, lintText, excerpt });
+        saved.push({ el: rec.el, nodes: rec.nodes });
+      }
+      window.__slopProseBlocks = saved;
+      return blocks;
+    }
+    case 'highlightProse': {
+      const styleId = '__slop-scan-prose-style';
+      if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') {
+        return { supported: false, ranges: 0, warnRanges: 0, failRanges: 0, layoutShift: false, fontSwap: false };
+      }
+      const saved = window.__slopProseBlocks || [];
+      const blockGrade = new Map();
+      for (const m of (arg.marks || [])) {
+        if (!Number.isInteger(m.index) || m.index < 0 || m.index >= saved.length) continue;
+        const prev = blockGrade.get(m.index);
+        if (prev !== 'FAIL') blockGrade.set(m.index, m.severity === 'FAIL' ? 'FAIL' : 'WARN');
+      }
+      const snap = () => {
+        const items = [];
+        for (const idx of blockGrade.keys()) {
+          const el = saved[idx].el;
+          const r = el.getBoundingClientRect();
+          items.push({ idx, x: r.left, y: r.top, w: r.width, h: r.height, font: getComputedStyle(el).fontFamily });
+        }
+        return { scrollHeight: document.documentElement.scrollHeight, items };
+      };
+      const before = snap();
+      let style = document.getElementById(styleId);
+      if (!style) {
+        style = document.createElement('style');
+        style.id = styleId;
+        style.textContent =
+          '::highlight(slop-prose-warn){text-decoration:underline wavy #d97706;text-decoration-thickness:2px;background-color:rgba(245,158,11,0.14)}' +
+          '::highlight(slop-prose-fail){text-decoration:underline wavy #dc2626;text-decoration-thickness:2px;background-color:rgba(220,38,38,0.16)}';
+        document.head.appendChild(style);
+      }
+      CSS.highlights.delete('slop-prose-warn');
+      CSS.highlights.delete('slop-prose-fail');
+      const warnRanges = [], failRanges = [];
+      for (const [idx, grade] of blockGrade.entries()) {
+        for (const node of saved[idx].nodes) {
+          if (!node.isConnected) continue;
+          const rg = document.createRange();
+          rg.selectNodeContents(node);
+          (grade === 'FAIL' ? failRanges : warnRanges).push(rg);
+        }
+      }
+      if (warnRanges.length) CSS.highlights.set('slop-prose-warn', new Highlight(...warnRanges));
+      if (failRanges.length) CSS.highlights.set('slop-prose-fail', new Highlight(...failRanges));
+      const after = snap();
+      const layoutShift = Math.abs(before.scrollHeight - after.scrollHeight) > 0.01 ||
+        before.items.some((b, i) => {
+          const a = after.items[i];
+          return Math.abs(b.x - a.x) > 0.01 || Math.abs(b.y - a.y) > 0.01 ||
+            Math.abs(b.w - a.w) > 0.01 || Math.abs(b.h - a.h) > 0.01;
+        });
+      const fontSwap = before.items.some((b, i) => b.font !== after.items[i].font);
+      return {
+        supported: true,
+        ranges: warnRanges.length + failRanges.length,
+        warnRanges: warnRanges.length,
+        failRanges: failRanges.length,
+        layoutShift,
+        fontSwap,
+      };
+    }
+    case 'clearProseHighlights': {
+      document.getElementById('__slop-scan-prose-style')?.remove();
+      if (typeof CSS !== 'undefined' && CSS.highlights) {
+        CSS.highlights.delete('slop-prose-warn');
+        CSS.highlights.delete('slop-prose-fail');
+      }
+      delete window.__slopProseBlocks;
+      return null;
+    }
   }
   return null;
 }

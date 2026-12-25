@@ -8,12 +8,14 @@ it made every distribution of this tool copyleft.
 import ctypes
 import importlib.metadata
 import json
+import math
 from pathlib import Path
 import sys
 
 MAX_CHARS = 1_000_000
 MAX_PAGES = 100
 MAX_PIXELS = 20_000_000
+MAX_OUTPUT_BYTES = 8_000_000
 OCR_MIN_TEXT_CHARS = 80
 OCR_IMAGE_AREA_RATIO = 0.25
 MAX_FORM_DEPTH = 16
@@ -48,17 +50,21 @@ def _inspect_page_objects(pdfium_c, page, page_area):
         if obj_type == pdfium_c.FPDF_PAGEOBJ_IMAGE:
             has_images = True
             has_non_text = True
-            if page_area > 0.0 and pdfium_c.FPDFPageObj_GetBounds(
-                obj_handle,
-                ctypes.byref(left),
-                ctypes.byref(bottom),
-                ctypes.byref(right),
-                ctypes.byref(top),
+            if (
+                math.isfinite(page_area)
+                and page_area > 0.0
+                and pdfium_c.FPDFPageObj_GetBounds(
+                    obj_handle,
+                    ctypes.byref(left),
+                    ctypes.byref(bottom),
+                    ctypes.byref(right),
+                    ctypes.byref(top),
+                )
             ):
                 w = abs(float(right.value) - float(left.value))
                 h = abs(float(top.value) - float(bottom.value))
                 ratio = (w * h * area_scale) / page_area
-                if ratio > max_ratio:
+                if math.isfinite(ratio) and ratio > max_ratio:
                     max_ratio = ratio
         elif obj_type == pdfium_c.FPDF_PAGEOBJ_FORM:
             if depth >= MAX_FORM_DEPTH:
@@ -69,7 +75,7 @@ def _inspect_page_objects(pdfium_c, page, page_area):
                     float(matrix.a) * float(matrix.d)
                     - float(matrix.b) * float(matrix.c)
                 )
-                if det > 0.0:
+                if math.isfinite(det) and det > 0.0:
                     child_scale = area_scale * det
             child_count = pdfium_c.FPDFFormObj_CountObjects(obj_handle)
             for idx in range(max(child_count, 0)):
@@ -167,7 +173,15 @@ def extract(path):
                     finally:
                         textpage.close()
                     width, height = page.get_size()
-                    page_area = abs(float(width) * float(height))
+                    width_f, height_f = float(width), float(height)
+                    page_area = abs(width_f * height_f)
+                    if (
+                        not math.isfinite(width_f)
+                        or not math.isfinite(height_f)
+                        or not math.isfinite(page_area)
+                        or page_area <= 0.0
+                    ):
+                        raise ValueError('invalid PDF page area')
                     has_images, max_ratio, has_non_text = _inspect_page_objects(
                         pdfium_c, page, page_area
                     )
@@ -175,7 +189,12 @@ def extract(path):
                         # abs(): a negative or flipped page box must not turn the scale into a complex number.
                         scale = min(2.0, (MAX_PIXELS / max(page_area, 1.0)) ** 0.5 * 0.9)
                         # Check the size before PDFium allocates the bitmap, not after.
-                        if page_area * scale * scale > MAX_PIXELS:
+                        if (
+                            not math.isfinite(scale)
+                            or scale <= 0.0
+                            or not math.isfinite(page_area * scale * scale)
+                            or page_area * scale * scale > MAX_PIXELS
+                        ):
                             raise ValueError('image pixel limit exceeded')
                         bitmap = page.render(scale=scale)
                         try:
@@ -184,9 +203,10 @@ def extract(path):
                             bitmap.close()
                         # Keep layer text and OCR as separately marked evidence.
                         if extra.strip():
-                            if len(text) + len(extra) > remaining:
+                            marker = '\n[OCR transcription, may contain errors]\n'
+                            if len(text) + len(marker) + len(extra) > remaining:
                                 raise ValueError('extracted text limit exceeded')
-                            text += '\n[OCR transcription, may contain errors]\n' + extra
+                            text += marker + extra
                     pages.append({'page': n + 1, 'text': text})
                     total_chars += len(text)
                     if total_chars > MAX_CHARS:
@@ -250,9 +270,29 @@ def _extract_exceptions():
     return tuple(types)
 
 
+def _encode_json(value):
+    """Serialize `value` as UTF-8 JSON within MAX_OUTPUT_BYTES (keeps astral Unicode at 4 bytes/char)."""
+    payload = (json.dumps(value, ensure_ascii=False) + '\n').encode('utf-8')
+    if len(payload) > MAX_OUTPUT_BYTES:
+        raise ValueError('extracted output limit exceeded')
+    return payload
+
+
+def _write_json(payload):
+    buf = getattr(sys.stdout, 'buffer', None)
+    if buf is not None:
+        buf.write(payload)
+        buf.flush()
+    else:
+        sys.stdout.write(payload.decode('utf-8'))
+        sys.stdout.flush()
+
+
 if __name__ == '__main__':
     try:
-        value = extract(Path(sys.argv[1]))
+        payload = _encode_json(extract(Path(sys.argv[1])))
     except _extract_exceptions() as exc:
-        value = {'status': 'failed', 'error': type(exc).__name__, 'extractor': 'local-extractor-v1', 'pages': []}
-    print(json.dumps(value, ensure_ascii=True))
+        payload = _encode_json(
+            {'status': 'failed', 'error': type(exc).__name__, 'extractor': 'local-extractor-v1', 'pages': []}
+        )
+    _write_json(payload)

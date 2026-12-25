@@ -483,17 +483,12 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     }
 
     let store_snapshot = load_store(state);
+    #[cfg(windows)]
     let existing = store_snapshot.projects.get(&key).or_else(|| {
-        #[cfg(windows)]
-        {
-            legacy_project_key(&store_snapshot, &key)
-                .and_then(|old| store_snapshot.projects.get(old))
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
+        legacy_project_key(&store_snapshot, &key).and_then(|old| store_snapshot.projects.get(old))
     });
+    #[cfg(not(windows))]
+    let existing = store_snapshot.projects.get(&key);
     let consent = existing.and_then(|p| p.consent);
 
     let (hosts, doc_hosts, pre_resolved) = if crawler_enabled && (yes || consent != Some(false)) {

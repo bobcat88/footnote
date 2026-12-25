@@ -15,11 +15,13 @@
 //!   recall outputs (`kind`, `tags`, `text`, `observed_at`, `score`).
 //! - **Zero memory mutation:** Never writes to SQLite, memory rows, tags, or metadata.
 
+use aho_corasick::AhoCorasick;
 use anyhow::{Result, bail};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 #[cfg(test)]
 pub mod eval;
@@ -1757,7 +1759,15 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
-fn fold_accents(s: &str) -> String {
+/// Lowercase `s` and fold its accents, borrowing when it is already lowercase ASCII.
+fn fold_accents(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        return if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(s)
+        };
+    }
     let mut out = String::with_capacity(s.len());
     for ch in s.chars().flat_map(char::to_lowercase) {
         match ch {
@@ -1774,41 +1784,84 @@ fn fold_accents(s: &str) -> String {
             other => out.push(other),
         }
     }
+    Cow::Owned(out)
+}
+
+/// The normalized words of `s`, each with a space on both sides (`" word word "`), or a single
+/// space when there is none.
+fn padded_words(s: &str) -> String {
+    let folded = fold_accents(s);
+    let mut out = String::with_capacity(folded.len() + 2);
+    out.push(' ');
+    for tok in folded.split(|c: char| !c.is_alphanumeric()) {
+        if !tok.is_empty() {
+            out.push_str(tok);
+            out.push(' ');
+        }
+    }
     out
 }
 
-fn normalized_words_vec(s: &str) -> Vec<String> {
-    let folded = fold_accents(s);
-    folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(str::to_string)
-        .collect()
+const RULE_COUNT: usize = PHRASE_RULES.len() + WORD_RULES.len();
+
+fn rules() -> impl Iterator<Item = &'static Rule> {
+    PHRASE_RULES.iter().chain(WORD_RULES)
 }
 
-fn is_error_code_signal(raw_token: &str) -> bool {
+#[expect(clippy::expect_used, reason = "static cue lists are infallible")]
+fn build_automaton(patterns: impl Iterator<Item = &'static str>) -> AhoCorasick {
+    AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::Standard)
+        .build(patterns)
+        .expect("static intent cues build")
+}
+
+/// Every phrase and word rule; the pattern index is the position in [`rules`].
+fn rule_automaton() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        // A word rule matches one whole word, so it must not span several.
+        debug_assert!(rules().all(|r| r.is_phrase == r.pattern.contains(' ')));
+        build_automaton(rules().map(|r| r.pattern))
+    })
+}
+
+/// The [`intent_text_cues`] of `intent`, in order.
+fn cue_automaton(intent: QueryIntent) -> &'static AhoCorasick {
+    static ACS: [OnceLock<AhoCorasick>; 5] = [const { OnceLock::new() }; 5];
+    ACS[intent as usize].get_or_init(|| build_automaton(intent_text_cues(intent).iter().copied()))
+}
+
+/// Mark in `hit` every pattern found as whole words in a [`padded_words`] buffer. Matches may
+/// overlap: `why did we` and `we fix` can share a word.
+fn mark_whole_word_matches(ac: &AhoCorasick, padded: &str, hit: &mut [bool]) {
+    let bytes = padded.as_bytes();
+    for m in ac.find_overlapping_iter(padded) {
+        // Patterns never start or end with a space and the buffer does, so both neighbours exist.
+        if bytes[m.start() - 1] == b' ' && bytes[m.end()] == b' ' {
+            hit[m.pattern().as_usize()] = true;
+        }
+    }
+}
+
+/// The cleaned error code when `raw_token` is one.
+fn error_code_signal(raw_token: &str) -> Option<String> {
     let lower = fold_accents(raw_token);
     let cleaned = lower.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-    if ERROR_CODE_TOKENS.contains(&cleaned) {
-        return true;
-    }
-    if cleaned.starts_with("err_") && cleaned.len() > 4 {
-        return true;
-    }
-    if cleaned.starts_with("0x")
-        && cleaned.len() >= 4
-        && cleaned[2..].chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return true;
-    }
-    false
+    let is_code = ERROR_CODE_TOKENS.contains(&cleaned)
+        || (cleaned.starts_with("err_") && cleaned.len() > 4)
+        || (cleaned.len() >= 4
+            && cleaned
+                .strip_prefix("0x")
+                .is_some_and(|hex| hex.chars().all(|c| c.is_ascii_hexdigit())));
+    is_code.then(|| cleaned.to_string())
 }
 
 /// Deterministically classify a query string into a [`QueryIntent`] with explicit explanations.
 #[must_use]
 pub fn classify_intent(query: &str, cfg: &IntentRankingConfig) -> IntentClassification {
-    let words = normalized_words_vec(query);
-    if words.is_empty() {
+    let padded = padded_words(query);
+    if padded.len() == 1 {
         return IntentClassification {
             intent: QueryIntent::Neutral,
             confidence: 0.0,
@@ -1817,48 +1870,26 @@ pub fn classify_intent(query: &str, cfg: &IntentRankingConfig) -> IntentClassifi
         };
     }
 
-    let padded = format!(" {} ", words.join(" "));
-    let word_set: HashSet<&str> = words.iter().map(String::as_str).collect();
-    let mut matched = Vec::new();
-    let mut seen_features = HashSet::new();
+    let mut hit = [false; RULE_COUNT];
+    mark_whole_word_matches(rule_automaton(), &padded, &mut hit);
+    let mut matched: Vec<MatchedFeature> = rules()
+        .zip(hit)
+        .filter(|(_, hit)| *hit)
+        .map(|(rule, _)| MatchedFeature {
+            intent: rule.intent,
+            feature: rule.feature,
+            weight: rule.weight,
+            evidence: rule.pattern.to_string(),
+        })
+        .collect();
 
-    for rule in PHRASE_RULES {
-        let needle = format!(" {} ", rule.pattern);
-        if rule.is_phrase && padded.contains(&needle) && seen_features.insert(rule.feature) {
-            matched.push(MatchedFeature {
-                intent: rule.intent,
-                feature: rule.feature,
-                weight: rule.weight,
-                evidence: rule.pattern.to_string(),
-            });
-        }
-    }
-
-    for rule in WORD_RULES {
-        if !rule.is_phrase && word_set.contains(rule.pattern) && seen_features.insert(rule.feature)
-        {
-            matched.push(MatchedFeature {
-                intent: rule.intent,
-                feature: rule.feature,
-                weight: rule.weight,
-                evidence: rule.pattern.to_string(),
-            });
-        }
-    }
-
-    for tok in query.split_whitespace() {
-        if is_error_code_signal(tok) && seen_features.insert("signal:error_code") {
-            let cleaned = fold_accents(tok)
-                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
-                .to_string();
-            matched.push(MatchedFeature {
-                intent: QueryIntent::ErrorFix,
-                feature: "signal:error_code",
-                weight: 1.15,
-                evidence: cleaned,
-            });
-            break;
-        }
+    if let Some(evidence) = query.split_whitespace().find_map(error_code_signal) {
+        matched.push(MatchedFeature {
+            intent: QueryIntent::ErrorFix,
+            feature: "signal:error_code",
+            weight: 1.15,
+            evidence,
+        });
     }
 
     // Sort deterministically: intent enum order, weight descending, feature name ascending.
@@ -1984,6 +2015,9 @@ fn intent_tags(intent: QueryIntent) -> &'static [&'static str] {
         QueryIntent::Neutral => &[],
     }
 }
+
+/// Length of the longest [`intent_text_cues`] list.
+const MAX_TEXT_CUES: usize = 23;
 
 fn intent_text_cues(intent: QueryIntent) -> &'static [&'static str] {
     match intent {
@@ -2155,7 +2189,7 @@ fn score_candidate_affinity(
     if let Some(arr) = mem["tags"].as_array() {
         for tag in arr.iter().filter_map(Value::as_str) {
             let folded = fold_accents(tag);
-            if wanted_tags.contains(&folded.as_str()) {
+            if wanted_tags.contains(&folded.as_ref()) {
                 tag_hits += 1;
                 reasons.push(format!("tag:{folded}"));
             }
@@ -2167,16 +2201,17 @@ fn score_candidate_affinity(
     }
 
     let text = mem["text"].as_str().unwrap_or("");
-    let text_words = normalized_words_vec(text);
-    let text_padded = format!(" {} ", text_words.join(" "));
+    let mut hit = [false; MAX_TEXT_CUES];
+    mark_whole_word_matches(cue_automaton(intent), &padded_words(text), &mut hit);
     let mut cue_hits = 0usize;
-    for cue in intent_text_cues(intent) {
-        let needle = format!(" {cue} ");
-        if text_padded.contains(&needle) {
-            cue_hits += 1;
-            if cue_hits <= 3 {
-                reasons.push(format!("cue:{cue}"));
-            }
+    for (cue, _) in intent_text_cues(intent)
+        .iter()
+        .zip(hit)
+        .filter(|(_, hit)| *hit)
+    {
+        cue_hits += 1;
+        if cue_hits <= 3 {
+            reasons.push(format!("cue:{cue}"));
         }
     }
     if cue_hits > 0 {
@@ -2247,7 +2282,7 @@ pub fn rerank_candidates(
         .fold(0.0f64, f64::max);
     let recency_norms = compute_recency_norms(memories);
 
-    let mut scored: Vec<(usize, Value, f64, f64, f64, Vec<String>)> = memories
+    let mut scored: Vec<(usize, f64, f64, f64, Vec<String>)> = memories
         .iter()
         .enumerate()
         .map(|(idx, mem)| {
@@ -2259,27 +2294,20 @@ pub fn rerank_candidates(
             let (affinity, reasons) =
                 score_candidate_affinity(classification.intent, mem, recency_norms[idx], cfg);
             let combined = base_signal + classification.confidence * affinity;
-            (idx, mem.clone(), base_signal, affinity, combined, reasons)
+            (idx, base_signal, affinity, combined, reasons)
         })
         .collect();
 
-    scored.sort_by(|a, b| {
-        b.4.total_cmp(&a.4)
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| {
-                b.1["id"]
-                    .as_i64()
-                    .unwrap_or(0)
-                    .cmp(&a.1["id"].as_i64().unwrap_or(0))
-            })
-    });
+    // `idx` is unique, so this order is total.
+    scored.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
 
     let top = scored.into_iter().take(limit);
     let mut out = Vec::with_capacity(limit.min(memories.len()));
     let mut expl = Vec::with_capacity(limit.min(memories.len()));
-    for (final_rank, (baseline_rank, mem, base_signal, intent_affinity, combined_score, reasons)) in
+    for (final_rank, (baseline_rank, base_signal, intent_affinity, combined_score, reasons)) in
         top.enumerate()
     {
+        let mem = &memories[baseline_rank];
         expl.push(RankExplanation {
             id: mem["id"].as_i64().unwrap_or(0),
             baseline_rank,
@@ -2289,7 +2317,7 @@ pub fn rerank_candidates(
             combined_score: round4(combined_score),
             affinity_reasons: reasons,
         });
-        out.push(mem);
+        out.push(mem.clone());
     }
 
     (out, true, expl)
@@ -2360,9 +2388,9 @@ pub fn recall_with_intent(
             };
             let raw = crate::recall(c, query, project, fetch_limit, models, tags)?;
             let recall_mode = raw["mode"].as_str().unwrap_or("unknown").to_string();
-            let candidates = raw["memories"].as_array().cloned().unwrap_or_default();
+            let candidates = raw["memories"].as_array().map_or(&[][..], Vec::as_slice);
             let (memories, reranked, rank_explanations) =
-                rerank_candidates(&candidates, &classification, limit, cfg);
+                rerank_candidates(candidates, &classification, limit, cfg);
             Ok(IntentRecallResult {
                 mode,
                 classification,
@@ -2373,5 +2401,68 @@ pub fn recall_with_intent(
                 rank_explanations,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod automaton_tests {
+    use super::*;
+
+    fn matched(ac: &AhoCorasick, patterns: &[&str], text: &str) -> Vec<bool> {
+        let mut hit = vec![false; patterns.len()];
+        mark_whole_word_matches(ac, &padded_words(text), &mut hit);
+        hit
+    }
+
+    #[test]
+    fn automatons_match_like_a_padded_contains() {
+        let mut sets: Vec<(&AhoCorasick, Vec<&str>)> =
+            vec![(rule_automaton(), rules().map(|r| r.pattern).collect())];
+        for intent in QueryIntent::ACTIVE {
+            sets.push((cue_automaton(intent), intent_text_cues(intent).to_vec()));
+        }
+        for (ac, patterns) in &sets {
+            for (i, a) in patterns.iter().enumerate() {
+                let b = patterns[(i * 7 + 3) % patterns.len()];
+                for text in [
+                    format!("{a} {b}"),
+                    format!("x{a} {b}s"),
+                    format!("{}, {}!", a.to_uppercase(), b.replace(' ', "-")),
+                    a.split(' ')
+                        .next_back()
+                        .map_or(String::new(), |w| format!("{a} {w} {b}")),
+                ] {
+                    let padded = padded_words(&text);
+                    let want: Vec<bool> = patterns
+                        .iter()
+                        .map(|p| padded.contains(&format!(" {p} ")))
+                        .collect();
+                    assert_eq!(matched(ac, patterns, &text), want, "{text:?}");
+                }
+            }
+            assert!(!matched(ac, patterns, "").contains(&true));
+        }
+    }
+
+    #[test]
+    fn overlapping_phrases_both_match() {
+        let patterns = ["why did we", "we fix", "fix"];
+        let ac = build_automaton(patterns.into_iter());
+        assert_eq!(matched(&ac, &patterns, "Why did we fix it?"), [true; 3]);
+    }
+
+    #[test]
+    fn rule_features_are_unique() {
+        let features: std::collections::HashSet<&str> = rules().map(|r| r.feature).collect();
+        assert_eq!(features.len(), RULE_COUNT);
+        let longest = QueryIntent::ACTIVE.map(|i| intent_text_cues(i).len());
+        assert_eq!(longest.into_iter().max(), Some(MAX_TEXT_CUES));
+    }
+
+    #[test]
+    fn fold_accents_borrows_lowercase_ascii() {
+        assert!(matches!(fold_accents("err_foo 42"), Cow::Borrowed(_)));
+        assert_eq!(fold_accents("ERR_Foo"), "err_foo");
+        assert_eq!(fold_accents("Déjà ŒUVRE"), "deja oeuvre");
     }
 }

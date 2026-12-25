@@ -10,13 +10,15 @@
 //!
 //! Note on `crates/memory/src/recall.rs`: for `limit <= 20` with `per_session = None`,
 //! the unchanged recall engine clamps its internal backend search `fetch_limit` to `20`
-//! while truncating winners/hydration to `limit`. This prototype records requested depth,
-//! hydrated row count, recall call count, and real wall-clock latency without modifying
-//! `recall.rs`.
+//! while truncating winners/hydration to `limit`. [`recall_with_adaptive_depth`] therefore
+//! ranks once and slices both depths from that pass (#973). The recorded requested depth, row
+//! count and recall call count stay logical: they count what the policy asked for.
 
 use anyhow::{Result, bail};
 use rusqlite::Connection;
+use rustc_hash::FxHashSet;
 use serde_json::{Value, json};
+use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -310,7 +312,7 @@ pub struct DepthPolicyResult {
     pub memories: Vec<Value>,
     pub initial_depth: usize,
     pub final_depth: usize,
-    /// Number of recall engine calls performed (`1` normally, `2` if expanded once).
+    /// Number of depths requested from the recall engine (`1` normally, `2` if expanded once).
     pub recall_calls: usize,
     /// Number of expansion calls performed (`0` or `1`; strictly `<= HARD_MAX_EXPANSIONS`).
     pub expansions: usize,
@@ -368,79 +370,95 @@ fn is_stopword(w: &str) -> bool {
     )
 }
 
-fn tokenize_query(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-        let lower = raw.trim_matches(|c| c == '_' || c == '-').to_lowercase();
-        if lower.len() < 2 || is_stopword(&lower) {
-            continue;
-        }
-        if seen.insert(lower.clone()) {
-            out.push(lower);
-        }
+/// Append `s` to `buf`, lowercased exactly as [`str::to_lowercase`] does.
+fn push_lowercase(buf: &mut String, s: &str) {
+    if s.is_ascii() {
+        let start = buf.len();
+        buf.push_str(s);
+        buf[start..].make_ascii_lowercase();
+    } else {
+        buf.push_str(&s.to_lowercase());
+    }
+}
+
+fn split_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|raw| raw.trim_matches(['_', '-']))
+        .filter(|tok| !tok.is_empty())
+}
+
+/// The query's lowercased tokens, separated by spaces. Tokens are lowercased one by one, after the
+/// split: lowercasing can add a non-alphanumeric mark (`İ`) that must not split a token.
+fn lowercase_query_tokens(query: &str) -> String {
+    let mut out = String::with_capacity(query.len() + 1);
+    for tok in split_tokens(query) {
+        push_lowercase(&mut out, tok);
+        out.push(' ');
     }
     out
 }
 
-fn candidate_lexical_score(q_tokens: &[String], memory: &Value) -> f64 {
+/// Distinct content tokens of a [`lowercase_query_tokens`] buffer, in query order.
+fn content_tokens(lowered: &str) -> Vec<&str> {
+    let mut seen = FxHashSet::default();
+    lowered
+        .split(' ')
+        .filter(|tok| tok.len() >= 2 && !is_stopword(tok) && seen.insert(*tok))
+        .collect()
+}
+
+/// Share of `q_tokens` found in the memory's text and tags. `hay` is scratch space reused across candidates.
+fn candidate_lexical_score(q_tokens: &[&str], memory: &Value, hay: &mut String) -> f64 {
     if q_tokens.is_empty() {
         return 0.0;
     }
-    let text = memory["text"].as_str().unwrap_or("");
-    let mut hay = String::with_capacity(text.len() + 32);
-    hay.push_str(&text.to_lowercase());
+    hay.clear();
+    push_lowercase(hay, memory["text"].as_str().unwrap_or(""));
     if let Some(tags) = memory["tags"].as_array() {
-        for tag in tags {
-            if let Some(t) = tag.as_str() {
-                hay.push(' ');
-                hay.push_str(&t.to_lowercase());
-            }
+        for tag in tags.iter().filter_map(Value::as_str) {
+            hay.push(' ');
+            push_lowercase(hay, tag);
         }
     }
-    let hay_tokens: HashSet<String> = hay
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .map(|s| s.trim_matches(|c| c == '_' || c == '-').to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let matched = q_tokens
+    let mut unmatched: SmallVec<[&str; 16]> = SmallVec::from_slice(q_tokens);
+    for ht in split_tokens(hay) {
+        unmatched.retain(|tok| {
+            ht != *tok
+                && !(ht.len() >= 4
+                    && tok.len() >= 4
+                    && (ht.starts_with(*tok) || tok.starts_with(ht)))
+        });
+        if unmatched.is_empty() {
+            break;
+        }
+    }
+    (q_tokens.len() - unmatched.len()) as f64 / q_tokens.len() as f64
+}
+
+/// The finite number at `key` of every memory, or `None` at the first memory without one.
+fn finite_scores(memories: &[Value], key: &str) -> Option<Vec<f64>> {
+    memories
         .iter()
-        .filter(|tok| {
-            hay_tokens.contains(tok.as_str())
-                || hay_tokens.iter().any(|ht| {
-                    ht.len() >= 4
-                        && tok.len() >= 4
-                        && (ht.starts_with(tok.as_str()) || tok.starts_with(ht.as_str()))
-                })
-        })
-        .count();
-    matched as f64 / q_tokens.len() as f64
+        .map(|m| m.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()))
+        .collect()
 }
 
 fn extract_scores(query: &str, memories: &[Value]) -> (DepthSignalSource, Vec<f64>) {
     if memories.is_empty() {
         return (DepthSignalSource::None, Vec::new());
     }
-    let dense: Vec<f64> = memories
-        .iter()
-        .filter_map(|m| m.get("dense_cosine").and_then(Value::as_f64))
-        .filter(|v| v.is_finite())
-        .collect();
-    if dense.len() == memories.len() {
+    if let Some(dense) = finite_scores(memories, "dense_cosine") {
         return (DepthSignalSource::DenseCosine, dense);
     }
-    let activation: Vec<f64> = memories
-        .iter()
-        .filter_map(|m| m.get("score").and_then(Value::as_f64))
-        .filter(|v| v.is_finite())
-        .collect();
-    if activation.len() == memories.len() {
+    if let Some(activation) = finite_scores(memories, "score") {
         return (DepthSignalSource::HybridActivation, activation);
     }
-    let q_tokens = tokenize_query(query);
+    let lowered = lowercase_query_tokens(query);
+    let q_tokens = content_tokens(&lowered);
+    let mut hay = String::new();
     let lex: Vec<f64> = memories
         .iter()
-        .map(|m| candidate_lexical_score(&q_tokens, m))
+        .map(|m| candidate_lexical_score(&q_tokens, m, &mut hay))
         .collect();
     (DepthSignalSource::LexicalOverlapFallback, lex)
 }
@@ -703,7 +721,54 @@ pub fn recall_with_adaptive_depth(
     mode: DepthPolicyMode,
     cfg: &DepthPolicyConfig,
 ) -> Result<DepthPolicyResult> {
-    evaluate_with_depth_policy(query, mode, cfg, |depth| {
-        crate::recall(c, query, project, depth, models, tags)
-    })
+    cfg.validate()?;
+    if mode == DepthPolicyMode::FixedBaseline
+        || cfg.expanded_depth > crate::recall::SHARED_FETCH_DEPTH
+    {
+        return evaluate_with_depth_policy(query, mode, cfg, |depth| {
+            crate::recall(c, query, project, depth, models, tags)
+        });
+    }
+    // One search and ranking pass serves both depths; rows past the initial depth are hydrated
+    // only if the policy expands.
+    crate::recall::recall_ranked(
+        c,
+        query,
+        project,
+        cfg.expanded_depth,
+        models,
+        tags,
+        |ranked| {
+            let mut hydrated: Vec<Value> = Vec::new();
+            evaluate_with_depth_policy(query, mode, cfg, |depth| {
+                let end = depth.min(ranked.len());
+                if hydrated.len() < end {
+                    hydrated.extend(ranked.entries(hydrated.len()..end)?);
+                }
+                Ok(ranked.response(hydrated[..end].to_vec()))
+            })
+        },
+    )
+}
+
+#[cfg(test)]
+mod lexical_tests {
+    use super::*;
+
+    #[test]
+    fn lexical_score_keeps_unicode_and_prefix_rules() {
+        let score = |query: &str, text: &str, tags: &[&str]| {
+            let lowered = lowercase_query_tokens(query);
+            let memory = json!({"text": text, "tags": tags});
+            candidate_lexical_score(&content_tokens(&lowered), &memory, &mut "stale".to_string())
+        };
+        assert_eq!(score("the DEPLOY deploy", "Deploys daily", &[]), 1.0);
+        assert_eq!(score("ops port", "port 80", &["OPS"]), 1.0);
+        assert_eq!(score("log port", "logs only", &[]), 0.0);
+        assert_eq!(score("ΟΔΟΣ", "ΟΔΟΣ", &[]), 1.0);
+        // The query keeps the combining dot inside its token; the text splits on it.
+        assert_eq!(lowercase_query_tokens("İx"), "i\u{307}x ");
+        assert_eq!(score("the", "the", &[]), 0.0);
+        assert_eq!(score("stale", "fresh", &[]), 0.0);
+    }
 }

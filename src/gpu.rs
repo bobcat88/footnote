@@ -490,10 +490,7 @@ fn is_footnote_pid(pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn stop_footnote_pid(pid: u32, expected_start: u64) -> bool {
-    if !stop_linux_pid_if(pid, expected_start, is_footnote_pid) {
-        return false;
-    }
-    true
+    stop_linux_pid_if(pid, expected_start, is_footnote_pid)
 }
 
 #[cfg(target_os = "linux")]

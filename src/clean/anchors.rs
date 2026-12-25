@@ -100,7 +100,7 @@ fn find_code_db_with_index(
 }
 
 /// Locate the Code Graph SQLite DB for `root` in `<state>/code/` without requiring the `code` feature (#86).
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn find_code_db(state: &Path, root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
     find_code_db_with_index(state, root, explicit, &mut None)
 }

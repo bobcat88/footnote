@@ -34,6 +34,14 @@ pub(super) fn check_identity(expected: &str, encoded: &Encoded) -> Result<()> {
 pub(super) type Shared = std::sync::Arc<Mutex<crate::encoder::Encoder>>;
 pub(super) static ENCODERS: OnceLock<Mutex<HashMap<PathBuf, (String, Shared)>>> = OnceLock::new();
 
+static EXTRA_HEAP_TRIM: OnceLock<fn()> = OnceLock::new();
+
+/// Register an optional allocator trim hook (such as `mi_collect(true)` when the binary enables
+/// `mimalloc`, #964) so `trim_allocator_heap()` can release Rust heap pages too.
+pub fn register_heap_trim_hook(hook: fn()) {
+    let _ = EXTRA_HEAP_TRIM.set(hook);
+}
+
 /// Return freed heap arenas to the OS on glibc Linux and compact the process heap on Windows
 /// after dropping ONNX sessions and matrices (#397, #687).
 pub(crate) fn trim_allocator_heap() {
@@ -59,6 +67,9 @@ pub(crate) fn trim_allocator_heap() {
             // SAFETY: `heap` is the non-null default process heap handle returned by `GetProcessHeap()`, and `0` is the valid default flags value for `HeapCompact`.
             let _ = unsafe { HeapCompact(heap, 0) };
         }
+    }
+    if let Some(hook) = EXTRA_HEAP_TRIM.get() {
+        hook();
     }
 }
 

@@ -83,6 +83,7 @@ Tells that make an interface look machine-made, each with a check. This is the o
 - **SL-32** measures text gutters per top-level block, ignoring screen-reader text and real horizontal scrollers. Not checked: grids gaining columns, hero fit.
 - **SL-33** looks for red, yellow and green dots in one parent.
 - **SL-30** stays with the critic: whether a number was invented can't be seen from the page.
+- **Prose check** extracts visible rendered prose text nodes (skipping `<code>`, `<pre>`, `<kbd>`, `<script>`, `<style>`, `<noscript>`, `<template>`, `<svg>`, and hidden/sr-only text) and passes them to `footnote prose-lint check --profile web --json --no-config`. If `footnote` is missing, it records `PROSE-LINT` under `notRun`. Findings carry `ruleId`, `verb`, `selector`, and `excerpt` in `slop.json`. `--annotate-prose <png>` paints wavy underlines via `CSS.highlights` + `::highlight(...)` onto a separate debug PNG with zero layout shift and zero font swap, then removes the overlay.
 
 `scripts/design-check` measures the craft rules: hit targets, motion under reduced motion, visible focus, contrast, card and list alignment, icon sizing, default-looking controls, hover and pressed states, state transitions. Profiles: `generic`, `apple`, `material`. Exit 1 on any fail.
 

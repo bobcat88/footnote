@@ -94,6 +94,12 @@ use footnote_memory as memory;
 use footnote_search::lexical;
 use footnote_search::{records, semantic};
 
+/// Opt-in allocator (#964). `footnote-memory`'s counting allocator is compiled only into that crate's own tests, so the two
+/// never meet in one binary.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Whether the top-level CLI subcommand starts a long-lived resident daemon or MCP server.
 #[cfg_attr(all(windows, target_env = "msvc"), allow(dead_code))]
 fn is_daemon_or_mcp_command<I, S>(args: I) -> bool
@@ -149,6 +155,8 @@ fn tune_daemon_allocator_if_needed() {
 /// MSVC builds link with an 8 MB main-thread stack (build.rs), so the command runs on the main thread (#247).
 #[cfg(all(windows, target_env = "msvc"))]
 fn main() {
+    #[cfg(feature = "mimalloc")]
+    semantic::register_heap_trim_hook(daemon::trim_rust_allocator);
     app::run();
 }
 
@@ -157,6 +165,8 @@ fn main() {
 /// process with its code.
 #[cfg(not(all(windows, target_env = "msvc")))]
 fn main() {
+    #[cfg(feature = "mimalloc")]
+    semantic::register_heap_trim_hook(daemon::trim_rust_allocator);
     if app::try_fast_path() {
         return;
     }

@@ -71,8 +71,25 @@ impl Drop for SessionGuard {
 pub(crate) const DEFAULT_IDLE_SECONDS: u64 = 1800;
 const BULK_IDLE_DURATION: Duration = Duration::from_secs(30);
 
+/// Return freed Rust memory to the OS when mimalloc is the allocator (#964). `footnote-search` trims the system heap after
+/// each unload; that call does not reach mimalloc's pages. `mi_collect` covers the calling thread's heap and abandoned
+/// pages; blocks owned by other live threads go back when those threads next allocate or exit.
+pub(crate) fn trim_rust_allocator() {
+    #[cfg(feature = "mimalloc")]
+    {
+        // SAFETY: `void mi_collect(bool force)` is a C function of the mimalloc library linked by the `mimalloc` crate.
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: `mi_collect` takes a flag and no pointers, and may be called from any thread.
+        unsafe { mi_collect(true) };
+    }
+}
+
 fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Option<u64>) {
-    footnote_search::semantic::unload_idle_bulk(BULK_IDLE_DURATION);
+    if footnote_search::semantic::unload_idle_bulk(BULK_IDLE_DURATION) > 0 {
+        trim_rust_allocator();
+    }
     let in_flight = crate::mcp::IN_FLIGHT.load(Ordering::SeqCst);
     let last = crate::mcp::LAST_REQUEST
         .load(Ordering::SeqCst)
@@ -89,6 +106,8 @@ fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Opti
         // Drops the candidate-pool cache and the memory hot index (#983) with the other idle RAM.
         #[cfg(feature = "memory")]
         footnote_memory::clear_candidate_cache();
+        // Last, so it also returns what the clears above freed.
+        trim_rust_allocator();
     }
 }
 
@@ -3282,5 +3301,20 @@ mod tests {
         crate::mcp::IN_FLIGHT.store(prev_in_flight, Ordering::SeqCst);
         assert!(unloaded.is_some());
         assert_eq!(footnote_memory::candidate_cache_len_for_test(), 0);
+    }
+
+    #[cfg(feature = "mimalloc")]
+    #[test]
+    fn mimalloc_serves_rust_allocations_and_trims() {
+        // SAFETY: `bool mi_is_in_heap_region(const void*)` is a C function of the linked mimalloc library.
+        unsafe extern "C" {
+            fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+        }
+        let block = vec![7u8; 1 << 20];
+        // SAFETY: `mi_is_in_heap_region` only compares the address with mimalloc's own regions; it never reads the block.
+        assert!(unsafe { mi_is_in_heap_region(block.as_ptr().cast()) });
+        drop(vec![1u8; 32 << 20]);
+        trim_rust_allocator();
+        assert!(block.iter().all(|b| *b == 7), "live memory survives a trim");
     }
 }
