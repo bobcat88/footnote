@@ -10,13 +10,21 @@ pub(super) const SEARCHED: &str = "corpora-searched.json";
 pub(super) const LOCK: &str = ".corpora.json.lock";
 const SEARCHED_LOCK: &str = ".corpora-searched.json.lock";
 
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 fn read_searched_strict(state: &Path) -> Result<std::collections::BTreeMap<String, u64>> {
     footnote_core::no_links(&state.join(SEARCHED))?;
     read_strict(state, SEARCHED)
 }
 
 pub(super) fn searched_map(state: &Path) -> std::collections::BTreeMap<String, u64> {
-    std::fs::read(state.join(SEARCHED))
+    footnote_core::bounded_read(&state.join(SEARCHED))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
@@ -83,14 +91,14 @@ pub(super) fn read_strict<T: serde::de::DeserializeOwned + Default>(
     name: &str,
 ) -> Result<T> {
     let path = state.join(name);
-    match std::fs::read(&path) {
+    match footnote_core::bounded_read(&path) {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| {
             anyhow::anyhow!(
                 "{} cannot be read as Footnote wrote it: {e}",
                 path.display()
             )
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) if is_not_found(&e) => Ok(T::default()),
         Err(e) => Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
     }
 }
@@ -118,12 +126,14 @@ pub(super) fn update_roots<T>(
     footnote_core::no_links(&path)?;
     let _lock = lock_file(&dir.join(".roots.json.lock"))?;
     // A missing file is an empty map; an unreadable or unparsable one is an error and is left as it is.
-    let mut roots: std::collections::BTreeMap<String, String> = match std::fs::read(&path) {
-        Ok(b) => serde_json::from_slice(&b)
-            .with_context(|| format!("{} is not valid JSON; fix or remove it", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(e.into()),
-    };
+    let mut roots: std::collections::BTreeMap<String, String> =
+        match footnote_core::bounded_read(&path) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| {
+                format!("{} is not valid JSON; fix or remove it", path.display())
+            })?,
+            Err(e) if is_not_found(&e) => Default::default(),
+            Err(e) => return Err(e),
+        };
     let out = f(&mut roots);
     crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec_pretty(&roots)?)?;
     Ok(out)
@@ -293,13 +303,11 @@ pub fn corpora(state: &Path) -> Vec<PathBuf> {
     let path = state.join(LIST);
     footnote_core::stamped::get_or_load(&path, |watch| {
         watch.path(&path);
-        footnote_core::no_links(&path)?;
-        if !path.try_exists()? {
-            return Ok(Vec::new());
+        match footnote_core::bounded_read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice::<Vec<PathBuf>>(&bytes)?),
+            Err(e) if is_not_found(&e) => Ok(Vec::new()),
+            Err(e) => Err(e),
         }
-        Ok(serde_json::from_slice::<Vec<PathBuf>>(&std::fs::read(
-            &path,
-        )?)?)
     })
     .map(|list| (*list).clone())
     .unwrap_or_default()
@@ -512,17 +520,30 @@ pub(super) fn has_columns(
 }
 
 pub(super) fn validate_corpus_file(state: &Path, db: &Path) -> Result<()> {
-    ensure!(db.is_file(), "{} does not exist", db.display());
+    footnote_core::no_links(db)?;
+    let mut file = match footnote_core::state::open_regular_read(db) {
+        Ok(f) => f,
+        Err(e) if is_not_found(&e) => anyhow::bail!("{} does not exist", db.display()),
+        Err(e) => return Err(e),
+    };
     #[cfg(feature = "memory")]
     ensure!(
-        db != std::path::absolute(crate::status::memory_db(state)?)?,
+        !same_path(db, &crate::status::memory_db(state)?),
         "that is the agent memory database, not a corpus"
     );
     #[cfg(not(feature = "memory"))]
     let _ = state;
 
     let mut header = [0u8; 16];
-    let n = std::fs::File::open(db).and_then(|mut f| std::io::Read::read(&mut f, &mut header))?;
+    let mut n = 0usize;
+    while n < header.len() {
+        let k = std::io::Read::read(&mut file, &mut header[n..])?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
+    drop(file);
     if header[..n].starts_with(b"FNBUNDLE1\n") {
         anyhow::bail!(
             "{} is a Footnote docs bundle (.fnbundle), not a .db corpus; import it with `footnote docs install`",
@@ -1138,4 +1159,127 @@ fn a_corpus_of_an_unreadable_schema_version_is_refused() {
     assert!(old.contains("footnote corpora index"), "{old}");
     let new = check(SCHEMA + 1).unwrap_err();
     assert!(new.contains("update Footnote"), "{new}");
+}
+
+#[cfg(test)]
+#[test]
+fn corpora_reads_and_validate_refuse_links_oversized_and_case_folded_memory_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_state = dir.path().join("real_state");
+    std::fs::create_dir_all(&real_state).unwrap();
+
+    // Missing state files preserve NotFound -> empty default fallback.
+    assert!(
+        read_strict::<Vec<PathBuf>>(&real_state, LIST)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(searched_map(&real_state).is_empty());
+
+    // Valid corpus DB inside real_state.
+    let corpus_db = real_state.join("corpus.db");
+    let make_corpus = |path: &Path| {
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sources(path TEXT, status TEXT);
+             CREATE TABLE chunks(source_id INTEGER, text TEXT);
+             INSERT INTO sources VALUES('a.md','indexed');",
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", footnote_search::store::SCHEMA)
+            .unwrap();
+    };
+    make_corpus(&corpus_db);
+    assert!(validate_corpus_file(&real_state, &corpus_db).is_ok());
+
+    std::fs::write(real_state.join(LIST), r#"["a.db"]"#).unwrap();
+    std::fs::write(real_state.join(SEARCHED), r#"{"a.db":1}"#).unwrap();
+
+    // Linked / junctioned state dir must be refused across read_strict, searched_map, update_roots, validate_corpus_file.
+    let link_state = dir.path().join("linked_state");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_state, &link_state).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_state)
+            .arg(&real_state)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    let strict_err = read_strict::<Vec<PathBuf>>(&link_state, LIST)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        strict_err.contains("link") || strict_err.contains("reparse"),
+        "expected link/reparse error from read_strict, got: {strict_err}"
+    );
+    assert!(
+        searched_map(&link_state).is_empty(),
+        "searched_map must not read through a link"
+    );
+    #[cfg(feature = "library")]
+    {
+        let roots_err = update_roots(&link_state, |_| ()).unwrap_err().to_string();
+        assert!(
+            roots_err.contains("link") || roots_err.contains("reparse"),
+            "expected link/reparse error from update_roots, got: {roots_err}"
+        );
+    }
+    let val_err = validate_corpus_file(&real_state, &link_state.join("corpus.db"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        val_err.contains("link") || val_err.contains("reparse"),
+        "expected link/reparse error from validate_corpus_file, got: {val_err}"
+    );
+
+    // Oversized JSON (> MAX_FILE) must be refused by bounded_read.
+    let big_state = dir.path().join("big_state");
+    std::fs::create_dir_all(&big_state).unwrap();
+    let mut big_list = vec![b' '; (footnote_core::MAX_FILE as usize) + 16];
+    big_list.extend_from_slice(b"[]");
+    std::fs::write(big_state.join(LIST), &big_list).unwrap();
+    assert!(read_strict::<Vec<PathBuf>>(&big_state, LIST).is_err());
+
+    let mut big_searched = vec![b' '; (footnote_core::MAX_FILE as usize) + 16];
+    big_searched.extend_from_slice(br#"{"a.db":1}"#);
+    std::fs::write(big_state.join(SEARCHED), &big_searched).unwrap();
+    assert!(searched_map(&big_state).is_empty());
+
+    #[cfg(feature = "library")]
+    {
+        let mut big_roots = vec![b' '; (footnote_core::MAX_FILE as usize) + 16];
+        big_roots.extend_from_slice(b"{}");
+        std::fs::write(big_state.join(".roots.json"), &big_roots).unwrap();
+        assert!(update_roots(&big_state, |_| ()).is_err());
+    }
+
+    // Memory DB refusal (exact on all OSes, case-folded MEMORY.DB on Windows).
+    #[cfg(feature = "memory")]
+    {
+        let mem_db = crate::status::memory_db(&real_state).unwrap();
+        make_corpus(&mem_db);
+        let exact_err = validate_corpus_file(&real_state, &mem_db)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            exact_err.contains("agent memory database"),
+            "unexpected error: {exact_err}"
+        );
+        #[cfg(windows)]
+        {
+            let upper = mem_db.with_file_name("MEMORY.DB");
+            let case_err = validate_corpus_file(&real_state, &upper)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                case_err.contains("agent memory database"),
+                "case-folded memory_db must be refused on Windows, got: {case_err}"
+            );
+        }
+    }
 }

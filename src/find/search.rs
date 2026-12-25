@@ -895,10 +895,10 @@ pub(super) fn code(state: &Path, query: &str, limit: usize, timing: &FindTiming)
         let resident = crate::app::reader_pool::enabled();
         let paths: Vec<&Path> = graphs.iter().map(PathBuf::as_path).collect();
         let lookups = super::corpora::map_parallel(&paths, |g| {
+            if footnote_core::no_links(g).is_err() {
+                return None;
+            }
             if resident {
-                if footnote_core::no_links(g).is_err() {
-                    return None;
-                }
                 // The pool opens a fresh connection, and keeps none, while the graph is being rebuilt.
                 crate::code_pool::global_pool()
                     .with_conn(g, |conn| {

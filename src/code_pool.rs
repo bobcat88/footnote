@@ -33,8 +33,8 @@ struct DbStamp {
 }
 
 fn read_stamp(db: &Path) -> Option<DbStamp> {
-    let meta = std::fs::metadata(db).ok()?;
-    meta.is_file().then(|| DbStamp {
+    let meta = std::fs::symlink_metadata(db).ok()?;
+    (!footnote_core::is_link_meta(&meta) && meta.is_file()).then(|| DbStamp {
         len: meta.len(),
         modified: meta.modified().ok(),
     })
@@ -162,6 +162,10 @@ impl CodeGraphPool {
         db: &Path,
         f: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
+        if let Err(err) = footnote_core::no_links(db) {
+            self.evict(db);
+            return Err(err);
+        }
         if footnote_code::sync::updating(db) {
             self.evict(db);
             let conn = footnote_code::open_reader(db)?;
@@ -676,5 +680,39 @@ mod tests {
             Ok(())
         }));
         assert_eq!(spawns, 1);
+    }
+
+    #[test]
+    fn pool_refuses_linked_or_junctioned_code_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_db = real_dir.join("graph.db");
+        write_test_sqlite(&real_db, "ok");
+
+        let link_dir = dir.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&real_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let pool = CodeGraphPool::new(Duration::from_secs(60));
+        let err = pool
+            .with_conn(&link_dir.join("graph.db"), |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("link") || err.contains("reparse"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(pool.len(), 0);
     }
 }

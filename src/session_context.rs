@@ -133,14 +133,18 @@ impl Binding {
     #[must_use]
     pub(crate) fn load() -> Option<Self> {
         let path = PathBuf::from(std::env::var_os("FOOTNOTE_CONTEXT_SESSION_FILE")?);
-        if !path.is_absolute() || footnote_core::no_links(&path).is_err() {
+        Self::load_from_path(&path)
+    }
+
+    fn load_from_path(path: &Path) -> Option<Self> {
+        if !path.is_absolute() || footnote_core::no_links(path).is_err() {
+            return None;
+        }
+        let file = footnote_core::state::open_regular_read(path).ok()?;
+        if file.metadata().ok()?.len() > MAX_BINDING_BYTES as u64 {
             return None;
         }
         let mut bytes = Vec::new();
-        let file = fs::File::open(path).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
         file.take((MAX_BINDING_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .ok()?;
@@ -788,15 +792,26 @@ fn is_stale_regular_file(path: &Path, now: SystemTime) -> bool {
 }
 
 fn try_lock_existing(lock_path: &Path) -> Option<FileLock> {
-    let meta = fs::symlink_metadata(lock_path).ok()?;
-    if !meta.is_file() {
+    if footnote_core::no_links(lock_path).is_err() {
         return None;
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .ok()?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(lock_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if footnote_core::is_link_meta(&meta) || !meta.is_file() {
+        return None;
+    }
     file.try_lock().ok()?;
     Some(footnote_core::state::FileUnlockGuard(file))
 }
@@ -2232,5 +2247,72 @@ mod prune_race_tests {
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .count();
         assert_eq!(records, MAX_AGENT_SESSIONS);
+    }
+
+    #[test]
+    fn binding_load_and_try_lock_existing_refuse_links_oversized_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo");
+        let real_dir = dir.path().join("real");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+
+        let valid_payload = serde_json::to_string(&json!({
+            "session": "11111111-2222-3333-4444-555555555555",
+            "project": "alpha",
+            "cwd": cwd,
+        }))
+        .unwrap();
+        let valid_path = real_dir.join("binding.json");
+        fs::write(&valid_path, &valid_payload).unwrap();
+        assert!(Binding::load_from_path(&valid_path).is_some());
+
+        // Oversized valid JSON (> MAX_BINDING_BYTES) must be refused.
+        let oversized_path = real_dir.join("oversized.json");
+        let mut oversized = valid_payload.into_bytes();
+        oversized.resize(MAX_BINDING_BYTES + 1, b' ');
+        fs::write(&oversized_path, &oversized).unwrap();
+        assert!(Binding::load_from_path(&oversized_path).is_none());
+
+        // Linked / junctioned directory must be refused for both Binding::load and try_lock_existing.
+        let link_dir = dir.path().join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&real_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        assert!(Binding::load_from_path(&link_dir.join("binding.json")).is_none());
+
+        // try_lock_existing preserves NotFound (must not create a missing file).
+        let missing_lock = real_dir.join("missing.lock");
+        assert!(try_lock_existing(&missing_lock).is_none());
+        assert!(!missing_lock.exists());
+
+        // try_lock_existing locks an existing regular file and rejects a linked path to it.
+        let real_lock = real_dir.join("proc-a.lock");
+        fs::write(&real_lock, b"").unwrap();
+        assert!(try_lock_existing(&link_dir.join("proc-a.lock")).is_none());
+        let guard = try_lock_existing(&real_lock).unwrap();
+        drop(guard);
+
+        let sym_binding = dir.path().join("sym-binding.json");
+        let sym_lock = dir.path().join("sym.lock");
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&valid_path, &sym_binding).is_ok()
+            && std::os::unix::fs::symlink(&real_lock, &sym_lock).is_ok();
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&valid_path, &sym_binding).is_ok()
+            && std::os::windows::fs::symlink_file(&real_lock, &sym_lock).is_ok();
+        if file_linked {
+            assert!(Binding::load_from_path(&sym_binding).is_none());
+            assert!(try_lock_existing(&sym_lock).is_none());
+        }
     }
 }
