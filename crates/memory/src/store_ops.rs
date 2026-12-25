@@ -4,8 +4,9 @@
 //! every side table (`memories`, tags, anchors, origin, `memory_saved_at`, the guarded marker) are written the same way.
 
 use super::{
-    ANCHORS, Connection, Context, HANDOFF_CONTEXT, ORIGINS, OptionalExtension, PREFIX,
-    PUBLIC_MEMORY, Result, SAVED_AT, ScopeFilter, TAGS, has_table, hash, live_where, params,
+    ANCHORS, Connection, Context, HANDOFF_CONTEXT, MEMORY_SCOPE, ORIGINS, OptionalExtension,
+    PREFIX, PUBLIC_MEMORY, Result, SAVED_AT, ScopeFilter, TAGS, has_table, hash, live_where,
+    params,
 };
 
 /// The `sources.path` of a memory: its scope, kind and text hashed, so the same memory twice is one row.
@@ -285,43 +286,32 @@ pub fn agent_can_read_in_context(
     handoff_context: Option<&str>,
 ) -> Result<bool> {
     let live = live_where(ScopeFilter::GlobalOrNonEmpty("?2"));
-    let row: Option<(String, String, i64)> = c
-        .query_row(
-            "SELECT m.kind, m.scope, m.source_id FROM chunks c JOIN memories m ON m.source_id=c.source_id WHERE c.id=?1",
-            [chunk],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    let (context, join) = if crate::has_handoff_context(c)? {
+        (
+            "h.context",
+            "LEFT JOIN memory_handoff_context h ON h.source_id=m.source_id",
         )
-        .optional()?;
-    let Some((kind, scope, source_id)) = row else {
-        return Ok(true);
+    } else {
+        ("NULL", "")
     };
-    let is_live_in_scope: bool = c.query_row(
-        &format!(
-            "SELECT EXISTS (SELECT 1 FROM memories m JOIN sources s ON s.id=m.source_id WHERE m.source_id=?1 AND {live})"
-        ),
-        params![source_id, session_scope(project)],
-        |r| r.get(0),
-    )?;
-    if !is_live_in_scope {
-        return Ok(false);
-    }
-    if kind == "session" && scope == "global" {
-        return Ok(false);
-    }
-    if crate::has_handoff_context(c)? {
-        let stored_ctx: Option<String> = c
-            .query_row(
-                "SELECT context FROM memory_handoff_context WHERE source_id=?1",
-                [source_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(ctx) = stored_ctx {
-            let caller_ctx = handoff_context.map(str::trim).filter(|s| !s.is_empty());
-            return Ok(caller_ctx == Some(ctx.as_str()));
+    let row: Option<(bool, Option<String>)> = c
+        .prepare_cached(&format!(
+            "SELECT coalesce({live},0) AND NOT (m.kind='session' AND {MEMORY_SCOPE}='global'), {context}
+             FROM chunks c JOIN memories m ON m.source_id=c.source_id LEFT JOIN sources s ON s.id=m.source_id {join}
+             WHERE c.id=?1"
+        ))?
+        .query_row(params![chunk, session_scope(project)], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    Ok(match row {
+        None => true,
+        Some((false, _)) => false,
+        Some((true, None)) => true,
+        Some((true, Some(stored))) => {
+            handoff_context.map(str::trim).filter(|s| !s.is_empty()) == Some(stored.as_str())
         }
-    }
-    Ok(true)
+    })
 }
 
 pub(crate) fn retire(c: &Connection, source: i64, status: &str) -> Result<()> {

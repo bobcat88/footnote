@@ -42,6 +42,8 @@ pub(super) struct FetchPlan<'a> {
     room: usize,
     expand: bool,
     allow_loopback: bool,
+    /// The site's robots.txt as the caller read it; `None` when the site has none.
+    robots: Option<&'a crate::robots::Robot>,
 }
 
 impl Default for Client {
@@ -189,7 +191,18 @@ impl Client {
                 },
             ))
             .collect();
-        self.fetch_new(&scope, known, queue, room, true, allow_loopback)
+        self.fetch_new_with_fallback(
+            FetchPlan {
+                scope: &scope,
+                known,
+                queue,
+                room,
+                expand: true,
+                allow_loopback,
+                robots: rules.as_ref(),
+            },
+            VecDeque::new,
+        )
     }
 
     /// Fetch on miss: the (at most `cap`) pages most likely to answer `query` that `known` lacks, fetched live. Candidates are
@@ -242,6 +255,7 @@ impl Client {
                 room: cap,
                 expand: false,
                 allow_loopback,
+                robots: rules.as_ref(),
             },
             || {
                 crate::miss::rank_urls(
@@ -269,6 +283,8 @@ impl Client {
         .0
     }
 
+    /// Test entry to the fetch loop: reads robots.txt the way `find_new` does, then fetches `queue`.
+    #[cfg(test)]
     pub(super) fn fetch_new(
         &self,
         scope: &Url,
@@ -278,6 +294,11 @@ impl Client {
         expand: bool,
         allow_loopback: bool,
     ) -> (Vec<Found>, Vec<String>) {
+        let pinned = pinned_host_for(scope).map(|h| vec![h]);
+        let agent = self.agent(allow_loopback);
+        let Ok(rules) = robots(agent, scope, allow_loopback, pinned.as_deref()) else {
+            return (Vec::new(), Vec::new());
+        };
         self.fetch_new_with_fallback(
             FetchPlan {
                 scope,
@@ -286,6 +307,7 @@ impl Client {
                 room,
                 expand,
                 allow_loopback,
+                robots: rules.as_ref(),
             },
             VecDeque::new,
         )
@@ -309,17 +331,14 @@ impl Client {
             room,
             expand,
             allow_loopback,
+            robots,
         } = plan;
         if room == 0 {
             return (Vec::new(), Vec::new());
         }
         let agent = self.agent(allow_loopback);
         let pinned = pinned_host_for(scope).map(|h| vec![h]);
-        // robots.txt unreadable (429, 5xx, timeout): RFC 9309 means disallow all, so fetch nothing.
-        let Ok(robots) = robots(agent, scope, allow_loopback, pinned.as_deref()) else {
-            return (Vec::new(), Vec::new());
-        };
-        let robots_delay = crawl_delay(robots.as_ref());
+        let robots_delay = crawl_delay(robots);
         // A Crawl-delay, even zero, or a first 429/503 means one request at a time.
         let mut width = if robots_delay.is_some() { 1 } else { PER_HOST };
         let delay = robots_delay.filter(|d| !d.is_zero());
@@ -352,7 +371,7 @@ impl Client {
                     && !known.contains(&key)
                     && !seen.contains(&key)
                     && batch.iter().all(|(_, k)| *k != key)
-                    && robots.as_ref().is_none_or(|r| r.allowed_url(&u))
+                    && robots.is_none_or(|r| r.allowed_url(&u))
                 {
                     batch.push((u, key));
                 }
@@ -459,7 +478,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
         let handle = thread::spawn(move || {
-            let mut served = 0usize;
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
                 let mut buf = [0u8; 2048];
@@ -476,14 +494,13 @@ mod tests {
                         robots_body
                     );
                     let _ = stream.write_all(resp.as_bytes());
-                    served += 1;
                 } else {
                     let _ = stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
                 }
                 let _ = stream.flush();
-                if served >= 2 {
+                if first_line.starts_with("GET /robots.txt ") {
                     break;
                 }
             }

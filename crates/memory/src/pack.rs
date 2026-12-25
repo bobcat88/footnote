@@ -293,9 +293,9 @@ impl PackAccumulator {
     fn hydrate(&mut self, c: &Connection) {
         let pack_ids: Vec<i64> = self.out.iter().filter_map(|v| v["id"].as_i64()).collect();
         // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-        let hydrated = Hydrated::load(c, &pack_ids).unwrap_or_default();
+        let mut hydrated = Hydrated::load(c, &pack_ids).unwrap_or_default();
         for v in &mut self.out {
-            hydrated.attach(v);
+            hydrated.attach_take(v);
         }
     }
 }

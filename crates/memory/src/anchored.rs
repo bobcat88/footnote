@@ -4,7 +4,7 @@ use super::{
     AnchorKind, Connection, Context, HashMap, HashSet, Hydrated, MAX_ANCHORS, MEMORY_SCOPE, Result,
     ScopeFilter, Value, anchors_for_ids, bail, classify_anchor, extract_error_signatures,
     fts_probe_tokens_for_tier1, has_anchors, has_table, hydrate_chunked, json, normalize_scope,
-    origins_for_ids, params, sig_specificity, tags_for_ids,
+    origins_for_ids, params, side_tables, sig_specificity, tags_for_ids,
 };
 use crate::hot_index::HotAnchored;
 
@@ -59,83 +59,14 @@ fn normalize_anchors(anchors: &[String]) -> Option<NormalizedAnchors> {
     }
 }
 
-struct AnchoredTableFlags {
-    anchors: bool,
-    tags: bool,
-    origins: bool,
-    handoff_context: bool,
-}
-
-fn anchored_table_flags(c: &Connection) -> Result<AnchoredTableFlags> {
-    let mut s = c.prepare_cached(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memory_anchors','memory_tags','memory_origin','memory_handoff_context')",
-    )?;
-    let mut flags = AnchoredTableFlags {
-        anchors: false,
-        tags: false,
-        origins: false,
-        handoff_context: false,
-    };
-    for name in s.query_map([], |r| r.get::<_, String>(0))? {
-        match name?.as_str() {
-            "memory_anchors" => flags.anchors = true,
-            "memory_tags" => flags.tags = true,
-            "memory_origin" => flags.origins = true,
-            "memory_handoff_context" => flags.handoff_context = true,
-            _ => {}
-        }
-    }
-    Ok(flags)
-}
-
 fn load_hydrated(c: &Connection, ids: &[i64], has_t: bool, has_o: bool) -> Result<Hydrated> {
     if ids.is_empty() || (!has_t && !has_o) {
         return Ok(Hydrated::default());
     }
     if let Some(hot) = crate::hot_index::get(c) {
-        return Ok(Hydrated {
-            tags: hot.tags_for_ids(ids),
-            origins: hot.origins_for_ids(ids),
-        });
+        return Ok(Hydrated::from_hot(&hot, ids));
     }
-    let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
-    if has_t {
-        hydrate_chunked(
-            c,
-            &[],
-            ids,
-            |ph| {
-                format!(
-                    "SELECT c.id, t.tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id IN ({ph}) ORDER BY c.id, t.tag"
-                )
-            },
-            |r| {
-                tags.entry(r.get(0)?).or_default().push(r.get(1)?);
-                Ok(())
-            },
-        )?;
-    }
-    let origins = if has_o {
-        let mut map: HashMap<i64, String> = HashMap::new();
-        let res = hydrate_chunked(
-            c,
-            &[],
-            ids,
-            |ph| {
-                format!(
-                    "SELECT c.id, o.origin FROM memory_origin o JOIN chunks c ON c.source_id=o.source_id WHERE c.id IN ({ph})"
-                )
-            },
-            |r| {
-                map.insert(r.get(0)?, r.get(1)?);
-                Ok(())
-            },
-        );
-        if res.is_ok() { map } else { HashMap::new() }
-    } else {
-        HashMap::new()
-    };
-    Ok(Hydrated { tags, origins })
+    Hydrated::from_db(c, ids, has_t, has_o)
 }
 
 const ANCHORED_FROM_SQL: &str = "FROM memory_anchors a
@@ -298,8 +229,8 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
     if anchors.is_empty() {
         return Ok(vec![]);
     }
-    let flags = anchored_table_flags(c)?;
-    if !flags.anchors {
+    let flags = side_tables(c)?;
+    if !flags.anchors() {
         return Ok(vec![]);
     }
     let map_row = |r: &rusqlite::Row<'_>| {
@@ -310,11 +241,11 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
         }))
     };
     if let [single] = anchors {
-        let mut s = c.prepare_cached(&anchored_sql(true, flags.tags, flags.handoff_context))?;
+        let mut s = c.prepare_cached(&anchored_sql(true, flags.tags(), flags.handoff_context()))?;
         let rows = s.query_map(params![single, limit as i64], map_row)?;
         return Ok(rows.collect::<rusqlite::Result<_>>()?);
     }
-    let mut s = c.prepare_cached(&anchored_sql(false, flags.tags, flags.handoff_context))?;
+    let mut s = c.prepare_cached(&anchored_sql(false, flags.tags(), flags.handoff_context()))?;
     let rows = s.query_map(
         params![serde_json::to_string(anchors)?, limit as i64],
         map_row,
@@ -382,18 +313,18 @@ pub fn anchored_in_scope(
         }
         let row_ids: Vec<i64> = rows.iter().map(|(r, _)| r.id).collect();
         // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-        let hydrated = load_hydrated(c, &row_ids, true, true).unwrap_or_default();
+        let mut hydrated = load_hydrated(c, &row_ids, true, true).unwrap_or_default();
         return Ok(rows
             .into_iter()
             .map(|(r, text)| {
-                let mut v = hydrated.entry(r.id, r.kind, &r.scope, &r.observed_at, json!(text));
+                let mut v = hydrated.into_entry(r.id, r.kind.into(), r.scope, r.observed_at, text);
                 v["match"] = json!("anchor");
                 v
             })
             .collect());
     }
-    let flags = anchored_table_flags(c)?;
-    if !flags.anchors {
+    let flags = side_tables(c)?;
+    if !flags.anchors() {
         return Ok(vec![]);
     }
 
@@ -411,8 +342,8 @@ pub fn anchored_in_scope(
         NormalizedAnchors::Single(single) => {
             let mut s = c.prepare_cached(&anchored_in_scope_sql(
                 true,
-                flags.tags,
-                flags.handoff_context,
+                flags.tags(),
+                flags.handoff_context(),
             ))?;
             s.query_map(params![scoped_project, single, limit as i64], map_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -420,8 +351,8 @@ pub fn anchored_in_scope(
         NormalizedAnchors::Multi(normalized) => {
             let mut s = c.prepare_cached(&anchored_in_scope_sql(
                 false,
-                flags.tags,
-                flags.handoff_context,
+                flags.tags(),
+                flags.handoff_context(),
             ))?;
             s.query_map(
                 params![
@@ -440,11 +371,12 @@ pub fn anchored_in_scope(
     }
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-    let hydrated = load_hydrated(c, &row_ids, flags.tags, flags.origins).unwrap_or_default();
+    let mut hydrated =
+        load_hydrated(c, &row_ids, flags.tags(), flags.origins()).unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|(id, kind, sc, date, text)| {
-            let mut v = hydrated.entry(id, &kind, &sc, &date, json!(text));
+            let mut v = hydrated.into_entry(id, kind, sc, date, text);
             v["match"] = json!("anchor");
             v
         })
@@ -477,19 +409,19 @@ pub fn anchored_in_scope_with_anchor(
         }
         let row_ids: Vec<i64> = rows.iter().map(|(r, _)| r.id).collect();
         // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-        let hydrated = load_hydrated(c, &row_ids, true, true).unwrap_or_default();
+        let mut hydrated = load_hydrated(c, &row_ids, true, true).unwrap_or_default();
         return Ok(rows
             .into_iter()
             .map(|(r, text)| {
-                let mut v = hydrated.entry(r.id, r.kind, &r.scope, &r.observed_at, json!(text));
+                let mut v = hydrated.into_entry(r.id, r.kind.into(), r.scope, r.observed_at, text);
                 v["match"] = json!("anchor");
                 v["matched_anchor"] = json!(r.anchor);
                 v
             })
             .collect());
     }
-    let flags = anchored_table_flags(c)?;
-    if !flags.anchors {
+    let flags = side_tables(c)?;
+    if !flags.anchors() {
         return Ok(vec![]);
     }
 
@@ -508,8 +440,8 @@ pub fn anchored_in_scope_with_anchor(
         NormalizedAnchors::Single(single) => {
             let mut s = c.prepare_cached(&anchored_in_scope_with_anchor_sql(
                 true,
-                flags.tags,
-                flags.handoff_context,
+                flags.tags(),
+                flags.handoff_context(),
             ))?;
             s.query_map(params![scoped_project, single, limit as i64], map_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -517,8 +449,8 @@ pub fn anchored_in_scope_with_anchor(
         NormalizedAnchors::Multi(normalized) => {
             let mut s = c.prepare_cached(&anchored_in_scope_with_anchor_sql(
                 false,
-                flags.tags,
-                flags.handoff_context,
+                flags.tags(),
+                flags.handoff_context(),
             ))?;
             s.query_map(
                 params![
@@ -537,11 +469,12 @@ pub fn anchored_in_scope_with_anchor(
     }
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-    let hydrated = load_hydrated(c, &row_ids, flags.tags, flags.origins).unwrap_or_default();
+    let mut hydrated =
+        load_hydrated(c, &row_ids, flags.tags(), flags.origins()).unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|(id, kind, sc, date, text, matched)| {
-            let mut v = hydrated.entry(id, &kind, &sc, &date, json!(text));
+            let mut v = hydrated.into_entry(id, kind, sc, date, text);
             v["match"] = json!("anchor");
             v["matched_anchor"] = json!(matched);
             v
@@ -691,16 +624,16 @@ fn anchor_candidates(
     scoped_project: Option<&str>,
 ) -> Result<HashMap<i64, Candidate>> {
     let mut candidates: HashMap<i64, Candidate> = HashMap::new();
-    let flags = anchored_table_flags(c)?;
-    if !flags.anchors || query.sig_anchors.is_empty() {
+    let flags = side_tables(c)?;
+    if !flags.anchors() || query.sig_anchors.is_empty() {
         return Ok(candidates);
     }
     let rows: Vec<(i64, i64, String, String, String, String)> = match query.sig_anchors.as_slice() {
         [single] => {
             let mut s = c.prepare_cached(&anchor_candidates_sql(
                 true,
-                flags.tags,
-                flags.handoff_context,
+                flags.tags(),
+                flags.handoff_context(),
             ))?;
             s.query_map(params![scoped_project, single], |r| {
                 Ok((
@@ -717,8 +650,8 @@ fn anchor_candidates(
         many => {
             let mut s = c.prepare_cached(&anchor_candidates_sql(
                 false,
-                flags.tags,
-                flags.handoff_context,
+                flags.tags(),
+                flags.handoff_context(),
             ))?;
             s.query_map(params![scoped_project, serde_json::to_string(many)?], |r| {
                 Ok((
@@ -988,7 +921,7 @@ fn fts_fallback(
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let flags = anchored_table_flags(c)?;
+    let flags = side_tables(c)?;
     let mut stmt = c.prepare_cached(&format!(
         "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
          FROM search_fts
@@ -1001,8 +934,8 @@ fn fts_fallback(
          ORDER BY m.observed_at DESC, ch.id DESC",
         crate::scope::recall_where_with_handoff(
             ScopeFilter::GlobalOrOptional("?2"),
-            flags.tags,
-            flags.handoff_context,
+            flags.tags(),
+            flags.handoff_context(),
         )
     ))?;
     let rows: Vec<(i64, String, String, String, String)> = stmt
@@ -1066,17 +999,11 @@ fn fts_fallback(
     verified.truncate(limit);
     let ids: Vec<i64> = verified.iter().map(|v| v.id).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-    let hydrated = load_hydrated(c, &ids, flags.tags, flags.origins).unwrap_or_default();
+    let mut hydrated = load_hydrated(c, &ids, flags.tags(), flags.origins()).unwrap_or_default();
     Ok(verified
         .into_iter()
         .map(|hit| {
-            let mut v = hydrated.entry(
-                hit.id,
-                &hit.kind,
-                &hit.scope,
-                &hit.observed_at,
-                json!(hit.text),
-            );
+            let mut v = hydrated.into_entry(hit.id, hit.kind, hit.scope, hit.observed_at, hit.text);
             v["match"] = json!("error_signature");
             v["matched_signatures"] = json!(hit.overlap);
             v

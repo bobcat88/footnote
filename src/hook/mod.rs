@@ -715,18 +715,33 @@ pub(crate) fn append_activity(dir: &Path, entry: &Value) {
 
 /// Drop the older half of the log, replacing the file whole. Caller holds the exclusive lock.
 fn trim_activity(path: &Path) {
-    if let Ok(text) = fs::read_to_string(path) {
-        let lines: Vec<&str> = text.lines().collect();
-        let _ = crate::atomic::write_bytes_atomic(
-            path,
-            (lines[lines.len() / 2..].join(
-                "
-",
-            ) + "
-")
-            .as_bytes(),
-        );
+    use std::io::{Read, Seek, SeekFrom};
+    if footnote_core::no_links(path).is_err() {
+        return;
     }
+    let Ok(mut file) = fs::File::open(path) else {
+        return;
+    };
+    // Only the newest `MAX_FILE` bytes, not `bounded_read`: a log already past the bound must still shrink, or every
+    // bounded reader rejects it for good (#996).
+    let start = file
+        .metadata()
+        .map_or(0, |m| m.len().saturating_sub(footnote_core::MAX_FILE));
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err()
+        || file
+            .take(footnote_core::MAX_FILE)
+            .read_to_end(&mut bytes)
+            .is_err()
+    {
+        return;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let _ = crate::atomic::write_bytes_atomic(
+        path,
+        (lines[lines.len() / 2..].join("\n") + "\n").as_bytes(),
+    );
 }
 
 fn now_unix_ms() -> u64 {
@@ -2694,5 +2709,30 @@ mod w4a_bug01_tests {
                 "{event_name} subagent consumed queued ask file"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn trim_activity_survives_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.jsonl");
+        fs::write(&path, b"old1\n\xff\nnew1\nnew2\n").unwrap();
+        trim_activity(&path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new1\nnew2\n");
+    }
+
+    #[test]
+    fn trim_activity_shrinks_a_log_past_the_read_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.jsonl");
+        let row = "x".repeat(1023) + "\n";
+        let rows = footnote_core::MAX_FILE as usize / row.len() + 8;
+        fs::write(&path, row.repeat(rows)).unwrap();
+        trim_activity(&path);
+        assert!(fs::metadata(&path).unwrap().len() <= footnote_core::MAX_FILE / 2);
     }
 }

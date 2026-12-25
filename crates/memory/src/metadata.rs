@@ -43,7 +43,54 @@ pub(crate) fn tag_list(v: &Value) -> Result<Vec<&str>> {
     Ok(out)
 }
 
+/// Which lazily created side tables a database has, as bitflags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SideTables(u8);
+
+impl SideTables {
+    const TAGS: u8 = 1;
+    const ANCHORS: u8 = 2;
+    const HANDOFF_CONTEXT: u8 = 4;
+    const ORIGINS: u8 = 8;
+
+    fn bit(table: &str) -> Option<u8> {
+        match table {
+            "memory_tags" => Some(Self::TAGS),
+            "memory_anchors" => Some(Self::ANCHORS),
+            "memory_handoff_context" => Some(Self::HANDOFF_CONTEXT),
+            "memory_origin" => Some(Self::ORIGINS),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tags(self) -> bool {
+        self.0 & Self::TAGS != 0
+    }
+
+    pub(crate) fn anchors(self) -> bool {
+        self.0 & Self::ANCHORS != 0
+    }
+
+    pub(crate) fn handoff_context(self) -> bool {
+        self.0 & Self::HANDOFF_CONTEXT != 0
+    }
+
+    pub(crate) fn origins(self) -> bool {
+        self.0 & Self::ORIGINS != 0
+    }
+}
+
+pub(crate) fn side_tables(c: &Connection) -> Result<SideTables> {
+    Ok(schema_probe(c)?.tables)
+}
+
 pub(crate) fn has_table(c: &Connection, name: &str) -> Result<bool> {
+    // Where no probe may be kept (a transaction, an encrypted database), one name is cheaper than a whole probe.
+    if let Some(bit) = SideTables::bit(name)
+        && let Some(key) = schema_probe_key(c)
+    {
+        return Ok(cached_schema_probe(c, key)?.tables.0 & bit != 0);
+    }
     let mut s = c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
     )?;
@@ -64,21 +111,6 @@ pub(crate) fn has_handoff_context(c: &Connection) -> Result<bool> {
 
 fn has_origins(c: &Connection) -> Result<bool> {
     has_table(c, "memory_origin")
-}
-
-fn has_tags_and_origins(c: &Connection) -> Result<(bool, bool)> {
-    let mut s = c.prepare_cached(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memory_tags','memory_origin')",
-    )?;
-    let (mut tags, mut origins) = (false, false);
-    for name in s.query_map([], |r| r.get::<_, String>(0))? {
-        match name?.as_str() {
-            "memory_tags" => tags = true,
-            "memory_origin" => origins = true,
-            _ => {}
-        }
-    }
-    Ok((tags, origins))
 }
 
 /// Who wrote each memory (#207): `mcp` (an agent through the MCP tools) or `cli` (a person at the command line). Kept in its
@@ -133,7 +165,19 @@ impl JsonKey for i64 {
 
 impl JsonKey for String {
     fn write_json(&self, out: &mut String) -> Result<()> {
-        out.push_str(&serde_json::to_string(self)?);
+        use std::fmt::Write;
+        out.push('"');
+        for ch in self.chars() {
+            match ch {
+                '"' | '\\' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                c if c < ' ' => write!(out, "\\u{:04x}", u32::from(c))?,
+                c => out.push(c),
+            }
+        }
+        out.push('"');
         Ok(())
     }
 }
@@ -146,11 +190,16 @@ pub(crate) fn hydrate_chunked<K: JsonKey>(
     lead: &[&dyn ToSql],
     keys: &[K],
     sql: impl Fn(&str) -> String,
-    mut each: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+    each: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
 ) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
+    query_json_keys(c, lead, &encode_json_keys(keys)?, sql, each)
+}
+
+/// `keys` as the JSON array `json_each` reads.
+pub(crate) fn encode_json_keys<K: JsonKey>(keys: &[K]) -> Result<String> {
     let mut json_keys = String::with_capacity(keys.len() * 6 + 2);
     json_keys.push('[');
     for (i, k) in keys.iter().enumerate() {
@@ -160,6 +209,17 @@ pub(crate) fn hydrate_chunked<K: JsonKey>(
         k.write_json(&mut json_keys)?;
     }
     json_keys.push(']');
+    Ok(json_keys)
+}
+
+/// [`hydrate_chunked`] over keys already encoded by [`encode_json_keys`].
+fn query_json_keys(
+    c: &Connection,
+    lead: &[&dyn ToSql],
+    json_keys: &str,
+    sql: impl Fn(&str) -> String,
+    mut each: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+) -> Result<()> {
     let placeholder = format!("SELECT value FROM json_each(?{})", lead.len() + 1);
     let mut s = c.prepare_cached(&sql(&placeholder))?;
     let params: Vec<&dyn ToSql> = lead
@@ -206,17 +266,16 @@ pub(crate) fn tags_for_ids_unchecked(
     ids: &[i64],
 ) -> Result<HashMap<i64, Vec<String>>> {
     let mut out: HashMap<i64, Vec<String>> = HashMap::new();
-    side_values_for_ids(
-        c,
-        ids,
-        |ph| {
-            format!(
-                "SELECT c.id, t.tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id IN ({ph}) ORDER BY c.id, t.tag"
-            )
-        },
-        |id, tag| out.entry(id).or_default().push(tag),
-    )?;
+    side_values_for_ids(c, ids, tags_for_ids_sql, |id, tag| {
+        out.entry(id).or_default().push(tag);
+    })?;
     Ok(out)
+}
+
+fn tags_for_ids_sql(ph: &str) -> String {
+    format!(
+        "SELECT c.id, t.tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id IN ({ph}) ORDER BY c.id, t.tag"
+    )
 }
 
 /// Batch-load code anchors for `ids` using chunked `WHERE c.id IN (...)` queries (#668).
@@ -272,19 +331,16 @@ pub(crate) fn origins_for_ids_unchecked(
     ids: &[i64],
 ) -> Result<HashMap<i64, String>> {
     let mut out: HashMap<i64, String> = HashMap::new();
-    side_values_for_ids(
-        c,
-        ids,
-        |ph| {
-            format!(
-                "SELECT c.id, o.origin FROM memory_origin o JOIN chunks c ON c.source_id=o.source_id WHERE c.id IN ({ph})"
-            )
-        },
-        |id, origin| {
-            out.insert(id, origin);
-        },
-    )?;
+    side_values_for_ids(c, ids, origins_for_ids_sql, |id, origin| {
+        out.insert(id, origin);
+    })?;
     Ok(out)
+}
+
+fn origins_for_ids_sql(ph: &str) -> String {
+    format!(
+        "SELECT c.id, o.origin FROM memory_origin o JOIN chunks c ON c.source_id=o.source_id WHERE c.id IN ({ph})"
+    )
 }
 
 /// Tags and origins of a set of memories, loaded in batches, and the memory JSON results share.
@@ -305,24 +361,53 @@ impl Hydrated {
             });
         }
         if let Some(hot) = crate::hot_index::get(c) {
-            return Ok(Self {
-                tags: hot.tags_for_ids(ids),
-                origins: hot.origins_for_ids(ids),
-            });
+            return Ok(Self::from_hot(&hot, ids));
         }
-        let (has_t, has_o) = has_tags_and_origins(c)?;
-        Ok(Self {
-            tags: if has_t {
-                tags_for_ids_unchecked(c, ids)?
-            } else {
-                HashMap::new()
-            },
-            origins: if has_o {
-                origins_for_ids_unchecked(c, ids).unwrap_or_default()
-            } else {
-                HashMap::new()
-            },
-        })
+        let tables = side_tables(c)?;
+        Self::from_db(c, ids, tables.tags(), tables.origins())
+    }
+
+    /// [`Hydrated::load`] for a caller that already probed the side tables.
+    fn load_with(c: &Connection, ids: &[i64], tables: SideTables) -> Result<Self> {
+        if ids.is_empty() {
+            return Ok(Self::default());
+        }
+        if let Some(hot) = crate::hot_index::get(c) {
+            return Ok(Self::from_hot(&hot, ids));
+        }
+        Self::from_db(c, ids, tables.tags(), tables.origins())
+    }
+
+    pub(crate) fn from_hot(hot: &crate::hot_index::MemoryHotIndex, ids: &[i64]) -> Self {
+        Self {
+            tags: hot.tags_for_ids(ids),
+            origins: hot.origins_for_ids(ids),
+        }
+    }
+
+    /// The SQL reads: two statements over one encoding of `ids`.
+    pub(crate) fn from_db(c: &Connection, ids: &[i64], has_t: bool, has_o: bool) -> Result<Self> {
+        let mut out = Self::default();
+        if ids.is_empty() || (!has_t && !has_o) {
+            return Ok(out);
+        }
+        let keys = encode_json_keys(ids)?;
+        if has_t {
+            query_json_keys(c, &[], &keys, tags_for_ids_sql, |r| {
+                out.tags.entry(r.get(0)?).or_default().push(r.get(1)?);
+                Ok(())
+            })?;
+        }
+        if has_o {
+            let read = query_json_keys(c, &[], &keys, origins_for_ids_sql, |r| {
+                out.origins.insert(r.get(0)?, r.get(1)?);
+                Ok(())
+            });
+            if read.is_err() {
+                out.origins.clear();
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn tags(&self, id: i64) -> Vec<String> {
@@ -342,6 +427,35 @@ impl Hydrated {
         })
     }
 
+    /// [`Hydrated::entry`] for a caller that owns the fields and asks for each id once: nothing is cloned.
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "it moves one row's values out of the set, which stays usable for the others"
+    )]
+    pub(crate) fn into_entry(
+        &mut self,
+        id: i64,
+        kind: String,
+        scope: String,
+        observed_at: String,
+        text: String,
+    ) -> Value {
+        let mut row = serde_json::Map::new();
+        row.insert("id".into(), id.into());
+        row.insert("kind".into(), kind.into());
+        row.insert("scope".into(), scope.into());
+        row.insert("observed_at".into(), observed_at.into());
+        let mut row = Value::Object(row);
+        self.take_into(id, &mut row);
+        row["text"] = Value::String(text);
+        row
+    }
+
+    fn take_into(&mut self, id: i64, row: &mut Value) {
+        row["tags"] = self.tags.remove(&id).unwrap_or_default().into();
+        row["origin"] = self.origins.remove(&id).map_or(Value::Null, Value::String);
+    }
+
     /// Add `origin` to rows that already hold their `id`.
     pub(crate) fn attach_origins(&self, rows: &mut [Value]) {
         for row in rows {
@@ -350,11 +464,10 @@ impl Hydrated {
         }
     }
 
-    /// Add `tags` and `origin` to a row that already holds its `id`.
-    pub(crate) fn attach(&self, row: &mut Value) {
+    /// Move `tags` and `origin` into a row that already holds its `id`; ask for each id once.
+    pub(crate) fn attach_take(&mut self, row: &mut Value) {
         let id = row["id"].as_i64().unwrap_or(0);
-        row["tags"] = json!(self.tags(id));
-        row["origin"] = json!(self.origins.get(&id).cloned());
+        self.take_into(id, row);
     }
 }
 
@@ -399,7 +512,8 @@ pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>>
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let guard = crate::scope::recall_guard_with_handoff(has_tags(c)?, has_handoff_context(c)?);
+    let tables = side_tables(c)?;
+    let guard = crate::scope::recall_guard_with_handoff(tables.tags(), tables.handoff_context());
     let mut raw: Vec<(i64, String, String, String, String)> = Vec::new();
     hydrate_chunked(
         c,
@@ -422,16 +536,18 @@ pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>>
     raw.dedup_by_key(|r| r.0);
     let found_ids: Vec<i64> = raw.iter().map(|r| r.0).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-    let hydrated = Hydrated::load(c, &found_ids).unwrap_or_default();
+    let mut hydrated = Hydrated::load_with(c, &found_ids, tables).unwrap_or_default();
     Ok(raw
         .into_iter()
         .map(|(id, kind, scope, observed_at, text)| {
-            hydrated.entry(id, &kind, &scope, &observed_at, json!(text))
+            hydrated.into_entry(id, kind, scope, observed_at, text)
         })
         .collect())
 }
 
 /// Batch-load active public memory metadata for `ids` using chunked `WHERE c.id IN (...)` queries (#668).
+/// Recall reads it through [`metadata_and_tags_for_ids`]; this stays as the reference the tests compare against.
+#[cfg(test)]
 pub(crate) fn metadata_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, MemoryMeta>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
@@ -464,6 +580,59 @@ pub(crate) fn metadata_for_ids_from_db(
         Ok(())
     })?;
     Ok(out)
+}
+
+/// Metadata by chunk id, and tags by chunk id.
+type MetaAndTags = (HashMap<i64, MemoryMeta>, HashMap<i64, Vec<String>>);
+
+fn metadata_and_tags_sql(ph: &str) -> String {
+    format!(
+        "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, t.tag
+         FROM chunks c
+         CROSS JOIN sources s ON s.id=c.source_id
+         CROSS JOIN memories m ON m.source_id=s.id
+         LEFT JOIN memory_tags t ON t.source_id=c.source_id
+         WHERE c.id IN ({ph}) AND {}",
+        live_where(ScopeFilter::Any)
+    )
+}
+
+/// [`metadata_for_ids`] and [`tags_for_ids`] in one read. Only ids with live public metadata carry tags.
+pub(crate) fn metadata_and_tags_for_ids(
+    c: &Connection,
+    ids: &[i64],
+    tables: SideTables,
+) -> Result<MetaAndTags> {
+    let mut meta: HashMap<i64, MemoryMeta> = HashMap::new();
+    let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok((meta, tags));
+    }
+    if let Some(hot) = crate::hot_index::get(c) {
+        return Ok((hot.metadata_for_ids(ids), hot.tags_for_ids(ids)));
+    }
+    if !tables.tags() {
+        return Ok((metadata_for_ids_from_db(c, ids)?, tags));
+    }
+    hydrate_chunked(c, &[], ids, metadata_and_tags_sql, |r| {
+        let id: i64 = r.get(0)?;
+        if let std::collections::hash_map::Entry::Vacant(slot) = meta.entry(id) {
+            slot.insert(MemoryMeta {
+                kind: r.get(1)?,
+                scope: r.get(2)?,
+                observed_at: r.get(3)?,
+                session: r.get(4)?,
+            });
+        }
+        if let Some(tag) = r.get::<_, Option<String>>(5)? {
+            tags.entry(id).or_default().push(tag);
+        }
+        Ok(())
+    })?;
+    for list in tags.values_mut() {
+        list.sort_unstable();
+    }
+    Ok((meta, tags))
 }
 
 /// Tags of the memory behind a chunk id (empty when the database has none).
@@ -573,9 +742,15 @@ pub fn prompt_tags(c: &Connection, prompt: &str, project: Option<&str>) -> Resul
         return Ok(vec![]);
     }
     let hot = crate::hot_index::observe(c);
-    if hot.is_none() && !has_tags(c)? {
-        return Ok(vec![]);
-    }
+    let tables = if hot.is_none() {
+        let tables = side_tables(c)?;
+        if !tables.tags() {
+            return Ok(vec![]);
+        }
+        Some(tables)
+    } else {
+        None
+    };
     let scope = project.map(normalize_scope).unwrap_or_default();
     let ngrams = prompt_tag_ngrams(trimmed);
     if ngrams.as_ref().is_some_and(Vec::is_empty) {
@@ -587,17 +762,32 @@ pub fn prompt_tags(c: &Connection, prompt: &str, project: Option<&str>) -> Resul
             None => tags_named_in_prompt(hot.prompt_tags_in_scope(&scope), &padded),
         });
     }
-    prompt_tags_from_db(c, &padded, &scope, ngrams)
+    let has_hc = match tables {
+        Some(tables) => tables.handoff_context(),
+        None => has_handoff_context(c)?,
+    };
+    prompt_tags_query(c, &padded, &scope, ngrams, has_hc)
 }
 
-/// The SQL read behind [`prompt_tags`]; `ngrams` is `None` when the prompt has too many candidate tags (#781).
+/// [`prompt_tags_query`] after probing for the handoff table, for the hot index parity tests.
+#[cfg(test)]
 pub(crate) fn prompt_tags_from_db(
     c: &Connection,
     padded: &str,
     scope: &str,
     ngrams: Option<Vec<String>>,
 ) -> Result<Vec<String>> {
-    let has_hc = has_handoff_context(c)?;
+    prompt_tags_query(c, padded, scope, ngrams, has_handoff_context(c)?)
+}
+
+/// The SQL read behind [`prompt_tags`]; `ngrams` is `None` when the prompt has too many candidate tags (#781).
+fn prompt_tags_query(
+    c: &Connection,
+    padded: &str,
+    scope: &str,
+    ngrams: Option<Vec<String>>,
+    has_hc: bool,
+) -> Result<Vec<String>> {
     if let Some(ngrams) = ngrams {
         if ngrams.is_empty() {
             return Ok(vec![]);
@@ -896,6 +1086,20 @@ fn next_conn_token() -> u32 {
 /// Connection-local freshness token: `(token, data_version, schema_version, total_changes)`. The statements are
 /// cached so a warm check allocates nothing.
 pub(crate) fn conn_state_key(c: &Connection) -> Result<(u32, i64, i64, u64)> {
+    let token = conn_token(c)?;
+    let data_version: i64 = c
+        .prepare_cached("PRAGMA data_version")?
+        .query_row([], |r| r.get(0))?;
+    Ok((token, data_version, schema_version(c)?, c.total_changes()))
+}
+
+fn schema_version(c: &Connection) -> Result<i64> {
+    Ok(c.prepare_cached("PRAGMA schema_version")?
+        .query_row([], |r| r.get(0))?)
+}
+
+/// The id this process gave `c`, kept in its `analysis_limit`.
+fn conn_token(c: &Connection) -> Result<u32> {
     let raw: i64 = c
         .prepare_cached("PRAGMA analysis_limit")?
         .query_row([], |r| r.get(0))?;
@@ -906,13 +1110,7 @@ pub(crate) fn conn_state_key(c: &Connection) -> Result<(u32, i64, i64, u64)> {
         c.pragma_update(None, "analysis_limit", i64::from(t))?;
         t
     };
-    let data_version: i64 = c
-        .prepare_cached("PRAGMA data_version")?
-        .query_row([], |r| r.get(0))?;
-    let schema_version: i64 = c
-        .prepare_cached("PRAGMA schema_version")?
-        .query_row([], |r| r.get(0))?;
-    Ok((token, data_version, schema_version, c.total_changes()))
+    Ok(token)
 }
 
 /// What the generation machinery of a database has installed.
@@ -954,7 +1152,70 @@ fn candidate_gen_status_sql() -> &'static str {
     })
 }
 
+/// What one `sqlite_master` read says about a database.
+#[derive(Clone, Copy)]
+struct SchemaProbe {
+    tables: SideTables,
+    candidate_gen: CandidateGenStatus,
+}
+
+const MAX_SCHEMA_PROBES: usize = 64;
+
+/// Probes by connection token: `(database path, schema_version, probe)`.
+type SchemaProbes = rustc_hash::FxHashMap<u32, (String, i64, SchemaProbe)>;
+
+static SCHEMA_PROBES: std::sync::OnceLock<std::sync::Mutex<SchemaProbes>> =
+    std::sync::OnceLock::new();
+
+/// The key a probe of `c` may be kept under. None for an in-memory or encrypted database, and inside a transaction,
+/// where a rolled back schema change can leave `schema_version` naming other tables later.
+fn schema_probe_key(c: &Connection) -> Option<(&str, u32, i64)> {
+    let path = c.path().filter(|p| !p.is_empty())?;
+    if !c.is_autocommit() || may_be_encrypted(c) {
+        return None;
+    }
+    let token = conn_token(c).ok()?;
+    Some((path, token, schema_version(c).ok()?))
+}
+
+/// The side tables and candidate-generation machinery, read once per connection and schema version.
+fn schema_probe(c: &Connection) -> Result<SchemaProbe> {
+    match schema_probe_key(c) {
+        Some(key) => cached_schema_probe(c, key),
+        None => read_schema(c),
+    }
+}
+
+fn cached_schema_probe(
+    c: &Connection,
+    (path, token, version): (&str, u32, i64),
+) -> Result<SchemaProbe> {
+    let probes = SCHEMA_PROBES.get_or_init(Default::default);
+    if let Some((cached_path, cached_version, probe)) = probes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&token)
+        && *cached_version == version
+        && cached_path == path
+    {
+        return Ok(*probe);
+    }
+    let probe = read_schema(c)?;
+    let mut probes = probes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if probes.len() >= MAX_SCHEMA_PROBES {
+        probes.clear();
+    }
+    probes.insert(token, (path.to_owned(), version, probe));
+    Ok(probe)
+}
+
 fn candidate_gen_status(c: &Connection) -> Result<CandidateGenStatus> {
+    Ok(schema_probe(c)?.candidate_gen)
+}
+
+fn read_schema(c: &Connection) -> Result<SchemaProbe> {
     let mut stmt = c.prepare_cached(candidate_gen_status_sql())?;
     let mut has_gen_table = false;
     let mut has_tags_table = false;
@@ -962,9 +1223,11 @@ fn candidate_gen_status(c: &Connection) -> Result<CandidateGenStatus> {
     let mut tag_count = 0usize;
     let mut extra_table = [false; CANDIDATE_GEN_EXTRA_GROUPS.len()];
     let mut extra_count = [0usize; CANDIDATE_GEN_EXTRA_GROUPS.len()];
-    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (typ, name) = row?;
-        match (typ.as_str(), name.as_str()) {
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let typ = row.get_ref(0)?.as_str()?;
+        let name = row.get_ref(1)?.as_str()?;
+        match (typ, name) {
             ("table", "memory_candidate_generation") => has_gen_table = true,
             ("table", "memory_tags") => has_tags_table = true,
             ("table", t) => {
@@ -993,11 +1256,20 @@ fn candidate_gen_status(c: &Connection) -> Result<CandidateGenStatus> {
             extras_missing |= 1 << i;
         }
     }
-    Ok(CandidateGenStatus {
-        base_ready: has_gen_table && base_count == CANDIDATE_GEN_BASE_TRIGGERS.len(),
-        has_tags_table,
-        tags_ready: !has_tags_table || tag_count == CANDIDATE_GEN_TAG_TRIGGERS.len(),
-        extras_missing,
+    let mut tables = if has_tags_table { SideTables::TAGS } else { 0 };
+    for (i, g) in CANDIDATE_GEN_EXTRA_GROUPS.iter().enumerate() {
+        if extra_table[i] {
+            tables |= SideTables::bit(g.table).unwrap_or(0);
+        }
+    }
+    Ok(SchemaProbe {
+        tables: SideTables(tables),
+        candidate_gen: CandidateGenStatus {
+            base_ready: has_gen_table && base_count == CANDIDATE_GEN_BASE_TRIGGERS.len(),
+            has_tags_table,
+            tags_ready: !has_tags_table || tag_count == CANDIDATE_GEN_TAG_TRIGGERS.len(),
+            extras_missing,
+        },
     })
 }
 
@@ -1108,10 +1380,18 @@ pub fn candidate_pool_uncached(
     scope: Option<&str>,
     tags: &[String],
 ) -> Result<CandidatePool> {
-    let tagged = has_tags(c)?;
+    let tables = side_tables(c)?;
+    let tagged = tables.tags();
     let has_tag_filter = !tags.is_empty() && tagged;
     let use_explicit_placeholders = has_tag_filter && tags.len() <= MAX_TAGS;
     let first_tag_param = if scope.is_some() { 2 } else { 1 };
+    // One scan of the memory's tags: 2 it carries a wanted tag, 1 only other topic tags, 0 or NULL none.
+    let tag_state = |wanted: &str| {
+        format!(
+            "coalesce((SELECT max(CASE WHEN t.tag IN ({wanted}) THEN 2 WHEN t.tag NOT IN ({META_TAGS_SQL}) THEN 1 ELSE 0 END)
+               FROM memory_tags t WHERE t.source_id=m.source_id),0)!=1"
+        )
+    };
     let by_tag = if use_explicit_placeholders {
         let mut placeholders = String::new();
         for idx in 0..tags.len() {
@@ -1121,15 +1401,9 @@ pub fn candidate_pool_uncached(
             use std::fmt::Write;
             write!(&mut placeholders, "?{}", idx + first_tag_param)?;
         }
-        format!(
-            "(NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag NOT IN ({META_TAGS_SQL}))
-               OR EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag IN ({placeholders})))"
-        )
+        tag_state(&placeholders)
     } else if has_tag_filter {
-        format!(
-            "(NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag NOT IN ({META_TAGS_SQL}))
-               OR EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag IN (SELECT value FROM json_each(?{first_tag_param}))))"
-        )
+        tag_state(&format!("SELECT value FROM json_each(?{first_tag_param})"))
     } else {
         "1".to_string()
     };
@@ -1145,7 +1419,7 @@ pub fn candidate_pool_uncached(
     let mut s = c.prepare_cached(&format!(
         "SELECT m.source_id, c.id, m.observed_at, {by_tag}
          FROM memories m {join} sources s ON s.id=m.source_id LEFT JOIN chunks c ON c.source_id=s.id WHERE {}",
-        crate::scope::recall_where_with_handoff(filter, tagged, has_handoff_context(c)?)
+        crate::scope::recall_where_with_handoff(filter, tagged, tables.handoff_context())
     ))?;
     let norm_scope = scope.map(normalize_scope);
     let mut bind_values: Vec<&dyn ToSql> = Vec::with_capacity(1 + tags.len().max(1));
@@ -1378,9 +1652,11 @@ fn retag_inner(
     } else {
         memory_source(&tx, id, false)?.0
     };
+    // Probed once, before any table below is created.
+    let has_hc = side_tables(&tx)?.handoff_context();
     if add.iter().any(|t| t == "handoff") {
         anyhow::ensure!(
-            has_handoff_context(&tx)? && tx.query_row(
+            has_hc && tx.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM memories m JOIN memory_handoff_context h ON h.source_id=m.source_id
                            WHERE m.source_id=?1 AND m.kind='session' AND {MEMORY_SCOPE}!='global')"),
                 [source], |r| r.get::<_, bool>(0),
@@ -1389,7 +1665,7 @@ fn retag_inner(
         );
     }
     if remove.iter().any(|t| t == "handoff") {
-        let keyed = has_handoff_context(&tx)?
+        let keyed = has_hc
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM memory_handoff_context WHERE source_id=?1)",
                 [source],
@@ -1459,6 +1735,57 @@ mod tests {
                 .to_string()
                 .contains("at most 10")
         );
+    }
+
+    #[test]
+    fn coalesced_read_matches_the_separate_reads_and_the_probe_follows_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        crate::write::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "tagged one", "observed_at": "2026-12-01", "tags": ["zeta", "alpha", "locked"]},
+                {"kind": "fact", "scope": "user", "text": "untagged one", "observed_at": "2026-12-01"}
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let (meta, tags) = metadata_and_tags_for_ids(&c, &ids, side_tables(&c).unwrap()).unwrap();
+        assert_eq!(tags, tags_for_ids(&c, &ids).unwrap());
+        assert_eq!(
+            format!("{:?}", std::collections::BTreeMap::from_iter(meta)),
+            format!(
+                "{:?}",
+                std::collections::BTreeMap::from_iter(metadata_for_ids(&c, &ids).unwrap())
+            )
+        );
+
+        c.execute_batch("DROP TABLE IF EXISTS memory_anchors")
+            .unwrap();
+        assert!(!side_tables(&c).unwrap().anchors());
+        let other = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        other.execute_batch(crate::ANCHORS).unwrap();
+        assert!(side_tables(&c).unwrap().anchors());
+        other.execute_batch("DROP TABLE memory_anchors").unwrap();
+        assert!(!side_tables(&c).unwrap().anchors());
+    }
+
+    #[test]
+    fn json_keys_escape_like_serde() {
+        let keys: Vec<String> = ["a", "q\"b\\c", "n\nt\t\u{1}\u{1f}", "é 日本 \u{7f}"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let decoded: Vec<String> = serde_json::from_str(&encode_json_keys(&keys).unwrap()).unwrap();
+        assert_eq!(decoded, keys);
     }
 
     #[test]

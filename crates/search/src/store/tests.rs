@@ -575,6 +575,98 @@ mod fastpath_tests {
         assert_eq!(got, reference_chunks(&text));
     }
 
+    fn explain(c: &Connection, sql: &str) -> String {
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        // Unbound parameters read as NULL, which does not change the plan.
+        let mut rows = stmt.raw_query();
+        let mut out = String::new();
+        while let Some(r) = rows.next().unwrap() {
+            out += &r.get::<_, String>(3).unwrap();
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn first_copy_dedup_seeks_the_position_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("dedup.db");
+        let c = open(&db, true).unwrap();
+        let sql = fetch_candidate_paths_by_ids_sql(true);
+        let plan = explain(&c, &sql);
+        println!("{plan}");
+        assert!(
+            plan.contains("chunk_source_line (source_id=? AND line=? AND page=? AND heading=?"),
+            "{plan}"
+        );
+        // A file that predates the index keeps working read-only, and a writable open builds it.
+        c.execute_batch("DROP INDEX chunk_source_line").unwrap();
+        drop(c);
+        let old = open(&db, false).unwrap();
+        let plan = explain(&old, &sql);
+        assert!(plan.contains("chunk_source (source_id=?"), "{plan}");
+        drop(old);
+        let c = open(&db, true).unwrap();
+        assert!(explain(&c, &sql).contains("chunk_source_line"));
+    }
+
+    #[test]
+    fn first_copy_dedup_keeps_the_lowest_indexed_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("t.db"), true).unwrap();
+        for (id, sha, status) in [
+            (1i64, "h", "deleted"),
+            (2, "h", "indexed"),
+            (3, "h", "indexed"),
+            (4, "g", "indexed"),
+        ] {
+            c.execute(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'r',?1,?2,1,?3,'t')",
+                rusqlite::params![id, sha, status],
+            )
+            .unwrap();
+            // The same chunk twice in one source, then one that differs only by page.
+            add_chunk(&c, id, "H", None, 1, "same", "").unwrap();
+            add_chunk(&c, id, "H", None, 1, "same", "").unwrap();
+            add_chunk(&c, id, "H", Some(2), 1, "same", "").unwrap();
+        }
+        let ids: Vec<i64> = (1..=12).collect();
+        let mut got: Vec<i64> = fetch_hits_by_ids(&c, &ids, true)
+            .unwrap()
+            .into_keys()
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, [4, 6, 10, 12]);
+    }
+
+    #[test]
+    fn writable_open_caps_the_wal_and_indexes_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("wal.db");
+        let c = open(&db, true).unwrap();
+        let wal_limit = |c: &Connection| -> i64 {
+            c.pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(wal_limit(&c), 67_108_864);
+        c.execute_batch("DROP INDEX records_status; DROP INDEX records_tech_proj")
+            .unwrap();
+        drop(c);
+        let indexes = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('records_status','records_tech_proj')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let old = open(&db, false).unwrap();
+        assert_eq!(indexes(&old), 0);
+        assert_eq!(wal_limit(&old), -1);
+        drop(old);
+        assert_eq!(indexes(&open(&db, true).unwrap()), 2);
+    }
+
     #[test]
     fn json_len_matches_serialized_vec() {
         let v = vec![

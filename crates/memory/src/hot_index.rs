@@ -26,8 +26,10 @@ use crate::metadata::{
 use footnote_search::store::is_encrypted_conn;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// RAM one snapshot may hold; a larger database keeps using SQLite.
 pub(crate) const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -888,6 +890,10 @@ fn read_pairs(c: &Connection, sql: &str, interner: &mut Interner) -> Result<Vec<
 
 /// Read every table the index mirrors in one snapshot. `Ok(None)`: the database is too large for the budget.
 pub(crate) fn build(c: &Connection) -> Result<Option<MemoryHotIndex>> {
+    // Every caller checks too; this keeps a new one from copying SQLCipher rows into a plain snapshot (#995).
+    if is_encrypted_conn(c) {
+        return Ok(None);
+    }
     let tx = c.unchecked_transaction()?;
     let Some((generation, instance_id)) = read_candidate_generation(&tx)? else {
         return Ok(None);
@@ -1160,13 +1166,28 @@ impl Registry {
     }
 }
 
-static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static HITS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(test))]
+fn registry_cell() -> &'static Mutex<Registry> {
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(Mutex::default)
+}
+
+/// Unit tests get one registry per test thread (#994): tests run in parallel, and another test's [`clear`], its
+/// warm-up paths overflowing [`MAX_WARM_PATHS`] or its snapshots filling [`MAX_TOTAL_BYTES`] would drop this test's
+/// state between two calls.
+#[cfg(test)]
+fn registry_cell() -> &'static Mutex<Registry> {
+    thread_local! {
+        static REGISTRY: &'static Mutex<Registry> = Box::leak(Box::default());
+    }
+    REGISTRY.with(|r| *r)
+}
+
 fn registry() -> MutexGuard<'static, Registry> {
-    REGISTRY
-        .get_or_init(|| Mutex::new(Registry::default()))
+    registry_cell()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -1338,6 +1359,7 @@ pub fn warm_hot_index(c: &Connection) -> bool {
     if !enabled() {
         return false;
     }
+    // Both calls below refuse SQLCipher (`is_encrypted_conn` fails closed).
     if get(c).is_some() {
         return true;
     }
@@ -1763,6 +1785,63 @@ pub(crate) mod tests {
             "ensure_candidate_generation reinstalls the set"
         );
         clear();
+        Ok(())
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_connections_never_read_or_populate_the_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let plain = seeded(dir.path())?;
+        let foreign = Arc::new(build(&plain)?.expect("fits"));
+        let mut c = store::open_encrypted(&dir.path().join("enc.db"), true, &[0x42; 32])?;
+        let items = json!([
+            {"kind":"fact","scope":"proj","observed_at":"2026-12-02","text":"Encrypted note on src/vault.rs.","tags":["vault"],"session":"s9","code":["src/vault.rs"]}
+        ]);
+        remember(&mut c, &items, &[], "cli")?;
+        let path = c.path().unwrap_or_default().to_owned();
+        let ids = all_chunk_ids(&c)?;
+
+        assert!(build(&c)?.is_none(), "build refuses SQLCipher");
+        for _ in 0..=WARM_CALLS_BEFORE_BUILD {
+            assert!(observe(&c).is_none());
+        }
+        assert!(!warm_hot_index(&c));
+        assert!(!hot_index_resident(&c));
+        assert!(!registry().warm.contains_key(&path), "not even counted");
+
+        // A snapshot left under this path (here another database's) is dropped unread by every entry point.
+        let plant = || store(&path, 0, (1, 1, 1, 1), Arc::clone(&foreign));
+        type Served = fn(&Connection) -> bool;
+        let entries: [(&str, Served); 3] = [
+            ("get", |c| get(c).is_some()),
+            ("observe", |c| observe(c).is_some()),
+            ("warm_hot_index", warm_hot_index),
+        ];
+        for (what, served) in entries {
+            plant();
+            assert!(!served(&c), "{what}");
+            assert!(!hot_index_resident(&c), "{what}");
+        }
+
+        // Anchors, tags and metadata come from SQLite, never from that snapshot.
+        plant();
+        let mut anchors = HashMap::new();
+        anchors_for_ids_sql(&c, &ids, &mut anchors)?;
+        assert!(!anchors.is_empty());
+        assert_eq!(crate::metadata::anchors_for_ids(&c, &ids)?, anchors);
+        plant();
+        let tags = tags_for_ids_unchecked(&c, &ids)?;
+        assert!(!tags.is_empty());
+        assert_eq!(crate::metadata::tags_for_ids(&c, &ids)?, tags);
+        plant();
+        let meta = meta_view(metadata_for_ids_from_db(&c, &ids)?);
+        assert!(!meta.is_empty());
+        assert_eq!(
+            meta_view(crate::metadata::metadata_for_ids(&c, &ids)?),
+            meta
+        );
+        assert!(!hot_index_resident(&c));
         Ok(())
     }
 

@@ -241,9 +241,9 @@ pub fn list(
         .collect::<rusqlite::Result<_>>()?;
     let list_ids: Vec<i64> = memories.iter().filter_map(|m| m["id"].as_i64()).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-    let hydrated = Hydrated::load(c, &list_ids).unwrap_or_default();
+    let mut hydrated = Hydrated::load(c, &list_ids).unwrap_or_default();
     for m in &mut memories {
-        hydrated.attach(m);
+        hydrated.attach_take(m);
     }
     let scopes: Vec<Value> = c
         .prepare_cached(&format!(

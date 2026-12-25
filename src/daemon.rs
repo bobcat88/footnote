@@ -1771,6 +1771,12 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
             Event::WriterFinished(from) if from != attempt => continue,
             Event::WriterFinished(_) => writer_finished = true,
             Event::WriteFailed(from, _) if from != attempt => continue,
+            // After EOF a new relay would wait for a second EOF that never comes (#998), so do not reconnect: read the
+            // replies already on the way, bounded by `drain`, and report the rest as dropped.
+            Event::WriteFailed(..) if stdin_eof => {
+                release_all_permits(&mut write_has_permit);
+                writer_finished = true;
+            }
             Event::WriteFailed(_, unsent) => {
                 release_all_permits(&mut write_has_permit);
                 return Ok(Relay::DaemonLost(unsent));
@@ -3004,6 +3010,36 @@ mod tests {
         let error = end.unwrap_err();
         assert!(error.contains("closed the connection"), "{error}");
         assert!(error.contains("dropped replies: 1"), "{error}");
+    }
+
+    #[test]
+    fn relay_does_not_reconnect_when_a_write_fails_after_input_closed() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        /// A late line, so the failed write is seen first, then end of stream.
+        struct Late(std::io::Cursor<&'static [u8]>);
+        impl Read for Late {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.position() == 0 {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                self.0.read(buf)
+            }
+        }
+        let note: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
+        // One request: it and the EOF are queued before the writer starts, so the failure always follows the EOF.
+        let late = Late(std::io::Cursor::new(note));
+        let (end, out) = relay_closed_input(late, Broken, 1, DRAIN_LIMIT);
+        let error = end.unwrap_err();
+        assert!(error.contains("dropped replies: 1"), "{error}");
+        assert_eq!(out.lines().count(), 1, "{out}");
     }
 
     #[test]
