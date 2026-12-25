@@ -990,11 +990,30 @@ fn tainted_session_store_is_atomic_bounded_and_ttl_pruned() {
     let raw = read_json(&root(s).join(TAINT_FILE)).unwrap();
     let map = raw["sessions"].as_object().unwrap();
     assert_eq!(map.len(), MAX_TAINTED_SESSIONS);
+    assert_eq!(raw["evicted_through_unix"].as_u64(), Some(10_000_005));
     assert!(
         map[&format!("s-{}", MAX_TAINTED_SESSIONS + 5)]["source"]
             .as_str()
             .unwrap()
             .contains("WebFetch")
+    );
+    // Evicted sessions fail closed until the watermark passes TAINT_TTL_SECS.
+    assert_eq!(
+        session_review(s, Some("s-0"), 10_000_999),
+        Some(SessionReview::Unverified)
+    );
+    assert_eq!(
+        session_review(s, Some("s-0"), 10_000_005 + TAINT_TTL_SECS),
+        Some(SessionReview::Unverified)
+    );
+    assert!(session_review(s, Some("s-0"), 10_000_005 + TAINT_TTL_SECS + 1).is_none());
+    assert_eq!(
+        session_review(
+            s,
+            Some(&format!("s-{}", MAX_TAINTED_SESSIONS + 5)),
+            10_000_999
+        ),
+        Some(SessionReview::Untrusted("fetch, WebFetch".into()))
     );
 
     // Concurrent marks never corrupt `.tainted-sessions.json` or leave temp files behind.
@@ -1923,4 +1942,167 @@ fn diff_and_make_live_from_reject_linked_paths() {
         body
     );
     unlink_dir(&live_dir);
+}
+
+#[test]
+fn taint_eviction_watermark_persists_holds_edits_and_expires_after_ttl() {
+    let t = tempfile::tempdir().unwrap();
+    let s = t.path();
+    let base = format!(
+        "{}1. Run `cargo test`.\n2. Keep output short.\n",
+        skill_md("watermark", "Check eviction watermark.")
+    );
+    revise(
+        s,
+        "watermark",
+        "alpha",
+        &changes(&[("SKILL.md", &base)]),
+        "initial",
+    )
+    .unwrap();
+
+    // Non-evicted store leaves watermark at 0, so absent sessions stay clean even at low timestamps.
+    mark_session_untrusted_at(s, "early-tainted", "alpha", "WebFetch", 1_000).unwrap();
+    let raw = read_json(&root(s).join(TAINT_FILE)).unwrap();
+    assert_eq!(raw["evicted_through_unix"].as_u64(), Some(0));
+    assert!(session_review(s, Some("clean-sess"), 1_500).is_none());
+
+    // Evicting a recent tainted session persists its timestamp and holds its small prose edit.
+    let now = footnote_core::now_secs();
+    let t0 = now.saturating_sub(MAX_TAINTED_SESSIONS as u64 + 10);
+    mark_session_untrusted_at(s, "evicted-sess", "alpha", "WebFetch", t0).unwrap();
+    for i in 0..MAX_TAINTED_SESSIONS {
+        mark_session_untrusted_at(
+            s,
+            &format!("newer-{i}"),
+            "alpha",
+            "WebSearch",
+            t0 + 1 + i as u64,
+        )
+        .unwrap();
+    }
+    let after_evict = read_json(&root(s).join(TAINT_FILE)).unwrap();
+    assert_eq!(after_evict["evicted_through_unix"].as_u64(), Some(t0));
+    // Updating an existing entry without another eviction preserves the persisted watermark.
+    mark_session_untrusted_at(s, "newer-0", "alpha", "curl", now).unwrap();
+    let after_update = read_json(&root(s).join(TAINT_FILE)).unwrap();
+    assert_eq!(after_update["evicted_through_unix"].as_u64(), Some(t0));
+
+    let held = change_with_provenance(
+        s,
+        "watermark",
+        "alpha",
+        &changes(&[(
+            "SKILL.md",
+            &base.replace("cargo test", "cargo test --locked"),
+        )]),
+        "small prose edit from evicted session",
+        Origin::Agent,
+        &Provenance {
+            session: Some("evicted-sess".into()),
+            ..Provenance::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(held["status"], "pending", "{held}");
+    assert_eq!(held["review_reason"], "unverified_session");
+
+    // Once the watermark ages past TAINT_TTL_SECS, absent sessions are clean again and new writes clear it.
+    let expired = t0 + TAINT_TTL_SECS + 1;
+    assert!(session_review(s, Some("evicted-sess"), expired).is_none());
+    mark_session_untrusted_at(s, "after-ttl", "alpha", "WebFetch", expired + 5).unwrap();
+    let cleared = read_json(&root(s).join(TAINT_FILE)).unwrap();
+    assert_eq!(cleared["evicted_through_unix"].as_u64(), Some(0));
+    assert!(session_review(s, Some("evicted-sess"), expired + 5).is_none());
+}
+
+#[test]
+fn taint_store_loads_legacy_json_without_evicted_through_unix() {
+    let t = tempfile::tempdir().unwrap();
+    let s = t.path();
+    // Seed the lock file via a normal write, then overwrite with pre-#1058 JSON lacking `evicted_through_unix`.
+    mark_session_untrusted_at(s, "seed", "alpha", "WebFetch", 1_000).unwrap();
+    let legacy = json!({
+        "sessions": {
+            "legacy-tainted": {
+                "source": "WebFetch",
+                "scope": "alpha",
+                "at_unix": 1_000,
+                "seq": 1
+            }
+        }
+    });
+    fs::write(
+        root(s).join(TAINT_FILE),
+        serde_json::to_vec_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        session_review(s, Some("legacy-tainted"), 1_500),
+        Some(SessionReview::Untrusted("WebFetch".into()))
+    );
+    assert!(session_review(s, Some("clean-sess"), 1_500).is_none());
+
+    mark_session_untrusted_at(s, "second-tainted", "alpha", "curl", 1_600).unwrap();
+    let upgraded = read_json(&root(s).join(TAINT_FILE)).unwrap();
+    assert_eq!(upgraded["evicted_through_unix"].as_u64(), Some(0));
+    assert!(upgraded["sessions"]["legacy-tainted"].is_object());
+    assert!(upgraded["sessions"]["second-tainted"].is_object());
+}
+
+#[test]
+fn diff_rejects_files_exceeding_bounded_read_limit() {
+    let t = tempfile::tempdir().unwrap();
+    let s = t.path();
+    let body = skill_md("bounded-diff", "Check bounded diff reads.");
+    revise(
+        s,
+        "bounded-diff",
+        "global",
+        &changes(&[("SKILL.md", &body), ("scripts/run.sh", "echo v1\n")]),
+        "init",
+    )
+    .unwrap();
+    let pending_res = change(
+        s,
+        "bounded-diff",
+        "global",
+        &changes(&[("scripts/run.sh", "echo v2\n")]),
+        "update script",
+        Origin::Agent,
+    )
+    .unwrap();
+    assert_eq!(pending_res["status"], "pending", "{pending_res}");
+
+    let hist = history(s, "global", "bounded-diff");
+    let before_file = hist.join("1").join("files").join("scripts").join("run.sh");
+    let after_file = hist.join("2").join("files").join("scripts").join("run.sh");
+
+    // Oversized pending ("after") file is rejected without reading it into memory.
+    fs::File::create(&after_file)
+        .unwrap()
+        .set_len(footnote_core::MAX_FILE + 1)
+        .unwrap();
+    let err = diff(s, "bounded-diff", "global").unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds 16 MiB"),
+        "expected bounded_read size rejection for after file: {err:#}"
+    );
+    // `pending()` degrades safely instead of OOMing or panicking.
+    let pend = pending(s);
+    assert_eq!(pend.len(), 1);
+    assert!(pend[0]["diff"].is_null());
+
+    // Restore after file and test oversized base ("before") file rejection.
+    fs::write(&after_file, "echo v2\n").unwrap();
+    fs::File::create(&before_file)
+        .unwrap()
+        .set_len(footnote_core::MAX_FILE + 1)
+        .unwrap();
+    let err = diff(s, "bounded-diff", "global").unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds 16 MiB"),
+        "expected bounded_read size rejection for before file: {err:#}"
+    );
 }

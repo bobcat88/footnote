@@ -116,23 +116,18 @@ pub(super) const SKILL_LOCK: &str = ".lock";
 /// it, so revision numbers, `skill.json` and the live folder change one writer at a time, across processes too (#265).
 /// Not re-entrant: a function that holds it calls only `_locked` helpers.
 pub(super) struct SkillLock {
-    _file: fs::File,
+    _file: footnote_core::state::FileUnlockGuard,
 }
 
 pub(super) fn lock_skill(state: &Path, scope: &str, stem: &str) -> Result<SkillLock> {
     let dir = history(state, scope, stem);
     footnote_core::state::ensure_private_dir(&dir)?;
     let lock_path = dir.join(SKILL_LOCK);
-    footnote_core::no_links(&lock_path)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
+    let file = footnote_core::state::open_lock_file(&lock_path)?;
     file.lock()?;
+    let guard = footnote_core::state::FileUnlockGuard(file);
     footnote_core::no_links(&lock_path)?;
-    Ok(SkillLock { _file: file })
+    Ok(SkillLock { _file: guard })
 }
 
 /// A path inside a skill folder: relative, plain components only.
