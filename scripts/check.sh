@@ -264,7 +264,7 @@ if [[ $MODE == "launcher-only" ]]; then
   fi
   mkdir -p apps/launcher/dist
   case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
+    MINGW*|MSYS*|CYGWIN*|Darwin*)
       launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
       ;;
     Linux*)
@@ -273,6 +273,10 @@ if [[ $MODE == "launcher-only" ]]; then
       else
         GATE_SKIPPED=1
       fi
+      ;;
+    *)
+      printf 'check.sh: skipped Launcher Rust tests on unsupported OS: %s\n' "$(uname -s)" >&2
+      GATE_SKIPPED=1
       ;;
   esac
   if [[ -n $PYL ]]; then
@@ -370,7 +374,7 @@ if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
 
     mkdir -p apps/launcher/dist
     case "$(uname -s)" in
-      MINGW*|MSYS*|CYGWIN*)
+      MINGW*|MSYS*|CYGWIN*|Darwin*)
         launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
         ;;
       Linux*)
@@ -379,6 +383,10 @@ if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
         else
           touch "$aux_log.skipped"
         fi
+        ;;
+      *)
+        printf 'check.sh: skipped Launcher Rust tests on unsupported OS: %s\n' "$(uname -s)" >&2
+        touch "$aux_log.skipped"
         ;;
     esac
   ) >"$aux_log" 2>&1 &

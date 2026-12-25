@@ -1357,6 +1357,91 @@ class TestReleaseLocal(unittest.TestCase):
                 m_build2.assert_not_called()
                 self.assertFalse((out_dir_no_plugins / "ggml-vulkan.dll").exists())
 
+    def test_main_without_skip_build_collects_prebuilt_plugins_after_build_before_package(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "key.hex"
+            key_file.write_text("00" * 32, encoding="ascii")
+            out_dir = Path(tmp) / "out"
+            lad = Path(tmp) / "localappdata"
+            (lad / "footnote" / "plugins" / "pdfium").mkdir(parents=True)
+            (lad / "footnote" / "plugins" / "pdfium" / "pdfium.dll").write_bytes(b"pdf-prebuilt")
+            (lad / "footnote" / "plugins" / "onnxruntime").mkdir(parents=True)
+            (lad / "footnote" / "plugins" / "onnxruntime" / "onnxruntime.dll").write_bytes(b"ort-prebuilt")
+            (lad / "footnote" / "gpu").mkdir(parents=True)
+            (lad / "footnote" / "gpu" / "ggml-vulkan.dll").write_bytes(b"stale-vk")
+            (lad / "footnote" / "plugins" / "gguf-runtime").mkdir(parents=True)
+            (lad / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf.dll").write_bytes(b"stale-gguf")
+            (lad / "footnote" / "plugins" / "lang-cpp").mkdir(parents=True)
+            (lad / "footnote" / "plugins" / "lang-cpp" / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll").write_bytes(
+                b"stale-cpp"
+            )
+
+            call_order: list[str] = []
+            real_collect = release_local.collect_local_plugin_dlls
+
+            def fake_build(root, version, out_path, **kwargs):
+                call_order.append("build_artifacts")
+                out_path.mkdir(parents=True, exist_ok=True)
+                (out_path / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll").write_bytes(b"fresh-gguf")
+                (out_path / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll").write_bytes(b"fresh-cpp")
+                return []
+
+            def spy_collect(out_path, **kwargs):
+                call_order.append("collect_local_plugin_dlls")
+                self.assertTrue(kwargs.get("prebuilt_only"))
+                return real_collect(out_path, **kwargs)
+
+            def fake_package(root, version, out_path, kf, **kwargs):
+                call_order.append("package_and_sign")
+                self.assertTrue((out_path / "pdfium.dll").is_file())
+                self.assertTrue((out_path / "onnxruntime.dll").is_file())
+                self.assertEqual((out_path / "pdfium.dll").read_bytes(), b"pdf-prebuilt")
+                self.assertEqual((out_path / "onnxruntime.dll").read_bytes(), b"ort-prebuilt")
+                self.assertEqual(
+                    (out_path / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll").read_bytes(),
+                    b"fresh-gguf",
+                )
+                self.assertEqual(
+                    (out_path / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll").read_bytes(),
+                    b"fresh-cpp",
+                )
+                self.assertFalse((out_path / "ggml-vulkan.dll").exists())
+                self.assertFalse((out_path / "footnote_gguf.dll").exists())
+                return []
+
+            base_args = [
+                "--version", "0.35.0",
+                "--key-file", str(key_file),
+                "--out-dir", str(out_dir),
+                "--skip-publish",
+            ]
+            with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
+                 mock.patch.object(release_local, "validate_preconditions"), \
+                 mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
+                 mock.patch.object(release_local, "build_artifacts", side_effect=fake_build), \
+                 mock.patch.object(release_local, "collect_local_plugin_dlls", side_effect=spy_collect), \
+                 mock.patch.object(release_local, "package_and_sign", side_effect=fake_package):
+                rc = release_local.main(base_args)
+                self.assertEqual(rc, 0)
+            self.assertEqual(call_order, ["build_artifacts", "collect_local_plugin_dlls", "package_and_sign"])
+
+            out_no_plugins = Path(tmp) / "out-no-plugins"
+            with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
+                 mock.patch.object(release_local, "validate_preconditions"), \
+                 mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
+                 mock.patch.object(release_local, "build_artifacts", return_value=[]), \
+                 mock.patch.object(release_local, "collect_local_plugin_dlls") as m_collect, \
+                 mock.patch.object(release_local, "package_and_sign", return_value=[]):
+                rc_no = release_local.main([
+                    "--version", "0.35.0",
+                    "--key-file", str(key_file),
+                    "--out-dir", str(out_no_plugins),
+                    "--skip-publish",
+                    "--no-plugins",
+                ])
+                self.assertEqual(rc_no, 0)
+                m_collect.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -58,6 +59,41 @@ class TestGateScope(unittest.TestCase):
             result = subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             self.assertEqual(result.stdout.decode().strip(), expected)
+
+    def test_launcher_rust_case_handles_darwin_and_unknown_os(self) -> None:
+        script = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
+        case_blocks = re.findall(r'case "\$\(uname -s\)" in.*?esac', script, flags=re.S)
+        self.assertEqual(len(case_blocks), 2, "expected both launcher-only and aux uname case blocks in check.sh")
+        stamp = script[script.index("stamp_passed() {"):script.index('\nif [[ $MODE == "docs" ]]')]
+
+        for idx, case_block in enumerate(case_blocks):
+            for os_name, expect_ran, expect_skipped, expect_stamped in (
+                ("Darwin", "1", "0", "1"),
+                ("FreeBSD", "0", "1", "0"),
+            ):
+                shell = (
+                    'tmpdir=$(mktemp -d); trap \'rm -rf "$tmpdir"\' EXIT\n'
+                    'aux_log="$tmpdir/aux.log"\n'
+                    'GATE_SKIPPED=0; RAN=0\n'
+                    f'uname() {{ echo "{os_name}"; }}\n'
+                    'launcher_cargo() { RAN=1; }\n'
+                    'git() { if [[ $1 == status ]]; then return 0; '
+                    'elif [[ $1 == rev-parse && $2 == HEAD* ]]; then echo tree; '
+                    'else echo "$tmpdir"; fi; }\n'
+                    + case_block + "\n"
+                    + 'if [[ -f "$aux_log.skipped" ]]; then GATE_SKIPPED=1; rm -f "$aux_log.skipped"; fi\n'
+                    + stamp + "\n"
+                    + 'stamp_passed\n'
+                    + 'printf "%s:%s:" "$RAN" "$GATE_SKIPPED"\n'
+                    + '[[ -f "$tmpdir/footnote-gate-passed" ]] && echo 1 || echo 0\n'
+                )
+                result = subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(
+                    result.stdout.decode().strip(),
+                    f"{expect_ran}:{expect_skipped}:{expect_stamped}",
+                    f"block={idx} os={os_name}",
+                )
 
     def test_docs_only_and_compiled_markdown_rejection(self) -> None:
         self.assertEqual(gate_scope.classify(["README.md", "docs/VERSIONING.md"])["mode"], "docs")

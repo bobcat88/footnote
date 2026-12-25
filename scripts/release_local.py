@@ -180,60 +180,73 @@ def collect_local_plugin_dlls(
     local_app_data: Path | None = None,
     target_dir: Path | None = None,
     dry_run: bool = False,
+    prebuilt_only: bool = False,
 ) -> list[Path]:
-    """Copy available local Windows plugin DLLs into `out_dir` for signing and upload."""
+    """Copy available local Windows plugin DLLs into `out_dir` for signing and upload.
+
+    When `prebuilt_only=True`, only externally-supplied prebuilt DLLs
+    (`pdfium.dll`, `onnxruntime.dll`) are copied so a fresh `build_artifacts()`
+    run is never contaminated with stale locally installed Vulkan or GGUF DLLs.
+    """
     if dry_run:
-        print(f"[dry-run] collect local plugin DLLs into {out_dir}")
+        kind = "prebuilt local plugin DLLs" if prebuilt_only else "local plugin DLLs"
+        print(f"[dry-run] collect {kind} into {out_dir}")
         return []
 
     if local_app_data is None:
         env_lad = os.environ.get("LOCALAPPDATA")
         local_app_data = Path(env_lad) if env_lad else Path.home() / "AppData" / "Local"
-    default_target = target_dir is None
-    if target_dir is None:
-        raw_target = os.environ.get("CARGO_TARGET_DIR")
-        if raw_target:
-            p = Path(raw_target)
-            target_dir = p if p.is_absolute() else (ROOT / p)
-        else:
-            target_dir = ROOT / "target"
-    release_dir = target_dir / "release"
 
-    gguf_candidates: list[Path] = []
-    if default_target:
-        gguf_candidates.append(_gguf_target_dir(ROOT) / "release" / "footnote_gguf.dll")
-        gguf_candidates.append(ROOT / "crates" / "gguf-runtime" / "target" / "release" / "footnote_gguf.dll")
-    gguf_candidates.extend(
-        [
-            release_dir / "footnote_gguf.dll",
-            local_app_data / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf.dll",
-            local_app_data / "footnote" / "plugins" / "gguf" / "footnote_gguf.dll",
-            local_app_data / "Programs" / "footnote" / "footnote_gguf.dll",
-            release_dir / "footnote_gguf_runtime.dll",
-            local_app_data / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf_runtime.dll",
-            local_app_data / "footnote" / "plugins" / "gguf" / "footnote_gguf_runtime.dll",
-            local_app_data / "Programs" / "footnote" / "footnote_gguf_runtime.dll",
-        ]
-    )
-
-    lang_cpp_candidates: list[Path] = []
-    if default_target:
-        lang_cpp_candidates.append(ROOT / "crates" / "lang-cpp" / "target" / "release" / "footnote_lang_cpp.dll")
-    lang_cpp_candidates.extend(
-        [
-            release_dir / "footnote_lang_cpp.dll",
-            local_app_data / "footnote" / "plugins" / "lang-cpp" / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll",
-            local_app_data / "footnote" / "plugins" / "lang-cpp" / "footnote_lang_cpp.dll",
-        ]
-    )
-
-    plugin_sources: tuple[tuple[str, tuple[Path, ...]], ...] = (
-        ("ggml-vulkan.dll", (local_app_data / "footnote" / "gpu" / "ggml-vulkan.dll",)),
+    plugin_sources: list[tuple[str, tuple[Path, ...]]] = [
         ("pdfium.dll", (local_app_data / "footnote" / "plugins" / "pdfium" / "pdfium.dll",)),
         ("onnxruntime.dll", (local_app_data / "footnote" / "plugins" / "onnxruntime" / "onnxruntime.dll",)),
-        ("footnote-gguf-runtime-x86_64-pc-windows-msvc.dll", tuple(gguf_candidates)),
-        ("footnote-lang-cpp-x86_64-pc-windows-msvc.dll", tuple(lang_cpp_candidates)),
-    )
+    ]
+
+    if not prebuilt_only:
+        default_target = target_dir is None
+        if target_dir is None:
+            raw_target = os.environ.get("CARGO_TARGET_DIR")
+            if raw_target:
+                p = Path(raw_target)
+                target_dir = p if p.is_absolute() else (ROOT / p)
+            else:
+                target_dir = ROOT / "target"
+        release_dir = target_dir / "release"
+
+        gguf_candidates: list[Path] = []
+        if default_target:
+            gguf_candidates.append(_gguf_target_dir(ROOT) / "release" / "footnote_gguf.dll")
+            gguf_candidates.append(ROOT / "crates" / "gguf-runtime" / "target" / "release" / "footnote_gguf.dll")
+        gguf_candidates.extend(
+            [
+                release_dir / "footnote_gguf.dll",
+                local_app_data / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf.dll",
+                local_app_data / "footnote" / "plugins" / "gguf" / "footnote_gguf.dll",
+                local_app_data / "Programs" / "footnote" / "footnote_gguf.dll",
+                release_dir / "footnote_gguf_runtime.dll",
+                local_app_data / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf_runtime.dll",
+                local_app_data / "footnote" / "plugins" / "gguf" / "footnote_gguf_runtime.dll",
+                local_app_data / "Programs" / "footnote" / "footnote_gguf_runtime.dll",
+            ]
+        )
+
+        lang_cpp_candidates: list[Path] = []
+        if default_target:
+            lang_cpp_candidates.append(ROOT / "crates" / "lang-cpp" / "target" / "release" / "footnote_lang_cpp.dll")
+        lang_cpp_candidates.extend(
+            [
+                release_dir / "footnote_lang_cpp.dll",
+                local_app_data / "footnote" / "plugins" / "lang-cpp" / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll",
+                local_app_data / "footnote" / "plugins" / "lang-cpp" / "footnote_lang_cpp.dll",
+            ]
+        )
+
+        plugin_sources = [
+            ("ggml-vulkan.dll", (local_app_data / "footnote" / "gpu" / "ggml-vulkan.dll",)),
+            *plugin_sources,
+            ("footnote-gguf-runtime-x86_64-pc-windows-msvc.dll", tuple(gguf_candidates)),
+            ("footnote-lang-cpp-x86_64-pc-windows-msvc.dll", tuple(lang_cpp_candidates)),
+        ]
 
     out_dir.mkdir(parents=True, exist_ok=True)
     copied: list[Path] = []
@@ -247,19 +260,20 @@ def collect_local_plugin_dlls(
                 copied.append(dst)
                 break
 
-    gguf_plugin_dir = local_app_data / "footnote" / "plugins" / "gguf-runtime"
-    if gguf_plugin_dir.is_dir():
-        for name in ("footnote_gguf.dll", "llama.dll", "ggml.dll", "ggml-base.dll"):
-            src = gguf_plugin_dir / name
-            dst = out_dir / name
-            if src.is_file() and not dst.is_file():
-                shutil.copy2(src, dst)
-                copied.append(dst)
-        for src in sorted(gguf_plugin_dir.glob("ggml-cpu-*.dll")):
-            dst = out_dir / src.name
-            if src.is_file() and not dst.is_file():
-                shutil.copy2(src, dst)
-                copied.append(dst)
+    if not prebuilt_only:
+        gguf_plugin_dir = local_app_data / "footnote" / "plugins" / "gguf-runtime"
+        if gguf_plugin_dir.is_dir():
+            for name in ("footnote_gguf.dll", "llama.dll", "ggml.dll", "ggml-base.dll"):
+                src = gguf_plugin_dir / name
+                dst = out_dir / name
+                if src.is_file() and not dst.is_file():
+                    shutil.copy2(src, dst)
+                    copied.append(dst)
+            for src in sorted(gguf_plugin_dir.glob("ggml-cpu-*.dll")):
+                dst = out_dir / src.name
+                if src.is_file() and not dst.is_file():
+                    shutil.copy2(src, dst)
+                    copied.append(dst)
     return copied
 
 
@@ -1331,8 +1345,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.skip_build:
             print("skipping build (--skip-build)")
-            if not args.no_plugins:
-                collect_local_plugin_dlls(out_dir, dry_run=args.dry_run)
         else:
             build_artifacts(
                 ROOT,
@@ -1342,6 +1354,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_missing_plugins=args.allow_missing_plugins,
                 smoke_test=args.smoke_test,
                 install_local_after=args.install_local,
+            )
+
+        if not args.no_plugins:
+            collect_local_plugin_dlls(
+                out_dir,
+                dry_run=args.dry_run,
+                prebuilt_only=not args.skip_build,
             )
 
         assets = package_and_sign(ROOT, version, out_dir, args.key_file, dry_run=args.dry_run)
