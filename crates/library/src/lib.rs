@@ -29,6 +29,41 @@ pub const UTF8_EXTRACTOR: &str = "utf8-v3";
 #[cfg(test)]
 mod scan_tests;
 
+/// Directory and file links for the tests that check links are refused.
+#[cfg(test)]
+pub(crate) mod test_links {
+    use std::path::Path;
+
+    /// Link a directory (a junction on Windows, which needs no privilege), panicking when it cannot be created.
+    pub(crate) fn create_dir_link(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("create windows directory junction");
+            assert!(
+                out.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("create unix symlink");
+    }
+
+    /// Link a file; `false` when this Windows account lacks the symlink privilege.
+    pub(crate) fn try_create_file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(target, link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(target, link);
+        linked.is_ok()
+    }
+}
+
 use footnote_core::metrics;
 
 fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1109,6 +1144,7 @@ impl<'a> Applier<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::test_links::{create_dir_link, try_create_file_link};
     use super::*;
     use std::time::{Duration, SystemTime};
 
@@ -1141,16 +1177,7 @@ mod tests {
         fs::write(&empty, "   \n").unwrap();
 
         let link_dir = root.join("linked_out");
-        #[cfg(windows)]
-        let linked = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link_dir)
-            .arg(&outside)
-            .output()
-            .is_ok_and(|o| o.status.success());
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&outside, &link_dir).is_ok();
-        assert!(linked);
+        create_dir_link(&outside, &link_dir);
 
         let db = dir.path().join("lib.db");
         let mut c = footnote_search::store::open(&db, true).unwrap();
@@ -1265,16 +1292,7 @@ mod tests {
         let target = dir.path().join("target.bin");
         fs::write(&target, b"hello").unwrap();
         let link = dir.path().join("link.bin");
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
-        #[cfg(windows)]
-        let linked = std::process::Command::new("cmd")
-            .args(["/C", "mklink"])
-            .arg(&link)
-            .arg(&target)
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if linked {
+        if try_create_file_link(&target, &link) {
             let err = hash_file_bounded(&link).unwrap_err();
             assert!(
                 err.to_string().contains("link") || err.to_string().contains("reparse"),
@@ -1427,10 +1445,7 @@ never via link
         )
         .unwrap();
         let link = root.join("link.md");
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        let linked = try_create_file_link(&target, &link);
         // Creating a file symlink needs a privilege on Windows; the check is best effort there.
         let mut c = footnote_search::store::open(&dir.path().join("lib.db"), true).unwrap();
         let run = |c: &mut Connection| {

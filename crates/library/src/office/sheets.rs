@@ -84,6 +84,13 @@ pub(super) fn sheet_area(rows: (u32, u32), cols: (u32, u32)) -> u64 {
     height.saturating_mul(width)
 }
 
+fn ensure_sheet_count(count: usize) -> Result<()> {
+    if count > MAX_PAGES {
+        bail!("workbook exceeds {MAX_PAGES} sheets");
+    }
+    Ok(())
+}
+
 pub(super) fn charge_workbook_cells(total: &mut u64, sheet_cells: u64) -> Result<()> {
     *total = total.saturating_add(sheet_cells);
     if *total > MAX_SHEET_CELLS {
@@ -116,6 +123,10 @@ pub(super) fn ods_parse_repeat(e: &quick_xml::events::BytesStart<'_>, target: &s
     let Some(val) = ods_exact_attr(e, target) else {
         return Ok(1);
     };
+    ods_repeat_count(&val)
+}
+
+fn ods_repeat_count(val: &str) -> Result<u64> {
     val.trim()
         .parse::<u64>()
         .with_context(|| format!("invalid ODS repeat count {val:?}"))
@@ -138,11 +149,7 @@ impl OdsCell {
             let attr = attr?;
             match attr.key.as_ref() {
                 "table:number-columns-repeated" => {
-                    let val = attr.value.as_ref();
-                    cell.repeats = val
-                        .trim()
-                        .parse::<u64>()
-                        .with_context(|| format!("invalid ODS repeat count {val:?}"))?;
+                    cell.repeats = ods_repeat_count(attr.value.as_ref())?;
                 }
                 "office:string-value"
                 | "office:date-value"
@@ -311,9 +318,7 @@ pub(super) fn check_ods_xml(xml: &str, budget: &mut WorkbookBudget) -> Result<()
                     ("table:table", Some(_)) => bail!("nested table in ODS sheet"),
                     ("table:table", _) => {
                         table_count = table_count.saturating_add(1);
-                        if table_count > MAX_PAGES {
-                            bail!("workbook exceeds {MAX_PAGES} sheets");
-                        }
+                        ensure_sheet_count(table_count)?;
                         if is_start {
                             grid = Some(OdsSheetGrid::default());
                         }
@@ -523,6 +528,25 @@ pub(super) fn ensure_xls_bounds(bytes: &[u8]) -> Result<()> {
     ensure_biff_bounds(&stream, &mut WorkbookBudget::default())
 }
 
+type BiffBounds = ((u32, u32), (u32, u32));
+
+/// Grows a sheet's `(rows, cols)` bounding box by one record and refuses a box calamine could not hold.
+fn extend_biff_bounds(
+    bounds: &mut Option<BiffBounds>,
+    row: u32,
+    (c_min, c_max): (u32, u32),
+) -> Result<()> {
+    let (rows, cols) = match *bounds {
+        Some(((r0, r1), (c0, c1))) => ((r0.min(row), r1.max(row)), (c0.min(c_min), c1.max(c_max))),
+        None => ((row, row), (c_min, c_max)),
+    };
+    *bounds = Some((rows, cols));
+    if sheet_area(rows, cols) > MAX_SHEET_CELLS {
+        bail!("XLS sheet is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)");
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_biff_bounds(stream: &[u8], budget: &mut WorkbookBudget) -> Result<()> {
     let mut sheet_offsets = Vec::new();
     let mut strings = Vec::new();
@@ -531,9 +555,7 @@ pub(super) fn ensure_biff_bounds(stream: &[u8], budget: &mut WorkbookBudget) -> 
         if typ == 0x0085 && rec.len() >= 4 {
             let offset = u32::from_le_bytes(take_biff_bytes(&mut rec)?);
             sheet_offsets.push(offset);
-            if sheet_offsets.len() > MAX_PAGES {
-                bail!("workbook exceeds {MAX_PAGES} sheets");
-            }
+            ensure_sheet_count(sheet_offsets.len())?;
         } else if typ == 0x00FC {
             strings = xls_shared_string_sizes(rec, &mut globals)?;
         } else if typ == 0x000A {
@@ -547,7 +569,7 @@ pub(super) fn ensure_biff_bounds(stream: &[u8], budget: &mut WorkbookBudget) -> 
             .context("XLS sheet offset out of bounds")?;
         let mut substream_depth = 0usize;
         let mut first_bof = true;
-        let mut bounds: Option<((u32, u32), (u32, u32))> = None;
+        let mut bounds: Option<BiffBounds> = None;
 
         while let Some((typ, rec)) = next_biff_record(&mut sheet)? {
             let len = rec.len();
@@ -615,18 +637,7 @@ pub(super) fn ensure_biff_bounds(stream: &[u8], budget: &mut WorkbookBudget) -> 
                     let mut r = rec;
                     let row = u32::from(u16::from_le_bytes(take_biff_bytes(&mut r)?));
                     let col = u32::from(u16::from_le_bytes(take_biff_bytes(&mut r)?));
-                    let next = match bounds {
-                        Some(((r0, r1), (c0, c1))) => {
-                            ((r0.min(row), r1.max(row)), (c0.min(col), c1.max(col)))
-                        }
-                        None => ((row, row), (col, col)),
-                    };
-                    bounds = Some(next);
-                    if sheet_area(next.0, next.1) > MAX_SHEET_CELLS {
-                        bail!(
-                            "XLS sheet is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)"
-                        );
-                    }
+                    extend_biff_bounds(&mut bounds, row, (col, col))?;
                 }
                 0x00BD if len >= 6 => {
                     let mut r = rec;
@@ -636,20 +647,8 @@ pub(super) fn ensure_biff_bounds(stream: &[u8], budget: &mut WorkbookBudget) -> 
                         .split_last_chunk::<2>()
                         .context("truncated XLS MulRk record")?;
                     let last_col = u32::from(u16::from_le_bytes([last_lo, last_hi]));
-                    let c_min = first_col.min(last_col);
-                    let c_max = first_col.max(last_col);
-                    let next = match bounds {
-                        Some(((r0, r1), (c0, c1))) => {
-                            ((r0.min(row), r1.max(row)), (c0.min(c_min), c1.max(c_max)))
-                        }
-                        None => ((row, row), (c_min, c_max)),
-                    };
-                    bounds = Some(next);
-                    if sheet_area(next.0, next.1) > MAX_SHEET_CELLS {
-                        bail!(
-                            "XLS sheet is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)"
-                        );
-                    }
+                    let cols = (first_col.min(last_col), first_col.max(last_col));
+                    extend_biff_bounds(&mut bounds, row, cols)?;
                 }
                 _ => {}
             }
@@ -991,9 +990,7 @@ fn ensure_xlsx_bounds(archive: &mut BoundedZip<'_>) -> Result<()> {
                 Ok(Event::Start(e) | Event::Empty(e)) => match e.local_name().as_ref() {
                     "sheet" => {
                         sheet_count = sheet_count.saturating_add(1);
-                        if sheet_count > MAX_PAGES {
-                            bail!("workbook exceeds {MAX_PAGES} sheets");
-                        }
+                        ensure_sheet_count(sheet_count)?;
                         for attr in e.attributes().flatten() {
                             let key = attr.key.as_ref();
                             if key == "r:id" || key.ends_with(":id") {
@@ -1088,9 +1085,7 @@ pub(super) fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<Vec<Page>> 
             ensure_xlsx_bounds(&mut archive)?;
             let mut wb = Xlsx::new(Cursor::new(bytes)).context("opening .xlsx workbook")?;
             let names = wb.sheet_names();
-            if names.len() > MAX_PAGES {
-                bail!("workbook exceeds {MAX_PAGES} sheets");
-            }
+            ensure_sheet_count(names.len())?;
             stream_xlsx_sheets(&mut wb, &names)
         }
         "ods" => {
@@ -1098,18 +1093,14 @@ pub(super) fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<Vec<Page>> 
             ensure_ods_bounds(&mut archive)?;
             let mut wb = Ods::new(Cursor::new(bytes)).context("opening .ods workbook")?;
             let names = wb.sheet_names();
-            if names.len() > MAX_PAGES {
-                bail!("workbook exceeds {MAX_PAGES} sheets");
-            }
+            ensure_sheet_count(names.len())?;
             render_workbook_sheets(&mut wb, &names)
         }
         "xls" => contain_xls_panic(|| {
             ensure_xls_bounds(bytes)?;
             let mut wb = Xls::new(Cursor::new(bytes)).context("opening .xls workbook")?;
             let names = wb.sheet_names();
-            if names.len() > MAX_PAGES {
-                bail!("workbook exceeds {MAX_PAGES} sheets");
-            }
+            ensure_sheet_count(names.len())?;
             render_workbook_sheets(&mut wb, &names)
         }),
         _ => bail!("unsupported office extension: {ext}"),

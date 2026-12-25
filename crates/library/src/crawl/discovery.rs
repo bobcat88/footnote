@@ -448,12 +448,7 @@ pub(super) fn discover_seeds(
         if let Some(reason) = quarantine_reason(&clean_txt, &hidden) {
             return Some((
                 Vec::new(),
-                Some(QuarantinedPage {
-                    url: page.last.as_str().to_string(),
-                    sha256: page.validators.hash,
-                    fetched_at: page.validators.fetched_at,
-                    reason: reason.to_string(),
-                }),
+                Some(QuarantinedPage::new(&page.last, page.validators, reason)),
             ));
         }
         Some((links(&clean_txt, &page.last), None))

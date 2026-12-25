@@ -1,10 +1,11 @@
+use super::client::crawl_delay;
 use super::discovery::{
     Guard, SeedDiscovery, SeedLimits, UrlFlags, discover_seeds, robots, write_crawl_manifests,
 };
 use super::html::extract_page_text;
 use super::transport::{
-    Fetch, FetchedPage, agent_for, call_validated, fetch, host_matches, is_loopback_host, page,
-    pinned_host_for, validate_target,
+    Fetch, FetchedPage, agent_for, call_validated, fetch, has_enough_text, host_matches,
+    is_indexable_content_type, is_loopback_host, page, pinned_host_for, validate_target,
 };
 use super::urls::{in_scope, next_url, normalize, page_key, page_url, redirect_scope, same_origin};
 use super::{
@@ -41,15 +42,11 @@ pub(super) struct WorkerResult {
     pub(super) outcome: WorkerOutcome,
 }
 
-pub(super) fn is_indexable_content_type(kind: &str) -> bool {
-    kind.contains("html") || kind.contains("markdown") || kind.contains("text/plain")
-}
-
 pub(super) fn is_likely_usable(outcome: &WorkerOutcome) -> bool {
     matches!(
         outcome,
         WorkerOutcome::Processed(item)
-            if item.quarantine.is_none() && item.text.trim().len() >= 50
+            if item.quarantine.is_none() && has_enough_text(&item.text)
     )
 }
 
@@ -87,6 +84,7 @@ pub(super) fn fetch_and_process(
     }
 }
 
+/// May panic on a hostile page: the workers run it inside [`execute_isolated`].
 pub(super) fn process_fetched_page(
     mut page: FetchedPage,
     url: &Url,
@@ -100,10 +98,7 @@ pub(super) fn process_fetched_page(
     if !is_indexable_content_type(&page.kind) {
         return WorkerOutcome::Ignored;
     }
-    match execute_isolated(std::panic::AssertUnwindSafe(|| process_page(page))) {
-        Some(processed) => WorkerOutcome::Processed(Box::new(processed)),
-        None => WorkerOutcome::Failed,
-    }
+    WorkerOutcome::Processed(Box::new(process_page(page)))
 }
 
 /// Everything `crawl` settles before the first worker starts.
@@ -241,10 +236,7 @@ fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
         initial_start
     };
     // robots.txt Crawl-delay means one request at a time with that pause between them.
-    let delay = robots
-        .as_ref()
-        .and_then(|r| r.delay)
-        .map(|d| Duration::from_secs_f32(d.clamp(0.0, 60.0)));
+    let delay = crawl_delay(robots.as_ref());
     let level = if delay.is_some() {
         1
     } else {
@@ -397,12 +389,8 @@ impl<'a> CrawlState<'a> {
             return Ok(()); // a redirect to a page already taken
         }
         if let Some(reason) = item.quarantine {
-            self.quarantined.push(QuarantinedPage {
-                url: item.last.as_str().to_string(),
-                sha256: item.validators.hash.clone(),
-                fetched_at: item.validators.fetched_at,
-                reason: reason.to_string(),
-            });
+            self.quarantined
+                .push(QuarantinedPage::new(&item.last, item.validators, reason));
             self.skipped += 1;
             return Ok(());
         }
@@ -415,8 +403,8 @@ impl<'a> CrawlState<'a> {
                 self.linked.push_back(l);
             }
         }
-        if item.text.trim().len() < 50 {
-            self.skipped += 1; // empty main content: probably rendered by JavaScript
+        if !has_enough_text(&item.text) {
+            self.skipped += 1;
             self.empty_pages += 1;
             return Ok(());
         }
@@ -880,16 +868,7 @@ mod tests {
         let real = tmp.path().join("real");
         std::fs::create_dir_all(&real).unwrap();
         let link = tmp.path().join("link");
-        #[cfg(windows)]
-        let linked = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&real)
-            .output()
-            .is_ok_and(|o| o.status.success());
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&real, &link).is_ok();
-        assert!(linked, "must create symlink/junction for test");
+        crate::test_links::create_dir_link(&real, &link);
 
         let opts = Options {
             start: "https://example.com/docs/",

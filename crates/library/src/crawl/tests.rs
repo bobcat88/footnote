@@ -1333,12 +1333,17 @@ fn fetch_new_honors_crawl_delay_429_backoff_and_request_cap() {
     assert!(t_abort.elapsed() >= Duration::from_millis(2500));
 }
 
+/// The clean HTML of a page without a main landmark.
+fn body_html(body: &str) -> String {
+    format!("<html><head></head><body>{body}</body></html>")
+}
+
 #[test]
 fn template_like_tags_do_not_hide_a_nested_template_opening() {
     let html = "<template><templates><template>inner</template>outer</template><p>visible</p>";
-    let (visible, hidden) = strip_html_comments_and_templates(html);
-    assert_eq!(visible, "<p>visible</p>");
-    assert_eq!(hidden, ["<templates><template>inner</template>outer"]);
+    let (visible, hidden) = strip_hidden_html(html);
+    assert_eq!(visible, body_html("<p>visible</p>"));
+    assert_eq!(hidden.concat(), "innerouter");
 }
 
 #[test]
@@ -1350,14 +1355,14 @@ fn deeply_nested_and_unclosed_templates_stay_hidden() {
         "</template>".repeat(nesting)
     );
     let html = format!("<template><!-- </template> -->{inner}</template><p>visible</p>");
-    let (visible, hidden) = strip_html_comments_and_templates(&html);
-    assert_eq!(visible, "<p>visible</p>");
-    assert_eq!(hidden, [format!("<!-- </template> -->{inner}")]);
+    let (visible, hidden) = strip_hidden_html(&html);
+    assert_eq!(visible, body_html("<p>visible</p>"));
+    assert_eq!(hidden, ["text", "</template>"]);
 
     let html = format!("<p>visible</p><template>{inner}");
-    let (visible, hidden) = strip_html_comments_and_templates(&html);
-    assert_eq!(visible, "<p>visible</p>");
-    assert_eq!(hidden, [inner]);
+    let (visible, hidden) = strip_hidden_html(&html);
+    assert_eq!(visible, body_html("<p>visible</p>"));
+    assert_eq!(hidden, ["text"]);
 }
 
 #[test]
@@ -1629,16 +1634,12 @@ fn crawl_slowdown_drains_requeues_and_halves_concurrency() {
 #[test]
 fn strip_comments_templates_slices_utf8_and_parallel_batch_crawl_is_deterministic() {
     let html = "<h1>Héllo < 2</h1><!-- hidden-1 --><p>Café</p><template data-x=\"1\">outer<template>inner</template>tail</template><span>done</span><!-- unclosed";
-    let (stripped, hidden) = strip_html_comments_and_templates(html);
-    assert_eq!(stripped, "<h1>Héllo < 2</h1><p>Café</p><span>done</span>");
+    let (stripped, hidden) = strip_hidden_html(html);
     assert_eq!(
-        hidden,
-        vec![
-            "hidden-1",
-            "outer<template>inner</template>tail",
-            "unclosed"
-        ]
+        stripped,
+        body_html("<h1>Héllo &lt; 2</h1><p>Café</p><span>done</span>")
     );
+    assert_eq!(hidden, ["hidden-1", "outerinnertail", "unclosed"]);
 
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

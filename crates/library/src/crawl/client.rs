@@ -1,7 +1,8 @@
 use super::discovery::{Guard, inventory, robots, sitemap};
 use super::html::extract_page_text;
 use super::transport::{
-    Fetch, FetchedPage, agent_for, call_validated, fetch, is_loopback_host, page, pinned_host_for,
+    Fetch, FetchedPage, agent_for, call_validated, fetch, has_enough_text,
+    is_indexable_content_type, is_loopback_host, page, pinned_host_for,
 };
 use super::urls::{in_scope, normalize, page_key};
 use super::{Duration, HashSet, OnceLock, Url, Validators, VecDeque, thread};
@@ -57,7 +58,7 @@ impl Default for Client {
 
 /// Convert a `robots.txt` `Crawl-delay` to a bounded [`Duration`], rejecting non-finite or
 /// negative values and clamping finite delays to `0.0..=MAX_CRAWL_DELAY_SECS`.
-fn crawl_delay(robot: Option<&crate::robots::Robot>) -> Option<Duration> {
+pub(super) fn crawl_delay(robot: Option<&crate::robots::Robot>) -> Option<Duration> {
     let secs = robot?.delay?;
     if !secs.is_finite() || secs < 0.0 {
         return None;
@@ -89,14 +90,14 @@ fn fetch_batch(
 
 /// A fetched body as indexable text, with the links it holds; `None` for anything that is not a page or is quarantined.
 pub(super) fn text_of(body: String, last: &Url, kind: &str) -> Option<(String, Vec<Url>)> {
-    if !(kind.contains("html") || kind.contains("markdown") || kind.contains("text/plain")) {
+    if !is_indexable_content_type(kind) {
         return None;
     }
     let (text, found, quarantine) = extract_page_text(&body, last, kind);
     if quarantine.is_some() {
         return None;
     }
-    (text.trim().len() >= 50).then_some((text, found))
+    has_enough_text(&text).then_some((text, found))
 }
 
 impl Client {
