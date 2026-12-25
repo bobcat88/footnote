@@ -164,13 +164,6 @@ mod metadata;
 mod pack;
 #[cfg(any(test, feature = "experimental-memory"))]
 pub mod provenance;
-#[cfg_attr(
-    not(any(test, feature = "experimental-memory")),
-    expect(
-        dead_code,
-        reason = "recall_ranked serves only the gated adaptive_depth"
-    )
-)]
 mod recall;
 mod recurrence;
 #[cfg(any(test, feature = "experimental-memory"))]

@@ -1889,6 +1889,7 @@ pub(crate) const SHARED_FETCH_DEPTH: usize = 20;
 ///
 /// The candidates and their total order do not depend on the limit up to [`SHARED_FETCH_DEPTH`], so for any
 /// `depth <= max_depth` the first `depth` winners are exactly those of `recall` with `limit = depth`.
+#[cfg(any(test, feature = "experimental-memory"))]
 pub(crate) fn recall_ranked<T>(
     c: &Connection,
     query: &str,
