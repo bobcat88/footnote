@@ -16,12 +16,31 @@ CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN INSERT INT
 CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); END;
 CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE OF payload ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;";
 
-pub const MIGRATION: &str = "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('proposal','validated','superseded')),revision INTEGER NOT NULL,validation TEXT);
+macro_rules! status_index_sql {
+    () => {
+        "CREATE INDEX IF NOT EXISTS records_status ON records(status);"
+    };
+}
+// `record_filters` must spell these expressions the same way to use the index.
+macro_rules! tech_proj_index_sql {
+    () => {
+        "CREATE INDEX IF NOT EXISTS records_tech_proj ON records(json_extract(payload,'$.technology'),json_extract(payload,'$.project'),status);"
+    };
+}
+/// Filter indexes, also built on writable opens of files that predate them.
+pub(crate) const STATUS_INDEX: &str = status_index_sql!();
+pub(crate) const TECH_PROJ_INDEX: &str = tech_proj_index_sql!();
+
+pub const MIGRATION: &str = concat!(
+    "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('proposal','validated','superseded')),revision INTEGER NOT NULL,validation TEXT);
 CREATE TABLE record_history(record_id INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(record_id,revision));
 CREATE VIRTUAL TABLE records_fts USING fts5(payload,content='records',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;
 CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); END;
-CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE OF payload ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;";
+CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE OF payload ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;",
+    status_index_sql!(),
+    tech_proj_index_sql!()
+);
 
 fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
@@ -496,7 +515,44 @@ impl Filters {
             || self.status.is_some()
     }
 }
-const RECORD_FILTERS: &str = "(:technology IS NULL OR json_extract(r.payload,'$.technology')=:technology) AND (:project IS NULL OR json_extract(r.payload,'$.project')=:project) AND (:status IS NULL OR r.status=:status) AND (:version_key IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=:version_key AND value=:version_value))";
+/// SQL predicates for the filters that are set, and `1` when none is. Only active ones are emitted: SQLite cannot seek
+/// an index through `(:x IS NULL OR expr=:x)`.
+fn record_filters(f: &Filters) -> String {
+    let active = [
+        (
+            f.technology.is_some(),
+            "json_extract(r.payload,'$.technology')=:technology",
+        ),
+        (
+            f.project.is_some(),
+            "json_extract(r.payload,'$.project')=:project",
+        ),
+        (f.status.is_some(), "r.status=:status"),
+        (
+            f.tested_version.is_some(),
+            "EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=:version_key AND value=:version_value)",
+        ),
+    ];
+    let clause: Vec<&str> = active
+        .into_iter()
+        .filter_map(|(on, sql)| on.then_some(sql))
+        .collect();
+    if clause.is_empty() {
+        "1".to_string()
+    } else {
+        clause.join(" AND ")
+    }
+}
+fn eligible_sql(f: &Filters) -> String {
+    format!("SELECT r.id FROM records r WHERE {}", record_filters(f))
+}
+/// `CROSS JOIN` keeps the full-text match as the outer loop, so a filter index never drives the ranking.
+fn lexical_sql(f: &Filters) -> String {
+    format!(
+        "SELECT r.id,-bm25(records_fts) FROM records_fts f CROSS JOIN records r ON r.id=f.rowid WHERE records_fts MATCH :query AND {} ORDER BY bm25(records_fts),r.id LIMIT :limit",
+        record_filters(f)
+    )
+}
 fn version_filter(f: &Filters) -> Result<Option<(&str, &str)>> {
     f.tested_version
         .as_deref()
@@ -522,11 +578,20 @@ fn query_filtered_records<T>(
     let mut params_vec: Vec<(&str, &dyn rusqlite::ToSql)> = Vec::with_capacity(5 + extra.len());
     let vk = version.map(|(k, _)| k);
     let vv = version.map(|(_, v)| v);
-    params_vec.push((":technology", &f.technology));
-    params_vec.push((":project", &f.project));
-    params_vec.push((":status", &f.status));
-    params_vec.push((":version_key", &vk));
-    params_vec.push((":version_value", &vv));
+    // Named parameters must match `record_filters`: binding one the SQL lacks is an error.
+    if f.technology.is_some() {
+        params_vec.push((":technology", &f.technology));
+    }
+    if f.project.is_some() {
+        params_vec.push((":project", &f.project));
+    }
+    if f.status.is_some() {
+        params_vec.push((":status", &f.status));
+    }
+    if version.is_some() {
+        params_vec.push((":version_key", &vk));
+        params_vec.push((":version_value", &vv));
+    }
     params_vec.extend_from_slice(extra);
     Ok(s.query_map(params_vec.as_slice(), map)?
         .collect::<rusqlite::Result<_>>()?)
@@ -539,13 +604,7 @@ pub fn eligible(c: &Connection, f: &Filters) -> Result<Option<std::collections::
     if !has_records(c)? {
         return Ok(Some(std::collections::HashSet::new()));
     }
-    let rows = query_filtered_records(
-        c,
-        &format!("SELECT r.id FROM records r WHERE {RECORD_FILTERS}"),
-        f,
-        &[],
-        |r| r.get(0),
-    )?;
+    let rows = query_filtered_records(c, &eligible_sql(f), f, &[], |r| r.get(0))?;
     Ok(Some(rows.into_iter().collect()))
 }
 /// Record ids and BM25 scores (higher is better) for the hybrid shortlist.
@@ -565,9 +624,7 @@ pub fn lexical_hits(
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     query_filtered_records(
         c,
-        &format!(
-            "SELECT r.id,-bm25(records_fts) FROM records r JOIN records_fts f ON f.rowid=r.id WHERE records_fts MATCH :query AND {RECORD_FILTERS} ORDER BY bm25(records_fts),r.id LIMIT :limit"
-        ),
+        &lexical_sql(f),
         f,
         &[(":query", &query), (":limit", &limit_i64)],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -592,6 +649,45 @@ pub fn search(c: &Connection, query: &str, limit: usize, f: &Filters) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_filters_seek_the_filter_indexes() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut rows = stmt.raw_query();
+            let mut out = String::new();
+            while let Some(r) = rows.next().unwrap() {
+                out += &r.get::<_, String>(3).unwrap();
+                out.push('\n');
+            }
+            out
+        };
+        let status = Filters {
+            status: Some("validated".into()),
+            ..Default::default()
+        };
+        let got = plan(&eligible_sql(&status));
+        println!("{got}");
+        assert!(got.contains("records_status (status=?)"), "{got}");
+        let both = Filters {
+            technology: Some("rust".into()),
+            project: Some("p".into()),
+            status: status.status.clone(),
+            ..Default::default()
+        };
+        let got = plan(&eligible_sql(&both));
+        println!("{got}");
+        assert!(
+            got.contains("records_tech_proj (<expr>=? AND <expr>=? AND status=?)"),
+            "{got}"
+        );
+        // Ranking stays driven by the full-text match.
+        let got = plan(&lexical_sql(&both));
+        println!("{got}");
+        assert!(got.starts_with("SCAN f VIRTUAL TABLE"), "{got}");
+    }
 
     #[test]
     fn unfiltered_search_keeps_records_eligible_without_scanning_them() {

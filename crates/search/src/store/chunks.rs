@@ -4,6 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
@@ -77,6 +78,28 @@ pub(super) fn heading_of(s: &str) -> Option<(usize, &str)> {
 /// never inside a code block (hard cap 3,000). Each chunk's heading is its path in the page, `Page title > Section >
 /// Subsection`, so a short section ("Default values") still says which page and part it belongs to.
 pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Result<()> {
+    insert_chunks(c, id, &plan_chunks(text, page))
+}
+
+/// One chunk of a page, computed without a database so it can be planned before a write transaction.
+pub struct PlannedChunk {
+    heading: String,
+    page: Option<i64>,
+    line: i64,
+    text: String,
+    title: Arc<str>,
+}
+
+/// Stores planned chunks in order for source `id`.
+pub fn insert_chunks(c: &Connection, id: i64, chunks: &[PlannedChunk]) -> Result<()> {
+    for p in chunks {
+        add_chunk(c, id, &p.heading, p.page, p.line, &p.text, &p.title)?;
+    }
+    Ok(())
+}
+
+/// The chunks [`text_chunks`] stores for one page.
+pub fn plan_chunks(text: &str, page: Option<i64>) -> Vec<PlannedChunk> {
     const FLOOR: usize = 500;
     const TARGET: usize = 2000;
     const MAX: usize = 3000;
@@ -87,6 +110,20 @@ pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Re
         .chars()
         .take(500)
         .collect::<String>();
+    let title: Arc<str> = title.into();
+    let mut out = Vec::new();
+    // Blank chunks are never stored (see `add_chunk`), so they are not planned either.
+    let push = |out: &mut Vec<PlannedChunk>, heading: &str, line: i64, chunk: &str| {
+        if !chunk.trim().is_empty() {
+            out.push(PlannedChunk {
+                heading: heading.to_string(),
+                page,
+                line,
+                text: chunk.to_string(),
+                title: title.clone(),
+            });
+        }
+    };
     let mut path: Vec<String> = Vec::new();
     let mut heading = String::new();
     let mut chunk = String::new();
@@ -97,12 +134,18 @@ pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Re
         let t = s.trim_start();
         let fence_line = t.starts_with("```") || t.starts_with("~~~");
         let head = if fence { None } else { heading_of(s) };
+        // Characters in this line, counted once; an ASCII line has one per byte.
+        let chars = if s.is_ascii() {
+            s.len()
+        } else {
+            s.chars().count()
+        };
         let flush = match head {
             Some((level, _)) => len >= FLOOR || level < level0,
-            None => !fence && len + s.chars().count() > TARGET,
+            None => !fence && len + chars > TARGET,
         };
         if flush {
-            add_chunk(c, id, &heading, page, line, &chunk, &title)?;
+            push(&mut out, &heading, line, &chunk);
             chunk.clear();
             len = 0;
         }
@@ -117,7 +160,7 @@ pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Re
                     .filter(|p| !p.is_empty())
                     .collect();
                 let mut joined = parts.join(" > ");
-                if !title.is_empty() && level > 1 && !joined.starts_with(title.as_str()) {
+                if !title.is_empty() && level > 1 && !joined.starts_with(&*title) {
                     joined = format!("{title} > {joined}");
                 }
                 heading = joined.chars().take(500).collect();
@@ -127,7 +170,7 @@ pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Re
         if len == 0 {
             line = n as i64 + 1;
         }
-        let line_chars = s.chars().count() + 1;
+        let line_chars = chars + 1;
         if len + line_chars <= if fence { MAX } else { TARGET } {
             // No flush can occur inside this line: copy it whole.
             chunk.push_str(s);
@@ -140,7 +183,7 @@ pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Re
         }
         for ch in s.chars().chain(std::iter::once('\n')) {
             if len >= if fence { MAX } else { TARGET } {
-                add_chunk(c, id, &heading, page, line, &chunk, &title)?;
+                push(&mut out, &heading, line, &chunk);
                 chunk.clear();
                 len = 0;
                 line = n as i64 + 1;
@@ -152,7 +195,8 @@ pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Re
             fence = !fence;
         }
     }
-    add_chunk(c, id, &heading, page, line, &chunk, &title)
+    push(&mut out, &heading, line, &chunk);
+    out
 }
 pub fn add_chunk(
     c: &Connection,
@@ -178,8 +222,10 @@ const HIT_COLS: &str =
     "c.id,s.path,s.sha256,s.revision,s.status,s.extractor,c.heading,c.page,c.line,c.text";
 pub const HIT: &str = "SELECT c.id,s.path,s.sha256,s.revision,s.status,s.extractor,c.heading,c.page,c.line,c.text FROM chunks c JOIN sources s ON s.id=c.source_id";
 /// Keeps only the first indexed copy of a chunk: the lowest chunk id with the same source content, heading, position and text.
-/// The outer query uses aliases `c` (chunks) and `s` (sources).
-pub(crate) const FIRST_COPY_DEDUP: &str = "c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)";
+/// The outer query uses aliases `c` (chunks) and `s` (sources) and must itself require `s.status='indexed'`.
+/// Stops at the first earlier copy. `CROSS JOIN` keeps the sources of this content as the outer loop, so only their
+/// chunks at the same position (`chunk_source_line`) are compared.
+pub(crate) const FIRST_COPY_DEDUP: &str = "NOT EXISTS (SELECT 1 FROM sources s2 CROSS JOIN chunks c2 ON c2.source_id=s2.id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.id<c.id AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)";
 
 /// Build a `json_each`-driven query over public, indexed chunks matching the bound id list (`?1`).
 pub(crate) fn public_chunks_by_ids_sql(select_cols: &str, first_copy_only: bool) -> String {

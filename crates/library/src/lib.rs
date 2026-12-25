@@ -5,7 +5,7 @@
 //! Footnote Library: document corpora. Extraction and folder indexing (ADR 0001); documentation crawling comes later.
 use anyhow::{Result, bail};
 use footnote_core::{bounded_read, hash, is_link, is_link_meta, no_links};
-use footnote_search::store::{is_memory_db, text_chunks};
+use footnote_search::store::{PlannedChunk, insert_chunks, is_memory_db, plan_chunks};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
@@ -202,6 +202,8 @@ enum WorkKind {
     Extracted {
         sha: String,
         extraction: crate::extract::Extraction,
+        /// Chunks of `extraction`, planned on the worker so the write transaction only inserts them.
+        chunks: Vec<PlannedChunk>,
     },
     /// The extractor was unavailable for a previously indexed file: its rows stay as they were
     /// (stale hash on purpose, so the next run retries) and it is reported as a failure.
@@ -297,6 +299,18 @@ fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
     process_changed(item, bytes_len, sha, bytes, extract::extract)
 }
 
+/// The chunks to store for an extraction, in page order; none unless it is `indexed`.
+fn planned_chunks(extraction: &crate::extract::Extraction) -> Vec<PlannedChunk> {
+    if extraction.status != "indexed" {
+        return Vec::new();
+    }
+    extraction
+        .pages
+        .iter()
+        .flat_map(|p| plan_chunks(&p.text, (p.page != 0).then_some(p.page)))
+        .collect()
+}
+
 /// Extracts changed content. A transient extractor error on a file that was indexed keeps its
 /// previous index entry; any other error replaces it with a failed one.
 fn process_changed(
@@ -332,7 +346,11 @@ fn process_changed(
         path: item.path.clone(),
         stamp: item.stamp,
         bytes_len,
-        kind: WorkKind::Extracted { sha, extraction },
+        kind: WorkKind::Extracted {
+            sha,
+            chunks: planned_chunks(&extraction),
+            extraction,
+        },
     })
 }
 
@@ -899,9 +917,11 @@ impl<'a> Applier<'a> {
         }
     }
 
-    fn push(&mut self, item: WorkResult) -> Result<()> {
-        if let WorkKind::Extracted { extraction, .. } = &item.kind {
-            self.batch_text += extraction.pages.iter().map(|p| p.text.len()).sum::<usize>();
+    fn push(&mut self, mut item: WorkResult) -> Result<()> {
+        if let WorkKind::Extracted { extraction, .. } = &mut item.kind {
+            // The chunks hold the text from here on: do not keep it twice until the commit.
+            let pages = std::mem::take(&mut extraction.pages);
+            self.batch_text += pages.iter().map(|p| p.text.len()).sum::<usize>();
         }
         self.batch.push(item);
         if self.batch.len() >= BATCH_FILES || self.batch_text >= BATCH_TEXT_BYTES {
@@ -1016,7 +1036,11 @@ impl<'a> Applier<'a> {
                             json!({"path": item.path, "status": "unsupported_or_failed", "reason": "extractor unavailable; previous index kept"}),
                         );
                     }
-                    WorkKind::Extracted { sha, extraction } => {
+                    WorkKind::Extracted {
+                        sha,
+                        extraction,
+                        chunks,
+                    } => {
                         if extraction.status != "indexed" {
                             failed += 1;
                             failures.push(json!({"path": item.path, "status": extraction.status}));
@@ -1034,14 +1058,7 @@ impl<'a> Applier<'a> {
                         record_stat(id, item.stamp)?;
                         delete_chunks.execute([id])?;
                         if extraction.status == "indexed" {
-                            for p in extraction.pages {
-                                text_chunks(
-                                    &tx,
-                                    id,
-                                    &p.text,
-                                    if p.page == 0 { None } else { Some(p.page) },
-                                )?;
-                            }
+                            insert_chunks(&tx, id, &chunks)?;
                             indexed += 1;
                         }
                     }

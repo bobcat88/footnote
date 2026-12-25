@@ -99,6 +99,7 @@ pub use self::chunks::{
 use self::chunks::{
     PERSONAL_CHUNK_IDS_SQL, fetch_candidate_paths_by_ids_sql, fetch_hits_by_ids_sql, heading_of,
 };
+pub use self::chunks::{PlannedChunk, insert_chunks, plan_chunks};
 #[cfg(test)]
 pub(crate) use self::chunks::{personal_chunk_ids_calls, reset_personal_chunk_ids_calls};
 #[cfg(all(test, feature = "encryption"))]
@@ -201,15 +202,20 @@ const BUSY: Duration = Duration::from_secs(5);
 const OPEN_BUSY: Duration = Duration::from_secs(30);
 
 const SOURCE_STATUS_INDEX: &str = "CREATE INDEX IF NOT EXISTS source_status ON sources(status)";
+/// Lets `FIRST_COPY_DEDUP` find the chunks at one position of a source without reading the others.
+const CHUNK_SOURCE_LINE_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS chunk_source_line ON chunks(source_id,line,page,heading)";
 
-/// Build `memory_scope_norm`, `source_status`, and `memory_session` once on files that predate them, and drop the raw
-/// `memory_scope` index no query uses (#965). The lookup keeps later opens from taking a write lock.
+/// Build `memory_scope_norm`, `source_status`, `memory_session`, `chunk_source_line` and the `records` filter indexes
+/// once on files that predate them, and drop the raw `memory_scope` index no query uses (#965). The lookup keeps later opens from taking a write lock.
 fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
     let (mut scope_present, mut status_present, mut session_present) = (false, false, false);
     let mut raw_scope_present = false;
+    let (mut chunk_line_present, mut record_status_present, mut record_tech_present) =
+        (false, false, false);
     {
         let mut stmt = c.prepare_cached(
-            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('memory_scope','memory_scope_norm','source_status','memory_session')",
+            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('memory_scope','memory_scope_norm','source_status','memory_session','chunk_source_line','records_status','records_tech_proj')",
         )?;
         for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
             match name?.as_str() {
@@ -217,6 +223,9 @@ fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
                 "memory_scope_norm" => scope_present = true,
                 "source_status" => status_present = true,
                 "memory_session" => session_present = true,
+                "chunk_source_line" => chunk_line_present = true,
+                "records_status" => record_status_present = true,
+                "records_tech_proj" => record_tech_present = true,
                 _ => {}
             }
         }
@@ -230,6 +239,16 @@ fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
     }
     if !status_present {
         c.execute_batch(SOURCE_STATUS_INDEX)?;
+    }
+    if !chunk_line_present {
+        c.execute_batch(CHUNK_SOURCE_LINE_INDEX)?;
+    }
+    if !record_status_present {
+        c.execute_batch(crate::records::STATUS_INDEX)?;
+    }
+    if !record_tech_present {
+        // It parses every payload: a damaged row must not stop the store from opening.
+        let _ = c.execute_batch(crate::records::TECH_PROJ_INDEX);
     }
     if !session_present {
         let has_session_col: bool = c
@@ -267,6 +286,8 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
             let _ = c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
         }
         let _ = c.pragma_update(None, "synchronous", "NORMAL");
+        // Truncate the WAL back to 64 MiB after a checkpoint, so a bulk ingest does not leave it at peak size.
+        let _ = c.pragma_update(None, "journal_size_limit", 67_108_864);
     }
     if encrypted {
         // Keep mmap disabled on encrypted SQLCipher connections (#227).
@@ -298,6 +319,7 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
         }
         if version < 3 {
             tx.execute_batch("CREATE INDEX source_hash ON sources(sha256,status); CREATE INDEX source_status ON sources(status); CREATE INDEX chunk_source ON chunks(source_id);")?;
+            tx.execute_batch(CHUNK_SOURCE_LINE_INDEX)?;
         }
         if version < 4 {
             tx.execute_batch(crate::semantic::MIGRATION)?;
