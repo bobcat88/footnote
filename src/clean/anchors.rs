@@ -1,8 +1,8 @@
 //! Stale code anchor sweep across registered project code indices.
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "code")]
 use footnote_code::open_reader as open_code_reader;
@@ -33,12 +33,42 @@ pub(super) fn norm_path_key(p: &Path) -> String {
     }
 }
 
-/// Locate the Code Graph SQLite DB for `root` in `<state>/code/` without requiring the `code` feature (#86).
-pub(super) fn find_code_db(
+/// Build a normalized `meta.root -> db_path` index across `<state>/code/*.db` once per sweep on first miss.
+fn build_code_db_index(state: &Path) -> HashMap<String, PathBuf> {
+    let mut index = HashMap::new();
+    let code_dir = state.join("code");
+    if footnote_core::no_links(&code_dir).is_err() {
+        return index;
+    }
+    let Ok(entries) = std::fs::read_dir(&code_dir) else {
+        return index;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|x| x == "db") || footnote_core::no_links(&path).is_err() {
+            continue;
+        }
+        let Ok(conn) = open_code_reader(&path) else {
+            continue;
+        };
+        let Ok(stored_root) = conn.query_row("SELECT value FROM meta WHERE key='root'", [], |r| {
+            r.get::<_, String>(0)
+        }) else {
+            continue;
+        };
+        index
+            .entry(norm_path_key(Path::new(&stored_root)))
+            .or_insert(path);
+    }
+    index
+}
+
+fn find_code_db_with_index(
     state: &Path,
     root: &Path,
     explicit: Option<&Path>,
-) -> Option<std::path::PathBuf> {
+    fallback_index: &mut Option<HashMap<String, PathBuf>>,
+) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return (footnote_core::no_links(p).is_ok() && p.is_file()).then(|| p.to_path_buf());
     }
@@ -65,27 +95,24 @@ pub(super) fn find_code_db(
     }
     // Fallback: match normalized `meta.root` across `<state>/code/*.db` to tolerate Windows `/` vs `\` differences.
     let target_key = norm_path_key(&abs);
-    let code_dir = state.join("code");
-    footnote_core::no_links(&code_dir).ok()?;
-    let entries = std::fs::read_dir(&code_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.extension().is_some_and(|x| x == "db") || footnote_core::no_links(&path).is_err() {
-            continue;
-        }
-        let Ok(conn) = open_code_reader(&path) else {
-            continue;
-        };
-        let Ok(stored_root) = conn.query_row("SELECT value FROM meta WHERE key='root'", [], |r| {
-            r.get::<_, String>(0)
-        }) else {
-            continue;
-        };
-        if norm_path_key(Path::new(&stored_root)) == target_key {
-            return Some(path);
-        }
-    }
-    None
+    let index = fallback_index.get_or_insert_with(|| build_code_db_index(state));
+    index.get(&target_key).cloned()
+}
+
+/// Locate the Code Graph SQLite DB for `root` in `<state>/code/` without requiring the `code` feature (#86).
+#[cfg(test)]
+pub(super) fn find_code_db(state: &Path, root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
+    find_code_db_with_index(state, root, explicit, &mut None)
+}
+
+fn load_anchor_context(
+    state: &Path,
+    root: &Path,
+    code_db: Option<&Path>,
+    fallback_index: &mut Option<HashMap<String, PathBuf>>,
+) -> Result<footnote_memory::RepoAnchorContext> {
+    let graph_db = find_code_db_with_index(state, root, code_db, fallback_index);
+    footnote_memory::RepoAnchorContext::load(root, graph_db.as_deref())
 }
 
 /// Read registered project `(name, root)` pairs from `<state>/projects/*.json` without spawning `git.exe` (#86).
@@ -177,6 +204,7 @@ pub(super) fn sweep_with_conn(
     code_db: Option<&Path>,
     fallback_to_cwd: bool,
 ) -> Result<Value> {
+    let mut fallback_index = None;
     if let Some(root_path) = root {
         let abs = std::path::absolute(root_path)
             .with_context(|| format!("repository folder {}", root_path.display()))?;
@@ -191,8 +219,7 @@ pub(super) fn sweep_with_conn(
             "cannot resolve a valid project scope for {}",
             abs.display()
         );
-        let graph_db = find_code_db(state, &abs, code_db);
-        let ctx = footnote_memory::RepoAnchorContext::load(&abs, graph_db.as_deref())?;
+        let ctx = load_anchor_context(state, &abs, code_db, &mut fallback_index)?;
         return footnote_memory::sweep_stale_anchors(read, &scope, &ctx);
     }
 
@@ -206,8 +233,7 @@ pub(super) fn sweep_with_conn(
         targets.retain(|(name, _)| *name == norm);
         if targets.is_empty() && fallback_to_cwd {
             let cwd = std::env::current_dir()?;
-            let graph_db = find_code_db(state, &cwd, code_db);
-            let ctx = footnote_memory::RepoAnchorContext::load(&cwd, graph_db.as_deref())?;
+            let ctx = load_anchor_context(state, &cwd, code_db, &mut fallback_index)?;
             return footnote_memory::sweep_stale_anchors(read, &norm, &ctx);
         }
     }
@@ -217,8 +243,7 @@ pub(super) fn sweep_with_conn(
         let scope =
             footnote_memory::normalize_scope(&crate::hook::project_of(&cwd.to_string_lossy()));
         if !scope.is_empty() && scope != "personal" {
-            let graph_db = find_code_db(state, &cwd, code_db);
-            let ctx = footnote_memory::RepoAnchorContext::load(&cwd, graph_db.as_deref())?;
+            let ctx = load_anchor_context(state, &cwd, code_db, &mut fallback_index)?;
             return footnote_memory::sweep_stale_anchors(read, &scope, &ctx);
         }
     }
@@ -228,8 +253,7 @@ pub(super) fn sweep_with_conn(
         if !repo_root.is_dir() {
             continue;
         }
-        let graph_db = find_code_db(state, &repo_root, code_db);
-        let ctx = footnote_memory::RepoAnchorContext::load(&repo_root, graph_db.as_deref())?;
+        let ctx = load_anchor_context(state, &repo_root, code_db, &mut fallback_index)?;
         loaded.push((name, ctx));
     }
     let refs: Vec<(&str, &footnote_memory::RepoAnchorContext)> = loaded
@@ -239,12 +263,63 @@ pub(super) fn sweep_with_conn(
     footnote_memory::sweep_stale_anchors_multi(read, &refs)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
-    use super::find_code_db;
+    use super::find_code_db_with_index;
 
     #[test]
+    fn find_code_db_lazy_index_is_built_once_on_first_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let code_dir = state.join("code");
+        std::fs::create_dir_all(&code_dir).unwrap();
+        let repo_a = tmp.path().join("RepoA");
+        let repo_b = tmp.path().join("RepoB");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let db_a = code_dir.join("custom-a.db");
+        let conn = rusqlite::Connection::open(&db_a).unwrap();
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('root', ?1)",
+            [repo_a.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut index = None;
+        assert_eq!(
+            find_code_db_with_index(&state, &repo_a, None, &mut index),
+            Some(db_a.clone())
+        );
+        assert!(index.is_some(), "index should be populated on first miss");
+
+        // Adding a new DB afterwards does not trigger another directory scan while reusing `index`.
+        let db_b = code_dir.join("custom-b.db");
+        let conn_b = rusqlite::Connection::open(&db_b).unwrap();
+        conn_b
+            .execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)", [])
+            .unwrap();
+        conn_b
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('root', ?1)",
+                [repo_b.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        drop(conn_b);
+        assert_eq!(
+            find_code_db_with_index(&state, &repo_b, None, &mut index),
+            None,
+            "reuses cached index instead of rescanning code dir"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn find_code_db_matches_normalized_and_legacy_windows_hashes() {
+        use super::find_code_db;
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("state");
         let code_dir = state.join("code");
