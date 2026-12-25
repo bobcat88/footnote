@@ -74,7 +74,7 @@ fn with_ctx<R>(
             path: &path,
             session_id: &session_id,
             db: &db,
-            env: None,
+            env: Some(&|_| None),
         },
         st,
         sync,

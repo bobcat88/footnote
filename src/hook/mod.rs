@@ -862,9 +862,10 @@ struct EventCtx<'a> {
     observed: Observed,
 }
 
+/// Runs one event with an empty environment: the agent session running the tests must not change the result (#990).
 #[cfg(test)]
 fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
-    handle_event(state, s, &Event::normalize(event), event)
+    handle_with_env(state, s, event, &|_| None)
 }
 
 #[cfg(test)]
