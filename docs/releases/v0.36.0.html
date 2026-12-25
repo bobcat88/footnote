@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.36.0 release gains</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 6px;
+  }
+  .legend-item {
+    display: block;
+    line-height: 1.38;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-height: 176px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .pill.info {
+    background: color-mix(in srgb, var(--info) 16%, transparent);
+    color: var(--info);
+  }
+  .bar-track {
+    position: relative;
+    height: 9px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 122px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.8px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 6px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.8px;
+    min-width: 540px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.8px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    white-space: nowrap;
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">3.8×</div>
+      <div class="kpi-label">Faster prose lint</div>
+      <div class="kpi-sub">33 → 8.6 ms p50</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">0 deps</div>
+      <div class="kpi-label">New prose-lint crate</div>
+      <div class="kpi-sub">+242.5 KiB stripped</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">216 → 2</div>
+      <div class="kpi-label">CHANGELOG noise</div>
+      <div class="kpi-sub">0 FAIL warnings</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">+36</div>
+      <div class="kpi-label">New Rust tests</div>
+      <div class="kpi-sub">3,024 → 3,060</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Native <code>prose-lint</code> vs Node.js</h2>
+        <span class="section-meta">lower is better</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">10 KB Markdown CLI p50</span>
+            <span class="speed-nums">32.2–33.7 → <strong>8.59 ms</strong> <span class="pill">3.8×</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:26.0%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Lint work after CLI startup</span>
+            <span class="speed-nums">7.47 ms base → <strong>~0.6 ms</strong> <span class="pill info">static</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:8.0%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name"><code>README.md</code> findings</span>
+            <span class="speed-nums">15 → <strong>4</strong> <span class="pill">−73%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:26.7%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name"><code>CHANGELOG.md</code> findings</span>
+            <span class="speed-nums">216 → <strong>2</strong> <span class="pill">−99%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:0.9%; background:var(--success)"></div></div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">Measured on Windows release build (201 runs); <code>8.59 ms</code> missed the <code>&lt; 8 ms</code> stretch target because <code>footnote --version</code> alone takes <code>7.47 ms</code>.</span></div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Storage &amp; MCP structure</h2>
+        <span class="section-meta">Wave 31</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">SQLite stmt cache (memory)</span>
+            <span class="speed-nums">16 → <strong>128</strong> <span class="pill info">8×</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:12.5%"></div><div class="bar-after" style="width:100%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">SQLite stmt cache (code / cache)</span>
+            <span class="speed-nums">16 → <strong>64</strong> <span class="pill info">4×</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:25%"></div><div class="bar-after" style="width:100%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Redundant SQLite indexes</span>
+            <span class="speed-nums">3 → <strong>0</strong> <span class="pill">EQP ok</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:0.0%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Largest prod file in <code>mcp/code</code></span>
+            <span class="speed-nums">4,283 → <strong>826 L</strong> <span class="pill info">−81%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:19.3%; background:var(--info)"></div></div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item"><code>memory_scope_norm</code> stays intact; <code>PRAGMA analysis_limit</code> and <code>PRAGMA optimize</code> were left untouched.</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">What changed for you</h2>
+      <span class="section-meta">before → after</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Prose linting<span>#985</span></div>
+        <div class="pipe-box before">Node.js regex script fired on tables, blockquotes, and domain terms, and could not spot dropped facts after rewrites</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Built-in <code>footnote prose-lint</code> with 8 profiles, static rules, <code>--against</code> fact diffs, <code>stet</code> suppressions, JSON/SARIF, and custom TOML rulepacks</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">SQLite tuning<span>#965</span></div>
+        <div class="pipe-box before">178 cached statements thrashed a 16-slot cache; scans sorted temp tables, copied blobs, and kept 3 redundant indexes</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">64/128 stmt caches, aligned reader pragmas, covering <code>embeddings_model_sig</code>, <code>CROSS JOIN</code> scan, <code>WITHOUT ROWID</code> embed cache, and zero-copy blob reads</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Warm recall<span>#971</span></div>
+        <div class="pipe-box before">Every warm recall cloned the full candidate pool, rebuilt Tantivy bitsets, allocated 12-field JSON maps, and checked cache on encrypted DBs</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Shared <code>Arc&lt;IdSet&gt;</code>, zero-alloc privacy short-circuit, typed candidate path, and encrypted DBs bypass the candidate pool cache</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Core &amp; docs I/O<span>#960</span></div>
+        <div class="pipe-box before">Skills, docs entries, corpora, and model manifests re-read and re-parsed on every prompt; refresh ran serially across hosts</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Fail-closed <code>stamped</code> cache (cleared on idle unload), leaner audit appends, single-pass skill discovery, and parallel multi-host refresh</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">MCP layout<span>#941</span></div>
+        <div class="pipe-box before">Two 4,000+ line files mixed git guards, arg parsing, routing, and joined recall with four separate tool tables</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Focused <code>args</code>, <code>route</code>, <code>joined</code>, and <code>code/{mod,git,batch,search,tests}</code> modules with one <code>TOOL_REGISTRY</code> and shared <code>unquote_git_path</code></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="padding:12px 16px">
+    <div class="section-head"><h2 class="section-title">Issues in v0.36.0</h2><span class="section-meta">Wave 31 · MR !712</span></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Issue</th><th>Area</th><th>Change</th><th style="text-align:right">Proof</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">#985</td><td>CLI / Skills</td><td>Zero-dep <code>footnote prose-lint</code> crate, 8 profiles, <code>--against</code> diff</td><td class="mono" style="text-align:right">+242.5 KiB · 8.59 ms</td></tr>
+          <tr><td class="mono">#965</td><td>Storage</td><td>64/128 stmt caches, covering indexes, <code>WITHOUT ROWID</code>, zero-copy blobs</td><td class="mono" style="text-align:right">6 EQP assertions</td></tr>
+          <tr><td class="mono">#971</td><td>Memory</td><td>Shared <code>Arc&lt;IdSet&gt;</code>, typed recall path, encrypted DB cache bypass</td><td class="mono" style="text-align:right">20 enc + 625 tests</td></tr>
+          <tr><td class="mono">#960</td><td>Core / Docs</td><td><code>stamped</code> cache, audit fast-paths, parallel multi-host refresh</td><td class="mono" style="text-align:right">205 core + 184 bin</td></tr>
+          <tr><td class="mono">#941</td><td>MCP</td><td>Split monoliths, unified <code>TOOL_REGISTRY</code> &amp; <code>unquote_git_path</code></td><td class="mono" style="text-align:right">97/97 · 12/12 diff</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card footer-card">
+    <span><strong>Verified:</strong> <code>scripts/check.sh --full</code> (07:26): 3,060 Rust (0 skipped), 366 encryption, 197 Launcher JS, 103 component, 75 Launcher Rust and 366 Python tests passed; <code>skills_catalog.py --check</code> and <code>check_repo_hygiene.py --strict</code> clean.</span>
+    <span><strong>Not verified / follow-ups:</strong> Linux/macOS <code>prose-lint</code> config paths, speed benchmarks for <code>#965</code>/<code>#971</code>/<code>#960</code>, and parallel <code>hot_index</code> test flake. Encrypted DBs can still use <code>hot_index</code> for anchors/tags/metadata.</span>
+  </div>
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
