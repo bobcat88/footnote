@@ -428,6 +428,8 @@ const CONNECT_BUSY_WAIT: Duration = Duration::from_millis(250);
 /// How long the proxy waits for the next reply once the agent has closed its input. Each reply restarts the wait, so a
 /// piped batch of slow requests gets this long for every one, while a hung daemon cannot keep the proxy alive (#993).
 const DRAIN_LIMIT: Duration = Duration::from_secs(60);
+/// Bound on the wait for a relay's threads once their connection is closed; they normally end within milliseconds.
+const RELAY_CLOSE_WAIT: Duration = Duration::from_secs(1);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Set once the watcher has decided to exit: no new session is admitted.
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -1298,21 +1300,102 @@ fn release_input_permit(gate: &InputGate, count: usize) {
     gate.1.notify_all();
 }
 
-struct ArcStream(Arc<Stream>);
+/// The daemon connection of one relay, shared by its reader and writer threads.
+struct RelayStream {
+    stream: Stream,
+    closed: AtomicBool,
+}
+
+impl RelayStream {
+    fn new(stream: Stream) -> Self {
+        Self {
+            stream,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn open(&self) -> std::io::Result<&Stream> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(&self.stream)
+    }
+
+    /// Fails the I/O blocked on this connection and refuses any new I/O. On Windows a call that had already passed
+    /// `open` but not yet reached the pipe is missed: repeat until the threads have ended.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsHandle, AsRawHandle};
+            // Declared here: the workspace does not enable `Win32_System_IO` of windows-sys.
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CancelIoEx(
+                    file: windows_sys::Win32::Foundation::HANDLE,
+                    overlapped: *const core::ffi::c_void,
+                ) -> i32;
+            }
+            let Stream::NamedPipe(pipe) = &self.stream;
+            // SAFETY: the handle is borrowed from a live pipe, and a null `overlapped` means every pending call on it.
+            // Each canceled call still completes in its own thread, which owns the buffers. The result is not needed:
+            // it only tells whether a call was pending.
+            unsafe { CancelIoEx(pipe.as_handle().as_raw_handle(), std::ptr::null()) };
+        }
+        #[cfg(unix)]
+        {
+            let Stream::UdSocket(socket) = &self.stream;
+            // lint-ignore: let-underscore-write - fails only if the peer is gone, which ends the blocked calls too
+            let _ = socket.inner().shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// interprocess hands a pipe with unread data to a thread that waits for the peer to read it, forever if the daemon is
+/// stuck. Close the handle at once instead.
+#[cfg(windows)]
+impl Drop for RelayStream {
+    fn drop(&mut self) {
+        let Stream::NamedPipe(pipe) = &self.stream;
+        pipe.inner().assume_flushed();
+    }
+}
+
+struct ArcStream(Arc<RelayStream>);
 
 impl Read for ArcStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        (&*self.0).read(buf)
+        self.0.open()?.read(buf)
     }
 }
 
 impl Write for ArcStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        (&*self.0).write(buf)
+        self.0.open()?.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        (&*self.0).flush()
+        self.0.open()?.flush()
+    }
+}
+
+/// The reader and writer threads of one relay. Dropping it closes their connection and waits for them to end, so that a
+/// relay that returns early leaves neither the threads nor the connection behind (#1008).
+struct RelayThreads<'a> {
+    close: &'a dyn Fn(),
+    threads: [std::thread::JoinHandle<()>; 2],
+}
+
+impl Drop for RelayThreads<'_> {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + RELAY_CLOSE_WAIT;
+        loop {
+            (self.close)();
+            if self.threads.iter().all(|t| t.is_finished()) || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -1622,11 +1705,12 @@ fn relay(
             return Ok(Relay::DaemonLost(first));
         }
     }
-    let stream = Arc::new(stream);
+    let stream = Arc::new(RelayStream::new(stream));
     let mut out = std::io::stdout().lock();
     relay_io(
         ArcStream(Arc::clone(&stream)),
-        ArcStream(stream),
+        ArcStream(Arc::clone(&stream)),
+        &|| stream.close(),
         &mut out,
         events,
         send,
@@ -1637,10 +1721,12 @@ fn relay(
     )
 }
 
+/// `close` must make the blocked and later calls of `daemon_reader` and `daemon_writer` fail; it can be called repeatedly.
 #[allow(clippy::too_many_arguments)]
 fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
     daemon_reader: R,
     mut daemon_writer: W,
+    close: &dyn Fn(),
     out: &mut Out,
     events: &Receiver<Event>,
     send: Sender<Event>,
@@ -1650,7 +1736,7 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
     drain_limit: Duration,
 ) -> Result<Relay> {
     let send_out = send.clone();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         let mut reader = BufReader::new(daemon_reader);
         while let Ok(Some(line)) = next_line(&mut reader) {
             if send_out.send(Event::Output(attempt, Some(line))).is_err() {
@@ -1663,7 +1749,7 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
     // Dedicated writer decouples outbound daemon writes from inbound response draining so full OS pipe/socket buffers
     // in both directions can never deadlock the proxy against the single-threaded per-connection daemon loop (#922).
     let (write_tx, write_rx) = channel::<Vec<u8>>();
-    std::thread::spawn(move || {
+    let writer = std::thread::spawn(move || {
         while let Ok(line) = write_rx.recv() {
             if daemon_writer
                 .write_all(&line)
@@ -1684,6 +1770,11 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
         let _ = send.send(Event::WriterFinished(attempt));
     });
 
+    let _threads = RelayThreads {
+        close,
+        threads: [reader, writer],
+    };
+    // Declared after `_threads`, so dropped before it: an idle writer ends only once its queue is closed.
     let mut write_tx = Some(write_tx);
     let mut write_has_permit = std::collections::VecDeque::<bool>::new();
     let mut outstanding = 0usize;
@@ -2809,6 +2900,7 @@ mod tests {
             let res = relay_io(
                 client_reader,
                 client,
+                &|| {},
                 &mut out,
                 &events,
                 send,
@@ -2886,6 +2978,7 @@ mod tests {
         let res = relay_io(
             client_reader,
             client,
+            &|| {},
             &mut out,
             &events,
             send,
@@ -2938,6 +3031,7 @@ mod tests {
             let end = relay_io(
                 daemon_reader,
                 daemon_writer,
+                &|| {},
                 &mut out,
                 &events,
                 send,
@@ -3099,6 +3193,107 @@ mod tests {
         let (end, _) = relay_closed_input(Stuck(reader), Stuck(writer), 1, limit);
         drop((hold_reader, hold_writer));
         assert!(end.unwrap_err().contains("dropped replies: 1"));
+    }
+
+    /// Runs the relay over a real local socket, then checks that none of its threads still holds the connection.
+    fn relay_releases(
+        client: Stream,
+        out: &mut impl Write,
+        input: Vec<Option<Vec<u8>>>,
+        limit: Duration,
+    ) -> Result<Relay> {
+        let stream = Arc::new(RelayStream::new(client));
+        let (send, events) = channel::<Event>();
+        let gate: InputGate = Arc::new((Mutex::new(0), Condvar::new()));
+        for line in input {
+            acquire_input_permit(&gate);
+            send.send(Event::Input(Ok(line))).unwrap();
+        }
+        let end = relay_io(
+            ArcStream(Arc::clone(&stream)),
+            ArcStream(Arc::clone(&stream)),
+            &|| stream.close(),
+            out,
+            &events,
+            send,
+            &gate,
+            0,
+            Vec::new(),
+            limit,
+        );
+        assert_eq!(
+            Arc::strong_count(&stream),
+            1,
+            "a relay thread outlived the relay"
+        );
+        end
+    }
+
+    /// A request larger than the socket buffers, so writing it blocks until the daemon reads.
+    fn large_request() -> Option<Vec<u8>> {
+        let pad = "x".repeat(900 * 1024);
+        Some(format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{pad}\"}}\n").into_bytes())
+    }
+
+    #[test]
+    fn relay_ends_its_blocked_reader_when_the_agent_closes_its_output() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (client, server) = connected_pair("relay-output");
+        send_reply(&mut &server, 1);
+        // The daemon stays connected and silent: only the relay can end its reader.
+        let end = relay_releases(client, &mut Closed, Vec::new(), DRAIN_LIMIT).unwrap();
+        assert!(matches!(end, Relay::Done));
+        assert!((&server).write_all(b"reply").is_err());
+    }
+
+    #[test]
+    fn relay_ends_both_blocked_threads_at_the_drain_limit() {
+        let (client, server) = connected_pair("relay-drain");
+        let input = vec![large_request(), large_request(), None];
+        let end = relay_releases(client, &mut Vec::new(), input, Duration::from_millis(300));
+        let error = end.err().unwrap().to_string();
+        assert!(error.contains("dropped replies: 2"), "{error}");
+        // The daemon never read the request, yet the connection is closed.
+        assert!((&server).write_all(b"reply").is_err());
+    }
+
+    #[test]
+    fn relay_ends_its_blocked_writer_when_the_daemon_is_lost() {
+        let (client, server) = connected_pair("relay-lost");
+        // A reply over the size cap ends the reader while the daemon, still connected, reads nothing.
+        let daemon = std::thread::spawn(move || {
+            (&server)
+                .write_all(&vec![b'x'; crate::mcp::MAX_LINE + 1])
+                .unwrap();
+            server
+        });
+        let input = vec![large_request(), large_request()];
+        let end = relay_releases(client, &mut Vec::new(), input, DRAIN_LIMIT).unwrap();
+        assert!(matches!(end, Relay::DaemonLost(_)));
+        let server = daemon.join().unwrap();
+        assert!((&server).write_all(b"reply").is_err());
+    }
+
+    #[test]
+    fn relay_close_keeps_a_notification_the_daemon_has_not_read_yet() {
+        let (client, server) = connected_pair("relay-note");
+        let note = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}\n".to_vec();
+        let input = vec![Some(note.clone()), None];
+        let end = relay_releases(client, &mut Vec::new(), input, DRAIN_LIMIT).unwrap();
+        assert!(matches!(end, Relay::Done));
+        let mut line = Vec::new();
+        BufReader::new(&server)
+            .read_until(b'\n', &mut line)
+            .unwrap();
+        assert_eq!(line, note);
     }
 
     #[test]
