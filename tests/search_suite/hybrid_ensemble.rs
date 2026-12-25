@@ -75,7 +75,7 @@ Salt the water before the pasta goes in and stop when it is al dente.",
         "{scan}"
     );
 
-    // forced shortlist strategy: a query sharing words with the note still finds it, and vectors are fetched by id
+    // over the scan limit, the default is the compressed index with an exact rerank (#734): it still finds the note
     let args = [
         "search",
         "write-ahead logging checkpoint",
@@ -89,7 +89,7 @@ Salt the water before the pasta goes in and stop when it is al dente.",
         "1",
     ];
     let short = run(&db, &args, Some("1"));
-    assert_eq!(short["strategy"], "lexical_shortlist");
+    assert_eq!(short["strategy"], "rabitq_rerank");
     assert!(
         short["results"][0]["path"]
             .as_str()
