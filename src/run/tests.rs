@@ -2403,3 +2403,42 @@ fn antigravity_rewrite_passes_the_inline_cap() {
         .unwrap();
     assert!(!rewritten.contains("--max-bytes"), "{rewritten}");
 }
+
+#[cfg(all(feature = "memory", feature = "code"))]
+#[test]
+fn argv_is_read_only_accepts_max_bytes_digits_only() {
+    assert!(rewrite::argv_is_read_only(&[
+        "footnote",
+        "run",
+        "--max-bytes",
+        "8800",
+        "--",
+        "git",
+        "status",
+    ]));
+    assert!(rewrite::argv_is_read_only(&[
+        "footnote",
+        "run",
+        "--max-bytes=8800",
+        "--",
+        "git",
+        "status",
+    ]));
+    assert!(!rewrite::argv_is_read_only(&[
+        "footnote",
+        "run",
+        "--max-bytes",
+        "8800x",
+        "--",
+        "git",
+        "status",
+    ]));
+    assert!(!rewrite::argv_is_read_only(&[
+        "footnote",
+        "run",
+        "--max-bytes",
+        "--",
+        "git",
+        "status",
+    ]));
+}

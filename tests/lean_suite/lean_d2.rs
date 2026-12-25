@@ -76,7 +76,8 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
     let agy_v: Value = serde_json::from_slice(&agy_out.stdout).unwrap();
     assert_eq!(agy_v["decision"], "allow", "{agy_v}");
     assert_eq!(
-        agy_v["overwrite"]["CommandLine"], "footnote run -- cargo test --workspace",
+        agy_v["overwrite"]["CommandLine"],
+        "footnote run --max-bytes 8800 -- cargo test --workspace",
         "{agy_v}"
     );
     assert!(

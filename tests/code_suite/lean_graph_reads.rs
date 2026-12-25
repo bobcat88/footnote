@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(feature = "library")]
 fn run_footnote(state: &Path, args: &[&str]) -> Value {
     let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
         .env("FOOTNOTE_STATE_DIR", state)
@@ -312,7 +313,8 @@ struct Fixture {
 
 /// Where `state` keeps the graph of `repo`: the file is named after the project's path.
 fn graph_db(state: &Path, repo: &Path) -> PathBuf {
-    let key = footnote_core::hash(footnote_core::path_hash_key(repo).as_bytes());
+    let canon = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let key = footnote_core::hash(footnote_core::path_hash_key(&canon).as_bytes());
     state.join("code").join(format!("{}.db", &key[..16]))
 }
 

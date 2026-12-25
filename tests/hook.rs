@@ -4598,7 +4598,7 @@ fn antigravity_memory_disabled_keeps_lean_separate_and_respects_lean_enabled() {
     assert!(
         out_mem_off["overwrite"]["CommandLine"]
             .as_str()
-            .is_some_and(|c| c.contains("footnote run -- cargo test")),
+            .is_some_and(|c| c.contains("footnote run --max-bytes 8800 -- cargo test")),
         "memory.enabled=false must keep Lean active on Antigravity: {out_mem_off}"
     );
 

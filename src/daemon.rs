@@ -1328,7 +1328,7 @@ impl RelayStream {
         #[cfg(windows)]
         {
             use std::os::windows::io::{AsHandle, AsRawHandle};
-            // Declared here: the workspace does not enable `Win32_System_IO` of windows-sys.
+            // Declared here: the root package does not enable `Win32_System_IO` of windows-sys (`footnote-core` does).
             #[link(name = "kernel32")]
             unsafe extern "system" {
                 fn CancelIoEx(
@@ -2439,6 +2439,13 @@ mod tests {
         let path = dir.path().join("daemon.token");
         let mut cache = TokenCache::default();
         std::fs::write(&path, "a".repeat(64)).unwrap();
+        // Date past FileStamp's 50 ms racy window (#1027) so TokenCache caches the first read.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
         let load = || Ok(std::fs::read_to_string(&path)?);
         let first = cache.get(&path, load).unwrap();
         let hit = cache
