@@ -5,6 +5,21 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.35.5 - 2026-12-25
+
+[Visual gains report](docs/releases/v0.35.5.html) (Wave 29, MR !705, 5 issues closed).
+
+### Fixed
+
+- **Installer leaves other copies and your `PATH` alone:** An upgrade or uninstall now closes only the Launcher that runs from the install folder. Uninstall removes the `PATH` entry only if the installer added it. When upgrading from an older version, the entry counts as the installer's if "Add footnote to PATH" was ticked (#903, !705).
+- **Shorter waits and safer clean-up in storage:** A read-only open of a locked database gives up after 5 s, not 30 s. `footnote docs prune` no longer risks a live database when site folder names are not valid Unicode. A corpus with a schema this version cannot read is refused when you add it, with the command that fixes it (#910, !705).
+- **Embedding cache and Markdown code blocks:** A cache entry repaired by another process is no longer deleted, and damaged entries are cleaned up. Markdown cleaning follows the CommonMark rules for fenced code and keeps code inside lists and tabs. Files indexed earlier keep their old text until they change (#890, !705).
+- **Docs match the product:** The README, site, how-to and command help give the current tool count (10 tools, 3,881 B), byte cap, memory use, schema version and platforms (#911, !705).
+
+### Performance
+
+- **Lighter Launcher:** The app no longer ships 46 KB of sample data. The review inbox and the update check read from the running daemon when it is free. Typing in the memory filter no longer redraws the rows that stay, and moving to the next hour in the activity chart redraws 14 dots instead of 168 (#956, !705).
+
 ## 0.35.4 - 2026-12-24
 
 [Visual gains report](docs/releases/v0.35.4.html) (Wave 28, MR !702, 4 issues closed).

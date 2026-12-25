@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.35.5 release gains</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .strip {
+    background: color-mix(in srgb, var(--info) 9%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--info) 28%, var(--border));
+    border-radius: var(--radius);
+    padding: 8px 14px;
+    font-size: 11px;
+    color: var(--foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 5px 12px;
+  }
+  .strip .muted { color: var(--muted-foreground); }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 6px;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-height: 196px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .pill.info {
+    background: color-mix(in srgb, var(--info) 16%, transparent);
+    color: var(--info);
+  }
+  .bar-track {
+    position: relative;
+    height: 9px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 122px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.8px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 6px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .pillars-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .pillars-grid { grid-template-columns: 1fr; }
+  }
+  .pillar {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .pillar-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 700;
+    font-size: 11.8px;
+    color: var(--foreground);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .pillar ul {
+    margin: 0;
+    padding-left: 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+    font-size: 10.8px;
+    color: var(--muted-foreground);
+  }
+  .pillar li strong { color: var(--foreground); font-weight: 600; }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.8px;
+    min-width: 540px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.8px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    white-space: nowrap;
+  }
+  td.num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="kpi-grid"><div class="card kpi"><div class="kpi-val c-success">5</div><div class="kpi-label">Issues closed</div><div class="kpi-sub">MR !705</div></div><div class="card kpi"><div class="kpi-val c-info">46 KB</div><div class="kpi-label">Sample data removed</div><div class="kpi-sub">from the Launcher</div></div><div class="card kpi"><div class="kpi-val c-chart1">168 → 14</div><div class="kpi-label">Dots redrawn on hover</div><div class="kpi-sub">next hour, same day</div></div><div class="card kpi"><div class="kpi-val c-chart2">+9</div><div class="kpi-label">New Rust tests</div><div class="kpi-sub">2,969 → 2,978</div></div></div><div class="charts-grid"><div class="card"><div class="section-head"><h2 class="section-title">Launcher rows and dots redrawn</h2><span class="section-meta">fewer is better</span></div><div class="speed-list"><div class="speed-row"><div class="speed-top"><span class="speed-name">Memory: type in the filter</span><span class="speed-nums">6 → <strong>0</strong></span></div>
+<div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:0.0%; background:var(--success)"></div></div></div><div class="speed-row"><div class="speed-top"><span class="speed-name">Memory: open a row</span><span class="speed-nums">6 → <strong>1</strong></span></div>
+<div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:16.7%; background:var(--success)"></div></div></div><div class="speed-row"><div class="speed-top"><span class="speed-name">Inbox: open a row</span><span class="speed-nums">3 → <strong>1</strong></span></div>
+<div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:33.3%; background:var(--success)"></div></div></div><div class="speed-row"><div class="speed-top"><span class="speed-name">Activity: hover a new day and hour</span><span class="speed-nums">168 → <strong>30</strong></span></div>
+<div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:17.9%; background:var(--success)"></div></div></div><div class="speed-row"><div class="speed-top"><span class="speed-name">Activity: hover the next hour</span><span class="speed-nums">168 → <strong>14</strong></span></div>
+<div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:8.3%; background:var(--success)"></div></div></div></div><div class="legend"><span class="legend-item">Counted in component tests with 6 memories and 3 inbox rows</span></div></div><div class="card"><div class="section-head"><h2 class="section-title">Launcher bundle</h2><span class="section-meta">bytes in dist/assets</span></div><div class="speed-list"><div class="speed-row"><div class="speed-top"><span class="speed-name">Sample data chunk</span><span class="speed-nums">46,025 → <strong>0</strong> B</span></div>
+<div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:0.0%; background:var(--info)"></div></div></div><div class="speed-row"><div class="speed-top"><span class="speed-name">Main chunk</span><span class="speed-nums">262,491 → <strong>253,390</strong> B</span></div>
+<div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:96.5%; background:var(--info)"></div></div></div><div class="speed-row"><div class="speed-top"><span class="speed-name">All assets</span><span class="speed-nums">2,447,872 → <strong>2,392,242</strong> B</span></div>
+<div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:97.7%; background:var(--info)"></div></div></div></div><div class="legend"><span class="legend-item">The app chunk grew from 52,395 to 59,602 B because it now includes the project card</span></div></div></div><div class="card"><div class="section-head"><h2 class="section-title">What changed for you</h2><span class="section-meta">before → after</span></div><div class="pipes"><div class="pipe-row"><div class="pipe-label">Installer<span>#903</span></div><div class="pipe-box before">An upgrade or uninstall closed every Footnote Launcher on the computer, and uninstall removed a <code>PATH</code> entry you had added yourself</div><div class="pipe-arrow" aria-hidden="true">→</div><div class="pipe-box after">Only the installed Launcher closes, and uninstall removes only an entry the installer added</div></div><div class="pipe-row"><div class="pipe-label">Locked database<span>#910</span></div><div class="pipe-box before">A read-only open could wait on a 30 s limit</div><div class="pipe-arrow" aria-hidden="true">→</div><div class="pipe-box after">The limit is 5 s</div></div><div class="pipe-row"><div class="pipe-label">Docs clean-up<span>#910</span></div><div class="pipe-box before"><code>docs prune</code> could delete a live database when two site folder names were not valid Unicode</div><div class="pipe-arrow" aria-hidden="true">→</div><div class="pipe-box after">Those folders are skipped</div></div><div class="pipe-row"><div class="pipe-label">Corpus check<span>#910</span></div><div class="pipe-box before">A corpus with an unsupported schema was accepted, then failed on every search</div><div class="pipe-arrow" aria-hidden="true">→</div><div class="pipe-box after">It is refused when you add it, with the command that fixes it</div></div><div class="pipe-row"><div class="pipe-label">Embedding cache<span>#890</span></div><div class="pipe-box before">A repaired entry could be deleted by another process that had seen the old one</div><div class="pipe-arrow" aria-hidden="true">→</div><div class="pipe-box after">The entry is checked again under the write lock</div></div><div class="pipe-row"><div class="pipe-label">Code in Markdown<span>#890</span></div><div class="pipe-box before">A stray fence marker could strip text from the code that followed</div><div class="pipe-arrow" aria-hidden="true">→</div><div class="pipe-box after">Fences follow CommonMark, and code inside lists and tabs is kept</div></div><div class="pipe-row"><div class="pipe-label">Launcher reads<span>#956</span></div><div class="pipe-box before">The review inbox and the update check each started a new process</div><div class="pipe-arrow" aria-hidden="true">→</div><div class="pipe-box after">The running daemon answers both when it is free</div></div></div></div><div class="card" style="padding:12px 16px"><div class="section-head"><h2 class="section-title">Issues in v0.35.5</h2></div><div class="table-wrap"><table><thead><tr><th>Issue</th><th>Area</th><th>Change</th><th style="text-align:right">Proof</th></tr></thead><tbody><tr><td class="mono">#903</td><td>Installer</td><td>Launcher stop and <code>PATH</code> removal limited to this install</td><td class="mono" style="text-align:right">compiles, not run</td></tr><tr><td class="mono">#910</td><td>Storage</td><td>Open limits, file names, recurrence transaction, schema check</td><td class="mono" style="text-align:right">regression tests</td></tr><tr><td class="mono">#890</td><td>Library</td><td>Cache recheck and CommonMark fences</td><td class="mono" style="text-align:right">regression tests</td></tr><tr><td class="mono">#956</td><td>Launcher</td><td>Sample data removed, daemon reads, fewer redraws</td><td class="mono" style="text-align:right">render-count tests</td></tr><tr><td class="mono">#911</td><td>Docs</td><td>10 MCP tools in 3,881 B (cap 4,000 B); about 280 MB for a warm daemon on Windows</td><td class="mono" style="text-align:right">measured</td></tr></tbody></table></div></div><div class="card footer-card"><span><strong>Verified:</strong> <code>scripts/check.sh --full</code> in 14m35s: 2,978 Rust, 359 encryption, 197 Launcher JS, 103 component, 75 Launcher Rust and 366 Python tests passed.</span><span><strong>Not verified:</strong> the installer smoke test and the Docker smoke test were not run. Markdown indexed earlier keeps its old cleaned text until the file changes.</span></div>
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
