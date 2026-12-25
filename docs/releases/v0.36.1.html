@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.36.1 release gains</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 6px;
+  }
+  .legend-item {
+    display: block;
+    line-height: 1.38;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-height: 168px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .pill.info {
+    background: color-mix(in srgb, var(--info) 16%, transparent);
+    color: var(--info);
+  }
+  .bar-track {
+    position: relative;
+    height: 9px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 122px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.8px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 6px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.8px;
+    min-width: 540px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.8px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    white-space: nowrap;
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">2M IDs</div>
+      <div class="kpi-label">Candidate cache cap</div>
+      <div class="kpi-sub">was 64 pools uncapped</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">6,400</div>
+      <div class="kpi-label">Tantivy window ceiling</div>
+      <div class="kpi-sub">then FTS5 fallback</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">3 → 60 s</div>
+      <div class="kpi-label">Proxy drain limit</div>
+      <div class="kpi-sub">per reply after EOF</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">+13</div>
+      <div class="kpi-label">New Rust tests</div>
+      <div class="kpi-sub">3,060 → 3,073</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Bounded limits &amp; headroom</h2>
+        <span class="section-meta">Wave 32</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name"><code>CandidateCache</code> cap (64 × 500k)</span>
+            <span class="speed-nums">32M → <strong>2M IDs</strong> <span class="pill">−94%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:6.3%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Post-EOF proxy reply wait</span>
+            <span class="speed-nums">3 s → <strong>60 s</strong> <span class="pill info">per reply</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:5%"></div><div class="bar-after" style="width:100%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name"><code>unresolved</code> query passes</span>
+            <span class="speed-nums">2 → <strong>1</strong> <span class="pill">−50%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:50%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name"><code>Stop</code> transcript passes</span>
+            <span class="speed-nums">4 → <strong>2</strong> <span class="pill info">3-in-1</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:50%; background:var(--info)"></div></div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item"><code>CandidateCache</code> keeps one oversized pool alone until the next insert; <code>fix_capture</code> remains a separate <code>Stop</code> pass (follow-up #997).</span></div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Work cut per call</h2>
+        <span class="section-meta">structural counts</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name"><code>code_search</code> checks / read file</span>
+            <span class="speed-nums">4–5 → <strong>1</strong> <span class="pill">−75–80%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:22%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name"><code>impact_from_diff</code> (100 files)</span>
+            <span class="speed-nums">300 → <strong>batched 500</strong> <span class="pill info">chunked</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:15%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name"><code>SessionStart</code> RO DB opens</span>
+            <span class="speed-nums">2 → <strong>1</strong> <span class="pill">shared</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:50%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Parent/grandparent proc lookup</span>
+            <span class="speed-nums">2 → <strong>1</strong> <span class="pill info">Win + Linux</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:50%; background:var(--info)"></div></div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">No wall-clock microbenchmarks were run for <code>#868</code>, <code>#958</code>, or <code>#981</code>; bars reflect structural per-call operations removed.</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">What changed for you</h2>
+      <span class="section-meta">before → after</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Candidate cache<span>#868</span></div>
+        <div class="pipe-box before">64 distinct large scopes could hold tens of millions of IDs in memory indefinitely</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">LRU eviction kicks in past 2,000,000 retained IDs across all cached pools</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Dead-heavy search<span>#818</span></div>
+        <div class="pipe-box before">Tantivy widened its window ×4 without limit on indexes full of deleted or duplicate chunks</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Stops at 6,400 candidates and fills remaining slots from live public FTS5 rows without duplicates</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Piped MCP proxy<span>#993</span></div>
+        <div class="pipe-box before">Closing stdin cut off replies slower than 3 s and exited 0 silently</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Waits up to 60 s per reply from EOF (even if a daemon hangs) and exits 1 with the dropped count</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Code &amp; search<span>#958</span></div>
+        <div class="pipe-box before">Repeated link checks per file, full-graph refactor loads, 2× unresolved queries, and <code>LIKE</code> folder scans</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">1 validated check per read file, targeted <code>load_graph</code>, batched diffs, covering <code>symbols_module_file</code> index, and cached ignore chains</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Hook &amp; pack<span>#981</span></div>
+        <div class="pipe-box before">Duplicate DB opens, repeated OS proc lookups, 4 transcript passes, and unpooled <code>pack</code> code graph opens</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Shared RO open, 1-call proc lookup, 3-in-1 <code>Stop</code> pass, SQL eligibility filter in <code>pack</code>, and pooled <code>code.db</code></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="padding:12px 16px">
+    <div class="section-head"><h2 class="section-title">Issues in v0.36.1</h2><span class="section-meta">Wave 32 · MR !715</span></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Issue</th><th>Area</th><th>Change</th><th style="text-align:right">Proof</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">#868</td><td>Memory</td><td>2,000,000-ID LRU budget in <code>CandidateCache</code> alongside 64-pool cap</td><td class="mono" style="text-align:right">334 memory tests</td></tr>
+          <tr><td class="mono">#818</td><td>Search</td><td><code>MAX_WINDOW = 6,400</code> cap + live-public FTS5 fallback</td><td class="mono" style="text-align:right">2× 6,500-dead tests</td></tr>
+          <tr><td class="mono">#993</td><td>Daemon</td><td>60 s per-reply drain limit + non-zero dropped-count error</td><td class="mono" style="text-align:right">55 daemon tests</td></tr>
+          <tr><td class="mono">#958</td><td>Code</td><td>1× file check, targeted graph, batched diff, <code>symbols_module_file</code>, ignore cache</td><td class="mono" style="text-align:right">EQP + 444 code tests</td></tr>
+          <tr><td class="mono">#981</td><td>Hook / Pack</td><td>Shared RO open, 1-call proc lookup, 3-in-1 <code>Stop</code>, <code>pack</code> pushdown &amp; pool</td><td class="mono" style="text-align:right">347 bin tests</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card footer-card">
+    <span><strong>Verified:</strong> <code>scripts/check.sh --full</code> (07:21): 3,073 Rust (0 skipped, 0 leaky), 368 encryption, 197 Launcher JS, 103 component, 75 Launcher Rust and 366 Python tests passed; <code>footnote-prose-lint</code> registered in release scripts (Refs #996).</span>
+    <span><strong>Not verified / follow-ups:</strong> Linux parent-proc lookup in <code>session_context.rs</code> and non-Windows search link check need CI. Follow-ups filed: #997 (remaining <code>#981</code> sub-slices) and #998 (reconnect after stdin EOF).</span>
+  </div>
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
