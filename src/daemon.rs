@@ -83,6 +83,8 @@ fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Opti
         crate::app::reader_pool::clear();
         #[cfg(feature = "code")]
         crate::code_pool::global_pool().clear();
+        #[cfg(feature = "code")]
+        footnote_code::Freshness::clear_check_cache();
         // Drops the candidate-pool cache and the memory hot index (#983) with the other idle RAM.
         #[cfg(feature = "memory")]
         footnote_memory::clear_candidate_cache();
@@ -1487,11 +1489,90 @@ impl Read for AgentInput {
 /// objects missing or mismatching `"jsonrpc": "2.0"`, and objects carrying `id` all produce one reply; only a valid
 /// JSON-RPC notification does not.
 fn has_rpc_id(line: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(line).map_or(true, |v| {
-        !v.is_object()
-            || v.get("id").is_some()
-            || v.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
-    })
+    // Anything but an object, and any parse error, is answered.
+    serde_json::from_slice::<Envelope>(line).map_or(true, |e| e.has_id || !e.jsonrpc_is_v2)
+}
+
+/// The two members of a request object [`has_rpc_id`] needs, read without building the request.
+struct Envelope {
+    has_id: bool,
+    jsonrpc_is_v2: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for Envelope {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Members;
+        impl<'de> serde::de::Visitor<'de> for Members {
+            type Value = Envelope;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Envelope, A::Error> {
+                let mut envelope = Envelope {
+                    has_id: false,
+                    jsonrpc_is_v2: false,
+                };
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    let value: Skim = map.next_value()?;
+                    match key.as_ref() {
+                        "id" => envelope.has_id = true,
+                        // The last duplicate wins, as in `serde_json::Map::insert`.
+                        "jsonrpc" => envelope.jsonrpc_is_v2 = value.0,
+                        _ => {}
+                    }
+                }
+                Ok(envelope)
+            }
+        }
+        d.deserialize_map(Members)
+    }
+}
+
+/// Any JSON value, read and dropped; keeps only whether it is the string `"2.0"`. Unlike `IgnoredAny` it rejects what
+/// `serde_json::Value` rejects (bad escapes or UTF-8, numbers out of range, the depth limit), which the daemon answers
+/// with a parse error.
+struct Skim(bool);
+
+impl<'de> serde::Deserialize<'de> for Skim {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Any;
+        impl<'de> serde::de::Visitor<'de> for Any {
+            type Value = Skim;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Skim, E> {
+                Ok(Skim(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Skim, E> {
+                Ok(Skim(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Skim, E> {
+                Ok(Skim(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Skim, E> {
+                Ok(Skim(false))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Skim, E> {
+                Ok(Skim(v == "2.0"))
+            }
+            fn visit_unit<E>(self) -> Result<Skim, E> {
+                Ok(Skim(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Skim, A::Error> {
+                while seq.next_element::<Skim>()?.is_some() {}
+                Ok(Skim(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Skim, A::Error> {
+                while map.next_entry::<Skim, Skim>()?.is_some() {}
+                Ok(Skim(false))
+            }
+        }
+        d.deserialize_any(Any)
+    }
 }
 
 fn relay(
@@ -2581,6 +2662,39 @@ mod tests {
         let mut reader = BufReader::new(std::io::Cursor::new(br#"{"id":1}"#.to_vec()));
         assert_eq!(next_line(&mut reader).unwrap().unwrap(), b"{\"id\":1}\n");
         assert!(next_line(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn has_rpc_id_streaming_agrees_with_parsing_the_whole_request() {
+        let deep = format!(
+            r#"{{"jsonrpc":"2.0","method":"x","params":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let lines: [&[u8]; 14] = [
+            br#"{"jsonrpc":"2.0","method":"x","params":{"a":[1,-2,3.5,true,null,"s"]}}"#,
+            br#"{"jsonrpc":"1.0","jsonrpc":"2.0","method":"x"}"#,
+            br#"{"jsonrpc":"2.0","jsonrpc":"1.0","method":"x"}"#,
+            br#"{"jsonrpc":"2.0","jsonrpc":2,"method":"x"}"#,
+            br#"{"\u006a\u0073onrpc":"2\u002e0","method":"x"}"#,
+            br#"{"jsonrpc":"2.0","\u0069d":1}"#,
+            br#"{"jsonrpc":"2.0","method":"x"} trailing"#,
+            br#"{"jsonrpc":"2.0","method":"x","params":1e999}"#,
+            br#"{"jsonrpc":"2.0","method":"x","params":"\ud800"}"#,
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":\"\xff\"}",
+            br#""2.0""#,
+            b"null",
+            b"",
+            deep.as_bytes(),
+        ];
+        for line in lines {
+            let whole = serde_json::from_slice::<serde_json::Value>(line).map_or(true, |v| {
+                !v.is_object()
+                    || v.get("id").is_some()
+                    || v.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
+            });
+            assert_eq!(has_rpc_id(line), whole, "{}", String::from_utf8_lossy(line));
+        }
     }
 
     #[test]

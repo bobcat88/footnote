@@ -1,6 +1,6 @@
 //! Compact architectural orientation over MCP (`footnote_code(op="orientation")`, #657).
 
-use super::{Path, Result, Value, app, json};
+use super::{Path, Result, Value, app, json, json_len, pop_sized};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,9 +83,22 @@ pub(super) fn orientation_in(
         ));
     }
 
-    let mut map = footnote_code::map(&db, depth, None)?;
-    let conn = footnote_code::open_reader(&db)?;
-    let (total_files, total_symbols) = graph_counts(&conn)?;
+    // The probe above left its reader in the pool: the map and every query below share it.
+    crate::code_pool::global_pool().with_conn(&db, |conn| {
+        present_payload(conn, &db, state, root, depth, limit)
+    })
+}
+
+fn present_payload(
+    conn: &Connection,
+    db: &Path,
+    state: &Path,
+    root: &Path,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    let mut map = footnote_code::map_in(conn, db, depth, None)?;
+    let (total_files, total_symbols) = graph_counts(conn)?;
 
     let mut truncated: BTreeSet<&'static str> = BTreeSet::new();
 
@@ -98,11 +111,11 @@ pub(super) fn orientation_in(
     let blocks: Vec<Value> = raw_blocks.iter().take(limit).map(compact_block).collect();
 
     // 2. Evidence-backed entry points: verified symbols vs connectivity heuristics.
-    let (verified, verified_trunc) = query_verified_entry_points(&conn, depth, limit)?;
+    let (verified, verified_trunc) = query_verified_entry_points(conn, depth, limit)?;
     if verified_trunc {
         truncated.insert("entry_points.verified");
     }
-    let (heuristics, heur_trunc) = heuristic_entry_points(&conn, &raw_blocks, depth, limit)?;
+    let (heuristics, heur_trunc) = heuristic_entry_points(conn, &raw_blocks, depth, limit)?;
     if heur_trunc {
         truncated.insert("entry_points.heuristics");
     }
@@ -115,7 +128,7 @@ pub(super) fn orientation_in(
     let dependencies: Vec<Value> = raw_links.iter().take(limit).map(compact_link).collect();
 
     // 4. Coupling hotspots (high cross-file fan-in symbols with verifiable file/line refs).
-    let (hotspots, hotspots_trunc) = query_coupling_hotspots(&conn, depth, limit)?;
+    let (hotspots, hotspots_trunc) = query_coupling_hotspots(conn, depth, limit)?;
     if hotspots_trunc {
         truncated.insert("hotspots");
     }
@@ -175,14 +188,28 @@ fn absent_payload(status: &str, root: &Path, reason: Option<&str>, action: &str)
 
 #[cfg(feature = "memory")]
 fn probe_graph_status(state: &Path, main_root: &Path, cwd: &Path) -> GraphStatus {
-    use crate::hook::index_offer::{CodeGraphStatus, probe_code_graph_status};
-    match probe_code_graph_status(state, main_root, cwd) {
+    use crate::hook::index_offer::{CodeGraphStatus, probe_code_graph_status_with};
+    match probe_code_graph_status_with(state, main_root, cwd, probe_pooled) {
         CodeGraphStatus::Disabled => GraphStatus::Disabled,
         CodeGraphStatus::Present(_) => GraphStatus::Present,
         CodeGraphStatus::Empty => GraphStatus::Empty,
         CodeGraphStatus::Inaccessible(r) => GraphStatus::Inaccessible(r),
         CodeGraphStatus::Absent => GraphStatus::Absent,
     }
+}
+
+/// Presence of the graph at `db`, through the pooled reader the rest of the orientation reuses.
+#[cfg(feature = "memory")]
+fn probe_pooled(db: &Path) -> crate::hook::index_offer::CodeGraphStatus {
+    use crate::hook::index_offer::{
+        CodeGraphStatus, classify_open_error, code_db_file_status, probe_code_db_presence_in,
+    };
+    if let Some(status) = code_db_file_status(db) {
+        return status;
+    }
+    crate::code_pool::global_pool()
+        .with_conn(db, |c| Ok(probe_code_db_presence_in(c)))
+        .unwrap_or_else(|e| CodeGraphStatus::Inaccessible(classify_open_error(&e).to_string()))
 }
 
 #[cfg(not(feature = "memory"))]
@@ -202,13 +229,14 @@ fn probe_graph_status(state: &Path, _main_root: &Path, cwd: &Path) -> GraphStatu
     if footnote_core::no_links(&db).is_err() || !meta.is_file() {
         return GraphStatus::Inaccessible("inaccessible (symlink or non-file)".to_string());
     }
-    let Ok(conn) = footnote_code::open_reader(&db) else {
-        return GraphStatus::Inaccessible("unreadable sqlite database".to_string());
-    };
-    match conn.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0)) {
-        Ok(0) => GraphStatus::Empty,
-        Ok(_) => GraphStatus::Present,
-        Err(e) => GraphStatus::Inaccessible(e.to_string()),
+    let count = crate::code_pool::global_pool().with_conn(&db, |c| {
+        Ok(c.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0)))
+    });
+    match count {
+        Ok(Ok(0)) => GraphStatus::Empty,
+        Ok(Ok(_)) => GraphStatus::Present,
+        Ok(Err(e)) => GraphStatus::Inaccessible(e.to_string()),
+        Err(_) => GraphStatus::Inaccessible("unreadable sqlite database".to_string()),
     }
 }
 
@@ -496,47 +524,57 @@ fn sync_truncated(payload: &mut Value, truncated: &BTreeSet<&'static str>) {
     payload["truncated"] = json!(truncated.iter().copied().collect::<Vec<_>>());
 }
 
-fn serialized_len(payload: &Value) -> Result<usize> {
-    Ok(serde_json::to_vec(payload)?.len())
-}
-
-fn pop_array_item(slot: &mut Value) -> bool {
-    slot.as_array_mut().is_some_and(|arr| arr.pop().is_some())
+fn pop_array_item(slot: &mut Value) -> Option<usize> {
+    slot.as_array_mut().and_then(pop_sized)
 }
 
 fn enforce_byte_budget(payload: &mut Value, truncated: &mut BTreeSet<&'static str>) -> Result<()> {
     sync_truncated(payload, truncated);
-    if serialized_len(payload)? <= ORIENTATION_MAX_BYTES {
+    // Serialized once: every trim below subtracts what it removes.
+    let mut size = json_len(payload);
+    if size <= ORIENTATION_MAX_BYTES {
         return Ok(());
     }
 
     loop {
-        if pop_array_item(&mut payload["memories"]) {
-            truncated.insert("memories");
-        } else if pop_array_item(&mut payload["hotspots"]) {
-            truncated.insert("hotspots");
-        } else if pop_array_item(&mut payload["dependencies"]) {
-            truncated.insert("dependencies");
-        } else if pop_array_item(&mut payload["entry_points"]["heuristics"]) {
-            truncated.insert("entry_points.heuristics");
-        } else if pop_array_item(&mut payload["blocks"]) {
-            truncated.insert("blocks");
-        } else if pop_array_item(&mut payload["entry_points"]["verified"]) {
-            truncated.insert("entry_points.verified");
+        let section = if let Some(removed) = pop_array_item(&mut payload["memories"]) {
+            size -= removed;
+            "memories"
+        } else if let Some(removed) = pop_array_item(&mut payload["hotspots"]) {
+            size -= removed;
+            "hotspots"
+        } else if let Some(removed) = pop_array_item(&mut payload["dependencies"]) {
+            size -= removed;
+            "dependencies"
+        } else if let Some(removed) = pop_array_item(&mut payload["entry_points"]["heuristics"]) {
+            size -= removed;
+            "entry_points.heuristics"
+        } else if let Some(removed) = pop_array_item(&mut payload["blocks"]) {
+            size -= removed;
+            "blocks"
+        } else if let Some(removed) = pop_array_item(&mut payload["entry_points"]["verified"]) {
+            size -= removed;
+            "entry_points.verified"
         } else if payload["graph"]["reparsed_files"]
             .as_array()
             .is_some_and(|a| !a.is_empty())
         {
+            size = size + "[]".len() - json_len(&payload["graph"]["reparsed_files"]);
             payload["graph"]["reparsed_files"] = json!([]);
-            truncated.insert("graph");
+            "graph"
         } else if payload["graph"].is_object() {
+            size = size + "null".len() - json_len(&payload["graph"]);
             payload["graph"] = Value::Null;
-            truncated.insert("graph");
+            "graph"
         } else {
             break;
+        };
+        if truncated.insert(section) {
+            let before = json_len(&payload["truncated"]);
+            sync_truncated(payload, truncated);
+            size = size + json_len(&payload["truncated"]) - before;
         }
-        sync_truncated(payload, truncated);
-        if serialized_len(payload)? <= ORIENTATION_MAX_BYTES {
+        if size <= ORIENTATION_MAX_BYTES {
             return Ok(());
         }
     }

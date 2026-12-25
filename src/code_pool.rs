@@ -19,7 +19,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Idle TTL for pooled read-only Code Graph connections (well under `replace_db`'s 2 s retry window).
 pub(crate) const IDLE_EVICT: Duration = Duration::from_millis(400);
-const MAX_POOLED_DBS: usize = 8;
+/// Handles kept per graph, so concurrent sessions do not reopen it on every call.
+const MAX_CONNS_PER_DB: usize = 4;
+/// Handles kept across all graphs.
+const MAX_POOLED_CONNS: usize = 8;
 const SYNC_COALESCE_DELAY: Duration = Duration::from_millis(300);
 const MAX_SYNC_QUEUE: usize = 64;
 
@@ -56,7 +59,8 @@ pub(crate) struct CodeGraphPool {
 
 #[derive(Default)]
 struct PoolState {
-    entries: HashMap<PathBuf, PooledConn>,
+    /// Idle handles per graph, oldest first. All handles of one graph share its stamp.
+    entries: HashMap<PathBuf, Vec<PooledConn>>,
     closed: bool,
 }
 
@@ -65,6 +69,34 @@ impl Drop for CodeGraphPool {
         let (lock, changed) = &*self.inner;
         lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         changed.notify_one();
+    }
+}
+
+impl PoolState {
+    /// Keep one more idle handle of `key`, within both caps.
+    fn insert(&mut self, key: PathBuf, entry: PooledConn) {
+        let handles = self.entries.entry(key).or_default();
+        handles.retain(|h| h.stamp == entry.stamp);
+        if handles.len() >= MAX_CONNS_PER_DB {
+            handles.remove(0);
+        }
+        handles.push(entry);
+        while self.entries.values().map(Vec::len).sum::<usize>() > MAX_POOLED_CONNS {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, h)| h.first().map(|e| e.last_used))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(handles) = self.entries.get_mut(&oldest) {
+                handles.remove(0);
+                if handles.is_empty() {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
     }
 }
 
@@ -99,10 +131,12 @@ impl CodeGraphPool {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !guard.closed {
                         let now = Instant::now();
-                        guard
-                            .entries
-                            .retain(|_, entry| now.duration_since(entry.last_used) < idle);
-                        guard = match guard.entries.values().map(|entry| entry.last_used).min() {
+                        guard.entries.retain(|_, handles| {
+                            handles.retain(|h| now.duration_since(h.last_used) < idle);
+                            !handles.is_empty()
+                        });
+                        let oldest = guard.entries.values().flatten().map(|h| h.last_used).min();
+                        guard = match oldest {
                             Some(oldest) => {
                                 changed
                                     .wait_timeout(
@@ -139,18 +173,18 @@ impl CodeGraphPool {
         let (lock, changed) = &*self.inner;
         let pooled = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entries.remove(&key);
-            if entry.is_some() {
+            guard.entries.remove(&key).and_then(|mut handles| {
                 changed.notify_one();
-            }
-            if let Some(entry) = entry
-                && stamp_before.is_some_and(|s| s == entry.stamp)
-                && entry.last_used.elapsed() < self.idle_evict
-            {
+                // The newest handle: a stale stamp or an expired newest one drops the whole bucket.
+                let entry = handles.pop().filter(|h| {
+                    stamp_before.is_some_and(|s| s == h.stamp)
+                        && h.last_used.elapsed() < self.idle_evict
+                })?;
+                if !handles.is_empty() {
+                    guard.entries.insert(key.clone(), handles);
+                }
                 Some(entry.conn)
-            } else {
-                None
-            }
+            })
         };
 
         let conn = match pooled {
@@ -160,38 +194,32 @@ impl CodeGraphPool {
 
         let out = f(&conn);
 
-        if out.is_ok()
-            && !footnote_code::sync::updating(db)
-            && let Some(stamp_after) = read_stamp(db)
-            && stamp_before.is_none_or(|s| s == stamp_after)
-        {
-            self.ensure_reaper();
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let entries = &mut guard.entries;
-            if entries.len() >= MAX_POOLED_DBS
-                && !entries.contains_key(&key)
-                && let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_used)
-                    .map(|(k, _)| k.clone())
-            {
-                entries.remove(&oldest);
+        // A build that started or a graph that changed meanwhile: no handle of `db` may stay (Windows `replace_db`).
+        let stamp_after = read_stamp(db).filter(|after| {
+            !footnote_code::sync::updating(db) && stamp_before.is_none_or(|s| s == *after)
+        });
+        match stamp_after {
+            None => self.evict(db),
+            Some(stamp) if out.is_ok() => {
+                self.ensure_reaper();
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(
+                    key,
+                    PooledConn {
+                        conn,
+                        stamp,
+                        last_used: Instant::now(),
+                    },
+                );
+                changed.notify_one();
             }
-            entries.insert(
-                key,
-                PooledConn {
-                    conn,
-                    stamp: stamp_after,
-                    last_used: Instant::now(),
-                },
-            );
-            changed.notify_one();
+            Some(_) => {}
         }
 
         out
     }
 
-    /// Evict any cached connection for `db` immediately (e.g. before `code-sync` / `replace_db`).
+    /// Evict every cached connection for `db` immediately (e.g. before `code-sync` / `replace_db`).
     pub(crate) fn evict(&self, db: &Path) {
         let key = pool_key(db);
         let (lock, changed) = &*self.inner;
@@ -220,7 +248,9 @@ impl CodeGraphPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries
-            .len()
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 }
 
@@ -450,7 +480,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pool = CodeGraphPool::new(Duration::from_millis(120));
 
-        // 1. LRU cap evicts least recently used beyond MAX_POOLED_DBS (8).
+        // 1. LRU cap evicts least recently used beyond MAX_POOLED_CONNS (8).
         for i in 0..10 {
             let db = dir.path().join(format!("g{i}.db"));
             write_test_sqlite(&db, &format!("v{i}"));
@@ -465,7 +495,7 @@ mod tests {
                 .unwrap();
             assert_eq!(got, format!("v{i}"));
         }
-        assert!(pool.len() <= MAX_POOLED_DBS, "len={}", pool.len());
+        assert!(pool.len() <= MAX_POOLED_CONNS, "len={}", pool.len());
 
         // 2. Idle reaper drops handles shortly after IDLE_EVICT so `fs::rename` onto `target` succeeds even on Windows.
         let target = dir.path().join("target.db");
@@ -553,6 +583,45 @@ mod tests {
         assert_eq!(locked_val, "beta-extended-payload");
         assert_eq!(pool.len(), 0, "must never cache while lock is held");
         let _ = held.unlock();
+    }
+
+    /// Hold `n` handles of `db` at once, so all of them go back to the pool.
+    fn checkout_nested(pool: &CodeGraphPool, db: &Path, n: usize) {
+        if n > 0 {
+            pool.with_conn(db, |_| {
+                checkout_nested(pool, db, n - 1);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn pool_keeps_several_handles_per_graph_within_both_caps_and_drops_them_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = CodeGraphPool::new(Duration::from_secs(60));
+        let [a, b, c] = ["a.db", "b.db", "c.db"].map(|name| {
+            let db = dir.path().join(name);
+            write_test_sqlite(&db, name);
+            db
+        });
+
+        checkout_nested(&pool, &a, MAX_CONNS_PER_DB + 2);
+        assert_eq!(pool.len(), MAX_CONNS_PER_DB);
+        checkout_nested(&pool, &b, MAX_CONNS_PER_DB);
+        checkout_nested(&pool, &c, 2);
+        assert_eq!(pool.len(), MAX_POOLED_CONNS);
+
+        pool.evict(&b);
+        pool.evict(&c);
+        pool.evict(&a);
+        assert_eq!(pool.len(), 0, "evict drops every handle of a graph");
+
+        // A changed graph drops the whole bucket, not only the handle checked out.
+        checkout_nested(&pool, &a, 3);
+        write_test_sqlite(&a, &"longer".repeat(4_000));
+        checkout_nested(&pool, &a, 1);
+        assert_eq!(pool.len(), 1);
     }
 
     #[test]

@@ -5,7 +5,8 @@ use footnote_code::read::serialized_len;
 
 use super::{
     Connection, Context, MAX_FILTER, MAX_RESPONSE, Path, PathBuf, Result, Value, app, bail,
-    block_of_path, ensure, enum_arg, json, known_project, optional_text, truncate_chars,
+    block_of_path, ensure, enum_arg, json, json_len, known_project, optional_text, pop_sized,
+    truncate_chars,
 };
 
 /// Privacy-safe Lean C1 telemetry for `footnote_code` reads (#46): writes byte/token counts and
@@ -509,17 +510,13 @@ fn code_batch(
             })
         });
     }
-    collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| -> Result<Value> {
-        match op {
-            "symbol" => {
-                let (v, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
-                    footnote_code::lookup_with_stats_in(c, &db, root, item, sym_opts)
-                })?;
-                log_lean_code(&stats);
-                Ok(v)
-            }
-            _ => unreachable!(),
-        }
+    // `symbol` is the op left: one reader for the whole batch.
+    crate::code_pool::global_pool().with_conn(&db, |c| {
+        collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| {
+            let (v, stats) = footnote_code::lookup_with_stats_in(c, &db, root, item, sym_opts)?;
+            log_lean_code(&stats);
+            Ok(v)
+        })
     })
 }
 
@@ -534,9 +531,7 @@ fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>> {
 
 #[cfg(feature = "code")]
 fn json_str_len(s: &str) -> usize {
-    serde_json::to_string(s)
-        .map(|j| j.len())
-        .unwrap_or_else(|_| s.len() + 2)
+    json_len(s)
 }
 
 #[cfg(feature = "code")]
@@ -589,17 +584,22 @@ fn pack_outline_batch(entries: &[footnote_code::OutlineBatchEntry], max_bytes: u
                 }
             };
             let mut joined = String::new();
+            let mut joined_len = 0usize;
             let mut kept_count = 0usize;
             for (line_idx, line) in entry.lines.iter().enumerate() {
                 let rem_after = entry.total_symbols.saturating_sub(line_idx + 1);
                 let suffix = suffix_for(rem_after);
-                let cand = if joined.is_empty() {
-                    line.clone()
+                let cand_len = if joined.is_empty() {
+                    json_inner_len(line)
                 } else {
-                    format!("{joined}\n{line}")
+                    joined_len + 2 + json_inner_len(line)
                 };
-                if json_inner_len(&cand) + json_inner_len(&suffix) <= budget {
-                    joined = cand;
+                if cand_len + json_inner_len(&suffix) <= budget {
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(line);
+                    joined_len = cand_len;
                     kept_count += 1;
                 } else {
                     if kept_count == 0 {
@@ -760,8 +760,14 @@ fn clamp_batch_payload(payload: &mut Value, single_field: &str, max_bytes: usize
         }
         let len = payload["results"].as_array().map_or(0, Vec::len);
         if len > 1 {
+            let mut size = serialized_len(payload);
             if let Some(arr) = payload["results"].as_array_mut() {
-                arr.pop();
+                while size > max_bytes && arr.len() > 1 {
+                    let Some(removed) = pop_sized(arr) else {
+                        break;
+                    };
+                    size -= removed;
+                }
             }
             continue;
         }
@@ -2247,24 +2253,29 @@ fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) -
     }
     let obj = v.as_object_mut()?;
     obj.remove("related");
-    let base = serde_json::to_vec(&*obj).ok()?.len();
+    let base = json_len(obj);
     // `,"related":` (or `"related":` into an empty object) plus the value, inside the same braces.
     let overhead = if obj.is_empty() { 10 } else { 11 };
+    let mut related_len = json_len(&related);
     loop {
-        let total = base + overhead + serde_json::to_vec(&related).ok()?.len();
+        let total = base + overhead + related_len;
         if total <= max_bytes {
             obj.insert("related".into(), related);
             return Some(total);
         }
-        let popped = related["library"]
-            .as_array_mut()
-            .and_then(Vec::pop)
-            .is_some()
-            || related["memory"]
-                .as_array_mut()
-                .and_then(Vec::pop)
-                .is_some();
-        if !popped || !related_has_hits(&related) {
+        let removed = match related
+            .get_mut("library")
+            .and_then(Value::as_array_mut)
+            .and_then(pop_sized)
+        {
+            Some(removed) => removed,
+            None => related
+                .get_mut("memory")
+                .and_then(Value::as_array_mut)
+                .and_then(pop_sized)?,
+        };
+        related_len -= removed;
+        if !related_has_hits(&related) {
             return None;
         }
     }
@@ -2370,19 +2381,6 @@ pub(super) fn joined_code(
         .filter(|p| p.extension().is_some_and(|x| x == "db"))
         .collect();
     graphs.sort();
-    // Strictly isolate joined code reads to graphs whose `meta.root` matches the caller project (#913).
-    graphs.retain(|g| {
-        crate::code_pool::global_pool()
-            .with_conn(g, |c| Ok(graph_root_in(c)))
-            .ok()
-            .flatten()
-            .filter(|r| !r.is_empty())
-            .is_some_and(|r| project_of_graph_root(&r) == want)
-    });
-    if graphs.is_empty() {
-        return Ok(json!({"product": "code", "state": "empty", "results": []}));
-    }
-
     let norm_path = query
         .trim()
         .replace('\\', "/")
@@ -2398,6 +2396,7 @@ pub(super) fn joined_code(
     let mut seen_results: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
     let mut blocks = Vec::new();
+    let mut any_graph = false;
 
     for g in &graphs {
         if results.len() >= limit {
@@ -2408,8 +2407,15 @@ pub(super) fn joined_code(
         // Query file-presence, outline, map, and symbol lookup on a single pooled connection per graph.
         let block_name = block_of_path(&norm_path);
         let need_map = !blocks.iter().any(|b: &Value| b["name"] == block_name);
-        let (has_file, outline_res, map_res, lookup_res) = crate::code_pool::global_pool()
+        let found = crate::code_pool::global_pool()
             .with_conn(g, |c| {
+                // Strictly isolate joined code reads to graphs whose `meta.root` matches the caller project (#913).
+                if !graph_root_in(c)
+                    .filter(|r| !r.is_empty())
+                    .is_some_and(|r| project_of_graph_root(&r) == want)
+                {
+                    return Ok(None);
+                }
                 let has_file = looks_like_file && graph_has_file_in(c, &norm_path);
                 let outline_res = has_file
                     .then(|| footnote_code::outline_in(c, &norm_path))
@@ -2425,9 +2431,14 @@ pub(super) fn joined_code(
                 } else {
                     None
                 };
-                Ok((has_file, outline_res, map_res, lookup_res))
+                Ok(Some((has_file, outline_res, map_res, lookup_res)))
             })
-            .unwrap_or((false, None, None, None));
+            .ok()
+            .flatten();
+        let Some((has_file, outline_res, map_res, lookup_res)) = found else {
+            continue;
+        };
+        any_graph = true;
 
         // 1. File path lookup: outline symbols + owning code-map block + scoped memory cross-links.
         if has_file {
@@ -2521,6 +2532,9 @@ pub(super) fn joined_code(
         }
     }
 
+    if !any_graph {
+        return Ok(json!({"product": "code", "state": "empty", "results": []}));
+    }
     results.truncate(limit);
     let state_label = if !results.is_empty() || !blocks.is_empty() {
         "ok"
@@ -2567,19 +2581,20 @@ fn preserve_popped_edge_counts(
         }
         val["symbols"][idx][more_key] = json!(true);
         val["symbols"][idx][total_key] = json!(pre_total);
-        while serialized_len(val) > budget {
-            let popped_more = val["symbols"][idx]
+        let mut size = serialized_len(val);
+        while size > budget {
+            let Some(removed) = val["symbols"][idx]
                 .get_mut(edge_key)
                 .and_then(Value::as_array_mut)
-                .and_then(Vec::pop)
-                .is_some();
-            if !popped_more {
+                .and_then(pop_sized)
+            else {
                 if let Some(obj) = val["symbols"][idx].as_object_mut() {
                     obj.remove(more_key);
                     obj.remove(total_key);
                 }
                 break;
-            }
+            };
+            size -= removed;
         }
     }
 }
@@ -2707,7 +2722,8 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
             }
         }
 
-        while serialized_len(val) > budget {
+        let mut size = serialized_len(val);
+        while size > budget {
             let sym_count = val["symbols"].as_array().map_or(0, Vec::len);
             let mut popped_edge = false;
             for idx in (0..sym_count).rev() {
@@ -2726,19 +2742,23 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
                         continue;
                     };
                     let pre_len = arr.len();
-                    if arr.pop().is_some() {
+                    if let Some(removed) = pop_sized(arr) {
+                        size -= removed;
                         if total_key.is_some() {
                             popped_totals
                                 .entry((idx, edge_key))
                                 .or_insert_with(|| existing_total.unwrap_or(pre_len));
                         }
-                        val["truncated"] = json!(true);
+                        if val["truncated"] != true {
+                            val["truncated"] = json!(true);
+                            size = serialized_len(val);
+                        }
                         trimmed = true;
                         popped_edge = true;
                         break;
                     }
                 }
-                if popped_edge && serialized_len(val) <= budget {
+                if popped_edge && size <= budget {
                     break;
                 }
             }
@@ -2756,19 +2776,27 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
         if serialized_len(val) <= budget {
             break;
         }
-        while serialized_len(val) > budget {
-            let popped = val
+        let mut size = serialized_len(val);
+        while size > budget {
+            let Some(removed) = val
                 .get_mut(key)
                 .and_then(Value::as_array_mut)
-                .and_then(Vec::pop)
-                .is_some();
-            if !popped {
+                .and_then(pop_sized)
+            else {
                 break;
-            }
+            };
+            let previous = dropped;
             dropped = dropped.saturating_add(1);
             trimmed = true;
-            val["truncated"] = json!(true);
-            val["omitted"] = json!(dropped);
+            if val["truncated"] == true && val["omitted"] == previous {
+                // Only the array and the counter's digits changed.
+                size = size - removed - json_len(&previous) + json_len(&dropped);
+                val["omitted"] = json!(dropped);
+            } else {
+                val["truncated"] = json!(true);
+                val["omitted"] = json!(dropped);
+                size = serialized_len(val);
+            }
         }
     }
     if !popped_totals.is_empty() {
