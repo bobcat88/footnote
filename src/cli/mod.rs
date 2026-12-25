@@ -179,6 +179,9 @@ pub(crate) enum Action {
         /// Local embedding model directory, hybrid mode only; repeat for an ensemble (default: the corpus's installed models)
         #[arg(long)]
         model: Vec<PathBuf>,
+        /// Fail unless every requested embedding model has live vectors in the database
+        #[arg(long)]
+        strict_hybrid: bool,
         #[arg(long, default_value_t = 8)]
         limit: usize,
         #[arg(long)]

@@ -1034,6 +1034,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             query,
             mode,
             model,
+            strict_hybrid,
             limit,
             technology,
             project,
@@ -1051,7 +1052,17 @@ fn run_with_db(cli: Cli) -> Result<Value> {
                 only_set: None,
             };
             let models = search_models(&c, mode.as_deref(), model)?;
-            if models.is_empty() {
+            if strict_hybrid {
+                if models.is_empty() {
+                    if mode.as_deref() == Some("lexical") {
+                        bail!("--strict-hybrid cannot be used with --mode lexical");
+                    }
+                    bail!(
+                        "strict hybrid search requires embedding models with live vectors: pass --model or run `footnote rebuild-embeddings`"
+                    );
+                }
+                filters.hybrid_search_strict(&c, &query, limit, &models)
+            } else if models.is_empty() {
                 search(&c, &query, limit, &filters)
             } else {
                 crate::semantic::search(&c, &query, limit, &filters, &models)

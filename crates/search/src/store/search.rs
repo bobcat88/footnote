@@ -424,6 +424,9 @@ impl Filters {
             .collect();
         Ok(RecallCandidates {
             mode: ranked.mode,
+            dense_strategy: None,
+            with_vectors: 0,
+            lexical_fallback: false,
             hits,
         })
     }

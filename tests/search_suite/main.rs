@@ -9,3 +9,4 @@ mod gpu;
 mod hybrid;
 mod hybrid_adversarial;
 mod hybrid_ensemble;
+mod strict_hybrid;
