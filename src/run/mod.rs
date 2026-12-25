@@ -5,6 +5,8 @@
 //! - On any filter error or panic, pass raw output and the exact child exit code through untouched.
 //! - Output containing potential credentials is NEVER written to the local handle store (fail-closed).
 //! - Preserve tracebacks, failing assertions, compiler spans, error lines, conflict markers, and byte-exact edit anchors.
+//! - The one cut that may drop such lines: output over an explicit `--max-bytes` keeps its head and tail, and the handle
+//!   keeps the rest.
 //!
 //! Split by job: each submodule reaches its siblings through `use super::*`, which reads as one namespace.
 #![allow(clippy::wildcard_imports)]

@@ -2190,3 +2190,216 @@ fn agy_reread_and_read_cap_cover_isolation_window_binary_write_and_unindexed() {
         assert!(cap_reason.contains("StartLine and EndLine"), "{cap_reason}");
     }
 }
+
+fn capped_options(max_bytes: usize) -> RunOptions {
+    RunOptions {
+        raw: false,
+        no_store: false,
+        stdin_mode: false,
+        rewrite: None,
+        family_override: None,
+        no_footer: false,
+        raw_stderr: false,
+        max_bytes: Some(max_bytes),
+        command: vec!["tool".to_string()],
+    }
+}
+
+/// `body` through the clip and footer `footnote run` prints, under `--max-bytes 8800`.
+fn clipped(body: &str, handle: Option<&str>, has_secrets: bool) -> String {
+    let cap = OutputCap::new(8_800);
+    let out = fit_to_cap(cap, body, None, None, |len| {
+        build_footer(
+            CommandFamily::Generic,
+            body.len(),
+            len,
+            handle,
+            false,
+            has_secrets,
+        )
+    });
+    // The host's ceilings, measured by serde_json and not by the code under test.
+    assert!(out.len() <= 8_800, "raw {}", out.len());
+    let wire = serde_json::to_string(&out).unwrap().len() - 2;
+    assert!(wire <= 9_200, "wire {wire}");
+    assert_eq!(open_fence(&out), None, "{out}");
+    out
+}
+
+/// #1003: prose over the cap keeps its first and last lines and ends with the handle of the full output.
+#[test]
+fn inline_cap_keeps_head_tail_and_handle_of_prose() {
+    let body: String = (0..600)
+        .map(|i| format!("line {i}: the quick brown fox jumps over the lazy dog\n"))
+        .collect();
+    let out = clipped(&body, Some("h-abcdef012345"), false);
+    assert!(out.starts_with("line 0:"), "{out}");
+    assert!(out.contains("line 599:"), "{out}");
+    assert!(!out.contains("line 300:"), "{out}");
+    assert!(out.contains("B clipped to fit the inline cap"), "{out}");
+    assert!(
+        out.ends_with("| full: footnote output h-abcdef012345 [--grep|--search pat]]\n"),
+        "{out}"
+    );
+    assert!(out.len() > 8_000, "the budget is used: {}", out.len());
+}
+
+/// #1003: quotes, CRLF, backslashes and control bytes grow in JSON, so the escaped ceiling cuts first.
+#[test]
+fn inline_cap_counts_json_escaping() {
+    let every_ascii: String = (0u8..128).map(char::from).chain("é€😀".chars()).collect();
+    assert_eq!(
+        json_wire_len(&every_ascii),
+        serde_json::to_string(&every_ascii).unwrap().len() - 2
+    );
+
+    for unit in ["\"C:\\a\\b\" \"q\"\r\n", "\u{1}\u{2}\u{1b}x\n", "\"\"\"\""] {
+        let body = unit.repeat(4_000);
+        let out = clipped(&body, Some("h-abcdef012345"), false);
+        assert!(out.len() < 8_800, "escaped ceiling binds: {}", out.len());
+        assert!(out.contains("B clipped"), "{out}");
+        assert!(out.contains("footnote output h-abcdef012345"), "{out}");
+    }
+
+    // Under the raw cap, but not once escaped.
+    let quotes = "\"".repeat(6_000);
+    assert!(!OutputCap::new(8_800).fits(&quotes));
+    clipped(&quotes, None, false);
+}
+
+/// #1003: one long line of multi-byte characters is cut between characters.
+#[test]
+fn inline_cap_cuts_on_utf8_boundaries() {
+    for unit in ["é", "€", "😀", "a€"] {
+        let out = clipped(&unit.repeat(20_000), None, false);
+        assert!(out.starts_with(unit) && out.contains("B clipped"), "{unit}");
+    }
+}
+
+/// #1003: a fence cut open is closed before the notice, reopened for the tail and closed before the footer.
+#[test]
+fn inline_cap_closes_markdown_fences() {
+    let code = "let x = 1;\n".repeat(2_000);
+    for fence in ["```", "~~~", "````"] {
+        let closed = format!("intro\n{fence}rust\n{code}{fence}\noutro\n");
+        let out = clipped(&closed, None, false);
+        let (head, tail) = out.split_once("[... ").unwrap();
+        assert!(head.ends_with(&format!("\n{fence}\n")), "{out}");
+        assert!(tail.contains(&format!("...]\n{fence}\n")), "{out}");
+        assert!(tail.contains(&format!("\n{fence}\noutro")), "{out}");
+
+        let unclosed = format!("{fence}\n{code}");
+        let out = clipped(&unclosed, None, false);
+        assert!(
+            out.contains(&format!("\n{fence}\n[footnote: generic ")),
+            "{out}"
+        );
+    }
+    assert_eq!(open_fence("```a``` inline\n    ```indented\n"), None);
+    assert_eq!(open_fence("````\n```\n"), Some("````".to_string()));
+    assert_eq!(open_fence("~~~\n```\n"), Some("~~~".to_string()));
+}
+
+/// #1003: `--raw` has no cap; without it the cap is the one asked for.
+#[test]
+fn inline_cap_does_not_apply_to_raw() {
+    let mut opts = capped_options(8_800);
+    assert_eq!(opts.cap().map(|c| (c.raw, c.wire)), Some((8_800, 9_200)));
+    opts.raw = true;
+    assert!(opts.cap().is_none());
+    opts.raw = false;
+    opts.max_bytes = None;
+    assert!(opts.cap().is_none());
+}
+
+/// #1003: clipping stores nothing that shortening would not: no credentials, nothing under `--no-store`.
+#[test]
+fn inline_cap_never_stores_secrets() {
+    let mut opts = capped_options(8_800);
+    let never = |_: &str| -> anyhow::Result<String> { panic!("must not store") };
+    let body = format!(
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n{}",
+        "noise line\n".repeat(2_000)
+    );
+    assert!(contains_secrets(&body));
+    assert_eq!(clip_handle(&opts, true, &body, never), None);
+    let out = clipped(&body, None, true);
+    assert!(
+        out.contains("full output not stored: potential credentials detected"),
+        "{out}"
+    );
+    assert!(!out.contains("footnote output h-"), "{out}");
+
+    opts.no_store = true;
+    assert_eq!(clip_handle(&opts, false, "text", never), None);
+    opts.no_store = false;
+    assert_eq!(
+        clip_handle(&opts, false, "text", |_| Ok("h-1".to_string())),
+        Some("h-1".to_string())
+    );
+}
+
+/// #1003: with no footer (`| tail`) the notice names the handle, and a Python hint printed after counts too.
+#[test]
+fn inline_cap_without_footer_and_with_hint() {
+    let cap = OutputCap::new(MIN_OUTPUT_CAP);
+    let body = "word ".repeat(2_000);
+    let hint = "footnote hint: 'pkg' lives under src/ — rerun with PYTHONPATH=src";
+    let out = fit_to_cap(cap, &body, Some("h-abcdef012345"), Some(hint), |_| {
+        "\n".to_string()
+    });
+    assert!(
+        out.contains("B clipped: footnote output h-abcdef012345 ...]"),
+        "{out}"
+    );
+    assert!(
+        cap.fits(&format_output_with_hint(&out, Some(hint))),
+        "{out}"
+    );
+}
+
+/// #1003: the summary of an output too large to store whole is clipped too, with its footer kept.
+#[test]
+fn inline_cap_clips_a_spooled_summary() {
+    let mut spooler = OutputSpooler::new(false, None);
+    let line = format!("{}\n", "\"spooled\" ".repeat(150));
+    spooler.push_chunk(line.repeat(100).as_bytes());
+    let (summary, _, _) = spooler.finish(CommandFamily::Generic, false);
+    assert!(summary.len() > 30_000);
+    let cap = OutputCap::new(8_800);
+    let out = cap_summary(cap, &summary, false);
+    assert!(cap.fits(&out), "{}", out.len());
+    // The footer stays, and states the size that is shown.
+    let (body, footer) = out.split_once("\n[footnote: ").unwrap();
+    assert!(footer.contains(&format!("-> {}B ", body.len())), "{footer}");
+    assert!(footer.contains("| 100 lines |"), "{footer}");
+    assert_eq!(cap_summary(cap, "short\n", false), "short\n");
+}
+
+/// #1003: only the Antigravity rewrite carries the cap, on every part it rewrites.
+#[test]
+fn antigravity_rewrite_passes_the_inline_cap() {
+    let line = "git status && cargo test 2>&1 | tail -5";
+    let agy = json!({"hookEventName": "PreToolUse", "conversationId": "c",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": line}}});
+    let out = pre_tool_use_hook(&agy).expect("rewritten");
+    let rewritten = out["overwrite"]["CommandLine"].as_str().unwrap();
+    assert_eq!(
+        rewritten.matches(" run --max-bytes 8800 ").count(),
+        2,
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains(" run --max-bytes 8800 --no-footer -- cargo test"),
+        "{rewritten}"
+    );
+    assert!(!rewritten.contains('\0'), "{rewritten}");
+
+    let claude = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+        "tool_input": {"command": line}});
+    let out = pre_tool_use_hook(&claude).expect("rewritten");
+    let rewritten = out["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .unwrap();
+    assert!(!rewritten.contains("--max-bytes"), "{rewritten}");
+}

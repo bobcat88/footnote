@@ -1062,6 +1062,11 @@ pub(crate) enum Action {
         /// the agent sent stderr elsewhere, as in `2>/dev/null`).
         #[arg(long)]
         raw_stderr: bool,
+        /// Clip the printed output to this many bytes (about 4.5% more once JSON-escaped), keeping its head and tail; the
+        /// full output stays behind its handle. The hook sets it for Antigravity. `--raw` is never clipped.
+        #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+            .range(crate::run::MIN_OUTPUT_CAP as u64..))]
+        max_bytes: Option<usize>,
         /// Command and arguments to execute (after `--`).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,

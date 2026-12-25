@@ -2832,12 +2832,13 @@ const RUN_FAMILIES: &[&str] = &[
     "generic",
 ];
 
-/// `footnote run [--raw|--no-store|--no-footer|--raw-stderr|--family <F>] -- <cmd...>`, the form the agent hook rewrites
-/// every shell call to. Any other flag, a repeated flag, a bad family, a missing `--` or an empty command is left to clap
-/// (which reports it or prints `--help`).
+/// `footnote run [--raw|--no-store|--no-footer|--raw-stderr|--family <F>|--max-bytes <N>] -- <cmd...>`, the form the
+/// agent hook rewrites every shell call to. Any other flag, a repeated flag, a bad family or cap, a missing `--` or an
+/// empty command is left to clap (which reports it or prints `--help`).
 fn run_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<Action> {
     let (mut raw, mut no_store, mut no_footer, mut raw_stderr) = (false, false, false, false);
     let mut family: Option<String> = None;
+    let mut max_bytes: Option<usize> = None;
     let mut separator = None;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
@@ -2853,6 +2854,15 @@ fn run_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<Action> {
                     return None;
                 }
                 family = Some(value.to_owned());
+                i += 1;
+                continue;
+            }
+            "--max-bytes" => {
+                let value = args.get(i)?.as_ref().to_str()?.parse().ok()?;
+                if max_bytes.is_some() || value < crate::run::MIN_OUTPUT_CAP {
+                    return None;
+                }
+                max_bytes = Some(value);
                 i += 1;
                 continue;
             }
@@ -2881,6 +2891,7 @@ fn run_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<Action> {
         family,
         no_footer,
         raw_stderr,
+        max_bytes,
         command,
     })
 }
@@ -3082,6 +3093,7 @@ fn run_cli(cli: Cli) {
         family,
         no_footer,
         raw_stderr,
+        max_bytes,
         command,
     } = &cli.command
     {
@@ -3095,6 +3107,7 @@ fn run_cli(cli: Cli) {
                 .and_then(crate::run::CommandFamily::parse_override),
             no_footer: *no_footer,
             raw_stderr: *raw_stderr,
+            max_bytes: *max_bytes,
             command: command.clone(),
         });
         if code != 0 {
@@ -3324,6 +3337,7 @@ mod bypass_clap_tests {
         Option<String>,
         bool,
         bool,
+        Option<usize>,
         Vec<String>,
     );
 
@@ -3337,6 +3351,7 @@ mod bypass_clap_tests {
                 family,
                 no_footer,
                 raw_stderr,
+                max_bytes,
                 command,
             } => Some((
                 *raw,
@@ -3346,6 +3361,7 @@ mod bypass_clap_tests {
                 family.clone(),
                 *no_footer,
                 *raw_stderr,
+                *max_bytes,
                 command.clone(),
             )),
             _ => None,
@@ -3509,6 +3525,7 @@ mod bypass_clap_tests {
                 "--nocapture",
             ],
             &["run", "--", "--version"],
+            &["run", "--max-bytes", "8800", "--", "cargo", "test"],
         ] {
             let Some(FastPath::Cli(fast)) = cli_fast_path(args) else {
                 panic!("{args:?} should take the fast path");
