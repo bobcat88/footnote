@@ -151,6 +151,7 @@ export default function Enterprise() {
     typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
   const [hidden, setHidden] = useState(() => (typeof document !== "undefined" ? Boolean(document.hidden) : false));
+  const [blurred, setBlurred] = useState(false);
   const tabRefs = useRef([]);
 
   useEffect(() => {
@@ -171,8 +172,20 @@ export default function Enterprise() {
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onBlur = () => setBlurred(true);
+    const onFocus = () => setBlurred(false);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
+
   const current = ENTERPRISE_PRODUCTS[index];
-  const cycling = !reducedMotion && !pinned && !hidden;
+  const cycling = !reducedMotion && !pinned && !hidden && !blurred;
   useEffect(() => {
     if (!cycling || hovering) return;
     const timer = setInterval(() => {
