@@ -260,7 +260,8 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
                 .context("op=refactor needs `to` (new symbol name or destination path)")?;
             let (refactor_kind, clean_target) =
                 parse_mcp_refactor_kind(kind_arg.as_deref(), raw_target)?;
-            let db = read_db(&root).filter(|p| p.is_file());
+            // Fresh graph first, like every sibling op: stale line numbers would rewrite the wrong lines (#1120).
+            let db = app::code_db_fresh(&root).ok().filter(|p| p.is_file());
             let plan = footnote_code::plan_refactor(
                 db.as_deref(),
                 &root,

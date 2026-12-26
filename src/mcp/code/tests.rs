@@ -2135,3 +2135,83 @@ fn git_search_refuses_signature_placeholders_in_formats() {
     }
     assert!(run_git_readonly(root, "log --format=%H %s").is_ok());
 }
+
+/// #1120: refactor planning must sync the graph first, so edits never land on stale line numbers.
+#[test]
+fn refactor_plans_against_a_fresh_graph_after_lines_shift() {
+    const CHILD: &str = "FOOTNOTE_REFACTOR_FRESH_GRAPH_CHILD";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = std::path::PathBuf::from(dir);
+        let root = app::canonical(&dir.join("repo")).unwrap();
+        let state = crate::state::state_dir().unwrap();
+        let db = app::code_db_in(&state, &root).unwrap();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        footnote_code::index(&root, &db).unwrap();
+        // Three lines inserted above: line 5 now holds `cache.save()`, the real call moved to line 8.
+        std::fs::write(
+            root.join("b.py"),
+            "from a import Repo\nfrom c import Cache\n\n\ndef run(repo: Repo, cache: Cache):\n    cache.save()\n    repo.save()\n    pass\n",
+        )
+        .unwrap();
+        let out = code_tool(
+            &json!({"root": root, "op": "refactor", "target": "a.py:save", "to": "persist"}),
+            &super::super::SessionMeta::default(),
+        )
+        .unwrap();
+        let raw = out.to_string();
+        let b_lines: Vec<i64> = out["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["path"] == "b.py")
+            .flat_map(|f| f["edits"].as_array().unwrap().iter())
+            .filter_map(|e| e["line"].as_i64())
+            .collect();
+        // `repo.save()` moved to line 7; line 6 is `cache.save()` and must stay untouched.
+        assert!(
+            !b_lines.contains(&6),
+            "renamed `cache.save()` on a stale line: {raw}"
+        );
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let init = footnote_core::git_command(&repo)
+        .unwrap()
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    std::fs::write(
+        repo.join("a.py"),
+        "class Repo:\n    def save(self):\n        pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("c.py"),
+        "class Cache:\n    def save(self):\n        pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("b.py"),
+        "from a import Repo\nfrom c import Cache\n\n\ndef run(repo: Repo, cache: Cache):\n    repo.save()\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mcp::code::tests::refactor_plans_against_a_fresh_graph_after_lines_shift",
+            "--nocapture",
+        ])
+        .env(CHILD, t.path())
+        .env("FOOTNOTE_STATE_DIR", t.path().join("state"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
