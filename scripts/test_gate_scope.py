@@ -281,6 +281,100 @@ class TestGateScope(unittest.TestCase):
         self.assertEqual(mixed_ui["mode"], "rust-scoped")
         self.assertTrue(mixed_ui["run_launcher"])
 
+    def test_alt_feature_passes_follow_the_dependency_graph(self) -> None:
+        everything = list(gate_scope.ALT_FEATURE_PASSES)
+        for paths, expected in (
+            (["crates/library/src/pdf.rs"], ["library"]),
+            (["crates/code/src/lib.rs", "README.md"], ["code"]),
+            (["crates/memory/src/lib.rs", "crates/library/src/pdf.rs"], ["library", "memory"]),
+            (["crates/sqlcipher-rust/src/lib.rs"], []),
+            (["crates/code/tests/sync.rs"], []),
+            (["crates/core/src/lib.rs"], everything),
+            (["crates/prose-lint/src/engine.rs"], everything),
+            (["crates/fellowship/src/lib.rs"], everything),
+        ):
+            self.assertEqual(gate_scope.classify(paths)["alt_features"], expected, paths)
+
+    def test_alt_feature_passes_fail_closed(self) -> None:
+        everything = list(gate_scope.ALT_FEATURE_PASSES)
+        narrow = "crates/code/src/lib.rs"
+        for other in ("src/app.rs", "tests/mcp.rs", "rules/lean/LEAN-B.md", "crates/code/Cargo.toml",
+                      "crates/code/build.rs", "crates/new-crate/src/lib.rs", "crates/gguf-runtime/src/abi.rs",
+                      "tools/extract.py", "scripts/flow.py", "Cargo.lock"):
+            self.assertEqual(gate_scope.classify([narrow, other])["alt_features"], everything, other)
+        self.assertEqual(gate_scope.alt_feature_passes([]), everything)
+        self.assertEqual(gate_scope.classify([])["alt_features"], everything)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "tomllib needs Python 3.11")
+    def test_crate_alt_passes_match_the_manifests(self) -> None:
+        import tomllib
+
+        root = Path(__file__).resolve().parent.parent
+
+        def load(path: Path) -> dict:
+            return tomllib.loads(path.read_text(encoding="utf-8"))
+
+        manifests = {m["package"]["name"]: m for m in map(load, root.glob("crates/*/Cargo.toml"))}
+
+        def internal_deps(manifest: dict) -> set[str]:
+            tables = [manifest, *manifest.get("target", {}).values()]
+            return {name for t in tables for kind in ("dependencies", "build-dependencies")
+                    for name in t.get(kind, {}) if name in manifests}
+
+        footnote = load(root / "Cargo.toml")
+        optional = {name for name, spec in footnote["dependencies"].items()
+                    if isinstance(spec, dict) and spec.get("optional")}
+        always = [n for n in internal_deps(footnote) if n not in optional]
+        roots = {"library": "footnote-library", "memory": "footnote-memory", "code": "footnote-code", "none": None}
+        self.assertEqual(tuple(roots), gate_scope.ALT_FEATURE_PASSES)
+        compiled: dict[str, set[str]] = {}
+        for name, dep in roots.items():
+            todo = always + ([dep] if dep else [])
+            seen: set[str] = set()
+            while todo:
+                crate = todo.pop()
+                if crate not in seen:
+                    seen.add(crate)
+                    todo.extend(internal_deps(manifests[crate]))
+            compiled[name] = seen
+        members = {d: p for d, p in gate_scope.CRATE_DIR_TO_PACKAGE.items() if p in manifests}
+        self.assertEqual(set(gate_scope.CRATE_ALT_PASSES), set(members))
+        for crate_dir, package in members.items():
+            expected = tuple(n for n in gate_scope.ALT_FEATURE_PASSES if package in compiled[n])
+            self.assertEqual(gate_scope.CRATE_ALT_PASSES[crate_dir], expected, crate_dir)
+
+    def test_release_check_skips_only_paths_outside_the_root_build(self) -> None:
+        test_path = "crates/code/tests/sync.rs"
+        for outside in ("scripts/flow.py", "apps/launcher/src/App.jsx", "site/build.mjs", "scripts/lint_launcher.mjs"):
+            self.assertFalse(gate_scope.classify([test_path, outside])["run_release_check"], outside)
+        for inside in ("src/app.rs", "tools/extract.py", "rules/lean/LEAN-B.md", "build.rs", "unknown.bin",
+                       "crates/code/Cargo.toml", "litellm_bundled.json"):
+            self.assertTrue(gate_scope.classify([test_path, inside])["run_release_check"], inside)
+
+    def test_check_sh_runs_the_selected_alt_passes(self) -> None:
+        script = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
+        start = script.index("  for alt in ${ALT_FEATURES//,/ }; do")
+        loop = script[start:script.index("\n  done\n", start) + len("\n  done\n")]
+        base = "cargo clippy --locked -p footnote --all-targets --no-default-features"
+        for value, status, expected in (
+            ("code,none", 0, [f"{base} --features code -- -D warnings", f"{base} -- -D warnings"]),
+            ("", 0, []),
+            ("bogus", 2, []),
+        ):
+            shell = f'set -euo pipefail\ncargo_retry() {{ echo "$*"; }}\nALT_FEATURES="{value}"\n{loop}'
+            result = subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False)
+            self.assertEqual(result.returncode, status, result.stderr.decode())
+            self.assertEqual(result.stdout.decode().splitlines(), expected, value)
+
+    def test_full_mode_keeps_every_feature_pass(self) -> None:
+        script = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
+        start = script.index("cargo_retry cargo clippy --locked --workspace --all-targets -- -D warnings\n")
+        full = script[start:script.index("\nelse\n", start)]
+        for flags in ("--no-default-features --features library", "--no-default-features --features memory",
+                      "--no-default-features --features code", "--features encryption", "--no-default-features"):
+            self.assertIn(f"--workspace --all-targets {flags} -- -D warnings", full)
+        self.assertNotIn("ALT_FEATURES", full)
+
     def test_empty_and_missing_origin_main_fall_back_to_full(self) -> None:
         self.assertEqual(gate_scope.classify([])["mode"], "full")
         fail = subprocess.CompletedProcess(args=["git"], returncode=1, stdout="", stderr="no origin/main")
@@ -292,6 +386,7 @@ class TestGateScope(unittest.TestCase):
         self.assertNotIn("\r", text)
         self.assertIn("MODE=python-only\n", text)
         self.assertIn("RUN_RUST=0\n", text)
+        self.assertIn("ALT_FEATURES=\n", text)
 
 
 if __name__ == "__main__":
