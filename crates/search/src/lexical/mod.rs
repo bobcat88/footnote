@@ -22,7 +22,9 @@ mod build;
 mod filesystem;
 mod lifecycle;
 mod lock;
+mod query_plan;
 mod search;
+pub(crate) use query_plan::{K_RERANK, SECONDARY_CHUNK_BETA, plan_query};
 pub use search::IdSet;
 #[cfg(test)]
 mod tests;

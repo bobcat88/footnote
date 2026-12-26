@@ -493,6 +493,11 @@ fn ranked_hits(
     let mut seen = HashSet::new();
     let mut ranked = false;
     let mut capped = false;
+    // Path-only diminishing multi-chunk source aggregation under `per_source == Some(1)` (#1065):
+    // fetches `(id, path)` only (zero extra chunk text hydration) and preserves `#818` widening.
+    let agg_source =
+        filters.per_source == Some(1) && crate::lexical::plan_query(q).content.len() >= 2;
+    let mut agg_done = false;
     while let Some(ids) = crate::metrics::timed!(
         "search.keywords",
         crate::lexical::filtered_hits_in(c, q, window, only, Some(&private))
@@ -501,11 +506,64 @@ fn ranked_hits(
         WINDOWS.with_borrow_mut(|w| w.push(window));
         let full = ids.len() >= window;
         let ids: Vec<_> = ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
+        let mut rest_start = 0usize;
+        if !agg_done && agg_source {
+            agg_done = true;
+            let mut live: Vec<(i64, String, f64)> = Vec::with_capacity(crate::lexical::K_RERANK);
+            while rest_start < ids.len() && live.len() < crate::lexical::K_RERANK {
+                let need = crate::lexical::K_RERANK - live.len();
+                let batch_end = (rest_start + need.max(32)).min(ids.len());
+                let chunk_ids: Vec<i64> = ids[rest_start..batch_end]
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect();
+                let mut paths = fetch_candidate_paths_by_ids(c, &chunk_ids, true)?;
+                let mut consumed = 0usize;
+                for (offset, &(id, bm25)) in ids[rest_start..batch_end].iter().enumerate() {
+                    consumed = offset + 1;
+                    if let Some(path) = paths.remove(&id) {
+                        live.push((id, path, bm25 as f64));
+                        if live.len() >= crate::lexical::K_RERANK {
+                            break;
+                        }
+                    }
+                }
+                rest_start += consumed;
+            }
+            let beta = crate::lexical::SECONDARY_CHUNK_BETA;
+            let mut groups: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+            for (id, path, score) in live {
+                groups.entry(path).or_default().push((id, score));
+            }
+            let mut reps: Vec<(i64, String, f64)> = Vec::with_capacity(groups.len());
+            for (path, group) in groups {
+                let Some(&(best_id, s1)) = group.first() else {
+                    continue;
+                };
+                let mut source_score = s1;
+                for (j, &(_, s)) in group.iter().skip(1).take(2).enumerate() {
+                    source_score += beta.powi((j + 1) as i32) * s;
+                }
+                reps.push((best_id, path, source_score));
+            }
+            reps.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            for (id, path, _) in reps {
+                if selected_ids.len() >= text_limit {
+                    break;
+                }
+                if cap.allow(&path) {
+                    selected_ids.push(id);
+                }
+            }
+        }
         let batch_size = text_limit
             .saturating_sub(selected_ids.len())
             .saturating_mul(2)
             .clamp(32, 128);
-        for chunk in ids.chunks(batch_size) {
+        for chunk in ids[rest_start..].chunks(batch_size) {
+            if selected_ids.len() >= text_limit {
+                break;
+            }
             let chunk_ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
             let paths = fetch_candidate_paths_by_ids(c, &chunk_ids, true)?;
             for &(id, _) in chunk {
@@ -647,5 +705,35 @@ mod tests {
         assert_eq!(windows.last(), Some(&MAX_WINDOW));
         assert_eq!(windows.len(), 4);
         assert_eq!((mode, ids), ("lexical_bm25", vec![best, buried]));
+    }
+
+    /// #1065: under `per_source == Some(1)`, diminishing secondary chunks promote a multi-chunk source
+    /// while returning its highest-scoring chunk as representative; `per_source == None` keeps chunk order.
+    #[test]
+    fn per_source_diminishing_chunk_aggregation_promotes_multi_chunk_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&dir.path().join("multi.db"), true).unwrap();
+        let src_a = source(&c, "multi.md");
+        let a_best = chunk(&c, src_a, "aurora beacon aurora beacon signal notes");
+        let _a_second = chunk(&c, src_a, "aurora beacon context summary");
+        let _a_third = chunk(&c, src_a, "aurora beacon follow up detail");
+        let src_b = source(&c, "single.md");
+        let b_only = chunk(&c, src_b, "aurora beacon aurora beacon aurora");
+        assert!(crate::lexical::sync(&c).unwrap().is_some());
+
+        let per_src = Filters {
+            per_source: Some(1),
+            ..Filters::default()
+        }
+        .lexical_recall(&c, "aurora beacon", 2)
+        .unwrap();
+        assert_eq!(per_src.mode, "lexical_bm25");
+        let per_src_ids: Vec<i64> = per_src.hits.iter().map(|h| h.id).collect();
+        assert_eq!(per_src_ids, vec![a_best, b_only]);
+
+        let raw = Filters::default()
+            .lexical_recall(&c, "aurora beacon", 2)
+            .unwrap();
+        assert_eq!(raw.hits[0].id, b_only);
     }
 }

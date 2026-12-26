@@ -2,10 +2,7 @@ use super::{Open, analyzer};
 use crate::records::Include;
 use anyhow::Result;
 use rustc_hash::FxHashMap;
-use std::{
-    collections::{BTreeSet, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashSet, sync::Arc};
 use tantivy::{
     DocAddress, DocId, IndexReader, Score, SegmentOrdinal, SegmentReader, Term,
     collector::{
@@ -13,7 +10,7 @@ use tantivy::{
     },
     columnar::ColumnValues,
     index::SegmentId,
-    query::{BooleanQuery, Occur, Query, TermQuery},
+    query::{BooleanQuery, BoostQuery, Occur, Query, TermQuery},
     schema::{Field, IndexRecordOption},
     tokenizer::TokenStream,
 };
@@ -319,16 +316,20 @@ thread_local! {
         std::cell::RefCell::new(analyzer());
 }
 
-fn tokens(text: &str) -> Vec<String> {
+pub(super) fn for_each_token(text: &str, mut f: impl FnMut(&str)) {
     QUERY_ANALYZER.with(|cell| {
         let mut analyzer = cell.borrow_mut();
         let mut stream = analyzer.token_stream(text);
-        let mut result = Vec::new();
         while stream.advance() {
-            result.push(stream.token().text.clone());
+            f(stream.token().text.as_str());
         }
-        result
-    })
+    });
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    for_each_token(text, |tok| result.push(tok.to_string()));
+    result
 }
 
 pub(super) fn tail_hits(
@@ -342,10 +343,11 @@ pub(super) fn tail_hits(
 ) -> Result<Vec<(i64, f32)>> {
     use tantivy::query::Bm25StatisticsProvider;
     let (open, searcher) = state;
-    let terms: BTreeSet<_> = tokens(query).into_iter().collect();
-    if terms.is_empty() || n == 0 {
+    let plan = super::query_plan::plan_query(query);
+    if plan.all_terms.is_empty() || n == 0 {
         return Ok(Vec::new());
     }
+    let stop_set: HashSet<&str> = plan.stops.iter().map(String::as_str).collect();
     let has_sources = open
         .has_sources
         .unwrap_or_else(|| super::build::has_sources_table(c));
@@ -380,7 +382,7 @@ pub(super) fn tail_hits(
                 .map(|(_, body, url)| if url_field { url.len() } else { body.len() } as u64)
                 .sum::<u64>();
         let avg = (count as f32 / docs.max(1) as f32).max(1.0);
-        for term in &terms {
+        for term in &plan.all_terms {
             let df = searcher.doc_freq(&Term::from_field_text(field, term))?
                 + tail
                     .iter()
@@ -399,7 +401,7 @@ pub(super) fn tail_hits(
         {
             continue;
         }
-        let mut score = 0.0;
+        let mut score = 0.0_f32;
         for (is_url, term, weight) in &stats {
             let words = if *is_url { url } else { body };
             let freq = words.iter().filter(|word| *word == *term).count();
@@ -408,7 +410,12 @@ pub(super) fn tail_hits(
             }
             let tf = if *is_url { 1 } else { freq as u32 };
             let norm = tantivy::fieldnorm::FieldNormReader::fieldnorm_to_id(words.len() as u32);
-            score += weight.score(norm, tf);
+            let raw = weight.score(norm, tf);
+            if *is_url {
+                score += raw;
+            } else {
+                score += raw * super::query_plan::body_term_weight(&plan, &stop_set, term);
+            }
         }
         if score > 0.0 {
             hits.push((*id, score));
@@ -440,35 +447,27 @@ fn query_hits_with_searcher(
     if n == 0 {
         return Ok(vec![]);
     }
-    let mut terms = BTreeSet::new();
-    QUERY_ANALYZER.with(|cell| {
-        let mut analyzer = cell.borrow_mut();
-        let mut stream = analyzer.token_stream(query);
-        while stream.advance() {
-            let text = &stream.token().text;
-            if !terms.contains(text.as_str()) {
-                terms.insert(text.clone());
-            }
-        }
-    });
-    if terms.is_empty() {
+    let plan = super::query_plan::plan_query(query);
+    if plan.all_terms.is_empty() {
         return Ok(vec![]);
     }
+    let stop_set: HashSet<&str> = plan.stops.iter().map(String::as_str).collect();
 
     let has_url_terms = open.segments.has_url_terms;
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(if has_url_terms {
-        terms.len() * 2
-    } else {
-        terms.len()
-    });
-    for term in &terms {
-        clauses.push((
-            Occur::Should,
-            Box::new(TermQuery::new(
-                Term::from_field_text(open.body, term),
-                IndexRecordOption::WithFreqs,
-            )) as Box<dyn Query>,
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+        Vec::with_capacity(plan.all_terms.len() * (1 + usize::from(has_url_terms)));
+    for term in &plan.all_terms {
+        let term_weight = super::query_plan::body_term_weight(&plan, &stop_set, term);
+        let base_body: Box<dyn Query> = Box::new(TermQuery::new(
+            Term::from_field_text(open.body, term),
+            IndexRecordOption::WithFreqs,
         ));
+        let body_clause: Box<dyn Query> = if term_weight < 1.0 {
+            Box::new(BoostQuery::new(base_body, term_weight))
+        } else {
+            base_body
+        };
+        clauses.push((Occur::Should, body_clause));
         if has_url_terms {
             // Unweighted URL-slug signal (#48): matches crawled documentation URL segments without affecting repos or memory.
             clauses.push((
@@ -808,5 +807,79 @@ mod tests {
     fn segment_top_n_limit_clamps_to_segment_num_docs() {
         assert_eq!(segment_top_n_limit(1000, 5), 5);
         assert_eq!(segment_top_n_limit(5, 1000), 5);
+    }
+
+    #[test]
+    fn tail_hits_matches_indexed_query_hits_with_stopword_downweighting() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = [
+            "the the the the what where when alpha",
+            "alpha beta quiet note",
+            "dans le salon Dan alpha beta",
+        ];
+        // Full DB: all docs indexed in Tantivy.
+        let full_db = dir.path().join("full.db");
+        let c_full = rusqlite::Connection::open(&full_db).unwrap();
+        c_full
+            .execute_batch(
+                "CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, heading TEXT NOT NULL, text TEXT NOT NULL);",
+            )
+            .unwrap();
+        for text in docs {
+            c_full
+                .execute("INSERT INTO chunks(heading, text) VALUES ('', ?1)", [text])
+                .unwrap();
+        }
+        assert!(crate::lexical::sync(&c_full).unwrap().is_some());
+        let query = "what the dans Dan alpha beta";
+        let expected = crate::lexical::top_hits(&c_full, query, 10)
+            .unwrap()
+            .unwrap();
+
+        // Build partial DB: sync after doc 1, then insert docs 2 and 3 into the tail.
+        let partial_db = dir.path().join("partial.db");
+        let c_part = rusqlite::Connection::open(&partial_db).unwrap();
+        c_part
+            .execute_batch(
+                "CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, heading TEXT NOT NULL, text TEXT NOT NULL);",
+            )
+            .unwrap();
+        c_part
+            .execute(
+                "INSERT INTO chunks(heading, text) VALUES ('', ?1)",
+                [docs[0]],
+            )
+            .unwrap();
+        assert!(crate::lexical::sync(&c_part).unwrap().is_some());
+        for text in &docs[1..] {
+            c_part
+                .execute("INSERT INTO chunks(heading, text) VALUES ('', ?1)", [text])
+                .unwrap();
+        }
+        let actual = crate::lexical::top_hits(&c_part, query, 10)
+            .unwrap()
+            .unwrap();
+
+        let exp_ids: Vec<i64> = expected.iter().map(|(id, _)| *id).collect();
+        let act_ids: Vec<i64> = actual.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            act_ids, exp_ids,
+            "tail order mismatch: actual={actual:?} expected={expected:?}"
+        );
+        // Verify tail_hits downweights stopwords identically (doc 2 and doc 3 scores stay tightly aligned).
+        for &(id, act_s) in &actual {
+            if id >= 2 {
+                let exp_s = expected.iter().find(|(eid, _)| *eid == id).unwrap().1;
+                assert!(
+                    (act_s - exp_s).abs() < 1e-4,
+                    "score mismatch for tail doc {id}: actual={act_s} expected={exp_s}"
+                );
+            }
+        }
+        // Stopword-heavy doc 1 must not outrank docs 2/3 that match content terms alpha & beta.
+        assert!(
+            actual.iter().position(|(id, _)| *id == 3).unwrap()
+                < actual.iter().position(|(id, _)| *id == 1).unwrap()
+        );
     }
 }
