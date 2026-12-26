@@ -7,17 +7,31 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.41.0 - 2026-12-26
+
 ### Added
 
+- **Secret redaction on library and memory ingest:** Redacts detected secrets automatically before storing indexed documents or agent memories.
 - **Curated `make-launch-video` skill:** Added `skills/make-launch-video/` (`SKILL.md`, `references/pacing-and-audio.md`, zero-dependency `scripts/video-check/video_check.py` with unit and `ffmpeg` smoke tests, and `_sources.md`) covering human-paced storyboards, smooth transitions, framed live captures, authentic fonts, balanced EBU R128 loudness, and `V1–V7` automated checks.
+- **Distinct telemetry for Lean B outline redirects:** Footnote now tags intentional large-file outline redirects as `outline_redirect` in `usage/lean.jsonl` and `lean-hooks.jsonl` so audits and operators can separate them from real hook errors without weakening enforcement (#1070, !758).
+- **CI queue and quota fallback runbook:** Added a troubleshooting section in `CONTRIBUTING.md` covering GitLab `ci_quota_exceeded` / runner-queue triage, authoritative local checks, and self-hosted runner setup (#1077, !756).
 
 ### Changed
 
-- **Pre-stem EN/FR stopword downweighting and path-only multi-chunk source ranking:** Added zero-schema lexical query planning (`STOPWORD_WEIGHT = 0.15` when a query has at least two content terms, classified before English stemming to prevent collisions such as `"dans"` vs `"Dan"`, shared identically with `tail_hits`) and path-only diminishing secondary-chunk aggregation (`s_1 + 0.20*s_2 + 0.04*s_3`, top 64 live candidates, zero extra text hydration) under `per_source == 1`, improving zero-model lexical and hybrid precision across LoCoMo, `Alloprof` FR, and `fr_en_memory_eval_v1` with `0 B` index growth and `+0.20 ms` warm p50 latency (#1065, `LIB-47`).
+- **Pre-stem EN/FR stopword downweighting and path-only multi-chunk source ranking:** Added zero-schema lexical query planning (`STOPWORD_WEIGHT = 0.15` when a query has at least two content terms, classified before English stemming) and path-only diminishing secondary-chunk aggregation (`s_1 + 0.20*s_2 + 0.04*s_3`) under `per_source == 1`, improving zero-model lexical and hybrid precision across LoCoMo, `Alloprof` FR, and `fr_en_memory_eval_v1` with `0 B` index growth and `+0.20 ms` warm p50 latency (#1065, `LIB-47`).
+- **Updated SQLCipher, `rusqlite`, and toolchain pins:** Upgraded bundled SQLCipher to 4.22.0 and `rusqlite` to 0.44, enabled `trim-paths`, and refreshed dependency and WSL Linux plugin pins.
+
+### Performance
+
+- **Per-step `check.sh` timings and narrower scoped clippy:** `scripts/check.sh` prints seconds spent in every phase on every exit, and `rust-scoped` runs only the alternate-feature clippy passes that compile changed crates while leaving `--full` unchanged (#1074, !755).
+- **Opt-in GGUF daemon RAM benchmarking:** Added `--model` / `--gguf` to `scripts/ram_bench.py`, fixed silent empty-recall warm measurements, and recorded Windows `jina-v5-nano` RAM figures (`203.1 / 145.0 MB` warm, `25.8 / 7.9 MB` idle unloaded) under `INF-35` in `BENCHMARKS.md` (#1076, !757).
+- **Keep `sccache` active in local builds:** `scripts/install_local.py` and `HOW-TO.md` now preserve `RUSTC_WRAPPER` by default and fall back only on Windows `sccache` errors (`os error 206` or `sccache: error:`) (#1073, !751).
 
 ### Fixed
 
-- **A broken embedding model is no longer reloaded on every query:** after a failed load, the same model fails at once for 30 seconds; a changed manifest retries immediately (#1072).
+- **Keyword fallback when an embedding model fails during recall bursts:** Resident daemon `footnote_memory_recall` now degrades cleanly to keyword ranking (`lexical_fallback: true`) when a trusted model fails to load or run instead of failing every call in a burst, while still failing closed on refused models and logging accurate sanitized `error_category` values in `audit.jsonl` (#1066, !759).
+- **30-second failure backoff for broken embedding models:** After a failed encoder load, repeated queries fail fast for 30 seconds instead of reloading the broken model on every turn, retrying immediately if the manifest hash changes (#1072, !752).
+- **Clearer refusal for a removed worktree:** `footnote_code` now reports when a `root` folder does not exist instead of calling it an unknown project, with regression coverage for linked Windows worktrees (#1069, !753).
 
 ## 0.40.0 - 2026-12-25
 
