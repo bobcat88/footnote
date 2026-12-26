@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 mod cascade;
 #[cfg(test)]
@@ -105,20 +106,53 @@ pub fn loaded_sessions(model: &Path) -> Option<(bool, bool)> {
     Some(e.loaded_sessions())
 }
 
+/// How long a failed model load is not retried (#1072): a broken model would otherwise cost every query a full load attempt.
+const LOAD_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// The last failed load of one model: the manifest hash asked for, when it failed, and why.
+pub(super) struct LoadFailure {
+    expected: String,
+    at: Instant,
+    error: String,
+}
+
 /// Per-model load gates: one thread loads a given model, others wanting the same one wait on its gate (single flight), while other models
-/// and cache hits only need the pool lock for a lookup.
-pub(super) type LoadGates = Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>;
+/// and cache hits only need the pool lock for a lookup. A gate also holds that model's last failed load (#1072): one slot per gate,
+/// so failures add no entries of their own and `unload` forgets them with the gates.
+pub(super) type LoadGates = Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<Option<LoadFailure>>>>>;
 pub(super) static ENCODER_LOADS: OnceLock<LoadGates> = OnceLock::new();
 
 /// The cached value for `key` when its manifest hash is `expected`, else `load()` it and cache it. The pool lock is held only for
 /// the lookup and the insert, never across `load` (#219: about a second of disk and session setup that used to stall every model).
 /// Two threads wanting the same uncached model serialize on its gate: the second finds the first's value on its re-check and
-/// never loads. A failed load caches nothing, so the next caller retries.
+/// never loads. A failed load is remembered for `LOAD_FAILURE_COOLDOWN` (#1072): until then callers asking for the same
+/// `expected` hash fail at once with the same error instead of loading again.
 pub(super) fn get_or_load<V: Clone>(
     pool: &Mutex<HashMap<PathBuf, (String, V)>>,
     gates: &LoadGates,
     key: &Path,
     expected: &str,
+    load: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    get_or_load_at(
+        pool,
+        gates,
+        key,
+        expected,
+        LOAD_FAILURE_COOLDOWN,
+        Instant::now,
+        load,
+    )
+}
+
+/// `get_or_load` with the cooldown and the clock given, so tests need no sleeping.
+pub(super) fn get_or_load_at<V: Clone>(
+    pool: &Mutex<HashMap<PathBuf, (String, V)>>,
+    gates: &LoadGates,
+    key: &Path,
+    expected: &str,
+    cooldown: Duration,
+    now: impl Fn() -> Instant,
     load: impl FnOnce() -> Result<V>,
 ) -> Result<V> {
     let lookup = || -> Result<Option<V>> {
@@ -139,14 +173,38 @@ pub(super) fn get_or_load<V: Clone>(
         .entry(key.to_path_buf())
         .or_default()
         .clone();
-    load_once(&gate, lookup, || {
-        // Not loaded yet, or the manifest changed on disk since it was loaded: load the model now.
-        let v = load()?;
-        pool.lock()
-            .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?
-            .insert(key.to_path_buf(), (expected.to_string(), v.clone()));
-        Ok(v)
-    })
+    // A panic in `load` leaves the slot as it was, so a poisoned gate is still usable.
+    let mut failure = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    if let Some(f) = failure.as_ref()
+        && f.expected == expected
+        && now().saturating_duration_since(f.at) < cooldown
+    {
+        bail!(
+            "model load failed less than {}s ago, not retrying yet: {}",
+            cooldown.as_secs(),
+            f.error
+        );
+    }
+    // Not loaded yet, or the manifest changed on disk since it was loaded: load the model now.
+    let v = match load() {
+        Ok(v) => v,
+        Err(e) => {
+            *failure = Some(LoadFailure {
+                expected: expected.to_string(),
+                at: now(),
+                error: format!("{e:#}"),
+            });
+            return Err(e);
+        }
+    };
+    *failure = None;
+    pool.lock()
+        .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?
+        .insert(key.to_path_buf(), (expected.to_string(), v.clone()));
+    Ok(v)
 }
 
 pub(super) fn encode_batch(

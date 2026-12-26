@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const COMMITTED_RECEIPT: &str =
     include_str!("../../../../../docs/benchmarks/search-740-cascade.json");
@@ -152,17 +152,69 @@ fn concurrent_loads_of_one_model_run_once() {
     assert_eq!(got, vec![100; 4]);
 }
 
-/// A failed load is not cached (the next caller retries), and a changed manifest hash reloads.
+/// A failed load puts nothing in the pool, and a changed manifest hash reloads.
 #[test]
-fn failed_load_is_retried_and_a_new_hash_reloads() {
+fn failed_load_caches_no_value_and_a_new_hash_reloads() {
     let pool = Pool::default();
     let gates = LoadGates::default();
     let m = Path::new("m");
     assert!(get_or_load(&pool, &gates, m, "s1", || anyhow::bail!("boom")).is_err());
     assert!(pool.lock().unwrap().is_empty());
-    assert_eq!(get_or_load(&pool, &gates, m, "s1", || Ok(1)).unwrap(), 1);
+    let zero = Duration::ZERO;
+    let retry = get_or_load_at(&pool, &gates, m, "s1", zero, Instant::now, || Ok(1));
+    assert_eq!(retry.unwrap(), 1);
     assert_eq!(get_or_load(&pool, &gates, m, "s1", || Ok(9)).unwrap(), 1);
     assert_eq!(get_or_load(&pool, &gates, m, "s2", || Ok(2)).unwrap(), 2);
+}
+
+/// #1072: a model that just failed to load is not loaded again by the next query.
+#[test]
+fn cooldown_skips_a_second_load_after_a_failure() {
+    let pool = Pool::default();
+    let gates = LoadGates::default();
+    let m = Path::new("m");
+    let loads = AtomicUsize::new(0);
+    let fail = || {
+        loads.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("boom")
+    };
+    assert!(get_or_load(&pool, &gates, m, "s1", fail).is_err());
+    let again = get_or_load(&pool, &gates, m, "s1", fail).unwrap_err();
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert!(format!("{again:#}").contains("boom"), "{again:#}");
+}
+
+/// A changed manifest hash is a different model: the cooldown of the old one does not apply.
+#[test]
+fn changed_identity_bypasses_the_cooldown() {
+    let pool = Pool::default();
+    let gates = LoadGates::default();
+    let m = Path::new("m");
+    assert!(get_or_load(&pool, &gates, m, "s1", || anyhow::bail!("boom")).is_err());
+    assert_eq!(get_or_load(&pool, &gates, m, "s2", || Ok(2)).unwrap(), 2);
+    // The success cleared the failure: the old hash is loaded again at once.
+    assert_eq!(get_or_load(&pool, &gates, m, "s1", || Ok(1)).unwrap(), 1);
+}
+
+/// The load is retried once the cooldown has passed; success clears the failure.
+#[test]
+fn expired_cooldown_retries_and_recovers() {
+    let pool = Pool::default();
+    let gates = LoadGates::default();
+    let m = Path::new("m");
+    let cooldown = Duration::from_secs(30);
+    let start = Instant::now();
+    let at = |secs, result: anyhow::Result<usize>| {
+        let now = start + Duration::from_secs(secs);
+        get_or_load_at(&pool, &gates, m, "s1", cooldown, || now, || result)
+    };
+    assert!(at(0, Err(anyhow::anyhow!("boom"))).is_err());
+    assert!(at(29, Ok(1)).is_err(), "still cooling down");
+    // A retry that fails starts a new cooldown.
+    assert!(at(30, Err(anyhow::anyhow!("boom"))).is_err());
+    assert!(at(59, Ok(1)).is_err());
+    assert_eq!(at(60, Ok(1)).unwrap(), 1);
+    assert!(gates.lock().unwrap()[m].lock().unwrap().is_none());
 }
 
 #[test]
