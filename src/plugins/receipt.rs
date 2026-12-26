@@ -102,7 +102,7 @@ pub(super) fn read_small_file(path: &Path, max: u64) -> Result<Vec<u8>> {
         std::fs::symlink_metadata(path).with_context(|| format!("read {}", path.display()))?;
     ensure!(meta.is_file(), "{} is not a regular file", path.display());
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    footnote_core::state::open_regular_read(path)?
         .take(max + 1)
         .read_to_end(&mut bytes)?;
     ensure!(

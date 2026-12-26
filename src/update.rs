@@ -110,13 +110,32 @@ fn probe_footnote_version(from: &Path) -> Result<String> {
     Ok(version)
 }
 
+/// The most a Footnote program or plugin file copied from disk may hold.
+pub(crate) const MAX_COPY_BYTES: u64 = 1 << 30;
+
+/// Copy the regular file at `from` (never through a link) into `to`, refusing one that holds more than `max` bytes.
+pub(crate) fn copy_regular(from: &Path, to: &mut std::fs::File, max: u64) -> Result<u64> {
+    use std::io::Read as _;
+    let src = footnote_core::state::open_regular_read(from)?;
+    let copied = std::io::copy(&mut src.take(max.saturating_add(1)), to)?;
+    ensure!(
+        copied <= max,
+        "{} is larger than {max} bytes",
+        from.display()
+    );
+    Ok(copied)
+}
+
 fn copy_staged(from: &Path, exe: &Path) -> Result<PathBuf> {
     footnote_core::no_links(from)?;
     let staged = aside(exe, "staged")?;
     footnote_core::no_links(&staged)?;
-    let mut src = std::fs::File::open(from).with_context(|| format!("open {}", from.display()))?;
     let mut dst = footnote_core::state::create_private_file_new(&staged)?;
-    std::io::copy(&mut src, &mut dst).context("stage the new binary")?;
+    if let Err(e) = copy_regular(from, &mut dst, MAX_COPY_BYTES) {
+        drop(dst);
+        let _ = std::fs::remove_file(&staged);
+        return Err(e).context("stage the new binary");
+    }
     dst.sync_all()?;
     drop(dst);
     // Owner-only and executable: the source's loose mode bits (group/world write) are never copied onto the new binary.
@@ -585,14 +604,18 @@ fn download_with_fallback(
     pinned_keys: &[&str],
     revoked_ids: &[&str],
 ) -> Result<Value> {
-    match download_attempt(state, primary_url, current, pinned_keys, revoked_ids) {
+    // The newest signature timestamp verified so far: a mirror may not offer less than the primary already proved exists.
+    let mut floor = 0;
+    let mut attempt =
+        |url: &str| download_attempt(state, url, current, pinned_keys, revoked_ids, &mut floor);
+    match attempt(primary_url) {
         Ok(out) => Ok(out),
         Err(AttemptError::Fatal(err)) => Err(err),
         Err(AttemptError::Transport(primary_err)) => {
             let Some(fb) = fallback_url else {
                 return Err(primary_err);
             };
-            match download_attempt(state, fb, current, pinned_keys, revoked_ids) {
+            match attempt(fb) {
                 Ok(out) => Ok(out),
                 Err(AttemptError::Fatal(err)) => Err(err),
                 Err(AttemptError::Transport(fb_err)) => bail!(
@@ -603,16 +626,29 @@ fn download_with_fallback(
     }
 }
 
+/// A timestamp is at most 20 digits; anything longer than this is not a floor file.
+const MAX_FLOOR_BYTES: u64 = 64;
+
 fn read_signature_floor(floor_file: &Path) -> Result<u64> {
+    use std::io::Read as _;
     footnote_core::no_links(floor_file)
         .context("the update signature floor file path is unsafe; refusing update")?;
-    let raw = match std::fs::read_to_string(floor_file) {
-        Ok(s) => s,
+    const UNREADABLE: &str = "cannot read the update signature floor file; refusing update";
+    match std::fs::symlink_metadata(floor_file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => {
-            return Err(e).context("cannot read the update signature floor file; refusing update");
-        }
-    };
+        Err(e) => return Err(e).context(UNREADABLE),
+        Ok(_) => {}
+    }
+    let mut raw = String::new();
+    footnote_core::state::open_regular_read(floor_file)
+        .context(UNREADABLE)?
+        .take(MAX_FLOOR_BYTES + 1)
+        .read_to_string(&mut raw)
+        .context(UNREADABLE)?;
+    ensure!(
+        raw.len() as u64 <= MAX_FLOOR_BYTES,
+        "the update signature floor file is corrupt; refusing update"
+    );
     let trimmed = raw.trim();
     ensure!(
         !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()),
@@ -629,6 +665,7 @@ fn download_attempt(
     current: &str,
     pinned_keys: &[&str],
     revoked_ids: &[&str],
+    seen_floor: &mut u64,
 ) -> std::result::Result<Value, AttemptError> {
     use crate::signing::{fetch_small_text, valid_download_url, verify_detached};
     let (version, release, asset) = latest_from(release_api_url).map_err(|e| {
@@ -690,7 +727,9 @@ fn download_attempt(
     .context("the installer's signature is not valid; nothing was downloaded")
     .map_err(AttemptError::Fatal)?;
     let floor_file = state.join("update-signature-floor");
-    let floor = read_signature_floor(&floor_file).map_err(AttemptError::Fatal)?;
+    let floor = read_signature_floor(&floor_file)
+        .map_err(AttemptError::Fatal)?
+        .max(*seen_floor);
     match early.timestamp {
         Some(ts) if ts < floor => {
             return Err(AttemptError::Fatal(anyhow::anyhow!(
@@ -704,6 +743,7 @@ fn download_attempt(
         }
         _ => {}
     }
+    *seen_floor = early.timestamp.unwrap_or(0).max(floor);
     let dir = state.join("updates");
     crate::state::ensure_private_dir(&dir).map_err(AttemptError::Fatal)?;
     footnote_core::no_links(&dir).map_err(AttemptError::Fatal)?;
@@ -1414,6 +1454,52 @@ mod tests {
             std::fs::read_to_string(&floor_file).unwrap(),
             ts_newer.to_string()
         );
+    }
+
+    #[test]
+    fn floor_from_a_failed_primary_binds_the_mirror_attempt() {
+        let (pkcs8, public) = keypair();
+        let ts = now_secs() - 60;
+        // The primary's v2 signature verifies, then its installer download fails in transport (404).
+        let sum = format!("{}  {NAME}\n", footnote_core::hash(GENUINE));
+        let sig = signed_v2(&pkcs8, GENUINE, NAME, "9.9.9", ts);
+        let primary = Server::start(move |base| {
+            let rel = serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": {"links": [
+                    {"name": NAME, "direct_asset_url": format!("{base}/missing")},
+                    {"name": format!("{NAME}.sha256"), "direct_asset_url": format!("{base}/sha")},
+                    {"name": format!("{NAME}.sig"), "direct_asset_url": format!("{base}/sig")},
+                ]}
+            });
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/sha".to_string(), sum.into_bytes()),
+                ("/sig".to_string(), sig.into_bytes()),
+            ]
+        });
+        for (mirror_sig, refusal) in [
+            (
+                signed_v2(&pkcs8, GENUINE, NAME, "9.9.9", ts - 10),
+                "older than",
+            ),
+            (signed(&pkcs8, GENUINE, NAME, "9.9.9"), "lacks a timestamp"),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let mirror = release(GENUINE, Some(mirror_sig), None);
+            let err = super::download_with_fallback(
+                t.path(),
+                &format!("{}/release", primary.base),
+                Some(&format!("{}/release", mirror.base)),
+                "0.1.0",
+                &[public.as_str()],
+                &[],
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(refusal), "{err:#}");
+            assert!(!mirror.hits().contains(&"/exe".to_string()));
+            assert!(updates_is_clean(t.path()));
+        }
     }
 
     #[test]

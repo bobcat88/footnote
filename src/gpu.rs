@@ -224,7 +224,7 @@ fn read_bounded(path: &Path) -> Option<Vec<u8>> {
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
+    let file = footnote_core::state::open_regular_read(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_IDENTITY_BYTES {
         return None;

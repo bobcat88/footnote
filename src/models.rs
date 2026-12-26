@@ -171,8 +171,18 @@ const RECIPES: &[Recipe] = &[
 const DEFAULT_PAIR: [&str; 2] = ["bekko-a8m", "gte-small"];
 const DEFAULT_PAIR_COS_FLOOR: f64 = 0.65;
 
+/// A model's `manifest.json`: a regular file of at most 1 MiB, never read through a link.
 fn read_manifest(dir: &Path) -> Option<Value> {
-    let raw = fs::read(dir.join("manifest.json")).ok()?;
+    const MAX: u64 = 1024 * 1024;
+    let mut raw = Vec::new();
+    footnote_core::state::open_regular_read(&dir.join("manifest.json"))
+        .ok()?
+        .take(MAX + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX {
+        return None;
+    }
     serde_json::from_slice(&raw).ok()
 }
 
@@ -550,7 +560,9 @@ pub(crate) fn download(
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String> {
-    Ok(footnote_core::hash_reader(fs::File::open(path)?)?)
+    Ok(footnote_core::hash_reader(
+        footnote_core::state::open_regular_read(path)?,
+    )?)
 }
 
 /// The SHA-256 a release's `.sha256` file names: its first token, which must be exactly 64 hex digits (returned lowercase).
@@ -1060,12 +1072,10 @@ fn import_checked(
         file.display()
     );
     footnote_core::no_links(file)?;
-    ensure!(
-        fs::symlink_metadata(file)
-            .with_context(|| format!("cannot read {}", file.display()))?
-            .is_file(),
-        "not a file"
-    );
+    let meta =
+        fs::symlink_metadata(file).with_context(|| format!("cannot read {}", file.display()))?;
+    ensure!(meta.is_file(), "not a file");
+    let size = meta.len();
     let name = import_name(file);
     ensure!(
         valid_name(&name),
@@ -1097,10 +1107,9 @@ fn import_checked(
     }
     let imported = (|| -> Result<_> {
         let partial = dir.join("model.gguf.partial");
-        let mut src =
-            fs::File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
         let mut dst = footnote_core::state::create_private_file_new(&partial)?;
-        let bytes = std::io::copy(&mut src, &mut dst)
+        // Bounded by the size seen above: a file still growing is refused.
+        let bytes = crate::update::copy_regular(file, &mut dst, size)
             .with_context(|| format!("copy {} into the models folder", file.display()))?;
         dst.sync_all()?;
         drop(dst);
@@ -1156,10 +1165,7 @@ fn import_checked(
 
 /// What an imported model's manifest says about it, for `models list`.
 fn imported_facts(dir: &Path) -> Value {
-    let m: Value = fs::read_to_string(dir.join("manifest.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let m = read_manifest(dir).unwrap_or_default();
     let text = |k: &str| m[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     json!({"license": text("license"), "family": text("family"), "dimension": m["dimension"],
         "prefixes": text("query_prefix").is_some() || text("passage_prefix").is_some()})
@@ -1374,6 +1380,26 @@ pub fn recommend(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn links_are_not_hashed_and_an_oversized_manifest_is_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        std::fs::write(&real, b"x").unwrap();
+        let link = t.path().join("link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&real, &link);
+        // Windows without Developer Mode cannot create a file link; the size check below still runs.
+        if linked.is_ok() {
+            assert!(super::sha256_file(&link).is_err());
+        }
+        let mut manifest = br#"{"license":"mit"}"#.to_vec();
+        manifest.resize(2 * 1024 * 1024, b' ');
+        std::fs::write(t.path().join("manifest.json"), manifest).unwrap();
+        assert!(super::imported_facts(t.path())["license"].is_null());
+    }
 
     #[test]
     fn sha256_file_matches_a_golden_multi_chunk_digest() {
