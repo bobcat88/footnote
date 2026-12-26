@@ -3130,3 +3130,76 @@ fn db_change_counter_reads_regular_file_and_rejects_non_regular_or_link() {
         assert_eq!(db_change_counter(&sym), None);
     }
 }
+
+/// A real `git worktree add` outside the main checkout, like `~/.t3/worktrees/<repo>/<branch>` (#1069).
+#[cfg(feature = "code")]
+fn linked_worktree(t: &Path, relative_paths: bool) -> (PathBuf, PathBuf) {
+    let (main, wt) = (t.join("main"), t.join("worktrees").join("wt"));
+    std::fs::create_dir_all(&main).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "core.hooksPath=none", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&main)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    let relative = format!("worktree.useRelativePaths={relative_paths}");
+    let target = wt.to_string_lossy().into_owned();
+    git(&[
+        "-c", &relative, "worktree", "add", "-q", "-b", "wt", &target,
+    ]);
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    (main, wt)
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn known_project_accepts_git_linked_worktrees_in_every_root_spelling() {
+    for relative_paths in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let (main, wt) = linked_worktree(t.path(), relative_paths);
+        let main_db = app::code_db_in(&state, &main).unwrap();
+        std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
+        std::fs::write(&main_db, b"graph").unwrap();
+
+        let mut roots = vec![wt.clone(), wt.join("src")];
+        #[cfg(windows)]
+        {
+            let plain = wt.to_string_lossy().into_owned();
+            roots.push(PathBuf::from(plain.replace(std::path::MAIN_SEPARATOR, "/")));
+            roots.push(PathBuf::from(plain.to_lowercase()));
+            roots.push(std::fs::canonicalize(&wt).unwrap());
+        }
+        for root in roots {
+            let at = format!("{} (relative gitdir: {relative_paths})", root.display());
+            let root = resolve_mcp_root(&json!({"root": root}), None).unwrap();
+            assert!(known_project(&state, &root), "{at}");
+            assert_eq!(
+                app::resolve_code_db_in(&state, &root).unwrap(),
+                main_db,
+                "{at}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn known_project_refusal_tells_a_missing_folder_from_an_unindexed_one() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let unindexed = t.path().join("unindexed");
+    std::fs::create_dir_all(&unindexed).unwrap();
+    let refusal = |root: &Path| ensure_known_project(&state, root).unwrap_err().to_string();
+    assert!(refusal(&unindexed).contains("is not a project Footnote knows"));
+    let gone = refusal(&t.path().join("pruned-worktree"));
+    assert!(gone.contains("pruned-worktree does not exist"), "{gone}");
+    assert!(!gone.contains("code-index"), "{gone}");
+}

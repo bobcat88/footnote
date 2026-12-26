@@ -10,7 +10,7 @@ use search::code_search;
 use super::args::optional_bool_opt;
 use super::{
     Connection, Context, MAX_FILTER, MAX_RESPONSE, Path, PathBuf, Result, Value, app, bail,
-    block_of, ensure, enum_arg, json, json_len, known_project, optional_text, pop_sized,
+    block_of, ensure, ensure_known_project, enum_arg, json, json_len, optional_text, pop_sized,
     resolve_mcp_root, truncate_chars,
 };
 
@@ -47,12 +47,7 @@ fn read_db_in(state: &Path, root: &Path) -> Option<PathBuf> {
 pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Result<Value> {
     let root = resolve_mcp_root(args, session_meta.root.as_deref())?;
     // Only projects Footnote knows (hook-recorded or code-indexed), never any folder on the machine (#211, #345).
-    if !known_project(&crate::state::state_dir()?, &root) {
-        bail!(
-            "{} is not a project Footnote knows: run `footnote code-index` or start an agent session there and try again",
-            root.display()
-        );
-    }
+    ensure_known_project(&crate::state::state_dir()?, &root)?;
     let op = enum_arg(
         args,
         "op",
