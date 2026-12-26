@@ -3532,6 +3532,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Seen {
         Open(u32),
+        SlowStarted(u32),
         Closed(u32),
     }
 
@@ -3582,6 +3583,7 @@ mod tests {
                         line.clear();
                         // Slower than the proxy's binary check: a swap must wait for this reply.
                         if request["method"] == "slow" {
+                            seen.send(Seen::SlowStarted(n)).unwrap();
                             std::thread::sleep(BINARY_CHECK * 2);
                         }
                         let reply = serde_json::json!(
@@ -3709,6 +3711,7 @@ mod tests {
         let session = Session::start("busy", false);
         session.saw(&Seen::Open(0));
         session.ask(1, "slow");
+        session.saw(&Seen::SlowStarted(0));
         session.swap(1);
         assert_eq!(session.answer(1), 0);
         session.saw(&Seen::Closed(0));
