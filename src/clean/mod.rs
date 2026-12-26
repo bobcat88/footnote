@@ -61,6 +61,7 @@ struct Memory {
 mod agent;
 mod anchors;
 mod db;
+pub(crate) mod gc;
 mod merge;
 mod retire;
 mod schedule;

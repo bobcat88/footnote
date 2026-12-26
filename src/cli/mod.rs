@@ -7,10 +7,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose, prose-lint\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, gc, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose, prose-lint\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose, prose-lint\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, gc\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose, prose-lint\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -577,6 +577,20 @@ pub(crate) enum Action {
         /// Return only the `products.memory` block (fast path for the Mini window).
         #[arg(long)]
         memory: bool,
+    },
+    /// Reclaim disk space in Footnote's state folder (dry run unless `--apply`).
+    ///
+    /// Removes old hook session files and code graphs whose project folder is gone, and vacuums Footnote's caches. Models,
+    /// logs, keys and memory databases are never touched.
+    #[cfg(feature = "memory")]
+    #[command(display_order = 21)]
+    Gc {
+        /// Delete and vacuum. Without it, only report what would be reclaimed.
+        #[arg(long)]
+        apply: bool,
+        /// Emit structured JSON instead of the text report.
+        #[arg(long)]
+        json: bool,
     },
     /// Show or cancel running and recent background jobs (cancel).
     #[command(display_order = 19)]

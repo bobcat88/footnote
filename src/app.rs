@@ -412,6 +412,7 @@ fn classify(command: &Action, has_db: bool) -> Family {
         #[cfg(feature = "memory")]
         Action::MemoryReview { .. }
         | Action::MemoryClean { .. }
+        | Action::Gc { .. }
         | Action::Projects { .. }
         | Action::AgentAsk { .. }
         | Action::AgentCommit { .. }
@@ -923,6 +924,7 @@ fn run_memory(cli: &Cli) -> Result<Value> {
             crate::projects::ask(&crate::state::state_dir()?, project, *cancel)
         }
         Action::Activity { days } => crate::activity::activity(*days),
+        Action::Gc { apply, json } => crate::clean::gc::run(*apply, *json),
         Action::MemoryReview { limit } => crate::review::review(usize::from(*limit)),
         Action::Memory {
             action:
@@ -2688,6 +2690,8 @@ fn action_name(a: &Action) -> &'static str {
         #[cfg(feature = "memory")]
         Action::MemoryClean { .. } => "memory-clean",
         #[cfg(feature = "memory")]
+        Action::Gc { .. } => "gc",
+        #[cfg(feature = "memory")]
         Action::Memory { .. } => "memory",
         #[cfg(feature = "memory")]
         Action::MemoryTag { .. } => "memory-tag",
@@ -3193,7 +3197,12 @@ fn run_cli(cli: Cli) {
     // In MCP mode stdout belongs to the JSON-RPC transport: a serve-level
     // failure is reported on stderr instead of the CLI's JSON envelope.
     let serving = matches!(cli.command, Action::Serve { .. } | Action::Mcp);
+    #[cfg(feature = "memory")]
+    let gc_text = matches!(cli.command, Action::Gc { json: false, .. });
+    #[cfg(not(feature = "memory"))]
+    let gc_text = false;
     let raw_stdout = serving
+        || gc_text
         || matches!(cli.command, Action::Grep { json: false, .. })
         || matches!(cli.command, Action::Readiness { json: false, .. })
         || matches!(&cli.command, Action::Pack { format, .. } if format == "markdown");

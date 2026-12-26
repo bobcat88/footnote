@@ -279,6 +279,66 @@ impl GlobalCache {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Reclaiming a store no build reads any more (`footnote gc`).
+
+/// On `Freshness` only because it is a public type of `sync`: `Store` itself is private to this crate.
+impl super::Freshness {
+    /// Bytes the facts store at `facts` gives back when another release wrote its parser facts: its `facts` and `macros`
+    /// tables, which the next open would drop anyway. `compiler` documents have their own version and stay. With `apply`,
+    /// drop and vacuum, and report the bytes the file lost. `None` when there is nothing to reclaim. The caller holds the
+    /// graph's lock when `apply` is set.
+    pub fn compact_stale_facts(facts: &Path, apply: bool) -> Result<Option<u64>> {
+        footnote_core::no_links(facts)?;
+        let size = || {
+            let mut wal = facts.as_os_str().to_os_string();
+            wal.push("-wal");
+            [facts.to_path_buf(), PathBuf::from(wal)]
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum::<u64>()
+        };
+        let before = size();
+        let flags = if apply {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let c = Connection::open_with_flags(facts, flags)?;
+        c.busy_timeout(INLINE_BUSY)?;
+        let version: Option<String> = c
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if version.is_none_or(|v| v == FACTS_VERSION) {
+            return Ok(None);
+        }
+        let number = |sql: &str| -> rusqlite::Result<i64> { c.query_row(sql, [], |r| r.get(0)) };
+        let mut reclaimable = number("PRAGMA freelist_count")? * number("PRAGMA page_size")?;
+        for table in ["facts", "macros"] {
+            if c.table_exists(None, table)? {
+                reclaimable += number(&format!(
+                    "SELECT COALESCE(SUM(length(body)), 0) FROM {table}"
+                ))?;
+            }
+        }
+        let reclaimable = u64::try_from(reclaimable).unwrap_or(0);
+        if reclaimable == 0 {
+            return Ok(None);
+        }
+        if !apply {
+            return Ok(Some(reclaimable));
+        }
+        c.execute_batch(
+            "DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        drop(c);
+        Ok(Some(before.saturating_sub(size())))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +415,38 @@ mod tests {
             .query_row("SELECT body FROM facts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(old_body, [1]);
+    }
+
+    #[test]
+    fn compacting_a_stale_store_keeps_compiler_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        let facts = facts_path(&db);
+        drop(Store::open(&db, false).unwrap());
+        let c = Connection::open(&facts).unwrap();
+        c.execute_batch(
+            "INSERT INTO facts VALUES('a', 's', 'f', zeroblob(100000));
+             INSERT INTO compiler VALUES('a', 's', X'01');",
+        )
+        .unwrap();
+        let compact = |apply| super::super::Freshness::compact_stale_facts(&facts, apply).unwrap();
+        assert_eq!(compact(true), None, "a current store is left alone");
+        c.execute_batch("UPDATE meta SET value = 'old' WHERE key = 'version'")
+            .unwrap();
+        assert!(compact(false).unwrap() >= 100_000);
+        assert!(
+            c.table_exists(None, "facts").unwrap(),
+            "dry run changes nothing"
+        );
+        drop(c);
+        assert!(compact(true).unwrap() > 0);
+        let c = Connection::open(&facts).unwrap();
+        assert!(!c.table_exists(None, "facts").unwrap());
+        assert!(!c.table_exists(None, "macros").unwrap());
+        let kept: i64 = c
+            .query_row("SELECT count(*) FROM compiler", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
     }
 
     #[test]
