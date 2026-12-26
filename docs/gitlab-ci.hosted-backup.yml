@@ -800,6 +800,15 @@ publish:
       python3 scripts/format_release_notes.py --notes-file notes.md --tag "$CI_COMMIT_TAG" --project "$CI_PROJECT_PATH" \
         --setup-name "$SETUP" --setup-bytes "$(stat -c %s "release/$SETUP")"
 
+      # One publisher per tag: scripts/release_local.py writes "local" here, and then CI must not publish over it.
+      marker="$(curl -sS --retry 3 -o publisher.txt -w '%{http_code}' --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "${PKG}/publisher.txt")"
+      case "$marker" in
+        404) echo ci > publisher.txt
+             curl --fail-with-body -sS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file publisher.txt "${PKG}/publisher.txt" > /dev/null ;;
+        200) grep -qx ci publisher.txt || { echo "$CI_COMMIT_TAG is published by scripts/release_local.py; not publishing over it"; exit 1; } ;;
+        *) echo "GET publisher.txt: HTTP $marker"; exit 1 ;;
+      esac
+
       # Upload to the generic package; collect one release link per file.
       : > links.jsonl
       for f in release/*; do
@@ -900,11 +909,13 @@ github:release:
       ID="$(jq -r '.id' existing.json)"
       UPLOAD="$(jq -r '.upload_url' existing.json | sed 's/{.*//')"
       for name in "$SETUP" "$SETUP.sha256" "$SETUP.sig"; do
-        if jq -e --arg n "$name" '.assets | any(.name == $n and .state == "uploaded")' existing.json > /dev/null; then echo "has $name"; continue; fi
-        # An asset left half-uploaded by an interrupted run blocks the same name: remove it first.
+        # Skipped only when GitHub's own digest (when it reports one) is this file's.
+        digest="sha256:$(sha256sum "release/$name" | cut -d' ' -f1)"
+        if jq -e --arg n "$name" --arg d "$digest" '.assets | any(.name == $n and .state == "uploaded" and ((.digest // $d) == $d))' existing.json > /dev/null; then echo "has $name"; continue; fi
+        # An asset left half-uploaded or different blocks the same name: remove it first.
         jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' existing.json | while read -r stale; do
           gh -X DELETE "${API}/releases/assets/${stale}" > /dev/null
-          echo "removed the incomplete $name"
+          echo "removed the stale $name"
         done
         gh -X POST -H 'Content-Type: application/octet-stream' --data-binary "@release/$name" "${UPLOAD}?name=${name}" > /dev/null
         echo "uploaded $name"
@@ -912,7 +923,8 @@ github:release:
       # Read the release back by id and publish it only when all three files are listed.
       gh "${API}/releases/${ID}" > release.json
       for name in "$SETUP" "$SETUP.sha256" "$SETUP.sig"; do
-        jq -e --arg n "$name" '.assets | any(.name == $n and .state == "uploaded")' release.json > /dev/null \
+        digest="sha256:$(sha256sum "release/$name" | cut -d' ' -f1)"
+        jq -e --arg n "$name" --arg d "$digest" '.assets | any(.name == $n and .state == "uploaded" and ((.digest // $d) == $d))' release.json > /dev/null \
           || { echo "the GitHub release $CI_COMMIT_TAG lacks $name; left as a draft"; exit 1; }
       done
       # Not a pre-release, and marked latest: releases/latest is what installs up to v0.14.0 read.

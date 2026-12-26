@@ -439,6 +439,17 @@ def cmd_release(
     def do_preflight() -> None:
         release_local.validate_preconditions(root, args.key_file, dry_run=False, runner=runner)
         _run([sys.executable, str(root / "scripts" / "third_party.py"), "--check"], cwd=root, runner=runner)
+        # Before the tag exists: a missing tool or unpinned DLL found later would leave a tag without a release.
+        tools = [sys.executable, str(root / "scripts" / "release_local.py"), "--check-tools", *release_flags()]
+        _run(tools, cwd=root, runner=runner)
+
+    def release_flags() -> list[str]:
+        flags = []
+        if args.allow_missing_plugins:
+            flags.append("--allow-missing-plugins")
+        if args.no_linux:
+            flags.append("--no-linux")
+        return flags
 
     def do_bump() -> None:
         _run(["git", "fetch", "origin", "main"], cwd=root, runner=runner)
@@ -527,8 +538,9 @@ def cmd_release(
         ]
         if args.with_smoke_test:
             cmd.append("--smoke-test")
-        if args.allow_missing_plugins:
-            cmd.append("--allow-missing-plugins")
+        cmd.extend(release_flags())
+        if args.resume:
+            cmd.append("--resume")
         _run(cmd, cwd=root, runner=runner)
 
     def do_verify_live() -> None:
@@ -586,6 +598,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--dry-run", action="store_true")
     p_rel.add_argument("--with-smoke-test", action="store_true")
     p_rel.add_argument("--allow-missing-plugins", action="store_true")
+    p_rel.add_argument("--no-linux", action="store_true", help="Release without Linux artifacts and dist installers")
     return ap
 
 

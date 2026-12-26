@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import glob
 import json
 import os
 import re
@@ -30,6 +31,8 @@ RUNTIME_MANIFEST = Path("crates") / "gguf-runtime" / "Cargo.toml"
 LAUNCHER_DIR = Path("apps") / "launcher"
 # Same pattern as cargo_retry in scripts/check.sh: the failures that are sccache's, not the code's.
 SCCACHE_FAILURE = re.compile(r"os error 206|sccache: error:")
+# Read at build time by src/plugins/spec.rs: the engine then accepts only a GPU module with this SHA-256.
+GPU_PIN_ENV = "FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN"
 
 
 def launcher_exe_name(platform: str = sys.platform) -> str:
@@ -244,16 +247,40 @@ def stale_llama_dlls(install_dir: Path) -> list[Path]:
     return found
 
 
+def backup_stamp(now: dt.datetime | None = None) -> str:
+    """UTC YYYYMMDDHHMMSS, as src/update.rs names replaced binaries, so both sort together. A naive `now` is already UTC."""
+    moment = now or dt.datetime.now(dt.timezone.utc)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(dt.timezone.utc)
+    return moment.strftime("%Y%m%d%H%M%S")
+
+
+def next_replaced_path(path: Path, stamp: str) -> Path:
+    """A free `<name>.replaced-<stamp>` beside `path`; the `-001` suffix sorts after the bare name, as in src/update.rs."""
+    dest = path.with_name(f"{path.name}.replaced-{stamp}")
+    counter = 1
+    while dest.exists() or dest.is_symlink():
+        dest = path.with_name(f"{path.name}.replaced-{stamp}-{counter:03}")
+        counter += 1
+    return dest
+
+
+def prune_replaced(exe: Path) -> None:
+    """Keep the newest `<exe>.replaced-*` copy (the one `footnote rollback` uses); one still in use stays for later."""
+    copies = sorted(exe.parent.glob(f"{glob.escape(exe.name)}.replaced-*"), key=lambda p: p.name, reverse=True)
+    for old in copies[1:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
 def set_aside(paths: Sequence[Path], now: dt.datetime | None = None) -> list[Path]:
     """Rename each file to <name>.replaced-<timestamp> (a running engine may still hold it); return the new paths."""
-    stamp = (now or dt.datetime.now()).strftime("%Y%m%d-%H%M%S")
+    stamp = backup_stamp(now)
     moved = []
     for p in paths:
-        dest = p.with_name(f"{p.name}.replaced-{stamp}")
-        counter = 1
-        while dest.exists() or dest.is_symlink():
-            dest = p.with_name(f"{p.name}.replaced-{stamp}-{counter}")
-            counter += 1
+        dest = next_replaced_path(p, stamp)
         p.rename(dest)
         moved.append(dest)
     return moved
@@ -514,7 +541,7 @@ def install_binary(
     install_dir.mkdir(parents=True, exist_ok=True)
     dest = install_dir / built_exe.name
     _reject_symlink(dest)
-    moment = now or dt.datetime.now()
+    moment = now or dt.datetime.now(dt.timezone.utc)
     fd, tmp_name = tempfile.mkstemp(dir=install_dir, prefix=f".{built_exe.name}.", suffix=".tmp")
     os.close(fd)
     tmp = Path(tmp_name)
@@ -522,12 +549,7 @@ def install_binary(
     try:
         shutil.copy2(built_exe, tmp)
         if dest.exists():
-            stamp = moment.strftime("%Y%m%d-%H%M%S")
-            backup = install_dir / f"{built_exe.name}.replaced-{stamp}"
-            counter = 1
-            while backup.exists():
-                backup = install_dir / f"{built_exe.name}.replaced-{stamp}-{counter}"
-                counter += 1
+            backup = next_replaced_path(dest, backup_stamp(moment))
             dest.rename(backup)
         _replace_file_resilient(tmp, dest, now=int(moment.timestamp()))
     except BaseException:
@@ -535,7 +557,61 @@ def install_binary(
         if backup is not None and backup.exists() and not dest.exists():
             backup.rename(dest)
         raise
+    prune_replaced(dest)
     return dest
+
+
+# Matches the running tray by its full image path only, so a launcher started from another folder is left alone.
+_STOP_LAUNCHER_PS = (
+    "$p = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:FOOTNOTE_LAUNCHER_PATH }); "
+    "if ($p) { $p | Stop-Process -Force; $p | Wait-Process -Timeout 10; 'stopped' }"
+)
+
+
+def install_launcher(
+    built_exe: Path,
+    install_dir: Path,
+    *,
+    platform: str = sys.platform,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    spawn: Callable[..., Any] = subprocess.Popen,
+) -> Path:
+    """Install the Launcher, restarting the tray that runs from exactly that path. It is stopped first: a second instance
+    hands over to the running one and exits (tauri-plugin-single-instance), so starting alone would keep the old binary."""
+    dest = install_dir / built_exe.name
+    stopped = False
+    if platform == "win32":
+        shell = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+        res = runner(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", _STOP_LAUNCHER_PS],
+            env={**os.environ, "FOOTNOTE_LAUNCHER_PATH": str(dest)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        stopped = "stopped" in (res.stdout or "")
+    try:
+        return install_binary(built_exe, install_dir)
+    finally:
+        # Also after a failed install: the old binary is back in place and the tray must not stay closed.
+        if stopped and dest.exists():
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            spawn([str(dest), "--tray"], creationflags=flags, close_fds=True)
+            print(f"Restarted {dest} --tray")
+
+
+def verified_gpu_pin(state_dir: Path) -> str | None:
+    """SHA-256 of the installed Vulkan module, when its receipt records a release signature and the DLL still matches it."""
+    receipt = state_dir / "plugins" / "gpu-vulkan" / "installed.json"
+    module = state_dir / "gpu" / "ggml-vulkan.dll"
+    try:
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        if not (data.get("id") == "gpu-vulkan" and data.get("signature_key_id")):
+            return None
+        digest = file_sha256(module)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return digest if digest == data.get("sha256") else None
 
 
 def verify_installed(
@@ -639,6 +715,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     use_gpu_module = features_include_gpu_module(features)
     build_gguf = should_install_gguf_runtime(args.gguf_runtime, args.no_gguf_runtime)
     env = build_env(os.environ, builds_llama=build_gguf)
+    if use_gpu_module and not env.get(GPU_PIN_ENV):
+        pin = verified_gpu_pin(default_state_dir())
+        if pin:
+            env[GPU_PIN_ENV] = pin
     cargo_cmd = build_cargo_cmd(features)
     exe_name = exe_name_for_platform()
     target_dir = Path(env.get("CARGO_TARGET_DIR") or "target")
@@ -654,6 +734,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "CMAKE_BUILD_PARALLEL_LEVEL",
                     "MSBUILDDISABLENODEREUSE",
                     "LIBCLANG_PATH",
+                    GPU_PIN_ENV,
                 )
                 if k in env
             },
@@ -698,11 +779,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         built_launcher = launcher_built_exe(env)
         if not built_launcher.is_file():
             raise RuntimeError(f"missing built launcher binary: {built_launcher}")
-        had_existing_launcher = (install_dir / LAUNCHER_EXE).exists()
-        installed_launcher = install_binary(built_launcher, install_dir)
+        installed_launcher = install_launcher(built_launcher, install_dir)
         print(f"Installed {installed_launcher}")
-        if had_existing_launcher:
-            print(f"Note: if {LAUNCHER_EXE} is currently running in the tray, restart it to use the updated binary.")
     return 0
 
 
