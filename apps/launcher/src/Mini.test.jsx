@@ -196,3 +196,38 @@ describe("Mini window", () => {
     expect(footnoteMock).not.toHaveBeenCalledWith("options");
   });
 });
+
+describe("Mini unknown and failed reads (#1085)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    Element.prototype.scrollTo = vi.fn();
+  });
+  afterEach(() => cleanup());
+
+  it("shows no healthy claim when status and projects fail", async () => {
+    localStorage.setItem("footnote.mini.slide", "2");
+    render(<Mini run={() => Promise.reject("boom")} poll={immediatePoll} />);
+    expect(await screen.findByText("Projects could not be read")).toBeTruthy();
+    expect(screen.queryByText("Every project is committed")).toBeNull();
+    expect(screen.queryByText("Hooks and MCP connected")).toBeNull();
+    expect(screen.queryByText(/0 code graphs/)).toBeNull();
+  });
+
+  it("shows no code graph count while projects are still loading", async () => {
+    localStorage.setItem("footnote.mini.slide", "4");
+    const run = (...args) => {
+      if (args[0] === "projects") return new Promise(() => {});
+      if (args[0] === "options") return Promise.resolve({ options: [{ key: "library.enabled", value: true }] });
+      return Promise.resolve({ products: {} });
+    };
+    render(<Mini run={run} poll={immediatePoll} />);
+    expect(await screen.findByText("Docs search on · reading code graphs…")).toBeTruthy();
+    expect(screen.queryByText(/0 code graphs/)).toBeNull();
+  });
+
+  it("bounds the status poll's cache age", () => {
+    const recent = vi.fn(() => Promise.resolve({ products: {} }));
+    render(<Mini run={() => Promise.resolve({})} recent={recent} poll={immediatePoll} />);
+    expect(recent).toHaveBeenCalledWith(10_000, "status", "--memory");
+  });
+});

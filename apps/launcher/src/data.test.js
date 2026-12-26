@@ -7,6 +7,7 @@ import {
   pollVisible,
   readDeadCode,
   readDiffImpact,
+  restartApp,
 } from "./data.js";
 
 function deferred() {
@@ -579,4 +580,31 @@ it("does not run native-window polls while the window is hidden or after cleanup
   const stoppedCalls = calls;
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(calls, stoppedCalls);
+});
+
+it("restartApp asks before it cancels a running download, and only then confirms (#1085)", async () => {
+  const sent = [];
+  const invoke = async (command, args) => {
+    sent.push([command, args]);
+    return args?.confirmed ? { live_worker_blocks_restart: false } : { download_active: true };
+  };
+  await assert.rejects(restartApp({ invoke, ask: () => false }), /download is still running/);
+  assert.equal(sent.length, 1, "declined: nothing more is sent");
+  await restartApp({ invoke, ask: () => true });
+  assert.deepEqual(sent.at(-1), ["restart_app", { confirmed: true }]);
+});
+
+it("restartApp reports a restart a live worker blocked, never success (#1085)", async () => {
+  const invoke = async () => ({ live_worker_blocks_restart: true });
+  await assert.rejects(restartApp({ invoke }), /did not restart/);
+});
+
+it("maxStaleMs makes a poll wait for a new answer instead of the last period's (#1085)", async () => {
+  let at = 0;
+  let n = 0;
+  const client = createFootnoteClient({ exec: async () => ++n, now: () => at, freshMs: 1_500, staleMs: 30_000 });
+  const read = () => client.run(["status", "--memory"], { maxAgeMs: 10_000, maxStaleMs: 10_000 });
+  assert.equal(await read(), 1);
+  at = 29_999;
+  assert.equal(await read(), 2);
 });

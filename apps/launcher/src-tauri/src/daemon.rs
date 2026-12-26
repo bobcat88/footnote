@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// The reads the engine's daemon answers (`WINDOW_READS` in `src/app.rs`); an exact list, never a pattern.
@@ -116,7 +116,7 @@ struct PipeCancel {
     #[cfg(windows)]
     handles: std::sync::Mutex<Option<(isize, isize)>>,
     #[cfg(windows)]
-    cleared: std::sync::Condvar,
+    cleared: Condvar,
 }
 
 impl PipeCancel {
@@ -186,6 +186,7 @@ impl Drop for PipeCancelGuard<'_> {
 fn skip_slot(args: &[String]) -> &'static AtomicU64 {
     match args {
         [one] if one == "projects" => &PROJECTS_SKIP_UNTIL_MS,
+        [one, quick] if one == "projects" && quick == "--quick" => &PROJECTS_SKIP_UNTIL_MS,
         [one] if one == "memory-review" => &REVIEW_SKIP_UNTIL_MS,
         _ => &SKIP_UNTIL_MS,
     }
@@ -197,15 +198,19 @@ fn now_ms() -> u64 {
 
 /// The engine's state folder (`footnote_core::state::state_dir`), which holds the endpoint name and the token.
 pub(super) fn state_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("FOOTNOTE_STATE_DIR").filter(|v| !v.is_empty()) {
-        return Some(dir.into());
+    state_dir_from(|k| std::env::var_os(k))
+}
+
+/// As the engine, an empty variable counts as unset.
+fn state_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let get = |k: &str| get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = get("FOOTNOTE_STATE_DIR") {
+        return Some(dir);
     }
     let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        get("LOCALAPPDATA")
     } else {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        get("XDG_STATE_HOME").or_else(|| get("HOME").map(|h| h.join(".local/state")))
     };
     Some(base?.join("footnote"))
 }
@@ -231,7 +236,7 @@ fn read_in(state: &Path, args: &[String]) -> Option<Reply> {
 fn read_in_with_pool(
     state: &Path,
     args: &[String],
-    pool: &'static Mutex<Option<PooledPipe>>,
+    pool: &'static PipePool,
     skip_until: &AtomicU64,
     in_flight: &'static AtomicUsize,
 ) -> Option<Reply> {
@@ -245,9 +250,7 @@ fn read_in_with_pool(
         return None;
     }
     let Some(stamp) = DiscoveryStamp::read(state) else {
-        if let Ok(mut slot) = pool.try_lock() {
-            slot.take();
-        }
+        pool.clear();
         return None;
     };
     if std::ptr::eq(pool, &WINDOW_PIPE) && !start_pipe_reaper() {
@@ -358,38 +361,139 @@ struct PooledPipe {
     last_used: Instant,
 }
 
-static WINDOW_PIPE: Mutex<Option<PooledPipe>> = Mutex::new(None);
+/// How many authenticated pipes are kept: the window reads up to three at once (`MAX_CONCURRENT_READS` in `data.js`).
+const POOL_SLOTS: usize = 3;
+
+/// The warm pipes. One lock each, so a slow read holds only its own.
+struct PipePool {
+    slots: [Mutex<Option<PooledPipe>>; POOL_SLOTS],
+    /// Held by the reaper from its sweep to its wait, so a pipe stored in between cannot be missed.
+    gate: Mutex<()>,
+    stored: Condvar,
+}
+
+impl PipePool {
+    const fn new() -> Self {
+        Self {
+            slots: [const { Mutex::new(None) }; POOL_SLOTS],
+            gate: Mutex::new(()),
+            stored: Condvar::new(),
+        }
+    }
+
+    /// A free slot, preferring one that holds a pipe to this daemon. `None`: all are in use.
+    fn free_slot(
+        &self,
+        state: &Path,
+        stamp: &DiscoveryStamp,
+    ) -> Option<MutexGuard<'_, Option<PooledPipe>>> {
+        let mut free = None;
+        for slot in &self.slots {
+            let Ok(guard) = slot.try_lock() else {
+                continue;
+            };
+            if guard
+                .as_ref()
+                .is_some_and(|p| p.state == state && p.stamp == *stamp)
+            {
+                return Some(guard);
+            }
+            free.get_or_insert(guard);
+        }
+        free
+    }
+
+    fn clear(&self) {
+        for slot in &self.slots {
+            if let Ok(mut slot) = slot.try_lock() {
+                slot.take();
+            }
+        }
+    }
+
+    /// Drop the pipes idle at `now`; the time until the next one expires, or `None` when no idle pipe is left.
+    fn sweep(&self, now: Instant) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        for slot in &self.slots {
+            // A busy slot needs no timer: `wake` follows when its pipe is stored again.
+            let Ok(mut slot) = slot.try_lock() else {
+                continue;
+            };
+            let Some(pipe) = slot.as_ref() else {
+                continue;
+            };
+            let left =
+                PIPE_IDLE_TIMEOUT.saturating_sub(now.saturating_duration_since(pipe.last_used));
+            if left.is_zero() {
+                slot.take();
+            } else {
+                next = Some(next.map_or(left, |n| n.min(left)));
+            }
+        }
+        next
+    }
+
+    /// Tell a parked reaper that a slot was filled. Call with no slot held.
+    fn wake(&self) {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.stored.notify_all();
+    }
+
+    /// The reaper's loop: asleep until the next pipe expires, and with no timer at all while there is none.
+    fn reap(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            gate = match self.sweep(Instant::now()) {
+                Some(left) => {
+                    self.stored
+                        .wait_timeout(gate, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.stored.wait(gate).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+}
+
+static WINDOW_PIPE: PipePool = PipePool::new();
 
 fn start_pipe_reaper() -> bool {
     static REAPER: OnceLock<bool> = OnceLock::new();
     *REAPER.get_or_init(|| {
         std::thread::Builder::new()
             .name("daemon-pipe-reaper".into())
-            .spawn(|| {
-                loop {
-                    std::thread::sleep(Duration::from_secs(5));
-                    if let Ok(mut slot) = WINDOW_PIPE.try_lock()
-                        && slot
-                            .as_ref()
-                            .is_some_and(|pipe| pipe.last_used.elapsed() >= PIPE_IDLE_TIMEOUT)
-                    {
-                        slot.take();
-                    }
-                }
-            })
+            .spawn(|| WINDOW_PIPE.reap())
             .is_ok()
     })
 }
 
 fn pooled_exchange(
-    pool: &Mutex<Option<PooledPipe>>,
+    pool: &PipePool,
     state: &Path,
     stamp: DiscoveryStamp,
     args: &[String],
     cancel: &PipeCancel,
 ) -> Result<Option<Reply>, Failure> {
     // A concurrent slow read must not hold fast reads behind it.
-    let mut slot = pool.try_lock().map_err(|_| Failure::Absent)?;
+    let mut slot = pool.free_slot(state, &stamp).ok_or(Failure::Absent)?;
+    let reply = exchange_in(&mut slot, state, stamp, args, cancel);
+    let warm = slot.is_some();
+    drop(slot);
+    if warm {
+        pool.wake();
+    }
+    reply
+}
+
+/// One read over the slot's pipe, connecting anew when it has none for this daemon or the old one hung up.
+fn exchange_in(
+    slot: &mut Option<PooledPipe>,
+    state: &Path,
+    stamp: DiscoveryStamp,
+    args: &[String],
+    cancel: &PipeCancel,
+) -> Result<Option<Reply>, Failure> {
     if let Some(mut cached) = slot.take()
         && cached.state == state
         && cached.stamp == stamp
@@ -733,7 +837,7 @@ mod tests {
             .collect();
         // SAFETY: name is NUL-terminated, and the remaining arguments select a blocking duplex pipe.
         let raw = unsafe {
-            CreateNamedPipeW(name.as_ptr(), 3, 0, 2, 4096, 4096, 0, std::ptr::null_mut())
+            CreateNamedPipeW(name.as_ptr(), 3, 0, 4, 4096, 4096, 0, std::ptr::null_mut())
         };
         assert_ne!(raw as isize, -1);
         // SAFETY: the successful call returned a new handle owned by this test.
@@ -816,7 +920,7 @@ mod tests {
             closed_tx.send(()).unwrap();
             serve_test_reads(accept(), &token, 1);
         });
-        let pool = Mutex::new(None);
+        let pool = PipePool::new();
         let args = ["jobs".to_string()];
         let request = || {
             pooled_exchange(
@@ -835,6 +939,107 @@ mod tests {
         assert_eq!(request(), Some(Reply::Output("0".into())));
         server.join().unwrap();
         drop(pool);
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn empty_state_variables_are_ignored() {
+        let dir = |vars: &[(&str, &str)]| {
+            state_dir_from(|k| {
+                vars.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.into())
+            })
+        };
+        assert_eq!(
+            dir(&[
+                ("FOOTNOTE_STATE_DIR", ""),
+                ("LOCALAPPDATA", ""),
+                ("HOME", "")
+            ]),
+            None
+        );
+        #[cfg(windows)]
+        assert_eq!(dir(&[("LOCALAPPDATA", "")]), None);
+        #[cfg(unix)]
+        assert_eq!(
+            dir(&[("XDG_STATE_HOME", ""), ("HOME", "/h")]),
+            Some("/h/.local/state/footnote".into())
+        );
+    }
+
+    /// Three slots: a slow read in one or two does not send the next one to a spawned process, and the reaper empties all.
+    #[test]
+    fn a_busy_slot_leaves_two_more_and_the_sweep_empties_all_three() {
+        let state = std::env::temp_dir().join(format!("fn-launcher-pool-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let endpoint = format!("footnote-launcher-pool-{}", std::process::id());
+        let token = "b".repeat(64);
+        std::fs::write(state.join("daemon.endpoint"), &endpoint).unwrap();
+        std::fs::write(state.join("daemon.token"), &token).unwrap();
+        #[cfg(windows)]
+        let accept = {
+            use std::os::windows::io::AsRawHandle;
+            unsafe extern "system" {
+                fn ConnectNamedPipe(
+                    pipe: *mut std::ffi::c_void,
+                    overlapped: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+            let mut pipes = (0..3)
+                .map(|_| test_server_pipe(&endpoint))
+                .collect::<Vec<_>>()
+                .into_iter();
+            move || {
+                let pipe = pipes.next().unwrap();
+                // SAFETY: the pipe stays live through the synchronous connect.
+                let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) };
+                if ok == 0 {
+                    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(535));
+                }
+                pipe
+            }
+        };
+        #[cfg(unix)]
+        let accept = {
+            let listener =
+                std::os::unix::net::UnixListener::bind(state.join(format!("{endpoint}.sock")))
+                    .unwrap();
+            move || listener.accept().unwrap().0
+        };
+        let server = std::thread::spawn(move || {
+            let mut accept = accept;
+            for _ in 0..3 {
+                serve_test_reads(accept(), &token, 1);
+            }
+        });
+        let pool = PipePool::new();
+        let args = ["jobs".to_string()];
+        let request = || {
+            pooled_exchange(
+                &pool,
+                &state,
+                DiscoveryStamp::read(&state).unwrap(),
+                &args,
+                &PipeCancel::default(),
+            )
+        };
+        let answered = |r| matches!(r, Ok(Some(Reply::Output(_))));
+        assert_eq!(pool.sweep(Instant::now()), None, "empty: the reaper parks");
+        assert!(answered(request()));
+        {
+            let _first = pool.slots[0].lock().unwrap();
+            assert!(answered(request()));
+            let _second = pool.slots[1].lock().unwrap();
+            assert!(answered(request()));
+            let _third = pool.slots[2].lock().unwrap();
+            assert!(matches!(request(), Err(Failure::Absent)), "all three busy");
+        }
+        server.join().unwrap();
+        let next = pool.sweep(Instant::now()).expect("three pipes are warm");
+        assert!(next <= PIPE_IDLE_TIMEOUT);
+        assert_eq!(pool.sweep(Instant::now() + PIPE_IDLE_TIMEOUT), None);
+        assert!(pool.slots.iter().all(|s| s.lock().unwrap().is_none()));
         std::fs::remove_dir_all(&state).unwrap();
     }
 
@@ -990,7 +1195,7 @@ mod tests {
         std::fs::write(dir.join("daemon.token"), "b".repeat(64)).unwrap();
 
         let args = vec!["jobs".to_string()];
-        static POOL: Mutex<Option<PooledPipe>> = Mutex::new(None);
+        static POOL: PipePool = PipePool::new();
         static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
         let skip = AtomicU64::new(0);
         let before = IN_FLIGHT.load(Ordering::Acquire);
@@ -1157,7 +1362,7 @@ mod tests {
         std::fs::write(dir.join("daemon.token"), &token).unwrap();
 
         let args = vec!["jobs".to_string()];
-        static POOL: Mutex<Option<PooledPipe>> = Mutex::new(None);
+        static POOL: PipePool = PipePool::new();
         let skip = AtomicU64::new(0);
         let start = Instant::now();
         let reply = read_in_with_pool(&dir, &args, &POOL, &skip, &IN_FLIGHT_READS);
@@ -1181,7 +1386,7 @@ mod tests {
 
         let _ = done_tx.send(());
         server.join().unwrap();
-        drop(POOL.lock().unwrap_or_else(|e| e.into_inner()).take());
+        POOL.clear();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1268,6 +1473,44 @@ mod tests {
             "worker blocked in late ReadFile despite cancel retry"
         );
         assert_eq!(slots, 0, "worker leaked its slot after TOCTOU cancel");
+    }
+
+    #[test]
+    fn both_projects_reads_share_the_projects_backoff() {
+        let slot = |a: &[&str]| skip_slot(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert!(std::ptr::eq(slot(&["projects"]), &PROJECTS_SKIP_UNTIL_MS));
+        assert!(std::ptr::eq(
+            slot(&["projects", "--quick"]),
+            &PROJECTS_SKIP_UNTIL_MS
+        ));
+        assert!(std::ptr::eq(slot(&["jobs"]), &SKIP_UNTIL_MS));
+    }
+
+    /// A server that does not hold the token: `authenticate` rejects it and sends nothing after its own proof.
+    #[test]
+    fn a_server_with_a_wrong_proof_is_refused() {
+        let token = "b".repeat(64);
+        let server_nonce = "a".repeat(64);
+        let mut replies = Vec::new();
+        send(
+            &mut replies,
+            &json!({"footnote": {"hello": {"nonce": server_nonce}}}),
+        )
+        .unwrap();
+        send(
+            &mut replies,
+            &json!({"footnote": {"ready": {"proof": proof("another token", "s", &server_nonce, &server_nonce)}}}),
+        )
+        .unwrap();
+        let mut sent = Vec::new();
+        let outcome = authenticate(
+            &mut replies.as_slice(),
+            &mut sent,
+            &token,
+            &PipeCancel::default(),
+        );
+        assert!(matches!(outcome, Err(Failure::Unusable)));
+        assert_eq!(sent.iter().filter(|b| **b == 10).count(), 1);
     }
 
     #[test]

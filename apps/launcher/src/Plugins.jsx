@@ -218,6 +218,9 @@ export default function Plugins({
         if (restartNeeded(r)) {
           setRestart({ id: p.id, name: p.name });
           say(`${p.name} is still in use by a Footnote worker. Restart the workers to finish removing it.`);
+        } else if (r?.removed === false) {
+          setPanel({ id: p.id, type: "error", data: `${p.name} is still on disk. Close anything using it, then try again.` });
+          say(`${p.name} was not removed.`);
         } else {
           say(`${p.name} was removed.`);
         }
@@ -229,11 +232,27 @@ export default function Plugins({
     });
 
   const restartWorkers = () =>
-    run(restart?.id ?? null, "restart", async () => {
+    run(restart.id, "restart", async () => {
+      const { id, name } = restart;
+      const kept = (error) => {
+        say(error);
+        setRestart((r) => r && { ...r, error });
+      };
       try {
-        await exec("gpu", "restart");
-        say(`Workers restarted; ${restart?.name ?? "the plugin"} is removed.`);
-        setRestart(null);
+        const out = await exec("gpu", "restart");
+        if (out?.live_worker_blocks_restart) {
+          kept(`A Footnote worker is still running, so ${name} was not removed. Close the agents using it, then try again.`);
+        } else {
+          // `gpu restart` only finishes the GPU add-on's removal: any other plugin is removed again now.
+          const removed = (id === "gpu-vulkan" && out?.removed_pending_addon === true)
+            || (await exec("plugins", "remove", id))?.removed === true;
+          if (removed) {
+            say(`Workers restarted; ${name} was removed.`);
+            setRestart(null);
+          } else {
+            kept(`Workers restarted, but ${name} is still on disk. Try again.`);
+          }
+        }
       } catch (e) {
         say(`The workers did not restart: ${e}`);
         setRestart((r) => r && { ...r, error: String(e) });

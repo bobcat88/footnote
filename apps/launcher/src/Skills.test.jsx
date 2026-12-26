@@ -111,3 +111,19 @@ describe("Skills screen", () => {
     });
   });
 });
+
+describe("Skills failed theme list (#1085)", () => {
+  afterEach(() => cleanup());
+
+  it("shows the read error, not an empty index with a setup button", async () => {
+    const run = (...args) => {
+      if (args[0] === "options") return Promise.resolve(makeOptions(true));
+      if (args[0] === "memory-review") return Promise.resolve({ skills_pending: [] });
+      return Promise.reject("list exploded");
+    };
+    render(<Skills run={run} runFresh={run} formatNum={fmtNum} />);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/list exploded/);
+    expect(screen.queryByText(/No themes indexed yet/)).toBeNull();
+    expect(screen.queryByText(/Why rewrites haven't fired/)).toBeNull();
+  });
+});

@@ -231,7 +231,8 @@ export function createFootnoteClient({
     return promise;
   };
 
-  const run = (args, { force = false, maxAgeMs = freshMs } = {}) => {
+  // `maxStaleMs` narrows how old an answer may be served while it revalidates: a slow poll passes its `maxAgeMs`.
+  const run = (args, { force = false, maxAgeMs = freshMs, maxStaleMs = staleMs } = {}) => {
     const spec = classifyCommand(args);
     if (shouldBypass(args) || spec.kind === "uncached") {
       return new Promise((resolve) => resolve(exec(args)));
@@ -252,7 +253,7 @@ export function createFootnoteClient({
         cache.set(key, entry);
         return Promise.resolve(entry.value);
       }
-      if (age < staleMs) {
+      if (age < maxStaleMs) {
         stats.swrHits++;
         cache.delete(key);
         cache.set(key, entry);
@@ -471,6 +472,11 @@ export function footnote(...args) {
 /** Like `footnote`, but a cached answer younger than `maxAgeMs` is used without revalidating. */
 export function footnoteRecent(maxAgeMs, ...args) {
   return defaultClient.run(args, { maxAgeMs });
+}
+
+/** Like `footnoteRecent`, but an older answer is never served: the caller waits for the new one. For slow polls. */
+export function footnoteCurrent(maxAgeMs, ...args) {
+  return defaultClient.run(args, { maxAgeMs, maxStaleMs: maxAgeMs });
 }
 
 export function footnoteFresh(...args) {
@@ -762,9 +768,25 @@ export function dismissUpdateError() {
   return inApp ? invokeTauri("dismiss_update_error") : Promise.resolve();
 }
 
-/** Stop any running Footnote daemon/embedding worker and restart the launcher cleanly (#677). */
-export function restartApp() {
-  return inApp ? invokeTauri("restart_app") : Promise.resolve({ restarted: true });
+const mockRestart = async () => ({ stopped: 0, removed_pending_addon: false, resumed_docs: false, live_worker_blocks_restart: false });
+
+/** Stop any running Footnote daemon/embedding worker and restart the launcher cleanly (#677). Asks before a restart
+ * cancels a running download, and rejects when the app did not restart. */
+export async function restartApp({
+  invoke = inApp ? invokeTauri : mockRestart,
+  ask = (message) => globalThis.confirm(message),
+} = {}) {
+  let res = await invoke("restart_app");
+  if (res?.download_active) {
+    if (!(await ask("A download is still running. Restarting Footnote cancels it. Restart anyway?"))) {
+      throw "Footnote did not restart: the download is still running.";
+    }
+    res = await invoke("restart_app", { confirmed: true });
+  }
+  if (res?.live_worker_blocks_restart) {
+    throw "A Footnote worker is still running, so Footnote did not restart. Close the agents using it, then try again.";
+  }
+  return res;
 }
 
 /** Stop the model, GPU add-on or plugin download in progress (the window keeps at most one). */

@@ -1,8 +1,8 @@
 import "./mini.css";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Brain, ChevronLeft, ChevronRight, Coins, GitCommitHorizontal, Library as LibraryIcon, Maximize2, X } from "lucide-react";
-import { AGENTS, footnote, inApp, num, pollVisible, reportReady, switchTo } from "./data.js";
+import { AGENTS, SUMMARY_FRESH_MS, footnote, footnoteCurrent, inApp, num, pollVisible, reportReady, switchTo } from "./data.js";
 import { sumTokens, tokens, usd } from "./format.js";
 
 export { switchTo };
@@ -37,7 +37,11 @@ function useEngine(args, every, run = footnote, poll = pollVisible, enabled = tr
   return v;
 }
 
-export default function Mini({ run = footnote, poll = pollVisible } = {}) {
+export default function Mini({
+  run = footnote,
+  recent = run === footnote ? footnoteCurrent : null,
+  poll = pollVisible,
+} = {}) {
   useEffect(() => {
     if (!inApp) return;
     const id = requestAnimationFrame(() => { reportReady().catch(() => {}); });
@@ -46,7 +50,9 @@ export default function Mini({ run = footnote, poll = pollVisible } = {}) {
   const track = useRef(null);
   const [at, setAt] = useState(readSlide);
   const activeSlide = SLIDE_IDS[((at % SLIDE_IDS.length) + SLIDE_IDS.length) % SLIDE_IDS.length];
-  const status = useEngine(["status", "--memory"], 30_000, run, poll, true);
+  // The status poll is as long as the cache's stale window: bound the age, or each tick shows the one before.
+  const runStatus = useMemo(() => (recent ? (...args) => recent(SUMMARY_FRESH_MS, ...args) : run), [recent, run]);
+  const status = useEngine(["status", "--memory"], 30_000, runStatus, poll, true);
   const p = status.data?.products;
   const statusSettled = Boolean(status.data || status.error);
   const usage = useEngine(["usage", "--days", "1"], 60_000, run, poll, activeSlide === "usage");
@@ -74,22 +80,30 @@ export default function Mini({ run = footnote, poll = pollVisible } = {}) {
   const libEnabled = p?.library ? p.library.enabled !== false : (libOpt ? libOpt.value !== false : null);
   const codeGraphs = p?.code?.graphs ?? (projects.data?.projects ? projects.data.projects.filter((x) => x.code_graph).length : null);
 
+  const statusGap = status.error ? "Status could not be read" : status.data ? "Not reported" : "Reading status…";
+  const graphs = codeGraphs != null ? num(codeGraphs) : "–";
+  const graphsText = codeGraphs != null ? `${graphs} code graphs`
+    : projects.error ? "code graphs unavailable" : "reading code graphs…";
+  const libraryGap = options.error || status.error ? "Library state could not be read" : "Reading Library state…";
+
   const slides = [
     { id: "memory", Icon: Brain, label: "Memory", go: "memory", open: "Memory",
       big: memory ? num(memory.memories) : "–",
-      sub: memory ? `${num(memory.saved_last_7_days)} saved · ${num(memory.recalls_last_7_days)} recalls this week` : "" },
+      sub: memory ? `${num(memory.saved_last_7_days)} saved · ${num(memory.recalls_last_7_days)} recalls this week` : statusGap },
     { id: "usage", Icon: Coins, label: "Today", go: "usage", open: "Usage",
       big: t ? tokens(sumTokens(t)) : "–",
       sub: t ? `${usd.format(t.api_price_usd ?? 0)} at list prices · ${num(t.requests)} requests` : "" },
-    { id: "commit", Icon: GitCommitHorizontal, label: "To commit", go: "projects", open: "Projects", tone: dirty.length ? "bad" : "ok",
+    { id: "commit", Icon: GitCommitHorizontal, label: "To commit", go: "projects", open: "Projects", tone: projects.data ? (dirty.length ? "bad" : "ok") : projects.error ? "warn" : null,
       big: projects.data ? (dirty.length ? num(dirty.length) : "None") : "–",
-      sub: dirty.length ? dirty.slice(0, 3).map((x) => `${x.name} ${x.git.uncommitted}`).join(" · ") : "Every project is committed" },
-    { id: "agents", Icon: Bot, label: "Agents", go: "overview", open: "Overview", tone: broken.length ? "warn" : "ok",
+      sub: !projects.data ? (projects.error ? "Projects could not be read" : "Reading projects…")
+        : dirty.length ? dirty.slice(0, 3).map((x) => `${x.name} ${x.git.uncommitted}`).join(" · ") : "Every project is committed" },
+    { id: "agents", Icon: Bot, label: "Agents", go: "overview", open: "Overview", tone: broken.length || status.error ? "warn" : agents.length ? "ok" : null,
       big: agents.length ? `${agents.length - broken.length}/${agents.length}` : "–",
-      sub: broken.length ? `Needs repair: ${broken.map((a) => AGENTS[a.agent] ?? a.agent).join(", ")}` : "Hooks and MCP connected" },
+      sub: broken.length ? `Needs repair: ${broken.map((a) => AGENTS[a.agent] ?? a.agent).join(", ")}`
+        : agents.length ? "Hooks and MCP connected" : memory ? "No agents found" : statusGap },
     { id: "library", Icon: LibraryIcon, label: "Library · Code", go: "library", open: "Library",
-      big: libOn !== null ? `${libOn ? "On" : "Off"} · ${num(codeGraphs ?? 0)}` : "–",
-      sub: libEnabled !== null ? `Docs search ${libEnabled ? "on" : "off"} · ${num(codeGraphs ?? 0)} code graphs` : "" },
+      big: libOn !== null ? `${libOn ? "On" : "Off"} · ${graphs}` : "–",
+      sub: libEnabled !== null ? `Docs search ${libEnabled ? "on" : "off"} · ${graphsText}` : libraryGap },
   ];
   const n = slides.length;
 
