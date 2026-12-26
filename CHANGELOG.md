@@ -7,6 +7,24 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.42.1 - 2026-12-26
+
+[Visual gains report](docs/releases/v0.42.1.html) (Waves 5–6, MRs !766–!772; 4 issues closed, 2 performance improvements).
+
+### Performance
+
+- **Faster window `docs list` with stamp caching and parallel probing:** `docs list` now keeps a bounded (4,096-entry) cache of per-corpus counts and index state keyed by DB, `-wal`, `.tantivy/`, `footnote.json`, and header stamps while keeping job state and index lock checks live, cutting 400-corpus p50 from 356 ms to 61 ms warm (-82.9%), 1,117 ms to 328 ms at 8 concurrent (-70.6%), and 426 ms to 193 ms on first read (-54.7%) with byte-identical output. Window reads now also record allowlisted `read.<args>` telemetry spans (Refs #1079, !772).
+- **Larger row-check cache for full-library recalls:** Raised `MAX_VERIFIED` from 64 to 1,024 so `footnote_recall(all: true)` stops thrashing across 400+ library corpora, cutting warm 407-corpus p50 from 365 ms to 308 ms (-15.6%) and 8-concurrent p50 from 2,210 ms to 1,654 ms (-25.2%) with flat steady-state memory (Refs #1078, !767).
+
+### Security & Hardening
+
+- **Update rollback floor across mirrors and stage-before-stop plugin refresh:** Propagates a verified primary release signature timestamp to mirror fallbacks, stages and verifies multi-file plugin updates before restarting live workers, re-hashes staged copies under the lock, uses `symlink_metadata` and Windows case-insensitive companion matching, and switches update/plugin/model reads and copies to bounded `open_regular_read` (#1059, !766).
+- **No-follow regular-file opens and atomic private store directories:** Routes lock, log-append, record-append, and personal-store metadata opens through a unified `open_regular` helper (`O_NOFOLLOW | O_NONBLOCK` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows, opened-handle regular-file verification), creates personal-store directories atomically private with `create_private_dir_new`, and removes SQLite `-wal`/`-shm`/`-journal` sidecars in `StagingDir::drop` (#1062, !771).
+
+### Fixed
+
+- **Restored bilingual memory evaluation CLI and recorded lexical ranking study:** Restored `scripts/eval_fr_en_memory.py` against the supported local `memory-recall` CLI (#1080, !769) and recorded the lexical ranking follow-up benchmark data (#1081, !770).
+
 ## 0.42.0 - 2026-12-26
 
 [Visual gains report](docs/releases/v0.42.0.html) (Waves 3–4, MRs !761–!764; 4 issues closed).
