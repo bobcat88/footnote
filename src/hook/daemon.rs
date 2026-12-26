@@ -263,6 +263,37 @@ pub(super) fn probe_daemon_with_backoff<T: Send + 'static>(
     unix_now: u64,
     call: impl FnOnce(&interprocess::local_socket::Stream, Instant) -> Result<T> + Send + 'static,
 ) -> DaemonProbe<T> {
+    let resident_db = db.to_path_buf();
+    probe_streaming(
+        move || crate::daemon::connect(&resident_db).ok(),
+        backoff_file,
+        timeout,
+        skip_until_ms,
+        mono_now_ms,
+        unix_now,
+        move |stream, deadline, _| call(stream, deadline),
+        |_, _| {},
+    )
+}
+
+enum ProbeMessage<T> {
+    Reply(usize, Result<Value>),
+    Done(Option<Result<T>>),
+}
+
+/// [`probe_daemon_with_backoff`] for an exchange with several replies: each one `call` emits reaches `on_reply`, even
+/// when the probe then ends `Stalled` because a later one never came.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probe_streaming<S, T: Send + 'static>(
+    connect: impl FnOnce() -> Option<S> + Send + 'static,
+    backoff_file: Option<&Path>,
+    timeout: Duration,
+    skip_until_ms: &AtomicU64,
+    mono_now_ms: u64,
+    unix_now: u64,
+    call: impl FnOnce(&S, Instant, &mut crate::daemon::OnReply) -> Result<T> + Send + 'static,
+    mut on_reply: impl FnMut(usize, Result<Value>),
+) -> DaemonProbe<T> {
     if mono_now_ms < skip_until_ms.load(Ordering::Relaxed) {
         return DaemonProbe::Stalled;
     }
@@ -282,24 +313,26 @@ pub(super) fn probe_daemon_with_backoff<T: Send + 'static>(
     };
     let deadline = Instant::now() + timeout;
     let (send, recv) = std::sync::mpsc::channel();
-    let resident_db = db.to_path_buf();
     let worker = std::thread::Builder::new().spawn(move || {
-        let outcome = crate::daemon::connect(&resident_db)
-            .ok()
-            .map(|stream| call(&stream, deadline));
+        let outcome = connect().map(|stream| {
+            call(&stream, deadline, &mut |index, reply| {
+                let _ = send.send(ProbeMessage::Reply(index, reply));
+            })
+        });
         drop(slot);
-        let _ = send.send(outcome);
+        let _ = send.send(ProbeMessage::Done(outcome));
     });
-    record_probe_outcome(
-        match worker {
-            Ok(_) => recv.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-            Err(_) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+    let outcome = match worker {
+        Ok(_) => loop {
+            match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(ProbeMessage::Reply(index, reply)) => on_reply(index, reply),
+                Ok(ProbeMessage::Done(outcome)) => break Ok(outcome),
+                Err(e) => break Err(e),
+            }
         },
-        backoff_file,
-        skip_until_ms,
-        mono_now_ms,
-        unix_now,
-    )
+        Err(_) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+    };
+    record_probe_outcome(outcome, backoff_file, skip_until_ms, mono_now_ms, unix_now)
 }
 
 #[cfg(windows)]
@@ -681,28 +714,6 @@ pub(super) fn decode_pipelined_prompt_replies(
     (recall_val, skills_val)
 }
 
-#[cfg(all(test, feature = "library"))]
-pub(super) fn pipeline_recall_and_skills_rw<R: std::io::BufRead, W: std::io::Write>(
-    reader: &mut R,
-    writer: &mut W,
-    token: &str,
-    nonce: &str,
-    recall_args: &Value,
-    skills_args: &Value,
-) -> Result<(Option<Value>, Option<Vec<Value>>)> {
-    let replies = crate::daemon::call_many_over_rw(
-        reader,
-        writer,
-        token,
-        nonce,
-        &[
-            ("footnote_memory_recall", recall_args),
-            ("footnote_skills_suggest", skills_args),
-        ],
-    )?;
-    Ok(decode_pipelined_prompt_replies(replies))
-}
-
 #[cfg(feature = "library")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recall_and_skills_pipelined(
@@ -761,14 +772,17 @@ pub(super) fn recall_and_skills_pipelined_with(
         seen,
     );
     let bp = backoff_path(state, db);
-    let (daemon_recall, daemon_skills) = match probe_daemon_with_backoff(
-        db,
+    let resident_db = db.to_path_buf();
+    // Filled reply by reply: a stall on the second call keeps the first.
+    let mut replies: [Option<Result<Value>>; 2] = [None, None];
+    let probe = probe_streaming(
+        move || crate::daemon::connect(&resident_db).ok(),
         Some(&bp),
         DAEMON_PROBE_TIMEOUT,
         &DAEMON_SKIP_UNTIL_MS,
         daemon_now_ms(),
         unix_now_ms(),
-        move |stream, deadline| {
+        move |stream, deadline, on_reply| {
             crate::daemon::probe_many(
                 stream,
                 &[
@@ -776,16 +790,24 @@ pub(super) fn recall_and_skills_pipelined_with(
                     ("footnote_skills_suggest", &s_args),
                 ],
                 deadline,
+                on_reply,
             )
         },
-    ) {
-        DaemonProbe::Ok(replies) => decode_pipelined_prompt_replies(replies),
-        DaemonProbe::Absent => {
-            start_daemon();
-            (None, None)
-        }
-        DaemonProbe::Stalled => (None, None),
-    };
+        |index, reply| {
+            if let Some(slot) = replies.get_mut(index) {
+                *slot = Some(reply);
+            }
+        },
+    );
+    if matches!(probe, DaemonProbe::Absent) {
+        start_daemon();
+    }
+    let (daemon_recall, daemon_skills) = decode_pipelined_prompt_replies(
+        replies
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(anyhow::anyhow!("missing daemon reply"))))
+            .collect(),
+    );
     let hits = match daemon_recall {
         Some(v) => v,
         None => recall_local(db, s, project, recall_query, anchors, recall_limit)?,

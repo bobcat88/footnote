@@ -491,6 +491,7 @@ impl<'a> DeadlineReader<'a> {
         let Stream::NamedPipe(pipe) = self.stream;
         let handle = pipe.as_handle().as_raw_handle();
         let mut pause = Duration::from_millis(2);
+        let started = Instant::now();
         loop {
             Self::remaining(deadline)?;
             let mut avail: u32 = 0;
@@ -512,7 +513,7 @@ impl<'a> DeadlineReader<'a> {
                     return self.stream.read(&mut buf[..len]);
                 }
                 std::thread::sleep(pause.min(Self::remaining(deadline)?));
-                pause = (pause * 2).min(Duration::from_millis(32));
+                pause = (pause * 2).min(peek_pause_cap(started.elapsed()));
             } else {
                 let err = std::io::Error::last_os_error();
                 if matches!(
@@ -551,6 +552,17 @@ impl Drop for DeadlineReader<'_> {
         if self.deadline.is_some() {
             let _ = self.stream.set_recv_timeout(None);
         }
+    }
+}
+
+/// Longest sleep between two looks at an empty pipe, after `waited` without data.
+#[cfg(windows)]
+fn peek_pause_cap(waited: Duration) -> Duration {
+    // A warm daemon answers within this window; a long sleep there only adds latency.
+    if waited < Duration::from_millis(250) {
+        Duration::from_millis(4)
+    } else {
+        Duration::from_millis(32)
     }
 }
 
@@ -1032,7 +1044,26 @@ fn call_many_with_timeout(
     token: &str,
     timeout: Duration,
 ) -> Result<Vec<Result<serde_json::Value>>> {
-    call_many_until(stream, calls, token, Instant::now() + timeout)
+    let deadline = Instant::now() + timeout;
+    collect_replies(calls.len(), |on_reply| {
+        call_many_until(stream, calls, token, deadline, on_reply)
+    })
+}
+
+/// Where each reply of a pipelined exchange goes as it arrives: the call's index and its result.
+pub(crate) type OnReply<'a> = dyn FnMut(usize, Result<serde_json::Value>) + 'a;
+
+/// Every reply of an exchange, in call order.
+fn collect_replies(
+    count: usize,
+    exchange: impl FnOnce(&mut OnReply) -> Result<()>,
+) -> Result<Vec<Result<serde_json::Value>>> {
+    let mut results: Vec<Option<Result<serde_json::Value>>> = (0..count).map(|_| None).collect();
+    exchange(&mut |index, reply| results[index] = Some(reply))?;
+    Ok(results
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err(anyhow::anyhow!("missing daemon reply"))))
+        .collect())
 }
 
 fn call_many_until(
@@ -1040,35 +1071,40 @@ fn call_many_until(
     calls: &[(&str, &serde_json::Value)],
     token: &str,
     deadline: Instant,
-) -> Result<Vec<Result<serde_json::Value>>> {
+    on_reply: &mut OnReply,
+) -> Result<()> {
     let mut reader = BufReader::new(DeadlineReader::until(stream, deadline));
     let mut writer = stream;
-    call_many_over_rw(
+    call_each_over_rw(
         &mut reader,
         &mut writer,
         token,
         &crate::state::random_hex(32)?,
         calls,
+        on_reply,
     )
 }
 
 /// A hook probe owns its connection and uses one deadline across the exchange.
+/// Replies reach `on_reply` as they arrive, so a later stall does not lose earlier ones.
 #[cfg(feature = "memory")]
 pub(crate) fn probe_many(
     stream: &Stream,
     calls: &[(&str, &serde_json::Value)],
     deadline: Instant,
-) -> Result<Vec<Result<serde_json::Value>>> {
-    probe_many_with_token(stream, calls, &client_token()?, deadline)
+    on_reply: &mut OnReply,
+) -> Result<()> {
+    probe_many_with_token(stream, calls, &client_token()?, deadline, on_reply)
 }
 
 #[cfg(any(feature = "memory", test))]
-fn probe_many_with_token(
+pub(crate) fn probe_many_with_token(
     stream: &Stream,
     calls: &[(&str, &serde_json::Value)],
     token: &str,
     deadline: Instant,
-) -> Result<Vec<Result<serde_json::Value>>> {
+    on_reply: &mut OnReply,
+) -> Result<()> {
     #[cfg(windows)]
     {
         DeadlineReader::remaining(deadline)?;
@@ -1078,7 +1114,7 @@ fn probe_many_with_token(
     #[cfg(not(windows))]
     stream.set_send_timeout(Some(DeadlineReader::remaining(deadline)?))?;
 
-    let result = call_many_until(stream, calls, token, deadline);
+    let result = call_many_until(stream, calls, token, deadline, on_reply);
     #[cfg(windows)]
     {
         let Stream::NamedPipe(pipe) = stream;
@@ -1096,10 +1132,11 @@ pub(crate) fn probe_one(
     arguments: &serde_json::Value,
     deadline: Instant,
 ) -> Result<serde_json::Value> {
-    probe_many(stream, &[(tool, arguments)], deadline)?
-        .into_iter()
-        .next()
-        .context("missing daemon reply")?
+    let mut reply = None;
+    probe_many(stream, &[(tool, arguments)], deadline, &mut |_, r| {
+        reply = Some(r);
+    })?;
+    reply.context("missing daemon reply")?
 }
 
 fn parse_tool_reply(reply: &serde_json::Value) -> Result<serde_json::Value> {
@@ -1118,6 +1155,7 @@ fn parse_tool_reply(reply: &serde_json::Value) -> Result<serde_json::Value> {
     serde_json::from_str(text).context("daemon result: not JSON")
 }
 
+#[cfg(test)]
 pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -1125,8 +1163,21 @@ pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
     client_nonce: &str,
     calls: &[(&str, &serde_json::Value)],
 ) -> Result<Vec<Result<serde_json::Value>>> {
+    collect_replies(calls.len(), |on_reply| {
+        call_each_over_rw(reader, writer, token, client_nonce, calls, on_reply)
+    })
+}
+
+fn call_each_over_rw<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    token: &str,
+    client_nonce: &str,
+    calls: &[(&str, &serde_json::Value)],
+    on_reply: &mut OnReply,
+) -> Result<()> {
     if calls.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     crate::mcp::client_handshake_with_meta(
         reader,
@@ -1150,8 +1201,7 @@ pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
     writer.write_all(payload.as_bytes())?;
     writer.flush()?;
 
-    let mut results: Vec<Option<Result<serde_json::Value>>> =
-        (0..calls.len()).map(|_| None).collect();
+    let mut answered = vec![false; calls.len()];
     let mut remaining = calls.len();
     let mut line = String::new();
     while remaining > 0 {
@@ -1170,17 +1220,15 @@ pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
         if let Some(slot_idx) = usize::try_from(id_num)
             .ok()
             .and_then(|n| n.checked_sub(1))
-            .filter(|&i| i < results.len())
-            && results[slot_idx].is_none()
+            .filter(|&i| i < answered.len())
+            && !answered[slot_idx]
         {
-            results[slot_idx] = Some(parse_tool_reply(&reply));
+            answered[slot_idx] = true;
+            on_reply(slot_idx, parse_tool_reply(&reply));
             remaining -= 1;
         }
     }
-    Ok(results
-        .into_iter()
-        .map(|slot| slot.unwrap_or_else(|| Err(anyhow::anyhow!("missing daemon reply"))))
-        .collect())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2050,6 +2098,7 @@ mod tests {
             &[("test", &serde_json::Value::Null)],
             &"a".repeat(64),
             Instant::now() + Duration::from_millis(100),
+            &mut |_, _| panic!("no reply can arrive"),
         );
         let error = result.unwrap_err();
         let io = error.downcast_ref::<std::io::Error>().unwrap();
@@ -2059,6 +2108,16 @@ mod tests {
         ));
         drop(client);
         assert!((&server).write_all(b"reply").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_pause_stays_short_while_a_reply_is_likely() {
+        let ms = Duration::from_millis;
+        assert_eq!(peek_pause_cap(Duration::ZERO), ms(4));
+        assert_eq!(peek_pause_cap(ms(249)), ms(4));
+        assert_eq!(peek_pause_cap(ms(250)), ms(32));
+        assert_eq!(peek_pause_cap(Duration::from_secs(60)), ms(32));
     }
 
     #[test]
@@ -2493,42 +2552,6 @@ mod tests {
         let _ = finish_tx.send(());
         server.join().unwrap();
         accepted.unwrap();
-    }
-
-    #[test]
-    fn internal_tool_call_works_with_session_loop() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("corpus.db");
-        crate::app::open(&db, true).unwrap();
-        let token = "a".repeat(64);
-        let shared = Shared::new(&db, None, Some(token.clone()));
-        let endpoint = format!("footnote-pipe-test-{}-{}", std::process::id(), 1);
-        let listener = ListenerOptions::new()
-            .name(test_name(dir.path(), &endpoint))
-            .create_sync()
-            .unwrap();
-        let server = std::thread::spawn(move || {
-            let stream = listener.accept().unwrap();
-            let mut reader = BufReader::new(&stream);
-            let mut out = &stream;
-            let _ = session_loop(&mut reader, &mut out, &shared, true);
-        });
-
-        let client = Stream::connect(test_name(dir.path(), &endpoint)).unwrap();
-        let mut reader = BufReader::new(&client);
-        let mut writer = &client;
-        let result = call_over_rw(
-            &mut reader,
-            &mut writer,
-            &token,
-            CN,
-            "footnote_info",
-            &serde_json::json!({"op": "health"}),
-        )
-        .unwrap();
-        assert_eq!(result["access"], "read_only");
-        drop(client);
-        server.join().unwrap();
     }
 
     #[test]

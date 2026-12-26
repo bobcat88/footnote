@@ -1371,9 +1371,6 @@ fn user_prompt_pipelines_recall_and_skills_over_one_daemon_connection() {
             .unwrap()
     };
     let stream = Stream::connect(client_name).unwrap();
-    let mut reader = BufReader::new(&stream);
-    let mut writer = &stream;
-    let nonce = "3333333333333333333333333333333333333333333333333333333333333333";
     let r_args = json!({
         "query": "zz_pipeline_probe_91823",
         "project": "proj",
@@ -1388,9 +1385,19 @@ fn user_prompt_pipelines_recall_and_skills_over_one_daemon_connection() {
         "seen": [],
         "model": null
     });
-    let (recall_val, skills_val) =
-        pipeline_recall_and_skills_rw(&mut reader, &mut writer, &token, nonce, &r_args, &s_args)
-            .unwrap();
+    let mut replies = Vec::new();
+    crate::daemon::probe_many_with_token(
+        &stream,
+        &[
+            ("footnote_memory_recall", &r_args),
+            ("footnote_skills_suggest", &s_args),
+        ],
+        &token,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        &mut |_, reply| replies.push(reply),
+    )
+    .unwrap();
+    let (recall_val, skills_val) = decode_pipelined_prompt_replies(replies);
     assert!(
         recall_val.is_some(),
         "expected recall response on single pipe"
@@ -1406,6 +1413,92 @@ fn user_prompt_pipelines_recall_and_skills_over_one_daemon_connection() {
     ]);
     assert!(r_ok.is_some());
     assert!(s_err.is_none());
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn a_stalled_second_reply_keeps_the_first_and_arms_backoff() {
+    use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = format!("footnote-hook-partial-{}", std::process::id());
+    #[cfg(windows)]
+    let name = {
+        use interprocess::local_socket::GenericNamespaced;
+        endpoint.to_ns_name::<GenericNamespaced>().unwrap()
+    };
+    #[cfg(not(windows))]
+    let name = {
+        use interprocess::local_socket::GenericFilePath;
+        dir.path()
+            .join(format!("{endpoint}.sock"))
+            .to_fs_name::<GenericFilePath>()
+            .unwrap()
+    };
+    let listener = ListenerOptions::new()
+        .name(name.clone())
+        .create_sync()
+        .unwrap();
+    let client = Stream::connect(name).unwrap();
+    let server = listener.accept().unwrap();
+    let token = "c".repeat(64);
+    let secret = token.clone();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let mut reader = BufReader::new(&server);
+        let nonce = "4".repeat(64);
+        crate::mcp::server_handshake(&mut reader, &mut &server, &secret, &nonce).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        reader.read_line(&mut line).unwrap();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": "{\"memories\":[]}"}], "isError": false}
+        });
+        (&server)
+            .write_all(format!("{reply}\n").as_bytes())
+            .unwrap();
+        // The second reply never comes.
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+    });
+
+    let backoff = dir.path().join("backoff");
+    let skip_until_ms = AtomicU64::new(0);
+    let mut replies = Vec::new();
+    let probe: DaemonProbe<()> = probe_streaming(
+        move || Some(client),
+        Some(&backoff),
+        std::time::Duration::from_secs(1),
+        &skip_until_ms,
+        100,
+        1_700_000_000_000,
+        move |stream, deadline, on_reply| {
+            let null = serde_json::Value::Null;
+            crate::daemon::probe_many_with_token(
+                stream,
+                &[
+                    ("footnote_memory_recall", &null),
+                    ("footnote_skills_suggest", &null),
+                ],
+                &token,
+                deadline,
+                on_reply,
+            )
+        },
+        |_, reply| replies.push(reply),
+    );
+    drop(done);
+    worker.join().unwrap();
+
+    assert!(matches!(probe, DaemonProbe::Stalled));
+    assert!(skip_until_ms.load(Ordering::Relaxed) > 100);
+    assert!(backoff.is_file(), "a partial answer is still a stall");
+    let (recall, skills) = decode_pipelined_prompt_replies(replies);
+    assert_eq!(recall, Some(json!({"memories": []})));
+    assert!(skills.is_none());
 }
 
 #[test]
