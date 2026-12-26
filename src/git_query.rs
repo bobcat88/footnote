@@ -8,6 +8,53 @@ use wait_timeout::ChildExt;
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum stdout bytes buffered from a read-only git query.
 pub(crate) const MAX_GIT_OUTPUT_BYTES: usize = 512 * 1024;
+/// How long after git exits its output is still read. Its own output is in the pipe by then; only a background process
+/// that inherited stdout can keep the pipe open longer (#1079).
+const POST_EXIT_DRAIN: Duration = Duration::from_millis(150);
+
+/// The Unix counterpart of `footnote_core::pipe_drain` (Windows): stdout that ends at the real end of the pipe, or once
+/// the window after git's exit is over.
+#[cfg(unix)]
+struct ExitBoundedStdout {
+    pipe: std::process::ChildStdout,
+    exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Counted from when the reader first sees the exit, so a reader scheduled late still gets the whole window.
+    stop_at: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl std::io::Read for ExitBoundedStdout {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            if self.stop_at.is_none() && self.exited.load(std::sync::atomic::Ordering::Acquire) {
+                self.stop_at = Some(std::time::Instant::now() + POST_EXIT_DRAIN);
+            }
+            if self
+                .stop_at
+                .is_some_and(|at| std::time::Instant::now() >= at)
+            {
+                return Ok(0);
+            }
+            let mut fd = libc::pollfd {
+                fd: self.pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `fd` is one live pollfd for the pipe this reader owns.
+            match unsafe { libc::poll(&mut fd, 1, 10) } {
+                0 => {}
+                n if n > 0 => return self.pipe.read(buf),
+                _ => {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn hidden(command: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -35,6 +82,20 @@ pub(crate) fn run_git_command(
         // files) would otherwise block git until the timeout, and the answer would be empty.
         // Bound reads to MAX_GIT_OUTPUT_BYTES so huge diffs/logs cannot allocate unbounded memory.
         let stdout = child.stdout.take().context("git's output")?;
+        // A background process started by git can inherit stdout and hold it open after git exits.
+        #[cfg(windows)]
+        let (stdout, _) =
+            footnote_core::pipe_drain::bound_to_exit(&child, stdout, None, POST_EXIT_DRAIN);
+        #[cfg(unix)]
+        let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        let stdout = ExitBoundedStdout {
+            pipe: stdout,
+            exited: exited.clone(),
+            stop_at: None,
+        };
+        let overflowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let over_limit = overflowed.clone();
         let reader = std::thread::spawn(move || {
             let mut out = Vec::new();
             let mut limited = std::io::Read::take(stdout, (MAX_GIT_OUTPUT_BYTES + 1) as u64);
@@ -42,17 +103,32 @@ pub(crate) fn run_git_command(
             let truncated = out.len() > MAX_GIT_OUTPUT_BYTES;
             if truncated {
                 out.truncate(MAX_GIT_OUTPUT_BYTES);
+                over_limit.store(true, std::sync::atomic::Ordering::Release);
             }
             (out, truncated)
         });
-        let status = match child.wait_timeout(timeout) {
-            Ok(Some(status)) => status,
-            Ok(None) | Err(_) => {
-                footnote_core::kill_process_tree(&mut child);
-                // A descendant can still hold stdout open. Do not wait for EOF here.
-                drop(reader);
-                return Ok(None);
+        // Nothing reads past the limit, and on Windows the drain keeps the pipe open, so git would block until the
+        // timeout: stop it instead. Waiting in slices costs nothing, as `wait_timeout` returns as soon as git exits.
+        let started = std::time::Instant::now();
+        let status = loop {
+            let left = timeout.saturating_sub(started.elapsed());
+            let over = overflowed.load(std::sync::atomic::Ordering::Acquire);
+            match child.wait_timeout(left.min(Duration::from_millis(10))) {
+                Ok(Some(status)) => break Some(status.code()),
+                Ok(None) if !over && !left.is_zero() => {}
+                Ok(None) | Err(_) => {
+                    footnote_core::kill_process_tree(&mut child);
+                    // A killed git has no exit code of its own.
+                    break over.then_some(None);
+                }
             }
+        };
+        #[cfg(unix)]
+        exited.store(true, std::sync::atomic::Ordering::Release);
+        let Some(code) = status else {
+            // A descendant can still hold stdout open. Do not wait for EOF here.
+            drop(reader);
+            return Ok(None);
         };
         let (out, truncated) = reader.join().unwrap_or_default();
         let text = match String::from_utf8(out) {
@@ -65,7 +141,7 @@ pub(crate) fn run_git_command(
             }
             Err(err) => return Err(err.into()),
         };
-        Ok(Some((status.code(), text)))
+        Ok(Some((code, text)))
     })()
     .ok()
     .flatten()
@@ -147,6 +223,57 @@ mod tests {
         assert!(elapsed < Duration::from_secs(3));
     }
 
+    // The child leaves its grandchild running on purpose.
+    #[allow(clippy::zombie_processes)]
+    #[test]
+    fn exit_with_inherited_stdout() {
+        const NAME: &str = "git_query::tests::exit_with_inherited_stdout";
+        const MODE: &str = "FOOTNOTE_GIT_QUERY_EXIT_TEST";
+        match std::env::var(MODE).as_deref() {
+            Ok("grandchild") => {
+                std::thread::sleep(Duration::from_secs(5));
+                return;
+            }
+            Ok("child") => {
+                // Written to the handle itself: the test harness captures `print!`.
+                std::io::Write::write_all(&mut std::io::stdout(), b"child-output\n").unwrap();
+                let grandchild = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME])
+                    .env(MODE, "grandchild")
+                    .spawn()
+                    .unwrap();
+                std::fs::write(
+                    std::env::var_os("FOOTNOTE_GIT_QUERY_PID_FILE").unwrap(),
+                    grandchild.id().to_string(),
+                )
+                .unwrap();
+                return;
+            }
+            _ => {}
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("pid");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .env(MODE, "child")
+            .env("FOOTNOTE_GIT_QUERY_PID_FILE", &pid_file);
+        let start = std::time::Instant::now();
+        let result = run_git_command(command, &["--exact", NAME], GIT_TIMEOUT);
+        let elapsed = start.elapsed();
+        // A slow run already waited for the grandchild to exit by itself.
+        if elapsed < Duration::from_secs(3) {
+            let pid = std::fs::read_to_string(&pid_file).expect("grandchild started");
+            #[cfg(windows)]
+            let _ = Command::new("taskkill").args(["/F", "/PID", &pid]).output();
+            #[cfg(unix)]
+            let _ = Command::new("kill").args(["-KILL", &pid]).output();
+        }
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        let (code, out) = result.expect("the child exited cleanly");
+        assert_eq!(code, Some(0));
+        assert!(out.contains("child-output"), "{out:?}");
+    }
+
     #[test]
     fn run_git_command_bounds_output_size() {
         let tmp = tempfile::tempdir().unwrap();
@@ -171,7 +298,10 @@ mod tests {
 
         let mut cmd = Command::new("git");
         cmd.current_dir(repo);
-        let (_, out) = run_git_command(cmd, &["log", "-p"], GIT_TIMEOUT).unwrap();
+        let start = std::time::Instant::now();
+        let (code, out) = run_git_command(cmd, &["log", "-p"], GIT_TIMEOUT).unwrap();
+        assert!(start.elapsed() < GIT_TIMEOUT, "git was left blocked");
+        assert_ne!(code, Some(0), "a truncated answer is not a success");
         assert!(
             out.len() <= 512 * 1024,
             "run_git_command must bound output size, got {} bytes",
