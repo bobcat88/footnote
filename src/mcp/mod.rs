@@ -956,6 +956,16 @@ fn classify_mcp_error(result: &Value) -> crate::audit::ErrorCategory {
     } else if text.contains("internal error") || text.contains("panic") || text.contains("corrupt")
     {
         ErrorCategory::Internal
+    } else if text.contains("model load failed")
+        || text.contains("llama.cpp")
+        || text.contains("rebuild-embeddings")
+    {
+        ErrorCategory::Configuration
+    } else if text.contains("must name") {
+        // Before the storage words: the refusal of a `model` folder mentions the database.
+        ErrorCategory::Validation
+    } else if text.contains("schema migration") {
+        ErrorCategory::Storage
     } else if text.contains("config")
         || text.contains("not configured")
         || text.contains("missing key")
@@ -987,6 +997,37 @@ fn classify_mcp_error(result: &Value) -> crate::audit::ErrorCategory {
         ErrorCategory::Storage
     } else {
         ErrorCategory::Unknown
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    #[test]
+    fn recall_failures_seen_in_audit_logs_have_a_category() {
+        for (message, category) in [
+            (
+                "this build has no llama.cpp support; rebuild with --features llama",
+                "configuration",
+            ),
+            (
+                "model not indexed; run rebuild-embeddings explicitly: Query returned no rows",
+                "configuration",
+            ),
+            (
+                "model load failed less than 30s ago, not retrying yet: x",
+                "configuration",
+            ),
+            ("schema migration required; run a write command", "storage"),
+            (
+                "`model` must name an installed model or a model folder this database already has vectors from",
+                "validation",
+            ),
+        ] {
+            let result = tool_envelope(message.into(), true);
+            assert_eq!(classify_mcp_error(&result).as_str(), category, "{message}");
+        }
     }
 }
 
@@ -3209,28 +3250,45 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let project = optional_text(args, "project", MAX_FILTER)?.unwrap_or_default();
     let anchors = anchors_arg(args)?;
     let c = read_db(db)?;
-    let models: Vec<crate::semantic::ResolvedModel> = if args["model"].is_null() {
-        Vec::new()
+    // A refused `model` stays an error; only loading a trusted one may degrade.
+    let models: Result<Vec<crate::semantic::ResolvedModel>> = if args["model"].is_null() {
+        Ok(Vec::new())
     } else {
         model_args_with_conn(&c, db, args)?
             .into_iter()
             .map(|(path, known)| known.map_or_else(|| crate::semantic::resolve(&path), Ok))
-            .collect::<Result<Vec<_>>>()?
+            .collect()
     };
     let mut tags = tags_arg(args)?;
     if tags.is_empty() && args["infer_tags"] == true {
         tags = crate::memory::prompt_tags(&c, &query, Some(&project))?;
     }
-    recall_around_anchors_resolved(
-        &c,
-        &query,
-        &project,
-        limit,
-        &models,
-        &tags,
-        &anchors,
-        per_session,
-    )
+    let recall = |models: &[crate::semantic::ResolvedModel]| {
+        recall_around_anchors_resolved(
+            &c,
+            &query,
+            &project,
+            limit,
+            models,
+            &tags,
+            &anchors,
+            per_session,
+        )
+    };
+    // An encoder that cannot load or run would fail every call of a burst (#1066): answer by keyword and say so.
+    // A failure that is not the encoder's fails the keyword ranking too, and is returned.
+    match models {
+        Ok(models) if models.is_empty() => return recall(&models),
+        Ok(models) => {
+            if let Ok(v) = recall(&models) {
+                return Ok(v);
+            }
+        }
+        Err(_) => {}
+    }
+    let mut v = recall(&[])?;
+    v["lexical_fallback"] = true.into();
+    Ok(v)
 }
 
 #[cfg(all(feature = "memory", feature = "library"))]
