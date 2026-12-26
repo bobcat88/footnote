@@ -11,6 +11,7 @@ use super::db::{deterministic, live, parse_reply};
 use super::merge::{MergeReview, merge_pass, proposal_file, save_proposal};
 use super::schedule::{file, lock_clean_state, read_state, write_state};
 use super::{CAP_PERCENT, MAX_CANDIDATES, Memory, PROMPT, Passes, TEXT_CHARS};
+use crate::session_context::encrypted_store;
 
 pub(super) type Ask<'a> = &'a dyn Fn(&str) -> Result<(String, Value)>;
 
@@ -159,9 +160,20 @@ pub(super) fn clean_with_inner(run: &Run<'_>, ask: Ask<'_>) -> Result<Value> {
     footnote_core::no_links(&file(run.state))?;
     footnote_core::no_links(&proposal_file(run.state))?;
     let read = crate::app::open(run.db, false)?;
+    let sealed = encrypted_store(run.db) || footnote_search::store::is_encrypted_conn(&read);
+    // Fail closed: nothing of an encrypted store goes to an agent CLI, or to a state file as text (#1134).
+    let run = &Run {
+        skip_model: sealed
+            .then_some("skipped_encrypted_store")
+            .or(run.skip_model),
+        ..*run
+    };
     let live = live(&read)?;
-    let stale_anchors =
+    let mut stale_anchors =
         sweep_with_conn(&read, run.state, run.root, run.project, run.code_db, false)?;
+    if sealed {
+        stale_anchors["stale"] = json!([]);
+    }
     let prev_state = read_state(run.state);
     let review_cursor = prev_state["review_cursor"].as_i64().unwrap_or(0);
     let merge_cursor = prev_state["merge_cursor"].as_i64().unwrap_or(0);
@@ -189,7 +201,9 @@ pub(super) fn clean_with_inner(run: &Run<'_>, ask: Ask<'_>) -> Result<Value> {
         .map(|g| g.proposal.ids.len())
         .sum();
     let applied = apply_retirements(run, live.len(), &review.picks, merge_sources, next)?;
-    if let Some(m) = &merging {
+    if let Some(m) = &merging
+        && !sealed
+    {
         save_proposal(
             run.state,
             &m.groups,

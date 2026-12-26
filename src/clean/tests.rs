@@ -1445,3 +1445,121 @@ fn run_prompt_cmd_rejects_oversized_stdout() {
         "expected clear size-limit error, got: {msg}"
     );
 }
+
+/// #1134: a scheduled run on an encrypted store sends nothing to an agent CLI and writes no memory text in plaintext.
+#[cfg(all(feature = "encryption", windows))]
+#[test]
+fn an_encrypted_store_is_never_sent_to_an_agent_or_written_as_plaintext() {
+    const CHILD: &str = "FOOTNOTE_TEST_SEALED_CLEAN_CHILD";
+    // The child has the stub agent as its whole PATH.
+    if let Some(state) = std::env::var_os(CHILD) {
+        let state = std::path::PathBuf::from(state);
+        let db = state.join("memory.db");
+        let report = run_with_options_in(
+            &state,
+            &Options {
+                db: Some(&db),
+                dry_run: false,
+                agent: Some("claude"),
+                model: None,
+                scheduled: true,
+                merge: false,
+                approve: &[],
+                stale_anchors: false,
+                root: None,
+                project: None,
+                code_db: None,
+                reanchor: None,
+                from: None,
+                to: None,
+                undo_reanchor: None,
+                supersede: None,
+                text: None,
+                anchors: &[],
+                archive: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report["model_review"], "skipped_encrypted_store");
+        assert_eq!(report["merge"]["review"], "skipped_encrypted_store");
+        assert_eq!(report["stale_anchors"]["counts"]["stale_memories"], 1);
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    // The store is the state folder's own `memory.db`, so `--approve` reads it too.
+    let store = crate::session_context::EncryptedStore::create(&state).unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(state.join("projects")).unwrap();
+    std::fs::write(
+        state.join("projects/alpha.json"),
+        json!({"name": "alpha", "path": repo}).to_string(),
+    )
+    .unwrap();
+    let items = json!([
+        item(
+            "Zebrafinch ingest connection pool size is sixty-four.",
+            "alpha",
+            "fact",
+            &[],
+            &["src/gone.rs"]
+        ),
+        item(
+            "Zebrafinch ingest connection pool size stays sixty-four.",
+            "alpha",
+            "fact",
+            &[],
+            &[]
+        ),
+    ]);
+    let mut c = crate::app::open(&store.db, true).unwrap();
+    crate::memory::remember(&mut c, &items, &[], "cli").unwrap();
+    drop(c);
+    let ids = live_ids(&store.db);
+
+    let stubs = root.path().join("stubs");
+    std::fs::create_dir(&stubs).unwrap();
+    std::fs::write(
+        stubs.join("claude.cmd"),
+        "@echo off\r\necho ran> \"%~dp0invoked.txt\"\r\ntype \"%~dp0reply.json\"\r\n",
+    )
+    .unwrap();
+    let merge = json!({"retire": [], "merge": [{"ids": ids, "text": "Zebrafinch pool size is sixty-four.", "reason": "same"}]});
+    std::fs::write(
+        stubs.join("reply.json"),
+        json!({"result": merge.to_string()}).to_string(),
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "clean::tests::an_encrypted_store_is_never_sent_to_an_agent_or_written_as_plaintext",
+            "--nocapture",
+        ])
+        .env(CHILD, &state)
+        .env("PATH", &stubs)
+        .output()
+        .unwrap();
+    let invoked = stubs.join("invoked.txt").exists();
+    let proposal = proposal_file(&state).exists();
+    let saved = std::fs::read_to_string(file(&state)).unwrap_or_default();
+    assert!(
+        !invoked && !proposal && !saved.contains("Zebrafinch"),
+        "agent invoked: {invoked}, plaintext proposal written: {proposal}, state: {saved}"
+    );
+    assert!(
+        out.status.success(),
+        "child failed: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // A proposal left by an earlier release is refused, not applied.
+    let left = json!({"groups": [{"ids": ids, "text": "Merged.", "reason": "old"}]}).to_string();
+    std::fs::write(proposal_file(&state), &left).unwrap();
+    let err = review_merges(&state, &json!({}), &["all".to_string()]).unwrap_err();
+    assert!(err.to_string().contains("encrypted store"), "{err:#}");
+    assert_eq!(live_ids(&store.db), ids);
+}

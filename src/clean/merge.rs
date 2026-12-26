@@ -342,6 +342,10 @@ pub(super) fn save_proposal(state: &Path, groups: &[Group], remaining_cap: usize
 /// database as it is now, and the 15% cap applies. No picks displays the proposal for review.
 pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) -> Result<Value> {
     let db = crate::status::memory_db(state)?;
+    anyhow::ensure!(
+        !crate::session_context::encrypted_store(&db),
+        "no merge for an encrypted store: a proposal would hold its memories as plaintext"
+    );
     let path = proposal_file(state);
     let bytes = match footnote_core::bounded_read(&path) {
         Ok(b) => b,
