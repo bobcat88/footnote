@@ -206,6 +206,8 @@ Before (`e4b775c1`) and after, release build, Windows 11, isolated temp `FOOTNOT
 - The first-read column is a new process with a warm file cache. A cold file cache was not measured, and the cache does not help the first read.
 - **`projects` is not changed and its stall is not explained.** On the fixture it read `113–148 ms` p50 warm and `759–900 ms` p50 with 8 at once, in both builds. `git status` on the 12 real git projects took a median of `17–74 ms` each, so the `73 s` call was not reproduced.
 
+**Follow-up (same issue).** Reading the code found one unbounded wait on the `projects` path: after git exited, its output was read until every process holding the pipe had closed it. That read now ends `150 ms` after git exits. A test where a background process holds the pipe for `5 s` took `5.0 s` before and passes under `2 s` after (Windows 11, debug build). It was not shown to have caused the `73 s` call, and `fsmonitor` is already off for these queries. `projects` reads now record `projects.memories`, `projects.git` and `projects.code_graph`, so a later stall names its phase.
+
 ---
 
 ## Do-Not-Quote List

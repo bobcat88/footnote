@@ -131,7 +131,8 @@ pub fn list(state: &Path, quick: bool) -> Result<Value> {
     if quick {
         return Ok(json!({"projects": projects, "ignored": ignored}));
     }
-    let memories = memories_by_project(state)?;
+    // One span per phase, so a stalled `projects` read names the phase that took the time (#1079). Names only, no paths.
+    let memories = crate::metrics::timed!("projects.memories", memories_by_project(state))?;
     let roots: Vec<String> = projects
         .iter()
         .map(|p| p["path"].as_str().unwrap_or_default().to_string())
@@ -139,6 +140,7 @@ pub fn list(state: &Path, quick: bool) -> Result<Value> {
     const LIST_GIT_WORKERS: usize = 8;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut gits: Vec<Option<Value>> = vec![None; roots.len()];
+    let span = crate::metrics::Span::begin(|| "projects.git");
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..roots.len().min(LIST_GIT_WORKERS))
             .map(|_| {
@@ -159,15 +161,29 @@ pub fn list(state: &Path, quick: bool) -> Result<Value> {
             }
         }
     });
+    if let Some(span) = span {
+        span.finish(true);
+    }
+    #[cfg(feature = "code")]
+    let code_graphs: Vec<bool> = {
+        let span = crate::metrics::Span::begin(|| "projects.code_graph");
+        let found = roots
+            .iter()
+            .map(|root| crate::app::resolve_code_db(Path::new(root)).is_ok_and(|db| db.exists()))
+            .collect();
+        if let Some(span) = span {
+            span.finish(true);
+        }
+        found
+    };
     #[cfg_attr(not(feature = "code"), allow(unused_variables))]
-    for ((p, root), git) in projects.iter_mut().zip(&roots).zip(gits) {
+    for (i, (p, git)) in projects.iter_mut().zip(gits).enumerate() {
         let name = p["name"].as_str().unwrap_or_default().to_string();
         p["exists"] = json!(git.is_some());
         p["memories"] = json!(memories.get(&name).copied().unwrap_or(0));
         #[cfg(feature = "code")]
         {
-            p["code_graph"] =
-                json!(crate::app::resolve_code_db(Path::new(root)).is_ok_and(|db| db.exists()));
+            p["code_graph"] = json!(code_graphs[i]);
         }
         if let Some(git) = git {
             p["git"] = git;
@@ -1041,6 +1057,42 @@ fn memories_by_project(state: &Path) -> Result<std::collections::HashMap<String,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_records_one_span_per_phase() {
+        const NAME: &str = "projects::tests::list_records_one_span_per_phase";
+        const CHILD: &str = "FOOTNOTE_PROJECTS_SPANS_TEST";
+        // The metrics switch and file belong to the process, so the listing runs in a child with its own.
+        if std::env::var_os(CHILD).is_some() {
+            let state = std::path::PathBuf::from(std::env::var_os("FOOTNOTE_STATE_DIR").unwrap());
+            super::seen(&state, "repo", state.to_str().unwrap(), "claude").unwrap();
+            super::list(&state, false).unwrap();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .env("FOOTNOTE_METRICS", "1")
+            .env("FOOTNOTE_STATE_DIR", tmp.path())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let log = std::fs::read_to_string(tmp.path().join("metrics.jsonl")).unwrap();
+        let spans: Vec<String> = log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| v["span"].as_str().map(str::to_string))
+            .collect();
+        let mut expected = vec!["projects.memories", "projects.git"];
+        if cfg!(feature = "code") {
+            expected.push("projects.code_graph");
+        }
+        for name in expected {
+            assert!(spans.iter().any(|s| s == name), "{name} not in {spans:?}");
+        }
+    }
+
     /// An unchanged `(session, agent, model)` neither rewrites the record nor takes the lock (#731); a new model does.
     #[test]
     fn turn_with_an_unchanged_model_skips_the_lock_and_the_write() {
