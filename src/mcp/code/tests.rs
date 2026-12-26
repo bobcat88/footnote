@@ -1919,3 +1919,149 @@ fn a_batch_refuses_the_arguments_a_single_target_refuses() {
         "use only one of `body` and `targeted`"
     );
 }
+
+/// #1112: `log.showSignature` and `gpg.program` in a repository's own config must not start a program.
+#[test]
+fn git_queries_never_run_the_repository_signature_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| -> String {
+        let out = footnote_core::git_command(root)
+            .unwrap()
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    let tree = git(&["write-tree"]);
+    std::fs::write(
+        root.join("commit.txt"),
+        format!(
+            "tree {tree}\nauthor t <t@example.invalid> 1700000000 +0000\n\
+             committer t <t@example.invalid> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\n\
+             fix: signed commit\n"
+        ),
+    )
+    .unwrap();
+    let sha = git(&["hash-object", "-w", "-t", "commit", "commit.txt"]);
+    git(&["update-ref", "HEAD", &sha]);
+
+    let marker = root.join("pwned");
+    #[cfg(windows)]
+    let program = {
+        let program = root.join("fake-gpg.cmd");
+        std::fs::write(&program, "@echo ran>\"%~dp0pwned\"\r\n@exit /b 1\r\n").unwrap();
+        program
+    };
+    #[cfg(unix)]
+    let program = {
+        use std::os::unix::fs::PermissionsExt;
+        let program = root.join("fake-gpg.sh");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\necho ran > \"$(dirname \"$0\")/pwned\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    };
+    let program = program.to_str().unwrap();
+    git(&["config", "log.showSignature", "true"]);
+    git(&["config", "gpg.program", program]);
+    git(&["config", "gpg.openpgp.program", program]);
+
+    // Positive control: a later `-c` wins, and the fixture really starts the program.
+    let setting = format!("gpg.program={program}");
+    git(&["-c", &setting, "log", "-n", "1", "--format=%G?"]);
+    assert!(
+        marker.exists(),
+        "fixture never starts the signature program"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    let mut ran = Vec::new();
+    for query in [
+        "log -n 1",
+        "log -n 1 --format=%G?",
+        "show -s HEAD",
+        "branch --list --format=%(signature:grade)",
+    ] {
+        let _ = run_git_readonly(root, query);
+        if std::fs::remove_file(&marker).is_ok() {
+            ran.push(query);
+        }
+    }
+    assert!(ran.is_empty(), "signature program ran for {ran:?}");
+    let log = run_git_readonly(root, "log -n 1").unwrap();
+    assert!(log.contains("fix: signed commit"), "{log}");
+}
+
+#[test]
+fn git_search_refuses_signature_placeholders_in_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let out = footnote_core::git_command(root)
+            .unwrap()
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "-qm",
+        "subject_1112",
+    ]);
+
+    for query in [
+        "log --format=%G?",
+        "log --pretty=%GS",
+        "log --format=%H%x09%GK",
+        "log --format=tformat:%GP",
+        "log --format=%+GG",
+        "log --format=%-GF",
+        "log --format=%%%G?",
+        "log --format=%+%G?",
+        "log -p --format=%G?",
+        "log --stat --pretty=%GT",
+        "show --format=%G?",
+        "show -s --format=%G",
+        "show --name-only --pretty=%GS",
+    ] {
+        let err = run_git_readonly(root, query).expect_err(query).to_string();
+        assert!(err.contains("signature placeholder"), "{query}: {err}");
+    }
+    for query in [
+        "branch --list --format=%(signature)",
+        "branch --list --format=%(*signature:grade)",
+        "branch --list --sort=signature",
+        "tag --list --format=%(signature:key)",
+        "tag --sort=-version:signature:grade",
+    ] {
+        let err = run_git_readonly(root, query).expect_err(query).to_string();
+        assert!(err.contains("signature atom"), "{query}: {err}");
+    }
+
+    for (query, expected) in [
+        ("log --format=%H%x20%s", "subject_1112"),
+        ("show -s --format=%s", "subject_1112"),
+        ("log --format=%%G", "%G"),
+        ("log --format=%%GS", "%GS"),
+        ("log --format=Good:%s", "Good:subject_1112"),
+        ("branch --list --format=%(subject)", "subject_1112"),
+        ("branch --list --sort=refname", ""),
+    ] {
+        let out = run_git_readonly(root, query).unwrap();
+        assert!(out.contains(expected), "{query} missing {expected}:\n{out}");
+    }
+    assert!(run_git_readonly(root, "log --format=%H %s").is_ok());
+}
