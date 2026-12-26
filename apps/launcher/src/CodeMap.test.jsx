@@ -138,7 +138,7 @@ it("toggles Fast flat layout off and back on, persists preference, clears cache,
 
 it("resets layout cache and tears down worker on controlled fastFlatLayout prop updates", async () => {
   const terminateWorker = vi.fn(async () => {});
-  const layoutWithMeta = vi.fn(async (graph, _opts) => ({
+  const layoutWithMeta = vi.fn(async (graph) => ({
     result: { ...graph, width: 100, height: 80, children: [], edges: [] },
     engine: "sugiyama-wasm",
   }));
