@@ -448,3 +448,48 @@ describe("Plugins screen (#388)", () => {
     expect(calls().filter((c) => c === "plugins list")).toHaveLength(2);
   });
 });
+
+describe("Plugins removal after a worker restart (#1085)", () => {
+  beforeEach(() => { footnoteMock.mockReset(); });
+  afterEach(() => cleanup());
+
+  const runtime = () => ({ ...structuredClone(fixtures.ok["plugins list"].plugins[0]), id: "gguf-runtime", name: "GGUF runtime" });
+  const setup = async ({ restart, second }) => {
+    const user = userEvent.setup();
+    let removes = 0;
+    engine("ok", {
+      "plugins list": { ...fixtures.ok["plugins list"], plugins: [runtime()] },
+      "plugins remove gguf-runtime": () => Promise.resolve(removes++ === 0
+        ? { id: "gguf-runtime", removed: false, restart_required: true, live_worker_blocks_removal: true }
+        : second),
+      "gpu restart": { stopped: 1, removed_pending_addon: false, resumed_docs: false, ...restart },
+    });
+    renderPlugins();
+    const li = await card("GGUF runtime");
+    await user.click(within(li).getByRole("button", { name: "Remove GGUF runtime" }));
+    await user.click(within(li).getByRole("button", { name: "Remove" }));
+    await user.click(await screen.findByRole("button", { name: "Restart workers" }));
+  };
+  const removeCalls = () => calls().filter((c) => c === "plugins remove gguf-runtime").length;
+
+  it("removes the plugin again after the restart and only then says removed", async () => {
+    await setup({ restart: { live_worker_blocks_restart: false }, second: { removed: true, restart_required: false } });
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/GGUF runtime was removed/));
+    expect(removeCalls()).toBe(2);
+    expect(screen.queryByRole("button", { name: "Restart workers" })).toBeNull();
+  });
+
+  it("does not claim success while a worker blocks the restart", async () => {
+    await setup({ restart: { live_worker_blocks_restart: true }, second: { removed: true } });
+    expect((await screen.findByRole("alert")).textContent).toMatch(/still running/);
+    expect(removeCalls()).toBe(1);
+    expect(screen.getByRole("status").textContent).not.toMatch(/was removed|is removed/);
+    expect(screen.getByRole("button", { name: "Restart workers" })).toBeTruthy();
+  });
+
+  it("does not claim success when the second removal leaves the file", async () => {
+    await setup({ restart: { live_worker_blocks_restart: false }, second: { removed: false, restart_required: true } });
+    expect((await screen.findByRole("alert")).textContent).toMatch(/still on disk/);
+    expect(screen.getByRole("status").textContent).not.toMatch(/was removed|is removed/);
+  });
+});

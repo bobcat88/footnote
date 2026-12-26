@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
 
-use crate::engine::{run_footnote, stop_install};
+use crate::engine::{INSTALL, run_footnote, stop_install};
 use crate::external::{WindowsSystemTool, paths_match};
 use crate::hotkey::{HOTKEY_OPERATION_LOCK, disable_global_hotkey};
 use crate::memory_capture::{ensure_no_symlinks, launcher_state_dir, read_json_object_bounded};
-use crate::windows::{MAIN_ONLY, QUIT_REQUESTED, RESTART_REQUESTED, request_quit, require_window};
-use serde_json::Value;
+use crate::windows::{
+    MAIN_ONLY, QUIT_REQUESTED, RESTART_REQUESTED, lock_unpoison, request_quit, require_window,
+};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -260,19 +262,42 @@ pub(crate) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsStrin
         .collect()
 }
 
+/// What `restart_app` does before it quits: the answer for the window, and whether the app may restart. A running
+/// download is not cancelled unless the person confirmed, and a worker that could not be stopped blocks the restart.
+fn restart_preflight(
+    confirmed: bool,
+    download_active: bool,
+    gpu_restart: impl FnOnce() -> Result<Value, String>,
+) -> Result<(bool, Value), String> {
+    if download_active && !confirmed {
+        return Ok((false, json!({"download_active": true})));
+    }
+    let got = gpu_restart()?;
+    let blocked = got["live_worker_blocks_restart"] == true;
+    Ok((!blocked, got))
+}
+
 /// Cleanly stop any running Footnote daemon/embedding worker, finish any pending GPU add-on removal, and restart the
 /// launcher (#677). Called silently when nothing is running, or after user confirmation when a worker is active.
 #[tauri::command]
 pub(crate) async fn restart_app(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
+    confirmed: Option<bool>,
 ) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let got = run_footnote(vec!["gpu".into(), "restart".into()])?;
+        let (proceed, got) = restart_preflight(
+            confirmed == Some(true),
+            lock_unpoison(&INSTALL).is_some(),
+            || run_footnote(vec!["gpu".into(), "restart".into()]),
+        )?;
+        if !proceed {
+            return Ok(got);
+        }
         stop_install();
         {
-            let _guard = crate::windows::lock_unpoison(&HOTKEY_OPERATION_LOCK);
+            let _guard = lock_unpoison(&HOTKEY_OPERATION_LOCK);
             disable_global_hotkey();
         }
         RESTART_REQUESTED.store(true, Ordering::Release);
@@ -338,5 +363,28 @@ mod installer_exit_tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn a_running_download_is_kept_until_the_restart_is_confirmed() {
+        let asked =
+            restart_preflight(false, true, || panic!("nothing may be stopped yet")).unwrap();
+        assert_eq!(asked, (false, json!({"download_active": true})));
+        let confirmed = restart_preflight(true, true, || Ok(json!({"stopped": 0}))).unwrap();
+        assert!(confirmed.0);
+    }
+
+    #[test]
+    fn a_blocked_worker_stops_the_restart() {
+        let blocked = json!({"live_worker_blocks_restart": true});
+        let got = restart_preflight(false, false, || Ok(blocked.clone())).unwrap();
+        assert_eq!(got, (false, blocked));
+        let free = json!({"live_worker_blocks_restart": false});
+        assert!(restart_preflight(false, false, || Ok(free)).unwrap().0);
     }
 }

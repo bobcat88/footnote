@@ -163,7 +163,7 @@ function ClearMissingPicto({ count, busy, onClear }) {
   );
 }
 
-export default function Library({ status: parentStatus, refresh, poll = pollVisible }) {
+export default function Library({ status: parentStatus, refresh, poll = pollVisible, exec = footnote }) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
   const [busyPath, setBusyPath] = useState(null);
@@ -202,12 +202,13 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
     setState((s) => ({ ...s, loading: true, error: null }));
     const knownStatus = parentStatusRef.current;
     Promise.all([
-      footnote("corpora"),
-      footnote("docs", "list").catch(() => ({ docs: [] })),
-      footnote("options").catch(() => ({ options: [] })),
-      knownStatus ? Promise.resolve(knownStatus) : footnote("status").catch(() => null),
-      footnote("jobs").catch(() => ({ jobs: [] })),
-      footnote("docs", "auto").catch(() => ({ enabled: true, projects: [] })),
+      exec("corpora"),
+      // Not caught: a failed read must not show as no doc sites with the crawler on.
+      exec("docs", "list"),
+      exec("options"),
+      knownStatus ? Promise.resolve(knownStatus) : exec("status").catch(() => null),
+      exec("jobs").catch(() => ({ jobs: [] })),
+      exec("docs", "auto").catch(() => ({ enabled: true, projects: [] })),
     ]).then(
       ([data, docs, opts, st, jobsRes, autoRes]) => {
         if (!live) return;
@@ -468,7 +469,10 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
   return (
     <div className="body library">
       {state.error ? (
-        <p className="empty warn" role="alert">{state.error}</p>
+        <>
+          <p className="empty warn" role="alert">The Library could not be read: {state.error}</p>
+          <div className="actions"><button type="button" className="btn" onClick={() => setRound((r) => r + 1)}>Try again</button></div>
+        </>
       ) : state.loading && !state.data ? (
         <span className="skel big" />
       ) : (
@@ -605,7 +609,7 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
                   corporaDir={corporaDir.path}
                   corporaDirLocked={corporaDir.locked}
                 />
-                <ImportCorpus done={() => { setRound((r) => r + 1); refresh?.(["status"]); }} />
+                <ImportCorpus disabled={dirBusy} done={() => { setRound((r) => r + 1); refresh?.(["status"]); }} />
                 {missingCount > 0 && (
                   <ClearMissingPicto count={missingCount} busy={pruning} onClear={pruneMissing} />
                 )}

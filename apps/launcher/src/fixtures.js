@@ -524,7 +524,7 @@ export const fixtures = {
     "update --download": { installer: "C:/Users/sample/AppData/Local/footnote/updates/Footnote-Setup-0.1.0-alpha.4-x64.exe", version: "0.1.0-alpha.4" },
     "gpu enable": { enabled: true, cached: false },
     "gpu disable": { enabled: false, removed: true, restart_required: false },
-    "gpu restart": { stopped: 0, removed_pending_addon: false, resumed_docs: false },
+    "gpu restart": { stopped: 0, removed_pending_addon: false, resumed_docs: false, live_worker_blocks_restart: false },
     jobs: { jobs: [], total: 0, hidden: 0 },
     "memory-review": review(pending), "skills list": { themes: [{ theme: "agents", skills: 25 }, { theme: "claude-codex", skills: 18 }], agent: [], detected: [{ theme: "agents", skills: 25, indexed: true, folders: [] }] },
     "skills sync": { themes: [{ theme: "agents", skills: 25 }, { theme: "claude-codex", skills: 18 }], synced: [], skipped_themes: [], agent: [], detected: [] },
@@ -600,7 +600,7 @@ export const fixtures = {
     options: options({}, { value: true, source: "user" }),
     jobs: { jobs: [], total: 0, hidden: 0 },
     "gpu disable": { enabled: false, removed: true, restart_required: false },
-    "gpu restart": { stopped: 1, removed_pending_addon: false, resumed_docs: false },
+    "gpu restart": { stopped: 1, removed_pending_addon: false, resumed_docs: false, live_worker_blocks_restart: false },
   },
   // Discrete GPU detected, but no OS Vulkan loader (`vulkan-1.dll`) present (#677).
   gpu_no_driver: {
@@ -736,7 +736,7 @@ const pluginReads = (list, extra = {}) => ({
   "plugins remove gpu-vulkan": { enabled: false, removed: true, restart_required: false, live_worker_blocks_removal: false, id: "gpu-vulkan" },
   "plugins upgrade": noUpgrade,
   "plugins upgrade --yes": noUpgrade,
-  "gpu restart": { stopped: 1, removed_pending_addon: true, resumed_docs: false },
+  "gpu restart": { stopped: 1, removed_pending_addon: true, resumed_docs: false, live_worker_blocks_restart: false },
   ...extra,
 });
 Object.assign(fixtures.ok, pluginReads(pluginList([pluginRow()])));

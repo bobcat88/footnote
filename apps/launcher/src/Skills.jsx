@@ -30,7 +30,7 @@ function useReads(round, run = footnote, runFresh = footnoteFresh) {
     Promise.all([
       run("options"),
       (round ? runFresh : run)("memory-review"),
-      run("skills", "list").catch(() => ({ themes: [], detected: [] })),
+      run("skills", "list").catch((error) => ({ error: String(error) })),
     ]).then(
       ([options, review, skillsList]) =>
         live &&
@@ -133,7 +133,7 @@ export default function Skills({
         <p className="empty">This engine cannot let agents change skills. Update Footnote to get it.</p>
       )}
       {skillsOpt && (
-        <SuggestionsCard skillsOpt={skillsOpt} prereq={prereq} done={reread} run={run} formatNum={formatNum} />
+        <SuggestionsCard skillsOpt={skillsOpt} prereq={prereq} listError={skillsList?.error} done={reread} run={run} formatNum={formatNum} />
       )}
       <section className="group" aria-labelledby="pending-title">
         <h2 id="pending-title" className="heading" tabIndex={-1}>
@@ -149,7 +149,7 @@ export default function Skills({
 }
 
 /** Suggest indexed skills on prompts (`memory.skills`) and sync local agent skill folders (#126). */
-function SuggestionsCard({ skillsOpt, prereq, done, run = footnote, formatNum = num }) {
+function SuggestionsCard({ skillsOpt, prereq, listError, done, run = footnote, formatNum = num }) {
   const on = skillsOpt.value === true;
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -251,7 +251,7 @@ function SuggestionsCard({ skillsOpt, prereq, done, run = footnote, formatNum = 
         <p className="policy"><strong>Your company's policy:</strong> <Text>{skillsOpt.reason}</Text></p>
       )}
 
-      {prereq.needsSetup && (
+      {prereq.needsSetup && !listError && (
         <div className="skills-prereq" role="status">
           <p className="copy"><strong>Why rewrites haven't fired:</strong> <Text>{prereq.message}</Text></p>
           {(!prereq.skillsLocked || prereq.missingThemes) && (
@@ -265,7 +265,9 @@ function SuggestionsCard({ skillsOpt, prereq, done, run = footnote, formatNum = 
       )}
 
       <div className="skills-themes" aria-label="Indexed skill themes">
-        {prereq.themes.length > 0 ? (
+        {listError ? (
+          <span className="warn small" role="alert">Indexed themes could not be read: {listError}</span>
+        ) : prereq.themes.length > 0 ? (
           prereq.themes.map((t) => (
             <span key={t.theme} className="theme-chip mono">
               {t.theme} · {formatNum(t.skills)}
