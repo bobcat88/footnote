@@ -43,6 +43,23 @@ pub(super) fn link_calls(
     }
 }
 
+/// A test-only entry point for the Rust replay, using the same linker initialization and rules as a full pass.
+#[cfg(test)]
+pub(super) fn relink_rust_file(
+    project: &str,
+    res: &Resolver<'_>,
+    calls: &[Call],
+    file: usize,
+) -> (Document, usize, Vec<String>) {
+    debug_assert!(res.t.files.iter().all(|(_, lang, _)| *lang == Lang::Rust));
+    debug_assert!(calls.iter().all(|c| c.file == file));
+    let mut linker = Linker::new(project, res, calls, false, true);
+    for call in calls {
+        linker.link(call);
+    }
+    (linker.docs.swap_remove(file), linker.resolved, linker.rules)
+}
+
 /// Where a call goes.
 enum Target {
     /// A project definition, with the name of the rule that made the link.

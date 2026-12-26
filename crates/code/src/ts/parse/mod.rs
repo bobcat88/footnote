@@ -832,6 +832,9 @@ use type_env::py_elem_ty;
 pub(super) use type_env::{FieldMap, TypeEnv, head, resolve_type, unwrap_ty};
 
 #[cfg(test)]
+mod incremental_refs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
