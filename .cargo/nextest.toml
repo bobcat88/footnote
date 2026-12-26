@@ -2,7 +2,8 @@
 retries = 0
 status-level = "fail"
 final-status-level = "slow"
-slow-timeout = { period = "30s" }
+# 20 periods = 600 s: above the legitimate 300 s code tests, well under a 40 min hang.
+slow-timeout = { period = "30s", terminate-after = 20 }
 
 [test-groups]
 onnx-heavy = { max-threads = 2 }

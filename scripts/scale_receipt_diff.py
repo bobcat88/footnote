@@ -215,6 +215,19 @@ def diff_receipts(
             "rss": rss_delta,
         })
 
+    # Fail closed: a comparison that measured nothing is not a pass.
+    if not any(
+        d["pct" if "pct" in d else "delta"] is not None
+        for c in cell_reports
+        for d in (*c["quality"].values(), *c["latency"].values(), c["rss"])
+    ):
+        regressions.append({
+            "cell": "*",
+            "kind": "no_data",
+            "metric": "cells",
+            "message": "no comparable metric: the receipts share no cell with a metric present on both sides",
+        })
+
     return {
         "thresholds": {
             "max_latency_pct": max_latency_pct,

@@ -60,6 +60,18 @@ class TableTests(unittest.TestCase):
         self.assertNotIn("only-a ", out.split("not in both")[0])
 
 
+class CompareFailClosedTests(unittest.TestCase):
+    def test_missing_or_zero_compared_ops_fail_without_opt_in_flags(self):
+        ops = {"pack": result(0.1, 0.1), "find": result(0.1, 0.1)}
+        self.assertEqual(pb.evaluate_compare_gates({"ops": ops}, {"ops": ops}), [])
+        self.assertEqual(pb.evaluate_compare_gates({"ops": {"pack": ops["pack"]}}, {"ops": ops}), [])
+        missing = pb.evaluate_compare_gates({"ops": ops}, {"ops": {"pack": ops["pack"]}})
+        self.assertEqual(missing, ["B is missing expected op(s): find"])
+        for a, b in (({}, {}), ({}, ops), (ops, {})):
+            with self.subTest(a=list(a), b=list(b)):
+                self.assertIn("compared 0 ops", " ".join(pb.evaluate_compare_gates({"ops": a}, {"ops": b})))
+
+
 class SandboxTests(unittest.TestCase):
     def test_env_pins_state_and_drops_inherited_footnote_vars(self):
         import os

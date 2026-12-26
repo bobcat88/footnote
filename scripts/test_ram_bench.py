@@ -188,6 +188,22 @@ class EnvSeedAndCompareTests(unittest.TestCase):
             self.assertEqual(flagged, {("b.warm", "ws"), ("b.warm", "priv")})
 
 
+class CompareFailClosedTests(unittest.TestCase):
+    def test_empty_or_incomparable_medians_fail(self):
+        row = {"a": {"ws": 20.0, "priv": 10.0}}
+        for name, before, after in (
+            ("empty", {}, {}),
+            ("disjoint", row, {"z": {"ws": 20.0, "priv": 10.0}}),
+            ("no values", {"a": {"ws": None}}, {"a": {"ws": None}}),
+        ):
+            with self.subTest(name):
+                report = rb.compare_ram_payloads({"medians_mb": before}, {"medians_mb": after})
+                self.assertFalse(report["passed"])
+                self.assertEqual(len(report["regressions"]), 1)
+                self.assertIn("no comparable state", report["regressions"][0]["message"])
+                self.assertNotIn("PASS:", rb.format_ram_compare(report))
+
+
 class GgufOptionTests(unittest.TestCase):
     """`--model` / `--gguf`, against a fake state folder and a mocked engine run."""
 
