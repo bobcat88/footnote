@@ -13,7 +13,7 @@
  *   - no-module-mock: vi.mock / vi.doMock / jest.mock / mock.module in tests
  *   - colocated-test: every logic `*.js` module has a sibling `*.test.js`
  *   - component-filename: a PascalCase `*.jsx` file exports the component it is named after
- *   - raw-color / raw-size: colors, font sizes and radii written inline instead of as styles.css tokens
+ *   - raw-color / raw-size: colors, font sizes and radii written inline instead of as tokens.css tokens
  *
  * Suppression: `// lint-ignore: <rule> — <reason>` on the same line or line immediately above.
  * `--update-baseline` lowers the recorded counts to today's (it never raises one).
@@ -848,14 +848,18 @@ export const RATCHET_HELP = {
   "component-filename":
     "Name a component file after the component it exports (Library.jsx exports Library, default or named). See docs/RUST-RULES.md#launcher-javascript.",
   "raw-color":
-    "Use a color token (var(--acc), var(--panel), ...) from :root in apps/launcher/src/styles.css; define a new color there, not inline. See DESIGN.md section 11 and docs/RUST-RULES.md#launcher-javascript.",
+    "Use a color token (var(--acc), var(--panel), ...) from :root in apps/launcher/src/tokens.css; define a new color there, not inline. See DESIGN.md section 11 and docs/RUST-RULES.md#launcher-javascript.",
   "raw-size":
-    "Use a size token (var(--t-m) for text, var(--r-card) or var(--r-ctl) for radius) from apps/launcher/src/styles.css, not a raw px/rem value. See DESIGN.md section 11 and docs/RUST-RULES.md#launcher-javascript.",
+    "Use a size token (var(--t-m) for text, var(--r-card) or var(--r-ctl) for radius) from apps/launcher/src/tokens.css, not a raw px/rem value. See DESIGN.md section 11 and docs/RUST-RULES.md#launcher-javascript.",
 };
 
 const COLOR_RE = /(?<![\w&])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})\b|\b(?:rgba?|hsla?|oklch|oklab|lab|lch)\(/g;
 const SIZE_RE = /(?<![\w.#-])\d*\.?\d+(?:px|rem|em)\b/g;
-const SIZE_DECL_RE = /(?<![\w-])(?:font-size|border(?:-(?:top|bottom)-(?:left|right))?-radius)\s*:\s*([^;}]*)/g;
+const SIZE_DECL_RE = /(?<![\w-])(?:font(?:-size)?|border(?:-(?:top|bottom)-(?:left|right))?-radius)\s*:\s*([^;}]*)/g;
+// CSS named colors, matched only inside declaration values (never selectors, strings or var() names).
+const CSS_DECL_RE = /(?<=[{;]\s*)([\w-]+)\s*:([^;{}]*)(?=[;}])/g;
+const NAMED_COLOR_RE =
+  /(?<![\w.#-])(?:white|black|red|green|blue|yellow|orange|purple|pink|gr[ae]y|silver|maroon|olive|lime|aqua|teal|navy|fuchsia|cyan|magenta|gold|brown|violet|indigo|crimson|coral|salmon|whitesmoke|gainsboro|(?:dark|light|dim)(?:gr[ae]y|red|green|blue))(?![\w(-])/gi;
 // Logic modules whose tests would only restate data.
 const COLOCATION_EXEMPT = new Set(["fixtures.js"]);
 
@@ -912,7 +916,7 @@ function cssWithoutTokens(source) {
   // Comments and custom-property declarations (`--token: value;`, where tokens are defined) are blanked, lines kept.
   return source
     .replace(/\/\*[\s\S]*?\*\//g, blankKeepingNewlines)
-    .replace(/--[\w-]+\s*:[^;]*;/g, blankKeepingNewlines);
+    .replace(/(?<=(?:^|[{;])\s*)--[\w-]+\s*:[^;{}]*;?/g, blankKeepingNewlines);
 }
 
 function lineOf(text, index) {
@@ -935,6 +939,15 @@ export function lintStructure(files) {
       const css = cssWithoutTokens(source);
       for (const m of css.matchAll(COLOR_RE)) {
         add(file, lineOf(css, m.index), "raw-color", `raw color \`${m[0]}\` outside a custom-property token`);
+      }
+      for (const decl of css.matchAll(CSS_DECL_RE)) {
+        const [, prop, value] = decl;
+        if (prop === "font" || prop === "font-family") continue; // family names such as `Arial Black`
+        const bare = value.replace(/"[^"]*"|'[^']*'|url\([^)]*\)/g, blankKeepingNewlines);
+        const start = decl.index + decl[0].length - value.length;
+        for (const m of bare.matchAll(NAMED_COLOR_RE)) {
+          add(file, lineOf(css, start + m.index), "raw-color", `named color \`${m[0]}\` outside a custom-property token`);
+        }
       }
       for (const decl of css.matchAll(SIZE_DECL_RE)) {
         for (const m of decl[1].matchAll(SIZE_RE)) {

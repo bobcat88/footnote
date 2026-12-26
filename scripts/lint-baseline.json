@@ -10,6 +10,17 @@
   "py-network-timeout": {},
   "py-shell-true": {},
   "raw-color": {},
-  "raw-size": {},
+  "raw-size": {
+    "apps/launcher/src/activity.css": 1,
+    "apps/launcher/src/base.css": 1,
+    "apps/launcher/src/code.css": 2,
+    "apps/launcher/src/codemap.css": 26,
+    "apps/launcher/src/enterprise.css": 1,
+    "apps/launcher/src/mini.css": 1,
+    "apps/launcher/src/palette.css": 2,
+    "apps/launcher/src/shell.css": 7,
+    "apps/launcher/src/skills.css": 6,
+    "apps/launcher/src/usage.css": 3
+  },
   "undocumented-unsafe": {}
 }

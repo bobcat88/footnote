@@ -116,6 +116,20 @@ class ScaleReceiptDiffTests(unittest.TestCase):
             self.assertFalse(parsed["passed"])
             self.assertEqual(parsed["regressions"][0]["metric"], "warm_recall.p95_ms")
 
+    def test_empty_or_incomparable_receipts_fail_closed(self):
+        cell = make_cell(1000, "plaintext")
+        bare = {"scale": 1000, "mode": "plaintext"}
+        for name, before, after in (
+            ("empty", {"cells": []}, {"cells": []}),
+            ("disjoint", {"cells": [cell]}, {"cells": [make_cell(5000, "plaintext")]}),
+            ("no metrics", {"cells": [bare]}, {"cells": [bare]}),
+        ):
+            with self.subTest(name):
+                report = srd.diff_receipts(before, after)
+                self.assertFalse(report["passed"])
+                self.assertEqual([r["kind"] for r in report["regressions"]], ["no_data"])
+                self.assertNotIn("PASS:", srd.format_report(report))
+
     def test_real_checked_in_receipts_diff_cleanly(self):
         repo = Path(__file__).resolve().parent.parent
         baseline = repo / "docs" / "benchmarks" / "memory-scale-baseline.json"

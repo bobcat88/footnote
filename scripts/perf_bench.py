@@ -856,8 +856,13 @@ def evaluate_compare_gates(
     fail_on_parity: bool = False,
     max_regression_pct: float | None = None,
 ) -> list[str]:
-    """Return gate failure descriptions for opt-in parity and regression checks."""
+    """Return gate failure descriptions: coverage (always), then opt-in parity and regression checks."""
     failures: list[str] = []
+    missing = [name for name in a["ops"] if name not in b["ops"]]
+    if missing:
+        failures.append(f"B is missing expected op(s): {', '.join(missing)}")
+    if not set(a["ops"]) & set(b["ops"]):
+        failures.append("compared 0 ops: A and B share none")
     if fail_on_parity:
         for name in a["ops"]:
             if name in b["ops"] and "result_keys" in a["ops"][name] and "result_keys" in b["ops"][name]:

@@ -428,31 +428,56 @@ pub mod mock_http {
     pub type Routes = Arc<Mutex<HashMap<String, (u16, &'static str, Vec<u8>)>>>;
     pub type Log = Arc<Mutex<Vec<String>>>;
 
+    /// Both loopback families on one port: Windows takes 2 s to refuse `::1` before trying IPv4.
+    fn bind_loopbacks() -> (u16, Vec<TcpListener>) {
+        loop {
+            let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = v4.local_addr().unwrap().port();
+            match TcpListener::bind(("::1", port)) {
+                Ok(v6) => return (port, vec![v4, v6]),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(_) => return (port, vec![v4]), // no IPv6 loopback on this host
+            }
+        }
+    }
+
     /// Spawn a loopback HTTP server handling each request with `handler(path, raw_request) -> raw_http_response`.
     pub fn serve_raw<F>(handler: F) -> (u16, Log)
     where
         F: Fn(&str, &str) -> Vec<u8> + Send + Sync + 'static,
     {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (port, listeners) = bind_loopbacks();
         let log: Log = Arc::default();
         let seen = log.clone();
         let handler = Arc::new(handler);
-        thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let (seen, handler) = (seen.clone(), handler.clone());
-                thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    seen.lock().unwrap().push(path.clone());
-                    let reply = handler(&path, &req);
-                    let _ = stream.write_all(&reply);
-                });
-            }
-        });
+        for listener in listeners {
+            let (seen, handler) = (seen.clone(), handler.clone());
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let (seen, handler) = (seen.clone(), handler.clone());
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                        seen.lock().unwrap().push(path.clone());
+                        let reply = handler(&path, &req);
+                        let _ = stream.write_all(&reply);
+                    });
+                }
+            });
+        }
         (port, log)
+    }
+
+    #[test]
+    fn loopback_server_answers_on_both_families() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            return; // no IPv6 loopback on this host
+        }
+        let (port, _) = serve_routes(Routes::default());
+        std::net::TcpStream::connect(("::1", port)).expect("[::1] must be listening");
+        std::net::TcpStream::connect(("127.0.0.1", port)).expect("127.0.0.1 must be listening");
     }
 
     /// Spawn a loopback HTTP server backed by a mutable `(status, content_type, body)` route map.

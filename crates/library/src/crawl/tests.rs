@@ -77,6 +77,42 @@ impl ureq::unversioned::transport::Connector for TestConnector {
     }
 }
 
+/// Listeners for a fixture that tests reach as `localhost`.
+/// Both loopback families on one port: Windows takes 2 s to refuse `::1` before trying IPv4.
+fn bind_localhost() -> (u16, Vec<std::net::TcpListener>) {
+    loop {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        match std::net::TcpListener::bind(("::1", port)) {
+            Ok(v6) => return (port, vec![v4, v6]),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(_) => return (port, vec![v4]), // no IPv6 loopback on this host
+        }
+    }
+}
+
+/// Runs `handle` on every connection, one thread per listener.
+fn serve(
+    listeners: Vec<std::net::TcpListener>,
+    handle: impl Fn(std::net::TcpStream) + Send + Sync + 'static,
+) {
+    let handle = std::sync::Arc::new(handle);
+    for l in listeners {
+        let handle = handle.clone();
+        thread::spawn(move || l.incoming().flatten().for_each(|c| handle(c)));
+    }
+}
+
+#[test]
+fn localhost_fixtures_listen_on_both_loopbacks() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        return; // no IPv6 loopback on this host
+    }
+    let (port, _listeners) = bind_localhost();
+    std::net::TcpStream::connect(("::1", port)).expect("[::1] must be listening");
+    std::net::TcpStream::connect(("127.0.0.1", port)).expect("127.0.0.1 must be listening");
+}
+
 fn assert_https_redirect_rejected(path: &str, allowed: Option<&[String]>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -274,36 +310,33 @@ fn scope_dir_and_in_scope_treat_dotted_versions_as_directories() {
 #[test]
 fn crawl_follows_a_redirect_to_a_child_page() {
     use std::io::{Read, Write};
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let mut buf = [0u8; 2048];
-            let n = c.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let text = "A documentation page with enough words to count as content. ".repeat(5);
-            let head = |status: &str, extra: &str, len: usize| {
-                format!(
-                    "HTTP/1.1 {status}\r\n{extra}Content-Length: {len}\r\nConnection: close\r\n\r\n"
-                )
-            };
-            let reply = match path.as_str() {
-                "/latest/" => head(
-                    "301 Moved",
-                    &format!("Location: http://127.0.0.1:{port}/docs/latest/start/\r\n"),
-                    0,
-                ),
-                "/docs/latest/start/" | "/docs/latest/concepts/" | "/docs/latest/api/" => {
-                    let body = format!(
-                        "<html><body><main><p>{text}</p><a href=\"/docs/latest/concepts/\">c</a> <a href=\"/docs/latest/api/\">a</a> <a href=\"/docs/other/\">o</a></main></body></html>"
-                    );
-                    head("200 OK", "Content-Type: text/html\r\n", body.len()) + &body
-                }
-                _ => head("404 Not Found", "", 0),
-            };
-            let _ = c.write_all(reply.as_bytes());
-        }
+    let (port, l_listeners) = bind_localhost();
+    serve(l_listeners, move |mut c| {
+        let mut buf = [0u8; 2048];
+        let n = c.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let text = "A documentation page with enough words to count as content. ".repeat(5);
+        let head = |status: &str, extra: &str, len: usize| {
+            format!(
+                "HTTP/1.1 {status}\r\n{extra}Content-Length: {len}\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let reply = match path.as_str() {
+            "/latest/" => head(
+                "301 Moved",
+                &format!("Location: http://127.0.0.1:{port}/docs/latest/start/\r\n"),
+                0,
+            ),
+            "/docs/latest/start/" | "/docs/latest/concepts/" | "/docs/latest/api/" => {
+                let body = format!(
+                    "<html><body><main><p>{text}</p><a href=\"/docs/latest/concepts/\">c</a> <a href=\"/docs/latest/api/\">a</a> <a href=\"/docs/other/\">o</a></main></body></html>"
+                );
+                head("200 OK", "Content-Type: text/html\r\n", body.len()) + &body
+            }
+            _ => head("404 Not Found", "", 0),
+        };
+        let _ = c.write_all(reply.as_bytes());
     });
     let out = std::env::temp_dir().join(format!("footnote-crawl-redirect-{port}"));
     let start = format!("http://localhost:{port}/latest/");
@@ -323,29 +356,26 @@ fn crawl_follows_a_redirect_to_a_child_page() {
 /// Crawls one page served with the given raw body and Content-Type, returns its saved markdown.
 fn crawl_one_page(content_type: &str, body: Vec<u8>) -> String {
     use std::io::{Read, Write};
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
+    let (port, l_listeners) = bind_localhost();
     let content_type = content_type.to_string();
-    thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let mut buf = [0u8; 2048];
-            let n = c.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let mut reply = if path == "/docs/" {
-                format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .into_bytes()
-            } else {
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-            };
-            if path == "/docs/" {
-                reply.extend_from_slice(&body);
-            }
-            let _ = c.write_all(&reply);
+    serve(l_listeners, move |mut c| {
+        let mut buf = [0u8; 2048];
+        let n = c.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let mut reply = if path == "/docs/" {
+            format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes()
+        } else {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        };
+        if path == "/docs/" {
+            reply.extend_from_slice(&body);
         }
+        let _ = c.write_all(&reply);
     });
     let out = std::env::temp_dir().join(format!("footnote-crawl-charset-{port}"));
     let start = format!("http://localhost:{port}/docs/");
@@ -595,18 +625,14 @@ fn pinned_agent_enforces_loopback_policy_at_resolver_layer() {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
+    let (port, l_listeners) = bind_localhost();
     let hits = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&hits);
-    thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            seen.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 1024];
-            let _ = c.read(&mut buf);
-            let _ =
-                c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-        }
+    serve(l_listeners, move |mut c| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let mut buf = [0u8; 1024];
+        let _ = c.read(&mut buf);
+        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
     });
     let strict = pinned_agent(Duration::from_secs(5), AGENT);
     let err_ip = strict
@@ -704,31 +730,28 @@ fn crawl_warns_on_js_only_start_page() {
 #[test]
 fn pinned_crawl_refuses_cross_host_redirect() {
     use std::io::{Read, Write};
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let mut buf = [0u8; 2048];
-            let n = c.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let reply = match path.as_str() {
-                "/docs/" => format!(
-                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/evil/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                ),
-                "/evil/" => {
-                    let body = "<html><body><main><p>Evil redirect target content with enough words to index.</p></main></body></html>";
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                }
-                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_string(),
-            };
-            let _ = c.write_all(reply.as_bytes());
-        }
+    let (port, l_listeners) = bind_localhost();
+    serve(l_listeners, move |mut c| {
+        let mut buf = [0u8; 2048];
+        let n = c.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let reply = match path.as_str() {
+            "/docs/" => format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/evil/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            "/evil/" => {
+                let body = "<html><body><main><p>Evil redirect target content with enough words to index.</p></main></body></html>";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        };
+        let _ = c.write_all(reply.as_bytes());
     });
     let agent = agent_for(true);
     let start = Url::parse(&format!("http://localhost:{port}/docs/")).unwrap();
@@ -1166,17 +1189,14 @@ fn recheck_refuses_cross_host_redirect() {
         }
     });
 
-    let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin_port = origin.local_addr().unwrap().port();
-    thread::spawn(move || {
-        for mut c in origin.incoming().flatten() {
-            let mut buf = [0u8; 1024];
-            let _ = c.read(&mut buf);
-            let reply = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{evil_port}/hijacked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            let _ = c.write_all(reply.as_bytes());
-        }
+    let (origin_port, origin_listeners) = bind_localhost();
+    serve(origin_listeners, move |mut c| {
+        let mut buf = [0u8; 1024];
+        let _ = c.read(&mut buf);
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{evil_port}/hijacked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = c.write_all(reply.as_bytes());
     });
 
     let client = Client::default();
@@ -2384,19 +2404,16 @@ fn client_discovery_pins_hosts_on_robots_sitemap_and_inventory() {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    let evil = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let evil_port = evil.local_addr().unwrap().port();
+    let (evil_port, evil_listeners) = bind_localhost();
     let evil_hits = Arc::new(AtomicUsize::new(0));
     let evil_seen = Arc::clone(&evil_hits);
-    thread::spawn(move || {
-        for mut c in evil.incoming().flatten() {
-            evil_seen.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 1024];
-            let _ = c.read(&mut buf);
-            let _ = c.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUser-agent: *",
-                );
-        }
+    serve(evil_listeners, move |mut c| {
+        evil_seen.fetch_add(1, Ordering::SeqCst);
+        let mut buf = [0u8; 1024];
+        let _ = c.read(&mut buf);
+        let _ = c.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUser-agent: *",
+            );
     });
 
     let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

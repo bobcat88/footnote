@@ -164,6 +164,12 @@ def compare_ram_payloads(before, after, *, max_ws_pct=10.0, max_priv_pct=10.0, m
                         "message": f"{key} {field}: {bv:.1f} -> {av:.1f} MB ({delta:+.1f} MB, {pct_str} > +{limit:.1f}%)",
                     })
         rows.append(row)
+    # Fail closed: a comparison that measured nothing is not a pass.
+    if not any(row[field]["delta_mb"] is not None for row in rows for field in ("ws", "priv")):
+        regressions.append({
+            "metric": "medians_mb",
+            "message": "no comparable state: the payloads share no state with a value on both sides",
+        })
     return {
         "thresholds": {
             "max_ws_pct": max_ws_pct,

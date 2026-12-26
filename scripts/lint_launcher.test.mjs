@@ -192,6 +192,48 @@ describe("lint_launcher ratcheted rules (#327)", () => {
     assert.deepEqual(good, []);
   });
 
+  it("flags a rule that follows a token declaration with no trailing semicolon", () => {
+    const found = lintStructure([{ path: `${SRC}/a.css`, source: `:root { --x: 1 }
+.a { color: #abc; }
+` }]);
+    assert.deepEqual(rulesOf(found), ["raw-color:a.css:2"]);
+  });
+
+  it("flags raw sizes in font shorthands", () => {
+    const found = lintStructure([
+      { path: `${SRC}/a.css`, source: `.a { font: 600 13px/1.4 var(--sans); }
+.b { font: var(--t-m) var(--sans); }
+` },
+    ]);
+    assert.deepEqual(rulesOf(found), ["raw-size:a.css:1"]);
+  });
+
+  it("flags named colors in CSS values only", () => {
+    const bad = lintStructure([
+      { path: `${SRC}/a.css`, source: `.a { color: white }
+.b { border: 1px solid Black; }
+` },
+    ]);
+    assert.deepEqual(rulesOf(bad), ["raw-color:a.css:1", "raw-color:a.css:2"]);
+    const good = lintStructure([
+      {
+        path: `${SRC}/a.css`,
+        source:
+          `.red:hover { white-space: nowrap; color: var(--white); background: transparent; }
+.a::after { content: "white"; font-family: Arial Black; }
+`,
+      },
+    ]);
+    assert.deepEqual(good, []);
+  });
+
+  it("points color and size help at tokens.css", () => {
+    for (const rule of ["raw-color", "raw-size"]) {
+      assert.match(RATCHET_HELP[rule], /apps\/launcher\/src\/tokens\.css/);
+      assert.doesNotMatch(RATCHET_HELP[rule], /styles\.css/);
+    }
+  });
+
   it("ratchet: growth and new files fail with every site, equal passes, lower is stale", () => {
     const f = (file, line) => ({ file, line, col: 1, rule: "raw-color", message: "raw color" });
     const findings = [f("a.css", 1), f("a.css", 5), f("b.css", 2)];

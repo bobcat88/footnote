@@ -52,7 +52,7 @@ def get_engine(name: str, lab_json: str | None = None):
 def harness_hash() -> str:
     """One hash over every file that decides a result: a receipt is only comparable to receipts with the same value."""
     h = hashlib.sha256()
-    for name in ("metrics.py", "fetch.py", "engines.py", "run.py", "run_lme.py", "convert_parquet.py", "lab/lab.py", "lab/models.py"):
+    for name in ("metrics.py", "fetch.py", "engines.py", "run.py"):
         h.update(name.encode() + (HERE / name).read_bytes())
     return h.hexdigest()
 
