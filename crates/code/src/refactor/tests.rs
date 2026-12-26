@@ -1213,9 +1213,10 @@ fn apply_plan_reindex_failure_reports_reindexed_false() {
     write_file(t.path(), "src/lib.rs", "pub fn alpha() -> u32 { 1 }\n");
     let bad_db = t.path().join("not-a-sqlite-db.db");
     fs::write(&bad_db, b"corrupt database header").unwrap();
-    let mut perms = fs::metadata(&bad_db).unwrap().permissions();
-    perms.set_readonly(true);
-    fs::set_permissions(&bad_db, perms).unwrap();
+    // Occupy the graph lock path with a directory so `crate::sync::sync` fails
+    // deterministically on POSIX (where chmod 0444 on a file in a writable
+    // directory still permits atomic rename, and under root) and Windows.
+    fs::create_dir(crate::sync::lock_path(&bad_db)).unwrap();
 
     let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "alpha", "omega").unwrap();
     assert!(plan.safe);
