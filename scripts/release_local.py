@@ -643,64 +643,89 @@ def build_dist_artifacts(
     """dist's archives and shell/PowerShell installers, as the CI release builds them: Linux in WSL, Windows here, then
     the global files. The installers carry each archive's checksum, so dist's Windows zip replaces the hand-made one."""
     tag = f"v{version}"
+    workspace_dist_dir = root / "target" / "distrib"
     dist_dir = target_dir / "distrib"
+    same_dist = dist_dir.resolve() == workspace_dist_dir.resolve()
     # Linux output is staged apart and merged before the global step, so the Windows build cannot clear it.
     linux_dir = target_dir / "distrib-linux"
-    for folder in (dist_dir, linux_dir):
+    folders = (workspace_dist_dir, linux_dir) if same_dist else (workspace_dist_dir, dist_dir, linux_dir)
+    for folder in folders:
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True, exist_ok=True)
     dist_env = {"CARGO_TARGET_DIR": str(target_dir)}
-    _run(
-        [sys.executable, str(root / "scripts" / "dist_gitlab_hosting.py"), tag, "--dist-dir", str(dist_dir)],
-        cwd=root,
-        runner=runner,
-    )
-    linux_script = (
-        _WSL_PREAMBLE
-        + "tmp=/tmp/footnote-dist-linux; "
-        + 'trap "rm -rf $tmp" EXIT; '
-        + 'rm -rf "$tmp" && mkdir -p "$tmp/distrib"; '
-        + f"out={shlex.quote(_win_to_wsl_path(linux_dir))}; "
-        + f'cp {shlex.quote(_win_to_wsl_path(dist_dir))}/gitlab-hosting-dist-manifest.json "$tmp/distrib/"; '
-        + f"cd {shlex.quote(_win_to_wsl_path(root))}; "
-        + f'CARGO_TARGET_DIR="$tmp" dist build --tag={tag} --print=linkage --output-format=json --artifacts=local '
-        + f'--target={LINUX_TARGET} > "$tmp/manifest.json"; '
-        + 'rm -f "$tmp/distrib/gitlab-hosting-dist-manifest.json"; '
-        + 'find "$tmp/distrib" -maxdepth 1 -type f -exec cp {} "$out/" \\; ; '
-        + f'cp "$tmp/manifest.json" "$out/{LINUX_TARGET}-dist-manifest.json"'
-    )
-    _run(_wsl_cmd(linux_script), cwd=root, runner=runner)
-    for args, manifest in (
-        (["--print=linkage", "--artifacts=local", f"--target={WINDOWS_TARGET}"], f"{WINDOWS_TARGET}-dist-manifest.json"),
-        (["--artifacts=global"], "dist-manifest.json"),
-    ):
-        if manifest == "dist-manifest.json":
-            shutil.copytree(linux_dir, dist_dir, dirs_exist_ok=True)
-        proc = _run(
-            ["dist", "build", f"--tag={tag}", "--output-format=json", *args],
-            cwd=root, env=dist_env, capture=True, runner=runner,
+    try:
+        # cargo-dist 0.34.0 reads gitlab-hosting-dist-manifest.json from <root>/target/distrib even when CARGO_TARGET_DIR is set.
+        _run(
+            [sys.executable, str(root / "scripts" / "dist_gitlab_hosting.py"), tag, "--dist-dir", str(workspace_dist_dir)],
+            cwd=root,
+            runner=runner,
         )
-        (dist_dir / manifest).write_text(proc.stdout, encoding="utf-8", newline="\n")
+        if not same_dist:
+            shutil.copy2(
+                workspace_dist_dir / "gitlab-hosting-dist-manifest.json",
+                dist_dir / "gitlab-hosting-dist-manifest.json",
+            )
+        wsl_root = _win_to_wsl_path(root)
+        linux_script = (
+            _WSL_PREAMBLE
+            + "tmp=/tmp/footnote-dist-linux; "
+            + 'trap "rm -rf $tmp" EXIT; '
+            + 'rm -rf "$tmp" && mkdir -p "$tmp/distrib"; '
+            + f"out={shlex.quote(_win_to_wsl_path(linux_dir))}; "
+            + f"root={shlex.quote(wsl_root)}; "
+            + 'cp "$root/target/distrib/gitlab-hosting-dist-manifest.json" "$tmp/distrib/"; '
+            + 'cd "$root"; '
+            + f'CARGO_TARGET_DIR="$tmp" dist build --tag={tag} --print=linkage --output-format=json --artifacts=local '
+            + f'--target={LINUX_TARGET} > "$tmp/manifest.json"; '
+            + 'for d in "$tmp/distrib" "$root/target/distrib"; do '
+            + '  if [ -d "$d" ]; then '
+            + '    find "$d" -maxdepth 1 -type f ! -name "gitlab-hosting-dist-manifest.json" -exec cp {} "$out/" \\; ; '
+            + '  fi; '
+            + 'done; '
+            + f'cp "$tmp/manifest.json" "$out/{LINUX_TARGET}-dist-manifest.json"'
+        )
+        _run(_wsl_cmd(linux_script), cwd=root, runner=runner)
+        for args, manifest in (
+            (["--print=linkage", "--artifacts=local", f"--target={WINDOWS_TARGET}"], f"{WINDOWS_TARGET}-dist-manifest.json"),
+            (["--artifacts=global"], "dist-manifest.json"),
+        ):
+            if manifest == "dist-manifest.json":
+                shutil.copytree(linux_dir, workspace_dist_dir, dirs_exist_ok=True)
+                if not same_dist:
+                    shutil.copytree(linux_dir, dist_dir, dirs_exist_ok=True)
+            proc = _run(
+                ["dist", "build", f"--tag={tag}", "--output-format=json", *args],
+                cwd=root, env=dist_env, capture=True, runner=runner,
+            )
+            (workspace_dist_dir / manifest).write_text(proc.stdout, encoding="utf-8", newline="\n")
+            if not same_dist:
+                (dist_dir / manifest).write_text(proc.stdout, encoding="utf-8", newline="\n")
+                for src in dist_dir.iterdir():
+                    if src.is_file() and src.name != "gitlab-hosting-dist-manifest.json":
+                        shutil.copy2(src, workspace_dist_dir / src.name)
 
-    package_url = f'{GENERIC_PACKAGE_URL}/{version}"'
-    for name in ("footnote-installer.sh", "footnote-installer.ps1"):
-        installer = dist_dir / name
-        if not installer.is_file() or package_url not in installer.read_text(encoding="utf-8"):
-            raise ReleaseError(f"dist's {name} is missing or does not download from the generic package {version}")
-    for name in (f"footnote-{LINUX_TARGET}.tar.xz", f"footnote-{WINDOWS_TARGET}.zip"):
-        if not (dist_dir / name).is_file():
-            raise ReleaseError(f"dist did not produce {name}")
+        package_url = f'{GENERIC_PACKAGE_URL}/{version}"'
+        for name in ("footnote-installer.sh", "footnote-installer.ps1"):
+            installer = workspace_dist_dir / name
+            if not installer.is_file() or package_url not in installer.read_text(encoding="utf-8"):
+                raise ReleaseError(f"dist's {name} is missing or does not download from the generic package {version}")
+        for name in (f"footnote-{LINUX_TARGET}.tar.xz", f"footnote-{WINDOWS_TARGET}.zip"):
+            if not (workspace_dist_dir / name).is_file():
+                raise ReleaseError(f"dist did not produce {name}")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    copied: list[Path] = []
-    for src in sorted(dist_dir.iterdir()):
-        # package_and_sign writes every checksum and sha256.sum itself, over the whole release.
-        # The merged dist-manifest.json is part of the release, as in CI; the per-platform ones are not.
-        if not src.is_file() or src.name.endswith(("-dist-manifest.json", ".sha256")) or src.name == "sha256.sum":
-            continue
-        shutil.copy2(src, out_dir / src.name)
-        copied.append(out_dir / src.name)
-    return copied
+        out_dir.mkdir(parents=True, exist_ok=True)
+        copied: list[Path] = []
+        for src in sorted(workspace_dist_dir.iterdir()):
+            # package_and_sign writes every checksum and sha256.sum itself, over the whole release.
+            # The merged dist-manifest.json is part of the release, as in CI; the per-platform ones are not.
+            if not src.is_file() or src.name.endswith(("-dist-manifest.json", ".sha256")) or src.name == "sha256.sum":
+                continue
+            shutil.copy2(src, out_dir / src.name)
+            copied.append(out_dir / src.name)
+        return copied
+    finally:
+        if not same_dist:
+            shutil.rmtree(workspace_dist_dir, ignore_errors=True)
 
 
 def check_release_tools(

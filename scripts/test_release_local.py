@@ -1725,6 +1725,48 @@ class TestReleaseProvenance(unittest.TestCase):
                 self.tmp, "0.43.0", out, target_dir=self.tmp / "target", runner=runner
             )
 
+    def test_dist_stages_hosting_manifest_in_workspace_target_when_target_dir_differs(self) -> None:
+        good = "https://gitlab.com/api/v4/projects/89605021/packages/generic/footnote/0.43.0"
+        ws_dist = self.tmp / "target" / "distrib"
+        short_target = self.tmp / "short-target"
+        linux_dir = short_target / "distrib-linux"
+        out = self.tmp / "out"
+        out.mkdir()
+
+        def runner(cmd, **kwargs):
+            if "dist_gitlab_hosting.py" in str(cmd):
+                idx = cmd.index("--dist-dir")
+                d = Path(cmd[idx + 1])
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "gitlab-hosting-dist-manifest.json").write_text("{}", encoding="utf-8")
+            elif cmd[0] == "wsl":
+                self.assertTrue((ws_dist / "gitlab-hosting-dist-manifest.json").is_file())
+                (linux_dir / "footnote-x86_64-unknown-linux-gnu.tar.xz").write_bytes(b"linux")
+            elif cmd[0] == "dist":
+                self.assertTrue((ws_dist / "gitlab-hosting-dist-manifest.json").is_file())
+                if "--artifacts=local" in cmd:
+                    (ws_dist / "footnote-x86_64-pc-windows-msvc.zip").write_bytes(b"dist-zip")
+                elif "--artifacts=global" in cmd:
+                    for name in ("footnote-installer.sh", "footnote-installer.ps1"):
+                        (ws_dist / name).write_text(f'url="{good}"', encoding="utf-8")
+                    (ws_dist / "sha256.sum").write_bytes(b"dist sums")
+            return _ok(cmd, "{}")
+
+        built = release_local.build_dist_artifacts(
+            self.tmp, "0.43.0", out, target_dir=short_target, runner=runner
+        )
+        self.assertEqual(
+            sorted(p.name for p in built),
+            [
+                "dist-manifest.json",
+                "footnote-installer.ps1",
+                "footnote-installer.sh",
+                "footnote-x86_64-pc-windows-msvc.zip",
+                "footnote-x86_64-unknown-linux-gnu.tar.xz",
+            ],
+        )
+        self.assertFalse(ws_dist.exists())
+
     def test_release_tools_fail_closed_unless_opted_out(self) -> None:
         with mock.patch.object(release_local, "find_inno_setup", return_value=None):
             with self.assertRaisesRegex(release_local.ReleaseError, "--no-installer"):
