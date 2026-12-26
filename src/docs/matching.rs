@@ -1,10 +1,14 @@
 #[cfg(feature = "memory")]
 use super::status;
 use super::{
-    Path, PathBuf, Result, Value, chunk_count, effort, entries, is_paused, json, now_with_queue,
-    ordered_queue_with, status_with_conn,
+    Path, PathBuf, Result, Value, chunk_count, counts_status, effort, entries, is_paused, json,
+    live_status, now_with_queue, ordered_queue_with, read_embed_counts,
 };
+use footnote_core::config::FileStamp;
 use footnote_library::crawl;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub(crate) type ProjectLibs = Vec<(String, Vec<(String, String)>)>;
 
@@ -249,6 +253,210 @@ pub(crate) fn ready_direct_sites_from(
     ready_sites_from(state, entries, libs, false, skip)
 }
 
+/// What `docs list` reads from one corpus database.
+#[derive(Clone, Copy)]
+struct CorpusMeta {
+    pages: Option<i64>,
+    index: Option<&'static str>,
+    /// Indexed chunks, embedded chunks and all chunks; `None` when they cannot be read.
+    counts: Option<(i64, i64, i64)>,
+}
+
+/// Everything a cached [`CorpusMeta`] was read from, apart from the index lock, which is asked for each time.
+#[derive(PartialEq, Eq)]
+struct CorpusStamp {
+    /// The database, its `-wal`, its derived index folder and that folder's `footnote.json`.
+    files: [FileStamp; 4],
+    /// The start of `-wal` and, on Windows, of `-shm`: NTFS may hold back the write time of a file a writer keeps
+    /// open, and these change on a WAL restart and on every commit.
+    headers: [Vec<u8>; 2],
+}
+
+/// More corpora than any library holds; an entry is a few hundred bytes.
+const MAX_CACHED_CORPORA: usize = 4096;
+/// Corpora probed side by side.
+const PROBE_WORKERS: usize = 8;
+
+static CACHE: Mutex<BTreeMap<PathBuf, (CorpusStamp, CorpusMeta)>> = Mutex::new(BTreeMap::new());
+
+fn cache() -> MutexGuard<'static, BTreeMap<PathBuf, (CorpusStamp, CorpusMeta)>> {
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Databases `docs list` opened, so a test can tell a cached corpus from a reopened one.
+#[cfg(test)]
+static OPENS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// `None` for a link or a file that cannot be read.
+fn head(path: &Path, len: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    match std::fs::File::open(path) {
+        Ok(file) => file.take(len).read_to_end(&mut out).ok().map(|_| out),
+        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some(out),
+    }
+}
+
+/// The stamp of `db` as it is now, or `None` when this corpus must be read afresh: a link anywhere `list` would refuse
+/// one, a file that cannot be read, or one written too recently to tell from the next write.
+fn corpus_stamp(db: &Path) -> Option<CorpusStamp> {
+    let index = suffixed(db, ".tantivy");
+    let lock = suffixed(db, ".tantivy.lock");
+    let stamp = |meta: std::io::Result<std::fs::Metadata>| {
+        let stamp = match meta {
+            Ok(meta) if footnote_core::is_link_meta(&meta) => return None,
+            Ok(meta) => FileStamp::from_metadata(&meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileStamp::missing(),
+            Err(_) => return None,
+        };
+        stamp.is_cacheable().then_some(stamp)
+    };
+    let wal = suffixed(db, "-wal");
+    let files = [
+        stamp(footnote_core::no_links_leaf_meta(db).ok()?)?,
+        stamp(std::fs::symlink_metadata(&wal))?,
+        stamp(std::fs::symlink_metadata(&index))?,
+        stamp(std::fs::symlink_metadata(index.join("footnote.json")))?,
+    ];
+    if footnote_core::is_link(&lock) {
+        return None;
+    }
+    let wal_head = if files[1].exists {
+        head(&wal, 32)?
+    } else {
+        Vec::new()
+    };
+    // Windows only: on Unix, closing any descriptor of `-shm` drops the locks SQLite holds on it in this process.
+    #[cfg(windows)]
+    let shm_head = {
+        let shm = suffixed(db, "-shm");
+        if footnote_core::is_link(&shm) {
+            return None;
+        }
+        head(&shm, 48)?
+    };
+    #[cfg(not(windows))]
+    let shm_head = Vec::new();
+    Some(CorpusStamp {
+        files,
+        headers: [wal_head, shm_head],
+    })
+}
+
+/// Whether a build or an extension holds the lock of `db`'s derived index, as `lexical::index_state` asks it.
+fn index_is_locked(db: &Path) -> bool {
+    std::fs::File::open(suffixed(db, ".tantivy.lock")).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
+/// Open `db` and read it. The flag says whether every read answered, so that the result may be kept.
+fn read_corpus(db: &Path) -> (CorpusMeta, bool) {
+    #[cfg(test)]
+    OPENS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(db.to_path_buf());
+    let Ok(c) = crate::app::open(db, false) else {
+        let unreadable = CorpusMeta {
+            pages: None,
+            index: None,
+            counts: None,
+        };
+        return (unreadable, false);
+    };
+    let pages = c.query_row(
+        "SELECT count(*) FROM sources WHERE status='indexed'",
+        [],
+        |r| r.get::<_, i64>(0),
+    );
+    // The keyword index, read without building it (#425): `null` when the database cannot be read.
+    let index = crate::lexical::index_state(&c);
+    let counts = read_embed_counts(&c, true);
+    let keep = pages.is_ok()
+        && counts.is_ok()
+        && match &index {
+            Ok(Some(crate::lexical::IndexState::Building)) => false,
+            // Also what an unreadable `footnote.json` reads as, which may pass.
+            Ok(Some(crate::lexical::IndexState::Missing)) => {
+                !suffixed(db, ".tantivy").join("footnote.json").exists()
+            }
+            state => state.is_ok(),
+        };
+    let meta = CorpusMeta {
+        pages: pages.ok(),
+        index: index.ok().flatten().map(crate::lexical::IndexState::as_str),
+        counts: counts.ok(),
+    };
+    (meta, keep)
+}
+
+/// [`read_corpus`], or what it read before from the same files.
+fn corpus_meta(db: &Path) -> CorpusMeta {
+    // Stamped before the read, so a change made during it is seen next time.
+    let stamp = corpus_stamp(db);
+    if let Some(stamp) = &stamp {
+        let hit = cache()
+            .get(db)
+            .and_then(|(then, meta)| (then == stamp).then_some(*meta));
+        if let Some(mut meta) = hit {
+            if meta.index.is_some() && index_is_locked(db) {
+                meta.index = Some(crate::lexical::IndexState::Building.as_str());
+            }
+            return meta;
+        }
+    }
+    let (meta, keep) = read_corpus(db);
+    let mut cached = cache();
+    match stamp {
+        Some(stamp) if keep => {
+            if cached.len() >= MAX_CACHED_CORPORA && !cached.contains_key(db) {
+                cached.pop_first();
+            }
+            cached.insert(db.to_path_buf(), (stamp, meta));
+        }
+        _ => {
+            cached.remove(db);
+        }
+    }
+    meta
+}
+
+/// `probe` every item on a few threads; the results keep the items' order.
+fn side_by_side<T: Sync, R: Send>(items: &[T], probe: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..items.len().min(PROBE_WORKERS))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        done.push((i, probe(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 pub fn list(state: &Path) -> Result<Value> {
     // Unordered: the queue is ordered below from the chunk counts read while each database is open anyway.
     let mut now = now_with_queue(state, false);
@@ -260,35 +468,36 @@ pub fn list(state: &Path) -> Result<Value> {
     });
     let mut usage_cache: std::collections::HashMap<String, (Option<String>, Vec<String>)> =
         std::collections::HashMap::new();
-    // One open per database. A queued one is read without its position, which needs every queued size first.
+    // At most one open per database, none for an unchanged one. A queued database is read without its position, which
+    // needs every queued size first.
     let mut sizes: std::collections::HashMap<PathBuf, i64> = std::collections::HashMap::new();
     let unordered = std::mem::take(&mut now.queue);
-    let probed: Vec<_> = entries(state)
+    let found = entries(state);
+    let read = side_by_side(&found, |(_, _, db)| {
+        let quarantined_path = db.with_extension("pages").join("quarantined.json");
+        let quarantined: Vec<crawl::QuarantinedPage> = footnote_core::no_links(&quarantined_path)
+            .and_then(|()| footnote_core::bounded_read(&quarantined_path))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        (corpus_meta(db), std::fs::metadata(db).ok(), quarantined)
+    });
+    let probed: Vec<_> = found
         .into_iter()
-        .map(|(site, version, db)| {
-            let conn = crate::app::open(&db, false).ok();
-            let pages: Option<i64> = conn.as_ref().and_then(|c| {
-                c.query_row(
-                    "SELECT count(*) FROM sources WHERE status='indexed'",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()
-            });
-            // The keyword index, read without building it (#425): `null` when the database cannot be read.
-            let index = conn
-                .as_ref()
-                .and_then(|c| crate::lexical::index_state(c).ok().flatten())
-                .map(crate::lexical::IndexState::as_str);
+        .zip(read)
+        .map(|((site, version, db), (corpus, meta, quarantined))| {
             if unordered.contains(&db) {
-                let chunks = conn.as_ref().and_then(|c| {
-                    c.query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
-                        .ok()
-                });
-                sizes.insert(db.clone(), chunks.unwrap_or(0));
+                sizes.insert(db.clone(), corpus.counts.map_or(0, |(_, _, all)| all));
             }
-            let progress = status_with_conn(&db, &now, conn.as_ref(), false).0;
-            (site, version, db, pages, index, progress)
+            // A running or queued job is asked for every time; only the database's own counts are remembered.
+            let progress = live_status(&db, &now).unwrap_or_else(|| {
+                corpus
+                    .counts
+                    .map_or(("unreadable", None), |(chunks, embedded, _)| {
+                        counts_status(chunks, embedded)
+                    })
+            });
+            (site, version, db, corpus, progress, meta, quarantined)
         })
         .collect();
     if !unordered.is_empty() {
@@ -299,7 +508,7 @@ pub fn list(state: &Path) -> Result<Value> {
     }
     let rows: Vec<Value> = probed
         .into_iter()
-        .map(|(site, version, db, pages, index, mut progress)| {
+        .map(|(site, version, db, corpus, mut progress, meta, quarantined_list)| {
             // `status_with_conn`'s order: a running job wins, then the queue, then the database's own counts.
             if progress.0 != "embedding"
                 && now.has_running_embed()
@@ -307,7 +516,6 @@ pub fn list(state: &Path) -> Result<Value> {
             {
                 progress = ("queued", Some((pos as u64 + 1, now.queue.len() as u64)));
             }
-            let meta = std::fs::metadata(&db).ok();
             let date = meta
                 .as_ref()
                 .and_then(|m| m.modified().ok())
@@ -318,14 +526,7 @@ pub fn list(state: &Path) -> Result<Value> {
                 (s, Some((d, t))) => format!("{s} {d}/{t}"),
                 (s, None) => s.to_string(),
             };
-            let mut v = json!({"site": site, "version": version, "state": state_text, "pages": pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db, "index": index});
-            let quarantined_path = db.with_extension("pages").join("quarantined.json");
-            let quarantined_list: Vec<crawl::QuarantinedPage> =
-                footnote_core::no_links(&quarantined_path)
-                    .and_then(|()| footnote_core::bounded_read(&quarantined_path))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or_default();
+            let mut v = json!({"site": site, "version": version, "state": state_text, "pages": corpus.pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db, "index": corpus.index});
             v["quarantined"] = json!(quarantined_list.len());
             if !quarantined_list.is_empty() {
                 v["quarantined_pages"] = json!(quarantined_list);
@@ -357,9 +558,116 @@ pub fn list(state: &Path) -> Result<Value> {
     }))
 }
 
+/// Drop what `list` remembers about the corpora under `state`.
+#[cfg(test)]
+fn forget(state: &Path) {
+    cache().retain(|db, _| !db.starts_with(state));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn corpus(state: &Path, site: &str) -> PathBuf {
+        let db = state.join("docs").join(site).join("1.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let c = crate::app::open(&db, true).unwrap();
+        add_page(&c, "a", "alpha");
+        crate::lexical::sync(&c).unwrap();
+        db
+    }
+
+    fn add_page(c: &rusqlite::Connection, path: &str, text: &str) {
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('r',?1,'h',1,'indexed','md')",
+            [path],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,line,heading,text) VALUES(last_insert_rowid(),1,?1,?1)",
+            [text],
+        )
+        .unwrap();
+    }
+
+    fn opens(db: &Path) -> usize {
+        OPENS.lock().unwrap().iter().filter(|p| *p == db).count()
+    }
+
+    /// A file written within the last 50 ms is never cached.
+    fn settle() {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+
+    /// The listing once the cache is warm: the first read of a WAL database may create its `-wal`, itself a change.
+    fn warm(state: &Path) -> Value {
+        settle();
+        list(state).unwrap();
+        settle();
+        list(state).unwrap()
+    }
+
+    fn row<'a>(listed: &'a Value, site: &str) -> &'a Value {
+        listed["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["site"] == site)
+            .unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_corpus_is_listed_without_reopening_its_database() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let dbs = [corpus(state, "one"), corpus(state, "two")];
+        let first = warm(state);
+        let before = dbs.each_ref().map(|db| opens(db));
+        assert_eq!(list(state).unwrap(), first);
+        assert_eq!(dbs.each_ref().map(|db| opens(db)), before);
+    }
+
+    /// Every change is made while the corpus is cached, and the cached listing must match an uncached one.
+    #[test]
+    fn a_changed_corpus_or_index_is_read_again() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let db = corpus(state, "one");
+        assert_eq!(row(&warm(state), "one")["pages"], 1);
+        assert_eq!(row(&warm(state), "one")["index"], "built");
+
+        // A writer that stays open leaves its rows in the `-wal`.
+        let writer = crate::app::open(&db, true).unwrap();
+        add_page(&writer, "b", "beta");
+        settle();
+        let changed = list(state).unwrap();
+        assert_eq!(row(&changed, "one")["pages"], 2, "{changed}");
+        assert_eq!(row(&changed, "one")["index"], "stale", "{changed}");
+
+        // Only the derived index changes.
+        warm(state);
+        crate::lexical::sync(&writer).unwrap();
+        settle();
+        assert_eq!(row(&list(state).unwrap(), "one")["index"], "built");
+
+        // A build holding the index lock is seen on a cached corpus, and forgotten when it lets go.
+        warm(state);
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("{}.tantivy.lock", db.display()))
+            .unwrap();
+        lock.lock().unwrap();
+        assert_eq!(row(&list(state).unwrap(), "one")["index"], "building");
+        lock.unlock().unwrap();
+        assert_eq!(row(&list(state).unwrap(), "one")["index"], "built");
+
+        // Cached and uncached listings are the same value.
+        drop(writer);
+        let cached = warm(state);
+        forget(state);
+        assert_eq!(list(state).unwrap(), cached);
+    }
 
     fn link_dir(target: &Path, link: &Path) -> bool {
         #[cfg(windows)]
