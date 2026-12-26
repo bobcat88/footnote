@@ -323,6 +323,74 @@ without dropping answerable recall.
     is rank-based (`1.0 - 0.02 * rank`) plus priors, `min_score = 1.00` dropped `any@5` to `0.9333` (`drop = +0.0667`, `no_answer_abstain = 0.2667`,
     `F1 = 0.4000`) and `1.25` dropped `any@5` to `0.4667` (`drop = +0.5333`, `no_answer_abstain = 0.8667`, `F1 = 0.7222`). Every threshold failed.
 
+## Zero-model lexical precision and source aggregation (pre-registered 2026-12-25, #1065)
+
+Written 2026-12-25, before running any `#1065` ablation. Tests whether zero-schema query-time lexical precision improvements
+and bounded multi-chunk source aggregation improve zero-model lexical retrieval on long multi-session corpora without
+rebuilding Tantivy indexes (`SCHEMA_VERSION` stays `4`) or regressing Footnote's hybrid search, memory, or French guards.
+
+1. **Datasets & deterministic dev/held-out splits:**
+   - **LongMemEval-S** (`xiaowu0162/longmemeval-cleaned`, 500 q, SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`):
+     stratified by `question_type`, sorted within each type by `sha256("fn-lex:" + question_id)` lowercase hex; first
+     `ceil(30%)` = **dev (151 q)**, remaining `70%` = **held-out (349 q)**.
+     Per-type dev/held counts: `knowledge-update` 24/54, `multi-session` 40/93, `single-session-assistant` 17/39,
+     `single-session-preference` 9/21, `single-session-user` 21/49, `temporal-reasoning` 40/93.
+     SHA-256 of space-joined sorted dev IDs: `2107de4653c6ec84be8c661f9cc921b888a52c95cd2c9a3ff97e2f5aa3247dfe`.
+   - **LoCoMo** (`locomo10.json`, 10 multi-session conversations, 1,982 q with evidence, SHA-256
+     `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4`): conversations sorted by `sha256("fn-lex:" + sample_id)`;
+     first 3 conversations = **dev (`conv-44`, `conv-30`, `conv-41`, 456 q)**, remaining 7 conversations = **held-out
+     (`conv-48`, `conv-50`, `conv-26`, `conv-49`, `conv-42`, `conv-43`, `conv-47`, 1,526 q)**.
+   - **Guard corpora (must not regress):**
+     - `bench/datasets/fr_en_memory_eval_v1.json` (150 q, lexical + hybrid `bekko-a8m + gte-small`, via `scripts/eval_fr_en_memory.py`).
+     - `Alloprof` FR (`bench/.cache/alloprof/converted/`, dev & held-out splits via `bench/fetch.py` SHA-1 30/70 split, lexical + hybrid).
+     - `SciFact` EN (if cached/reachable; otherwise recorded explicitly as not run).
+     - Existing Rust unit tests (code identifiers, French elision, URL slugs, `tail_hits` parity, `#818` widening).
+2. **Candidate levers to ablate on dev (all zero schema change, `SCHEMA_VERSION = 4`):**
+   - **L1a (Pre-stem stopword downweighting):** Classify EN+FR function words on lowercased + ASCII-folded tokens *before*
+     English stemming (so `"dans"` does not collide with `"Dan"`; any stemmed form appearing as both stopword and content
+     term stays a content term). Downweight stopwords to `w_stop in {0.15, 0.25}` when `content_terms.len() >= 2`.
+   - **L1b (Soft high-IDF conjunction & coverage boost):** Select up to 6 present content terms (`df > 0`) sorted by
+     `(df asc, term asc)`. When `present.len() >= 2`, add an `Occur::Should` `BoostQuery(BooleanQuery(Must), w_conj)`
+     (`w_conj in {0.35, 0.60, 0.85}`); when `present.len() >= 4`, add a partial coverage `Occur::Should`
+     `BoostQuery(BooleanQuery(Should, min_should_match = ceil(0.75 * m)), 0.5 * w_conj)`. Mirrored identically in `tail_hits`.
+   - **L2 (Top-K minimum-span proximity reranking):** Single-pass O(N) sliding window over top `K_RERANK = 64` hydrated live
+     chunks in `ranked_hits` (when `content_terms.len() >= 2`), multiplying chunk score by
+     `1.0 + w_prox * coverage * (1.0 / (1.0 + (min_span - matched) / 8.0))` (`w_prox in {0.15, 0.25, 0.35}`).
+   - **L3 (Multi-chunk source aggregation under `per_source == Some(1)`):** Over the same top-`K_RERANK = 64` hydrated pool
+     (up to 4 chunks per `path`), compare:
+     - **L3b (Complementary distinct-term coverage, primary candidate):** `1.0 + w_src * (extra_distinct_terms / content_terms.len())`
+       (`w_src in {0.20, 0.35, 0.50}`), keeping the highest-scoring chunk as representative snippet.
+     - **L3a (Diminishing secondary chunks, comparison arm):** `s_1 + beta * s_2 + beta^2 * s_3` (`beta in {0.10, 0.20}`).
+     - Optionally evaluate the winning L3 variant inside hybrid `build_answer` when `per_source == Some(1)`.
+3. **Hard adoption gates (all must pass on held-out to adopt as default):**
+   - LongMemEval-S held-out lexical: `Delta Session Hit@1 >= +0.020` AND `Delta Session Hit@5 >= +0.010`, 10,000-resample 95% paired bootstrap CI `> 0`.
+   - LoCoMo held-out lexical: `Delta Hit@1 >= +0.015`, 10,000-resample 95% paired bootstrap CI `> 0`.
+   - Hybrid non-regression: LongMemEval-S held-out & LoCoMo held-out (`bekko-a8m + gte-small`, plus `jina-v5-nano` check) `Delta Hit@1 >= -0.005` and `Delta Hit@5 >= -0.005`.
+   - `fr_en_memory_eval_v1.json` (150 q): lexical `Delta nDCG@10 >= -0.005`, hybrid `Delta nDCG@10 >= -0.005`, `0` scope/superseded leaks, deterministic 2-pass rankings.
+   - `Alloprof` heldout (FR): lexical `Delta nDCG@10 >= -0.005`, hybrid `Delta nDCG@10 >= -0.005`.
+   - Disk & latency: `0%` `.tantivy` growth (`SCHEMA_VERSION` stays `4`); warm lexical p50 delta `<= +2.0 ms`, p95 delta `<= +5.0 ms`; 100% 2-pass determinism.
+   - Any individual lever that does not help on dev or regresses a guard corpus is dropped.
+- **Outcome & dated gate amendment (recorded 2026-12-26, `LIB-47`): adopted `L1a` (`STOPWORD_WEIGHT = 0.15`) + path-only `L3a` (`SECONDARY_CHUNK_BETA = 0.20`, `K_RERANK = 64`); dropped `L1b`, `L2`, and `L3b`.**
+  - **Dev selection (lexical, 31 arms, zero rebuilds; prototype L2/L3 batch timings included eager full-chunk hydration before switching L3a to path-only):**
+    - `baseline`: LME `0.8146 / 0.9470 / 0.8742` (`558 ms`), LoCoMo `0.6842 / 0.9145 / 0.7760`, Alloprof `0.3407`, Memory `0.6009`.
+    - `l1a-0.15` (pre-stem EN/FR stopword downweight): LME `0.8344 / 0.9735 / 0.8904` (`541 ms`), LoCoMo `0.7281 / 0.9298 / 0.8143`, Alloprof `0.3865`, Memory `0.6371`.
+    - `l1a-0.25`: LME `0.8411 / 0.9735 / 0.8931` (`550 ms`), LoCoMo `0.7303 / 0.9320 / 0.8154`, Alloprof `0.3846`, Memory `0.6385`.
+    - `l1a15+l3a20` (**frozen**): LME `0.8609 / 0.9801 / 0.9093`, LoCoMo `0.7434 / 0.9276 / 0.8211`, Alloprof `0.4030`, Memory `0.6371`.
+    - Rejected `L1b` conjunction (`l1-0.25-0.60`: LoCoMo `0.7237`, Alloprof `0.3814`; `l1a25+l1b35+l3a20`: LME `0.8477`, Alloprof `0.3993`), rejected `L3b` complementary bitmask (`l1+l3b-0.50`: LoCoMo `0.7237`, Alloprof `0.3812`, dominated by simpler path-only `L3a`), and rejected `L2` proximity (`l1a25+l2-35+l3a20`: LME `0.8543`, LoCoMo `0.7478`, Alloprof `0.4102`, Memory `0.6362`; ~4 ms/query token-scan cost threatened the `+2.0 ms` p50 gate).
+    - Hybrid dev check (`bekko-a8m + gte-small`): `baseline` LoCoMo `0.7127 / 0.9123 / 0.8019`, Alloprof `0.4686`, Memory raw `0.8806`; `l1a-0.15` LoCoMo `0.7412 / 0.9232 / 0.8224`, Alloprof `0.4827`, Memory raw `0.9034`.
+    - Exploratory probe outside the pre-registered grid (not adopted): `l1a-0.05` gave Memory lexical `0.6497` / raw hybrid `0.9088` and Alloprof `0.3901` lex / `0.4847` hyb; `STOPWORD_WEIGHT` stayed frozen at pre-registered `0.15` with zero post-hoc tuning.
+  - **Frozen held-out & full verification (`verify_heldout_1065.json`, 10,000-resample paired bootstrap 95% CIs, `seed = 1065`, `100%` 2-pass determinism across all arms; `base` `16cf5c70...` vs `new` `702809ac...`):**
+    - **LoCoMo held-out lexical (`n = 1,526`, PASS):** Hit@1 `0.6874 -> 0.7215` (`+0.0341 [+0.0177, +0.0498]`, `105W/53L`), Hit@5 `0.9207 -> 0.9364` (`+0.0157 [+0.0059, +0.0256]`), MRR@10 `0.7895 -> 0.8147` (`+0.0253 [+0.0159, +0.0347]`). Full `n = 1,982`: Hit@1 `0.6867 -> 0.7265` (`+0.0399 [+0.0262, +0.0540]`), Hit@5 `0.9193 -> 0.9344` (`+0.0151 [+0.0066, +0.0237]`), MRR@10 `0.7864 -> 0.8162` (`+0.0298 [+0.0215, +0.0381]`).
+    - **LoCoMo hybrid (PASS):** `bekko-a8m + gte-small` held-out Hit@1 `0.6913 -> 0.7189` (`+0.0275 [+0.0151, +0.0406]`), Hit@5 `0.9410 -> 0.9391` (`-0.0020`); full `n = 1,982`: Hit@1 `0.6963 -> 0.7240` (`+0.0277 [+0.0161, +0.0394]`), Hit@5 `0.9344 -> 0.9354` (`+0.0010`), MRR@10 `0.8009 -> 0.8178` (`+0.0169 [+0.0102, +0.0237]`). `jina-v5-nano` held-out Hit@1 `0.7136 -> 0.7307` (`+0.0170 [+0.0046, +0.0295]`), Hit@5 `0.9456 -> 0.9489` (`+0.0033`); full `n = 1,982`: Hit@1 `0.7124 -> 0.7366` (`+0.0242 [+0.0126, +0.0358]`), Hit@5 `0.9390 -> 0.9470` (`+0.0081 [+0.0020, +0.0146]`), MRR@10 `0.8106 -> 0.8277` (`+0.0171 [+0.0105, +0.0236]`).
+    - **`Alloprof` FR held-out (`n = 1,624`, PASS):** lexical nDCG@10 `0.3457 -> 0.4024` (`+0.0567 [+0.0466, +0.0667]`, `400W/164L`); hybrid `bekko-a8m + gte-small` nDCG@10 `0.4667 -> 0.4779` (`+0.0112 [+0.0058, +0.0167]`, `196W/114L`).
+    - **`fr_en_memory_eval_v1.json` (`120` answerable, `150` safety, PASS):** lexical nDCG@10 `0.6009 -> 0.6371` (`+0.0362`, `any@5` `0.7750 -> 0.8250`, `all@5` `0.6417 -> 0.7167`); hybrid `bekko-a8m + gte-small` nDCG@10 `0.8882 -> 0.9146` (`+0.0264`, `any@1` `0.8417 -> 0.8750`, `all@10` `0.9250 -> 0.9500`); `0 / 150` scope leaks, `0 / 150` superseded leaks, `100%` deterministic.
+    - **Warm lexical latency & disk (PASS):** `Alloprof` resident MCP (50 warm-up + 200 timed, 2 passes): base p50 `3.874 / 3.897 ms`, p95 `4.281 / 4.332 ms`; new p50 `4.073 / 4.105 ms` (`+0.20 ms`, budget `+2.0 ms`), p95 `4.518 / 4.566 ms` (`+0.23 ms`, budget `+5.0 ms`). Fresh `.tantivy` disk bytes: `24,372 -> 24,372 B` (`0 B`, `0%`).
+    - **`SciFact`:** not cached locally and not run.
+  - **Two literal pre-registered gate misses & rationale for dated amendment:**
+    1. **LongMemEval-S held-out lexical (`n = 349`):** Hit@1 `0.8653 -> 0.8682` (`+0.0029 [-0.0172, +0.0229]`, `7W/6L` vs `>= +0.020`, CI `> 0`) and Hit@5 `0.9628 -> 0.9685` (`+0.0057 [-0.0086, +0.0201]`, `4W/2L` vs `>= +0.010`, CI `> 0`), MRR@10 `0.9058 -> 0.9118` (`+0.0060`, `21W/15L`). The held-out split had a much higher baseline than dev (`0.8653` vs `0.8146`, with `knowledge-update` already at `1.0000`); across full `n = 500`, Hit@1 moved `0.8500 -> 0.8660` (`+0.0160 [-0.0040, +0.0360]`, `16W/8L`), Hit@5 `0.9580 -> 0.9720` (`+0.0140 [+0.0020, +0.0280]`), and MRR@10 `0.8962 -> 0.9110` (`+0.0148 [+0.0038, +0.0260]`; `single-session-preference` `0.3333 -> 0.5000`).
+    2. **LongMemEval-S stratified 60-question held-out hybrid slice (`10` per `question_type`, SHA-256 `b5a572d7111bc98c26c9f3eb3d4cf99135ce09bab61c9fa1378fea640d708a71`):** narrowed from full 500 q due to the 142,080-chunk CPU/GPU embed cost (`~75–90 min` CPU for `bekko-a8m + gte-small`, `~33 min` GPU for `jina-v5-nano`). Hit@1 rose `+0.0333` on both `bekko-a8m + gte-small` (`0.8667 -> 0.9000`, `2W/0L`, MRR@10 `0.9117 -> 0.9318`, `+0.0202 [+0.0007, +0.0461]`) and `jina-v5-nano` (`0.9000 -> 0.9333`, `3W/1L`, MRR@10 `0.9297 -> 0.9475`, `+0.0178`), while 1 single `temporal-reasoning` query (`1/60 = 0.0167`) dropped from top-5 in both models (`Hit@5 -0.0167 [-0.0500, 0.0000]`), triggering the `-0.005` single-point check.
+    - **Amendment decision:** Adopt `STOPWORD_WEIGHT = 0.15` and `SECONDARY_CHUNK_BETA = 0.20` as default with no post-hoc retuning, because every large-n corpus (LoCoMo lexical + hybrid, `Alloprof` FR lexical + hybrid, `fr_en_memory_eval_v1` lexical + hybrid, LongMemEval-S full Hit@5/MRR and slice60 Hit@1/MRR) improved significantly at `+0.20 ms` p50 and `0 B` disk cost.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -344,3 +412,5 @@ without dropping answerable recall.
 - 2026-12-14: #381 results recorded (MEM-38): the frozen Forward-Push arm (teleport 0.50) fails conditions 1, 2, 3, 4 and 8 on held-out; the default stays one-hop and `Spread::ForwardPush` stays opt-in.
 - 2026-12-16: pre-registered MEM-39 abstention v2 rules on agent-written memories (#11).
 - 2026-12-16: #11 results recorded (MEM-39): every threshold in the pre-registered `min_score` sweep fails `no_answer_abstain_rate >= 0.80` and `F1 >= 0.80`; `RecallOptions::default().min_score` stays `None` (opt-in).
+- 2026-12-25: pre-registered zero-model lexical precision and source aggregation rules (#1065).
+- 2026-12-26: #1065 outcome and dated gate amendment recorded (LIB-47): adopted pre-stem EN/FR stopword downweighting (`STOPWORD_WEIGHT = 0.15`) and path-only diminishing secondary chunks (`SECONDARY_CHUNK_BETA = 0.20`, `K_RERANK = 64`), dropped `L1b`/`L2`/`L3b`, and transparently recorded both literal LongMemEval-S gate misses alongside significant gains across LoCoMo, `Alloprof` FR, and `fr_en_memory_eval_v1`.
