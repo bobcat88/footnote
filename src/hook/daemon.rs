@@ -209,6 +209,8 @@ fn record_probe_outcome<T>(
             DaemonProbe::Ok(v)
         }
         Ok(None) => DaemonProbe::Absent,
+        // A tool-level error (`daemon: ...` from `parse_tool_reply`) is the tool failing, not the daemon stalling.
+        Ok(Some(Err(ref err))) if err.to_string().starts_with("daemon: ") => DaemonProbe::Stalled,
         Ok(Some(Err(_))) | Err(_) => {
             skip_until_ms.store(
                 mono_now_ms.saturating_add(DAEMON_STALL_BACKOFF_MS),
@@ -686,15 +688,32 @@ pub(super) fn call_running_daemon(
     }
     let tool_name = tool.to_string();
     let args_owned = args.clone();
-    let bp = backoff_path(state, mem_db);
-    match probe_daemon_with_backoff(
-        mem_db,
-        Some(&bp),
+    let resident_db = mem_db.to_path_buf();
+    hidden_tool_probe(
+        move || crate::daemon::connect(&resident_db).ok(),
         timeout,
-        &DAEMON_SKIP_UNTIL_MS,
+        move |stream, deadline| crate::daemon::probe_one(stream, &tool_name, &args_owned, deadline),
+    )
+}
+
+/// A hidden code-tool call (#1139) must never arm the recall backoff: a slow or failing tool is not a stalled recall.
+/// It gets its own throwaway skip slot and no backoff file, so it neither reads nor writes the shared state.
+#[cfg(feature = "code")]
+fn hidden_tool_probe<S: Send + 'static>(
+    connect: impl FnOnce() -> Option<S> + Send + 'static,
+    timeout: Duration,
+    call: impl FnOnce(&S, Instant) -> Result<Value> + Send + 'static,
+) -> Option<Value> {
+    let private_skip = AtomicU64::new(0);
+    match probe_streaming(
+        connect,
+        None,
+        timeout,
+        &private_skip,
         daemon_now_ms(),
         unix_now_ms(),
-        move |stream, deadline| crate::daemon::probe_one(stream, &tool_name, &args_owned, deadline),
+        move |stream, deadline, _| call(stream, deadline),
+        |_, _| {},
     ) {
         DaemonProbe::Ok(v) => Some(v),
         DaemonProbe::Absent | DaemonProbe::Stalled => None,
@@ -1048,6 +1067,73 @@ mod resident_wanted_tests {
         assert!(ProbeSlot::acquire(&active).is_some());
         drop(slots);
         assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_tool_level_error_does_not_arm_the_recall_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let bp = dir.path().join("backoff");
+        let skip = AtomicU64::new(0);
+        let probe: DaemonProbe<()> = record_probe_outcome(
+            Ok(Some(Err(anyhow::anyhow!("daemon: tool failed")))),
+            Some(&bp),
+            &skip,
+            100,
+            1_700_000_000_000,
+        );
+        assert!(matches!(probe, DaemonProbe::Stalled));
+        assert_eq!(skip.load(Ordering::Relaxed), 0);
+        assert!(!bp.exists());
+        let probe: DaemonProbe<()> = record_probe_outcome(
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            Some(&bp),
+            &skip,
+            100,
+            1_700_000_000_000,
+        );
+        assert!(matches!(probe, DaemonProbe::Stalled));
+        assert!(skip.load(Ordering::Relaxed) > 100);
+        assert!(bp.is_file(), "a real stall still arms the backoff");
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn hidden_tool_errors_and_timeouts_leave_recall_reachable() {
+        DAEMON_SKIP_UNTIL_MS.store(0, Ordering::Relaxed);
+        let failed = hidden_tool_probe(
+            || Some(()),
+            Duration::from_millis(250),
+            |_, _| Err(anyhow::anyhow!("daemon: isError")),
+        );
+        assert!(failed.is_none());
+        let slow = hidden_tool_probe(
+            || Some(()),
+            Duration::from_millis(50),
+            |_, _| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(Value::Null)
+            },
+        );
+        assert!(slow.is_none());
+        assert_eq!(DAEMON_SKIP_UNTIL_MS.load(Ordering::Relaxed), 0);
+        // The recall path shares that slot: it must still reach its daemon.
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&reached);
+        let probe: DaemonProbe<()> = probe_streaming(
+            move || {
+                flag.store(true, Ordering::Relaxed);
+                Some(())
+            },
+            None,
+            Duration::from_secs(1),
+            &DAEMON_SKIP_UNTIL_MS,
+            daemon_now_ms(),
+            unix_now_ms(),
+            |_, _, _| Ok(()),
+            |_, _| {},
+        );
+        assert!(matches!(probe, DaemonProbe::Ok(())));
+        assert!(reached.load(Ordering::Relaxed));
     }
 
     #[cfg(feature = "library")]
