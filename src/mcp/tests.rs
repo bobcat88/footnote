@@ -125,6 +125,107 @@ fn remember_scope_hint_names_project() {
     assert!(!description.contains("repo|user|personal"));
 }
 
+fn listed_tool(name: &str) -> Value {
+    tool_definitions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap()
+        .clone()
+}
+
+/// #1068: the schema states the bounds and the argument shapes agents got wrong.
+#[cfg(feature = "code")]
+#[test]
+fn code_limit_schema_states_its_bounds() {
+    let limit = listed_tool("footnote_code")["inputSchema"]["properties"]["limit"].clone();
+    assert_eq!(limit["minimum"], 1);
+    assert_eq!(limit["maximum"], 200);
+    assert_eq!(limit["description"], "search: max 50");
+}
+
+#[test]
+fn get_and_remember_descriptions_name_their_arguments() {
+    let get = listed_tool("footnote_get");
+    assert!(get["description"].as_str().unwrap().contains("kind=chunk"));
+    #[cfg(feature = "memory")]
+    assert!(
+        listed_tool("footnote_remember")["description"]
+            .as_str()
+            .unwrap()
+            .contains("memories:[{text,kind,scope,observed_at}]")
+    );
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn argument_errors_of_get_and_remember_show_an_example() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    drop(crate::app::open(&db, true)?);
+    let shared = Shared::new(&db, None, None);
+    let meta = SessionMeta {
+        project: Some("alpha".into()),
+        ..Default::default()
+    };
+    let error = |tool: &str, args: Value| {
+        format!("{:#}", dispatch(&shared, tool, &args, &meta).unwrap_err())
+    };
+    let memory = json!({"text": "t", "kind": "fact", "scope": "alpha"});
+    for (tool, args) in [
+        ("footnote_get", json!({})),
+        ("footnote_get", json!({"id": "7"})),
+        ("footnote_get", json!({"ids": [7]})),
+        ("footnote_get", json!({"id": []})),
+        ("footnote_get", json!({"id": 7, "kind": "memory"})),
+        ("footnote_remember", json!({"text": "t"})),
+        ("footnote_remember", json!({"memories": "t"})),
+        ("footnote_remember", json!({"memories": [memory]})),
+    ] {
+        let message = error(tool, args.clone());
+        assert!(message.contains("; e.g. {"), "{tool} {args}: {message}");
+        assert!(!message.contains('\n'), "{tool} {args}: {message}");
+    }
+    // A missing id is not a wrong argument.
+    assert!(!error("footnote_get", json!({"id": 7})).contains("e.g."));
+    Ok(())
+}
+
+/// The example an error shows is itself accepted.
+#[cfg(feature = "memory")]
+#[test]
+fn the_remember_example_saves() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut conn = crate::app::open(&dir.path().join("memory.db"), true)?;
+    let example: Value = serde_json::from_str(REMEMBER_EXAMPLE)?;
+    crate::memory::remember(&mut conn, &example["memories"], &[], "cli")?;
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn code_argument_errors_are_one_line_with_an_example() -> Result<()> {
+    let number = code::bounded_number(&json!({"limit": 80}), "search", "limit", 50, 50);
+    assert_eq!(
+        number.unwrap_err().to_string(),
+        r#"`limit` must be 1 to 50 for op=search; e.g. {"op":"search","limit":50}"#
+    );
+    let dir = tempfile::tempdir()?;
+    for (pattern, reason) in [
+        ("foo(", "unclosed group"),
+        ("a{2", "unclosed counted repetition"),
+    ] {
+        let error = code::hinted_search(dir.path(), &[pattern.to_string()], 5).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("invalid search regex: "), "{message}");
+        assert!(message.contains(reason), "{message}");
+        assert!(message.contains(r#"e.g. "target":"foo\\(""#), "{message}");
+        assert!(!message.contains('\n'), "{message}");
+    }
+    Ok(())
+}
+
 #[test]
 fn wake_up_limit_schema_has_no_default() {
     let tools = tool_definitions();

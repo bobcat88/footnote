@@ -43,6 +43,48 @@ fn read_db_in(state: &Path, root: &Path) -> Option<PathBuf> {
     app::resolve_code_db_in(state, root).ok()
 }
 
+/// An optional `1..=max` argument of `op`; the refusal shows a call that works (#1068).
+pub(super) fn bounded_number(
+    args: &Value,
+    op: &str,
+    key: &str,
+    max: u64,
+    default: u64,
+) -> Result<usize> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default as usize),
+        Some(v) => Ok(v
+            .as_u64()
+            .filter(|n| (1..=max).contains(n))
+            .with_context(|| {
+                format!(
+                    r#"`{key}` must be 1 to {max} for op={op}; e.g. {{"op":"{op}","{key}":{default}}}"#
+                )
+            })? as usize),
+    }
+}
+
+/// A regex refusal on one line with the usual fix: the parser's message is a multi-line drawing, so only its last
+/// line is kept (#1068). Other errors are unchanged.
+fn search_hint(error: anyhow::Error) -> anyhow::Error {
+    let head = error.to_string();
+    if !head.starts_with("invalid search regex") {
+        return error;
+    }
+    let cause = error.root_cause().to_string();
+    let reason = cause.lines().last().unwrap_or_default();
+    let reason = reason.trim_start_matches("error: ");
+    let head = head.replace(['\r', '\n'], " ");
+    anyhow::anyhow!(
+        r#"{head} ({reason}); escape a literal ( [ {{ with a backslash, e.g. "target":"foo\\(""#
+    )
+}
+
+/// One-pattern `op=search`.
+pub(super) fn hinted_search(root: &Path, patterns: &[String], limit: usize) -> Result<Value> {
+    code_search(root, patterns, limit).map_err(search_hint)
+}
+
 /// `footnote_code`: validates the arguments, then runs one graph op or a batch on a known project.
 pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Result<Value> {
     let root = resolve_mcp_root(args, session_meta.root.as_deref())?;
@@ -84,22 +126,19 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
         bail!("`to` and `kind` are only supported for op=refactor");
     }
     let need = |what: &str| {
-        target
-            .as_deref()
-            .with_context(|| format!("op={op} needs `target`, {what}"))
+        let example = match op.as_str() {
+            "search" => "fn main",
+            "outline" => "src/lib.rs",
+            "read" => "src/lib.rs:1-40",
+            _ => "my_function",
+        };
+        target.as_deref().with_context(|| {
+            format!(r#"op={op} needs `target`, {what}; e.g. {{"op":"{op}","target":"{example}"}}"#)
+        })
     };
-    let number = |key: &str, max: u64, default: u64| -> Result<usize> {
-        match args.get(key) {
-            None | Some(Value::Null) => Ok(default as usize),
-            Some(v) => Ok(v
-                .as_u64()
-                .filter(|n| (1..=max).contains(n))
-                .with_context(|| format!("`{key}` must be 1 to {max} for op={op}"))?
-                as usize),
-        }
-    };
+    let number = |key: &str, max: u64, default: u64| bounded_number(args, &op, key, max, default);
     if let Some(batch) = target_batch {
-        return code_batch(&root, &op, &batch, args, &number);
+        return code_batch(&root, &op, &batch, args, &number).map_err(search_hint);
     }
     if op == "read"
         && let Some(t) = target.as_deref()
@@ -113,7 +152,7 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
         "search" => {
             let pat = need("a regex or literal search pattern")?;
             let limit = number("limit", 50, 50)?;
-            code_search(&root, &[pat.to_string()], limit)
+            hinted_search(&root, &[pat.to_string()], limit)
         }
         // Compact architectural orientation (#657): blocks, entry points, deps, hotspots, and memories.
         "orientation" => super::orientation::orientation_tool(

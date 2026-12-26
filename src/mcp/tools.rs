@@ -30,7 +30,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "footnote_get",
-            "description": "Read chunks or records by id.",
+            "description": "Read id or [ids]; memories: kind=chunk.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -66,7 +66,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "footnote_remember",
-            "description": "Save memories (scope: <project>|user|personal).",
+            "description": "Save memories:[{text,kind,scope,observed_at}]; scope: <project>|user|personal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -166,7 +166,7 @@ pub(super) fn tool_definitions() -> Value {
                     "targeted": {"type": "boolean"},
                     "depth": {"type": "integer"},
                     "root": {"type": "string"},
-                    "limit": {"type": "integer"}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "search: max 50"}
                 }
             }
         }));
