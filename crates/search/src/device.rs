@@ -45,6 +45,43 @@ pub fn pick(devices: &[Candidate]) -> Result<&Candidate, String> {
     pick_for_os(devices, cfg!(target_os = "macos"))
 }
 
+fn best_rocm(devices: &[Candidate]) -> Option<&Candidate> {
+    devices
+        .iter()
+        .filter(|d| d.backend == "ROCm" && d.discrete && d.memory_free >= MIN_FREE_BYTES)
+        .max_by_key(|d| d.memory_free)
+}
+
+/// Prefer a registered ROCm device when explicitly requested, retaining the usual fallback.
+pub fn pick_rocm_or_default(devices: &[Candidate]) -> Result<&Candidate, String> {
+    best_rocm(devices).map(Ok).unwrap_or_else(|| pick(devices))
+}
+
+/// Device selection for the isolated bulk embedding path and its benchmark.
+pub fn pick_for_bulk(devices: &[Candidate]) -> Result<&Candidate, String> {
+    if prefer_rocm() {
+        pick_rocm_or_default(devices)
+    } else {
+        pick(devices)
+    }
+}
+
+#[cfg(all(windows, feature = "gpu-module"))]
+pub(crate) fn rocm_requested() -> bool {
+    std::env::var("FOOTNOTE_EMBED_DEVICE")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("rocm"))
+}
+
+fn prefer_rocm() -> bool {
+    #[cfg(all(windows, feature = "gpu-module"))]
+    {
+        rocm_requested()
+            && footnote_core::state::state_dir().is_ok_and(|s| crate::llama::rocm_available(&s))
+    }
+    #[cfg(not(all(windows, feature = "gpu-module")))]
+    false
+}
+
 fn pick_for_os(devices: &[Candidate], is_macos: bool) -> Result<&Candidate, String> {
     if is_macos {
         let metal: Vec<&Candidate> = devices.iter().filter(|d| d.backend == "Metal").collect();
@@ -369,9 +406,11 @@ pub fn allow_gpu_for_bulk() {
     BULK.store(true, Ordering::Relaxed);
 }
 
-/// Whether this process may create a Vulkan instance and put the document model on the GPU.
+/// Whether this process may initialize a GPU and put the document model on it.
 pub fn gpu_allowed() -> bool {
-    BULK.load(Ordering::Relaxed) && !gpu_disabled_by_setting() && gpu_installed()
+    BULK.load(Ordering::Relaxed)
+        && !gpu_disabled_by_setting()
+        && (gpu_installed() || (prefer_rocm() && crate::gguf_runtime_ready()))
 }
 
 /// The GPU copy of a model, and what became of the attempt to make one. `G` is the loaded model (a stub in the tests).
@@ -384,19 +423,16 @@ pub enum Slot<G> {
 
 impl<G> Slot<G> {
     /// Try the GPU once: `found` is the backend's device list (or why it could not be listed), `load` puts the model on the
-    /// device `pick` chose and returns it. Any failure leaves the slot `Off` with the reason.
+    /// chosen device. If a preferred ROCm model fails to load, try the default GPU.
     pub fn open(
         &mut self,
         found: impl FnOnce() -> Result<Vec<Candidate>, String>,
-        load: impl FnOnce(&Candidate) -> Result<G, String>,
+        load: impl FnMut(&Candidate) -> Result<G, String>,
     ) {
         if !matches!(self, Slot::Untried) {
             return;
         }
-        let opened = found().and_then(|list| {
-            let d = pick(&list)?;
-            Ok((load(d)?, format!("{} ({})", d.name, d.backend)))
-        });
+        let opened = found().and_then(|list| open_gpu(&list, prefer_rocm(), load));
         *self = match opened {
             Ok((g, name)) => Slot::On(g, name),
             Err(why) => {
@@ -439,6 +475,28 @@ impl<G> Slot<G> {
     }
 }
 
+fn open_gpu<G>(
+    devices: &[Candidate],
+    prefer_rocm: bool,
+    mut load: impl FnMut(&Candidate) -> Result<G, String>,
+) -> Result<(G, String), String> {
+    let mut load = |device: &Candidate| {
+        load(device).map(|model| (model, format!("{} ({})", device.name, device.backend)))
+    };
+    if prefer_rocm && let Some(rocm) = best_rocm(devices) {
+        match load(rocm) {
+            Ok(opened) => return Ok(opened),
+            Err(why) => {
+                eprintln!("footnote: ROCm model load failed ({why}); trying Vulkan");
+                return pick(devices)
+                    .and_then(&mut load)
+                    .map_err(|fallback| format!("ROCm: {why}; fallback: {fallback}"));
+            }
+        }
+    }
+    pick(devices).and_then(load)
+}
+
 /// Why documents stay on the CPU when the Vulkan module was never downloaded.
 pub const NOT_INSTALLED: &str = "the GPU backend is not installed";
 
@@ -459,7 +517,8 @@ pub fn used() -> Option<String> {
 /// company policy or `library.embed_gpu` turns it off. `None` when nothing rules the GPU out. Has no side effects.
 pub fn off_reason() -> Option<String> {
     off_reason_in(
-        gpu_installed(),
+        gpu_installed()
+            || (BULK.load(Ordering::Relaxed) && prefer_rocm() && crate::gguf_runtime_ready()),
         footnote_core::state::state_dir().ok().as_deref(),
     )
 }
@@ -560,6 +619,61 @@ mod tests {
         // a CUDA or Metal device is not used on Windows/Linux
         assert!(pick_for_os(&[dev(0, "CUDA", true, 20.0)], false).is_err());
         assert!(pick_for_os(&[dev(0, "Metal", false, 24.0)], false).is_err());
+    }
+
+    #[test]
+    fn explicit_rocm_preference_falls_back_to_vulkan() {
+        let both = [dev(0, "Vulkan", true, 15.0), dev(1, "ROCm", true, 8.0)];
+        assert_eq!(pick_rocm_or_default(&both).unwrap().index, 1);
+        let insufficient = [dev(0, "Vulkan", true, 15.0), dev(1, "ROCm", true, 0.4)];
+        assert_eq!(pick_rocm_or_default(&insufficient).unwrap().index, 0);
+        assert_eq!(pick(&both).unwrap().index, 0);
+    }
+
+    #[test]
+    fn open_gpu_handles_rocm_selection_fallback_and_double_failure() {
+        let both = [dev(0, "Vulkan", true, 15.0), dev(1, "ROCm", true, 8.0)];
+
+        let mut tried = Vec::new();
+        let (idx, label) = open_gpu(&both, true, |d| {
+            tried.push(d.index);
+            Ok(d.index)
+        })
+        .unwrap();
+        assert_eq!(
+            (idx, label.as_str(), tried.as_slice()),
+            (1, "device 1 (ROCm)", [1].as_slice())
+        );
+
+        let mut tried = Vec::new();
+        let (idx, label) = open_gpu(&both, true, |d| {
+            tried.push(d.index);
+            if d.backend == "ROCm" {
+                Err("rocm load boom".into())
+            } else {
+                Ok(d.index)
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            (idx, label.as_str(), tried.as_slice()),
+            (0, "device 0 (Vulkan)", [1, 0].as_slice())
+        );
+
+        let err =
+            open_gpu::<usize>(&both, true, |d| Err(format!("{} failed", d.backend))).unwrap_err();
+        assert!(err.contains("ROCm:") && err.contains("fallback:"), "{err}");
+
+        let mut tried = Vec::new();
+        let (idx, label) = open_gpu(&both, false, |d| {
+            tried.push(d.index);
+            Ok(d.index)
+        })
+        .unwrap();
+        assert_eq!(
+            (idx, label.as_str(), tried.as_slice()),
+            (0, "device 0 (Vulkan)", [0].as_slice())
+        );
     }
 
     #[test]

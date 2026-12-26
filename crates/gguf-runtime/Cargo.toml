@@ -22,6 +22,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # ggml's Vulkan module (ggml-vulkan.dll), the GPU release asset (#657, #677). Needs the Vulkan SDK (glslc, headers).
 vulkan = ["llama-cpp-2/vulkan"]
+rocm = ["llama-cpp-2/rocm"]
 # ggml's Metal backend on macOS (#603).
 metal = ["llama-cpp-2/metal"]
 

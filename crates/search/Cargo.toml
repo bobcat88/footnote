@@ -40,7 +40,7 @@ url = { workspace = true, optional = true }
 rustc-hash.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, optional = true, features = ["Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(unix)'.dependencies]
 # dlopen for the GGUF runtime (#458) and macOS clonefile/sysctl (#608); already locked.

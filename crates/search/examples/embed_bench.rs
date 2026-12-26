@@ -76,8 +76,9 @@ fn main() -> anyhow::Result<()> {
         device::allow_gpu_for_bulk();
         let found = footnote_search::llama::gpu_candidates()?;
         if on_gpu {
-            let d = device::pick(&found).map_err(|e| anyhow::anyhow!("no GPU to use: {e}"))?;
-            device_name = format!("{} (Vulkan)", d.name);
+            let d =
+                device::pick_for_bulk(&found).map_err(|e| anyhow::anyhow!("no GPU to use: {e}"))?;
+            device_name = format!("{} ({})", d.name, d.backend);
             place = Place::Gpu(d.index);
             gpu_idx = d.index;
             vram_free_before = d.memory_free;
