@@ -58,15 +58,14 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         | ["models", "list"]
         | ["corpora"]
         | ["docs", "list"]
-        | ["docs", "auto"]
-        | ["memory-list"] => true,
+        | ["docs", "auto"] => true,
         ["docs", "auto", "--yes" | "--no", project] => plain(project),
         ["docs", "remove", site, "--version", version] => plain(site) && plain(version),
         // Build one corpus's keyword search index now (#425): rebuildable derived data, nothing is deleted.
         ["docs", "reindex", site, "--version", version] => plain(site) && plain(version),
         ["corpora", "reindex", db] => local_path(db) && db.to_ascii_lowercase().ends_with(".db"),
         ["code", name, "--root", root] => plain(name) && local_path(root),
-        ["activity" | "usage" | "gain", "--days", d] => d.parse::<u16>().is_ok(),
+        ["activity" | "usage", "--days", d] => d.parse::<u16>().is_ok(),
         ["usage", "--days", d, "--sync-prices"] => d.parse::<u16>().is_ok(),
         ["code-map", "--root", root] => local_path(root),
         // Parser graph of one project (no `--deep`, so no project code runs). The engine refuses a missing folder.
@@ -80,7 +79,6 @@ pub(crate) fn allowed(args: &[String]) -> bool {
             root,
         ] => local_path(root),
         // On-demand working-tree diff impact radius (#652), bounded traversal depth 1..=5.
-        ["code-impact", "--diff", "--root", root] => local_path(root),
         ["code-impact", "--diff", "--depth", d, "--root", root] => {
             d.parse::<u8>().is_ok_and(|d| (1..=5).contains(&d)) && local_path(root)
         }
@@ -275,7 +273,7 @@ pub(crate) fn allowed_for_window(label: &str, args: &[String]) -> bool {
         ),
         "palette" => matches!(
             a.as_slice(),
-            ["projects", "--quick"] | ["find", "--", _] | ["find", "--no-live-fetch", "--", _]
+            ["projects", "--quick"] | ["find", "--no-live-fetch", "--", _]
         ),
         _ => false,
     };
@@ -294,6 +292,7 @@ mod tests {
             ok("status")
                 && ok("status --memory")
                 && !ok("status --bad")
+                && !ok("memory-list")
                 && ok("jobs")
                 && ok("models list")
                 && ok("code lookup --root D:/p")
@@ -408,7 +407,7 @@ mod tests {
                 && ok("usage --days 7 --sync-prices")
                 && ok("activity --days 7")
                 && !ok("gain")
-                && ok("gain --days 7")
+                && !ok("gain --days 7")
                 && !ok("usage --days x")
         );
         assert!(ok("config set code.enabled false") && ok("config set memory.enabled true"));
@@ -555,7 +554,7 @@ mod tests {
                 && !ok("config set memory.lean_prose ")
         );
         assert!(
-            ok("code-impact --diff --root .")
+            !ok("code-impact --diff --root .")
                 && ok("code-impact --diff --depth 1 --root D:/p")
                 && ok("code-impact --diff --depth 5 --root D:/p")
                 && !ok("code-impact --diff")
@@ -609,8 +608,6 @@ mod tests {
     const MINI_READS: &[&str] = &["status --memory", "usage --days 1", "projects", "options"];
     const PALETTE_READS: &[&str] = &[
         "projects --quick",
-        "find -- daemon",
-        "find -- --db",
         "find --no-live-fetch -- daemon",
         "find --no-live-fetch -- --db",
     ];
@@ -637,7 +634,9 @@ mod tests {
         "usage --days 7 --sync-prices",
         "update --download",
         "install --memory --agent codex",
-        "memory-list",
+        "find -- daemon",
+        "find -- --db",
+        "memory-list --limit 50 --offset 0",
         "status",
     ];
 
