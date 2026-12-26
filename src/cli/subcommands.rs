@@ -162,6 +162,18 @@ pub(crate) enum DocsAction {
     },
     /// Delete every version older than the newest of its site.
     Prune,
+    /// Shrink cached docs databases (schema v5 to v6, then `VACUUM`). Without `--apply`, only report.
+    Compact {
+        /// Migrate and vacuum the databases.
+        #[arg(long)]
+        apply: bool,
+        /// Also mark crawled pages folders NTFS-compressed (Windows only; needs `--apply`).
+        #[arg(long)]
+        ntfs_compress: bool,
+        /// The report is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a cached doc site (all versions, or one `--version`) and unregister it from corpora.
     Remove {
         site: String,

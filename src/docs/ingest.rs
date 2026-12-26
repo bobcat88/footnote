@@ -203,6 +203,7 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
         let s = Staging::prepare(&db)?;
         let crawled = match a.url {
             Some(u) => {
+                super::compact::keep_compression(&s.pages, &s.pages_part);
                 crawl_into_pages(state, u, a.max_pages, pin_host, &s.pages_part, job.as_mut())?
             }
             None => CrawlOutcome::default(),

@@ -1654,6 +1654,11 @@ fn docs_command(action: &DocsAction) -> Result<Value> {
         DocsAction::Pause => crate::docs::pause(&state),
         DocsAction::Resume { model } => crate::docs::resume(&state, model),
         DocsAction::Prune => crate::docs::prune(&state),
+        DocsAction::Compact {
+            apply,
+            ntfs_compress,
+            ..
+        } => crate::docs::compact(&state, *apply, *ntfs_compress),
         DocsAction::Remove { site, version } => {
             crate::docs::remove(&state, site, version.as_deref())
         }

@@ -16,11 +16,13 @@ use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+mod compact;
 mod embed_queue;
 mod ingest;
 mod matching;
 mod store;
 
+pub(crate) use compact::*;
 pub(crate) use embed_queue::*;
 pub(crate) use ingest::*;
 pub(crate) use matching::*;
