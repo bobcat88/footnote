@@ -1,5 +1,4 @@
-//! Resident encoders (one per model directory), query-vector cache, and opt-in local
-//! fast-embed + uncertainty-rerank cascade evaluation (#740).
+//! Resident encoders (one per model directory) and the query-vector cache.
 use super::cache::load_once;
 use super::{BATCH, identity};
 use anyhow::{Context, Result, bail};
@@ -9,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-mod cascade;
 #[cfg(test)]
 mod tests;
 

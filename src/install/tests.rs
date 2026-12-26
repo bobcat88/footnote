@@ -1802,21 +1802,6 @@ trust = true
     }
 
     #[test]
-    fn merge_windows_path_entries_normalizes_trailing_slash_and_avoids_double_semicolon() {
-        assert_eq!(
-            super::merge_windows_path_entries(
-                r"%USERPROFILE%\.local\bin\;",
-                r"C:\Users\x\.local\bin\"
-            ),
-            Some(r"%USERPROFILE%\.local\bin\;C:\Users\x\.local\bin\".to_string())
-        );
-        assert_eq!(
-            super::merge_windows_path_entries(r"C:\Bin\", r"c:\bin"),
-            None
-        );
-    }
-
-    #[test]
     fn codex_server_ignores_table_inside_multiline_strings() {
         let dir = tempfile::tempdir().unwrap();
         let toml = dir.path().join("config.toml");

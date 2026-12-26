@@ -151,11 +151,6 @@ impl<'a> LazyLower<'a> {
 }
 
 #[cfg(test)]
-fn contains_private_key_or_token_with_lower(text: &str, _lower: &str) -> bool {
-    footnote_core::redact::has_credential_secret(text)
-}
-
-#[cfg(test)]
 fn contains_private_key_or_token(text: &str) -> bool {
     footnote_core::redact::has_credential_secret(text)
 }
@@ -257,11 +252,6 @@ fn contains_iban_with_label(text: &str, has_iban_label: bool) -> bool {
     false
 }
 
-#[cfg(test)]
-fn contains_iban(text: &str, lower: &str) -> bool {
-    contains_iban_with_label(text, has_ascii_word(lower, "iban"))
-}
-
 fn contains_bank_statement_phrase(lower: &str) -> bool {
     [
         "bank statement",
@@ -320,18 +310,6 @@ fn contains_bank_account_label(lower: &str) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-fn contains_bank_account_or_statement(text: &str, lower: &str) -> bool {
-    if contains_bank_statement_phrase(lower) {
-        return true;
-    }
-    let digit_count = text.bytes().filter(|b| b.is_ascii_digit()).count();
-    if digit_count >= 4 && contains_bank_account_phrase(lower) {
-        return true;
-    }
-    contains_bank_account_label(lower)
 }
 
 fn luhn_valid(digits: &[u8]) -> bool {
@@ -444,15 +422,6 @@ fn contains_payment_card_digits(text: &str, has_card_ctx: bool) -> bool {
     false
 }
 
-#[cfg(test)]
-fn contains_payment_card(text: &str, lower: &str) -> bool {
-    let has_card_ctx = has_payment_card_ctx(lower);
-    if has_card_ctx && contains_card_cvv(lower) {
-        return true;
-    }
-    contains_payment_card_digits(text, has_card_ctx)
-}
-
 fn contains_ssn_pattern(text: &str, has_ssn_ctx: impl FnOnce() -> bool) -> bool {
     let b = text.as_bytes();
     let bad_adj = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'/' | b'_');
@@ -513,12 +482,6 @@ fn contains_tax_id_marker(lower: &str) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
-    let has_ssn_ctx = || has_ascii_word(lower, "ssn") || has_ascii_word(lower, "social security");
-    contains_ssn_pattern(text, has_ssn_ctx) || contains_tax_id_marker(lower)
 }
 
 /// Deterministic local sensitive-content detector for non-`personal` MCP writes (#221).
@@ -1000,49 +963,37 @@ mod keyword_boundaries {
 
     use super::*;
 
-    /// A detector and a sample text with the keyword written as `{}`.
-    type Case = (fn(&str, &str) -> bool, &'static str);
-
-    const SAMPLES: [Case; 5] = [
+    /// A sample with the keyword written as `{}`, the reason it must give, and the keyword prefixes:
+    /// plain, separated from the label, and glued to it.
+    const SAMPLES: [(&str, &str, [&str; 3]); 5] = [
         (
-            contains_private_key_or_token_with_lower,
             "{}: Bearer abcdefgh12345678",
+            "credential",
+            ["Authorization", "HTTP_Authorization", "xAuthorization"],
         ),
-        (contains_iban, "{}GB82WEST12345698765432"),
-        (contains_payment_card, "visa card {}: 123"),
-        (contains_ssn_or_tax_id, "{}ssn 123456789"),
-        (contains_bank_account_or_statement, "{}account: 12345678"),
-    ];
-
-    /// Keyword prefixes that sit next to the label: the first is a plain boundary, the rest embed it.
-    const KEYWORDS: [[&str; 3]; 5] = [
-        ["Authorization", "HTTP_Authorization", "xAuthorization"],
-        ["", "id_", "id"],
-        ["cvv", "my_cvv", "xcvv"],
-        ["", "user_", "x"],
-        ["", "my_", "x"],
+        ("{}GB82WEST12345698765432", "iban", ["", "id_", "id"]),
+        (
+            "visa card {}: 123",
+            "payment_card",
+            ["cvv", "my_cvv", "xcvv"],
+        ),
+        ("{}ssn 123456789", "ssn_or_tax_id", ["", "user_", "x"]),
+        ("{}account: 12345678", "bank_account", ["", "my_", "x"]),
     ];
 
     #[test]
     fn letters_and_digits_before_a_keyword_hide_it_but_separators_do_not() {
-        for (i, (detect, template)) in SAMPLES.iter().enumerate() {
-            let [plain, separated, embedded] = KEYWORDS[i];
+        for (template, reason, [plain, separated, embedded]) in SAMPLES {
             let sample = |kw: &str| template.replace("{}", kw);
-            let run = |s: &str| detect(s, &s.to_ascii_lowercase());
-            assert!(
-                run(&sample(plain)),
-                "plain form must be flagged: {}",
-                sample(plain)
-            );
-            assert!(
-                run(&sample(separated)),
-                "separator before the keyword must still be flagged: {}",
-                sample(separated)
-            );
-            assert!(
-                !run(&sample(embedded)),
-                "keyword glued to a letter must not be flagged: {}",
-                sample(embedded)
+            for kw in [plain, separated] {
+                let text = sample(kw);
+                assert_eq!(sensitive_content_reason(&text), Some(reason), "{text}");
+            }
+            let text = sample(embedded);
+            assert_eq!(
+                sensitive_content_reason(&text),
+                None,
+                "keyword glued to a letter must not be flagged: {text}"
             );
         }
     }

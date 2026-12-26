@@ -409,39 +409,6 @@ pub(super) fn watch_skills(
     }
 }
 
-/// Scans the session file written since the last scan for reads and script runs of watched skills (#443). Best effort.
-#[cfg(all(test, feature = "library"))]
-pub(super) fn scan_skills(state: &Path, st: &mut Session, e: &Event, project: &str) {
-    if st.skill_watch.is_empty() || e.transcript.is_empty() {
-        return;
-    }
-    let Ok(len) = fs::metadata(&e.transcript).map(|m| m.len()) else {
-        return;
-    };
-    let from = bounded_scan_from(len, st.scan_from);
-    let Some((_, from, buf)) = read_transcript_from(Path::new(&e.transcript), from) else {
-        return;
-    };
-    scan_skills_in(state, st, project, from, &buf);
-}
-
-#[cfg(all(test, feature = "library"))]
-pub(super) fn scan_skills_in(state: &Path, st: &mut Session, project: &str, from: u64, buf: &[u8]) {
-    if st.skill_watch.is_empty() || buf.is_empty() {
-        return;
-    }
-    // Only whole lines: a line still being written is scanned next time.
-    let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
-        return;
-    };
-    let mut scanner = crate::skill_outcomes::Scanner::new(&st.skill_watch);
-    for line in buf[..end].split(|&b| b == b'\n') {
-        scanner.line(line);
-    }
-    let (seen, readable) = scanner.finish();
-    note_skill_scan(state, st, project, seen, readable, from + end as u64);
-}
-
 fn note_skill_scan(
     state: &Path,
     st: &mut Session,

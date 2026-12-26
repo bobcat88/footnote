@@ -1,6 +1,4 @@
 use super::post_tool::{branch_cue_rank, has_memory_tag};
-#[cfg(test)]
-use crate::session_context::Delivery;
 use serde_json::Value;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1252,53 +1250,6 @@ pub(super) fn passes_floors(m: &Value, cos_floor: Option<f64>, inject_floor: Opt
     true
 }
 
-/// Pointer-packed recall rendering (#356): top `full_top_k` hits keep up to 200-char snippets; remaining hits become
-/// compact 60-char one-line pointers (one `footnote_get id=[..]` fetches every cut one) within `max_chars` total body budget.
-#[cfg(test)]
-pub(super) fn render_packed(
-    v: &Value,
-    title: &str,
-    full_top_k: usize,
-    max_chars: usize,
-    mut delivery: Option<&mut Delivery>,
-) -> String {
-    const FULL_CHARS: usize = 200;
-    const PTR_CHARS: usize = 60;
-    let budget = if max_chars == 0 { 600 } else { max_chars };
-    let mut lines = Vec::new();
-    let mut used = 0usize;
-    for (idx, m) in v["memories"].as_array().into_iter().flatten().enumerate() {
-        let text = m["text"].as_str().unwrap_or_default();
-        let by = m["origin"]
-            .as_str()
-            .map_or(String::new(), |o| format!(" · {o}"));
-        let cap = if idx < full_top_k {
-            FULL_CHARS
-        } else {
-            PTR_CHARS
-        };
-        let cut = text.char_indices().nth(cap).map_or(text.len(), |(i, _)| i);
-        let more = if cut < text.len() { "…" } else { "" };
-        let line = format!(
-            "- [id {} · {} · {}{by}] {}{more}",
-            m["id"],
-            m["kind"].as_str().unwrap_or_default(),
-            m["observed_at"].as_str().unwrap_or_default(),
-            &text[..cut]
-        );
-        let line_chars = line.chars().count();
-        if !lines.is_empty() && used + line_chars > budget {
-            break;
-        }
-        if let Some(delivery) = delivery.as_deref_mut() {
-            delivery.note(m, &text[..cut]);
-        }
-        used += line_chars;
-        lines.push(line);
-    }
-    framed(title, &lines)
-}
-
 /// The memory block with its data label. Cut memories (lines ending in `…`) get one `footnote_get` call for all (#511).
 pub(super) fn framed(title: &str, lines: &[String]) -> String {
     if lines.is_empty() {
@@ -1323,53 +1274,14 @@ pub(super) fn framed(title: &str, lines: &[String]) -> String {
     )
 }
 
-/// `short`: per-prompt recall lines, capped at 200 characters with the id to fetch the rest (#242); the session pack keeps
-/// full text, since it carries the user's standing rules.
+/// Every memory in full, unbudgeted: the baseline the unified turn budget is measured against.
 #[cfg(test)]
-pub(super) fn render(
-    v: &Value,
-    title: &str,
-    short: bool,
-    mut delivery: Option<&mut Delivery>,
-) -> String {
+pub(super) fn render(v: &Value, title: &str) -> String {
     let lines: Vec<String> = v["memories"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|m| {
-            let text = m["text"].as_str().unwrap_or_default();
-            let cut = if short {
-                text.char_indices().nth(200).map_or(text.len(), |(i, _)| i)
-            } else {
-                text.len()
-            };
-            if let Some(delivery) = delivery.as_deref_mut() {
-                delivery.note(m, &text[..cut]);
-            }
-            // Who wrote it (#207): `mcp` is an agent, `cli` a person; older memories have no origin.
-            let by = m["origin"]
-                .as_str()
-                .map_or(String::new(), |o| format!(" · {o}"));
-            if short {
-                let more = if cut < text.len() { "…" } else { "" };
-                format!(
-                    "- [id {} · {} · {}{by}] {}{more}",
-                    m["id"],
-                    m["kind"].as_str().unwrap_or_default(),
-                    m["observed_at"].as_str().unwrap_or_default(),
-                    &text[..cut]
-                )
-            } else {
-                format!(
-                    "- [{} · {} · {} · id {}{by}] {}",
-                    m["kind"].as_str().unwrap_or_default(),
-                    m["scope"].as_str().unwrap_or_default(),
-                    m["observed_at"].as_str().unwrap_or_default(),
-                    m["id"],
-                    text
-                )
-            }
-        })
+        .map(|m| format_memory_variant(m, MemoryLineStyle::FullPack, None).0)
         .collect();
     framed(title, &lines)
 }
