@@ -81,8 +81,15 @@ pub(super) fn validate_readonly_branch_or_tag(sub: &str, args: &[&str]) -> Resul
             continue;
         }
         if tok.starts_with('-') {
-            if let Some((flag, _val)) = tok.split_once('=') {
+            if let Some((flag, val)) = tok.split_once('=') {
                 if eq_flags.contains(&flag) {
+                    // Printing or sorting by the signature atom makes git verify signatures.
+                    if (flag == "--sort" && val.contains("signature"))
+                        || (flag == "--format"
+                            && (val.contains("%(signature") || val.contains("%(*signature")))
+                    {
+                        bail!("git:{sub} disallowed signature atom: {tok}");
+                    }
                     continue;
                 }
                 bail!("git:{sub} disallowed flag {flag}");
@@ -450,11 +457,42 @@ fn prints_patch(sub: &str, flags: &[&str]) -> bool {
     }
 }
 
-/// A `--format`/`--pretty` value can print arbitrary unindented lines, which forge diff headers in front of a real
-/// patch. Next to patch, stat or name output only the presets that indent the message (or keep it behind the hash) pass.
+/// Whether a pretty format holds a `%G` placeholder (`%G?`, `%GS`, `%+GK`, ...), which makes git verify the commit's
+/// signature. `%%` is a literal `%`, so `%%G` only prints text.
+fn has_signature_placeholder(format: &str) -> bool {
+    let mut rest = format;
+    while let Some((_, after)) = rest.split_once('%') {
+        if let Some(escaped) = after.strip_prefix('%') {
+            rest = escaped;
+        } else if after
+            .strip_prefix(['+', '-', ' '])
+            .unwrap_or(after)
+            .starts_with('G')
+        {
+            return true;
+        } else {
+            rest = after;
+        }
+    }
+    false
+}
+
+/// A `--format`/`--pretty` value may not verify signatures. It can also print arbitrary unindented lines, which forge diff
+/// headers in front of a real patch: next to patch, stat or name output only the presets that indent the message (or
+/// keep it behind the hash) pass.
 fn validate_git_format(sub: &str, args: &[&str]) -> Result<()> {
     const SAFE_PRESETS: &[&str] = &["oneline", "short", "medium", "full", "fuller", "reference"];
     let flags = before_separator(args);
+    let formats = || {
+        flags.iter().filter_map(|tok| {
+            tok.strip_prefix("--format=")
+                .or_else(|| tok.strip_prefix("--pretty="))
+                .map(|value| (*tok, value))
+        })
+    };
+    if let Some((tok, _)) = formats().find(|(_, value)| has_signature_placeholder(value)) {
+        bail!("git:{sub} disallowed signature placeholder %G: {tok}");
+    }
     let prints_diff = prints_patch(sub, flags)
         || flags
             .iter()
@@ -462,17 +500,11 @@ fn validate_git_format(sub: &str, args: &[&str]) -> Result<()> {
     if !prints_diff {
         return Ok(());
     }
-    for tok in flags {
-        if let Some(value) = tok
-            .strip_prefix("--format=")
-            .or_else(|| tok.strip_prefix("--pretty="))
-            && !SAFE_PRESETS.contains(&value)
-        {
-            bail!(
-                "git:{sub} disallowed custom format with diff output: {tok} (use {}, or drop the diff output)",
-                SAFE_PRESETS.join("|")
-            );
-        }
+    if let Some((tok, _)) = formats().find(|(_, value)| !SAFE_PRESETS.contains(value)) {
+        bail!(
+            "git:{sub} disallowed custom format with diff output: {tok} (use {}, or drop the diff output)",
+            SAFE_PRESETS.join("|")
+        );
     }
     Ok(())
 }

@@ -441,6 +441,12 @@ pub fn helper_env(cmd: &mut std::process::Command) {
 /// the index (a read-only mount, or the user's own git running at the same moment). Filter drivers (`git status`)
 /// are handled by the memory hook, which skips `status` for a repository that defines its own.
 ///
+/// A repository can also turn on `log.showSignature` and name the verifier (`gpg.program`, `gpg.openpgp.program`,
+/// `gpg.ssh.program`, `gpg.x509.program`), which `log` and `show` then run on a signed commit. Signature display is off
+/// and every verifier is empty, so a format that asks for a signature starts nothing either. In a partial clone, reading
+/// a missing object fetches it through the repository's remote settings (`remote.<name>.uploadpack`, `core.sshCommand`):
+/// `GIT_NO_LAZY_FETCH` turns that off.
+///
 /// Stat checks compare only mtime, size and mode (`core.checkStat=minimal`, `core.trustctime=false`). A
 /// repository mounted into a container keeps the host's index, whose inode, device and ctime never match. A full
 /// check made `status` re-hash every file, and with a Windows checkout's CRLF it listed every file as changed.
@@ -486,7 +492,18 @@ fn git_command_with(
         "core.checkStat=minimal",
         "-c",
         "core.trustctime=false",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "gpg.program=",
+        "-c",
+        "gpg.openpgp.program=",
+        "-c",
+        "gpg.ssh.program=",
+        "-c",
+        "gpg.x509.program=",
     ])
+    .env("GIT_NO_LAZY_FETCH", "1")
     .current_dir(cwd)
     .stdin(std::process::Stdio::null());
     Ok(cmd)
@@ -1238,6 +1255,30 @@ mod helper_env_tests {
         let checkout = tempfile::tempdir().unwrap();
         let cmd = crate::git_command(checkout.path()).unwrap();
         assert!(std::path::Path::new(cmd.get_program()).is_absolute());
+    }
+
+    #[test]
+    fn git_command_disables_signature_programs_and_lazy_fetch() {
+        let checkout = tempfile::tempdir().unwrap();
+        let cmd = crate::git_command(checkout.path()).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        for setting in [
+            "log.showSignature=false",
+            "gpg.program=",
+            "gpg.openpgp.program=",
+            "gpg.ssh.program=",
+            "gpg.x509.program=",
+        ] {
+            assert!(
+                args.windows(2).any(|w| w[0] == "-c" && w[1] == setting),
+                "-c {setting} missing from {args:?}"
+            );
+        }
+        assert!(
+            cmd.get_envs().any(|(key, value)| key == "GIT_NO_LAZY_FETCH"
+                && value == Some(std::ffi::OsStr::new("1"))),
+            "GIT_NO_LAZY_FETCH=1 missing"
+        );
     }
 
     #[cfg(windows)]

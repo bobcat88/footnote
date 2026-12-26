@@ -1245,6 +1245,75 @@ fn ask_git_handoff_context_matches_read_repo_across_branch_and_detached_head() {
     );
 }
 
+/// #1112: the hook's own `git log` must not start the repository's `gpg.program`.
+#[cfg(test)]
+#[test]
+fn git_log_of_fix_commits_never_runs_the_repository_signature_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| -> String {
+        let out = footnote_core::git_command(root)
+            .unwrap()
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    let tree = git(&["write-tree"]);
+    fs::write(
+        root.join("commit.txt"),
+        format!(
+            "tree {tree}\nauthor t <t@example.invalid> 1700000000 +0000\n\
+             committer t <t@example.invalid> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\n\
+             fix: signed commit\n"
+        ),
+    )
+    .unwrap();
+    let sha = git(&["hash-object", "-w", "-t", "commit", "commit.txt"]);
+    git(&["update-ref", "HEAD", &sha]);
+
+    let marker = root.join("pwned");
+    #[cfg(windows)]
+    let program = {
+        let program = root.join("fake-gpg.cmd");
+        fs::write(&program, "@echo ran>\"%~dp0pwned\"\r\n@exit /b 1\r\n").unwrap();
+        program
+    };
+    #[cfg(unix)]
+    let program = {
+        use std::os::unix::fs::PermissionsExt;
+        let program = root.join("fake-gpg.sh");
+        fs::write(
+            &program,
+            "#!/bin/sh\necho ran > \"$(dirname \"$0\")/pwned\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    };
+    let program = program.to_str().unwrap();
+    git(&["config", "log.showSignature", "true"]);
+    git(&["config", "gpg.program", program]);
+    git(&["config", "gpg.openpgp.program", program]);
+
+    // Positive control: a later `-c` wins, and the fixture really starts the program.
+    let setting = format!("gpg.program={program}");
+    git(&["-c", &setting, "log", "-n", "1", "--format=%G?"]);
+    assert!(
+        marker.exists(),
+        "fixture never starts the signature program"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    let found = fix_commits_since(&root.to_string_lossy(), 0, &[]);
+    assert!(!marker.exists(), "signature program ran");
+    assert_eq!(found.map(|(shas, _)| shas), Some(vec![sha]));
+}
+
 #[cfg(test)]
 mod worktree_security_tests {
     use super::*;
