@@ -12,6 +12,7 @@ Safety & reproducibility guarantees:
   - Uses an isolated temporary directory for `memory.db`, Tantivy index, and `FOOTNOTE_STATE_DIR`
     with `FOOTNOTE_EMBED_CACHE=0` so `%LOCALAPPDATA%\\footnote` is never written to.
   - Runs two passes per mode to verify deterministic rankings (identical SHA-256).
+  - Uses the public memory-recall CLI. Per-query latency includes process startup.
 """
 from __future__ import annotations
 
@@ -22,12 +23,10 @@ import json
 import math
 import os
 import platform
-import queue
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -40,6 +39,7 @@ DEFAULT_MANIFEST = ROOT / "bench" / "datasets" / "fr_en_memory_eval_v1.sha256.js
 OPERATING_POINTS = (0.50, 0.55, 0.60, 0.65)
 BATCH_SIZE = 50
 QUERY_CLIP_BYTES = 500
+LATENCY_SCOPE = "one memory-recall CLI process per query (includes startup)"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -414,116 +414,6 @@ def discover_default_models() -> list[Path]:
     return []
 
 
-class ResidentMemoryMcp:
-    """One resident `footnote --db <memory.db> mcp` process answering `footnote_memory_recall`."""
-
-    def __init__(self, exe: Path, db: Path, state_dir: Path) -> None:
-        self._exe = exe
-        self._db = db
-        self._state_dir = state_dir
-        self._proc: subprocess.Popen[str] | None = None
-        self._req_id = 0
-
-    def __enter__(self) -> ResidentMemoryMcp:
-        env = {
-            **os.environ,
-            "FOOTNOTE_STATE_DIR": str(self._state_dir),
-            "FOOTNOTE_EMBED_CACHE": "0",
-            "FOOTNOTE_NO_LIVE_FETCH": "1",
-        }
-        self._proc = subprocess.Popen(
-            [str(self._exe), "--db", str(self._db), "mcp"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-            env=env,
-        )
-        self._rpc(
-            "initialize",
-            {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "fr-en-memory-eval", "version": "1"},
-            },
-        )
-        self._rpc("notifications/initialized", notify=True)
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if self._proc is not None:
-            try:
-                assert self._proc.stdin is not None
-                self._proc.stdin.close()
-                self._proc.wait(timeout=10)
-            except (OSError, subprocess.SubprocessError, ValueError):
-                self._proc.kill()
-            self._proc = None
-
-    def _readline(self, timeout: float = 120.0) -> str:
-        assert self._proc is not None and self._proc.stdout is not None
-        out: queue.Queue[str] = queue.Queue(maxsize=1)
-
-        def _reader() -> None:
-            assert self._proc is not None and self._proc.stdout is not None
-            out.put(self._proc.stdout.readline())
-
-        t = threading.Thread(target=_reader, daemon=True)
-        t.start()
-        try:
-            return out.get(timeout=timeout)
-        except queue.Empty as exc:
-            self._proc.kill()
-            raise TimeoutError(f"mcp response timed out after {timeout}s") from exc
-
-    def _rpc(self, method: str, params: dict | None = None, notify: bool = False) -> dict | None:
-        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-        self._req_id += 1
-        msg: dict = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            msg["params"] = params
-        if not notify:
-            msg["id"] = self._req_id
-        self._proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
-        if notify:
-            return None
-        while True:
-            line = self._readline()
-            if not line:
-                stderr = self._proc.stderr.read() if self._proc.stderr else ""
-                raise RuntimeError(f"mcp process ended unexpectedly: {stderr[:500]}")
-            reply = json.loads(line)
-            if reply.get("id") == self._req_id:
-                if "error" in reply:
-                    raise RuntimeError(f"mcp error: {reply['error']}")
-                return reply["result"]
-
-    def memory_recall(
-        self,
-        query: str,
-        project: str,
-        limit: int,
-        models: list[Path],
-    ) -> dict:
-        args: dict = {
-            "query": clip_query(query),
-            "project": project,
-            "limit": limit,
-        }
-        if models:
-            args["model"] = [str(m) for m in models]
-        result = self._rpc("tools/call", {"name": "footnote_memory_recall", "arguments": args})
-        assert result is not None
-        if result.get("isError"):
-            raise RuntimeError(f"footnote_memory_recall error: {result}")
-        if "content" in result:
-            return json.loads(result["content"][0]["text"])
-        return result["structuredContent"]
-
-
 def run_cli(exe: Path, db: Path, state_dir: Path, args: list[str], stdin_json: object | None = None) -> dict:
     env = {
         **os.environ,
@@ -616,24 +506,38 @@ def run_mode(
         chunk_to_mem = ingest_corpus(exe, db, state_dir, dataset)
         ingest_ms = (time.perf_counter() - t_ingest) * 1000.0
 
+        model_flags = [arg for m in active_models for arg in ("--model", str(m))]
         embed_ms = None
         if active_models:
             t_embed = time.perf_counter()
-            model_flags = [arg for m in active_models for arg in ("--model", str(m))]
             run_cli(exe, db, state_dir, ["rebuild-embeddings", *model_flags])
             embed_ms = (time.perf_counter() - t_embed) * 1000.0
 
-        def one_pass(client: ResidentMemoryMcp) -> tuple[dict[str, list[dict]], list[float]]:
+        def one_pass() -> tuple[dict[str, list[dict]], list[float]]:
             preds: dict[str, list[dict]] = {}
             latencies: list[float] = []
             for q in dataset["queries"]:
                 proj = q.get("project", dataset.get("default_project", "footnote"))
                 t0 = time.perf_counter()
-                resp = client.memory_recall(q["query"], proj, limit, active_models)
-                dt_ms = (time.perf_counter() - t0) * 1000.0
-                latencies.append(dt_ms)
+                resp = run_cli(
+                    exe,
+                    db,
+                    state_dir,
+                    [
+                        "memory-recall", "--project", proj, "--limit", str(limit),
+                        *model_flags, "--", clip_query(q["query"]),
+                    ],
+                )
+                latencies.append((time.perf_counter() - t0) * 1000.0)
+                memories = resp["memories"]
+                empty_scope = resp.get("candidates") == 0 and not memories
+                if active_models and (
+                    resp.get("lexical_fallback") is not False
+                    or (not resp.get("with_vectors") and not empty_scope)
+                ):
+                    raise RuntimeError(f"hybrid recall did not use vectors for {q['id']}")
                 hits: list[dict] = []
-                for m in resp.get("memories", []):
+                for m in memories:
                     cid = int(m["id"])
                     if cid not in chunk_to_mem:
                         raise RuntimeError(f"query {q['id']} returned unknown chunk id {cid}")
@@ -647,21 +551,12 @@ def run_mode(
                 preds[q["id"]] = hits
             return preds, latencies
 
-        with ResidentMemoryMcp(exe, db, state_dir) as client:
-            # Warmup query so model load latency is excluded from steady-state p50/p95
-            first_q = dataset["queries"][0]
-            client.memory_recall(
-                first_q["query"],
-                first_q.get("project", dataset.get("default_project", "footnote")),
-                limit,
-                active_models,
-            )
-            preds1, lat1 = one_pass(client)
-            h1 = rankings_digest(preds1)
-            deterministic = None
-            if check_determinism:
-                preds2, _ = one_pass(client)
-                deterministic = rankings_digest(preds2) == h1
+        preds1, lat1 = one_pass()
+        h1 = rankings_digest(preds1)
+        deterministic = None
+        if check_determinism:
+            preds2, _ = one_pass()
+            deterministic = rankings_digest(preds2) == h1
 
         scores = evaluate_predictions(dataset, preds1)
         return {
@@ -682,7 +577,7 @@ def run_mode(
                 "embed_ms": round(embed_ms, 2) if embed_ms is not None else None,
             },
             "latency_ms": {
-                "scope": "resident mcp footnote_memory_recall (post-warmup)",
+                "scope": LATENCY_SCOPE,
                 "p50": round(statistics.median(lat1), 2),
                 "p95": round(pct(lat1, 0.95), 2),
                 "mean": round(statistics.fmean(lat1), 2),
@@ -731,7 +626,7 @@ def print_summary(result: dict) -> None:
             f"pos_abstained={op['answerable_abstained_rate']:.4f}"
         )
     print(
-        f"  Latency: p50={lat['p50']} ms  p95={lat['p95']} ms  mean={lat['mean']} ms  "
+        f"  Latency ({lat['scope']}): p50={lat['p50']} ms  p95={lat['p95']} ms  mean={lat['mean']} ms  "
         f"deterministic={det['identical_rankings']} ({det['rankings_sha256'][:12]})"
     )
 
