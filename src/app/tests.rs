@@ -494,4 +494,69 @@ mod rerank_skip_tests {
             assert!(out.get("reranker").is_none(), "{out}");
         }
     }
+
+    fn scored(scores: &[f64]) -> Vec<Value> {
+        scores.iter().map(|s| json!({"fusion_score": s})).collect()
+    }
+
+    fn scores(out: &Value, key: &str) -> Vec<f64> {
+        let hits = out[key].as_array().unwrap();
+        hits.iter()
+            .map(|h| h["fusion_score"].as_f64().unwrap())
+            .collect()
+    }
+
+    fn rerank_to_three(out: &mut Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("library.db"), true).unwrap();
+        let cfg = footnote_search::rerank::RerankConfig {
+            model_dir: dir.path().join("missing-reranker"),
+            pool: 10,
+            weight: None,
+        };
+        rerank_library_results(&c, out, "query", 3, &cfg).unwrap();
+    }
+
+    #[test]
+    fn rerank_library_results_caps_records_with_chunks_on_lexical_fallback() {
+        for (mode, fallback) in [("hybrid_cc", true), ("lexical_fts5", false)] {
+            let mut out = json!({
+                "mode": mode,
+                "lexical_fallback": fallback,
+                "results": scored(&[0.8, 0.5, 0.3]),
+                "records": scored(&[0.9, 0.7, 0.1]),
+            });
+            rerank_to_three(&mut out);
+            assert_eq!(scores(&out, "results"), [0.8], "{mode}/{fallback}");
+            assert_eq!(scores(&out, "records"), [0.9, 0.7], "{mode}/{fallback}");
+        }
+    }
+
+    #[test]
+    fn records_within_limit_counts_records_in_the_combined_top() {
+        let results = scored(&[0.8, 0.5, 0.3]);
+        let records = scored(&[0.9, 0.5, 0.1]);
+        let none: &[Value] = &[];
+        // A tie goes to the chunk.
+        assert_eq!(records_within_limit(&results, &records, 3), 1);
+        assert_eq!(records_within_limit(&results, &records, 4), 2);
+        // One list running short leaves its places to the other.
+        assert_eq!(records_within_limit(&results[..1], &records, 3), 2);
+        assert_eq!(records_within_limit(&results, &records[..1], 3), 1);
+        assert_eq!(records_within_limit(&results, none, 3), 0);
+    }
+
+    #[test]
+    fn rerank_library_results_caps_records_on_reranked_path() {
+        // No chunk hits, so the reranked path runs without loading a model.
+        let mut out = json!({
+            "mode": "hybrid_cc",
+            "lexical_fallback": false,
+            "results": [],
+            "records": scored(&[0.9, 0.7, 0.5, 0.3, 0.1]),
+        });
+        rerank_to_three(&mut out);
+        assert_eq!(scores(&out, "records"), [0.9, 0.7, 0.5]);
+        assert!(out.get("reranker").is_some(), "{out}");
+    }
 }

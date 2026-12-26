@@ -2847,8 +2847,39 @@ fn action_name(a: &Action) -> &'static str {
         Action::ProseLint { .. } => "prose-lint",
     }
 }
+/// How many of `records` belong in the combined top `limit` of the two lists, each already in fusion order.
+/// A tie goes to the chunk.
+fn records_within_limit(results: &[Value], records: &[Value], limit: usize) -> usize {
+    let score = |list: &[Value], i: usize| {
+        list[i]["fusion_score"]
+            .as_f64()
+            .or_else(|| list[i]["score"].as_f64())
+            .unwrap_or(1.0 - (i as f64) * 0.02)
+    };
+    let (mut chunks, mut kept) = (0, 0);
+    while chunks + kept < limit && kept < records.len() {
+        if chunks < results.len() && score(results, chunks) >= score(records, kept) {
+            chunks += 1;
+        } else {
+            kept += 1;
+        }
+    }
+    kept
+}
+
+/// Cap `results` and `records` to `limit` together.
+fn cap_hits(out: &mut Value, limit: usize, keep_records: usize) {
+    if let Some(results) = out["results"].as_array_mut() {
+        results.truncate(limit - keep_records);
+    }
+    if let Some(records) = out.get_mut("records").and_then(Value::as_array_mut) {
+        records.truncate(keep_records);
+    }
+}
+
 /// Rerank top hybrid Library/search hits in place using full chunk text from SQLite while keeping
-/// the returned JSON snippet compact, then truncate to `limit` and attach `"reranker"`.
+/// the returned JSON snippet compact, then cap chunks and records to `limit` together and attach
+/// `"reranker"`.
 pub(crate) fn rerank_library_results(
     c: &rusqlite::Connection,
     out: &mut Value,
@@ -2856,13 +2887,17 @@ pub(crate) fn rerank_library_results(
     limit: usize,
     cfg: &footnote_search::rerank::RerankConfig,
 ) -> Result<()> {
+    // Decided from the fusion order, before reranking reorders `results`.
+    let keep_records = records_within_limit(
+        out["results"].as_array().map_or(&[], Vec::as_slice),
+        out["records"].as_array().map_or(&[], Vec::as_slice),
+        limit,
+    );
     if out["lexical_fallback"] == true
         || out["mode"] == "lexical_fts5"
         || out["mode"] == "lexical_bm25"
     {
-        if let Some(results) = out["results"].as_array_mut() {
-            results.truncate(limit);
-        }
+        cap_hits(out, limit, keep_records);
         return Ok(());
     }
     let Some(results) = out["results"].as_array_mut() else {
@@ -2913,7 +2948,7 @@ pub(crate) fn rerank_library_results(
                 .unwrap_or(1.0 - (idx as f64) * 0.02)
         },
     )?;
-    results.truncate(limit);
+    cap_hits(out, limit, keep_records);
     out["reranker"] = outcome.to_json();
     Ok(())
 }
