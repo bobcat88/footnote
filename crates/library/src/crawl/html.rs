@@ -646,19 +646,13 @@ fn serialize_clean_html(nodes: &[HtmlNode], id: usize, limit: usize, out: &mut S
     }
 }
 
-/// The visible HTML that becomes Markdown, and the hidden segments: what the sanitizer tests read.
+/// The clean HTML of the chosen landmark and the hidden segments: what the sanitizer tests in `crawl/tests.rs` read.
 #[cfg(test)]
 pub(super) fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
-    let (source, hidden, _) = strip_hidden_html_links(html);
-    (source, hidden)
-}
-
-#[cfg(test)]
-fn strip_hidden_html_links(html: &str) -> (String, Vec<String>, Vec<String>) {
     let page = parse_page(html);
     let mut source = String::new();
     serialize_clean_html(&page.nodes, page.root, usize::MAX, &mut source);
-    (source, page.hidden, page.hrefs)
+    (source, page.hidden)
 }
 
 struct WalkItem {
@@ -1096,28 +1090,19 @@ mod tests {
             "<textarea>&lt;/textarea&gt;&lt;h1&gt;Injected Heading&lt;/h1&gt;</textarea>",
             "</body>"
         );
-        let (source, _) = strip_hidden_html(html);
-        assert!(
-            source.contains("&lt;/textarea&gt;&lt;h1&gt;"),
-            "textarea RCDATA text must stay escaped: {source}"
-        );
-        assert!(
-            source.contains("&lt;/title&gt;&lt;div"),
-            "title RCDATA text must stay escaped: {source}"
-        );
-        assert!(
-            !source.contains("</textarea><h1"),
-            "textarea RCDATA breakout in source: {source}"
-        );
-        assert!(
-            !source.contains("</title><div"),
-            "title RCDATA breakout in source: {source}"
-        );
         let url = Url::parse("https://example.com/docs").unwrap();
         let (md, _) = markdown_with_hidden(html, &url);
         assert!(
+            md.contains("Visible documentation content."),
+            "page text missing: {md}"
+        );
+        assert!(
             !md.contains("# Injected Heading"),
             "textarea RCDATA broke out into heading: {md}"
+        );
+        assert!(
+            md.contains(r"\</textarea>\<h1>Injected Heading\</h1>"),
+            "textarea RCDATA text must stay escaped: {md}"
         );
         assert!(
             !md.contains("hidden-title"),
@@ -1126,12 +1111,11 @@ mod tests {
     }
 
     #[test]
-    fn script_style_noscript_svg_are_skipped_in_clean_html() {
+    fn script_style_noscript_svg_are_skipped_in_markdown() {
         let html = "<p>Main</p><script>alert(1)</script><style>body{}</style><noscript>nojs</noscript><svg><text>svg</text></svg>";
-        let (source, _) = strip_hidden_html(html);
-        for tag in ["<script", "<style", "<noscript", "<svg"] {
-            assert!(!source.contains(tag), "{tag} leaked into source: {source}");
-        }
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let (md, _) = markdown_with_hidden(html, &url);
+        assert_eq!(md.trim(), "Main");
     }
 
     #[test]
@@ -1140,30 +1124,25 @@ mod tests {
         let nav = r##"<nav><a href="/nav">n</a><script><a href="/s"></a></script></nav>"##;
         let foot = r##"<footer><a href="/foot">f</a><a hidden href="/h">h</a></footer>"##;
         let main = format!(r##"<main><p>{long}&amp;</p><a href="/in?a=1&amp;b=2">i</a></main>"##);
-        let (source, hidden, hrefs) =
-            strip_hidden_html_links(&format!("<body>{nav}{main}<!--c-->{foot}</body>"));
-        assert_eq!(
-            source,
-            format!(r##"<main><p>{long}&amp;</p><a href="/in?a=1&amp;b=2">i</a></main>"##)
-        );
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let walk = |body: String| markdown_hidden_links(&body, &url);
+        let (md, hidden, hrefs) = walk(format!("<body>{nav}{main}<!--c-->{foot}</body>"));
+        assert_eq!(md.trim(), format!("{long}&\n\n[i](/in?a=1&b=2)"));
         assert_eq!(hrefs, ["/nav", "/in?a=1&b=2", "/foot"]);
         assert_eq!(hidden, ["c", "h"]);
 
         // Too short to be the page: the whole document, including what follows the landmark.
-        let (source, _, hrefs) =
-            strip_hidden_html_links(&format!("<body>{nav}<main>tiny</main>{foot}</body>"));
-        assert!(
-            source.starts_with("<html>") && source.ends_with("</html>"),
-            "{source}"
-        );
-        assert!(source.contains("<main>tiny</main><footer>"), "{source}");
+        let (md, _, hrefs) = walk(format!(
+            "<body>{nav}<main>tiny</main><p>after</p>{foot}</body>"
+        ));
+        assert!(md.contains("tiny") && md.contains("after"), "{md}");
         assert_eq!(hrefs, ["/nav", "/foot"]);
 
-        // A landmark inside markup the clean HTML drops is still serialized on its own.
+        // A landmark inside markup the page text drops is still written on its own.
         let svg = format!(r##"<svg><g role="main"><text>{long}</text></g></svg>"##);
-        let (source, _, _) = strip_hidden_html_links(&format!("<body><p>around</p>{svg}</body>"));
-        assert!(source.starts_with(r##"<g role="main">"##), "{source}");
-        assert!(!source.contains("around"), "{source}");
+        let (md, _, _) = walk(format!("<body><p>around</p>{svg}</body>"));
+        assert!(md.contains(long.trim_end()), "{md}");
+        assert!(!md.contains("around"), "{md}");
     }
 
     #[test]
@@ -1178,7 +1157,10 @@ mod tests {
         );
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
-            .spawn(move || strip_hidden_html(&html))
+            .spawn(move || {
+                let url = Url::parse("https://example.com/docs").unwrap();
+                markdown_with_hidden(&html, &url)
+            })
             .unwrap();
         let (source, hidden) = handle.join().expect("50k deep DOM must not overflow stack");
         assert!(source.contains("deep"));
@@ -1228,7 +1210,8 @@ mod tests {
             "<!-- real-comment -->",
             "<template><p>tpl-hidden</p><!-- tpl-comment --></template>"
         );
-        let (source, hidden) = strip_hidden_html(html);
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let (source, hidden) = markdown_with_hidden(html, &url);
         assert!(source.contains("ok"), "{source}");
         assert!(!source.contains("real-comment"), "{source}");
         assert!(!source.contains("tpl-hidden"), "{source}");
@@ -1270,7 +1253,8 @@ mod tests {
             "<aside>sidebar-outside-main</aside>",
             "</body></html>",
         );
-        let (source, hidden) = strip_hidden_html(html);
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let (source, hidden) = markdown_with_hidden(html, &url);
         assert!(source.contains("cell-ok"), "{source}");
         assert!(source.contains("foster-visible"), "{source}");
         assert!(source.contains("foster-raw-text"), "{source}");
@@ -1294,7 +1278,7 @@ mod tests {
 
         // Document without <main> falls back to whole visible body text.
         let no_main = "<html><body><div>fallback-visible</div><div aria-hidden=\"true\">fallback-hidden</div></body></html>";
-        let (fb_src, fb_hidden) = strip_hidden_html(no_main);
+        let (fb_src, fb_hidden) = markdown_with_hidden(no_main, &url);
         assert!(fb_src.contains("fallback-visible"), "{fb_src}");
         assert!(!fb_src.contains("fallback-hidden"), "{fb_src}");
         assert!(
@@ -1304,7 +1288,7 @@ mod tests {
 
         // Nested <b> crossing block boundary triggers adoption agency reparent_children.
         let adoption = "<div><b><i>unclosed</b><span>adopted-visible</span><span style=\"display:none\">adopted-hidden</span></i></div>";
-        let (ad_src, ad_hidden) = strip_hidden_html(adoption);
+        let (ad_src, ad_hidden) = markdown_with_hidden(adoption, &url);
         assert!(ad_src.contains("unclosed"), "{ad_src}");
         assert!(ad_src.contains("adopted-visible"), "{ad_src}");
         assert!(!ad_src.contains("adopted-hidden"), "{ad_src}");
@@ -1323,7 +1307,8 @@ mod tests {
             "<div hidden>".repeat(depth),
             "</div>".repeat(depth),
         );
-        let (source, hidden) = strip_hidden_html(&html);
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let (source, hidden) = markdown_with_hidden(&html, &url);
         assert!(!source.contains(&payload), "hidden payload leaked");
         assert!(!source.contains("tpl-secret"), "template text leaked");
         assert!(!source.contains("nested-comment"), "comment leaked");
@@ -1362,9 +1347,10 @@ mod tests {
         for _ in 1..count - 1 {
             html.push_str("<p>x</p>");
         }
-        html.push_str("<p>foster-last</p></table>");
+        html.push_str("<p>foster-last</p><tr><td>cell</td></tr></table>");
+        let url = Url::parse("https://example.com/docs").unwrap();
         let start = std::time::Instant::now();
-        let (source, hidden) = strip_hidden_html(&html);
+        let (source, hidden) = markdown_with_hidden(&html, &url);
         let elapsed = start.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(10),
@@ -1373,7 +1359,7 @@ mod tests {
         assert!(hidden.is_empty(), "{hidden:?}");
         let first_pos = source.find("foster-first").expect("foster-first missing");
         let last_pos = source.find("foster-last").expect("foster-last missing");
-        let table_pos = source.find("<table").expect("table missing");
+        let table_pos = source.find("cell").expect("table missing");
         assert!(
             first_pos < last_pos && last_pos < table_pos,
             "foster-parented DOM order broken: first={first_pos}, last={last_pos}, table={table_pos}"

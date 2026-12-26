@@ -135,11 +135,7 @@ where
 }
 
 /// Validated `FOOTNOTE_RUNTIME_DIR` override (a state-shaped root containing `plugins/` and `gpu/`).
-pub fn runtime_dir_override() -> Option<PathBuf> {
-    runtime_dir_with(|k| std::env::var_os(k))
-}
-
-/// Testable [`runtime_dir_override`] reading environment variables from `get_env`.
+/// Reads environment variables from `get_env`.
 pub fn runtime_dir_with<F>(mut get_env: F) -> Option<PathBuf>
 where
     F: FnMut(&str) -> Option<std::ffi::OsString>,
@@ -149,11 +145,7 @@ where
 
 /// Active read-only `plugins/` directory override, if any: `FOOTNOTE_PLUGINS_DIR` takes precedence
 /// over `FOOTNOTE_RUNTIME_DIR/plugins`.
-pub fn plugins_override() -> Option<PathBuf> {
-    plugins_override_with(|k| std::env::var_os(k))
-}
-
-/// Testable [`plugins_override`] reading environment variables from `get_env`.
+/// Reads environment variables from `get_env`.
 pub fn plugins_override_with<F>(mut get_env: F) -> Option<PathBuf>
 where
     F: FnMut(&str) -> Option<std::ffi::OsString>,
@@ -180,11 +172,7 @@ where
 
 /// Active read-only `gpu/` directory override, if any: `FOOTNOTE_RUNTIME_DIR/gpu`, or sibling `../gpu`
 /// when `FOOTNOTE_RUNTIME_DIR` is unset and `FOOTNOTE_PLUGINS_DIR` ends in `plugins` (subject to `no_links`).
-pub fn gpu_override() -> Option<PathBuf> {
-    gpu_override_with(|k| std::env::var_os(k))
-}
-
-/// Testable [`gpu_override`] reading environment variables from `get_env`.
+/// Reads environment variables from `get_env`.
 pub fn gpu_override_with<F>(mut get_env: F) -> Option<PathBuf>
 where
     F: FnMut(&str) -> Option<std::ffi::OsString>,
@@ -243,11 +231,7 @@ where
 }
 
 /// Names of active valid plugin/runtime read-only override env vars (`FOOTNOTE_PLUGINS_DIR`, `FOOTNOTE_RUNTIME_DIR`).
-pub fn active_plugins_override_vars() -> Vec<&'static str> {
-    active_plugins_override_vars_with(|k| std::env::var_os(k))
-}
-
-/// Testable [`active_plugins_override_vars`] reading environment variables from `get_env`.
+/// Reads environment variables from `get_env`.
 pub fn active_plugins_override_vars_with<F>(mut get_env: F) -> Vec<&'static str>
 where
     F: FnMut(&str) -> Option<std::ffi::OsString>,

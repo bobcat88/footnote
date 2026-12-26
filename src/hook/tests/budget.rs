@@ -283,12 +283,7 @@ fn replay_154k_session_measures_budget_and_zero_repeats_deterministically() {
             crate::memory::PackMode::Full,
         )
         .unwrap();
-        let pack_text = render(
-            &pack,
-            "What you remember about this user and project",
-            false,
-            None,
-        );
+        let pack_text = render(&pack, "What you remember about this user and project");
         let lean_text = render_lean_rules("full");
         format!("{pack_text}\n\n{VISIBLE}\n\n{lean_text}")
     };

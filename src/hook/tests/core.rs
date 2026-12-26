@@ -624,7 +624,27 @@ fn pointer_packing_keeps_top_k_full_and_packs_secondary_hits_inside_budget() {
             {"id": 4, "kind": "fact", "observed_at": "2026-11-20", "text": long_d},
         ]
     });
-    let packed = render_packed(&v, "Possibly relevant memories", 2, 600, None);
+    let turn = |secondary: MemoryFitPolicy| {
+        let mut alloc = TurnAllocator::new(2_000);
+        alloc.set_title(TurnSection::RecalledMemories, "Possibly relevant memories");
+        for (idx, m) in v["memories"].as_array().unwrap().iter().enumerate() {
+            let fit = if idx < 2 {
+                MemoryFitPolicy::FullOrPointer
+            } else {
+                secondary
+            };
+            alloc.push_memory(
+                TurnSection::RecalledMemories,
+                1.0 - idx as f64 * 0.01,
+                idx,
+                m.clone(),
+                MemoryLineStyle::ShortRecall,
+                fit,
+            );
+        }
+        alloc.allocate().text
+    };
+    let packed = turn(MemoryFitPolicy::PointerOnly);
     assert!(packed.contains(&long_a), "hit 1 keeps full body");
     assert!(packed.contains(&long_b), "hit 2 keeps full body");
     assert!(
@@ -632,10 +652,15 @@ fn pointer_packing_keeps_top_k_full_and_packs_secondary_hits_inside_budget() {
         "hit 3 packed as pointer"
     );
     assert!(
-        !packed.contains(&"C".repeat(80)),
+        packed.contains(&format!("{}…", "C".repeat(60))) && !packed.contains(&"C".repeat(61)),
         "hit 3 truncated to 60-char pointer"
     );
-    let flat = render(&v, "Possibly relevant memories", true, None);
+    assert!(
+        packed.contains("footnote_get id=[3,4]"),
+        "cut hits are fetched with one call: {packed}"
+    );
+    assert!(packed.len() <= 2_000, "inside budget: {}", packed.len());
+    let flat = turn(MemoryFitPolicy::FullOnly);
     assert!(
         packed.len() < flat.len(),
         "packed ({}) < flat ({})",

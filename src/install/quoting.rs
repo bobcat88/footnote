@@ -518,35 +518,6 @@ pub(super) fn shell_word(path: &Path, warnings: &mut Vec<String>) -> Result<Stri
     Ok(sh_quote(&p))
 }
 
-#[cfg(test)]
-pub(super) fn norm_win_dir(s: &str) -> &str {
-    let t = s.trim();
-    if t.len() > 3 {
-        t.trim_end_matches(['\\', '/'])
-    } else {
-        t
-    }
-}
-
-#[cfg(test)]
-pub(super) fn merge_windows_path_entries(existing: &str, dir: &str) -> Option<String> {
-    let target = norm_win_dir(dir);
-    let already = existing
-        .split(';')
-        .filter(|p| !p.trim().is_empty())
-        .any(|p| norm_win_dir(p).eq_ignore_ascii_case(target));
-    if already {
-        return None;
-    }
-    let base = existing.trim_end_matches(';');
-    if base.is_empty() {
-        Some(dir.to_string())
-    } else {
-        Some(format!("{base};{dir}"))
-    }
-}
-
-/// `footnote install --add-to-path`: add the folder containing this binary to the user's `PATH`
 /// Drop a TOML table and its sub-tables (`[mcp_servers.<name>]`, `[mcp_servers.<name>.env]`).
 pub(super) fn without_toml_table(text: &str, name: &str) -> Result<Option<String>> {
     let lines = scan_toml_lines(text)?;

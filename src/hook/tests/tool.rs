@@ -491,7 +491,20 @@ fn antigravity_stop_asks_skill_edit_after_read_and_failure() {
         "workspaceRoot": t.path().to_string_lossy(),
         "transcriptPath": transcript.to_string_lossy(),
     }));
-    scan_skills(&state, &mut st, &e, "proj");
+    let (len, from, buf) = read_transcript_from(&transcript, 0).unwrap();
+    scan_stop_transcript_in(
+        &state,
+        &mut st,
+        &e,
+        "proj",
+        len,
+        from,
+        &buf,
+        None,
+        Some(0),
+        false,
+    );
+    assert_eq!(st.scan_from, len);
     assert!(st.skill_watch[0].read);
     assert!(st.skill_watch[0].failed);
     assert!(st.skill_watch[0].failed_script.is_none());

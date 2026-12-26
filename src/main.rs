@@ -230,11 +230,6 @@ mod allocator_tuning_tests {
         ]));
         assert!(!is_daemon_or_mcp_command(["footnote"]));
     }
-
-    #[test]
-    fn tune_daemon_allocator_is_safe_to_call() {
-        tune_daemon_allocator_if_needed();
-    }
 }
 
 #[cfg(all(test, windows, target_env = "msvc"))]

@@ -1250,16 +1250,6 @@ mod tests {
     }
 
     #[test]
-    fn change_lock_drop_releases_lock_for_reacquisition() {
-        let t = tempfile::tempdir().unwrap();
-        let state = t.path();
-        let first = lock_change(state).unwrap();
-        drop(first);
-        let second = lock_change(state).expect("lock should be acquirable after drop");
-        drop(second);
-    }
-
-    #[test]
     fn change_lock_drop_unlocks_while_cloned_handle_stays_open() {
         let t = tempfile::tempdir().unwrap();
         let state = t.path();
