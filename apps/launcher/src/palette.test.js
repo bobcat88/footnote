@@ -8,17 +8,13 @@ import {
   filterQuickActions,
   flattenFindResults,
   formatResultCopy,
-  formatShortcut,
   moveSelection,
   parseCaptureInput,
   parsePaletteParams,
 } from "./palette.js";
 
-test("formatShortcut normalizes array and string shortcut tokens", () => {
-  assert.equal(formatShortcut(), "Ctrl+Shift+Space");
+test("PALETTE_SHORTCUT_LABEL matches the default shortcut", () => {
   assert.equal(PALETTE_SHORTCUT_LABEL, "Ctrl+Shift+Space");
-  assert.equal(formatShortcut(["Ctrl", "Shift", "Space"]), "Ctrl+Shift+Space");
-  assert.equal(formatShortcut(" Ctrl + Shift + Space "), "Ctrl+Shift+Space");
 });
 
 test("detectCapturePrefix recognizes > remember, >, /remember, and + prefixes", () => {

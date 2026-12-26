@@ -211,7 +211,7 @@ pub use self::search::{
 };
 
 /// Return whether `name` exists as a table in `sqlite_master`.
-pub(crate) fn table_exists(c: &Connection, name: &str) -> Result<bool> {
+pub fn table_exists(c: &Connection, name: &str) -> Result<bool> {
     Ok(c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
     )?

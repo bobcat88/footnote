@@ -2,15 +2,7 @@ use super::{
     Context, Ordering, Path, PathBuf, Result, Value, bail, ensure, find, json, with_queue,
 };
 
-fn npm_site_part(part: &str) -> bool {
-    !part.is_empty()
-        && !part.starts_with('.')
-        && !part.ends_with('.')
-        && !part.contains("..")
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
-}
+use footnote_core::is_valid_npm_part as npm_site_part;
 
 fn scoped_npm_site(raw: &str) -> Option<String> {
     let tail = raw.strip_prefix('@')?;

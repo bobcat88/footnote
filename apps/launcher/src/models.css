@@ -1,6 +1,5 @@
 /* Models screen (#556): embedding model cards, download bar, and licence popover. */
 
-.model-actions { display: inline-flex; align-items: center; gap: 10px; }
 .model-grid { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
 .model-card { display: flex; flex-direction: column; gap: 8px; padding: 16px;
   transition: border-color 200ms var(--ease-out), box-shadow 220ms var(--ease-out); }

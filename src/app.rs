@@ -788,7 +788,11 @@ fn run_report(cli: &Cli) -> Result<Value> {
             timeout_secs,
         } => crate::audit_prefix::run(root, agent, *probe_mcp, *timeout_secs),
         Action::Readiness { path, json } => crate::readiness::run(path, *json),
-        Action::Find { query, limit } => crate::find::find(query, usize::from(*limit)),
+        Action::Find {
+            query,
+            limit,
+            no_live_fetch,
+        } => crate::find::find(query, usize::from(*limit), !no_live_fetch),
         Action::Pack {
             task,
             root,

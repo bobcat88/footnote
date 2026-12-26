@@ -13,8 +13,6 @@ import { AGENTS } from "./data.js";
 import { countInboxPending } from "./nav.js";
 import { formatProvenance, pendingKey, skillsPrereqState } from "./skills.js";
 
-export const INBOX_TABS = ["all", "memories", "skills", "autoDocs", "index"];
-
 /** Normalize a `#/inbox/<tab>` or `#/review/<tab>` sub-route view to a valid tab id. */
 export function resolveInboxTab(view) {
   if (!view) return "all";

@@ -1,13 +1,5 @@
 /* Memory browser, expandable memo rows, and Memory health card (#312). */
 
-.mem-list { gap: 8px; }
-.mem-row { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-card); padding: 10px 14px; gap: 6px; }
-.mem-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.mem-actions { margin-left: auto; display: inline-flex; gap: 6px; }
-.mem-text { color: var(--text); font-size: var(--t-m); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-.mem-tags { display: flex; flex-wrap: wrap; gap: 8px; }
-.review-list .mem-row { border-left: 2px solid var(--acc); }
-
 /* Expandable memos */
 .memos { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; interpolate-size: allow-keywords; }
 .memo { padding: 0; min-width: 0; }

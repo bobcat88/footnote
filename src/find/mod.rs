@@ -13,6 +13,8 @@ mod tests;
 #[cfg(feature = "library")]
 pub(crate) use corpora::build_index;
 #[allow(unused_imports)]
+pub(crate) use corpora::is_not_found;
+#[allow(unused_imports)]
 pub use corpora::{
     corpora, corpora_command, corpora_prune, corpora_prune_missing, corpora_reindex,
     corpora_unused, listing, record_corpus, status_corpora, sweep_orphan_indexes,

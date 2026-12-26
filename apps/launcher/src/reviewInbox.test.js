@@ -1,10 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { INBOX_READS, INBOX_TABS, buildReviewInbox, readInbox, resolveInboxTab } from "./reviewInbox.js";
+import { INBOX_READS, buildReviewInbox, readInbox, resolveInboxTab } from "./reviewInbox.js";
 
 describe("resolveInboxTab", () => {
   it("normalizes aliases and falls back to all", () => {
-    assert.ok(INBOX_TABS.includes("autoDocs"));
     assert.equal(resolveInboxTab(undefined), "all");
     assert.equal(resolveInboxTab("memory"), "memories");
     assert.equal(resolveInboxTab("skill"), "skills");

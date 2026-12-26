@@ -1,6 +1,6 @@
 // Pure navigation metadata, route resolution, hotkeys, and sidebar pending badge math.
 // Kept DOM-free so `node --test` verifies every route, hotkey, and badge rule directly.
-import { parseExplicitRoute, parseRoute, resolveInitialRoute } from "./route.js";
+import { parseRoute, resolveInitialRoute } from "./route.js";
 import { pendingAutoDocs } from "./autoDocs.js";
 import { partitionOwnCorpora } from "./corpora.js";
 
@@ -85,11 +85,6 @@ export function parseLauncherRoute(hash) {
 /** Resolve initial route on mount: explicit hash beats saved route, else `overview`. */
 export function resolveLauncherRoute(hash, savedRoute) {
   return resolveInitialRoute(hash, savedRoute, SCREENS, ROUTE_ALIASES);
-}
-
-/** Parse an explicit hash route without falling back to `overview` (returns `null` when empty/unknown). */
-export function parseExplicitLauncherRoute(hash) {
-  return parseExplicitRoute(hash, SCREENS, ROUTE_ALIASES);
 }
 
 /** Resolve `Ctrl+1..9` / `Ctrl+K` shortcut keys to target screen names, or `null` if unhandled. */

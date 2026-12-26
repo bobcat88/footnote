@@ -8,7 +8,6 @@ import {
   SETUP_ITEMS,
   countInboxPending,
   hotkeyTarget,
-  parseExplicitLauncherRoute,
   parseLauncherRoute,
   resolveLauncherRoute,
 } from "./nav.js";
@@ -64,7 +63,7 @@ describe("route compatibility & aliases", () => {
     assert.equal(ROUTE_ALIASES.review, "inbox");
     assert.deepEqual(parseLauncherRoute("#/review"), ["inbox"]);
     assert.deepEqual(parseLauncherRoute("#/review/skills"), ["inbox", "skills"]);
-    assert.deepEqual(parseExplicitLauncherRoute("#/inbox/memories"), ["inbox", "memories"]);
+    assert.deepEqual(parseLauncherRoute("#/inbox/memories"), ["inbox", "memories"]);
     assert.deepEqual(resolveLauncherRoute("", "#/review"), ["inbox"]);
     assert.deepEqual(resolveLauncherRoute("#/library", "#/inbox"), ["library"]);
   });

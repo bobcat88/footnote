@@ -669,3 +669,42 @@ fn lock_file_rejects_symlink_ancestor() {
     #[cfg(windows)]
     let _ = std::fs::remove_dir(&link);
 }
+
+#[test]
+fn find_rpc_params_passes_explicit_allow_live_fetch() {
+    assert_eq!(
+        super::find_rpc_params("serde", 5, false),
+        serde_json::json!({"query": "serde", "limit": 5, "allow_live_fetch": false})
+    );
+    assert_eq!(
+        super::find_rpc_params("serde", 3, true),
+        serde_json::json!({"query": "serde", "limit": 3, "allow_live_fetch": true})
+    );
+}
+
+#[test]
+fn find_cli_parses_no_live_fetch_flag() {
+    use clap::Parser;
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            let cli =
+                crate::cli::Cli::try_parse_from(["footnote", "find", "--no-live-fetch", "--", "q"])
+                    .unwrap();
+            match cli.command {
+                crate::cli::Action::Find {
+                    query,
+                    limit,
+                    no_live_fetch,
+                } => {
+                    assert_eq!(query, "q");
+                    assert_eq!(limit, 5);
+                    assert!(no_live_fetch);
+                }
+                _ => panic!("unexpected command"),
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -31,18 +31,6 @@ export const QUICK_ACTIONS = [
   { id: "action:overview", kind: "action", action: "route", route: "overview", title: "Open Overview", detail: "Projects, agents, and weekly activity" },
 ];
 
-/** Format a shortcut array or string consistently (`["Ctrl", "Shift", "Space"]` -> `"Ctrl+Shift+Space"`). */
-export function formatShortcut(keys = PALETTE_SHORTCUT) {
-  if (typeof keys === "string") {
-    return keys
-      .split("+")
-      .map((k) => k.trim())
-      .filter(Boolean)
-      .join("+");
-  }
-  return Array.isArray(keys) ? keys.map((k) => String(k).trim()).filter(Boolean).join("+") : PALETTE_SHORTCUT_LABEL;
-}
-
 /** Detect whether the user typed a capture prefix in search mode (`> ...`, `/remember ...`, `+ ...`). */
 export function detectCapturePrefix(raw) {
   const s = String(raw ?? "");

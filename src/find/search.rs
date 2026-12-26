@@ -19,7 +19,11 @@ pub(super) fn text(v: &Value, max: usize) -> String {
     v.as_str().unwrap_or_default().chars().take(max).collect()
 }
 
-pub(super) fn try_daemon_find(query: &str, limit: usize) -> Option<Value> {
+pub(super) fn find_rpc_params(query: &str, limit: usize, allow_live_fetch: bool) -> Value {
+    json!({"query": query, "limit": limit, "allow_live_fetch": allow_live_fetch})
+}
+
+pub(super) fn try_daemon_find(query: &str, limit: usize, allow_live_fetch: bool) -> Option<Value> {
     if std::env::var_os("FOOTNOTE_NO_LIVE_FETCH").is_some() {
         return None;
     }
@@ -31,21 +35,21 @@ pub(super) fn try_daemon_find(query: &str, limit: usize) -> Option<Value> {
     crate::daemon::call(
         &db,
         "footnote_find",
-        &json!({"query": query, "limit": limit, "allow_live_fetch": true}),
+        &find_rpc_params(query, limit, allow_live_fetch),
     )
     .ok()
 }
 
-pub fn find(query: &str, limit: usize) -> Result<Value> {
+pub fn find(query: &str, limit: usize, allow_live_fetch: bool) -> Result<Value> {
     let trimmed = query.trim();
     ensure!(
         !trimmed.is_empty() && trimmed.chars().count() <= 500,
         "the query must hold 1 to 500 characters"
     );
-    if let Some(v) = try_daemon_find(trimmed, limit) {
+    if let Some(v) = try_daemon_find(trimmed, limit, allow_live_fetch) {
         return Ok(v);
     }
-    find_local(trimmed, limit, true)
+    find_local(trimmed, limit, allow_live_fetch)
 }
 
 /// Opt-in per-stage timing for `footnote find`, gated by `FOOTNOTE_FIND_TIMING=1` (#384).

@@ -687,6 +687,9 @@ pub(crate) enum Action {
         query: String,
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u16).range(1..=20))]
         limit: u16,
+        /// Search only local indexes without fetching missing docs pages live.
+        #[arg(long)]
+        no_live_fetch: bool,
     },
     /// Report daily token counts and estimated API cost by agent and model.
     ///

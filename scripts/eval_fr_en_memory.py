@@ -20,7 +20,6 @@ import argparse
 import datetime as dt
 import hashlib
 import json
-import math
 import os
 import platform
 import statistics
@@ -30,8 +29,11 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(_SCRIPTS_DIR))
+sys.path.insert(0, str(_SCRIPTS_DIR.parent))
 from _common import file_sha256 as sha256_file  # noqa: E402
+from bench.metrics import dcg, mrr_at_k, ndcg_at_k, recall_any_all_at_k, recall_at_k  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATASET = ROOT / "bench" / "datasets" / "fr_en_memory_eval_v1.json"
@@ -125,44 +127,6 @@ def validate_dataset_schema(dataset: dict) -> None:
                     )
                 if not isinstance(grade, int) or grade <= 0:
                     raise ValueError(f"query {qid} has non-positive grade {grade!r} for {mid}")
-
-
-def dcg(gains: list[float]) -> float:
-    return sum(g / math.log2(i + 2) for i, g in enumerate(gains))
-
-
-def ndcg_at_k(ranking: list[str], qrels: dict[str, int], k: int) -> float:
-    pos = {d: r for d, r in qrels.items() if r > 0}
-    if not pos:
-        raise ValueError("query has no positive judgment")
-    gains = [float(pos.get(d, 0)) for d in ranking[:k]]
-    ideal = sorted(pos.values(), reverse=True)[:k]
-    return dcg(gains) / dcg([float(g) for g in ideal])
-
-
-def recall_at_k(ranking: list[str], qrels: dict[str, int], k: int) -> float:
-    pos = {d for d, r in qrels.items() if r > 0}
-    if not pos:
-        raise ValueError("query has no positive judgment")
-    return len(set(ranking[:k]) & pos) / len(pos)
-
-
-def mrr_at_k(ranking: list[str], qrels: dict[str, int], k: int) -> float:
-    pos = {d for d, r in qrels.items() if r > 0}
-    if not pos:
-        raise ValueError("query has no positive judgment")
-    for idx, d in enumerate(ranking[:k]):
-        if d in pos:
-            return 1.0 / (idx + 1)
-    return 0.0
-
-
-def recall_any_all_at_k(ranking: list[str], qrels: dict[str, int], k: int) -> tuple[float, float]:
-    pos = {d for d, r in qrels.items() if r > 0}
-    if not pos:
-        raise ValueError("query has no positive judgment")
-    hit = pos & set(ranking[:k])
-    return float(bool(hit)), float(hit == pos)
 
 
 def auroc(pos_scores: list[float], neg_scores: list[float]) -> float | None:
