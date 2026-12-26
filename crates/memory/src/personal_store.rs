@@ -144,7 +144,7 @@ fn write_new(path: &Path, contents: &[u8]) -> Result<()> {
 
 fn read_exact_file<const N: usize>(path: &Path) -> Result<[u8; N]> {
     footnote_core::no_links(path)?;
-    let mut file = fs::File::open(path)?;
+    let mut file = footnote_core::state::open_regular_read(path)?;
     let mut result = [0_u8; N];
     file.read_exact(&mut result)?;
     let mut extra = [0_u8; 1];
@@ -157,9 +157,7 @@ fn read_exact_file<const N: usize>(path: &Path) -> Result<[u8; N]> {
 fn prepare_new_store(dir: &Path, keys: &impl Keys) -> Result<()> {
     footnote_core::no_links(dir)?;
     abandon_unfinished(dir, keys)?;
-    fs::create_dir(dir).context("create new personal store directory")?;
-    footnote_core::state::fix_private_dir(dir).inspect_err(|_| remove_partial(dir))?;
-    Ok(())
+    footnote_core::state::create_private_dir_new(dir).context("create new personal store directory")
 }
 
 /// Private sibling staging folder for `restore_new_with`, removed on drop so failed restores leave nothing behind.
@@ -179,10 +177,9 @@ impl StagingDir {
             name.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
         let path = parent.join(name);
-        fs::create_dir(&path).context("create restore staging directory")?;
-        let staging = Self(path);
-        footnote_core::state::fix_private_dir(&staging.0)?;
-        Ok(staging)
+        footnote_core::state::create_private_dir_new(&path)
+            .context("create restore staging directory")?;
+        Ok(Self(path))
     }
 
     fn path(&self) -> &Path {
@@ -192,8 +189,8 @@ impl StagingDir {
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join(DB));
-        let _ = fs::remove_dir(&self.0);
+        // The database and the sidecars SQLite can leave beside it when a copy fails.
+        remove_partial(&self.0);
     }
 }
 
@@ -658,6 +655,40 @@ mod tests {
         assert!(restore_new_with(&target, &backup, &wrong, &keys).is_err());
         assert!(target.join(KEY_ID).exists(), "the folder was left alone");
         assert_eq!(*keys.load(&orphan).unwrap().unwrap(), [7; 32]);
+    }
+
+    #[test]
+    fn dropping_a_staging_folder_removes_the_database_and_its_sidecars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = StagingDir::create_private_in(tmp.path()).unwrap();
+        let path = staging.path().to_path_buf();
+        for name in [DB, "memory.db-journal", "memory.db-wal", "memory.db-shm"] {
+            fs::write(path.join(name), b"x").unwrap();
+        }
+        drop(staging);
+        assert!(!path.exists(), "nothing is left behind");
+    }
+
+    #[test]
+    fn store_metadata_is_never_read_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join(KEY_ID), [0x31; 16]).unwrap();
+        let junction = tmp.path().join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J failed");
+        assert!(read_exact_file::<16>(&junction.join(KEY_ID)).is_err());
+        assert!(read_exact_file::<16>(&junction).is_err());
+        let link = tmp.path().join("link.id");
+        if link_file(&real.join(KEY_ID), &link) {
+            assert!(read_exact_file::<16>(&link).is_err());
+        }
     }
 
     #[test]
