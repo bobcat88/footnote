@@ -36,8 +36,9 @@ const MAX_SHOWN_DOCS: usize = 128;
 /// Maximum size accepted when reading a binding file.
 const MAX_BINDING_BYTES: usize = 8192;
 /// Age after which orphaned `proc-*.json` and `proc-*.lock` files are pruned (best-effort, bounded).
-const PROCESS_FILE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const MAX_PRUNE_SCAN: usize = 32;
+pub(crate) const PROCESS_FILE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Stale files one pass removes. Fresh ones never count, so they cannot keep a pass from reaching stale ones.
+const MAX_PRUNE_REMOVALS: usize = 32;
 
 /// Kernel-verified identity of an ancestor process: PID plus immutable creation timestamp
 /// so PID reuse after exit can never collide with an earlier session.
@@ -396,7 +397,7 @@ fn canonical_db(db: &Path) -> Option<PathBuf> {
     Some(found)
 }
 
-fn valid_session(session: &str) -> bool {
+pub(crate) fn valid_session(session: &str) -> bool {
     session.len() == 36
         && session.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {
@@ -791,7 +792,7 @@ fn is_stale_regular_file(path: &Path, now: SystemTime) -> bool {
     })
 }
 
-fn try_lock_existing(lock_path: &Path) -> Option<FileLock> {
+pub(crate) fn try_lock_existing(lock_path: &Path) -> Option<FileLock> {
     if footnote_core::no_links(lock_path).is_err() {
         return None;
     }
@@ -816,7 +817,12 @@ fn try_lock_existing(lock_path: &Path) -> Option<FileLock> {
     Some(footnote_core::state::FileUnlockGuard(file))
 }
 
-fn remove_stale_pair(json_path: &Path, lock_path: &Path, remove_json: bool, now: SystemTime) {
+pub(crate) fn remove_stale_pair(
+    json_path: &Path,
+    lock_path: &Path,
+    remove_json: bool,
+    now: SystemTime,
+) {
     if fs::symlink_metadata(lock_path).is_ok() {
         let Some(guard) = try_lock_existing(lock_path) else {
             return;
@@ -881,9 +887,9 @@ fn prune_stale_process_files(dir: &Path, keep_stem: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut checked = 0usize;
+    let mut removed = 0usize;
     for entry in entries.flatten() {
-        if checked >= MAX_PRUNE_SCAN {
+        if removed >= MAX_PRUNE_REMOVALS {
             break;
         }
         let name = entry.file_name();
@@ -893,28 +899,39 @@ fn prune_stale_process_files(dir: &Path, keep_stem: &str) {
         if !name_str.starts_with("proc-") {
             continue;
         }
-        let path = entry.path();
-        if let Some(stem) = name_str.strip_suffix(".json") {
-            if stem == keep_stem {
-                continue;
-            }
-            checked += 1;
-            if is_stale_regular_file(&path, now) {
-                remove_stale_pair(&path, &dir.join(format!("{stem}.lock")), true, now);
-            }
+        let (stem, is_json) = if let Some(stem) = name_str.strip_suffix(".json") {
+            (stem, true)
         } else if let Some(stem) = name_str.strip_suffix(".lock") {
-            if stem == keep_stem {
-                continue;
+            (stem, false)
+        } else {
+            continue;
+        };
+        // The listing's own metadata skips fresh files without a second stat on Windows; removal checks again.
+        let listed_stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age > PROCESS_FILE_TTL);
+        if stem == keep_stem || !listed_stale {
+            continue;
+        }
+        let path = entry.path();
+        if !is_stale_regular_file(&path, now) {
+            continue;
+        }
+        if is_json {
+            remove_stale_pair(&path, &dir.join(format!("{stem}.lock")), true, now);
+        } else {
+            let json_path = dir.join(format!("{stem}.json"));
+            if fs::symlink_metadata(&json_path).is_err() {
+                remove_stale_pair(&json_path, &path, false, now);
+            } else if is_stale_regular_file(&json_path, now) {
+                remove_stale_pair(&json_path, &path, true, now);
             }
-            checked += 1;
-            if is_stale_regular_file(&path, now) {
-                let json_path = dir.join(format!("{stem}.json"));
-                if fs::symlink_metadata(&json_path).is_err() {
-                    remove_stale_pair(&json_path, &path, false, now);
-                } else if is_stale_regular_file(&json_path, now) {
-                    remove_stale_pair(&json_path, &path, true, now);
-                }
-            }
+        }
+        if fs::symlink_metadata(&path).is_err() {
+            removed += 1;
         }
     }
 }
@@ -2189,6 +2206,25 @@ mod prune_race_tests {
         remove_stale_pair(&json, &lock, true, SystemTime::now());
         assert!(json.exists());
         assert!(lock.exists());
+    }
+
+    #[test]
+    fn fresh_files_do_not_starve_stale_ones() {
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            fs::write(t.path().join(format!("proc-00-{i:02}.json")), "{}").unwrap();
+        }
+        let old = SystemTime::now() - PROCESS_FILE_TTL - Duration::from_secs(60);
+        let stale: Vec<PathBuf> = (0..5)
+            .map(|i| t.path().join(format!("proc-zz-{i}.json")))
+            .collect();
+        for path in &stale {
+            let file = fs::File::create(path).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        prune_stale_process_files(t.path(), "");
+        assert!(stale.iter().all(|p| !p.exists()), "stale files survived");
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 40);
     }
 
     #[test]

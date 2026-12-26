@@ -33,6 +33,8 @@ pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const CACHE_SCHEMA_VERSION: i64 = 2;
 const LOOKUP_CHUNK: usize = 500;
 const EVICT_BATCH: usize = 256;
+/// Free pages above which (and above a quarter of the file) opening the cache reclaims them.
+const RECLAIM_FREE_PAGES: i64 = 256;
 /// Occupancy (percent of either cap) below which cache hits do not refresh LRU recency.
 const TOUCH_BELOW_PERCENT: u128 = 80;
 
@@ -337,6 +339,21 @@ fn upgrade_schema(tx: &Connection, version: i64) -> Result<()> {
     Ok(())
 }
 
+/// Run an `incremental_vacuum` to the end: SQLite frees one page per step, and `execute_batch` steps only once.
+fn drain_vacuum(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+/// Whether enough of the file is free pages to be worth a vacuum.
+fn mostly_free(conn: &Connection) -> rusqlite::Result<bool> {
+    let free: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+    let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    Ok(free > RECLAIM_FREE_PAGES && free > pages / 4)
+}
+
 fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
     footnote_core::no_links(path)?;
     if let Some(parent) = path.parent()
@@ -381,7 +398,7 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
             Ok(())
         })?;
         // Give back the pages of a migrated version 1 table.
-        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        let _ = drain_vacuum(&conn, "PRAGMA incremental_vacuum");
     }
     // A valid page-one version says nothing about the schema or the other B-trees.
     // Step each access path without scanning every vector or taking a migration write lock.
@@ -394,6 +411,11 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
         conn.prepare(probe)?
             .exists([])
             .context("verify embedding cache")?;
+    }
+    // A file that piled up free pages gives them back without waiting for a schema upgrade. Best effort: a busy
+    // cache is left for a later open.
+    if mostly_free(&conn).unwrap_or(false) {
+        let _ = drain_vacuum(&conn, "PRAGMA incremental_vacuum");
     }
     Ok(EmbedCache {
         path: path.to_path_buf(),
@@ -703,7 +725,7 @@ impl EmbedCache {
         })?;
 
         if evicted > 0 {
-            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+            let _ = drain_vacuum(&self.conn, "PRAGMA incremental_vacuum(64)");
         }
         Ok(written)
     }
@@ -794,5 +816,29 @@ mod batch_accounting_tests {
         assert_eq!(count, 1);
         assert_eq!(stats.entries, 1);
         assert_eq!(bytes, stats.bytes);
+    }
+
+    #[test]
+    fn existing_cache_drains_its_whole_freelist_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CACHE_FILENAME);
+        drop(EmbedCache::open(&path, CacheConfig::default()).unwrap());
+        let pages = |c: &Connection, name: &str| -> i64 {
+            c.pragma_query_value(None, name, |r| r.get(0)).unwrap()
+        };
+        {
+            let c = Connection::open(&path).unwrap();
+            assert_eq!(pages(&c, "auto_vacuum"), 2);
+            c.execute_batch(
+                "CREATE TABLE junk(b BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400)
+                 INSERT INTO junk SELECT zeroblob(16384) FROM n;
+                 DROP TABLE junk;",
+            )
+            .unwrap();
+            assert!(pages(&c, "freelist_count") > 256);
+        }
+        let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+        assert_eq!(pages(&cache.conn, "freelist_count"), 0);
     }
 }
