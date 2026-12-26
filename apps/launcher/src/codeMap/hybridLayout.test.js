@@ -61,10 +61,18 @@ test("fast flat layout flag defaults ON, supports explicit opt-out, and handles 
     setItem: (k, v) => mem.set(k, v),
   };
   assert.equal(loadFastFlatLayout(store), true);
+  mem.set(FAST_FLAT_LAYOUT_KEY, "");
+  assert.equal(loadFastFlatLayout(store), true);
+  mem.set(FAST_FLAT_LAYOUT_KEY, undefined);
+  assert.equal(loadFastFlatLayout({ getItem: () => undefined }), true);
   assert.equal(saveFastFlatLayout(false, store), false);
   assert.equal(mem.get(FAST_FLAT_LAYOUT_KEY), "off");
   assert.equal(loadFastFlatLayout(store), false);
+  mem.set(FAST_FLAT_LAYOUT_KEY, "OFF");
+  assert.equal(loadFastFlatLayout(store), false);
   mem.set(FAST_FLAT_LAYOUT_KEY, "0");
+  assert.equal(loadFastFlatLayout(store), false);
+  mem.set(FAST_FLAT_LAYOUT_KEY, " 0 ");
   assert.equal(loadFastFlatLayout(store), false);
   mem.set(FAST_FLAT_LAYOUT_KEY, "false");
   assert.equal(loadFastFlatLayout(store), false);
