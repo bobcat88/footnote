@@ -974,6 +974,16 @@ fn validate_git_show_target(
     }
 }
 
+/// `status` and `diff` recurse into submodules, running the clean filters from a submodule's own
+/// config (#1113). Never do that for a scanned repository.
+pub(super) fn submodule_guard_args(sub: &str) -> &'static [&'static str] {
+    if matches!(sub, "status" | "diff") {
+        &["--ignore-submodules=all"]
+    } else {
+        &[]
+    }
+}
+
 pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
     const ALLOWED_SUBCOMMANDS: &[&str] = &[
         "status",
@@ -1158,6 +1168,7 @@ pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<Stri
         ]);
     }
     git_args.push(sub);
+    git_args.extend(submodule_guard_args(sub));
     if matches!(sub, "diff" | "show" | "log") {
         git_args.push("--no-ext-diff");
         git_args.push("--no-textconv");
