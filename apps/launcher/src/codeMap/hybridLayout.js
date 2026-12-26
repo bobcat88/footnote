@@ -14,8 +14,8 @@ import { initSugiyama } from "./sugiyama.js";
 
 export const FAST_FLAT_LAYOUT_KEY = "footnote.codemap.fastFlatLayout";
 
-// Zero-import wasm-size build of the flat Sugiyama engine (41,047 B gz9, 109,953 B raw).
-export const SUGIYAMA_WASM_SHA256 = "9314d8b43b1773bc70ce994714057ecb087794f8861175ff65478eff8e294ffc";
+// Zero-import wasm-size build of the flat Sugiyama engine (43,277 B gz9, 116,130 B raw).
+export const SUGIYAMA_WASM_SHA256 = "4d2815627031fec7bac3a0fdaa9186ba89555e448dcac620b3ebda52bbfa9cd4";
 
 const defaultStorage = () => (typeof localStorage === "undefined" ? null : localStorage);
 
