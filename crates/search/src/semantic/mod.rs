@@ -22,6 +22,7 @@ pub(crate) mod quant;
 mod rabitq;
 mod rebuild;
 mod search;
+pub(crate) use self::fuse::zscore_stats;
 pub(crate) use self::journal::ensure_embedding_journal;
 pub(crate) use self::pool::trim_allocator_heap;
 pub use self::pool::{
@@ -134,6 +135,7 @@ pub fn unload() -> usize {
     }
     crate::store::clear_freshness_memo();
     crate::lexical::unload();
+    crate::rerank::unload();
     let unloaded = ENCODERS
         .get()
         .and_then(|pool| pool.lock().ok())

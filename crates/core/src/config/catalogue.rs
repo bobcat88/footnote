@@ -125,6 +125,13 @@ fn build_catalogue() -> Vec<OptionSpec> {
             "Embed Library documents on a discrete Vulkan GPU (~6x faster bulk indexing; queries stay on the CPU)",
             "Downloads ggml-vulkan.dll (~42 MB) once; the GPU is shared with games and video while a Library embeds",
         ),
+        choice_opt(
+            "library.reranker",
+            "",
+            &["", "bge-reranker-v2-m3", "mmarco-mminilm-l12"],
+            "Optional installed cross-encoder reranker applied to top hybrid hits; empty disables reranking",
+            "Adds reranker download/RAM and per-query scoring time; off by default",
+        ),
         bool_opt(
             "library.auto_docs",
             true,

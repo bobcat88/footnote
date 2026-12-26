@@ -457,3 +457,41 @@ mod cpp_detect_tests {
         assert!(out.get("cpp_module_hint").is_none(), "{out}");
     }
 }
+
+#[cfg(test)]
+mod rerank_skip_tests {
+    use super::super::*;
+
+    #[test]
+    fn rerank_library_results_skips_lexical_and_fallback_and_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("library.db"), true).unwrap();
+        let cfg = footnote_search::rerank::RerankConfig {
+            model_dir: dir.path().join("missing-reranker"),
+            pool: 10,
+            weight: None,
+        };
+        for (mode, fallback) in [
+            ("lexical_bm25", false),
+            ("lexical_fts5", false),
+            ("hybrid_cc", true),
+        ] {
+            let mut out = json!({
+                "mode": mode,
+                "lexical_fallback": fallback,
+                "results": [
+                    {"id": 1, "heading": "h1", "text": "t1"},
+                    {"id": 2, "heading": "h2", "text": "t2"},
+                    {"id": 3, "heading": "h3", "text": "t3"}
+                ]
+            });
+            rerank_library_results(&c, &mut out, "query", 2, &cfg).unwrap();
+            assert_eq!(
+                out["results"].as_array().unwrap().len(),
+                2,
+                "{mode}/{fallback}"
+            );
+            assert!(out.get("reranker").is_none(), "{out}");
+        }
+    }
+}

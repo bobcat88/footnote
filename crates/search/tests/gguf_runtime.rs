@@ -281,7 +281,7 @@ fn a_gguf_model_loads_and_embeds_through_the_installed_runtime() {
     let mut g = llama::Gguf::load(&model, "mean", 64).unwrap();
     assert_eq!(g.dimension(), N_EMBD);
     let texts = ["hello world", "the footnote search model", "hello world"];
-    assert_eq!(llama::RUNTIME_ABI_VERSION, 2);
+    assert_eq!(llama::RUNTIME_ABI_VERSION, 3);
     let out = g.embed_many_into_vectors(&texts).unwrap();
     assert_eq!(out.vectors.len(), 3);
     assert_eq!(out.truncated_at_limit, 0);

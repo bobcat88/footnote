@@ -1071,6 +1071,8 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             tested_version,
             status,
             per_source,
+            reranker,
+            rerank_pool,
         } => {
             if batch.is_some() {
                 bail!("internal error: no handler for search-batch");
@@ -1085,8 +1087,30 @@ fn run_with_db(cli: Cli) -> Result<Value> {
                 only: None,
                 only_set: None,
             };
+            if reranker.is_some() && mode.as_deref() == Some("lexical") {
+                bail!("--reranker cannot be used with --mode lexical");
+            }
             let models = search_models(&c, mode.as_deref(), model)?;
-            if strict_hybrid {
+            let rerank_cfg = if let Some(ref spec) = reranker {
+                if models.is_empty() {
+                    bail!("--reranker requires hybrid search (embedding models with live vectors)");
+                }
+                let state = crate::state::state_dir()?;
+                let model_dir = crate::models::resolve_reranker(&state, spec, true)?;
+                let pool = rerank_pool.map_or(footnote_search::rerank::DEFAULT_POOL, usize::from);
+                Some(footnote_search::rerank::RerankConfig {
+                    model_dir,
+                    pool,
+                    weight: None,
+                })
+            } else {
+                None
+            };
+            let fetch_limit = match &rerank_cfg {
+                Some(rcfg) if limit <= 20 => limit.max(rcfg.pool).min(20),
+                _ => limit,
+            };
+            let mut out = if strict_hybrid {
                 if models.is_empty() {
                     if mode.as_deref() == Some("lexical") {
                         bail!("--strict-hybrid cannot be used with --mode lexical");
@@ -1095,12 +1119,16 @@ fn run_with_db(cli: Cli) -> Result<Value> {
                         "strict hybrid search requires embedding models with live vectors: pass --model or run `footnote rebuild-embeddings`"
                     );
                 }
-                filters.hybrid_search_strict(&c, &query, limit, &models)
+                filters.hybrid_search_strict(&c, &query, fetch_limit, &models)?
             } else if models.is_empty() {
-                search(&c, &query, limit, &filters)
+                search(&c, &query, fetch_limit, &filters)?
             } else {
-                crate::semantic::search(&c, &query, limit, &filters, &models)
+                crate::semantic::search(&c, &query, fetch_limit, &filters, &models)?
+            };
+            if let Some(ref rcfg) = rerank_cfg {
+                rerank_library_results(&c, &mut out, &query, limit, rcfg)?;
             }
+            Ok(out)
         }
         Action::Propose { file, allow } => crate::records::propose(&mut c, &file, &allow),
         Action::Validate {
@@ -1208,6 +1236,8 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             tag,
             infer_tags,
             per_session,
+            reranker,
+            rerank_pool,
         } => memory_recall_command(
             &c,
             db,
@@ -1219,6 +1249,8 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             tag,
             infer_tags,
             per_session.map(|n| n as usize),
+            reranker,
+            rerank_pool,
         ),
         // `classify` sends every other command to its family handler.
         _ => unreachable!("not a database command: {}", action_name(&cli.command)),
@@ -1298,18 +1330,43 @@ fn memory_recall_command(
     mut tag: Vec<String>,
     infer_tags: bool,
     per_session: Option<usize>,
+    reranker: Option<String>,
+    rerank_pool: Option<u8>,
 ) -> Result<Value> {
     if resident {
         let models: Vec<String> = model
             .iter()
             .map(|m| m.to_string_lossy().into_owned())
             .collect();
-        crate::daemon::call(
-            db,
-            "footnote_memory_recall",
-            &json!({"query": query, "project": project, "limit": limit, "tags": tag, "infer_tags": infer_tags, "per_session": per_session, "model": if models.is_empty() { Value::Null } else { json!(models) }}),
-        )
+        let mut payload = json!({
+            "query": query,
+            "project": project,
+            "limit": limit,
+            "tags": tag,
+            "infer_tags": infer_tags,
+            "per_session": per_session,
+            "model": if models.is_empty() { Value::Null } else { json!(models) },
+        });
+        if let Some(ref r) = reranker {
+            payload["reranker"] = json!(r);
+        }
+        if let Some(p) = rerank_pool {
+            payload["rerank_pool"] = json!(p);
+        }
+        crate::daemon::call(db, "footnote_memory_recall", &payload)
     } else {
+        let rerank_cfg = if let Some(ref spec) = reranker {
+            let state = crate::state::state_dir()?;
+            let model_dir = crate::models::resolve_reranker(&state, spec, true)?;
+            let pool = rerank_pool.map_or(footnote_search::rerank::DEFAULT_POOL, usize::from);
+            Some(footnote_search::rerank::RerankConfig {
+                model_dir,
+                pool,
+                weight: None,
+            })
+        } else {
+            None
+        };
         if infer_tags && tag.is_empty() {
             tag = crate::memory::prompt_tags(c, query, project.as_deref())?;
         }
@@ -1322,6 +1379,7 @@ fn memory_recall_command(
             &tag,
             crate::memory::RecallOptions {
                 per_session,
+                reranker: rerank_cfg,
                 ..Default::default()
             },
         )
@@ -2789,6 +2847,77 @@ fn action_name(a: &Action) -> &'static str {
         Action::ProseLint { .. } => "prose-lint",
     }
 }
+/// Rerank top hybrid Library/search hits in place using full chunk text from SQLite while keeping
+/// the returned JSON snippet compact, then truncate to `limit` and attach `"reranker"`.
+pub(crate) fn rerank_library_results(
+    c: &rusqlite::Connection,
+    out: &mut Value,
+    query: &str,
+    limit: usize,
+    cfg: &footnote_search::rerank::RerankConfig,
+) -> Result<()> {
+    if out["lexical_fallback"] == true
+        || out["mode"] == "lexical_fts5"
+        || out["mode"] == "lexical_bm25"
+    {
+        if let Some(results) = out["results"].as_array_mut() {
+            results.truncate(limit);
+        }
+        return Ok(());
+    }
+    let Some(results) = out["results"].as_array_mut() else {
+        return Ok(());
+    };
+    let k = cfg.pool.min(results.len());
+    let mut full_texts: std::collections::HashMap<i64, String> =
+        std::collections::HashMap::with_capacity(k);
+    if k > 0
+        && let Ok(mut stmt) = c.prepare_cached("SELECT heading, text FROM chunks WHERE id=?1")
+    {
+        for hit in &results[..k] {
+            if let Some(id) = hit["id"].as_i64()
+                && let Ok((heading, text)) = stmt.query_row([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+            {
+                let combined = if heading.is_empty() {
+                    text
+                } else {
+                    format!("{heading}\n{text}")
+                };
+                full_texts.insert(id, combined);
+            }
+        }
+    }
+    let outcome = footnote_search::rerank::rerank_hits(
+        cfg,
+        query,
+        results,
+        |h| {
+            if let Some(id) = h["id"].as_i64()
+                && let Some(full) = full_texts.get(&id)
+            {
+                return full.clone();
+            }
+            let heading = h["heading"].as_str().unwrap_or_default();
+            let text = h["text"].as_str().unwrap_or_default();
+            if heading.is_empty() {
+                text.to_string()
+            } else {
+                format!("{heading}\n{text}")
+            }
+        },
+        |h, idx| {
+            h["fusion_score"]
+                .as_f64()
+                .unwrap_or(1.0 - (idx as f64) * 0.02)
+        },
+    )?;
+    results.truncate(limit);
+    out["reranker"] = outcome.to_json();
+    Ok(())
+}
+
 /// Models for a search; empty means lexical. Hybrid is the default whenever the corpus has vectors from installed models
 /// (it scored higher on every documentation and memory benchmark), so agents need not know model paths.
 pub fn search_models(
@@ -2832,7 +2961,7 @@ pub(crate) fn search_models_resolved(
                 &mut configured
                     .into_iter()
                     .map(PathBuf::from)
-                    .filter(|p| p.join("manifest.json").is_file()),
+                    .filter(|p| crate::models::is_embedding_model_dir(p)),
             );
         }
         let dir = crate::state::state_dir().map(|s| crate::models::models_dir(&s));
@@ -2842,7 +2971,7 @@ pub(crate) fn search_models_resolved(
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.join("manifest.json").is_file())
+            .filter(|p| crate::models::is_embedding_model_dir(p))
             .collect();
         dirs.sort();
         embedded(&mut dirs.into_iter())

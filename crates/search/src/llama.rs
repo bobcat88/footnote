@@ -588,6 +588,7 @@ struct Runtime {
     inspect: abi::InspectFn,
     load: abi::LoadFn,
     embed: abi::EmbedFn,
+    rank: abi::RankFn,
     free: abi::FreeFn,
     vulkan_tried: std::sync::atomic::AtomicBool,
 }
@@ -729,6 +730,10 @@ fn open(v: &VerifiedRuntime, allow_vulkan: bool) -> Result<Runtime> {
             embed: std::mem::transmute::<*const c_void, abi::EmbedFn>(sys::symbol(
                 lib,
                 abi::SYM_EMBED,
+            )?),
+            rank: std::mem::transmute::<*const c_void, abi::RankFn>(sys::symbol(
+                lib,
+                abi::SYM_RANK,
             )?),
             free: std::mem::transmute::<*const c_void, abi::FreeFn>(sys::symbol(
                 lib,
@@ -1040,6 +1045,87 @@ impl Gguf {
             rt,
             dimension,
         })
+    }
+
+    /// Load a cross-encoder GGUF model with `pooling = "rank"`. The file must already be verified by the caller.
+    /// Passing `Place::Gpu(_)` initializes the verified Vulkan backend if present and allowed.
+    pub fn load_rank_placed(
+        path: &Path,
+        max_len: usize,
+        tuning: Tuning,
+        place: Place,
+    ) -> Result<Self> {
+        validate_tuning(tuning)?;
+        let rt = runtime_with(matches!(place, Place::Gpu(_)))?;
+        let (p, pool) = (c_path(path)?, CString::new("rank")?);
+        let gpu = match place {
+            Place::Cpu => -1,
+            Place::Gpu(i) => i64::try_from(i).context("device index")?,
+        };
+        let (mut handle, mut dimension, mut err) =
+            (std::ptr::null_mut(), 0usize, std::ptr::null_mut());
+        // SAFETY: NUL-terminated strings and valid out-pointers per the ABI.
+        let code = unsafe {
+            (rt.load)(
+                p.as_ptr(),
+                pool.as_ptr(),
+                max_len,
+                tuning.threads,
+                tuning.seqs,
+                gpu,
+                &mut handle,
+                &mut dimension,
+                &mut err,
+            )
+        };
+        rt.check(code, err)?;
+        let handle = NonNull::new(handle).context("the GGUF runtime returned no model")?;
+        ensure!(
+            dimension == 1,
+            "expected cross-encoder output dimension 1, got {dimension}"
+        );
+        Ok(Self {
+            handle,
+            rt,
+            dimension,
+        })
+    }
+
+    /// Score `(query, doc)` pairs with a loaded `pooling = "rank"` cross-encoder.
+    /// Returns raw finite logits and truncation flags (`1` if truncated at `max_len`).
+    pub fn rank_many(&mut self, query: &str, docs: &[&str]) -> Result<(Vec<f32>, Vec<u8>)> {
+        let n = docs.len();
+        if n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // Re-check policy on every inference so a `forbid` rule added after load stops it at once (#722).
+        check_runtime_policy_at(footnote_core::config::policy_path())?;
+        let ptrs: Vec<*const u8> = docs.iter().map(|d| d.as_ptr()).collect();
+        let lens: Vec<usize> = docs.iter().map(|d| d.len()).collect();
+        let mut scores = vec![0f32; n];
+        let mut cut = vec![0u8; n];
+        let mut err = std::ptr::null_mut();
+        // SAFETY: `query` and `n` doc slices outlive the call, output buffers hold `n` elements and are distinct,
+        // and `self.handle` is accessed exclusively through `&mut self`.
+        let code = unsafe {
+            (self.rt.rank)(
+                self.handle.as_ptr(),
+                query.as_ptr(),
+                query.len(),
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                n,
+                scores.as_mut_ptr(),
+                cut.as_mut_ptr(),
+                &mut err,
+            )
+        };
+        self.rt.check(code, err)?;
+        ensure!(
+            scores.iter().all(|s| s.is_finite()),
+            "the GGUF runtime returned a non-finite ranking logit"
+        );
+        Ok((scores, cut))
     }
 
     /// Width reported by the runtime for this handle.
@@ -1505,6 +1591,19 @@ mod tests {
         ) -> std::ffi::c_int {
             abi::OK
         }
+        unsafe extern "C" fn mock_rank(
+            _model: *mut c_void,
+            _query: *const u8,
+            _query_len: usize,
+            _docs: *const *const u8,
+            _doc_lens: *const usize,
+            _n: usize,
+            _scores: *mut f32,
+            _cut: *mut u8,
+            _err: *mut *mut c_char,
+        ) -> std::ffi::c_int {
+            abi::OK
+        }
         unsafe extern "C" fn mock_free(_model: *mut c_void) {}
 
         let rt = Runtime {
@@ -1515,6 +1614,7 @@ mod tests {
             inspect: mock_inspect,
             load: mock_load,
             embed: mock_embed,
+            rank: mock_rank,
             free: mock_free,
             vulkan_tried: AtomicBool::new(false),
         };

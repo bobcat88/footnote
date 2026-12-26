@@ -246,3 +246,17 @@ To test whether a single absolute threshold transfers without per-corpus tuning,
    - `<= 200 MiB` incremental peak daemon working-set RAM,
    - `>= +0.015` nDCG@10 (95% CI > 0) on **both** EN (`SciFact`, `pydantic`, `pytest`) and FR (`Syntec`, `Alloprof`) with zero corpus regressing by `> 0.010`, and
    - `>= 0.95` AUROC with blind cross-dataset transfer (`FTR <= 10%`) on `fr_en_memory_eval_v1` and `memory-hook-prompts`.
+
+## 2026-12-26 Update (#1101)
+
+The default interactive retrieval path remains unchanged (reranking **OFF** by default: `0 ms`, `0 B`, zero Vulkan or ONNX Runtime initialization when unset).
+
+What changed is an **opt-in** local cross-encoder reranker backed by two commercial-safe (`Apache-2.0`) pinned recipes and fixed **z-score blending** (`z_hyb + w * z_ce`) over the top `pool` candidates (default `10`, bounds `2..=20`):
+
+- **Root cause addressed:** Earlier `pure_ce` and `rrf10` blending discarded calibrated hybrid z-score margins, causing negative deltas on corpora where the bi-encoder ensemble already separated the top hit cleanly. Fixed z-score blending keeps margins intact and turned both evaluated models non-negative across every DEV suite (`bench/DECISION.md`, `#1101`).
+- **GGUF GPU/CPU path (`bge-reranker-v2-m3`, `Q8_0`, `ml = 512`, default `w = 1.0`):** Uses the optional GGUF runtime (ABI v3, `pooling = "rank"`, `dimension = 1`) with XLM-R double-separator pair framing (`[0] q [2, 2] d [2]`), discrete GPU selection via `device::pick`, and graceful fallback to CPU.
+- **ONNX CPU path (`mmarco-mminilm-l12`, `INT8`, `ml = 384`, default `w = 0.5`):** Uses Footnote's existing `ort` runtime with length-sorted micro-batches of 5 (`intra_threads <= 8`, `inter_threads = 1`).
+- **Zero new Cargo dependencies** and full teardown via `semantic::unload()`.
+- **Surface:** Opt-in via `--reranker` / `--rerank-pool` on `footnote search` and `footnote memory-recall`, `reranker` / `rerank_pool` on `search --batch -`, `library.reranker` setting (default `""`), and installed-name-only `reranker` / `rerank_pool` on MCP `footnote_recall`.
+- **Sealed held-out verification (`LIB-51`, `5,898` queries, `docs/assets/optin-reranker-1101.json`):** `bge-reranker-v2-m3` passed every pre-registered gate with zero negative metrics across all 8 suites (`LoCoMo` MIT `+6.23 pp*`, `LoCoMo` `jina` `+4.98 pp*`, `Alloprof` `+0.0298*`, `fr_en_memory` `+0.0307*` with AUROC `0.9903`, `SciFact` test `+0.0147*`, `Syntec` test `+0.0325*`, `NFCorpus` test `+0.0010`, `LongMemEval-S` `jina` `+1.43 pp` H@1 / `+1.72 pp` All@5; `200 / 200` bit-exact Vulkan logits; ONNX parity `r = 0.997645`). `mmarco-mminilm-l12` passed on short-chunk suites (`LoCoMo` `+2.49 / +2.10 pp*`, `Alloprof` `+0.0129*`, `fr_en_memory` `+0.0180*`, AUROC `0.9717`) and missed `LongMemEval-S` `jina` Hit@1 (`-1.15 pp`, `0W/4L`, `90.4%` pairs truncated at `ml = 384`, while All@5 rose `+0.86 pp`); it is retained opt-in with short-chunk guidance, while `bge-reranker-v2-m3` is recommended for long-session and general use.
+

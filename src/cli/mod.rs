@@ -190,6 +190,8 @@ pub(crate) enum Action {
                 "tested_version",
                 "status",
                 "per_source",
+                "reranker",
+                "rerank_pool",
             ]
         )]
         batch: Option<String>,
@@ -215,6 +217,12 @@ pub(crate) enum Action {
         /// At most this many chunks of one source file in the results
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=20))]
         per_source: Option<u8>,
+        /// Optional installed cross-encoder reranker name or directory (hybrid mode only; default off)
+        #[arg(long)]
+        reranker: Option<String>,
+        /// Top hybrid candidates passed to `--reranker` (2..=20, default 10)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(2..=20), requires = "reranker")]
+        rerank_pool: Option<u8>,
     },
     /// Fetch a chunk by id from a corpus database.
     #[command(display_order = 32)]
@@ -410,6 +418,12 @@ pub(crate) enum Action {
         /// Max memories per session (for multi-session diversity).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         per_session: Option<u64>,
+        /// Optional installed cross-encoder reranker name or directory (requires --model; default off)
+        #[arg(long)]
+        reranker: Option<String>,
+        /// Top hybrid candidates passed to `--reranker` (2..=20, default 10)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(2..=20), requires = "reranker")]
+        rerank_pool: Option<u8>,
     },
     /// Serve the knowledge base to an agent (`--mcp` for MCP stdio transport).
     #[command(display_order = 100)]
