@@ -104,5 +104,54 @@ class ParallelJobs(unittest.TestCase):
         self.assertLess(SCRIPT.index("py_pid=$!"), SCRIPT.index("\nfinish_job launcher-js js"))
 
 
+class GgufDllPath(unittest.TestCase):
+    HELPERS = SCRIPT[SCRIPT.index("posix_path() {"):SCRIPT.index("# Runs in side_cargo's subshell")]
+
+    def _run_helper(self, body: str) -> str:
+        import os
+
+        bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"
+        shell = "set -euo pipefail\n" + self.HELPERS + body
+        result = subprocess.run([bash, "-s"], input=shell.encode(), capture_output=True, check=False, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        return result.stdout.decode().replace("\r", "").strip()
+
+    def test_posix_path_converts_windows_drive_paths(self) -> None:
+        out = self._run_helper(
+            r'''
+posix_path 'D:/Projets/Footnote/crates/gguf-runtime/target/debug/build/llama-cpp-sys-2/abc/out/bin'
+posix_path 'D:\Projets\Footnote\crates\gguf-runtime\target\debug\build\llama-cpp-sys-2\abc\out\bin'
+posix_path '/usr/local/lib'
+'''
+        )
+        self.assertEqual(
+            out.splitlines(),
+            [
+                "/d/Projets/Footnote/crates/gguf-runtime/target/debug/build/llama-cpp-sys-2/abc/out/bin",
+                "/d/Projets/Footnote/crates/gguf-runtime/target/debug/build/llama-cpp-sys-2/abc/out/bin",
+                "/usr/local/lib",
+            ],
+        )
+
+    def test_gguf_dll_dir_prefers_installed_out_bin_and_newest_hash(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_bin = root / "debug" / "build" / "llama-cpp-sys-2" / "oldhash" / "out" / "bin"
+            new_bin = root / "debug" / "build" / "llama-cpp-sys-2" / "newhash" / "out" / "bin"
+            inter = root / "debug" / "build" / "llama-cpp-sys-2" / "newhash" / "out" / "build" / "bin" / "Release"
+            for d in (old_bin, new_bin, inter):
+                d.mkdir(parents=True, exist_ok=True)
+            for p, ts in ((old_bin / "llama.dll", 1000), (new_bin / "llama.dll", 2000), (inter / "llama.dll", 3000)):
+                p.write_bytes(b"dll")
+                os.utime(p, (ts, ts))
+            posix_root = str(root).replace("\\", "/")
+            got = self._run_helper(f'gguf_dll_dir "$(posix_path {posix_root!r})"\n')
+            self.assertTrue(got.endswith("/newhash/out/bin"), got)
+            self.assertNotIn(":", got)
+
+
 if __name__ == "__main__":
     unittest.main()
