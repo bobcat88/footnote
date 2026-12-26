@@ -231,8 +231,10 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
         "unresolved" => {
             let db = app::code_db_fresh(&root)?;
             let target_u = need("a file or function")?;
-            crate::code_pool::global_pool()
-                .with_conn(&db, |c| footnote_code::unresolved_in(c, &db, target_u, 50))
+            let limit = number("limit", 200, 50)?;
+            crate::code_pool::global_pool().with_conn(&db, |c| {
+                footnote_code::unresolved_in(c, &db, target_u, limit)
+            })
         }
         // The callers up to `depth` levels, the tests reached and the anchored memories, before a change.
         // When `target` is omitted or `"diff"`, analyze the git diff against `base` (or working tree vs HEAD).

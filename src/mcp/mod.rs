@@ -1732,13 +1732,22 @@ fn known_args(name: &str, args: &Value) -> Result<()> {
         }
         return Ok(());
     };
-    fn check(schema: &Value, value: &Value, at: &str) -> Result<()> {
+    // Left out of the listed schema to save bytes (#1092), still taken from a client that sends it.
+    let unlisted: &[&str] = if name == "footnote_info" {
+        &["format"]
+    } else {
+        &[]
+    };
+    fn check(schema: &Value, value: &Value, at: &str, unlisted: &[&str]) -> Result<()> {
         let (Some(known), Some(given)) = (schema["properties"].as_object(), value.as_object())
         else {
             return Ok(());
         };
         for (key, v) in given {
             let Some(prop) = known.get(key) else {
+                if unlisted.contains(&key.as_str()) {
+                    continue;
+                }
                 let mut names: Vec<&str> = known.keys().map(String::as_str).collect();
                 names.sort_unstable();
                 bail!(
@@ -1748,13 +1757,13 @@ fn known_args(name: &str, args: &Value) -> Result<()> {
             };
             if prop["items"]["properties"].is_object() {
                 for (i, item) in v.as_array().into_iter().flatten().enumerate() {
-                    check(&prop["items"], item, &format!("{at}{key}[{i}]."))?;
+                    check(&prop["items"], item, &format!("{at}{key}[{i}]."), &[])?;
                 }
             }
         }
         Ok(())
     }
-    check(&tool["inputSchema"], args, "")
+    check(&tool["inputSchema"], args, "", unlisted)
 }
 
 /// Validate `args["root"]` (or `session_root` when omitted/null) and reject symlinks without

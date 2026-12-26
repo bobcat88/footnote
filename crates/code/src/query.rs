@@ -316,6 +316,8 @@ pub fn unresolved_in(c: &Connection, db: &Path, target: &str, limit: usize) -> R
 
 /// Calls the parser could not resolve, for a file (its path) or a symbol (the item holding the calls): the call site and the
 /// project definitions with the same name, none when the callee lives outside the project. Where an agent falls back to grep.
+/// `unresolved` is a table with inline `candidates` in older graphs and a view over interned lists in newer ones (see
+/// `SCHEMA`); both have the columns and the `rowid` read here.
 pub(crate) fn unresolved_conn(c: &Connection, target: &str, limit: usize) -> Result<Value> {
     let path = target.replace('\\', "/");
     // One pass over the UNION: the window count is taken before LIMIT, so it is the total. At least one row is asked

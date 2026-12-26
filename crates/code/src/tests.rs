@@ -253,11 +253,9 @@ fn explain_query_plan_uses_indexes_without_table_scans() {
         [],
     )
     .unwrap();
-    c.execute(
-        "INSERT INTO unresolved(file_id, line, caller_id, name, candidates) VALUES
-             (1, 12, 1, 'missing', 'src/b.rs:5'),
-             (2, 8, 4, 'other', '')",
-        [],
+    c.execute_batch(
+        "INSERT INTO candidate_lists(id, text) VALUES (1, 'src/b.rs:5'), (2, '');
+         INSERT INTO unresolved_calls VALUES (1, 12, 1, 'missing', 1), (2, 8, 4, 'other', 2);",
     )
     .unwrap();
 
@@ -342,6 +340,14 @@ fn explain_query_plan_uses_indexes_without_table_scans() {
              ) ORDER BY path, line LIMIT 10",
         );
     assert_no_table_scan("unresolved", &unresolved_plan);
+    // The view must flatten into its base table, so both halves still use that table's indexes.
+    for index in ["unresolved_file", "unresolved_caller"] {
+        assert!(
+            unresolved_plan.iter().any(|l| l.contains(index)),
+            "unresolved should use {index}:\n{}",
+            unresolved_plan.join("\n")
+        );
+    }
 
     drop(c);
 
@@ -1516,9 +1522,122 @@ fn enclosing_caller_sweep_matches_linear_scan_on_nested_and_overlapping_spans() 
             "symbols_name",
             "unresolved_caller",
             "unresolved_file",
-            "unresolved_name",
         ]
     );
+    let unique_scip: i64 = c
+        .query_row(
+            "SELECT count(*) FROM pragma_index_list('symbols') WHERE \"unique\" = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unique_scip, 0, "symbols.scip must not carry a UNIQUE index");
+}
+
+fn unresolved_doc(path: &str, calls: &[(i32, &str, &[&str])]) -> scip::Document {
+    scip::Document {
+        path: path.into(),
+        unresolved: calls
+            .iter()
+            .map(|&(line, name, candidates)| scip::Unresolved {
+                line,
+                name: name.into(),
+                candidates: candidates.iter().map(|c| (*c).to_string()).collect(),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn repeated_candidate_lists_are_stored_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("a.rs"), "x\n").unwrap();
+    std::fs::write(repo.join("b.rs"), "x\n").unwrap();
+    let db = dir.path().join("graph.db");
+    let shared: &[&str] = &["src/x.rs:1", "src/y.rs:2"];
+    write(
+        &db,
+        &repo,
+        &[
+            unresolved_doc("a.rs", &[(1, "f", shared), (2, "f", shared), (3, "g", &[])]),
+            unresolved_doc("b.rs", &[(1, "f", shared), (2, "g", &[])]),
+        ],
+        "resolved",
+        &[false, false],
+    )
+    .unwrap();
+
+    let c = Connection::open(&db).unwrap();
+    let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(one("SELECT count(*) FROM unresolved"), 5);
+    assert_eq!(one("SELECT count(*) FROM candidate_lists"), 2);
+    assert_eq!(
+        one("SELECT count(DISTINCT candidates_id) FROM unresolved"),
+        2
+    );
+    drop(c);
+
+    let out = unresolved(&db, "a.rs", 10).unwrap();
+    assert_eq!(
+        out["unresolved"][1]["candidates"],
+        serde_json::json!(["src/x.rs:1", "src/y.rs:2"])
+    );
+    assert_eq!(out["unresolved"][2]["candidates"], serde_json::json!([]));
+}
+
+#[test]
+fn legacy_inline_and_interned_graphs_answer_unresolved_identically() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = "INSERT INTO meta VALUES('root', '.'), ('origin', 'resolved');
+        INSERT INTO files(id, path, sha256) VALUES (1, 'src/a.rs', 'h');
+        INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+            VALUES (1, 's1', 'alpha', 'function', 'fn alpha()', 1, 1, 9);";
+
+    let legacy = dir.path().join("legacy.db");
+    let c = Connection::open(&legacy).unwrap();
+    c.execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL);
+         CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            kind TEXT NOT NULL, signature TEXT NOT NULL, file_id INTEGER, line INTEGER, end_line INTEGER);
+         CREATE TABLE unresolved(file_id INTEGER NOT NULL, line INTEGER NOT NULL, caller_id INTEGER,
+            name TEXT NOT NULL, candidates TEXT NOT NULL);",
+    )
+    .unwrap();
+    c.execute_batch(base).unwrap();
+    c.execute_batch(
+        "INSERT INTO unresolved VALUES (1, 7, 1, 'late', 'b.rs:1,c.rs:2'),
+            (1, 3, 1, 'early', ''), (1, 3, NULL, 'loose', 'b.rs:1,c.rs:2');",
+    )
+    .unwrap();
+    drop(c);
+
+    let interned = dir.path().join("interned.db");
+    let c = Connection::open(&interned).unwrap();
+    c.execute_batch(SCHEMA).unwrap();
+    c.execute_batch(base).unwrap();
+    c.execute_batch(
+        "INSERT INTO candidate_lists(id, text) VALUES (1, 'b.rs:1,c.rs:2'), (2, '');
+         INSERT INTO unresolved_calls VALUES (1, 7, 1, 'late', 1), (1, 3, 1, 'early', 2),
+            (1, 3, NULL, 'loose', 1);",
+    )
+    .unwrap();
+    drop(c);
+
+    for target in ["src/a.rs", "alpha"] {
+        for limit in [0, 1, 10] {
+            let old = unresolved(&legacy, target, limit).unwrap();
+            let new = unresolved(&interned, target, limit).unwrap();
+            assert_eq!(old["total"], new["total"], "{target} {limit}");
+            assert_eq!(old["unresolved"], new["unresolved"], "{target} {limit}");
+        }
+    }
+    let all = unresolved(&interned, "src/a.rs", 10).unwrap();
+    assert_eq!(all["total"], 3);
+    assert_eq!(all["unresolved"][0]["name"], "early");
 }
 
 #[test]

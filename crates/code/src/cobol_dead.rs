@@ -80,6 +80,8 @@ pub struct CobolDeadReport {
     pub total_programs: usize,
     pub total_labels: usize,
     pub total_dead_candidates: usize,
+    /// What the report covers, so an empty one is not read as "no dead code".
+    pub note: String,
 }
 
 struct LabelSeg<'a> {
@@ -218,6 +220,7 @@ pub fn cobol_dead_candidates(db: &Path, root: &Path) -> Result<CobolDeadReport> 
         unreferenced_programs,
         total_labels,
         total_dead_candidates,
+        note: "COBOL only: other languages are not analyzed, so an empty report says nothing about them".into(),
     })
 }
 
@@ -979,6 +982,20 @@ mod tests {
             .iter()
             .map(|d| d.name.clone())
             .collect()
+    }
+
+    #[test]
+    fn an_empty_report_says_the_analysis_is_cobol_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "pub fn f() {}\n").unwrap();
+        let db = dir.path().join("graph.db");
+        crate::index_parser(dir.path(), &db).unwrap();
+        let out = serde_json::to_value(cobol_dead_candidates(&db, dir.path()).unwrap()).unwrap();
+        assert_eq!(out["total_programs"], 0);
+        assert!(
+            out["note"].as_str().is_some_and(|n| n.contains("COBOL")),
+            "{out}"
+        );
     }
 
     #[test]
