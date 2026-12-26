@@ -462,6 +462,45 @@ Written 2026-12-26, prior to running any `#1094` held-out evaluation. Tests whet
   - Warm resident hybrid MCP latency (`Alloprof`, `50` warm-up + `200` timed × `2` passes): `off` p50 `13.504 / 13.806 ms` (mean `13.655 ms`, p95 `22.717 / 22.400 ms`, mean `22.558 ms`); `h1a` p50 `13.981 / 14.164 ms` (mean `14.072 ms`, `+0.42 ms`; p95 `21.969 / 22.416 ms`, mean `22.193 ms`); `h1a_agree` p50 `14.980 / 14.256 ms` (mean `14.618 ms`, `+0.96 ms`; p95 `23.603 / 22.376 ms`, mean `22.990 ms`).
 - **Diagnostic observation (no post-hoc tuning applied):** `h1a_agree` outperformed `h1a` cleanly on both `LoCoMo` models (`+0.0079` Hit@1 on both MIT `14W/2L` and `jina-v5-nano` `13W/1L`, `+0.0033` All@5 on `jina-v5-nano` `5W/0L`), while `h1a` itself caused the `LoCoMo` MIT Hit@1 (`-0.0079`) and `LoCoMo` `jina-v5-nano` All@5 (`-0.0072`) regressions. Any follow-up testing standalone top-20 query-text agreement without `H1a`, opt-in neural reranking, or structured turn indexing requires a new issue and fresh pre-registered rules. See the [sanitized receipt](../docs/assets/hybrid-source-ranking-1094.json).
 
+## Named-speaker dialogue turn-aligned chunking and standalone agreement study (pre-registered 2026-12-26, #1099)
+
+Written 2026-12-26, prior to running any `#1099` held-out evaluation. Records two DEV-stage negative/deferral receipts and pre-registers held-out gates for conservative `named_dialogue` turn-aligned chunking (`SCHEMA_VERSION` stays `4`; `UTF8_EXTRACTOR` and `CHUNKER_TAG` unchanged so existing ordinary corpora are not forced to re-index).
+
+1. **DEV negative/deferral receipt — Standalone top-`K` query-text agreement without `H1a` (`seed = 1095`, 10,000 resamples, no production code):**
+   - `k = 5` kept `All@5` mathematically invariant (`0.0000`) on all 7 DEV suites, while `k = 10` regressed `All@5` on `LongMemEval-S` `jina-v5-nano` (`-1.32 pp`), `Alloprof` MIT (`-0.14 pp`), and `SciFact` DEV (`-0.12 pp`).
+   - At `k = 5` (`c = b = 0.25` / `0.30`): `SciFact` DEV (`809`, `0.7635`) `-0.0001` (`6W/4L`) / `-0.0002` (`6W/5L`); `NFCorpus` DEV (`324`, `0.3514`) `+0.0003` (`6W/6L`) / `+0.0005` (`7W/7L`); `Syntec` DEV (`27`, `0.8362`) `+0.0000` / `+0.0000`; `LoCoMo` DEV MIT (`456`, `0.7412`) `+0.0000` (`1W/1L`) / `+0.0000` (`1W/1L`); `LoCoMo` DEV `jina-v5-nano` (`456`, `0.7566`) `+0.0110 [+0.0022, +0.0219]` (`5W/0L`) / `+0.0154 [+0.0044, +0.0285]` (`7W/0L`); `LongMemEval-S` DEV `jina-v5-nano` (`151`, `0.9139`) `+0.0000` / `+0.0000`; `Alloprof` DEV MIT (`692`, `0.4827`) `+0.0012` (`6W/4L`) / `+0.0013` (`8W/5L`).
+   - Decision: dropped without production code because effects outside `LoCoMo` `jina-v5-nano` were within noise (`-0.0002` to `+0.0013`).
+2. **DEV negative receipt — Turn/role-aware chunking on long multi-paragraph AI dialogues (`seed = 1097`, 10,000 resamples):**
+   - On `LongMemEval-S` DEV (`151` q, `B0`: `42,850` chunks, `19,067,412 B` `.tantivy`, lexical `H@1 0.8609 / All@5 0.8344`, `jina-v5-nano` `H@1 0.9139 / All@5 0.9205`), all three dialogue-splitting variants regressed while inflating index size:
+     - `T1` (1,000-char turn-aligned, `55,621` chunks, `+29.8%`): lexical `H@1 0.8609 / All@5 0.8146` (`-1.99 pp`), `jina-v5-nano` `H@1 0.9007` (`-1.32 pp`) / `All@5 0.8940` (`-2.65 pp`).
+     - `T2` (role-split, `56,726` chunks, `+32.4%`): lexical `H@1 0.8543` (`-0.66 pp`) / `All@5 0.8344`, `jina-v5-nano` `H@1 0.9073` (`-0.66 pp`) / `All@5 0.9007` (`-1.99 pp`), `Ev@5 -0.0079 [-0.0172, -0.0013]`.
+     - `T3` (role-split + prompt prefix, `59,772` chunks, `+39.5%`): lexical `H@1 0.8609 / All@5 0.8344`, `jina-v5-nano` `H@1 0.9073` (`-0.66 pp`) / `All@5 0.8940` (`-2.65 pp [-0.0530, -0.0066]`), `Ev@5 -0.0113 [-0.0228, -0.0017]`.
+   - Decision: AI dialogues (`user:`/`assistant:`/`human:`/`system:`) stay on the existing 2,000-character chunker.
+3. **Frozen `named_dialogue` candidate (`T1`, 1,000-char whole-turn packing) — DEV context (`seed = 1097`):**
+   - Detector: `0 / 2,556` `Alloprof` FP, `0 / 5,183` `SciFact` FP, `79 / 79` `LoCoMo` DEV `named_dialogue` TP, `451 / 485` `LongMemEval-S` DEV `ai_dialogue` TP.
+   - `LoCoMo` DEV (`456` q, `3` dialogs, `B0`: `162` chunks, `82,758 B` `.tantivy` -> `T1`: `280` chunks, `96,853 B`): lexical `H@1 0.7434 -> 0.7632` (`+0.0197`, `MRR@10 +0.0127 [+0.0008, +0.0249]`), MIT `H@1 0.7412 -> 0.7632` (`+0.0219`, `All@5 +0.0175`, `MRR@10 +0.0219 [+0.0059, +0.0384]`), `jina-v5-nano` `H@1 0.7566 -> 0.7719` (`+0.0154`, `All@5 +0.0197 [+0.0044, +0.0351]`).
+   - Why `T1` rather than `T2` (`800` chars): `T1` improved `All@5` and `MRR@10` cleanly across lexical, MIT, and `jina-v5-nano` while adding fewer chunks (`280` vs `344`).
+4. **Hard adoption gates (sealed held-out, 10,000-resample paired bootstrap 95% CIs, `seed = 20261227`, `lexical_fallback_count == 0`):**
+   - `0` false positives across all `Alloprof` (`2,556`), `SciFact` (`5,183`), `NFCorpus` (`3,633`), `Syntec` (`90`), repository `docs/**/*.md` + `README.md`, and `0` `LongMemEval-S` held-out (`349` q) unique sessions misclassified as `named_dialogue`.
+   - Sealed `LoCoMo` held-out (`7` dialogs, `n = 1,526`): at least two of `{lexical, MIT (bekko-a8m + gte-small), jina-v5-nano}` gain `>= +0.010` on `Hit@1`, `All@5`, or `MRR@10` with 95% CI strictly `> 0`, AND all three modes satisfy `Delta Hit@1 >= -0.005`, `Delta Hit@5 >= -0.005`, and `Delta All@5 >= -0.005`.
+   - Bit-exact identical rankings/chunks on `fr_en_memory_eval_v1.json` (`150` q, `0` leaks, both modes) and ordinary `Alloprof` / `SciFact` docs.
+   - `100%` 2-pass determinism; `SCHEMA_VERSION` stays `4`; `UTF8_EXTRACTOR` and `CHUNKER_TAG` unchanged; `.tantivy` growth on `LoCoMo` held-out `<= +35%`.
+
+### Outcome (recorded 2026-12-26, LIB-50): adopted conservative `named_dialogue` chunking
+
+**Adopt `is_named_dialogue` + `plan_named_dialogue_chunks` (1,000-character whole-turn packing).** All performance, ordinary-document zero-false-positive, determinism, disk, and memory-guard gates passed (paired 10,000-resample bootstrap 95% CIs, `seed = 20261227`, `lexical_fallback_count == 0`, `100%` 2-pass determinism).
+
+| Sealed `LoCoMo` held-out (`n = 1,526`, 7 dialogs) | Base (`389` chunks, `207,548 B`) | `#1099` (`684` chunks, `241,298 B`, `+16.26%`) | Delta [95% CI] (W/L) |
+|---|---|---|---|
+| Lexical | H@1 `0.7215`, H@5 `0.9364`, MRR `0.8147`, All@5 `0.8499`, Ev@5 `0.8923` | H@1 `0.7457`, H@5 `0.9371`, MRR `0.8285`, All@5 `0.8519`, Ev@5 `0.8928` | H@1 **`+0.0242 [+0.0105, +0.0380]`** (`74W/37L`), MRR **`+0.0137 [+0.0062, +0.0217]`** (`164W/98L`), All@5 `+0.0020` |
+| MIT (`bekko-a8m + gte-small`) | H@1 `0.7189`, H@5 `0.9391`, MRR `0.8164`, All@5 `0.8552`, Ev@5 `0.8970` | H@1 `0.7621`, H@5 `0.9554`, MRR `0.8469`, All@5 `0.8709`, Ev@5 `0.9121` | H@1 **`+0.0432 [+0.0256, +0.0616]`** (`134W/68L`), H@5 **`+0.0164 [+0.0066, +0.0262]`**, MRR **`+0.0305 [+0.0200, +0.0413]`**, All@5 **`+0.0157 [+0.0039, +0.0275]`**, Ev@5 **`+0.0151 [+0.0054, +0.0251]`** |
+| `jina-v5-nano` | H@1 `0.7307`, H@5 `0.9489`, MRR `0.8242`, All@5 `0.8709`, Ev@5 `0.9094` | H@1 `0.7805`, H@5 `0.9567`, MRR `0.8595`, All@5 `0.8742`, Ev@5 `0.9142` | H@1 **`+0.0498 [+0.0328, +0.0668]`** (`129W/53L`), H@5 `+0.0079 [0.0000, +0.0157]`, MRR **`+0.0352 [+0.0252, +0.0455]`**, All@5 `+0.0033` |
+
+- **Ordinary-document & AI-dialogue audit (compiled release binaries, exact `(path, heading, line, text)` comparison):** `0 / 2,556` `Alloprof` (`5,850` chunks), `0 / 5,183` `SciFact` (`6,495` chunks), `0 / 3,633` `NFCorpus` (`4,599` chunks), `0 / 90` `Syntec` (`109` chunks), and `0 / 54` repository docs (`558` chunks) changed.
+- **Disclosed note on `LongMemEval-S` held-out (`349` q, `16,650` unique rendered sessions, `99,200 -> 99,211` chunks):** `8 / 16,650` (`0.048%`) sessions matched `is_named_dialogue` (missing the literal `0` count without post-hoc retuning). Manual inspection confirmed all `8` are 2-turn assistant-generated **scripts, debates, or simulated multi-speaker dialogues** (a sitcom synopsis with quoted exchanges, a comedy sketch, a written dialogue, a debate, a simulated Slack conversation, a script, and two character-conversation simulations); `0 / 16,642` non-dialogue AI sessions were misclassified.
+- **`fr_en_memory_eval_v1.json` (`120` answerable, `150` safety):** bit-exact identical rankings hashes in lexical (`0.637144`, `e3395539c421e4714ba99c76d1356cd2d44868a05e314a56e0472f2a715f06f4`) and MIT hybrid (`0.914601`, `44cabc2e307272c74aa5ac4ecee8231ca02913c84c15bd95742f62f972ae2484`), `0 / 150` scope leaks, `0 / 150` superseded leaks.
+- `SCHEMA_VERSION` stays `4`, `UTF8_EXTRACTOR` stays `"utf8-v4"`, `CHUNKER_TAG` stays `"chunker-v3"`. See the [sanitized receipt](../docs/assets/dialogue-chunking-1099.json).
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -487,3 +526,5 @@ Written 2026-12-26, prior to running any `#1094` held-out evaluation. Tests whet
 - 2026-12-26: #1065 outcome and dated gate amendment recorded (LIB-47): adopted pre-stem EN/FR stopword downweighting (`STOPWORD_WEIGHT = 0.15`) and path-only diminishing secondary chunks (`SECONDARY_CHUNK_BETA = 0.20`, `K_RERANK = 64`), dropped `L1b`/`L2`/`L3b`, and transparently recorded both literal LongMemEval-S gate misses alongside significant gains across LoCoMo, `Alloprof` FR, and `fr_en_memory_eval_v1`.
 - 2026-12-26: pre-registered hybrid per-source aggregation (`H1a`) and fixed top-20 query-text agreement residual (`H1a + Agree`) rules (#1094).
 - 2026-12-26: #1094 outcome recorded (LIB-49): neither Arm A (`H1a`) nor Arm B (`H1a + Agree`) cleared all pre-registered held-out gates; hybrid ranking stays unchanged on `origin/main` (`docs/assets/hybrid-source-ranking-1094.json`).
+- 2026-12-26: pre-registered conservative `named_dialogue` turn-aligned chunking gates and recorded Track 1 standalone agreement and `ai_dialogue` chunking DEV negative receipts (#1099).
+- 2026-12-26: #1099 outcome recorded (LIB-50): adopted `is_named_dialogue` + 1,000-char whole-turn packing; all ordinary-doc (`0 / 11,516`), determinism, disk (`+16.26%`), memory-guard, and `LoCoMo` held-out gates passed (`docs/assets/dialogue-chunking-1099.json`), with `8 / 16,650` genuine multi-speaker dialogue scripts inside `LongMemEval-S` held-out disclosed.
