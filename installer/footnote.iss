@@ -117,6 +117,12 @@ const
 function SetEnvironmentVariableW(lpName: String; lpValue: String): BOOL;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
+var
+  (* Every rename made by SetAside, so a failed upgrade can put the previous files back (#1130). *)
+  SetAsideOrig, SetAsideBackup: TArrayOfString;
+  SetAsideCount: Integer;
+  ReachedPostInstall: Boolean;
+
 function Stamp: String;
 begin
   Result := GetDateTimeString('yyyymmddhhnnss', #0, #0);
@@ -124,11 +130,12 @@ end;
 
 { Windows lets a running program be renamed, not overwritten. The agents keep footnote.exe open (MCP server, daemon), so the
   old one is renamed aside, the way `footnote update` does it, and the new one is copied in its place. }
-procedure SetAside(const Name: String);
+function SetAside(const Name: String): Boolean;
 var
   Path, Dest: String;
   N: Integer;
 begin
+  Result := True;
   Path := ExpandConstant('{app}\' + Name);
   if FileExists(Path) then
   begin
@@ -139,9 +146,38 @@ begin
       Dest := Path + '.replaced-' + Stamp + '-' + IntToStr(N);
       N := N + 1;
     end;
-    if not RenameFile(Path, Dest) then
+    if RenameFile(Path, Dest) then
+    begin
+      SetArrayLength(SetAsideOrig, SetAsideCount + 1);
+      SetArrayLength(SetAsideBackup, SetAsideCount + 1);
+      SetAsideOrig[SetAsideCount] := Path;
+      SetAsideBackup[SetAsideCount] := Dest;
+      SetAsideCount := SetAsideCount + 1;
+    end
+    else
+    begin
       Log('Could not set aside ' + Path);
+      Result := False;
+    end;
   end;
+end;
+
+(* Put every file set aside back, newest first, unless something already sits at its old path. Never raises: it runs while
+   setup is failing. *)
+procedure RestoreSetAside;
+var
+  I: Integer;
+begin
+  for I := SetAsideCount - 1 downto 0 do
+    if FileExists(SetAsideBackup[I]) and not FileExists(SetAsideOrig[I]) then
+      if not RenameFile(SetAsideBackup[I], SetAsideOrig[I]) then
+        Log('Could not restore ' + SetAsideOrig[I]);
+  SetAsideCount := 0;
+end;
+
+procedure DeinitializeSetup;
+begin
+  if not ReachedPostInstall then RestoreSetAside;
 end;
 
 { Enumerate and set aside every DLL in the install dir (the VC++ runtime, and the llama.dll, ggml*.dll and ggml-cpu-*.dll that
@@ -292,13 +328,18 @@ begin
     AdoptLegacyPathEntry(ExpandConstant('{app}'));
     { Copies from earlier upgrades are dead weight; the files set aside next become the only generation. }
     PruneReplaced(False);
-    SetAside('footnote.exe');
+    if not SetAside('footnote.exe') then
+    begin
+      RestoreSetAside;
+      RaiseException('Could not replace footnote.exe. Close the programs using it and run setup again.');
+    end;
     SetAside('footnote-launcher.exe');
     { A running footnote.exe also holds its VC++ runtime (and, before #458, llama.cpp / ggml DLLs). }
     SetAsideDlls;
   end;
   if CurStep = ssPostInstall then
   begin
+    ReachedPostInstall := True;
     { The launcher and DLL copies of the previous version are no longer needed; the old footnote.exe stays for rollback. }
     PruneReplaced(True);
     UpdatePath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));

@@ -32,5 +32,31 @@ class PruneReplaced(unittest.TestCase):
         self.assertNotRegex(body, r"RaiseException|Abort")
 
 
+class RestoreOnFailedUpgrade(unittest.TestCase):
+    """#1130: a failed upgrade must put the set-aside files back."""
+
+    def test_every_rename_is_recorded(self):
+        body = ISS[ISS.index("function SetAside(") :]
+        body = body[: body.index("\nend;")]
+        for token in ("SetAsideOrig[SetAsideCount]", "SetAsideBackup[SetAsideCount]", "SetAsideCount := SetAsideCount + 1"):
+            self.assertIn(token, body)
+
+    def test_footnote_exe_failure_aborts_after_restoring(self):
+        install = re.search(r"if CurStep = ssInstall then\s+begin(.*?)\n  end;", ISS, re.S).group(1)
+        self.assertRegex(install, r"if not SetAside\('footnote\.exe'\) then")
+        self.assertLess(install.index("RestoreSetAside"), install.index("RaiseException"))
+
+    def test_deinitialize_restores_unless_post_install_was_reached(self):
+        self.assertIn("ReachedPostInstall := True", ISS[ISS.index("if CurStep = ssPostInstall") :])
+        deinit = ISS[ISS.index("procedure DeinitializeSetup") :]
+        deinit = deinit[: deinit.index("\nend;")]
+        self.assertIn("if not ReachedPostInstall then RestoreSetAside", deinit)
+        restore = ISS[ISS.index("procedure RestoreSetAside") :]
+        restore = restore[: restore.index("\nend;")]
+        self.assertIn("downto 0", restore)
+        self.assertIn("FileExists(SetAsideBackup[I]) and not FileExists(SetAsideOrig[I])", restore)
+        self.assertNotRegex(restore, r"RaiseException|Abort")
+
+
 if __name__ == "__main__":
     unittest.main()
