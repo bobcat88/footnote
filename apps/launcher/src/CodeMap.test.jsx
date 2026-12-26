@@ -49,7 +49,30 @@ it("calls terminateWorker on unmount when given a custom layout engine", async (
   expect(terminateWorker).toHaveBeenCalledTimes(1);
 });
 
-it("keeps fastFlatLayout off by default with zero WASM fetches even after exec resolves", async () => {
+it("defaults fastFlatLayout ON with zero WASM fetches on small flat views", async () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+  const data = {
+    blocks: [{ name: "src/a.js", files: 1, symbols: 2, lines: 10 }],
+    links: [],
+    outside: [],
+  };
+  const exec = vi.fn(async () => data);
+  const { unmount } = render(
+    <CodeMap root="D:/work/atlas" project="atlas" exec={exec} />,
+  );
+  const toggle = await screen.findByRole("button", { name: /Fast flat/i });
+  await vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(screen.queryByText(/Laying out/i)).toBeNull());
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toMatch(/ElkWorker/i);
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBeNull();
+  expect(fetchSpy).not.toHaveBeenCalled();
+  unmount();
+});
+
+it("respects explicit off opt-out with zero WASM fetches", async () => {
+  window.localStorage.setItem("footnote.codemap.fastFlatLayout", "off");
   const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
   const data = {
     blocks: [{ name: "src/a.js", files: 1, symbols: 2, lines: 10 }],
@@ -66,12 +89,11 @@ it("keeps fastFlatLayout off by default with zero WASM fetches even after exec r
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toMatch(/ElkWorker/i);
   expect(toggle.getAttribute("aria-pressed")).toBe("false");
-  expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBeNull();
   expect(fetchSpy).not.toHaveBeenCalled();
   unmount();
 });
 
-it("toggles Fast flat layout, persists preference, clears cache, and displays WASM tag", async () => {
+it("toggles Fast flat layout off and back on, persists preference, clears cache, and displays WASM tag", async () => {
   const terminateWorker = vi.fn(async () => {});
   const layoutWithMeta = vi.fn(async (graph) => ({
     result: { ...graph, width: 100, height: 80, children: [], edges: [] },
@@ -93,23 +115,24 @@ it("toggles Fast flat layout, persists preference, clears cache, and displays WA
   );
   const toggle = await screen.findByRole("button", { name: /Fast flat/i });
   await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(1));
-  expect(toggle.getAttribute("aria-pressed")).toBe("false");
-  expect(screen.queryByText("WASM")).toBeNull();
-
-  fireEvent.click(toggle);
   expect(toggle.getAttribute("aria-pressed")).toBe("true");
-  expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBe("on");
-  await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(2));
-  expect(terminateWorker).toHaveBeenCalledTimes(1);
   await vi.waitFor(() => expect(toggle.getAttribute("data-engine")).toBe("sugiyama-wasm"));
   expect(screen.getByText("WASM")).toBeTruthy();
 
   fireEvent.click(toggle);
   expect(toggle.getAttribute("aria-pressed")).toBe("false");
   expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBe("off");
+  await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(2));
+  expect(terminateWorker).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText("WASM")).toBeNull();
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBe("on");
   await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(3));
   expect(terminateWorker).toHaveBeenCalledTimes(2);
-  expect(screen.queryByText("WASM")).toBeNull();
+  await vi.waitFor(() => expect(toggle.getAttribute("data-engine")).toBe("sugiyama-wasm"));
+  expect(screen.getByText("WASM")).toBeTruthy();
   unmount();
 });
 

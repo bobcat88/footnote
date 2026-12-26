@@ -54,32 +54,39 @@ function makeFakeWorker(impl) {
   };
 }
 
-test("fast flat layout flag defaults OFF, persists safely, and handles broken storage", () => {
+test("fast flat layout flag defaults ON, supports explicit opt-out, and handles broken storage", () => {
   const mem = new Map();
   const store = {
     getItem: (k) => (mem.has(k) ? mem.get(k) : null),
     setItem: (k, v) => mem.set(k, v),
   };
-  assert.equal(loadFastFlatLayout(store), false);
-  assert.equal(saveFastFlatLayout(true, store), true);
-  assert.equal(mem.get(FAST_FLAT_LAYOUT_KEY), "on");
   assert.equal(loadFastFlatLayout(store), true);
   assert.equal(saveFastFlatLayout(false, store), false);
   assert.equal(mem.get(FAST_FLAT_LAYOUT_KEY), "off");
   assert.equal(loadFastFlatLayout(store), false);
+  mem.set(FAST_FLAT_LAYOUT_KEY, "0");
+  assert.equal(loadFastFlatLayout(store), false);
+  mem.set(FAST_FLAT_LAYOUT_KEY, "false");
+  assert.equal(loadFastFlatLayout(store), false);
+  assert.equal(saveFastFlatLayout(true, store), true);
+  assert.equal(mem.get(FAST_FLAT_LAYOUT_KEY), "on");
+  assert.equal(loadFastFlatLayout(store), true);
 
   const broken = {
     getItem: () => { throw new Error("denied"); },
     setItem: () => { throw new Error("denied"); },
   };
-  assert.equal(loadFastFlatLayout(broken), false);
-  assert.equal(saveFastFlatLayout(true, broken), true);
+  assert.equal(loadFastFlatLayout(broken), true);
+  assert.equal(saveFastFlatLayout(false, broken), false);
 });
 
-test("createCodeMapLayoutEngine keeps ELK untouched when flag is off", () => {
+test("createCodeMapLayoutEngine defaults to hybrid and keeps ELK untouched when flag is off", () => {
   const elk = { async layout(g) { return { ...g, via: "elk" }; }, terminateWorker() {} };
-  const eng = createCodeMapLayoutEngine({ createElkEngine: () => elk, fastFlat: false });
-  assert.equal(eng, elk);
+  const offEng = createCodeMapLayoutEngine({ createElkEngine: () => elk, fastFlat: false });
+  assert.equal(offEng, elk);
+  const defEng = createCodeMapLayoutEngine({ createElkEngine: () => elk });
+  assert.notEqual(defEng, elk);
+  assert.equal(typeof defEng.layoutWithMeta, "function");
 });
 
 test("hybrid engine routes compound, small flat, large flat, and fallback cleanly", async () => {
