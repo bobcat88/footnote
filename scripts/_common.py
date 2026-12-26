@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from fnmatch import fnmatchcase
 import re
 import subprocess
 from pathlib import Path
@@ -103,10 +104,62 @@ def norm_path(path: str) -> str:
     return p
 
 
+# Inputs that look like docs, data or Python but that Rust code or Rust tests compile or read, with the package that does.
+RUST_INPUTS = (
+    ("tools/extract.py", "footnote-library"),
+    ("README.md", "footnote-core"),
+    ("SECURITY.md", "footnote-core"),
+    ("docs/benchmarks/*.json", "footnote-search"),
+    ("bench/datasets/fr_en_memory_eval_v1*.json", "footnote-memory"),
+    ("bench/datasets/memory-hook-prompts/dataset.json", "footnote"),
+)
+# Docs that the Python checks read: they are not compiled, but a change to them must not skip the gate.
+PYTHON_CHECKED_DOCS = ("docs/ARCHITECTURE.md", "docs/gitlab-ci.hosted-backup.yml", "docs/wiki/*")
+
+
+def rust_input_package(path: str) -> str | None:
+    """The package that compiles or reads `path`, a file outside the Rust source folders; None for any other file."""
+    normed = norm_path(path)
+    return next((package for pattern, package in RUST_INPUTS if fnmatchcase(normed, pattern)), None)
+
+
+def is_python_checked_doc(path: str) -> bool:
+    normed = norm_path(path)
+    return any(fnmatchcase(normed, pattern) for pattern in PYTHON_CHECKED_DOCS)
+
+
 def is_docs_only(paths: list[str]) -> bool:
-    """Top-level Markdown and docs/ are never compiled; rules/ and skills/ are (include_str!)."""
+    """Top-level Markdown and docs/ that nothing compiles or checks; rules/ and skills/ are compiled (include_str!)."""
     normed = [norm_path(p) for p in paths]
-    return bool(normed) and all(p.startswith("docs/") or ("/" not in p and p.endswith(".md")) for p in normed)
+    return bool(normed) and all(
+        (p.startswith("docs/") or ("/" not in p and p.endswith(".md")))
+        and rust_input_package(p) is None
+        and not is_python_checked_doc(p)
+        for p in normed
+    )
+
+
+# scripts/check.sh appends "<tree> <mode>" to this file in the common git dir when a gate run passed with nothing skipped.
+STAMP = "footnote-gate-passed"
+# For each gate mode a push needs, the stamped modes that ran at least the same steps.
+STAMP_SATISFIES = {
+    "full": {"full"},
+    "rust-scoped": {"full", "rust-scoped"},
+    "python-only": {"full", "rust-scoped", "python-only", "docs"},
+    "docs": {"full", "rust-scoped", "python-only", "docs", "launcher-only"},
+    "launcher-only": {"full", "launcher-only"},
+    "release-prep": {"full", "release-prep"},
+}
+
+
+def stamped_trees(common_dir: Path, required: str) -> set[str]:
+    """Trees whose stamped gate mode covers `required`. A line without a mode (the old format) covers nothing."""
+    try:
+        text = (common_dir / STAMP).read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    accepted = STAMP_SATISFIES.get(required, {"full"})
+    return {fields[0] for fields in map(str.split, text.splitlines()) if len(fields) == 2 and fields[1] in accepted}
 
 
 def normalize_version(version: str, *, pattern: re.Pattern[str], error_cls: type[Exception], message: str) -> str:

@@ -64,8 +64,44 @@ class StepTimings(unittest.TestCase):
     def test_every_required_phase_is_instrumented(self) -> None:
         for name in ("lints", "fmt", "clippy", "tests", "encryption-tests", "launcher", "python", "commits"):
             self.assertRegex(SCRIPT, rf"(?m)^\s*step {name}$")
-        for name in ("launcher", "release-check"):
-            self.assertRegex(SCRIPT, rf'(?m)^\s*add_job {name} "')
+        for name, prefix in (("launcher", "aux"), ("launcher-js", "js"), ("release-check", "rel"), ("python", "py")):
+            self.assertRegex(SCRIPT, rf"(?m)^finish_job {name} {prefix}$")
+
+    def test_stopped_jobs_and_their_markers_are_cleaned(self) -> None:
+        code, rows, _ = run(
+            'js_log="$(mktemp)"; js_start=$SECONDS; py_log="$(mktemp)"; py_start=$SECONDS\n'
+            'touch "$py_log.skipped" "$js_log.optional"\n'
+            '( sleep 30 ) >/dev/null 2>&1 & js_pid=$!\n'
+            '( sleep 30 ) >/dev/null 2>&1 & py_pid=$!\n'
+            'trap \'s=$?; on_exit || true; [[ ! -e $py_log && ! -e $py_log.skipped && ! -e $js_log.optional ]] || exit 9; exit $s\' EXIT\n'
+            "false\n"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(list(rows), ["launcher-js stopped (parallel)", "python stopped (parallel)"])
+
+
+class ParallelJobs(unittest.TestCase):
+    def job(self, name: str) -> str:
+        """The body of the background subshell whose log variable is `<name>_log`."""
+        start = SCRIPT.index(f'time_job "${name}_log"')
+        return SCRIPT[start:SCRIPT.index(f') >"${name}_log" 2>&1 &', start)]
+
+    def test_launcher_js_and_rust_are_separate_jobs(self) -> None:
+        js, rust = self.job("js"), self.job("aux")
+        self.assertIn("run_launcher_js_checks", js)
+        self.assertNotIn("cargo", js)
+        self.assertNotIn("run_launcher_js_checks", rust)
+        self.assertLess(rust.index("mkdir -p apps/launcher/dist"), rust.index("cargo clippy"))
+        self.assertLess(rust.index("cargo clippy"), rust.index("cargo test"))
+
+    def test_python_and_release_check_start_after_the_tests(self) -> None:
+        tests_end = SCRIPT.index("\nstep_end\n")
+        for name in ("rel", "py"):
+            self.assertGreater(SCRIPT.index(f'time_job "${name}_log"'), tests_end)
+        self.assertIn("run_python_checks", self.job("py"))
+        self.assertIn('"$py_log.skipped"', self.job("py"))
+        # Both start before either is waited for.
+        self.assertLess(SCRIPT.index("py_pid=$!"), SCRIPT.index("\nfinish_job launcher-js js"))
 
 
 if __name__ == "__main__":

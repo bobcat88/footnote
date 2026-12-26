@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from difflib import unified_diff
 from pathlib import Path
@@ -13,6 +14,23 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate_scope  # noqa: E402
+
+CHECK_SH = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
+# check.sh with git faked: a clean tree named "tree", and the common git dir is $tmpdir.
+FAKE_GIT = (
+    'set -euo pipefail\n'
+    'tmpdir=$(mktemp -d); trap \'rm -rf "$tmpdir"\' EXIT\n'
+    'git() { if [[ $1 == status ]]; then return 0; '
+    'elif [[ $1 == rev-parse && $2 == HEAD* ]]; then echo tree; else echo "$tmpdir"; fi; }\n'
+)
+
+
+def stamp_block() -> str:
+    return CHECK_SH[CHECK_SH.index("# >>> gate stamp"):CHECK_SH.index("# <<< gate stamp")]
+
+
+def run_bash(shell: str, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False, cwd=cwd, timeout=60)
 
 
 class TestGateScope(unittest.TestCase):
@@ -45,18 +63,13 @@ class TestGateScope(unittest.TestCase):
     def test_scoped_downgrade_never_stamps(self) -> None:
         script = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
         block = script[script.index('if [[ $REQ_MODE == "fast" ]]'):script.index("printf 'check.sh: mode=")]
-        stamp = script[script.index("stamp_passed() {"):script.index('\nif [[ $MODE == "docs" ]]')]
         for requested, initial, expected in (("scoped", "full", "rust-scoped:1:0"),
                                              ("scoped", "rust-scoped", "rust-scoped:0:1"),
                                              ("auto", "full", "full:0:1")):
-            shell = ('tmpdir=$(mktemp -d); trap \'rm -rf "$tmpdir"\' EXIT\n'
-                     'git() { if [[ $1 == status ]]; then return 0; '
-                     'elif [[ $1 == rev-parse && $2 == HEAD* ]]; then echo tree; '
-                     'else echo "$tmpdir"; fi; }\n'
-                     f'REQ_MODE={requested}; MODE={initial}; GATE_SKIPPED=0\n'
-                     + block + stamp + '\nstamp_passed\nprintf "%s:%s:" "$MODE" "$GATE_SKIPPED"\n'
+            shell = (FAKE_GIT + f'REQ_MODE={requested}; MODE={initial}\n' + stamp_block()
+                     + 'STRICT=0; gate_snapshot\n' + block + '\nstamp_passed\nprintf "%s:%s:" "$MODE" "$GATE_SKIPPED"\n'
                      + '[[ -f "$tmpdir/footnote-gate-passed" ]] && echo 1 || echo 0\n')
-            result = subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False)
+            result = run_bash(shell)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             self.assertEqual(result.stdout.decode().strip(), expected)
 
@@ -64,7 +77,6 @@ class TestGateScope(unittest.TestCase):
         script = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
         case_blocks = re.findall(r'case "\$\(uname -s\)" in.*?esac', script, flags=re.S)
         self.assertEqual(len(case_blocks), 2, "expected both launcher-only and aux uname case blocks in check.sh")
-        stamp = script[script.index("stamp_passed() {"):script.index('\nif [[ $MODE == "docs" ]]')]
 
         for idx, case_block in enumerate(case_blocks):
             for os_name, expect_ran, expect_skipped, expect_stamped in (
@@ -72,22 +84,19 @@ class TestGateScope(unittest.TestCase):
                 ("FreeBSD", "0", "1", "0"),
             ):
                 shell = (
-                    'tmpdir=$(mktemp -d); trap \'rm -rf "$tmpdir"\' EXIT\n'
+                    FAKE_GIT + stamp_block() +
                     'aux_log="$tmpdir/aux.log"\n'
-                    'GATE_SKIPPED=0; RAN=0\n'
+                    'STRICT=0; RAN=0; MODE=full; gate_snapshot\n'
+                    'launcher_changed() { return 0; }\n'
                     f'uname() {{ echo "{os_name}"; }}\n'
                     'launcher_cargo() { RAN=1; }\n'
-                    'git() { if [[ $1 == status ]]; then return 0; '
-                    'elif [[ $1 == rev-parse && $2 == HEAD* ]]; then echo tree; '
-                    'else echo "$tmpdir"; fi; }\n'
                     + case_block + "\n"
-                    + 'if [[ -f "$aux_log.skipped" ]]; then GATE_SKIPPED=1; rm -f "$aux_log.skipped"; fi\n'
-                    + stamp + "\n"
+                    + 'collect_skips "$aux_log"\n'
                     + 'stamp_passed\n'
                     + 'printf "%s:%s:" "$RAN" "$GATE_SKIPPED"\n'
                     + '[[ -f "$tmpdir/footnote-gate-passed" ]] && echo 1 || echo 0\n'
                 )
-                result = subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False)
+                result = run_bash(shell)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 self.assertEqual(
                     result.stdout.decode().strip(),
@@ -96,7 +105,7 @@ class TestGateScope(unittest.TestCase):
                 )
 
     def test_docs_only_and_compiled_markdown_rejection(self) -> None:
-        self.assertEqual(gate_scope.classify(["README.md", "docs/VERSIONING.md"])["mode"], "docs")
+        self.assertEqual(gate_scope.classify(["CHANGELOG.md", "docs/VERSIONING.md"])["mode"], "docs")
         self.assertNotEqual(gate_scope.classify(["rules/lean/LEAN-B.md"])["mode"], "docs")
         self.assertNotEqual(gate_scope.classify(["skills/foo/SKILL.md"])["mode"], "docs")
         self.assertEqual(gate_scope.classify(["rules/lean/LEAN-B.md"])["mode"], "rust-scoped")
@@ -254,7 +263,7 @@ class TestGateScope(unittest.TestCase):
         self.assertEqual(gate_scope.classify(["scripts/lint_launcher.mjs"])["mode"], "launcher-only")
 
     def test_launcher_only(self) -> None:
-        plan = gate_scope.classify(["apps/launcher/src/App.jsx", "site/build.mjs", "README.md"])
+        plan = gate_scope.classify(["apps/launcher/src/App.jsx", "site/build.mjs", "CHANGELOG.md"])
         self.assertEqual(plan["mode"], "launcher-only")
         self.assertTrue(plan["run_launcher"])
         self.assertFalse(plan["run_rust"])
@@ -285,7 +294,7 @@ class TestGateScope(unittest.TestCase):
         everything = list(gate_scope.ALT_FEATURE_PASSES)
         for paths, expected in (
             (["crates/library/src/pdf.rs"], ["library"]),
-            (["crates/code/src/lib.rs", "README.md"], ["code"]),
+            (["crates/code/src/lib.rs", "CHANGELOG.md"], ["code"]),
             (["crates/memory/src/lib.rs", "crates/library/src/pdf.rs"], ["library", "memory"]),
             (["crates/sqlcipher-rust/src/lib.rs"], []),
             (["crates/code/tests/sync.rs"], []),
@@ -381,12 +390,165 @@ class TestGateScope(unittest.TestCase):
         with mock.patch.object(gate_scope, "_git", return_value=fail):
             self.assertEqual(gate_scope.detect_from_git(Path("."), base="origin/main")["mode"], "full")
 
+    def test_compiled_inputs_outside_crates_are_rust_affecting(self) -> None:
+        for path, package in (
+            ("tools/extract.py", "footnote-library"),
+            ("README.md", "footnote-core"),
+            ("SECURITY.md", "footnote-core"),
+            ("docs/benchmarks/search-745-lang-verification.json", "footnote-search"),
+            ("docs/benchmarks/memory-scale-baseline.json", "footnote-search"),
+            ("bench/datasets/fr_en_memory_eval_v1.json", "footnote-memory"),
+            ("bench/datasets/fr_en_memory_eval_v1.sha256.json", "footnote-memory"),
+            # Path rules only: neither file has to exist (search-740-cascade.json was deleted in wave 8).
+            ("docs/benchmarks/search-740-cascade.json", "footnote-search"),
+            ("bench/datasets/memory-hook-prompts/dataset.json", "footnote"),
+        ):
+            with self.subTest(path=path):
+                plan = gate_scope.classify([path])
+                self.assertEqual(plan["mode"], "rust-scoped")
+                self.assertTrue(plan["run_rust"])
+                self.assertTrue(plan["run_release_check"])
+                self.assertIn(package, plan["changed_packages"])
+                self.assertFalse(gate_scope.is_docs_only([path]))
+                self.assertFalse(gate_scope.is_python_only([path, "scripts/flow.py"]))
+                self.assertEqual(gate_scope.classify([path, "CHANGELOG.md"])["mode"], "rust-scoped")
+
+    def test_checked_docs_run_the_python_checks(self) -> None:
+        for path in ("docs/ARCHITECTURE.md", "docs/gitlab-ci.hosted-backup.yml", "docs/wiki/Home.md",
+                     "docs/wiki/images/x.png"):
+            with self.subTest(path=path):
+                plan = gate_scope.classify([path])
+                self.assertEqual(plan["mode"], "python-only")
+                self.assertTrue(plan["run_python"])
+                self.assertFalse(plan["run_rust"])
+                self.assertFalse(gate_scope.is_docs_only([path]))
+        # They are prose for the Rust build: they add no release check or alternate-feature pass.
+        mixed = gate_scope.classify(["crates/code/src/lib.rs", "docs/wiki/Code.md"])
+        self.assertEqual(mixed["alt_features"], ["code"])
+        self.assertFalse(gate_scope.classify(["crates/code/tests/sync.rs", "docs/wiki/Code.md"])["run_release_check"])
+        self.assertEqual(gate_scope.classify(["apps/launcher/src/App.jsx", "docs/wiki/Home.md"])["mode"], "launcher-only")
+
+    def test_ffi_and_llama_passes(self) -> None:
+        for paths, ffi, llama in (
+            (["crates/gguf-runtime/src/abi.rs"], True, False),
+            (["crates/lang-cpp/src/lib.rs"], True, False),
+            (["crates/search/src/encoder.rs"], True, True),
+            (["src/models.rs"], False, True),
+            (["crates/library/src/pdf.rs"], False, False),
+            (["scripts/flow.py"], False, False),
+            (["Cargo.lock"], True, True),
+        ):
+            with self.subTest(paths=paths):
+                plan = gate_scope.classify(paths)
+                self.assertEqual((plan["run_ffi"], plan["run_llama"]), (ffi, llama))
+        text = gate_scope.format_shell_env(gate_scope.classify(["crates/lang-cpp/src/lib.rs"]))
+        self.assertIn("RUN_FFI=1\n", text)
+        self.assertIn("RUN_LLAMA=0\n", text)
+
+    def test_check_sh_covers_ffi_crates_and_llama(self) -> None:
+        for crate in ("gguf-runtime", "lang-cpp"):
+            manifest = f"--manifest-path crates/{crate}/Cargo.toml"
+            self.assertIn(f"cargo clippy --locked {manifest} --all-targets -- -D warnings", CHECK_SH)
+            self.assertIn(f"cargo test --locked {manifest} --no-fail-fast", CHECK_SH)
+        for feature in ("llama", "gpu-module"):
+            self.assertIn(f"cargo clippy --locked --workspace --all-targets --features {feature} -- -D warnings", CHECK_SH)
+        self.assertNotIn("--features vulkan", CHECK_SH)
+
+    def test_encryption_tests_are_all_selected(self) -> None:
+        start = CHECK_SH.index("    step encryption-tests")
+        nextest = CHECK_SH[start:CHECK_SH.index("\n  fi\n", start)]
+        self.assertIn("--test memory_crate_suite", nextest)
+        self.assertIn("test(keyed_connection_waits_for_busy_timeout_under_lock)", nextest)
+        fallback = CHECK_SH[CHECK_SH.index("    step encryption-tests", start + 1):CHECK_SH.index("\nstep_end\n")]
+        for wanted in ("store::tests::chunk_tests::", "store::tests::existing_encrypted_",
+                       "keyed_connection_waits_for_busy_timeout_under_lock",
+                       "-p footnote-memory --features encryption --lib --test memory_crate_suite",
+                       "-p footnote --features encryption --lib --test sqlcipher_rust --test personal_cli"):
+            self.assertIn(wanted, fallback)
+        # The filters name modules that exist.
+        tests = (Path(__file__).parent.parent / "crates/search/src/store/tests.rs").read_text(encoding="utf-8")
+        self.assertIn("mod chunk_tests", tests)
+        self.assertIn("fn existing_encrypted_", tests)
+
     def test_format_shell_env_uses_lf_only(self) -> None:
         text = gate_scope.format_shell_env(gate_scope.classify(["scripts/flow.py"]))
         self.assertNotIn("\r", text)
         self.assertIn("MODE=python-only\n", text)
         self.assertIn("RUN_RUST=0\n", text)
         self.assertIn("ALT_FEATURES=\n", text)
+
+
+class TestGateStamp(unittest.TestCase):
+    """The stamp functions of check.sh against a real repository."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.git("init", "-q")
+        self.commit("one")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.hooksPath=none",
+                               *args], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, text: str) -> None:
+        (self.repo / "f").write_text(text, encoding="utf-8")
+        self.git("add", "f")
+        self.git("commit", "-qm", text)
+
+    def gate(self, body: str, *, strict: int = 0) -> tuple[int, list[str], str]:
+        shell = f"set -euo pipefail\nMODE=full; STRICT={strict}\n{stamp_block()}\ngate_snapshot\n{body}\nfinish_gate\n"
+        result = run_bash(shell, cwd=self.repo)
+        stamp = self.repo / ".git" / "footnote-gate-passed"
+        lines = stamp.read_text(encoding="utf-8").splitlines() if stamp.is_file() else []
+        return result.returncode, lines, result.stderr.decode()
+
+    def test_stamp_records_the_start_tree_and_mode(self) -> None:
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        self.assertEqual(self.gate("MODE=rust-scoped")[:2], (0, [f"{tree} rust-scoped"]))
+
+    def test_commit_during_the_run_is_not_stamped(self) -> None:
+        body = ("echo two > f; git -c user.name=t -c user.email=t@example.com -c core.hooksPath=none "
+                "commit -qam two")
+        self.assertEqual(self.gate(body)[:2], (0, []))
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        code, lines, err = self.gate(body, strict=1)
+        self.assertEqual((code, lines), (1, []))
+        self.assertIn("changed during the run", err)
+
+    def test_dirty_start_is_not_stamped(self) -> None:
+        (self.repo / "g").write_text("x", encoding="utf-8")
+        self.assertEqual(self.gate("rm g")[:2], (0, []))
+
+    def test_mandatory_skip_fails_a_strict_run(self) -> None:
+        self.assertEqual(self.gate("skip_mandatory 'no python'")[:2], (0, []))
+        code, lines, err = self.gate("skip_mandatory 'no python'", strict=1)
+        self.assertEqual((code, lines), (1, []))
+        self.assertIn("no python", err)
+
+    def test_optional_skip_passes_a_strict_run_without_a_stamp(self) -> None:
+        code, lines, err = self.gate("skip_optional 'no gte-small model'", strict=1)
+        self.assertEqual((code, lines), (0, []), err)
+        self.assertIn("no gte-small model", err)
+
+    def test_job_skip_markers_reach_the_parent(self) -> None:
+        for kind, expected in (("skipped", 1), ("optional", 0)):
+            body = f'log="$(mktemp)"; touch "$log.{kind}"; collect_skips "$log"; [[ ! -f "$log.{kind}" ]]; rm -f "$log"'
+            code, lines, err = self.gate(body, strict=1)
+            self.assertEqual((code, lines), (expected, []), err)
+
+    def test_launcher_skip_is_mandatory_only_when_the_launcher_changed(self) -> None:
+        for changed, expected in ((0, "skipped"), (1, "optional")):
+            body = (f'launcher_changed() {{ return {changed}; }}\nlog="$(mktemp)"; launcher_skip "$log"; '
+                    f'[[ -f "$log.{expected}" ]]; rm -f "$log.{expected}" "$log"')
+            code, _, err = self.gate(body)
+            self.assertEqual(code, 0, err)
+
+    def test_check_sh_snapshots_before_any_step_and_ends_every_tier_strictly(self) -> None:
+        self.assertLess(CHECK_SH.index("\ngate_snapshot\n"), CHECK_SH.index("\nstep lints\n"))
+        self.assertEqual(len(re.findall(r"(?m)^\s*finish_gate$", CHECK_SH)), 6)
+        self.assertIn("unset FOOTNOTE_GATE_STRICT", CHECK_SH)
 
 
 if __name__ == "__main__":

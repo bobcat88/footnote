@@ -2,7 +2,7 @@
 """Classify changed files against a base ref into Footnote check.sh gate tiers.
 
 Modes:
-  docs           Top-level *.md and docs/** only (rules/ and skills/ are compiled code).
+  docs           Top-level *.md and docs/** that nothing compiles or checks (rules/ and skills/ are compiled code).
   release-prep   Version-only manifest/lockfile bumps plus CHANGELOG.md / wiki / top-level docs.
   python-only    Python scripts, tools/, bench/, and docs (no Rust, Launcher, or gate config).
   launcher-only  apps/launcher/, site/, scripts/lint_launcher*, and docs.
@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common  # noqa: E402
-from _common import is_docs_only, norm_path as _norm  # noqa: E402
+from _common import is_docs_only, is_python_checked_doc, norm_path as _norm, rust_input_package  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -116,7 +116,14 @@ LOCK_NAME_RE = re.compile(r'^\s*name = "([^"]+)"\s*$')
 TOML_SECTION_RE = re.compile(r'^\s*\[([^\]]+)\]\s*$')
 
 
+def _is_prose(path: str) -> bool:
+    """True when the Rust build and tests never read `path`: docs, including those the Python checks read."""
+    return is_docs_only([path]) or is_python_checked_doc(path)
+
+
 def _is_release_prep_doc(path: str) -> bool:
+    if rust_input_package(path) is not None:
+        return False
     return (
         path == "CHANGELOG.md"
         or path.startswith("docs/wiki/")
@@ -218,14 +225,14 @@ def is_python_only(paths: list[str]) -> bool:
     if not normed or is_docs_only(normed):
         return False
     for p in normed:
-        if p in FORCE_FULL_EXACT or p.startswith(FORCE_FULL_PREFIXES):
+        if p in FORCE_FULL_EXACT or p.startswith(FORCE_FULL_PREFIXES) or rust_input_package(p) is not None:
             return False
         if (
             (p.startswith("scripts/") and p.endswith(".py"))
             or p.startswith("scripts/code_mode_bench/")
             or p.startswith("tools/")
             or p.startswith("bench/")
-            or is_docs_only([p])
+            or _is_prose(p)
         ):
             if p.endswith((".rs", ".toml", ".lock", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".css", ".html")):
                 return False
@@ -243,7 +250,7 @@ def is_launcher_only(paths: list[str]) -> bool:
     for p in normed:
         if p.startswith(("apps/launcher/", "site/", "scripts/lint_launcher")):
             has_ui = True
-        elif is_docs_only([p]):
+        elif is_docs_only([p]) or p.startswith("docs/wiki/"):  # launcher-only runs check_wiki.py
             continue
         else:
             return False
@@ -268,6 +275,22 @@ def needs_encryption(paths: list[str]) -> bool:
     return False
 
 
+def needs_ffi(paths: list[str]) -> bool:
+    """True when a crate behind a C ABI changed (both sit outside the workspace), or its host side in footnote-search."""
+    return any(
+        p in ("Cargo.toml", "Cargo.lock") or p.startswith(("crates/gguf-runtime/", "crates/lang-cpp/", "crates/search/"))
+        for p in map(_norm, paths)
+    )
+
+
+def needs_llama(paths: list[str]) -> bool:
+    """True when code with `llama` / `gpu-module` cfgs, or a crate it builds on, may have changed."""
+    return any(
+        p in ("Cargo.toml", "Cargo.lock") or p.startswith(("src/", "tests/", "crates/core/", "crates/search/"))
+        for p in map(_norm, paths)
+    )
+
+
 def _is_rust_test_only_path(path: str) -> bool:
     if path.startswith("tests/"):
         return True
@@ -285,7 +308,7 @@ def needs_release_check(paths: list[str]) -> bool:
             or (p.startswith("scripts/") and p.endswith(".py"))
         )
         for p in normed
-        if not is_docs_only([p])
+        if not _is_prose(p)
     )
 
 
@@ -295,7 +318,7 @@ def alt_feature_passes(paths: list[str]) -> list[str]:
     Fail-closed: every pass runs unless each non-doc path is under src/ or tests/ of a known crate. `-p footnote` never
     compiles a dependency's tests/.
     """
-    non_doc = [p for p in map(_norm, paths) if not is_docs_only([p])]
+    non_doc = [p for p in map(_norm, paths) if not _is_prose(p)]
     if not non_doc:
         return list(ALT_FEATURE_PASSES)
     selected: set[str] = set()
@@ -313,7 +336,9 @@ def changed_rust_packages(paths: list[str]) -> list[str]:
     pkgs: set[str] = set()
     for raw in paths:
         p = _norm(raw)
-        if p.startswith("crates/"):
+        if (owner := rust_input_package(p)) is not None:
+            pkgs.add(owner)
+        elif p.startswith("crates/"):
             parts = p.split("/")
             if len(parts) >= 2 and parts[1] in CRATE_DIR_TO_PACKAGE:
                 pkgs.add(CRATE_DIR_TO_PACKAGE[parts[1]])
@@ -333,6 +358,8 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": True,
             "run_release_check": True,
             "run_python": True,
+            "run_ffi": True,
+            "run_llama": True,
             "alt_features": list(ALT_FEATURE_PASSES),
             "changed_packages": [],
         }
@@ -345,6 +372,8 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": False,
             "run_release_check": False,
             "run_python": False,
+            "run_ffi": False,
+            "run_llama": False,
             "alt_features": [],
             "changed_packages": [],
         }
@@ -361,6 +390,8 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
                 "run_encryption": False,
                 "run_release_check": False,
                 "run_python": False,
+                "run_ffi": False,
+                "run_llama": False,
                 "alt_features": [],
                 "changed_packages": [],
             }
@@ -373,6 +404,8 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": True,
             "run_release_check": True,
             "run_python": True,
+            "run_ffi": True,
+            "run_llama": True,
             "alt_features": list(ALT_FEATURE_PASSES),
             "changed_packages": changed_rust_packages(normed),
         }
@@ -385,6 +418,8 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": False,
             "run_release_check": False,
             "run_python": True,
+            "run_ffi": False,
+            "run_llama": False,
             "alt_features": [],
             "changed_packages": [],
         }
@@ -397,6 +432,8 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": False,
             "run_release_check": False,
             "run_python": False,
+            "run_ffi": False,
+            "run_llama": False,
             "alt_features": [],
             "changed_packages": [],
         }
@@ -408,6 +445,8 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
         "run_encryption": needs_encryption(normed),
         "run_release_check": needs_release_check(normed),
         "run_python": True,
+        "run_ffi": needs_ffi(normed),
+        "run_llama": needs_llama(normed),
         "alt_features": alt_feature_passes(normed),
         "changed_packages": changed_rust_packages(normed),
     }
@@ -415,6 +454,12 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return _common.git(*args, cwd=cwd, timeout=30)
+
+
+def manifest_diff_lines(cwd: Path, *revs: str, path: str) -> list[str] | None:
+    """The -U3 diff of one manifest, as classify() reads it; None when git fails."""
+    d = _git(cwd, "diff", "-U3", "--no-renames", *revs, "--", path)
+    return d.stdout.splitlines() if d.returncode == 0 else None
 
 
 def detect_from_git(root: Path = ROOT, base: str = "origin/main") -> dict[str, object]:
@@ -442,10 +487,10 @@ def detect_from_git(root: Path = ROOT, base: str = "origin/main") -> dict[str, o
             if p in untracked_set:
                 manifest_diffs[p] = []
                 continue
-            d = _git(root, "diff", "-U3", "--no-renames", merge_base, "--", p)
-            if d.returncode != 0:
+            lines = manifest_diff_lines(root, merge_base, path=p)
+            if lines is None:
                 return classify([])
-            manifest_diffs[p] = d.stdout.splitlines()
+            manifest_diffs[p] = lines
 
     return classify(paths, manifest_diffs=manifest_diffs)
 
@@ -461,6 +506,8 @@ def format_shell_env(plan: dict[str, object]) -> str:
         f"RUN_ENCRYPTION={1 if plan['run_encryption'] else 0}",
         f"RUN_RELEASE_CHECK={1 if plan['run_release_check'] else 0}",
         f"RUN_PYTHON={1 if plan['run_python'] else 0}",
+        f"RUN_FFI={1 if plan['run_ffi'] else 0}",
+        f"RUN_LLAMA={1 if plan['run_llama'] else 0}",
         f"ALT_FEATURES={alts}",
         f"CHANGED_PACKAGES={pkgs}",
     ]
