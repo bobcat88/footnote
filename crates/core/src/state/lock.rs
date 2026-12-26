@@ -17,15 +17,18 @@ impl<F: Borrow<File>> Drop for FileUnlockGuard<F> {
     }
 }
 
-/// Open the lock file at `path` for a caller to lock, creating it empty when missing. Refuses links on the path.
+/// Open the lock file at `path` for a caller to lock, creating it empty when missing. Refuses links on the path and
+/// anything but a regular file.
 pub fn open_lock_file(path: &Path) -> Result<File> {
     crate::no_links(path)?;
-    Ok(File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?)
+    super::open_regular(
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+        path,
+    )
 }
 
 /// Whether `err` is a Windows sharing violation / lock conflict / transient permission error.

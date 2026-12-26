@@ -275,10 +275,8 @@ fn append_line_unchecked(path: &Path, line: &str) -> std::io::Result<()> {
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line.trim_end_matches('\n'));
     buf.push('\n');
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
+    open_regular(std::fs::OpenOptions::new().create(true).append(true), path)
+        .map_err(|e| e.downcast().unwrap_or_else(std::io::Error::other))?
         .write_all(buf.as_bytes())
 }
 
@@ -487,12 +485,13 @@ pub(crate) fn ensure_parent(path: &Path) -> Result<()> {
 pub(crate) fn append_record<T: serde::Serialize>(path: &Path, record: &T) -> Result<()> {
     crate::no_links(path)?;
     ensure_parent(path)?;
-    use std::fs::OpenOptions;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
+    let mut file = open_regular(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true),
+        path,
+    )?;
     file.lock()?;
     append_record_locked(&mut file, record)?;
     Ok(())
@@ -666,6 +665,65 @@ pub fn fix_private_dir(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Create the folder `dir`, private to the current user from the moment it exists (mode 0700; on Windows SYSTEM and the
+/// user only, nothing inherited). Unlike [`ensure_private_dir`] it fails when anything is already there.
+pub fn create_private_dir_new(dir: &Path) -> Result<()> {
+    reject_parent_dir(dir)?;
+    crate::no_links(dir)?;
+    #[cfg(not(windows))]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    };
+    #[cfg(windows)]
+    let created = create_new_dir_with_private_dacl(dir)?;
+    created.with_context(|| format!("create private directory {}", dir.display()))
+}
+
+/// `create_private_dir_win` accepts a folder that already exists; a caller that must own the new folder needs this one.
+/// The outer error is building the access list, the inner one is `CreateDirectoryW` itself.
+#[cfg(windows)]
+fn create_new_dir_with_private_dacl(dir: &Path) -> Result<std::io::Result<()>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    let sid = current_user_sid_string()?;
+    let sddl = to_wide_os(format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})").as_ref())?;
+    let wide = to_wide_os(dir.as_os_str())?;
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated UTF-16 and `sd` is a valid out-pointer, freed below.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("build private Windows security descriptor");
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to `sd`, which stays alive for the whole call.
+    let created = if unsafe { CreateDirectoryW(wide.as_ptr(), &raw const sa) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: `sd` was allocated by the conversion above with `LocalAlloc` and is not used again.
+    unsafe { LocalFree(sd) };
+    Ok(created)
 }
 
 /// Create a new file at `path` (`create_new`) with owner-only permissions applied atomically.
@@ -845,11 +903,14 @@ fn load_or_create_key_at(path: &Path) -> Result<PathBuf> {
 /// Largest daemon token file read (a real token is 64 hex characters).
 const MAX_TOKEN_BYTES: u64 = 4096;
 
-/// Open `path` read-only without following a final link and require the opened handle to be a regular file. `O_NONBLOCK`
-/// keeps a FIFO from blocking the open; on Windows `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, which is refused.
+/// Open `path` read-only, refusing a final link and anything but a regular file.
 pub fn open_regular_read(path: &Path) -> Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
+    open_regular(std::fs::OpenOptions::new().read(true), path)
+}
+
+/// Open `path` with `opts` without following a final link and require the opened handle to be a regular file. `O_NONBLOCK`
+/// keeps a FIFO from blocking the open; on Windows `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, which is refused.
+fn open_regular(opts: &mut std::fs::OpenOptions, path: &Path) -> Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

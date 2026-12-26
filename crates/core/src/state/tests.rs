@@ -1110,3 +1110,116 @@ mod write_private_tests {
         assert!(!old.exists(), "a fully expired archive is removed");
     }
 }
+
+mod open_hardening_tests {
+    use std::path::Path;
+
+    /// A file symlink where the machine allows one; `false` means the case cannot be set up here.
+    fn link_file(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    /// A folder link: a junction on Windows (no privilege needed), a symlink elsewhere.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    /// The link appearing after `no_links` passed: the open itself must not follow it.
+    #[test]
+    fn the_append_open_never_follows_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("target.log");
+        std::fs::write(&target, "keep\n").unwrap();
+        let link = t.path().join("link.log");
+        if !link_file(&target, &link) {
+            eprintln!("skipped: file symlinks need a privilege this machine does not grant");
+            return;
+        }
+        assert!(super::append_line_unchecked(&link, "row").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn lock_and_record_opens_refuse_links() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let dir = t.path().join("dir-link");
+        link_dir(&target, &dir);
+        // Both as an ancestor and as the final component.
+        for path in [dir.join("a"), dir.clone()] {
+            assert!(super::open_lock_file(&path).is_err());
+            assert!(super::append_record(&path, &1).is_err());
+            assert!(super::append_line(&path, "row").is_err());
+        }
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+
+        let file = t.path().join("file");
+        std::fs::write(&file, "keep").unwrap();
+        let link = t.path().join("file-link");
+        if link_file(&file, &link) {
+            assert!(super::open_lock_file(&link).is_err());
+            assert!(super::append_record(&link, &1).is_err());
+            assert!(super::append_line(&link, "row").is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        }
+    }
+
+    #[test]
+    fn a_new_private_folder_is_owner_only_and_never_adopts_an_existing_one() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("private");
+        super::create_private_dir_new(&dir).unwrap();
+        #[cfg(windows)]
+        assert!(!super::dir_needs_acl_restriction(&dir).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let err = super::create_private_dir_new(&dir).unwrap_err();
+        let io = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn hardened_opens_still_create_fresh_files_and_keep_existing_ones() {
+        let t = tempfile::tempdir().unwrap();
+        let lock = t.path().join("fresh.lock");
+        drop(super::open_lock_file(&lock).unwrap());
+        std::fs::write(&lock, "kept").unwrap();
+        drop(super::open_lock_file(&lock).unwrap());
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "kept");
+
+        let log = t.path().join("fresh.log");
+        super::append_line(&log, "one").unwrap();
+        super::append_line(&log, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+
+        let records = t.path().join("fresh.jsonl");
+        super::append_record(&records, &1).unwrap();
+        super::append_record(&records, &2).unwrap();
+        assert_eq!(std::fs::read_to_string(&records).unwrap(), "1\n2\n");
+    }
+}
