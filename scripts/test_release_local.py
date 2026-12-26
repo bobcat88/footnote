@@ -3,16 +3,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import flow  # noqa: E402
+import github_bridge_release as bridge  # noqa: E402
 import release_local  # noqa: E402
+import test_github_release_job as ghjob  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -109,28 +114,14 @@ class TestReleaseLocal(unittest.TestCase):
 
     def test_publish_release_uses_posix_wiki_script_path(self) -> None:
         recorded: list[list[str]] = []
-        gitlab_attached: list[str] = []
         github_attached: list[str] = []
         tag = "v0.18.0"
+        gitlab = FakeGitLab(tag)
 
         def fake_runner(cmd, **kwargs):
             recorded.append(list(cmd))
-            if cmd[:3] == ["glab", "release", "view"]:
-                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="404")
-            if cmd[:3] == ["glab", "release", "upload"]:
-                gitlab_attached.append(Path(cmd[4]).name)
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
-            if cmd[:2] == ["glab", "api"]:
-                links = [
-                    {
-                        "name": name,
-                        "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/{name}",
-                    }
-                    for name in gitlab_attached
-                ]
-                return subprocess.CompletedProcess(
-                    args=cmd, returncode=0, stdout=json.dumps({"assets": {"links": links}}), stderr=""
-                )
+            if cmd[0] == "glab":
+                return gitlab(cmd)
             if cmd[:3] == ["gh", "release", "view"]:
                 if not github_attached:
                     return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="not found")
@@ -142,7 +133,6 @@ class TestReleaseLocal(unittest.TestCase):
                 )
             if cmd[:3] == ["gh", "release", "upload"]:
                 github_attached.extend(Path(p).name for p in cmd[cmd.index("--clobber") + 1 :])
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -157,17 +147,21 @@ class TestReleaseLocal(unittest.TestCase):
                 runner=fake_runner,
                 sleep_fn=lambda _: None,
             )
-        self.assertGreaterEqual(len(recorded), 1)
+        wiki = next(c for c in recorded if "scripts/publish_wiki.sh" in c)
         # shutil.which keeps the PATHEXT case on Windows (bash.EXE) when Git is not under Program Files.
-        self.assertTrue(recorded[0][0].lower().endswith(("bash", "bash.exe")))
-        self.assertEqual(recorded[0][1:3], ["scripts/publish_wiki.sh", "v0.18.0"])
-        self.assertNotIn("\\", recorded[0][1])
+        self.assertTrue(wiki[0].lower().endswith(("bash", "bash.exe")))
+        self.assertEqual(wiki[1:3], ["scripts/publish_wiki.sh", "v0.18.0"])
+        self.assertNotIn("\\", wiki[1])
+        # The tag is claimed before anything is published.
+        self.assertLess(
+            next(i for i, c in enumerate(recorded) if "PUT" in c), recorded.index(wiki)
+        )
         create_cmds = [c for c in recorded if c[:3] == ["glab", "release", "create"]]
         self.assertEqual(len(create_cmds), 1)
         self.assertEqual(create_cmds[0][:6], ["glab", "release", "create", tag, "--name", tag])
         self.assertEqual(len(create_cmds[0]), 8)
-        upload_cmds = [c for c in recorded if c[:3] == ["glab", "release", "upload"]]
-        self.assertEqual([Path(c[4]).name for c in upload_cmds], ["footnote.zip"])
+        self.assertEqual(gitlab.uploads, ["publisher.txt", "footnote.zip"])
+        self.assertEqual(list(gitlab.links), ["footnote.zip"])
 
     def test_find_launcher_exe_honors_cargo_target_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -239,9 +233,10 @@ class TestReleaseLocal(unittest.TestCase):
             self.assertEqual(dry, [])
             self.assertFalse(out_dir.exists())
 
-            copied = release_local.collect_local_plugin_dlls(
-                out_dir, local_app_data=lad, target_dir=target_dir, dry_run=False
-            )
+            with mock.patch.dict(release_local.PREBUILT_PLUGIN_PINS, {"pdfium.dll": hashlib.sha256(b"pdf").hexdigest()}):
+                copied = release_local.collect_local_plugin_dlls(
+                    out_dir, local_app_data=lad, target_dir=target_dir, dry_run=False
+                )
             self.assertEqual(
                 sorted(p.name for p in copied),
                 [
@@ -457,7 +452,7 @@ class TestReleaseLocal(unittest.TestCase):
                                 root,
                                 "0.28.7",
                                 out_dir,
-                                dry_run=False,
+                                dry_run=False, allow_no_installer=True,
                                 runner=fake_runner,
                                 which_fn=lambda _: None,
                             )
@@ -511,42 +506,10 @@ class TestReleaseLocal(unittest.TestCase):
 
     def test_publish_gitlab_retries_transient_error_and_resumes_idempotently(self) -> None:
         tag = "v0.30.0"
-        attached = ["a.zip"]
-        b_attempts = 0
         sleeps: list[float] = []
-        seen: list[list[str]] = []
-
-        def links_json() -> str:
-            return json.dumps(
-                {
-                    "assets": {
-                        "links": [
-                            {
-                                "name": name,
-                                "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/{name}",
-                            }
-                            for name in attached
-                        ]
-                    }
-                }
-            )
-
-        def fake_runner(cmd, **kwargs):
-            nonlocal b_attempts
-            seen.append(list(cmd))
-            if cmd[:3] == ["glab", "release", "view"]:
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="{}", stderr="")
-            if cmd[:2] == ["glab", "api"]:
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=links_json(), stderr="")
-            if cmd[:3] == ["glab", "release", "upload"]:
-                name = Path(cmd[4]).name
-                self.assertEqual(name, "b.sig", "already-attached a.zip must be skipped")
-                b_attempts += 1
-                if b_attempts == 1:
-                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="502 Bad Gateway")
-                attached.append(name)
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
-            raise AssertionError(f"unexpected cmd: {cmd}")
+        gitlab = FakeGitLab(tag)
+        gitlab.exists = True
+        gitlab.fail_once = {"b.sig"}
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -556,40 +519,24 @@ class TestReleaseLocal(unittest.TestCase):
             b = root / "b.sig"
             a.write_bytes(b"a")
             b.write_bytes(b"b")
+            release_local._publish_gitlab_release(root, tag, [a], notes, runner=gitlab, sleep_fn=sleeps.append)
             release_local._publish_gitlab_release(
-                root, tag, [a, b], notes, runner=fake_runner, sleep_fn=sleeps.append
+                root, tag, [a, b], notes, runner=gitlab, sleep_fn=sleeps.append
             )
 
-        self.assertFalse(any(c[:3] == ["glab", "release", "create"] for c in seen))
-        self.assertEqual(b_attempts, 2)
+        self.assertEqual(gitlab.uploads, ["a.zip", "b.sig"], "the attached a.zip is not uploaded again")
         self.assertEqual(sleeps, [2])
 
     def test_publish_gitlab_confirms_already_attached_after_upload_error(self) -> None:
         tag = "v0.30.0"
-        attached: list[str] = []
-        upload_calls = 0
         sleeps: list[float] = []
+        gitlab = FakeGitLab(tag)
 
         def fake_runner(cmd, **kwargs):
-            nonlocal upload_calls
-            if cmd[:3] == ["glab", "release", "view"]:
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="{}", stderr="")
-            if cmd[:2] == ["glab", "api"]:
-                links = [
-                    {
-                        "name": name,
-                        "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/{name}",
-                    }
-                    for name in attached
-                ]
-                return subprocess.CompletedProcess(
-                    args=cmd, returncode=0, stdout=json.dumps({"assets": {"links": links}}), stderr=""
-                )
-            if cmd[:3] == ["glab", "release", "upload"]:
-                upload_calls += 1
-                attached.append(Path(cmd[4]).name)
+            res = gitlab(cmd)
+            if "PUT" in cmd:  # the file arrived, the answer did not
                 return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="connection reset")
-            raise AssertionError(f"unexpected cmd: {cmd}")
+            return res
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -601,28 +548,18 @@ class TestReleaseLocal(unittest.TestCase):
                 root, tag, [a], notes, runner=fake_runner, sleep_fn=sleeps.append
             )
 
-        self.assertEqual(upload_calls, 1)
+        self.assertEqual(gitlab.uploads, ["a.zip"])
         self.assertEqual(sleeps, [])
 
     def test_publish_gitlab_rejects_bad_direct_asset_url(self) -> None:
         tag = "v0.30.0"
-
-        def fake_runner(cmd, **kwargs):
-            if cmd[:3] == ["glab", "release", "view"]:
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="{}", stderr="")
-            if cmd[:2] == ["glab", "api"]:
-                payload = {
-                    "assets": {
-                        "links": [
-                            {
-                                "name": "a.zip",
-                                "direct_asset_url": "https://gitlab.com/wrong/url/a.zip",
-                            }
-                        ]
-                    }
-                }
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps(payload), stderr="")
-            raise AssertionError(f"unexpected cmd: {cmd}")
+        gitlab = FakeGitLab(tag)
+        gitlab.exists = True
+        gitlab.links["a.zip"] = {
+            "name": "a.zip",
+            "url": f"{release_local.GENERIC_PACKAGE_URL}/0.30.0/a.zip",
+            "direct_asset_url": "https://gitlab.com/wrong/url/a.zip",
+        }
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -631,7 +568,7 @@ class TestReleaseLocal(unittest.TestCase):
             a = root / "a.zip"
             a.write_bytes(b"a")
             with self.assertRaises(release_local.ReleaseError) as ctx:
-                release_local._publish_gitlab_release(root, tag, [a], notes, runner=fake_runner, sleep_fn=lambda _: None)
+                release_local._publish_gitlab_release(root, tag, [a], notes, runner=gitlab, sleep_fn=lambda _: None)
             self.assertIn("direct_asset_url mismatch", str(ctx.exception))
 
     def test_publish_github_batches_uploads_and_retries(self) -> None:
@@ -766,7 +703,7 @@ class TestReleaseLocal(unittest.TestCase):
                     root,
                     "0.32.0",
                     out_dir,
-                    dry_run=False,
+                    dry_run=False, allow_no_installer=True,
                     runner=fake_runner,
                     which_fn=lambda name: r"C:\bin\ninja.exe" if name in ("ninja", "ninja.exe") else None,
                 )
@@ -797,10 +734,10 @@ class TestReleaseLocal(unittest.TestCase):
                  mock.patch.object(release_local, "find_inno_setup", return_value=None):
                 with self.assertRaises(release_local.ReleaseError):
                     release_local.build_artifacts(
-                        root, "0.32.0", out_dir, dry_run=False, allow_missing_plugins=False, runner=fake_runner, which_fn=lambda _: None
+                        root, "0.32.0", out_dir, dry_run=False, allow_no_installer=True, allow_missing_plugins=False, runner=fake_runner, which_fn=lambda _: None
                     )
                 built = release_local.build_artifacts(
-                    root, "0.32.0", out_dir, dry_run=False, allow_missing_plugins=True, runner=fake_runner, which_fn=lambda _: None
+                    root, "0.32.0", out_dir, dry_run=False, allow_no_installer=True, allow_missing_plugins=True, runner=fake_runner, which_fn=lambda _: None
                 )
             self.assertTrue(any(p.name.endswith(".zip") for p in built))
 
@@ -855,35 +792,10 @@ class TestReleaseLocal(unittest.TestCase):
             )
 
     def test_publish_gitlab_parallel_uploads_and_retries(self) -> None:
-        import threading
-
         tag = "v0.32.0"
-        lock = threading.Lock()
-        attached: set[str] = set()
-        retried: set[str] = set()
-
-        def fake_runner(cmd, **kwargs):
-            if cmd[:3] == ["glab", "release", "view"]:
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="{}", stderr="")
-            if cmd[:2] == ["glab", "api"]:
-                with lock:
-                    links = [
-                        {
-                            "name": name,
-                            "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/{name}",
-                        }
-                        for name in sorted(attached)
-                    ]
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps({"assets": {"links": links}}), stderr="")
-            if cmd[:3] == ["glab", "release", "upload"]:
-                name = Path(cmd[4]).name
-                with lock:
-                    if name == "a2.bin" and name not in retried:
-                        retried.add(name)
-                        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="503")
-                    attached.add(name)
-                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
-            raise AssertionError(f"unexpected cmd: {cmd}")
+        gitlab = FakeGitLab(tag)
+        gitlab.exists = True
+        gitlab.fail_once = {"a2.bin"}
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -895,10 +807,10 @@ class TestReleaseLocal(unittest.TestCase):
                 p.write_bytes(b"x")
                 assets.append(p)
             release_local._publish_gitlab_release(
-                root, tag, assets, notes, runner=fake_runner, sleep_fn=lambda _: None, max_workers=4
+                root, tag, assets, notes, runner=gitlab, sleep_fn=lambda _: None, max_workers=4
             )
-        self.assertEqual(len(attached), 6)
-        self.assertEqual(retried, {"a2.bin"})
+        self.assertEqual(len(gitlab.links), 6)
+        self.assertEqual(gitlab.fail_once, set())
 
     def test_install_built_locally_reuses_install_local(self) -> None:
         import install_local
@@ -1154,7 +1066,7 @@ class TestReleaseLocal(unittest.TestCase):
                     root,
                     "0.35.0",
                     out_dir,
-                    dry_run=False,
+                    dry_run=False, allow_no_installer=True,
                     runner=fake_runner,
                     which_fn=lambda _: None,
                 )
@@ -1212,7 +1124,7 @@ class TestReleaseLocal(unittest.TestCase):
                     root,
                     "0.35.0",
                     out_dir,
-                    dry_run=False,
+                    dry_run=False, allow_no_installer=True,
                     allow_missing_plugins=True,
                     runner=fake_runner,
                     which_fn=lambda _: None,
@@ -1286,7 +1198,7 @@ class TestReleaseLocal(unittest.TestCase):
                     root,
                     "0.35.0",
                     out_dir,
-                    dry_run=False,
+                    dry_run=False, allow_no_installer=True,
                     runner=fake_runner,
                     which_fn=lambda _: None,
                 )
@@ -1326,6 +1238,7 @@ class TestReleaseLocal(unittest.TestCase):
                  mock.patch.object(release_local, "validate_preconditions"), \
                  mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
                  mock.patch.object(release_local, "build_artifacts", return_value=[]) as m_build, \
+                 mock.patch.object(release_local, "require_prebuilt_plugins"), \
                  mock.patch.object(release_local, "package_and_sign", return_value=[]):
                 rc_fresh = release_local.main(base_args)
                 self.assertEqual(rc_fresh, 0)
@@ -1334,10 +1247,10 @@ class TestReleaseLocal(unittest.TestCase):
                 self.assertFalse((out_dir / "ggml-cpu-stale.dll").exists())
 
                 rc_skip = release_local.main([*base_args, "--skip-build"])
-                self.assertEqual(rc_skip, 0)
+                self.assertEqual(rc_skip, 1, "the empty build recorded nothing to reuse")
                 m_build.assert_called_once()
-                self.assertTrue((out_dir / "ggml-vulkan.dll").is_file())
-                self.assertTrue((out_dir / "ggml-cpu-stale.dll").is_file())
+                self.assertFalse((out_dir / "ggml-vulkan.dll").exists())
+                self.assertFalse((out_dir / "ggml-cpu-stale.dll").exists())
 
             out_dir_no_plugins = Path(tmp) / "out-no-plugins"
             with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
@@ -1353,7 +1266,7 @@ class TestReleaseLocal(unittest.TestCase):
                     "--skip-build",
                     "--no-plugins",
                 ])
-                self.assertEqual(rc_no_plugins, 0)
+                self.assertEqual(rc_no_plugins, 1)
                 m_build2.assert_not_called()
                 self.assertFalse((out_dir_no_plugins / "ggml-vulkan.dll").exists())
 
@@ -1415,10 +1328,16 @@ class TestReleaseLocal(unittest.TestCase):
                 "--out-dir", str(out_dir),
                 "--skip-publish",
             ]
+            pins = {
+                "pdfium.dll": hashlib.sha256(b"pdf-prebuilt").hexdigest(),
+                "onnxruntime.dll": hashlib.sha256(b"ort-prebuilt").hexdigest(),
+            }
             with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
+                 mock.patch.dict(release_local.PREBUILT_PLUGIN_PINS, pins), \
                  mock.patch.object(release_local, "validate_preconditions"), \
                  mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
                  mock.patch.object(release_local, "build_artifacts", side_effect=fake_build), \
+                 mock.patch.object(release_local, "require_prebuilt_plugins"), \
                  mock.patch.object(release_local, "collect_local_plugin_dlls", side_effect=spy_collect), \
                  mock.patch.object(release_local, "package_and_sign", side_effect=fake_package):
                 rc = release_local.main(base_args)
@@ -1431,6 +1350,7 @@ class TestReleaseLocal(unittest.TestCase):
                  mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
                  mock.patch.object(release_local, "build_artifacts", return_value=[]), \
                  mock.patch.object(release_local, "collect_local_plugin_dlls") as m_collect, \
+                 mock.patch.object(release_local, "require_prebuilt_plugins"), \
                  mock.patch.object(release_local, "package_and_sign", return_value=[]):
                 rc_no = release_local.main([
                     "--version", "0.35.0",
@@ -1510,5 +1430,325 @@ class TestReleaseLocal(unittest.TestCase):
                 release_local.build_linux_plugins(root, out, which_fn=lambda _: None, runner=fake_runner)
 
 
+def _ok(cmd, stdout="", code=0, stderr=""):
+    return subprocess.CompletedProcess(cmd, code, stdout, stderr)
+
+
+class FakeGitLab:
+    """A stateful stand-in for `glab`: release, links, generic package files, pipelines."""
+
+    def __init__(self, tag: str) -> None:
+        self.tag = tag
+        self.files: dict[str, bytes] = {}
+        self.links: dict[str, dict] = {}
+        self.pipelines: list[dict] = []
+        self.uploads: list[str] = []
+        self.fail_once: set[str] = set()
+        self.exists = False
+        self.lock = threading.Lock()
+
+    def __call__(self, cmd, **kwargs):
+        with self.lock:
+            return self._call(list(cmd))
+
+    def _call(self, cmd):
+        if cmd[:3] == ["glab", "release", "view"]:
+            return _ok(cmd, code=0 if self.exists else 1)
+        if cmd[:3] == ["glab", "release", "create"]:
+            self.exists = True
+            return _ok(cmd)
+        assert cmd[:2] == ["glab", "api"], cmd
+        endpoint = next(a for a in cmd[2:] if a.startswith("projects/"))
+        method = cmd[cmd.index("--method") + 1] if "--method" in cmd else "GET"
+        if "/pipelines" in endpoint:
+            return _ok(cmd, json.dumps(self.pipelines))
+        if "/packages/generic/footnote/" in endpoint:
+            name = endpoint.rsplit("/", 1)[1]
+            if method == "PUT":
+                if name in self.fail_once:
+                    self.fail_once.discard(name)
+                    return _ok(cmd, code=1, stderr="502 Bad Gateway")
+                self.files[name] = Path(cmd[cmd.index("--input") + 1]).read_bytes()
+                self.uploads.append(name)
+                return _ok(cmd, "{}")
+            if name not in self.files:
+                return _ok(cmd, code=1, stderr="404 Not Found")
+            return _ok(cmd, self.files[name].decode())
+        if "/package_files" in endpoint:
+            rows = [
+                {"id": i, "file_name": n, "file_sha256": hashlib.sha256(b).hexdigest()}
+                for i, (n, b) in enumerate(self.files.items())
+            ]
+            return _ok(cmd, json.dumps(rows if endpoint.endswith("&page=1") else []))
+        if "/packages?" in endpoint:
+            found = [{"id": 7, "name": "footnote", "version": self.tag[1:]}] if self.files else []
+            return _ok(cmd, json.dumps(found))
+        if endpoint.endswith("/assets/links"):
+            fields = dict(cmd[i + 1].split("=", 1) for i, a in enumerate(cmd) if a == "-f")
+            self.links[fields["name"]] = {
+                "name": fields["name"],
+                "url": fields["url"],
+                "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{self.tag}/downloads"
+                + fields["direct_asset_path"],
+            }
+            return _ok(cmd, "{}")
+        if endpoint.endswith(f"/releases/{self.tag}"):
+            return _ok(cmd, json.dumps({"assets": {"links": list(self.links.values())}}))
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+
+class TestReleaseProvenance(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def put(self, rel: str, data: bytes = b"x") -> Path:
+        path = self.tmp / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_prebuilt_dlls_need_their_pinned_sha256(self) -> None:
+        lad = self.tmp / "lad"
+        self.put("lad/footnote/plugins/pdfium/pdfium.dll", b"pdf")
+        self.put("lad/footnote/plugins/onnxruntime/onnxruntime.dll", b"tampered")
+        pins = {"pdfium.dll": hashlib.sha256(b"pdf").hexdigest(), "onnxruntime.dll": hashlib.sha256(b"ort").hexdigest()}
+        out = self.tmp / "out"
+        with mock.patch.object(release_local, "PREBUILT_PLUGIN_PINS", pins):
+            with self.assertRaisesRegex(release_local.ReleaseError, "onnxruntime.dll"):
+                release_local.collect_local_plugin_dlls(out, local_app_data=lad, prebuilt_only=True)
+            self.assertFalse((out / "onnxruntime.dll").exists())
+            with self.assertRaisesRegex(release_local.ReleaseError, "missing"):
+                release_local.require_prebuilt_plugins(out, allow_missing=False)
+            release_local.require_prebuilt_plugins(out, allow_missing=True)
+            (out / "pdfium.dll").write_bytes(b"swapped")
+            with self.assertRaisesRegex(release_local.ReleaseError, "pdfium.dll"):
+                release_local.require_prebuilt_plugins(out, allow_missing=True)
+
+    def _build(self, **kwargs):
+        def fake_runner(cmd, **kw):
+            if "lang-cpp" in " ".join(cmd):
+                self.put("shared/release/footnote_lang_cpp.dll", b"fresh")
+            elif cmd[:3] == ["cargo", "build", "--locked"]:
+                self.put("shared/release/footnote.exe")
+            return _ok(cmd)
+
+        root = self.tmp / "repo"
+        self.put("repo/crates/lang-cpp/Cargo.toml")
+        self.put("repo/crates/lang-cpp/target/release/footnote_lang_cpp.dll", b"stale")
+        with mock.patch.dict("os.environ", {"CARGO_TARGET_DIR": str(self.tmp / "shared")}), \
+             mock.patch.object(release_local, "find_inno_setup", return_value=None):
+            return release_local.build_artifacts(
+                root, "0.43.0", self.tmp / "out", dry_run=False, runner=fake_runner, which_fn=lambda _: None, **kwargs
+            )
+
+    def test_lang_cpp_comes_from_the_effective_cargo_target_dir(self) -> None:
+        self._build(allow_no_installer=True)
+        self.assertEqual((self.tmp / "out" / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll").read_bytes(), b"fresh")
+
+    def test_missing_iscc_fails_closed_without_the_opt_out(self) -> None:
+        with self.assertRaisesRegex(release_local.ReleaseError, "--no-installer"):
+            self._build()
+
+    def test_cargo_builds_retry_once_without_sccache(self) -> None:
+        wrappers: list[str | None] = []
+
+        def fake_runner(cmd, **kwargs):
+            wrappers.append(kwargs["env"].get("RUSTC_WRAPPER"))
+            if len(wrappers) == 1:
+                return _ok(cmd, code=1, stderr="sccache: error: failed to execute compile")
+            return _ok(cmd)
+
+        release_local._cargo(["cargo", "build"], root=self.tmp, env={"RUSTC_WRAPPER": "sccache"}, runner=fake_runner)
+        self.assertEqual(wrappers, ["sccache", ""])
+
+    def test_build_manifest_binds_version_commit_and_hashes(self) -> None:
+        out = self.tmp / "out"
+        self.put("out/a.zip", b"a")
+        release_local.write_build_manifest(out, "0.43.0", "abc")
+        release_local.verify_build_manifest(out, "0.43.0", "abc")
+        for version, commit, needle in (("0.44.0", "abc", "version"), ("0.43.0", "def", "commit")):
+            with self.assertRaisesRegex(release_local.ReleaseError, needle):
+                release_local.verify_build_manifest(out, version, commit)
+        extra = self.put("out/unlisted.dll")
+        with self.assertRaisesRegex(release_local.ReleaseError, "unlisted.dll"):
+            release_local.verify_build_manifest(out, "0.43.0", "abc")
+        extra.unlink()
+        (out / "a.zip").write_bytes(b"tampered")
+        with self.assertRaisesRegex(release_local.ReleaseError, "a.zip"):
+            release_local.verify_build_manifest(out, "0.43.0", "abc")
+
+    def _main(self, *extra: str, build=None):
+        key = self.put("key.hex")
+        with mock.patch.object(release_local, "validate_preconditions"), \
+             mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
+             mock.patch.object(release_local, "head_commit", return_value="abc"), \
+             mock.patch.object(release_local, "require_prebuilt_plugins"), \
+             mock.patch.object(release_local, "collect_local_plugin_dlls"), \
+             mock.patch.object(release_local, "build_artifacts", side_effect=build) as built, \
+             mock.patch.object(release_local, "package_and_sign", return_value=[]):
+            rc = release_local.main([
+                "--version", "0.43.0", "--key-file", str(key), "--out-dir", str(self.tmp / "out"),
+                "--skip-publish", *extra,
+            ])
+        return rc, built.call_count
+
+    def test_skip_build_needs_a_manifest_and_resume_reuses_it(self) -> None:
+        def build(root, version, out, **kwargs):
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "a.zip").write_bytes(b"a")
+
+        self.put("out/a.zip", b"a")
+        self.assertEqual(self._main("--skip-build", build=build), (1, 0))
+        self.assertEqual(self._main("--resume", build=build), (0, 1))
+        self.assertEqual(self._main("--resume", build=build), (0, 0))
+        self.assertEqual(self._main("--skip-build", build=build), (0, 0))
+        (self.tmp / "out" / "a.zip").write_bytes(b"changed")
+        self.assertEqual(self._main("--resume", build=build), (0, 1))
+
+    def test_flow_resume_passes_resume_to_the_build(self) -> None:
+        common = self.tmp / ".git"
+        cp = flow.checkpoint_path("release-0.43.0", common_dir=common)
+        flow.save_checkpoint(cp, {"completed": ["preflight", "bump_and_changelog", "release_mr", "tag"]})
+        calls: list[list[str]] = []
+
+        def runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            out = "main" if cmd[:3] == ["git", "branch", "--show-current"] else ""
+            if cmd[:2] == ["git", "rev-parse"]:
+                out = "abc"
+            return _ok(cmd, out)
+
+        args = flow.build_parser().parse_args(["release", "0.43.0", "--resume", "--no-linux"])
+        with mock.patch.object(flow, "git_common_dir", return_value=common):
+            self.assertEqual(flow.cmd_release(args, root=self.tmp, runner=runner, head_fn=lambda _: True), 0)
+        build = next(c for c in calls if len(c) > 1 and c[1].endswith("release_local.py"))
+        self.assertIn("--resume", build)
+        self.assertIn("--no-linux", build)
+
+    def test_gitlab_publish_uploads_to_the_generic_package_and_compares_digests(self) -> None:
+        tag = "v0.43.0"
+        gl = FakeGitLab(tag)
+        gl.files = {"same.zip": b"same", "stale.zip": b"old"}
+        gl.fail_once = {"new.zip"}
+        assets = [self.put("same.zip", b"same"), self.put("stale.zip", b"fresh"), self.put("new.zip", b"new")]
+        notes = self.put("notes.md")
+        release_local._publish_gitlab_release(self.tmp, tag, assets, notes, runner=gl, sleep_fn=lambda _: None)
+        self.assertEqual(sorted(gl.uploads), ["new.zip", "stale.zip"])
+        base = "https://gitlab.com/api/v4/projects/89605021/packages/generic/footnote/0.43.0"
+        self.assertEqual({n: l["url"] for n, l in gl.links.items()}, {a.name: f"{base}/{a.name}" for a in assets})
+        # The bridge accepts exactly these links.
+        published = {n: hashlib.sha256(b).hexdigest() for n, b in gl.files.items()}
+        with mock.patch.object(bridge, "download") as download:
+            bridge.fetch_gitlab_files({"assets": {"links": list(gl.links.values())}}, self.tmp / "dl", base, published)
+        self.assertEqual(download.call_count, 3)
+
+    def test_only_one_publisher_may_claim_a_tag(self) -> None:
+        tag = "v0.43.0"
+        gl = FakeGitLab(tag)
+        gl.pipelines = [{"id": 5, "status": "running"}]
+        with self.assertRaisesRegex(release_local.ReleaseError, "pipeline"):
+            release_local.claim_publisher(self.tmp, tag, runner=gl)
+        gl.pipelines = [{"id": 5, "status": "failed"}]
+        release_local.claim_publisher(self.tmp, tag, runner=gl)
+        release_local.claim_publisher(self.tmp, tag, runner=gl)
+        self.assertEqual(gl.uploads, ["publisher.txt"])
+        self.assertEqual(gl.files["publisher.txt"].strip(), b"local")
+        gl.files["publisher.txt"] = b"ci\n"
+        with self.assertRaisesRegex(release_local.ReleaseError, "publisher"):
+            release_local.claim_publisher(self.tmp, tag, runner=gl)
+
+    def test_ci_publish_claims_the_same_marker(self) -> None:
+        ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        self.assertIn('"${PKG}/publisher.txt"', ci)
+        self.assertLess(ci.index('"${PKG}/publisher.txt"'), ci.index('--upload-file "$f" "${PKG}/${name}"'))
+
+    def test_github_publish_refuses_a_digest_mismatch_after_upload(self) -> None:
+        asset = self.put("a.bin", b"content")
+
+        def runner(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                payload = {"assets": [{"name": "a.bin", "state": "uploaded", "size": 7, "digest": "sha256:bad"}]}
+                return _ok(cmd, json.dumps(payload))
+            return _ok(cmd)
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "digest"):
+            release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=runner)
+
+    def _dist_runner(self, installer_url: str):
+        dist_dir = self.tmp / "target" / "distrib"
+        linux_dir = self.tmp / "target" / "distrib-linux"
+        calls: list[list[str]] = []
+
+        def runner(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[0] == "wsl":
+                (linux_dir / "footnote-x86_64-unknown-linux-gnu.tar.xz").write_bytes(b"linux")
+            elif "--artifacts=local" in cmd:
+                for stale in dist_dir.glob("*.tar.xz"):  # a build may clear the folder it writes to
+                    stale.unlink()
+                (dist_dir / "footnote-x86_64-pc-windows-msvc.zip").write_bytes(b"dist-zip")
+            elif "--artifacts=global" in cmd:
+                for name in ("footnote-installer.sh", "footnote-installer.ps1"):
+                    (dist_dir / name).write_text(f'url="{installer_url}"', encoding="utf-8")
+                (dist_dir / "sha256.sum").write_bytes(b"dist sums")
+            return _ok(cmd, "{}")
+
+        return runner, calls
+
+    def test_dist_builds_linux_archive_and_installers(self) -> None:
+        good = "https://gitlab.com/api/v4/projects/89605021/packages/generic/footnote/0.43.0"
+        runner, calls = self._dist_runner(good)
+        out = self.tmp / "out"
+        out.mkdir()
+        (out / "footnote-x86_64-pc-windows-msvc.zip").write_bytes(b"hand made")
+        built = release_local.build_dist_artifacts(
+            self.tmp, "0.43.0", out, target_dir=self.tmp / "target", runner=runner
+        )
+        self.assertEqual(
+            sorted(p.name for p in built),
+            [
+                "dist-manifest.json",
+                "footnote-installer.ps1",
+                "footnote-installer.sh",
+                "footnote-x86_64-pc-windows-msvc.zip",
+                "footnote-x86_64-unknown-linux-gnu.tar.xz",
+            ],
+        )
+        self.assertEqual((out / "footnote-x86_64-pc-windows-msvc.zip").read_bytes(), b"dist-zip")
+        self.assertTrue(any("dist_gitlab_hosting.py" in str(c) for c in calls))
+        self.assertIn("2.39", next(c for c in calls if c[0] == "wsl")[-1])
+        runner, _ = self._dist_runner("https://github.com/elsewhere")
+        with self.assertRaisesRegex(release_local.ReleaseError, "generic package"):
+            release_local.build_dist_artifacts(
+                self.tmp, "0.43.0", out, target_dir=self.tmp / "target", runner=runner
+            )
+
+    def test_release_tools_fail_closed_unless_opted_out(self) -> None:
+        with mock.patch.object(release_local, "find_inno_setup", return_value=None):
+            with self.assertRaisesRegex(release_local.ReleaseError, "--no-installer"):
+                release_local.check_release_tools(no_installer=False, no_linux=True, no_plugins=True)
+            with self.assertRaisesRegex(release_local.ReleaseError, "--no-linux"):
+                release_local.check_release_tools(
+                    no_installer=True, no_linux=False, no_plugins=True, which_fn=lambda _: None
+                )
+            release_local.check_release_tools(no_installer=True, no_linux=True, no_plugins=True)
+
+    def test_linux_release_is_the_default(self) -> None:
+        self.assertFalse(release_local.parse_args([]).no_linux)
+
+
+@unittest.skipUnless(ghjob.tools_available(), "needs sh and jq")
+class TestGithubRetryDigest(unittest.TestCase):
+    def test_a_retried_job_replaces_an_asset_whose_digest_differs(self) -> None:
+        stale = {**ghjob.asset(70, ghjob.SETUP), "digest": "sha256:" + "0" * 64}
+        proc, final = ghjob.GithubReleaseJob.run_job(self, [ghjob.draft(7, [stale]), ghjob.old_release()])
+        steps = ghjob.GithubReleaseJob.steps(final)
+        self.assertIn("DELETE /releases/assets/70", steps, proc.stdout + proc.stderr)
+        self.assertIn("POST /releases/7/assets?name=" + ghjob.SETUP, steps)
+
+
 if __name__ == "__main__":
+
     unittest.main()

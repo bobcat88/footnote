@@ -19,7 +19,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import zipfile
 from pathlib import Path
@@ -27,6 +26,7 @@ from typing import Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common  # noqa: E402
+import install_local  # noqa: E402
 from _common import file_sha256  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +38,29 @@ INNO_SHA256 = "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732"
 WIKI_REMOTE = "https://gitlab.com/johanproust/footnote.wiki.git"
 GITLAB_PROJECT_URL = "https://gitlab.com/johanproust/footnote"
 GITLAB_PROJECT_PATH = "johanproust%2Ffootnote"
+GITLAB_PROJECT_ID = "89605021"
+GENERIC_PACKAGE_URL = f"https://gitlab.com/api/v4/projects/{GITLAB_PROJECT_ID}/packages/generic/footnote"
+BUILD_MANIFEST = "build-manifest.json"
+# Who publishes a tag: this script writes "local", the `publish` job of .gitlab-ci.yml writes "ci"; each refuses the other.
+PUBLISHER_FILE = "publisher.txt"
+# The third-party DLLs this release ships without building them: copied from the local plugin folders only when they are
+# byte for byte the ones of the signed v0.42.1 release. Update a pin in a reviewed change when the dependency moves.
+PREBUILT_PLUGIN_PINS = {
+    "pdfium.dll": "42d87f68957d745ce9377dfb1d8d63691e19082a7ec29ff421d22779d3142b29",
+    "onnxruntime.dll": "aa7737cc5c987286f09f6f12304fa786ea697b11b4ca7ab59a027ff4ce343a9c",
+}
+LINUX_TARGET = "x86_64-unknown-linux-gnu"
+WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+# dist-workspace.toml: the Linux builds run on ubuntu:24.04, so a newer WSL distro would raise the floor users need.
+LINUX_GLIBC_FLOOR = "2.39"
+_WSL_PREAMBLE = (
+    "set -euo pipefail; "
+    'export PATH="$HOME/.cargo/bin:$PATH"; '
+    'glibc="$(getconf GNU_LIBC_VERSION | cut -d" " -f2)"; '
+    f'if [ "$(printf "%s\\n" "$glibc" {LINUX_GLIBC_FLOOR} | sort -V | tail -n1)" != {LINUX_GLIBC_FLOOR} ]; then '
+    f'echo "WSL glibc $glibc is newer than {LINUX_GLIBC_FLOOR}; set FOOTNOTE_WSL_DISTRO to an ubuntu-24.04 distro" >&2; '
+    "exit 1; fi; "
+)
 GITHUB_REPO = "bobcat88/footnote"
 GITLAB_UPLOAD_ATTEMPTS = 4
 GITLAB_UPLOAD_WORKERS = 4
@@ -153,7 +176,10 @@ def clean_stale_artifacts(out_dir: Path) -> list[Path]:
         return []
     removed: list[Path] = []
     seen: set[Path] = set()
-    for pattern in ("Footnote-Setup-*.exe*", "footnote-x86_64-*.zip*", "*.dll*", "*.so*", "sha256.sum", "plugins-manifest.json*"):
+    for pattern in (
+        "Footnote-Setup-*.exe*", "footnote-x86_64-*.zip*", "*.dll*", "*.so*", "sha256.sum", "plugins-manifest.json*",
+        "*.tar.xz*", "*.tar.gz*", "footnote-installer.*", "dist-manifest.json*", BUILD_MANIFEST,
+    ):
         for path in sorted(out_dir.glob(pattern)):
             if path not in seen and path.is_file():
                 seen.add(path)
@@ -175,6 +201,22 @@ def _gguf_target_dir(root: Path, env: Mapping[str, str] | None = None) -> Path:
     return default_target
 
 
+def _check_pin(path: Path, name: str) -> None:
+    actual = file_sha256(path)
+    if actual != PREBUILT_PLUGIN_PINS.get(name):
+        raise ReleaseError(f"{name} at {path} does not match its pinned SHA-256 (got {actual})")
+
+
+def require_prebuilt_plugins(out_dir: Path, *, allow_missing: bool) -> None:
+    """Every prebuilt DLL in `out_dir` must match its pin; all must be there unless `allow_missing`."""
+    for name in PREBUILT_PLUGIN_PINS:
+        path = out_dir / name
+        if path.is_file():
+            _check_pin(path, name)
+        elif not allow_missing:
+            raise ReleaseError(f"{name} is missing (pass --allow-missing-plugins to release without it)")
+
+
 def collect_local_plugin_dlls(
     out_dir: Path,
     *,
@@ -185,8 +227,9 @@ def collect_local_plugin_dlls(
 ) -> list[Path]:
     """Copy available local Windows plugin DLLs into `out_dir` for signing and upload.
 
-    When `prebuilt_only=True`, only externally-supplied prebuilt DLLs
-    (`pdfium.dll`, `onnxruntime.dll`) are copied so a fresh `build_artifacts()`
+    `pdfium.dll` and `onnxruntime.dll` are copied only when they match `PREBUILT_PLUGIN_PINS`.
+
+    When `prebuilt_only=True`, only those externally-supplied prebuilt DLLs are copied so a fresh `build_artifacts()`
     run is never contaminated with stale locally installed Vulkan or GGUF DLLs.
     """
     if dry_run:
@@ -205,6 +248,7 @@ def collect_local_plugin_dlls(
 
     if not prebuilt_only:
         default_target = target_dir is None
+        explicit_target = bool(os.environ.get("CARGO_TARGET_DIR"))
         if target_dir is None:
             raw_target = os.environ.get("CARGO_TARGET_DIR")
             if raw_target:
@@ -232,7 +276,8 @@ def collect_local_plugin_dlls(
         )
 
         lang_cpp_candidates: list[Path] = []
-        if default_target:
+        # With CARGO_TARGET_DIR set, the crate-local target/ can only hold a stale build.
+        if default_target and not explicit_target:
             lang_cpp_candidates.append(ROOT / "crates" / "lang-cpp" / "target" / "release" / "footnote_lang_cpp.dll")
         lang_cpp_candidates.extend(
             [
@@ -257,6 +302,8 @@ def collect_local_plugin_dlls(
             continue
         for src in candidates:
             if src.is_file():
+                if dst_name in PREBUILT_PLUGIN_PINS:
+                    _check_pin(src, dst_name)
                 shutil.copy2(src, dst)
                 copied.append(dst)
                 break
@@ -316,6 +363,28 @@ def _run(
     return _common.run_cmd(
         cmd, error_cls=ReleaseError, cwd=cwd, env=env, capture=capture, check=check, runner=runner,
     )
+
+
+def _cargo(
+    cmd: Sequence[str],
+    *,
+    root: Path,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """A cargo build with install_local's sccache retry; `env` is added to the environment."""
+
+    def run(command, env, cwd, check):
+        if runner is subprocess.run:
+            return install_local.run_teed(command, {**os.environ, **env}, cwd=cwd)
+        return runner(command, env=env, cwd=cwd, check=check)
+
+    try:
+        code = install_local.cargo_retry(cmd, env or {}, cwd=root, runner=run)
+    except OSError as err:
+        raise ReleaseError(f"failed to run {cmd[0]}: {err}") from err
+    if code != 0:
+        raise ReleaseError(f"command failed with exit code {code}: {' '.join(cmd)}")
 
 
 def validate_preconditions(
@@ -404,18 +473,13 @@ def install_built_locally(
     install_dir: Path | None = None,
 ) -> list[Path]:
     """Rotate and install already-built release binaries without recompiling."""
-    scripts_dir = str(root / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import install_local  # noqa: E402
-
     dest_dir = install_dir if install_dir is not None else install_local.default_install_dir()
     installed: list[Path] = []
     installed_engine = install_local.install_binary(engine_exe, dest_dir)
     install_local.verify_installed(installed_engine, expect_gpu_module=expect_gpu_module)
     installed.append(installed_engine)
     if launcher_exe is not None and launcher_exe.is_file():
-        installed.append(install_local.install_binary(launcher_exe, dest_dir))
+        installed.append(install_local.install_launcher(launcher_exe, dest_dir))
     return installed
 
 
@@ -563,6 +627,111 @@ def _win_to_wsl_path(path: Path) -> str:
     return raw.replace("\\", "/")
 
 
+def _wsl_cmd(script: str) -> list[str]:
+    distro = os.environ.get("FOOTNOTE_WSL_DISTRO")
+    return ["wsl", *(["-d", distro] if distro else []), "-e", "bash", "-lc", script]
+
+
+def build_dist_artifacts(
+    root: Path,
+    version: str,
+    out_dir: Path,
+    *,
+    target_dir: Path,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[Path]:
+    """dist's archives and shell/PowerShell installers, as the CI release builds them: Linux in WSL, Windows here, then
+    the global files. The installers carry each archive's checksum, so dist's Windows zip replaces the hand-made one."""
+    tag = f"v{version}"
+    dist_dir = target_dir / "distrib"
+    # Linux output is staged apart and merged before the global step, so the Windows build cannot clear it.
+    linux_dir = target_dir / "distrib-linux"
+    for folder in (dist_dir, linux_dir):
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True, exist_ok=True)
+    dist_env = {"CARGO_TARGET_DIR": str(target_dir)}
+    _run(
+        [sys.executable, str(root / "scripts" / "dist_gitlab_hosting.py"), tag, "--dist-dir", str(dist_dir)],
+        cwd=root,
+        runner=runner,
+    )
+    linux_script = (
+        _WSL_PREAMBLE
+        + "tmp=/tmp/footnote-dist-linux; "
+        + 'trap "rm -rf $tmp" EXIT; '
+        + 'rm -rf "$tmp" && mkdir -p "$tmp/distrib"; '
+        + f"out={shlex.quote(_win_to_wsl_path(linux_dir))}; "
+        + f'cp {shlex.quote(_win_to_wsl_path(dist_dir))}/gitlab-hosting-dist-manifest.json "$tmp/distrib/"; '
+        + f"cd {shlex.quote(_win_to_wsl_path(root))}; "
+        + f'CARGO_TARGET_DIR="$tmp" dist build --tag={tag} --print=linkage --output-format=json --artifacts=local '
+        + f'--target={LINUX_TARGET} > "$tmp/manifest.json"; '
+        + 'rm -f "$tmp/distrib/gitlab-hosting-dist-manifest.json"; '
+        + 'find "$tmp/distrib" -maxdepth 1 -type f -exec cp {} "$out/" \\; ; '
+        + f'cp "$tmp/manifest.json" "$out/{LINUX_TARGET}-dist-manifest.json"'
+    )
+    _run(_wsl_cmd(linux_script), cwd=root, runner=runner)
+    for args, manifest in (
+        (["--print=linkage", "--artifacts=local", f"--target={WINDOWS_TARGET}"], f"{WINDOWS_TARGET}-dist-manifest.json"),
+        (["--artifacts=global"], "dist-manifest.json"),
+    ):
+        if manifest == "dist-manifest.json":
+            shutil.copytree(linux_dir, dist_dir, dirs_exist_ok=True)
+        proc = _run(
+            ["dist", "build", f"--tag={tag}", "--output-format=json", *args],
+            cwd=root, env=dist_env, capture=True, runner=runner,
+        )
+        (dist_dir / manifest).write_text(proc.stdout, encoding="utf-8", newline="\n")
+
+    package_url = f'{GENERIC_PACKAGE_URL}/{version}"'
+    for name in ("footnote-installer.sh", "footnote-installer.ps1"):
+        installer = dist_dir / name
+        if not installer.is_file() or package_url not in installer.read_text(encoding="utf-8"):
+            raise ReleaseError(f"dist's {name} is missing or does not download from the generic package {version}")
+    for name in (f"footnote-{LINUX_TARGET}.tar.xz", f"footnote-{WINDOWS_TARGET}.zip"):
+        if not (dist_dir / name).is_file():
+            raise ReleaseError(f"dist did not produce {name}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for src in sorted(dist_dir.iterdir()):
+        # package_and_sign writes every checksum and sha256.sum itself, over the whole release.
+        # The merged dist-manifest.json is part of the release, as in CI; the per-platform ones are not.
+        if not src.is_file() or src.name.endswith(("-dist-manifest.json", ".sha256")) or src.name == "sha256.sum":
+            continue
+        shutil.copy2(src, out_dir / src.name)
+        copied.append(out_dir / src.name)
+    return copied
+
+
+def check_release_tools(
+    *,
+    no_installer: bool,
+    no_linux: bool,
+    no_plugins: bool,
+    allow_missing_plugins: bool = False,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Fail before the release is tagged or built when a tool or pinned DLL it needs is missing."""
+    if not no_installer and find_inno_setup(which_fn=which_fn) is None:
+        raise ReleaseError(
+            f"Inno Setup (ISCC.exe) not found; install {INNO_URL} (SHA-256 {INNO_SHA256}) or pass --no-installer"
+        )
+    if not no_linux:
+        for tool in ("dist", "wsl"):
+            if which_fn(tool) is None:
+                raise ReleaseError(f"{tool} not found on PATH; install it or pass --no-linux")
+        _run(_wsl_cmd(_WSL_PREAMBLE + "command -v dist cargo >/dev/null"), runner=runner)
+    if not no_plugins:
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        for name in PREBUILT_PLUGIN_PINS:
+            source = local_app_data / "footnote" / "plugins" / Path(name).stem / name
+            if source.is_file():
+                _check_pin(source, name)
+            elif not allow_missing_plugins:
+                raise ReleaseError(f"{source} is missing (pass --allow-missing-plugins to release without it)")
+
+
 def build_linux_plugins(
     root: Path,
     out_dir: Path,
@@ -588,8 +757,7 @@ def build_linux_plugins(
     out_dir.mkdir(parents=True, exist_ok=True)
     # Use a fixed /tmp target dir cleaned via trap so Windows MAX_PATH and NTFS overhead stay out of the CMake build.
     script = (
-        "set -euo pipefail; "
-        'export PATH="$HOME/.cargo/bin:$PATH"; '
+        _WSL_PREAMBLE +
         "tmp=/tmp/footnote-release-linux; "
         'trap "rm -rf $tmp" EXIT; '
         'rm -rf "$tmp" && mkdir -p "$tmp/release/build/deps"; '
@@ -608,7 +776,7 @@ def build_linux_plugins(
         'strip --strip-unneeded "$out_dir/footnote-lang-cpp-x86_64-unknown-linux-gnu.so"'
     )
     try:
-        _run(["wsl", "-e", "bash", "-lc", script], cwd=root, runner=runner)
+        _run(_wsl_cmd(script), cwd=root, runner=runner)
     except ReleaseError as err:
         if not allow_missing_plugins:
             raise ReleaseError(
@@ -635,11 +803,13 @@ def build_artifacts(
     allow_missing_plugins: bool = False,
     smoke_test: bool = False,
     install_local_after: bool = False,
-    build_linux_plugins_after: bool = False,
+    linux_release: bool = False,
+    allow_no_installer: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> list[Path]:
-    """Build Windows release engine, optional gguf-runtime, and launcher/installer."""
+    """Build Windows release engine, optional gguf-runtime, launcher/installer and, with `linux_release`, the Linux
+    plugins, dist's archives and its installers."""
     iscc = find_inno_setup(which_fn=which_fn)
     if iscc is None:
         print(
@@ -648,6 +818,8 @@ def build_artifacts(
         )
         print(f"Pinned download URL: {INNO_URL}")
         print(f"Pinned SHA-256:      {INNO_SHA256}")
+        if not allow_no_installer and not dry_run:
+            raise ReleaseError("Inno Setup (ISCC.exe) is required; pass --no-installer to release without the installer")
 
     setup_name = f"Footnote-Setup-{version}-x64.exe"
     zip_name = "footnote-x86_64-pc-windows-msvc.zip"
@@ -663,15 +835,19 @@ def build_artifacts(
         else:
             print("[dry-run] skip launcher/installer build (ISCC.exe missing)")
         print("[dry-run] verify built engine (llvm-objdump + pinned Vulkan SHA-256 when enabled)")
-        if build_linux_plugins_after:
+        if linux_release:
             print(f"[dry-run] build Linux plugins (gguf-runtime, lang-cpp) via WSL into {out_dir}")
+            print(f"[dry-run] dist build Linux (WSL) + Windows archives, footnote-installer.sh/.ps1 into {out_dir}")
         if install_local_after:
             print("[dry-run] install built binaries locally without rebuilding")
         return [out_dir / zip_name] + ([out_dir / setup_name] if iscc is not None else [])
 
     clean_stale_artifacts(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (root / "target"))
+    explicit_target = os.environ.get("CARGO_TARGET_DIR")
+    target_dir = Path(explicit_target) if explicit_target else root / "target"
+    if not target_dir.is_absolute():
+        target_dir = root / target_dir
     release_dir = target_dir / "release"
 
     built: list[Path] = []
@@ -705,7 +881,7 @@ def build_artifacts(
             last_err: ReleaseError | None = None
             for attempt in range(1, attempts + 1):
                 try:
-                    _run(gguf_cmd, cwd=root, env=gguf_env, runner=runner)
+                    _cargo(gguf_cmd, root=root, env=gguf_env, runner=runner)
                     last_err = None
                     break
                 except ReleaseError as err:
@@ -723,7 +899,7 @@ def build_artifacts(
                     file=sys.stderr,
                 )
                 cpu_only_fallback = True
-                _run(gguf_base_cmd, cwd=root, env=gguf_env, runner=runner)
+                _cargo(gguf_base_cmd, root=root, env=gguf_env, runner=runner)
             gguf_src = next(
                 (
                     p
@@ -788,14 +964,17 @@ def build_artifacts(
             str(lang_cpp_manifest),
         ]
         try:
-            _run(lang_cpp_cmd, cwd=root, runner=runner)
-            lang_cpp_src = root / "crates" / "lang-cpp" / "target" / "release" / "footnote_lang_cpp.dll"
+            _cargo(lang_cpp_cmd, root=root, runner=runner)
+            # With CARGO_TARGET_DIR set, the build went there; the crate-local target/ can only hold a stale one.
+            lang_cpp_src = release_dir / "footnote_lang_cpp.dll"
+            crate_local = root / "crates" / "lang-cpp" / "target" / "release" / "footnote_lang_cpp.dll"
+            if not explicit_target and crate_local.is_file():
+                lang_cpp_src = crate_local
             if not lang_cpp_src.is_file():
-                lang_cpp_src = release_dir / "footnote_lang_cpp.dll"
-            if lang_cpp_src.is_file():
-                lang_cpp_dst = out_dir / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll"
-                shutil.copy2(lang_cpp_src, lang_cpp_dst)
-                built.append(lang_cpp_dst)
+                raise ReleaseError(f"lang-cpp build left no {lang_cpp_src}")
+            lang_cpp_dst = out_dir / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll"
+            shutil.copy2(lang_cpp_src, lang_cpp_dst)
+            built.append(lang_cpp_dst)
         except ReleaseError as err:
             if not allow_missing_plugins:
                 raise ReleaseError(
@@ -810,7 +989,7 @@ def build_artifacts(
         engine_env["FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN"] = file_sha256(vulkan_dll)
     elif gguf_built:
         engine_cmd.extend(["--features", "llama"])
-    _run(engine_cmd, cwd=root, env=engine_env, runner=runner)
+    _cargo(engine_cmd, root=root, env=engine_env, runner=runner)
 
     engine_exe = release_dir / "footnote.exe"
     if not engine_exe.is_file():
@@ -875,7 +1054,7 @@ def build_artifacts(
                 runner=runner,
             )
 
-    if build_linux_plugins_after:
+    if linux_release:
         built.extend(
             build_linux_plugins(
                 root,
@@ -886,6 +1065,9 @@ def build_artifacts(
                 runner=runner,
             )
         )
+        for path in build_dist_artifacts(root, version, out_dir, target_dir=target_dir, runner=runner):
+            if path not in built:
+                built.append(path)
 
     if install_local_after:
         install_built_locally(
@@ -906,11 +1088,49 @@ def _collect_release_files(out_dir: Path) -> list[Path]:
         for p in sorted(out_dir.iterdir())
         if p.is_file()
         and not p.name.endswith((".sha256", ".sig"))
-        and p.name not in ("sha256.sum", "plugins-manifest.json")
+        and p.name not in ("sha256.sum", "plugins-manifest.json", BUILD_MANIFEST)
     ]
     if not files:
         raise ReleaseError(f"no release artifacts found in {out_dir}")
     return files
+
+
+def _artifact_hashes(out_dir: Path) -> dict[str, str]:
+    try:
+        return {p.name: file_sha256(p) for p in _collect_release_files(out_dir)}
+    except ReleaseError:
+        return {}
+
+
+def head_commit(root: Path = ROOT, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> str:
+    return _run(["git", "rev-parse", "HEAD"], cwd=root, capture=True, runner=runner).stdout.strip()
+
+
+def write_build_manifest(out_dir: Path, version: str, commit: str) -> Path:
+    """Record what this build produced, so `--skip-build` and `--resume` sign those files and no others."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / BUILD_MANIFEST
+    data = {"version": version, "commit": commit, "files": _artifact_hashes(out_dir)}
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+def verify_build_manifest(out_dir: Path, version: str, commit: str) -> None:
+    path = out_dir / BUILD_MANIFEST
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        recorded = dict(data["files"])
+        built_version, built_commit = data["version"], data["commit"]
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        raise ReleaseError(f"no usable build manifest {path}: {err}") from err
+    if built_version != version:
+        raise ReleaseError(f"build manifest is for version {built_version}, not {version}")
+    if not commit or built_commit != commit:
+        raise ReleaseError(f"build manifest is for commit {built_commit}, not {commit or 'unknown'}")
+    actual = _artifact_hashes(out_dir)
+    changed = sorted(n for n in set(actual) | set(recorded) if actual.get(n) != recorded.get(n))
+    if not actual or changed:
+        raise ReleaseError(f"artifacts differ from the build manifest: {', '.join(changed) or 'none built'}")
 
 
 def _plugin_manifest_specs(out_dir: Path) -> list[str]:
@@ -1116,6 +1336,105 @@ def _gitlab_release_links(
     return links
 
 
+def _api_json(
+    root: Path,
+    endpoint: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> object:
+    proc = _run(["glab", "api", endpoint], cwd=root, capture=True, runner=runner)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        raise ReleaseError(f"invalid JSON from GitLab API {endpoint}: {err}") from err
+
+
+def _gitlab_package_digests(
+    root: Path,
+    version: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, str]:
+    """File name -> SHA-256 GitLab recorded in `packages/generic/footnote/<version>`; the newest upload wins."""
+    base = f"projects/{GITLAB_PROJECT_ID}/packages"
+    found = _api_json(
+        root, f"{base}?package_type=generic&package_name=footnote&package_version={version}", runner=runner
+    )
+    newest: dict[str, tuple[int, str]] = {}
+    for package in found if isinstance(found, list) else []:
+        if package.get("name") != "footnote" or package.get("version") != version:
+            continue
+        for page in range(1, 21):
+            rows = _api_json(root, f"{base}/{package['id']}/package_files?per_page=100&page={page}", runner=runner)
+            if not isinstance(rows, list) or not rows:
+                break
+            for row in rows:
+                name, file_id = str(row.get("file_name")), int(row.get("id", 0))
+                if name not in newest or file_id >= newest[name][0]:
+                    newest[name] = (file_id, str(row.get("file_sha256") or "").lower())
+    return {name: digest for name, (_, digest) in newest.items()}
+
+
+def _put_package_file(
+    root: Path,
+    version: str,
+    path: Path,
+    name: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> subprocess.CompletedProcess[str]:
+    return _run(
+        [
+            "glab", "api", "--method", "PUT",
+            f"projects/{GITLAB_PROJECT_ID}/packages/generic/footnote/{version}/{name}",
+            "--header", "Content-Type: application/octet-stream",
+            "--input", str(path.resolve()),
+        ],
+        cwd=root,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+
+
+def claim_publisher(
+    root: Path,
+    tag: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Refuse to publish a tag that CI publishes or published, and mark it as published from this machine."""
+    version = tag.removeprefix("v")
+    pipelines = _api_json(root, f"projects/{GITLAB_PROJECT_ID}/pipelines?ref={tag}&per_page=100", runner=runner)
+    active = [
+        str(p.get("id"))
+        for p in (pipelines if isinstance(pipelines, list) else [])
+        if p.get("status") not in ("failed", "canceled", "skipped")
+    ]
+    if active:
+        raise ReleaseError(f"CI pipeline(s) {', '.join(active)} already handle {tag}: cancel them or let CI publish")
+    proc = _run(
+        ["glab", "api", f"projects/{GITLAB_PROJECT_ID}/packages/generic/footnote/{version}/{PUBLISHER_FILE}"],
+        cwd=root,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+    if proc.returncode == 0:
+        owner = proc.stdout.strip()
+        if owner != "local":
+            raise ReleaseError(f"{tag} already has another publisher ({owner!r}); not publishing over it")
+        return
+    if "404" not in f"{proc.stdout}{proc.stderr}":
+        raise ReleaseError(f"cannot read the publisher of {tag}: {(proc.stderr or proc.stdout).strip()}")
+    with tempfile.TemporaryDirectory(prefix="footnote-publisher-") as tmp:
+        marker = Path(tmp) / PUBLISHER_FILE
+        marker.write_text("local\n", encoding="ascii", newline="\n")
+        put = _put_package_file(root, version, marker, PUBLISHER_FILE, runner=runner)
+    if put.returncode != 0:
+        raise ReleaseError(f"cannot claim {tag}: {(put.stderr or put.stdout).strip()}")
+
+
 def _publish_gitlab_release(
     root: Path,
     tag: str,
@@ -1127,6 +1446,9 @@ def _publish_gitlab_release(
     max_attempts: int = GITLAB_UPLOAD_ATTEMPTS,
     max_workers: int = GITLAB_UPLOAD_WORKERS,
 ) -> None:
+    """Upload each file to the generic package and link it from the release, as the CI `publish` job does and
+    github_bridge_release.py requires. A file is skipped only when GitLab already records its SHA-256."""
+    version = tag.removeprefix("v")
     view = _run(["glab", "release", "view", tag], cwd=root, capture=True, check=False, runner=runner)
     if view.returncode != 0:
         _run(
@@ -1135,62 +1457,66 @@ def _publish_gitlab_release(
             runner=runner,
         )
 
-    attached_lock = threading.Lock()
-    attached = {
-        link["name"]
-        for link in _gitlab_release_links(root, tag, runner=runner)
-        if isinstance(link, dict) and isinstance(link.get("name"), str)
-    }
-    missing = [asset for asset in assets if asset.name not in attached]
+    def names_of(links: list[dict[str, object]]) -> set[str]:
+        return {str(link.get("name")) for link in links if isinstance(link, dict)}
 
-    def upload_one(asset: Path) -> None:
-        with attached_lock:
-            if asset.name in attached:
-                return
+    remote = _gitlab_package_digests(root, version, runner=runner)
+    linked = names_of(_gitlab_release_links(root, tag, runner=runner))
+
+    def attempt_until(what: str, send: Callable[[], subprocess.CompletedProcess[str]], done: Callable[[], bool]) -> None:
         for attempt in range(1, max_attempts + 1):
-            proc = _run(
-                ["glab", "release", "upload", tag, str(asset)],
-                cwd=root,
-                capture=True,
-                check=False,
-                runner=runner,
-            )
+            proc = send()
             if proc.returncode == 0:
-                with attached_lock:
-                    attached.add(asset.name)
                 return
             try:
-                refreshed = {
-                    link["name"]
-                    for link in _gitlab_release_links(root, tag, runner=runner)
-                    if isinstance(link, dict) and isinstance(link.get("name"), str)
-                }
-                with attached_lock:
-                    attached.update(refreshed)
-                    if asset.name in attached:
-                        return
+                if done():
+                    return
             except ReleaseError:
                 pass
             if attempt == max_attempts:
                 detail = (proc.stderr or proc.stdout or "").strip()
-                suffix = f": {detail}" if detail else ""
                 raise ReleaseError(
-                    f"failed uploading {asset.name} to GitLab release {tag} after {max_attempts} attempts "
-                    f"(exit {proc.returncode}){suffix}"
+                    f"failed {what} for GitLab release {tag} after {max_attempts} attempts "
+                    f"(exit {proc.returncode}): {detail}"
                 )
             sleep_fn(2 * attempt)
 
-    if max_workers > 1 and len(missing) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as pool:
-            futures = [pool.submit(upload_one, asset) for asset in missing]
-            for fut in concurrent.futures.as_completed(futures):
-                fut.result()
-    else:
-        for asset in missing:
-            upload_one(asset)
+    def publish_one(asset: Path) -> None:
+        name = asset.name
+        digest = file_sha256(asset)
+        if remote.get(name) != digest:
+            attempt_until(
+                f"uploading {name}",
+                lambda: _put_package_file(root, version, asset, name, runner=runner),
+                lambda: _gitlab_package_digests(root, version, runner=runner).get(name) == digest,
+            )
+        if name in linked:
+            return
+        kind = "other" if name.endswith((".sha256", ".sig", ".sum", ".json")) else "package"
+        link_cmd = [
+            "glab", "api", "--method", "POST",
+            f"projects/{GITLAB_PROJECT_ID}/releases/{tag}/assets/links",
+            "-f", f"name={name}",
+            "-f", f"url={GENERIC_PACKAGE_URL}/{version}/{name}",
+            "-f", f"direct_asset_path=/{name}",
+            "-f", f"link_type={kind}",
+        ]
+        attempt_until(
+            f"linking {name}",
+            lambda: _run(link_cmd, cwd=root, capture=True, check=False, runner=runner),
+            lambda: name in names_of(_gitlab_release_links(root, tag, runner=runner)),
+        )
 
     if not assets:
         return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(assets)))) as pool:
+        for fut in concurrent.futures.as_completed([pool.submit(publish_one, asset) for asset in assets]):
+            fut.result()
+
+    remote = _gitlab_package_digests(root, version, runner=runner)
+    wrong = sorted(a.name for a in assets if remote.get(a.name) != file_sha256(a))
+    if wrong:
+        raise ReleaseError(f"GitLab package {version} digest mismatch: {wrong}")
     links = _gitlab_release_links(root, tag, runner=runner)
     expected = {asset.name for asset in assets}
     names = [link.get("name") for link in links if isinstance(link, dict)]
@@ -1206,12 +1532,15 @@ def _publish_gitlab_release(
         if not isinstance(link, dict):
             raise ReleaseError(f"unexpected GitLab release link entry for {tag}")
         name = link["name"]
-        expected_url = f"{prefix}{name}"
-        direct_url = link.get("direct_asset_url", "")
-        if direct_url != expected_url:
-            raise ReleaseError(
-                f"GitLab release {tag} direct_asset_url mismatch for {name}: {direct_url!r} != {expected_url!r}"
-            )
+        for key, expected_url in (
+            ("url", f"{GENERIC_PACKAGE_URL}/{version}/{name}"),
+            ("direct_asset_url", f"{prefix}{name}"),
+        ):
+            actual = link.get(key, "")
+            if actual != expected_url:
+                raise ReleaseError(
+                    f"GitLab release {tag} {key} mismatch for {name}: {actual!r} != {expected_url!r}"
+                )
 
 
 def _parse_github_release(stdout: str, tag: str) -> tuple[dict[str, dict], bool]:
@@ -1228,24 +1557,19 @@ def _parse_github_release(stdout: str, tag: str) -> tuple[dict[str, dict], bool]
     return by_name, bool(data.get("isDraft", False))
 
 
-def _parse_github_assets(stdout: str, tag: str) -> set[str]:
-    names, _ = _parse_github_release(stdout, tag)
-    return set(names)
-
-
 def _github_release_assets(
     root: Path,
     tag: str,
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> set[str]:
+) -> dict[str, dict]:
     proc = _run(
         ["gh", "release", "view", tag, "--repo", GITHUB_REPO, "--json", "assets"],
         cwd=root,
         capture=True,
         runner=runner,
     )
-    return _parse_github_assets(proc.stdout, tag)
+    return _parse_github_release(proc.stdout, tag)[0]
 
 
 def _publish_github_release(
@@ -1334,13 +1658,18 @@ def _publish_github_release(
             sleep_fn(2 * attempt)
 
     if assets:
-        final_assets = _github_release_assets(root, tag, runner=runner)
+        final = _github_release_assets(root, tag, runner=runner)
+        final_assets = set(final)
         expected = {asset.name for asset in assets}
         if not expected.issubset(final_assets) or final_assets != expected:
             raise ReleaseError(
                 f"GitHub release {tag} on {GITHUB_REPO} asset mismatch: count={len(final_assets)}, "
                 f"missing={sorted(expected - final_assets)}, extra={sorted(final_assets - expected)}"
             )
+        for asset in assets:
+            digest = str(final[asset.name].get("digest") or "")
+            if digest.startswith("sha256:") and digest[7:] != file_sha256(asset):
+                raise ReleaseError(f"GitHub release {tag} digest mismatch for {asset.name}")
 
     if created_draft or is_draft:
         _run(
@@ -1374,6 +1703,7 @@ def publish_release(
         )
         return
 
+    claim_publisher(root, tag, runner=runner)
     _run(
         [find_git_bash(), "scripts/publish_wiki.sh", tag],
         cwd=root,
@@ -1408,7 +1738,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help=f"Path to Ed25519 signing key hex file (default: {DEFAULT_KEY_FILE})",
     )
     parser.add_argument("--dry-run", action="store_true", help="Validate and print steps without building or publishing")
-    parser.add_argument("--skip-build", action="store_true", help="Skip cargo/launcher builds and package existing artifacts")
+    parser.add_argument(
+        "--skip-build",
+        action="store_true",
+        help=f"Package existing artifacts; they must match {BUILD_MANIFEST} (version, commit, SHA-256)",
+    )
+    parser.add_argument("--resume", action="store_true", help="Reuse the artifacts of a matching build instead of rebuilding")
+    parser.add_argument("--no-installer", action="store_true", help="Release without the Inno Setup installer")
+    parser.add_argument(
+        "--no-linux", action="store_true", help="Release without Linux archives, .so plugins and footnote-installer.sh/.ps1"
+    )
+    parser.add_argument("--check-tools", action="store_true", help="Only check the tools and pinned DLLs a release needs")
     parser.add_argument("--no-plugins", action="store_true", help="Skip collecting local plugin DLLs into out-dir")
     parser.add_argument(
         "--allow-missing-plugins",
@@ -1428,7 +1768,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--build-linux-plugins",
         action="store_true",
-        help="Also build Linux x86_64 gguf-runtime and lang-cpp .so plugins via WSL",
+        help="Kept for compatibility: Linux artifacts are built by default (see --no-linux)",
     )
     parser.add_argument("--skip-publish", action="store_true", help="Skip wiki, GitLab, and GitHub publishing")
     parser.add_argument(
@@ -1443,13 +1783,30 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        if args.check_tools:
+            check_release_tools(
+                no_installer=args.no_installer,
+                no_linux=args.no_linux,
+                no_plugins=args.no_plugins,
+                allow_missing_plugins=args.allow_missing_plugins,
+            )
+            return 0
         version = normalize_version(args.version) if args.version else workspace_version(ROOT)
         out_dir = args.out_dir if args.out_dir.is_absolute() else (ROOT / args.out_dir)
         notes = extract_changelog_notes(ROOT / "CHANGELOG.md", version)
         validate_preconditions(ROOT, args.key_file, dry_run=args.dry_run)
 
-        if args.skip_build:
-            print("skipping build (--skip-build)")
+        reuse = args.skip_build
+        if not args.dry_run and (args.skip_build or args.resume):
+            try:
+                verify_build_manifest(out_dir, version, head_commit(ROOT))
+                reuse = True
+            except ReleaseError as err:
+                if args.skip_build:
+                    raise
+                print(f"rebuilding: {err}")
+        if reuse:
+            print(f"skipping build (reusing the artifacts in {out_dir})")
         else:
             build_artifacts(
                 ROOT,
@@ -1459,24 +1816,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_missing_plugins=args.allow_missing_plugins,
                 smoke_test=args.smoke_test,
                 install_local_after=args.install_local,
-                build_linux_plugins_after=args.build_linux_plugins,
+                linux_release=not args.no_linux,
+                allow_no_installer=args.no_installer,
             )
+            if not args.no_plugins:
+                collect_local_plugin_dlls(out_dir, dry_run=args.dry_run, prebuilt_only=True)
 
-        if not args.no_plugins:
-            collect_local_plugin_dlls(
-                out_dir,
-                dry_run=args.dry_run,
-                prebuilt_only=not args.skip_build,
-            )
+        if not args.dry_run:
+            if not args.no_plugins:
+                require_prebuilt_plugins(out_dir, allow_missing=args.allow_missing_plugins)
+            if not reuse:
+                write_build_manifest(out_dir, version, head_commit(ROOT))
 
         assets = package_and_sign(ROOT, version, out_dir, args.key_file, dry_run=args.dry_run)
 
         if args.install_local and not args.dry_run:
-            scripts_dir = str(ROOT / "scripts")
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-            import install_local  # noqa: E402
-
             installed_engine = install_local.default_install_dir() / install_local.exe_name_for_platform()
             if installed_engine.is_file():
                 refreshed = refresh_local_installed_plugins(installed_engine, out_dir)

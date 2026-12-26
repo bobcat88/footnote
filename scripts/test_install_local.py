@@ -139,7 +139,7 @@ class TestInstallLocal(unittest.TestCase):
             now = dt.datetime(2026, 12, 2, 6, 30, 0)
             dest = install_local.install_binary(built, install_dir, now=now)
             self.assertEqual(dest.read_bytes(), b"new-binary")
-            rotated = install_dir / "footnote.exe.replaced-20261202-063000"
+            rotated = install_dir / "footnote.exe.replaced-20261202063000"
             self.assertTrue(rotated.is_file())
             self.assertEqual(rotated.read_bytes(), b"old-binary")
 
@@ -196,7 +196,7 @@ class TestInstallLocal(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in stale), sorted(
                 ["llama.dll", "ggml.dll", "ggml-base.dll", "llama-common.dll", "ggml-cpu-haswell.dll"]))
             moved = install_local.set_aside(stale, now=dt.datetime(2026, 12, 9, 12, 0, 0))
-            self.assertTrue(all(p.name.endswith(".replaced-20261209-120000") for p in moved))
+            self.assertTrue(all(p.name.endswith(".replaced-20261209120000") for p in moved))
             self.assertTrue((d / "vcomp140.dll").is_file(), "the VC++ runtime stays")
             self.assertEqual(install_local.stale_llama_dlls(d), [])
 
@@ -305,7 +305,7 @@ class TestInstallLocal(unittest.TestCase):
             now = dt.datetime(2026, 12, 16, 9, 0, 0)
             dest = install_local.install_binary(built, install_dir, now=now)
             self.assertEqual(dest.read_bytes(), b"new-launcher")
-            rotated = install_dir / "footnote-launcher.exe.replaced-20261216-090000"
+            rotated = install_dir / "footnote-launcher.exe.replaced-20261216090000"
             self.assertTrue(rotated.is_file())
             self.assertEqual(rotated.read_bytes(), b"old-launcher")
 
@@ -432,13 +432,13 @@ class TestInstallLocal(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             now = dt.datetime(2026, 12, 17, 10, 0, 0)
-            (d / "llama.dll.replaced-20261217-100000").write_bytes(b"first")
+            (d / "llama.dll.replaced-20261217100000").write_bytes(b"first")
             dll = d / "llama.dll"
             dll.write_bytes(b"second")
             moved = install_local.set_aside([dll], now=now)
             self.assertEqual(len(moved), 1)
-            self.assertNotEqual(moved[0].name, "llama.dll.replaced-20261217-100000")
-            self.assertEqual((d / "llama.dll.replaced-20261217-100000").read_bytes(), b"first")
+            self.assertEqual(moved[0].name, "llama.dll.replaced-20261217100000-001")
+            self.assertEqual((d / "llama.dll.replaced-20261217100000").read_bytes(), b"first")
             self.assertEqual(moved[0].read_bytes(), b"second")
 
     def test_has_binary_markers_streams_without_read_bytes(self) -> None:
@@ -654,6 +654,101 @@ class TestInstallLocal(unittest.TestCase):
                     )
                 self.assertEqual(rc2, 0)
                 self.assertFalse(json.loads(buf2.getvalue())["gguf_runtime"])
+
+    def test_backup_stamp_is_utc_in_the_format_of_the_engine(self) -> None:
+        local = dt.datetime(2026, 12, 26, 1, 30, 5, tzinfo=dt.timezone(dt.timedelta(hours=2)))
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "llama.dll"
+            f.write_bytes(b"x")
+            moved = install_local.set_aside([f], now=local)
+            self.assertEqual(moved[0].name, "llama.dll.replaced-20261225233005")
+
+    def test_install_binary_keeps_only_the_newest_replaced_copy_per_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            built = root / "footnote.exe"
+            built.write_bytes(b"new")
+            d = root / "install"
+            d.mkdir()
+            (d / "footnote.exe").write_bytes(b"old")
+            (d / "footnote.exe.replaced-20260101-000000").write_bytes(b"legacy")
+            (d / "footnote.exe.replaced-20260102000000").write_bytes(b"older")
+            (d / "footnote-launcher.exe.replaced-20260101000000").write_bytes(b"other binary")
+            install_local.install_binary(built, d, now=dt.datetime(2026, 12, 26, 10, 0, 0))
+            self.assertEqual(
+                sorted(p.name for p in d.glob("*.replaced-*")),
+                ["footnote-launcher.exe.replaced-20260101000000", "footnote.exe.replaced-20261226100000"],
+            )
+
+    def test_prune_ignores_a_copy_still_in_use(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "footnote.exe.replaced-20260101000000").write_bytes(b"in use")
+            (d / "footnote.exe.replaced-20260102000000").write_bytes(b"newest")
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError(5, "in use")):
+                install_local.prune_replaced(d / "footnote.exe")
+            self.assertEqual(len(list(d.glob("*.replaced-*"))), 2)
+
+    def test_install_launcher_restarts_a_running_tray_by_its_exact_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            built = root / "footnote-launcher.exe"
+            built.write_bytes(b"new")
+            d = root / "install"
+            for running in (True, False):
+                seen: list[tuple[str, str]] = []
+                spawned: list[list[str]] = []
+
+                def runner(cmd, **kwargs):
+                    seen.append((cmd[-1], kwargs["env"]["FOOTNOTE_LAUNCHER_PATH"]))
+                    return subprocess.CompletedProcess(cmd, 0, "stopped\n" if running else "", "")
+
+                dest = install_local.install_launcher(
+                    built, d, platform="win32", runner=runner, spawn=lambda cmd, **kw: spawned.append(cmd)
+                )
+                self.assertEqual(seen[0][1], str(dest))
+                self.assertIn("$_.Path -eq $env:FOOTNOTE_LAUNCHER_PATH", seen[0][0])
+                self.assertEqual(spawned, [[str(dest), "--tray"]] if running else [])
+
+    def _vulkan_receipt(self, state: Path, *, signed: bool = True, sha: str | None = None) -> str:
+        (state / "gpu").mkdir(parents=True, exist_ok=True)
+        (state / "gpu" / "ggml-vulkan.dll").write_bytes(b"vulkan")
+        real = install_local.file_sha256(state / "gpu" / "ggml-vulkan.dll")
+        receipt = state / "plugins" / "gpu-vulkan" / "installed.json"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text(json.dumps({
+            "id": "gpu-vulkan", "sha256": sha or real,
+            "signature_key_id": "1e95948987e88ef7" if signed else None,
+        }), encoding="utf-8")
+        return real
+
+    def test_vulkan_pin_needs_a_signed_receipt_that_matches_the_dll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.assertIsNone(install_local.verified_gpu_pin(state))
+            real = self._vulkan_receipt(state)
+            self.assertEqual(install_local.verified_gpu_pin(state), real)
+            self._vulkan_receipt(state, signed=False)
+            self.assertIsNone(install_local.verified_gpu_pin(state))
+            self._vulkan_receipt(state, sha="0" * 64)
+            self.assertIsNone(install_local.verified_gpu_pin(state))
+
+    def test_gpu_module_build_gets_the_verified_vulkan_pin(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            real = self._vulkan_receipt(state)
+            key = "FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN"
+            for features, expected in (("gpu-module", real), ("", None)):
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"FOOTNOTE_STATE_DIR": str(state)}), redirect_stdout(buf):
+                    os.environ.pop(key, None)
+                    install_local.main(["--install-dir", tmp, "--features", features, "--dry-run"])
+                self.assertEqual(json.loads(buf.getvalue())["env"].get(key), expected)
 
 
 if __name__ == "__main__":
