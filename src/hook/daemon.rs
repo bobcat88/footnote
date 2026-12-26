@@ -21,6 +21,8 @@ const MAX_DAEMON_FILTER_BYTES: usize = 200;
 const MAX_DAEMON_ANCHORS: usize = 32;
 #[cfg(any(test, feature = "library"))]
 const MAX_DAEMON_SEEN: usize = 64;
+#[cfg(any(test, feature = "library"))]
+const MAX_DAEMON_MODELS: usize = 3;
 static DAEMON_SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 fn bound_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -82,11 +84,18 @@ fn skills_args(s: &Settings, query: String, project: &str, seen: &[String]) -> V
         .filter(|x| !x.is_empty() && x.len() <= MAX_DAEMON_FILTER_BYTES)
         .take(MAX_DAEMON_SEEN)
         .collect();
+    // The daemon refuses the whole call for a model list outside its bounds; null means the models in use.
+    let models: Vec<&PathBuf> = s
+        .models
+        .iter()
+        .filter(|m| (1..=MAX_DAEMON_FILTER_BYTES).contains(&m.as_os_str().len()))
+        .take(MAX_DAEMON_MODELS)
+        .collect();
     json!({
         "query": query,
         "project": bound_utf8_bytes(project, MAX_DAEMON_FILTER_BYTES),
         "seen": seen,
-        "model": s.models,
+        "model": (!models.is_empty()).then_some(models),
     })
 }
 
@@ -1017,6 +1026,29 @@ mod resident_wanted_tests {
         assert!(ProbeSlot::acquire(&active).is_some());
         drop(slots);
         assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn skills_args_keep_the_model_list_within_the_daemon_bounds() {
+        let mut s = Settings::default();
+        let long = PathBuf::from("m".repeat(MAX_DAEMON_FILTER_BYTES + 1));
+        let fits = PathBuf::from("m".repeat(MAX_DAEMON_FILTER_BYTES));
+        s.models = vec![
+            long.clone(),
+            "a".into(),
+            fits.clone(),
+            "b".into(),
+            "c".into(),
+        ];
+        let args = skills_args(&s, "q".into(), "proj", &[]);
+        assert_eq!(args["model"], json!(["a", fits, "b"]));
+
+        // Nothing sendable: null makes the daemon use the models in use, an empty list is refused.
+        for models in [vec![long], vec![]] {
+            s.models = models;
+            assert!(skills_args(&s, "q".into(), "proj", &[])["model"].is_null());
+        }
     }
 
     #[test]
