@@ -2394,7 +2394,9 @@ fn planned_impact_sites(root: &Path, plans: &Value) -> Result<Vec<ImpactSite>> {
     let mut owned = Vec::new();
     for plan in plans {
         let Some(change) = plan.change else { continue };
-        ensure!(plan.anchor.len() <= 300, "edit path is too long");
+        if plan.anchor.len() > 300 {
+            continue;
+        }
         let norm = footnote_code::normalize_rel_path(&plan.anchor)
             .map_err(|r| anyhow::anyhow!("{}", r.message()))?;
         if let Some(current) = footnote_code::radius::read_source(root, &norm) {
@@ -3668,6 +3670,26 @@ fn export(db: &Path, args: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "code"))]
+mod edit_plan_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_oversized_plan_path_does_not_reject_the_other_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "fn a() {}\n").unwrap();
+        let change = EditChange::Rewrite("fn b() {}\n".into());
+        let plans = json!([
+            { "anchor": "x".repeat(301), "change": change },
+            { "anchor": "lib.rs", "change": change },
+        ]);
+        let owned = planned_impact_sites(dir.path(), &plans).unwrap();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].0, "lib.rs");
+    }
+}
 
 #[cfg(test)]
 mod wire_tests {
