@@ -22,3 +22,36 @@ it("navigates up once on Escape in StrictMode without render warnings", () => {
   expect(onNavigate.mock.calls[0][0].trail).toEqual(["engine"]);
   expect(errors.mock.calls.flat().join(" ")).not.toMatch(/Cannot update a component|while rendering/i);
 });
+
+it("calls terminateWorker on unmount when given a custom layout engine", async () => {
+  const terminateWorker = vi.fn();
+  const layout = vi.fn(() => new Promise(() => {}));
+  const createLayoutEngine = vi.fn(() => ({ layout, terminateWorker }));
+  const data = {
+    blocks: [{ name: "src/a.js", files: 1, symbols: 2, lines: 10 }],
+    links: [],
+    outside: [],
+  };
+  const { unmount } = render(
+    <CodeMap
+      root="D:/work/atlas"
+      project="atlas"
+      exec={async () => data}
+      createLayoutEngine={createLayoutEngine}
+    />,
+  );
+  await vi.waitFor(() => expect(createLayoutEngine).toHaveBeenCalledTimes(1));
+  unmount();
+  expect(terminateWorker).toHaveBeenCalledTimes(1);
+});
+
+it("keeps fastFlatLayout off by default with zero WASM fetches", () => {
+  window.localStorage.removeItem("footnote.codemap.fastFlatLayout");
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  const { unmount } = render(
+    <CodeMap root="D:/work/atlas" project="atlas" exec={() => new Promise(() => {})} />,
+  );
+  expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBeNull();
+  expect(fetchSpy).not.toHaveBeenCalled();
+  unmount();
+});

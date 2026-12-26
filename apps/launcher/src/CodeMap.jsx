@@ -22,6 +22,10 @@ import {
   layoutConstellation,
   prefersReducedMotion,
 } from "./codeMap/coolView.js";
+import {
+  createCodeMapLayoutEngine,
+  loadFastFlatLayout,
+} from "./codeMap/hybridLayout.js";
 import { openOrCopySource } from "./code/openSource.js";
 import { footnote, num } from "./data.js";
 import {
@@ -336,12 +340,23 @@ export default function CodeMap({
   ioRequested = false,
   onIoChange,
   exec = footnote,
-  createLayoutEngine = createElk,
+  createLayoutEngine,
+  fastFlatLayout,
   openSource,
   restore,
   onSnapshot,
   onNavigate,
 }) {
+  const effectiveCreateLayoutEngine = useCallback(
+    () =>
+      createLayoutEngine
+        ? createLayoutEngine()
+        : createCodeMapLayoutEngine({
+            createElkEngine: createElk,
+            fastFlat: fastFlatLayout ?? loadFastFlatLayout(),
+          }),
+    [createLayoutEngine, fastFlatLayout],
+  );
   const stage = useRef(null), vp = useRef(null), coolVp = useRef(null), measure = useRef(null);
   const drawn = useRef(null);
   const elkRef = useRef(null);
@@ -520,7 +535,7 @@ export default function CodeMap({
       if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
       return () => { live = false; };
     }
-    if (!elkRef.current) elkRef.current = createLayoutEngine();
+    if (!elkRef.current) elkRef.current = effectiveCreateLayoutEngine();
     const layoutEngine = elkRef.current;
     let settled = false;
     setLevel((l) => ({ ...l, loading: true }));
@@ -549,7 +564,7 @@ export default function CodeMap({
         elkRef.current = null;
       }
     };
-  }, [raw, langLayout, project, engine, coolView, createLayoutEngine]);
+  }, [raw, langLayout, project, engine, coolView, effectiveCreateLayoutEngine]);
 
   useEffect(() => {
     if (!level.G) return;

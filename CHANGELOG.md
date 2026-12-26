@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Added
 
+- **Opt-in WebAssembly flat layout engine for CodeMap:** Added a zero-dependency, zero-import Rust-to-WASM flat Sugiyama engine (`apps/launcher/src/codeMap/sugiyama_wasm.wasm`, SHA-256 pinned, `31.6 KiB` gzip-9) with a browser-only Web Worker wrapper and hybrid `elkjs` fallback behind `localStorage` flag `footnote.codemap.fastFlatLayout` (default off). Compound views stay on `elkjs`; Tauri CSP adds `script-src 'self' 'wasm-unsafe-eval'` and `'self'` to `connect-src` alongside existing `ipc: http://ipc.localhost` (#1100).
 - **Turn-aligned chunking for multi-speaker dialogues:** Short-turn human-to-human transcripts detected by a conservative zero-false-positive check are now packed into 1,000-character whole-turn chunks with session dates preserved in headings, lifting held-out multi-speaker chat Hit@1 by +2.42 pp lexical, +4.32 pp with the default model pair, and +4.98 pp with `jina-v5-nano` without changing ordinary documents, AI dialogues, or the index schema (#1099).
 
 ## 0.43.0 - 2026-12-26
