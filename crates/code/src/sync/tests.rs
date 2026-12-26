@@ -637,6 +637,180 @@ fn incremental_sync_matches_clean_rebuild_across_edits_renames_and_deletions() {
 }
 
 #[test]
+fn rust_sync_preserves_symbol_ids_after_insertion_and_never_reuses_deleted_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("demo");
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("lib.rs");
+    let db = dir.path().join("graph.db");
+    let rows = |db: &Path| {
+        let c = crate::open_reader(db).unwrap();
+        let mut q = c
+            .prepare("SELECT name, id FROM symbols WHERE kind = 'function'")
+            .unwrap();
+        q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<HashMap<_, _>>>()
+            .unwrap()
+    };
+    let before = "fn callee() {}\nfn caller() { callee(); }\n";
+    std::fs::write(&source, before).unwrap();
+    crate::index_parser(&root, &db).unwrap();
+    let initial = rows(&db);
+    // Older graph files have the same tables and no high-water mark.
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "DELETE FROM meta WHERE key = ?1",
+            [crate::symbol_ids::HIGH_WATER_KEY],
+        )
+        .unwrap();
+
+    std::fs::write(&source, format!("fn inserted() {{}}\n{before}")).unwrap();
+    assert_eq!(sync(&root, &db).unwrap()["sync"], "incremental");
+    let inserted = rows(&db);
+    for (name, id) in &initial {
+        assert_eq!(inserted[name], *id, "{name}");
+    }
+    assert!(inserted["inserted"] > *initial.values().max().unwrap());
+
+    let clean = dir.path().join("clean.db");
+    crate::index_parser(&root, &clean).unwrap();
+    assert_eq!(graph_snapshot(&db), graph_snapshot(&clean));
+    let edges = |db: &Path| {
+        let c = crate::open_reader(db).unwrap();
+        let mut q = c
+            .prepare(
+                "SELECT caller.name, target.name, r.line, r.origin FROM refs r
+             JOIN symbols caller ON caller.id = r.caller_id
+             JOIN symbols target ON target.id = r.symbol_id ORDER BY 1, 2, 3, 4",
+            )
+            .unwrap();
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    assert_eq!(edges(&db), edges(&clean));
+    assert!(
+        edges(&db)
+            .iter()
+            .any(|(caller, target, ..)| caller == "caller" && target == "callee")
+    );
+
+    std::fs::write(&source, before).unwrap();
+    sync(&root, &db).unwrap();
+    assert_eq!(rows(&db), initial);
+    std::fs::write(&source, format!("fn replacement() {{}}\n{before}")).unwrap();
+    crate::index_parser(&root, &db).unwrap();
+    let replaced = rows(&db);
+    assert!(replaced["replacement"] > inserted["inserted"]);
+    for (name, id) in initial {
+        assert_eq!(replaced[&name], id, "{name}");
+    }
+}
+
+#[test]
+fn rust_sync_handles_duplicate_parser_names_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("demo");
+    std::fs::create_dir(&root).unwrap();
+    let edited = root.join("edited.rs");
+    let untouched = root.join("untouched.rs");
+    let db = dir.path().join("graph.db");
+    let fn_rows = |db: &Path| {
+        let c = crate::open_reader(db).unwrap();
+        let mut q = c
+            .prepare(
+                "SELECT f.path, s.name, s.line, s.id FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.kind = 'function'
+                 ORDER BY 1, 3, 2",
+            )
+            .unwrap();
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+
+    let edited_src = "mod a { fn dup() {} }\nmod b { fn dup() {} }\nfn unique_keep() {}\n";
+    let untouched_src = "mod x { fn dup() {} }\nmod y { fn dup() {} }\n";
+    std::fs::write(&edited, edited_src).unwrap();
+    std::fs::write(&untouched, untouched_src).unwrap();
+    crate::index_parser(&root, &db).unwrap();
+    let initial = fn_rows(&db);
+    let old_max = initial.iter().map(|r| r.3).max().unwrap();
+
+    // Unchanged sync preserves every ID, including duplicate names in both files.
+    sync(&root, &db).unwrap();
+    assert_eq!(fn_rows(&db), initial);
+
+    let old_unique = initial
+        .iter()
+        .find(|(p, n, ..)| p == "edited.rs" && n == "unique_keep")
+        .unwrap()
+        .3;
+    let old_untouched: Vec<(String, i64, i64)> = initial
+        .iter()
+        .filter(|(p, ..)| p == "untouched.rs")
+        .map(|(_, n, l, id)| (n.clone(), *l, *id))
+        .collect();
+    assert_eq!(old_untouched.len(), 2);
+
+    // Shifting line numbers in edited.rs preserves unique_keep, retires ambiguous dup IDs,
+    // and keeps untouched.rs duplicate IDs intact.
+    std::fs::write(&edited, format!("// shifted\n{edited_src}")).unwrap();
+    assert_eq!(sync(&root, &db).unwrap()["sync"], "incremental");
+    let after = fn_rows(&db);
+    let new_unique = after
+        .iter()
+        .find(|(p, n, ..)| p == "edited.rs" && n == "unique_keep")
+        .unwrap()
+        .3;
+    assert_eq!(new_unique, old_unique);
+
+    let new_edited_dups: Vec<i64> = after
+        .iter()
+        .filter(|(p, n, ..)| p == "edited.rs" && n == "dup")
+        .map(|r| r.3)
+        .collect();
+    assert_eq!(new_edited_dups.len(), 2);
+    assert_ne!(new_edited_dups[0], new_edited_dups[1]);
+    for id in new_edited_dups {
+        assert!(
+            id > old_max,
+            "ambiguous duplicate reused old id {id} <= {old_max}"
+        );
+    }
+
+    let new_untouched: Vec<(String, i64, i64)> = after
+        .iter()
+        .filter(|(p, ..)| p == "untouched.rs")
+        .map(|(_, n, l, id)| (n.clone(), *l, *id))
+        .collect();
+    assert_eq!(new_untouched, old_untouched);
+
+    let clean = dir.path().join("clean.db");
+    crate::index_parser(&root, &clean).unwrap();
+    assert_eq!(graph_snapshot(&db), graph_snapshot(&clean));
+}
+
+#[test]
 fn incremental_sync_recovers_from_corrupt_facts_caches() {
     let (_dir, root, db) = small_py_graph();
     std::fs::write(facts_path(&db), b"corrupt sqlite bytes").unwrap();

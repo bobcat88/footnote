@@ -17,6 +17,7 @@ pub mod read;
 pub mod refactor;
 pub mod scip;
 pub(crate) mod stakes;
+mod symbol_ids;
 pub mod sync;
 pub mod telemetry;
 pub(crate) mod ts;
