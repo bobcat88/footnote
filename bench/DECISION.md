@@ -391,6 +391,32 @@ rebuilding Tantivy indexes (`SCHEMA_VERSION` stays `4`) or regressing Footnote's
     2. **LongMemEval-S stratified 60-question held-out hybrid slice (`10` per `question_type`, SHA-256 `b5a572d7111bc98c26c9f3eb3d4cf99135ce09bab61c9fa1378fea640d708a71`):** narrowed from full 500 q due to the 142,080-chunk CPU/GPU embed cost (`~75–90 min` CPU for `bekko-a8m + gte-small`, `~33 min` GPU for `jina-v5-nano`). Hit@1 rose `+0.0333` on both `bekko-a8m + gte-small` (`0.8667 -> 0.9000`, `2W/0L`, MRR@10 `0.9117 -> 0.9318`, `+0.0202 [+0.0007, +0.0461]`) and `jina-v5-nano` (`0.9000 -> 0.9333`, `3W/1L`, MRR@10 `0.9297 -> 0.9475`, `+0.0178`), while 1 single `temporal-reasoning` query (`1/60 = 0.0167`) dropped from top-5 in both models (`Hit@5 -0.0167 [-0.0500, 0.0000]`), triggering the `-0.005` single-point check.
     - **Amendment decision:** Adopt `STOPWORD_WEIGHT = 0.15` and `SECONDARY_CHUNK_BETA = 0.20` as default with no post-hoc retuning, because every large-n corpus (LoCoMo lexical + hybrid, `Alloprof` FR lexical + hybrid, `fr_en_memory_eval_v1` lexical + hybrid, LongMemEval-S full Hit@5/MRR and slice60 Hit@1/MRR) improved significantly at `+0.20 ms` p50 and `0 B` disk cost.
 
+## Dated retrieval and lexical follow-up (pre-registered 2026-12-26, #1081)
+
+This study starts from the #1065 ranking and uses its public dataset hashes and frozen development and held-out splits. Rerank only the first 16 distinct sources from the normal Footnote lexical results. Leave the suffix in its original order, and preserve original rank for ties. Verify two passes and report per-query paired differences. Freeze the following arms before reading any scores. The public lexical response exposes rank and chunk text. Use `1 / (10 + rank)` with one-based rank as the common prior for the two reranking probes.
+
+- **Freshness:** Read explicit session dates from the fixture, using the item's question date in LongMemEval-S and the last observed session day in each LoCoMo dialog as its snapshot date. LoCoMo does not supply a question date. Undated and future candidates receive no boost. Multiply the reciprocal-rank prior by `1 + 0.10 * 30 / (30 + age_days)`. The reference run has no date modifier.
+- **Lazy proximity:** Tokenize only the winning chunk of each of the top 16 distinct sources. Match at least two distinct non-stopword query terms and measure the shortest span covering all matched terms. Multiply the reciprocal-rank prior by `1 + 0.25 * coverage / (1 + (span - matched) / 8)`. This quality probe includes only returned chunks and measures its rerank work separately. Full chunk hydration and call-path cost must be measured before shipping a native scorer.
+- **Stopword weight:** Change only `STOPWORD_WEIGHT` from 0.15 to 0.05 in paired #1065 builds. Compare lexical and MIT hybrid on the frozen FR/EN Memory fixture, and lexical on LongMemEval-S and LoCoMo. The previous FR/EN fixture was already used to identify 0.05, so treat its new result as a regression guard and replication.
+
+For freshness, require at least +1 percentage point on held-out temporal plus knowledge-update Hit@1, with the paired 95% interval above zero and no regression in either category's Hit@5. For proximity and weight, require at least +1 point on either held-out corpus Hit@1 with a positive paired interval. Every candidate must avoid regressions greater than 0.5 points in overall held-out Hit@1 or Hit@5 on both corpora. The weight arm must keep FR/EN hybrid and lexical nDCG@10 within 0.005 with zero leaks. Use 10,000 paired bootstrap resamples, seed 1081. Any default change must also pass the #1065 hybrid Library and warm latency guardrails before it ships.
+
+### Result (2026-12-26)
+
+**Retain the #1065 ranker.** All three candidates missed their pre-registered quality gates. The frozen split had 349 held-out LongMemEval-S queries and 1,526 held-out LoCoMo queries. The combined temporal set contains 54 knowledge-update, 93 LongMemEval temporal, and 244 LoCoMo temporal queries. Both ranking passes agreed exactly in every arm.
+
+| Candidate | LongMemEval-S held-out Hit@1 | LoCoMo held-out Hit@1 | Combined temporal held-out Hit@1 |
+|---|---:|---:|---:|
+| Date freshness | 86.82% → 86.82% (+0.00 pp, [+0.00 pp, +0.00 pp]) | 72.15% → 72.15% (+0.00 pp, [+0.00 pp, +0.00 pp]) | 77.49% → 77.49% (+0.00 pp, [+0.00 pp, +0.00 pp]) |
+| Lazy proximity | 86.82% → 87.11% (+0.29 pp, [+0.00 pp, +0.86 pp]) | 72.15% → 71.95% (-0.20 pp, [-0.79 pp, +0.33 pp]) | 77.49% → 78.01% (+0.51 pp, [-0.51 pp, +1.53 pp]) |
+| Stopword weight 0.05 | 86.82% → 86.53% (-0.29 pp, [-1.15 pp, +0.57 pp]) | 72.15% → 72.41% (+0.26 pp, [-0.26 pp, +0.79 pp]) | 77.49% → 77.24% (-0.26 pp, [-1.02 pp, +0.51 pp]) |
+
+- **Date freshness.** Held-out Hit@1 and Hit@5 were identical in all three dated categories. The same candidate lost one net LoCoMo Hit@5 on the full held-out split. The `--as-of` override exists in the research harness. The arm missed the +1-point temporal threshold.
+- **Lazy proximity.** LongMemEval held-out Hit@5 gained one query and LoCoMo gained one net Hit@5. LoCoMo Hit@1 lost three net queries, and neither held-out dataset cleared the rank-one threshold. The Python reranking step measured 0.457 ms p50 and 0.548 ms p95 on chunks already returned by search. This measures the extra scan and sort in the probe. The cost of native hydration remains unmeasured.
+- **Stopword weight.** The two engine builds used commit `672ee28f`, the same Windows release build options (`--no-default-features --features library,memory`) and a one-line weight change. FR/EN Memory nDCG@10 was **0.6371 → 0.6497** lexical and **0.9146 → 0.9192** with `bekko-a8m + gte-small`. Both weights had zero scope or supersession leaks in 150 queries. Both corpora missed the held-out rank-one threshold.
+
+The date and proximity probes used the public lexical response and the pre-registered reciprocal-rank prior. A native scoring arm could move different ranks. Native hydration cost and hybrid Library guardrails were not assessed after all three candidates missed their selection criteria. LoCoMo uses one snapshot date per dialogue. The [sanitized receipt](../docs/assets/lexical-followup-1081.json) records the estimates, checksums and paired intervals.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
