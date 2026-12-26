@@ -15,6 +15,10 @@ section is also its GitHub release notes.
 
 - **Pre-stem EN/FR stopword downweighting and path-only multi-chunk source ranking:** Added zero-schema lexical query planning (`STOPWORD_WEIGHT = 0.15` when a query has at least two content terms, classified before English stemming to prevent collisions such as `"dans"` vs `"Dan"`, shared identically with `tail_hits`) and path-only diminishing secondary-chunk aggregation (`s_1 + 0.20*s_2 + 0.04*s_3`, top 64 live candidates, zero extra text hydration) under `per_source == 1`, improving zero-model lexical and hybrid precision across LoCoMo, `Alloprof` FR, and `fr_en_memory_eval_v1` with `0 B` index growth and `+0.20 ms` warm p50 latency (#1065, `LIB-47`).
 
+### Fixed
+
+- **A broken embedding model is no longer reloaded on every query:** after a failed load, the same model fails at once for 30 seconds; a changed manifest retries immediately (#1072).
+
 ## 0.40.0 - 2026-12-25
 
 [Visual gains report](docs/releases/v0.40.0.html) (Wave 41, MR !744; 13 issues closed).
