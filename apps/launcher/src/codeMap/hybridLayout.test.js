@@ -290,4 +290,54 @@ test("async workerFactory deduplicates concurrent calls, terminates on dispose, 
   assert.equal((await retryBytes.layoutWithMeta(dense)).engine, "elkjs-fallback");
   assert.equal((await retryBytes.layoutWithMeta(dense)).engine, "sugiyama-wasm");
   assert.equal(loads, 2);
+
+  // 6. Non-function workerFactory rejected with TypeError
+  assert.throws(
+    () => createHybridLayoutEngine({ wasmBytes, elkEngine: { async layout(g) { return g; } }, workerFactory: {} }),
+    TypeError,
+  );
+
+  // 7. Coalesced concurrent dispose() awaits the same termination promise
+  let termCalls = 0;
+  let resolveTerm;
+  const coalHybrid = createHybridLayoutEngine({
+    wasmBytes,
+    elkEngine: { async layout(g) { return g; } },
+    workerFactory: () => {
+      const w = makeFakeWorker((msg, emit) => {
+        if (msg.type === "init") queueMicrotask(() => emit("message", { data: { id: msg.id, ok: true, imports: [] } }));
+        else queueMicrotask(() => emit("message", { data: { id: msg.id, ok: true, result: msg.graph } }));
+      });
+      w.terminate = () => {
+        termCalls++;
+        return new Promise((r) => { resolveTerm = r; });
+      };
+      return w;
+    },
+  });
+  await coalHybrid.layout(dense);
+  const d1 = coalHybrid.dispose();
+  const d2 = coalHybrid.dispose();
+  assert.equal(d1, d2);
+  assert.equal(termCalls, 1);
+  resolveTerm();
+  await Promise.all([d1, d2]);
+
+  // 8. Synchronous error emitted during init postMessage avoids TDZ and recovers cleanly
+  let syncSpawns = 0;
+  const syncCrash = createHybridLayoutEngine({
+    wasmBytes,
+    elkEngine: { async layout(g) { return { ...g, via: "sync-fb" }; } },
+    workerFactory: () => {
+      const idx = ++syncSpawns;
+      return makeFakeWorker((msg, emit) => {
+        if (idx === 1 && msg.type === "init") emit("error", new Error("sync boom"));
+        else if (msg.type === "init") queueMicrotask(() => emit("message", { data: { id: msg.id, ok: true, imports: [] } }));
+        else queueMicrotask(() => emit("message", { data: { id: msg.id, ok: true, result: { ...msg.graph, via: "sync-w2" } } }));
+      });
+    },
+  });
+  assert.equal((await syncCrash.layoutWithMeta(dense)).engine, "elkjs-fallback");
+  assert.equal((await syncCrash.layoutWithMeta(dense)).result.via, "sync-w2");
+  await syncCrash.dispose();
 });

@@ -13,8 +13,8 @@ import { initSugiyama } from "./sugiyama.js";
 
 export const FAST_FLAT_LAYOUT_KEY = "footnote.codemap.fastFlatLayout";
 
-// Zero-import wasm-size build of the flat Sugiyama engine (32,375 B gz9, 86,892 B raw).
-export const SUGIYAMA_WASM_SHA256 = "e3d54d2b53cc3c7e4b905dda0b43b857254967a876d256344301f559ef690b04";
+// Zero-import wasm-size build of the flat Sugiyama engine (33,250 B gz9, 89,215 B raw).
+export const SUGIYAMA_WASM_SHA256 = "53acac5dfeaf50cb266d39cbaa411a41a045f525dc9681bf7ae726b34c2fdc22";
 
 const defaultStorage = () => (typeof localStorage === "undefined" ? null : localStorage);
 
@@ -199,6 +199,7 @@ export function createHybridLayoutEngine({
   let directPromise = null;
   let workerClient = null;
   let workerClientPromise = null;
+  let disposePromise = null;
   let disposed = false;
   let lastEngine = null;
   const counts = {
@@ -238,11 +239,13 @@ export function createHybridLayoutEngine({
             terminateQuietly(worker);
             throw new Error("hybrid layout engine disposed");
           }
-          let client;
+          let crashed = false;
+          let client = null;
           client = createWorkerClient(worker, bytes, {
             expectedSha256,
             onCrash: () => {
-              if (workerClient === client) workerClient = null;
+              crashed = true;
+              if (client && workerClient === client) workerClient = null;
               if (workerClientPromise === createdPromise) workerClientPromise = null;
             },
           });
@@ -251,6 +254,10 @@ export function createHybridLayoutEngine({
               // ignore: best-effort cleanup after concurrent dispose
             });
             throw new Error("hybrid layout engine disposed");
+          }
+          if (crashed) {
+            if (workerClientPromise === createdPromise) workerClientPromise = null;
+            throw new Error("sugiyama worker crashed during init");
           }
           workerClient = client;
           return client;
@@ -286,14 +293,22 @@ export function createHybridLayoutEngine({
     return eng.elkLayout(graph);
   }
 
-  async function dispose() {
+  function dispose() {
+    if (disposePromise) return disposePromise;
     disposed = true;
     const client = workerClient;
     workerClient = null;
     workerClientPromise = null;
-    if (client) {
-      await client.dispose();
+    if (!client) {
+      disposePromise = Promise.resolve();
+      return disposePromise;
     }
+    try {
+      disposePromise = Promise.resolve(client.dispose());
+    } catch (err) {
+      disposePromise = Promise.reject(err);
+    }
+    return disposePromise;
   }
 
   async function terminateWorker() {
