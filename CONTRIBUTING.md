@@ -117,3 +117,80 @@ Keep the model in the README true. New tools must be read-only over MCP; anythin
 ## Merge requests
 
 One topic per merge request, tracked by a GitLab issue, with the evidence in the description. Commits follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, 72 characters at most (a merge request title, 60), with `type` one of `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style` or `revert` (`scripts/check-commits.py` checks it). Those types decide the next version: [docs/VERSIONING.md](docs/VERSIONING.md). New to the code? Issues labelled [good first issue](https://gitlab.com/johanproust/footnote/-/labels?search=good+first+issue) are small and self-contained. Issue structure, Epic nesting, and AI attribution rules are documented in [docs/ISSUE-RULES.md](docs/ISSUE-RULES.md) and tracked with `python scripts/agent_metrics.py`; Rust code follows [docs/RUST-RULES.md](docs/RUST-RULES.md). AI agents filing issues, comments, or merge requests sign them with their agent name, model, and logo (see [docs/AGENT-SIGNATURES.md](docs/AGENT-SIGNATURES.md)).
+
+## When a CI job does not run
+
+A merge request pipeline runs `mr:commits`, plus `test:release-job` when `.gitlab-ci.yml` or
+`scripts/test_github_release_job.py` changes. A red or waiting job does not always mean your change is wrong.
+
+### Find the cause
+
+Open the job page, or list the pipeline's jobs with their `failure_reason` and `queued_duration`:
+
+```bash
+glab api "projects/:id/pipelines/<pipeline-id>/jobs"
+```
+
+| What you see | What it means | What to do |
+|---|---|---|
+| `ci_quota_exceeded`: failed in 0 s, empty log | The hosted compute quota is used up. No script ran. | Check locally. Retry only after the quota is back or the job points at your own runner. |
+| `stuck_pending_no_matching_runners` | No available runner has the job's tag. No script ran. | Check the runner variables below and that the runner is online. |
+| `runner_interrupted` | The runner stopped the job before it finished. This says nothing about your change. | Retry that job once. The automatic retry in `.gitlab-ci.yml` does not list this reason. |
+| `pending` for a long time, no `failure_reason` | The job is queued for a shared runner. It can wait over an hour for a script that takes seconds. | Wait, or check locally. |
+| `script_failure`, with an error in the log | A real failure. | Fix it, then push. |
+
+`installer:windows` is manual and allowed to fail in merge request pipelines, so a quota failure there does not fail the
+pipeline. In a release tag pipeline it is not allowed to fail.
+
+### Check locally
+
+For `mr:commits`:
+
+```bash
+git fetch origin
+python scripts/check-commits.py origin/main
+python scripts/check-commits.py --mr-title "<merge request title>"
+python scripts/next-version.py --check
+```
+
+For `test:release-job`. It needs `sh` and `jq`; without `FOOTNOTE_REQUIRE_JQ=1`, a missing tool skips the tests instead
+of failing:
+
+```bash
+FOOTNOTE_REQUIRE_JQ=1 python scripts/test_github_release_job.py
+```
+
+The full repository gate, which CI does not run:
+
+```bash
+bash scripts/check.sh --full
+```
+
+A local pass does not change the job's status in GitLab. Put the commands and their output in the merge request
+description.
+
+### Use your own runner
+
+In **Settings > CI/CD > Variables**, set `LINUX_RUNNER`, `WINDOWS_RUNNER` or both to your runner's tag. They replace the
+hosted defaults, `saas-linux-small-amd64` and `saas-windows-medium-amd64`. Leave **Protect variable** off, or merge
+request pipelines on unprotected branches will not see it.
+
+- The Linux runner needs the Docker executor, because the jobs name their images. `docker:image` also needs privileged
+  mode.
+- The Windows jobs are written for Windows Server 2022: Windows PowerShell 5.1, the Visual Studio C++ Build Tools and
+  CMake, and rights to install LLVM. `install-smoke:windows` also needs Docker.
+- The variables apply to release pipelines too, so the runner would see the signing key and the other release secrets.
+  Use a machine you trust with them, or delete the variables before a release.
+
+After setting a variable, start a new merge request pipeline (the merge request's **Pipelines** tab, **Run pipeline**).
+An existing job keeps the tag it was created with. Delete the variables to go back to the hosted runners.
+
+### Avoid duplicate pipelines while the quota is used up
+
+- To rerun a check, retry the job inside its merge request pipeline. **Build > Pipelines > Run pipeline** starts a
+  separate web pipeline: it has no `mr:commits`, and its Linux install smoke tests start on their own.
+- Each push to an open merge request starts another pipeline. Check locally first, then push once.
+- Cancel the pending pipelines that a newer push has replaced.
+- Do not retry a `ci_quota_exceeded` job until the quota is back or a runner variable is set. With a new variable, start a
+  new pipeline instead.
+- To release without hosted CI, follow [Local release](docs/VERSIONING.md#local-release-bypassing-gitlab-ci).
