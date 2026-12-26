@@ -3,6 +3,7 @@ use super::{
     merge_test_roles, normalize_rel_path, package, scip, short_name, sweep_temps, sync, ts,
     unique_temp_path, validate_scip_doc,
 };
+use crate::symbol_ids::{HIGH_WATER_KEY, SymbolIds};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -781,8 +782,15 @@ pub(crate) fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    let (counts, mut conn) =
-        write_known_open(&building, b.root, &b.docs, b.origin, &flags, &known)?;
+    // A full index is also the recovery path for an unreadable graph. Preserve IDs
+    // when the previous graph can supply them, then release it before the rename.
+    let previous = crate::query::open_read_only(b.db)
+        .ok()
+        .and_then(|graph| SymbolIds::read(&graph).ok())
+        .unwrap_or_default();
+    let (counts, mut conn) = write_known_open(
+        &building, b.root, &b.docs, b.origin, &flags, &known, previous,
+    )?;
     // Change tracking needs the parser's view of every file; a compiler graph whose parser pass failed stays untracked.
     if let Some(p) = &b.parsed {
         let canon_root = std::fs::canonicalize(b.root).ok();
@@ -1234,7 +1242,15 @@ pub(crate) fn write(
     origin: &str,
     compiler: &[bool], // per document: from the compiler's index; the others' links are graded `resolved`
 ) -> Result<(usize, usize, usize)> {
-    write_known(db, root, docs, origin, compiler, &HashMap::new())
+    write_known(
+        db,
+        root,
+        docs,
+        origin,
+        compiler,
+        &HashMap::new(),
+        SymbolIds::default(),
+    )
 }
 
 /// Depth-2 block prefix matching `src/hook/workspace.rs::code_block_depth2`.
@@ -1263,21 +1279,23 @@ pub(crate) fn write_known(
     origin: &str,
     compiler: &[bool],
     known: &HashMap<String, String>,
+    previous: SymbolIds,
 ) -> Result<(usize, usize, usize)> {
-    let (counts, mut conn) = write_known_open(db, root, docs, origin, compiler, known)?;
+    let (counts, mut conn) = write_known_open(db, root, docs, origin, compiler, known, previous)?;
     sync::record_pending_on_conn(db, &mut conn)?;
     drop(conn);
     Ok(counts)
 }
 
 /// `write_known`, returning the open write connection on `<building>` so `sync::record_on_conn` reuses its cache and locks.
-pub(crate) fn write_known_open(
+fn write_known_open(
     db: &Path,
     root: &Path,
     docs: &[scip::Document],
     origin: &str,
     compiler: &[bool],
     known: &HashMap<String, String>,
+    mut previous: SymbolIds,
 ) -> Result<((usize, usize, usize), Connection)> {
     let mut c = Connection::open(db)?;
     // `.building` is disposable and atomically renamed into `db` only after commit, so skip journal/fsync overhead.
@@ -1327,7 +1345,7 @@ pub(crate) fn write_known_open(
     {
         let mut add_file = tx.prepare("INSERT INTO files(path, sha256) VALUES(?1, ?2)")?;
         let mut add_sym = tx.prepare(
-            "INSERT INTO symbols(scip, name, kind, signature, file_id, line, end_line) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         )?;
         for (di, (_, d, rel, sha)) in valid_docs.iter().enumerate() {
             add_file.execute(params![rel, sha])?;
@@ -1338,14 +1356,15 @@ pub(crate) fn write_known_open(
                 summary_blocks.insert(block.into_owned());
             }
             let file_members = members(d);
-            for o in d
+            let mut seen_symbols = HashSet::new();
+            let definitions: Vec<_> = d
                 .occurrences
                 .iter()
                 .filter(|o| o.roles & scip::DEFINITION != 0 && !o.symbol.starts_with("local "))
-            {
-                if own.contains_key(&(di, o.symbol.as_str())) {
-                    continue;
-                }
+                .filter(|o| seen_symbols.insert(o.symbol.as_str()))
+                .collect();
+            let retained = previous.for_file(rel, sha, &definitions);
+            for o in definitions {
                 // Already defined in another file: stored again under a name that carries this file.
                 let scip = if ids.contains_key(o.symbol.as_str()) {
                     format!("{} @{}", o.symbol, rel)
@@ -1365,7 +1384,12 @@ pub(crate) fn write_known_open(
                     kind(&o.symbol)
                 };
                 let end = o.enclosing.unwrap_or(o.range)[2];
+                let id = match retained.get(o.symbol.as_str()) {
+                    Some(&id) => id,
+                    None => previous.allocate()?,
+                };
                 add_sym.execute(params![
+                    id,
                     scip,
                     name,
                     sym_kind,
@@ -1377,7 +1401,6 @@ pub(crate) fn write_known_open(
                 if sym_kind != "module" {
                     summary_symbols += 1;
                 }
-                let id = tx.last_insert_rowid();
                 ids.entry(&o.symbol).or_insert(id);
                 own.insert((di, &o.symbol), id);
             }
@@ -1483,6 +1506,7 @@ pub(crate) fn write_known_open(
     }
     let summary_files = valid_docs.len();
     for (k, v) in [
+        (HIGH_WATER_KEY, previous.high_water.to_string()),
         ("summary_version", "1".to_string()),
         ("summary_files", summary_files.to_string()),
         ("summary_blocks", summary_blocks.len().to_string()),
@@ -1497,6 +1521,61 @@ pub(crate) fn write_known_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_duplicate_ids_follow_their_files_when_doc_order_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a.rs", "b.rs"];
+        let mut docs: Vec<_> = files
+            .into_iter()
+            .map(|path| scip::Document {
+                path: path.into(),
+                occurrences: vec![scip::Occurrence {
+                    symbol: "rust-analyzer cargo demo 0.1.0 shared().".into(),
+                    roles: scip::DEFINITION,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let known = files
+            .into_iter()
+            .map(|path| (path.into(), "sha".into()))
+            .collect();
+        let (_, before) = write_known_open(
+            &dir.path().join("before.db"),
+            dir.path(),
+            &docs,
+            "compiler",
+            &[true; 2],
+            &known,
+            SymbolIds::default(),
+        )
+        .unwrap();
+        docs.reverse();
+        let (_, after) = write_known_open(
+            &dir.path().join("after.db"),
+            dir.path(),
+            &docs,
+            "compiler",
+            &[true; 2],
+            &known,
+            SymbolIds::read(&before).unwrap(),
+        )
+        .unwrap();
+        let stored = |connection: &Connection, path: &str| {
+            connection.query_row(
+                "SELECT s.id, s.scip FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = ?1",
+                [path], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            ).unwrap()
+        };
+        for path in files {
+            let (before_id, before_symbol) = stored(&before, path);
+            let (after_id, after_symbol) = stored(&after, path);
+            assert_ne!(before_symbol, after_symbol, "{path}");
+            assert_eq!(before_id, after_id, "{path}");
+        }
+    }
 
     #[test]
     fn a_full_rebuild_leaves_nothing_for_vacuum_to_reclaim() {

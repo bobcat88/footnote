@@ -1307,7 +1307,6 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         let flags = vec![false; pdocs.len()];
         (pdocs, flags, rows)
     };
-    old.close();
     let reparsed = rows.iter().filter(|r| r.kind == DocKind::Reparsed).count();
     let building = crate::unique_temp_path(db, "building")?;
     let mut guard = crate::TempFileGuard::new(building.clone());
@@ -1330,6 +1329,14 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
     changed_list.sort_unstable();
     changed_list.dedup();
     let (counts, rec) = phase("write", || -> Result<_> {
+        let previous = {
+            let graph = old.graph.borrow();
+            let connection = graph
+                .as_ref()
+                .context("old graph connection unexpectedly closed")?;
+            crate::symbol_ids::SymbolIds::read(connection)?
+        };
+        old.close();
         let pending = PendingRecordGuard::install(
             &building,
             OwnedRecord {
@@ -1340,7 +1347,15 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
                 truncated: parsed.truncated,
             },
         );
-        let counts = crate::write_known(&building, root, &docs, &old.origin, &flags, &known)?;
+        let counts = crate::write_known(
+            &building,
+            root,
+            &docs,
+            &old.origin,
+            &flags,
+            &known,
+            previous,
+        )?;
         let rec = pending.finish()?;
         Ok((counts, rec))
     })?;

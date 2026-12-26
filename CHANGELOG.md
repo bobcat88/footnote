@@ -7,6 +7,10 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Code graph syncs and rebuilds preserve IDs for compiler symbols in the same file and uniquely identifiable parser symbols whose line numbers shift. IDs of deleted symbols are retired for the lifetime of the graph (#1109).
+
 ### Added
 
 - **Opt-in local cross-encoder reranking:** Added two commercial-safe (`Apache-2.0`) reranker recipes — `bge-reranker-v2-m3` (`Q8_0` GGUF via GGUF runtime ABI v3 with discrete Vulkan/Metal GPU and CPU fallback, recommended) and `mmarco-mminilm-l12` (`INT8` ONNX CPU, best on short chunks) — using fixed z-score blending (`z_hyb + w * z_ce`), off by default (`0` latency, RAM, or GPU init when unset). Available via `--reranker` / `--rerank-pool` on `footnote search` and `footnote memory-recall`, `reranker` / `rerank_pool` on `search --batch -`, `library.reranker`, and installed-name-only `reranker` on MCP `footnote_recall`. On sealed held-out suites (`LIB-51`, `5,898` queries), `bge-reranker-v2-m3` lifted `LoCoMo` Hit@1 by +6.23 pp (default pair) and +4.98 pp (`jina-v5-nano`), `Alloprof` FR `nDCG@10` by +0.0298, `SciFact` test by +0.0147, and `fr_en_memory_eval_v1` `nDCG@10` by +0.0307 (abstention AUROC `0.9903`, `0/150` leaks); `mmarco-mminilm-l12` gained on `LoCoMo`, `Alloprof`, and `fr_en_memory_eval_v1` while dropping `LongMemEval-S` Hit@1 by -1.15 pp under 90.4% truncation at `max_length = 384` (#1101).
