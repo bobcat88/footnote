@@ -1,8 +1,12 @@
 """Tests for the pure helpers in `scripts/ram_bench.py`: `python -m unittest scripts/test_ram_bench.py`."""
 import hashlib
+import io
+import json
+import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -138,10 +142,6 @@ class EnvSeedAndCompareTests(unittest.TestCase):
         self.assertEqual(len({m["text"] for m in m20}), 20)
 
     def test_compare_subcommand_flags_ws_and_priv_regressions(self):
-        import io
-        import json
-        from contextlib import redirect_stdout
-
         before = {
             "medians_mb": {
                 "a": {"ws": 20.0, "priv": 10.0},
@@ -186,6 +186,76 @@ class EnvSeedAndCompareTests(unittest.TestCase):
             self.assertFalse(parsed["passed"])
             flagged = {(r["metric"], r["field"]) for r in parsed["regressions"]}
             self.assertEqual(flagged, {("b.warm", "ws"), ("b.warm", "priv")})
+
+
+class GgufOptionTests(unittest.TestCase):
+    """`--model` / `--gguf`, against a fake state folder and a mocked engine run."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name).resolve()
+        self.models = self.root / "models"
+        for name, manifest in (("jina-v5-nano", {"runtime": "llama.cpp"}), ("other-gguf", {"runtime": "llama.cpp"}),
+                               ("gte-small", {"files": {}})):
+            (self.models / name).mkdir(parents=True)
+            (self.models / name / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        plugin = self.root / "plugins" / "gguf-runtime"
+        plugin.mkdir(parents=True)
+        (plugin / "installed.json").write_text("{}", encoding="utf-8")
+        self.engine = self.root / "footnote"
+        self.engine.write_bytes(b"engine")
+
+    def run_main(self, *extra):
+        row = {"ws": 30.0, "priv": 10.0}
+        state = {k: row for k in ("cold", "warm", "proxy", "unloaded")}
+        with mock.patch.object(rb, "Bench") as bench, redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            bench.return_value.state_b.return_value = {**state, "exited_after_s": 1.0}
+            rc = rb.main(["--engine", str(self.engine), "--models-dir", str(self.models), "--runs", "1", "--only", "b", *extra])
+        self.assertEqual(rc, 0)
+        return bench.call_args.kwargs, json.loads(out.getvalue())
+
+    def test_default_run_keeps_the_pair_and_the_json_schema(self):
+        kwargs, payload = self.run_main()
+        self.assertIsNone(kwargs["gguf"])
+        self.assertIsNone(kwargs["runtime_dir"])
+        self.assertEqual(set(payload), {"platform", "engine_bytes", "engine_sha256", "medians_mb", "runs",
+                                        "idle_seconds", "memories"})
+
+    def test_model_flags_select_the_gguf_model_and_only_add_a_key(self):
+        _, base = self.run_main()
+        for flags, name in ((["--gguf"], "jina-v5-nano"), (["--model", "other-gguf"], "other-gguf"),
+                            (["--model", str(self.models / "other-gguf")], "other-gguf")):
+            kwargs, payload = self.run_main(*flags)
+            self.assertEqual(kwargs["gguf"], self.models / name)
+            self.assertEqual(kwargs["runtime_dir"], self.root)
+            self.assertEqual(payload["models"], [name])
+            self.assertEqual(set(payload), set(base) | {"models"})
+            self.assertEqual(rb.flatten_ram_metrics(payload), rb.flatten_ram_metrics(base))
+
+    def test_bad_gguf_configuration_is_refused(self):
+        for flags, message in ((["--model", "gte-small"], "not a GGUF model"),
+                               (["--model", "missing"], "no readable manifest"),
+                               (["--gguf", "--runtime-dir", str(self.models)], "gguf-runtime is not installed"),
+                               (["--runtime-dir", str(self.root)], "--runtime-dir needs --model")):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_main(*flags)
+            self.assertIn(message, str(cm.exception))
+
+    def test_bench_writes_one_model_and_keeps_state_in_its_temp_folder(self):
+        with mock.patch.object(rb.Bench, "run_cli") as run_cli:
+            b = rb.Bench(self.engine, self.models, self.root, 5, gguf=self.models / "jina-v5-nano", runtime_dir=self.root)
+        self.addCleanup(shutil.rmtree, b.root, True)
+        config = json.loads((b.state / "memory.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["models"], [(self.models / "jina-v5-nano").as_posix()])
+        self.assertEqual(b.env["FOOTNOTE_STATE_DIR"], str(b.state))
+        self.assertEqual(b.env["FOOTNOTE_RUNTIME_DIR"], str(self.root))
+        self.assertEqual(run_cli.call_args.args, ("remember", "--model", str(self.models / "jina-v5-nano")))
+
+    def test_warm_row_without_a_loaded_model_is_refused(self):
+        rb.check_model_loaded({"ws": 19.0}, {"ws": 200.0})
+        with self.assertRaises(SystemExit):
+            rb.check_model_loaded({"ws": 19.0}, {"ws": 19.4})
 
 
 if __name__ == "__main__":

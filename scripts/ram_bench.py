@@ -16,7 +16,11 @@ States, each repeated --runs times (median reported):
                                     #391), and with a daemon already up
   e  library index, small corpus    peak of `index` (keyword) and of `rebuild-embeddings` (embedding the pair)
 
+`--model` (alias `--gguf`) swaps the pair for one opt-in GGUF model. The model and the installed gguf-runtime plugin are read
+through FOOTNOTE_RUNTIME_DIR (a read-only override); everything written still goes to the temp state folder.
+
     python scripts/ram_bench.py --engine target/release/footnote.exe --runs 3 --json out.json
+    python scripts/ram_bench.py --gguf                       # jina-v5-nano instead of the shipped pair
 """
 import argparse
 import ctypes
@@ -39,7 +43,10 @@ from _common import file_sha256_and_size as sha256_file  # noqa: E402
 
 MB = 1024 * 1024
 PAIR = ("bekko-a8m", "gte-small")
+GGUF_DEFAULT = "jina-v5-nano"
 QUERY = "how are releases published"
+SEED_SCOPE = "demo"
+LOADED_MIN_MB = 20  # a warm daemon that grew less than this never loaded an embedding model
 BASE_SEED_MEMORIES = (
     ("The release pipeline runs on protected v tags and publishes the installer.", "fact"),
     ("Prefer small commits with conventional messages.", "preference"),
@@ -49,7 +56,7 @@ BASE_SEED_MEMORIES = (
 )
 
 
-def build_bench_env(state_dir, base_env=None, embed_device=None):
+def build_bench_env(state_dir, base_env=None, embed_device=None, runtime_dir=None):
     """Strip inherited FOOTNOTE_* vars (including runtime/plugins/models overrides) and pin FOOTNOTE_EMBED_DEVICE=cpu unless explicitly overridden."""
     src = os.environ if base_env is None else base_env
     inherited_device = src.get("FOOTNOTE_EMBED_DEVICE")
@@ -59,7 +66,31 @@ def build_bench_env(state_dir, base_env=None, embed_device=None):
     env["FOOTNOTE_STATE_DIR"] = str(state_dir)
     env["FOOTNOTE_NO_LIVE_FETCH"] = "1"
     env["FOOTNOTE_EMBED_DEVICE"] = embed_device or inherited_device or "cpu"
+    if runtime_dir:
+        env["FOOTNOTE_RUNTIME_DIR"] = str(runtime_dir)
     return env
+
+
+def resolve_gguf_model(spec, models_dir):
+    """`spec` is a model folder, or a model name under `models_dir`; its manifest must select the llama.cpp runtime."""
+    path = Path(spec)
+    if not (path / "manifest.json").is_file():
+        path = Path(models_dir) / spec
+    try:
+        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        sys.exit(f"no readable manifest for GGUF model {spec!r}: {err}")
+    if manifest.get("runtime") != "llama.cpp":
+        sys.exit(f"model {spec!r} is not a GGUF model (manifest runtime is not llama.cpp)")
+    return path.resolve()
+
+
+def resolve_gguf_runtime(runtime_dir, models_dir):
+    """The state-shaped folder holding `plugins/gguf-runtime`; by default the parent of the models folder."""
+    root = Path(runtime_dir).resolve() if runtime_dir else Path(models_dir).resolve().parent
+    if not (root / "plugins" / "gguf-runtime" / "installed.json").is_file():
+        sys.exit(f"gguf-runtime is not installed under {root}; pass --runtime-dir")
+    return root
 
 
 def build_seed_memories(count):
@@ -72,7 +103,7 @@ def build_seed_memories(count):
         else:
             kind = kinds[i % len(kinds)]
             text = f"Synthetic RAM benchmark memory #{i:04d} covering topic {i % 37} and release pipeline hygiene."
-        out.append({"text": text, "kind": kind, "scope": "demo", "observed_at": "2026-11-30"})
+        out.append({"text": text, "kind": kind, "scope": SEED_SCOPE, "observed_at": "2026-11-30"})
     return out
 
 
@@ -300,6 +331,12 @@ def _default_models():
     return str(base / "footnote/models")
 
 
+def check_model_loaded(cold, warm):
+    """Stop rather than report a warm row measured without the embedding model (missing runtime, no hits, load failure)."""
+    if warm["ws"] - cold["ws"] < LOADED_MIN_MB:
+        sys.exit(f"no embedding model loaded after recall (daemon {cold['ws']} -> {warm['ws']} MB working set)")
+
+
 def mb(x):
     return round(x / MB, 1)
 
@@ -328,19 +365,22 @@ class Peak(threading.Thread):
 
 
 class Bench:
-    def __init__(self, engine, models, corpus, idle, memories=5, embed_device=None):
+    def __init__(self, engine, models, corpus, idle, memories=5, embed_device=None, gguf=None, runtime_dir=None):
         self.engine, self.models, self.corpus, self.idle = Path(engine).resolve(), Path(models), Path(corpus), idle
         self.root = Path(tempfile.mkdtemp(prefix="fnram-"))
         self.state = self.root / "state"
         self.db = self.root / "memory.db"
         self.live = []  # every Popen we start, so cleanup never misses one
         self.state.mkdir()
-        pair = [(self.models / n).as_posix() for n in PAIR]
-        self.pair, self.auto = pair, []
+        self.specs = [Path(gguf)] if gguf else [self.models / n for n in PAIR]
+        self.pair, self.auto = [p.as_posix() for p in self.specs], []
         self.configure(True)
-        self.env = build_bench_env(self.state, embed_device=embed_device)
+        self.env = build_bench_env(self.state, embed_device=embed_device, runtime_dir=runtime_dir)
         mems = build_seed_memories(memories)
-        self.run_cli("remember", *[a for n in PAIR for a in ("--model", str(self.models / n))], stdin=json.dumps(mems))
+        self.run_cli("remember", *self.model_args(), stdin=json.dumps(mems))
+
+    def model_args(self):
+        return [a for p in self.specs for a in ("--model", str(p))]
 
     def configure(self, resident):
         """`resident` off keeps an MCP server in-process (the pre-#391 behaviour, as a reference); on lets it start the daemon."""
@@ -454,7 +494,8 @@ class Bench:
                 return msg
 
     def recall(self, p):
-        r = self.rpc(p, "tools/call", {"name": "footnote_recall", "arguments": {"query": QUERY, "mode": "hybrid", "limit": 3}})
+        r = self.rpc(p, "tools/call", {"name": "footnote_recall", "arguments": {
+            "query": QUERY, "mode": "hybrid", "limit": 3, "project": SEED_SCOPE}})
         text = json.dumps(r)
         if "error" in r and "result" not in r:
             sys.exit(f"recall failed: {text[:300]}")
@@ -501,6 +542,7 @@ class Bench:
         assert not self.in_process(mcp), "the MCP front-end did not find the daemon"
         self.recall(mcp)
         out["warm"] = sample([d.pid])
+        check_model_loaded(out["cold"], out["warm"])
         out["proxy"] = sample([mcp.pid])
         time.sleep(self.idle + 8)  # the session is open but unused: the models unload, the process stays
         out["unloaded"] = sample([d.pid])
@@ -575,7 +617,7 @@ class Bench:
         sub = self.root / "corpus.db"
         for name, args in (
             ("index", ["index", "--root", str(self.corpus), "--allow", str(self.corpus)]),
-            ("embed", ["rebuild-embeddings", *[a for n in PAIR for a in ("--model", str(self.models / n))]]),
+            ("embed", ["rebuild-embeddings", *self.model_args()]),
         ):
             p = subprocess.Popen([str(self.engine), "--db", str(sub), *args], env=self.env, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.PIPE, text=True)
@@ -663,7 +705,10 @@ def main(argv=None):
         return cmd_compare(raw_argv[1:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", default=_default_engine())
-    ap.add_argument("--models", default=_default_models())
+    ap.add_argument("--models", "--models-dir", default=_default_models())
+    ap.add_argument("--model", "--gguf", dest="gguf", nargs="?", const=GGUF_DEFAULT, metavar="NAME|DIR",
+                    help=f"benchmark this GGUF model instead of the shipped pair (bare flag: {GGUF_DEFAULT})")
+    ap.add_argument("--runtime-dir", help="with --model: folder holding plugins/gguf-runtime (default: parent of --models)")
     ap.add_argument("--corpus", default=str(Path(__file__).resolve().parent.parent / "docs"), help="folder to index for state e")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--idle", type=int, default=10, help="daemon idle seconds used for the test (the default is 1800)")
@@ -677,6 +722,10 @@ def main(argv=None):
         sys.exit("--memories must be >= 1")
     if os.name != "nt" and not sys.platform.startswith("linux"):
         sys.exit("Windows or Linux only")
+    if a.runtime_dir and not a.gguf:
+        sys.exit("--runtime-dir needs --model")
+    gguf = resolve_gguf_model(a.gguf, a.models) if a.gguf else None
+    runtime_dir = resolve_gguf_runtime(a.runtime_dir, a.models) if gguf else None
     engine_sha256, engine_bytes = check_engine_binary(a.engine, a.assert_not_sha256)
     runs = {k: [] for k in "abc d e".replace(" ", "")}
     runs["c2"] = []
@@ -690,7 +739,8 @@ def main(argv=None):
             runs["a"].append(t)
             time.sleep(1)
     for i in range(a.runs):
-        b = Bench(a.engine, a.models, a.corpus, a.idle, memories=a.memories, embed_device=a.embed_device)
+        b = Bench(a.engine, a.models, a.corpus, a.idle, memories=a.memories, embed_device=a.embed_device,
+                  gguf=gguf, runtime_dir=runtime_dir)
         try:
             for k, fn in (("b", b.state_b), ("c", b.state_c), ("c3", b.state_c3), ("c2", b.state_c2), ("d", b.state_d), ("e", b.state_e)):
                 if k[0] in a.only:
@@ -721,6 +771,8 @@ def main(argv=None):
         "idle_seconds": a.idle,
         "memories": a.memories,
     }
+    if gguf:
+        payload["models"] = [gguf.name]
     print(json.dumps(payload, indent=1))
     if a.json:
         Path(a.json).write_text(json.dumps({**payload, "runs": runs}, indent=1))
