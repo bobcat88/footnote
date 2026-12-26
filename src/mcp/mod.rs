@@ -1784,6 +1784,36 @@ pub(crate) fn resolve_mcp_root(args: &Value, session_root: Option<&Path>) -> Res
     }
 }
 
+/// A `footnote_remember` call that saves, shown after an argument error (#1068).
+#[cfg(feature = "memory")]
+const REMEMBER_EXAMPLE: &str = r#"{"memories":[{"text":"Uses tabs","kind":"fact","scope":"my-project","observed_at":"2026-01-31"}]}"#;
+
+/// Adds a one-line example to an argument error of `footnote_get` or `footnote_remember`; "not found", storage and
+/// other errors are unchanged.
+fn with_example(name: &str, error: anyhow::Error) -> anyhow::Error {
+    let example = match name {
+        "footnote_get" => r#"{"id":[12,34],"kind":"chunk"}"#,
+        #[cfg(feature = "memory")]
+        "footnote_remember" => REMEMBER_EXAMPLE,
+        _ => return error,
+    };
+    let message = format!("{error:#}");
+    let argument_error = [
+        "`",
+        "unknown argument",
+        "expected a JSON array",
+        "each `code`",
+        "at most",
+    ]
+    .iter()
+    .any(|start| message.starts_with(start));
+    if argument_error {
+        anyhow::anyhow!("{message}; e.g. {example}")
+    } else {
+        error
+    }
+}
+
 #[cfg_attr(not(feature = "memory"), allow(unused_variables))]
 fn dispatch(
     shared: &Shared,
@@ -1799,7 +1829,7 @@ fn dispatch(
     }
     let session_project = session_meta.project.as_deref();
     let db = shared.db.as_path();
-    known_args(name, args)?;
+    known_args(name, args).map_err(|e| with_example(name, e))?;
     // Every product at once (`footnote find`): each one applies its own switch, so no single product gate here (#344).
     if name == "footnote_recall" && args["all"] == true {
         return joined_recall_response(db, args, session_meta);
@@ -1841,7 +1871,7 @@ fn dispatch(
         // Not listed in tools/list: the memory hook's per-prompt recall through the resident daemon (models stay loaded).
         #[cfg(feature = "memory")]
         "footnote_memory_recall" => memory_recall(db, args),
-        "footnote_get" => get_tool(db, args, session_meta),
+        "footnote_get" => get_tool(db, args, session_meta).map_err(|e| with_example(name, e)),
         // Backward-compatible alias for `footnote_get(kind="record")`.
         "footnote_get_record" => {
             let c = read_db(db)?;
@@ -1903,7 +1933,8 @@ fn dispatch(
                 handoff_context.as_deref(),
                 mode,
                 external,
-            )?;
+            )
+            .map_err(|e| with_example(name, e))?;
             if mode == crate::memory::AsyncEmbedMode::OptInAsync
                 && !models.is_empty()
                 && report["embeddings"]["pending_count"].as_u64().unwrap_or(0) > 0
