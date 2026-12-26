@@ -12,6 +12,10 @@
 //! the live memories. Global and personal memories are never sent and never merged. Every retirement is a `forget` and
 //! every merge a supersession, so `footnote memory-restore <id>` brings them back (a merge comes back whole).
 //!
+//! An encrypted store (#1134) is never sent to an agent, scheduled or not: only the deterministic rules run. No merge
+//! proposal is written or applied for it, since the proposal file is plaintext, and the stale-anchor list, which quotes
+//! memory text, stays out of its report.
+//!
 //! Scheduling: no OS scheduler. SessionStart starts a due run in the background (`--scheduled`). A failed run (no tokens
 //! left, CLI missing, timeout) is retried once a day, up to 7 times, then waits for the next interval with a warning.
 use anyhow::{Context, Result};

@@ -397,6 +397,13 @@ fn canonical_db(db: &Path) -> Option<PathBuf> {
     Some(found)
 }
 
+/// Whether `db` is an encrypted store, also when reached through a link: its memory text must not leave it as plaintext
+/// or as a guessable digest in a state file (#1134).
+pub(crate) fn encrypted_store(db: &Path) -> bool {
+    crate::app::personal_dir(db).is_some()
+        || canonical_db(db).is_some_and(|canon| crate::app::personal_dir(&canon).is_some())
+}
+
 pub(crate) fn valid_session(session: &str) -> bool {
     session.len() == 36
         && session.bytes().enumerate().all(|(index, byte)| {
@@ -432,6 +439,9 @@ pub(crate) struct Delivery {
     /// Fails closed: readers return `None` and writers keep it ambiguous.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     ambiguous: bool,
+    /// Of an encrypted store: `shown` holds ids with zeroed digests, so hooks still skip them by id (#1134).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sealed: bool,
 }
 
 impl Delivery {
@@ -453,6 +463,7 @@ impl Delivery {
             shown: BTreeMap::new(),
             shown_docs: std::collections::BTreeSet::new(),
             ambiguous: false,
+            sealed: encrypted_store(db),
         })
     }
 
@@ -463,7 +474,19 @@ impl Delivery {
 
     #[must_use]
     pub(crate) fn matches(&self, binding: &Binding, db: &Path) -> bool {
-        binding.for_project(&self.project) && binding.key(db) == Some(self.key)
+        binding.for_project(&self.project)
+            && binding.key(db) == Some(self.key)
+            // A record an earlier release wrote for an encrypted store holds digests: never carry it forward.
+            && (self.sealed || !encrypted_store(db))
+    }
+
+    /// What `shown` keeps of a delivered text. All zeroes matches no text, so `mark` sends a sealed hit again.
+    fn digest(&self, text: &str) -> [u8; 32] {
+        if self.sealed {
+            [0; 32]
+        } else {
+            Sha256::digest(text)
+        }
     }
 
     /// Whether a hook running under `session` may inherit MCP/hook entries from this record.
@@ -533,7 +556,7 @@ impl Delivery {
             return;
         };
         if self.shown.contains_key(&id) || self.shown.len() < MAX_SHOWN_ENTRIES {
-            self.shown.insert(id, Sha256::digest(delivered));
+            self.shown.insert(id, self.digest(delivered));
         }
     }
 
@@ -549,7 +572,7 @@ impl Delivery {
         if !self.shown.contains_key(&id) && self.shown.len() >= MAX_SHOWN_ENTRIES {
             return false;
         }
-        let digest: [u8; 32] = Sha256::digest(text);
+        let digest = self.digest(text);
         if self.shown.get(&id) == Some(&digest) {
             return false;
         }
@@ -564,6 +587,7 @@ impl Delivery {
         }
         let mut changed = false;
         for (&id, &digest) in &other.shown {
+            let digest = if self.sealed { [0; 32] } else { digest };
             if self.shown.get(&id) == Some(&digest) {
                 continue;
             }
@@ -599,6 +623,40 @@ impl Delivery {
             return true;
         }
         false
+    }
+}
+
+/// A real encrypted store for tests (`FixtureKeys` is private to `footnote-memory`); dropping it deletes its
+/// credential, as `tests/personal_cli.rs` does.
+#[cfg(all(test, feature = "encryption", windows))]
+pub(crate) struct EncryptedStore {
+    pub(crate) db: PathBuf,
+}
+
+#[cfg(all(test, feature = "encryption", windows))]
+impl EncryptedStore {
+    pub(crate) fn create(dir: &Path) -> Result<Self> {
+        footnote_memory::personal_store::create_new(dir)?;
+        Ok(Self {
+            db: dir.join("memory.db"),
+        })
+    }
+}
+
+#[cfg(all(test, feature = "encryption", windows))]
+impl Drop for EncryptedStore {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
+        let Ok(id) = fs::read(self.db.with_file_name("key.id")) else {
+            return;
+        };
+        let target = format!(
+            "Footnote/PersonalMemory/v1/{}",
+            footnote_core::hex_lower(&id)
+        );
+        let wide: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 name that lives through the call.
+        unsafe { CredDeleteW(wide.as_ptr(), CRED_TYPE_GENERIC, 0) };
     }
 }
 
@@ -668,6 +726,7 @@ pub(crate) fn save_process_delivery(
                         shown: BTreeMap::new(),
                         shown_docs: std::collections::BTreeSet::new(),
                         ambiguous: true,
+                        sealed: current.sealed,
                     };
                     Some(cleared)
                 } else {
@@ -734,6 +793,7 @@ pub(crate) fn reset_process_delivery(
                 shown: BTreeMap::new(),
                 shown_docs: std::collections::BTreeSet::new(),
                 ambiguous: true,
+                sealed: e.sealed,
             }
         } else {
             let mut d = delivery.clone();
@@ -1645,6 +1705,65 @@ mod tests {
         let reloaded = load_process_delivery(&state_dir, &bind_a, &db).unwrap();
         assert!(reloaded.has_shown_doc("serde"));
         assert_eq!(reloaded.shown_docs().collect::<Vec<_>>(), vec!["serde"]);
+    }
+
+    /// #1134: the shown-log of an encrypted store keeps ids only; a SHA-256 of a short memory can be guessed.
+    #[cfg(all(feature = "encryption", windows))]
+    #[test]
+    fn an_encrypted_store_leaves_no_memory_digest_in_the_shown_log() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("memory-hook");
+        let cwd = root.path().join("repo-a");
+        fs::create_dir_all(&cwd).unwrap();
+        let store = EncryptedStore::create(&root.path().join("personal")).unwrap();
+        let db = store.db.as_path();
+        let bind = Binding::from_process(
+            ProcessIdentity {
+                pid: 4310,
+                start_time: 10_000_003,
+            },
+            "alpha",
+            &cwd,
+        )
+        .unwrap();
+        let texts = ["The PIN is 4711.", "Hook rendered fact."];
+        let digests = texts.map(|t| serde_json::to_string(&Sha256::digest(t)).unwrap());
+        let on_disk = || -> String {
+            fs::read_dir(&state_dir)
+                .unwrap()
+                .map(|e| fs::read_to_string(e.unwrap().path()).unwrap_or_default())
+                .collect()
+        };
+
+        let mut d = Delivery::new_for_session(&bind, db, "sess-1").unwrap();
+        assert!(d.note_verified(1, "alpha", texts[0]));
+        d.note(
+            &json!({"id": 2, "scope": "alpha", "text": texts[1]}),
+            texts[1],
+        );
+        save_process_delivery(&state_dir, &bind, db, &d).unwrap();
+        update_process_delivery(&state_dir, &bind, db, |d| {
+            d.note_verified(3, "alpha", texts[0])
+        })
+        .unwrap();
+
+        let saved = on_disk();
+        for digest in &digests {
+            assert!(!saved.contains(digest.as_str()), "digest on disk: {saved}");
+        }
+        // Ids are still remembered, so hooks do not repeat a memory; without a digest MCP sends the text again.
+        let loaded = load_process_delivery(&state_dir, &bind, db).unwrap();
+        assert_eq!(loaded.shown_ids().collect::<Vec<_>>(), [1, 2, 3]);
+        let mut hit = json!({"id": 1, "text": texts[0], "path": "memory:1"});
+        assert!(!loaded.mark(&mut hit));
+
+        // A record an earlier release wrote, digests and all, is not carried forward.
+        let (_, filename, _) = bind.process_filenames(db).unwrap();
+        let legacy = json!({"key": bind.key(db).unwrap(), "project": "alpha",
+            "shown": {"9": Sha256::digest(texts[0])}});
+        fs::write(state_dir.join(filename), legacy.to_string()).unwrap();
+        save_process_delivery(&state_dir, &bind, db, &d).unwrap();
+        assert!(!on_disk().contains(digests[0].as_str()));
     }
 
     #[test]
