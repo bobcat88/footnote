@@ -74,7 +74,10 @@ pub(super) const MAX_CONN_CHECKS: usize = 8;
 pub(super) const MAX_MATRICES: usize = 8;
 /// Remembered clean `(database, model)` pairs: a few bytes each, bounded so the map cannot grow with every database ever opened.
 pub(super) const MAX_CLEAN_ENTRIES: usize = 64;
-pub(super) const MAX_VERIFIED: usize = 64;
+/// Row checks kept at once. `footnote_recall(all: true)` visits every library corpus in the same order each call, so a cap
+/// under the corpus count never hits and every corpus is checked again on every recall (#1078: 407 corpora, cap 64). An entry
+/// is one flag per vector plus the live ids (tens of MB at most for 961,000 chunks), dropped with the other idle RAM.
+pub(super) const MAX_VERIFIED: usize = 1024;
 pub(super) static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A monotonic use stamp for least-recently-used eviction.
 pub(super) fn next_tick() -> u64 {

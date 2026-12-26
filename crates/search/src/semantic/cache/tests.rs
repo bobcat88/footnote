@@ -329,42 +329,78 @@ fn matrix_and_verified_invalidate_on_same_conn_other_conn_new_conn_and_in_memory
     assert_eq!(matrix(&mem_b, "m").unwrap().keys.len(), 0);
 }
 
+/// One real row check in `dir`, to fill `VERIFIED` under many keys without creating a database for each.
+fn one_row_check(dir: &Path) -> (Connection, VerifiedState, Arc<Verified>) {
+    let identity = "test-verified-fill";
+    let c = crate::store::open(&dir.join("fill.sqlite"), true).unwrap();
+    let m = matrix(&c, identity).unwrap();
+    let value = verified(&c, identity, &m).unwrap();
+    let key = matrix_key(&c, identity).unwrap();
+    let state = VERIFIED.read_state(&key, |s| Some(*s)).unwrap().unwrap();
+    (c, state, value)
+}
+
+/// A recall over a whole library visits the corpora in one fixed order: the second pass must find every check (#1078).
+#[test]
+fn verified_cache_holds_a_library_fan_out() {
+    const CORPORA: usize = 408;
+    let _cache_guard = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    unload();
+    let dir = tempfile::tempdir().unwrap();
+    let (c, state, value) = one_row_check(dir.path());
+    let mut builds = 0;
+    for _pass in 0..2 {
+        for i in 0..CORPORA {
+            let key = (format!("corpus_{i}"), 0, "m".to_string());
+            VERIFIED
+                .get_or_build(
+                    &c,
+                    key,
+                    || Ok(state),
+                    |_| {
+                        builds += 1;
+                        Ok(value.clone())
+                    },
+                )
+                .unwrap();
+        }
+    }
+    unload();
+    assert_eq!(builds, CORPORA);
+}
+
 #[test]
 fn verified_cache_stays_bounded_by_lru() {
     let _cache_guard = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     unload();
     let dir = tempfile::tempdir().unwrap();
-    let identity = "test-verified-lru";
-    let mut conns = Vec::new();
-    let mut keys = Vec::new();
-    for i in 0..MAX_VERIFIED {
-        let db_path = dir.path().join(format!("db_{i}.sqlite"));
-        let c = crate::store::open(&db_path, true).unwrap();
-        let m = matrix(&c, identity).unwrap();
-        verified(&c, identity, &m).unwrap();
-        keys.push(matrix_key(&c, identity).unwrap());
-        conns.push((c, m));
-    }
+    let (c, state, value) = one_row_check(dir.path());
+    unload();
+    let key = |i: usize| (format!("db_{i}"), 0, "m".to_string());
+    let touch = |i: usize| {
+        VERIFIED
+            .get_or_build(&c, key(i), || Ok(state), |_| Ok(value.clone()))
+            .unwrap();
+    };
+    (0..MAX_VERIFIED).for_each(touch);
     assert!(
-        VERIFIED.keys().contains(&keys[0]),
+        VERIFIED.keys().contains(&key(0)),
         "oldest key must still be present before re-touching"
     );
-    // Re-touch the first DB on hit so it becomes most-recently-used.
-    verified(&conns[0].0, identity, &conns[0].1).unwrap();
-    // Trigger one more insertion to evict the least-recently-used entry (keys[1]).
-    let extra_path = dir.path().join("db_extra.sqlite");
-    let extra_c = crate::store::open(&extra_path, true).unwrap();
-    let extra_m = matrix(&extra_c, identity).unwrap();
-    verified(&extra_c, identity, &extra_m).unwrap();
+    // Re-touch the first key on hit so it becomes most-recently-used.
+    touch(0);
+    // Trigger one more insertion to evict the least-recently-used entry (key 1).
+    touch(MAX_VERIFIED);
 
     let guard = VERIFIED.keys();
+    unload();
     assert!(
         guard.len() <= MAX_VERIFIED,
         "VERIFIED len {} exceeded {MAX_VERIFIED}",
         guard.len()
     );
-    assert!(guard.contains(&keys[0]), "re-touched key should remain");
-    assert!(!guard.contains(&keys[1]), "LRU key should be evicted");
+    assert!(guard.contains(&key(0)), "re-touched key should remain");
+    assert!(!guard.contains(&key(1)), "LRU key should be evicted");
 }
 
 #[test]
