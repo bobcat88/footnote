@@ -9,6 +9,8 @@ section is also its GitHub release notes.
 
 ## 0.42.0 - 2026-12-26
 
+[Visual gains report](docs/releases/v0.42.0.html) (Waves 3–4, MRs !761–!764; 4 issues closed).
+
 ### Added
 
 - **60-day retention rotation for audit and metrics logs:** `audit.jsonl` now seals weekly into chained `.seg` files verified end-to-end by `footnote audit verify` (with a 45-day minimum tamper floor), and expired rows are pruned from `metrics.jsonl.old` under `FOOTNOTE_TELEMETRY_RETENTION_DAYS` (45–60 days, default 60) (#1071, !762).
@@ -23,6 +25,8 @@ section is also its GitHub release notes.
 - **Daemon hook RPC argument bounds:** `skills_args` now bounds configured model lists to the daemon's limits (falling back to `null` when none fits) and multi-file `edit_impact` skips oversized plan paths instead of rejecting the entire batch (#1067, !761).
 
 ## 0.41.0 - 2026-12-26
+
+[Visual gains report](docs/releases/v0.41.0.html) (Waves 1–2, MRs !751–!759; 8 audit issues closed).
 
 ### Added
 
