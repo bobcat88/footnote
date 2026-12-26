@@ -22,6 +22,12 @@ pub fn pre_tool_use_hook_in(state: &Path, event: &Value) -> Option<Value> {
     let (agent, tool) = hook_agent_tool(event);
     match hook_decision_in(Some(state), event, agent, tool).0 {
         HookDecision::Rewrite(output) => Some(output),
+        HookDecision::Redirect(output) => {
+            if footnote_core::config::policy_bool_switch(state, "usage.lean_log", true) {
+                log_outline_redirect(state, agent);
+            }
+            Some(output)
+        }
         _ => None,
     }
 }
@@ -35,13 +41,17 @@ pub fn pre_tool_use_hook_in(state: &Path, event: &Value) -> Option<Value> {
 pub fn pre_tool_use_hook(event: &Value) -> Option<Value> {
     let (agent, tool) = hook_agent_tool(event);
     match hook_decision_in(None, event, agent, tool).0 {
-        HookDecision::Rewrite(output) => Some(output),
+        HookDecision::Rewrite(output) | HookDecision::Redirect(output) => Some(output),
         _ => None,
     }
 }
 
 pub(super) enum HookDecision {
     Rewrite(Value),
+    /// Lean B outline-first: a deny on the wire (no harness has another way to hand the agent the outline instead of
+    /// the file), but telemetry tags it apart from errors (#1070).
+    #[cfg_attr(not(feature = "code"), allow(dead_code))]
+    Redirect(Value),
     Pass(&'static str),
     Error(&'static str),
 }
@@ -72,6 +82,8 @@ pub(super) fn hook_decision_in(
     agent: &str,
     tool: &str,
 ) -> (HookDecision, Option<&'static str>) {
+    #[cfg(feature = "code")]
+    use HookDecision::Redirect;
     use HookDecision::{Error, Pass, Rewrite};
     let ev_name = event["hook_event_name"]
         .as_str()
@@ -82,18 +94,19 @@ pub(super) fn hook_decision_in(
     }
     #[cfg(feature = "code")]
     if tool == "Read" && agent != "antigravity" {
-        return (
-            outline_instead_in(state, event, agent)
-                .or_else(|| crate::read_cap::cap_instead(event))
-                .map_or(Pass("not-covered"), |reason| {
-                    Rewrite(json!({"hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": reason,
-                    }}))
-                }),
-            None,
-        );
+        let deny = |reason| {
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }})
+        };
+        let decision = match outline_instead_in(state, event, agent) {
+            Some(reason) => Redirect(deny(reason)),
+            None => crate::read_cap::cap_instead(event)
+                .map_or(Pass("not-covered"), |reason| Rewrite(deny(reason))),
+        };
+        return (decision, None);
     }
     if agent == "antigravity" {
         if is_agy_read_tool(tool) {
@@ -101,9 +114,17 @@ pub(super) fn hook_decision_in(
                 return (Pass("not-covered"), None);
             };
             #[cfg(feature = "code")]
-            if let Some(reason) = outline_instead_in(state, event, agent)
-                .or_else(|| crate::read_cap::cap_instead(event))
-            {
+            if let Some(reason) = outline_instead_in(state, event, agent) {
+                return (
+                    Redirect(json!({
+                        "decision": "deny",
+                        "reason": reason,
+                    })),
+                    None,
+                );
+            }
+            #[cfg(feature = "code")]
+            if let Some(reason) = crate::read_cap::cap_instead(event) {
                 return (
                     Rewrite(json!({
                         "decision": "deny",
@@ -1168,7 +1189,7 @@ pub fn run_lean_hook() {
     };
     log(agent, tool, program, &decision);
 
-    if let HookDecision::Rewrite(out) = decision {
+    if let HookDecision::Rewrite(out) | HookDecision::Redirect(out) = decision {
         println!("{out}");
     } else if agent == "antigravity" {
         // Antigravity PreToolUse requires an explicit `decision`; `{}` denies the tool call.
@@ -1185,6 +1206,25 @@ pub(super) fn lock_run_file_exclusive(lock_path: &Path) -> Option<RunFileLock> {
 }
 
 pub(crate) const LEAN_HOOK_LOG: &str = "lean-hooks.jsonl";
+
+const OUTLINE_REDIRECT: &str = "outline_redirect";
+
+/// Record one outline redirect in `usage/lean.jsonl`; the caller checks `usage.lean_log`. The time is `at_ms`, not `t`:
+/// `lean_ledger` counts every dated row that is not a shell run as a trimmed search call. Best effort.
+fn log_outline_redirect(state: &Path, agent: &str) {
+    let row = json!({
+        "at_ms": footnote_core::audit::now_ms(),
+        "tool": "hook",
+        "agent": agent,
+        "outcome": OUTLINE_REDIRECT,
+    });
+    // lint-ignore: let-underscore-write - best-effort telemetry row; hooks never fail or emit stderr for logging
+    let _ = footnote_core::state::append_line_capped(
+        &state.join("usage").join("lean.jsonl"),
+        &row.to_string(),
+        footnote_core::state::LOG_CAP,
+    );
+}
 
 pub(super) fn log_hook_decision(
     state: &Path,
@@ -1240,6 +1280,11 @@ pub(super) fn log_hook_decision(
         .unwrap_or("other");
     let (decision, reason) = match decision {
         HookDecision::Rewrite(_) => ("rewrite", None),
+        // Still a `rewrite`, so `footnote gain` counts the call as before; the reason tells it apart.
+        HookDecision::Redirect(_) => {
+            log_outline_redirect(state, agent);
+            ("rewrite", Some(OUTLINE_REDIRECT))
+        }
         HookDecision::Pass(reason) => ("pass", Some(*reason)),
         HookDecision::Error(reason) => ("error", Some(*reason)),
     };
@@ -1286,6 +1331,73 @@ mod w4a_hook_tests {
             len < footnote_core::state::LOG_CAP,
             "lean-hooks.jsonl should be capped below LOG_CAP even if rename fails, got {len}"
         );
+    }
+
+    /// #1070: an outline redirect is a deny on the wire, but Footnote's own telemetry tags it apart from errors.
+    #[cfg(feature = "code")]
+    #[test]
+    fn outline_redirect_is_tagged_apart_from_errors() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let file = repo.join("big.rs");
+        let body: String = (0..600).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+        fs::write(&file, body).unwrap();
+        footnote_code::index_fast(
+            &repo,
+            &resolve_code_db_maybe_in(Some(&state), &repo).unwrap(),
+        )
+        .unwrap();
+        let event = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Read",
+            "tool_input": {"file_path": file.to_string_lossy()}
+        });
+        let rows = |name: &str| -> Vec<Value> {
+            fs::read_to_string(state.join("usage").join(name))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+
+        // The memory hook's path: enforcement is unchanged, and the redirect is recorded.
+        let out = pre_tool_use_hook_in(&state, &event).expect("outline-first still denies");
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        let lean = rows("lean.jsonl");
+        assert_eq!(lean.len(), 1, "{lean:?}");
+        assert_eq!(lean[0]["outcome"], "outline_redirect");
+        assert_eq!(lean[0]["agent"], "claude-code");
+        // `t` would make `lean_ledger` count the row as a trimmed search call.
+        assert!(lean[0]["at_ms"].is_i64() && lean[0].get("t").is_none());
+
+        // The `hook lean` path logs its decision.
+        let (decision, program) = hook_decision_in(Some(&state), &event, "claude-code", "Read");
+        log_hook_decision(&state, "claude-code", "Read", program, &decision);
+        let hooks = rows(LEAN_HOOK_LOG);
+        assert_eq!(hooks[0]["decision"], "rewrite", "{hooks:?}");
+        assert_eq!(hooks[0]["reason"], "outline_redirect", "{hooks:?}");
+        assert_eq!(rows("lean.jsonl").len(), 2);
+
+        let agy = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "c",
+            "workspacePaths": [repo.to_string_lossy()],
+            "toolCall": {"name": "read_file", "args": {"Path": file.to_string_lossy()}}
+        });
+        let out = pre_tool_use_hook_in(&state, &agy).expect("Antigravity still denies");
+        assert_eq!(out["decision"], "deny");
+        let lean = rows("lean.jsonl");
+        assert_eq!(lean[2]["agent"], "antigravity", "{lean:?}");
+        assert_eq!(lean[2]["outcome"], "outline_redirect", "{lean:?}");
+
+        fs::write(state.join("usage.json"), r#"{"lean_log":false}"#).unwrap();
+        assert!(pre_tool_use_hook_in(&state, &event).is_some());
+        assert_eq!(rows("lean.jsonl").len(), 3, "usage.lean_log=false");
     }
 
     #[test]
