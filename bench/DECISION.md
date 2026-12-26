@@ -417,6 +417,51 @@ For freshness, require at least +1 percentage point on held-out temporal plus kn
 
 The date and proximity probes used the public lexical response and the pre-registered reciprocal-rank prior. A native scoring arm could move different ranks. Native hydration cost and hybrid Library guardrails were not assessed after all three candidates missed their selection criteria. LoCoMo uses one snapshot date per dialogue. The [sanitized receipt](../docs/assets/lexical-followup-1081.json) records the estimates, checksums and paired intervals.
 
+## Hybrid per-source aggregation and query-text agreement (pre-registered 2026-12-26, #1094)
+
+Written 2026-12-26, prior to running any `#1094` held-out evaluation. Tests whether post-fusion diminishing multi-chunk source aggregation (`H1a`) and a fixed zero-ML top-20 query-text agreement residual (`H1a + Agree`) improve hybrid search under `per_source == Some(1)` with zero Tantivy schema change (`SCHEMA_VERSION` stays `4`), zero model changes, and zero impact on pure lexical search or Memory recall (`per_source == None`).
+
+1. **Frozen DEV context (held-out splits untouched until after this section is written):**
+   - `LoCoMo` dev (`conv-44`, `conv-30`, `conv-41`, `456` q): `H1a` gave `0.00 pp` / `+0.66 pp` H@5 (`MIT`) and `+0.66 pp` H@1 (`jina-v5-nano`); `H1a + Agree` gave `+0.22 pp` H@1 / `+0.66 pp` H@5 / `+0.0045` MRR (`MIT`) and `+1.32 pp` H@1 / `+0.22 pp` All@5 (`jina-v5-nano`).
+   - `LongMemEval-S` dev (`151` q, `2107de46...`): both `H1a` and `H1a + Agree` tied `origin/main` exactly (`91.39%` H@1, `100.00%` H@5, `0.9520` MRR, `92.05%` All@5, `97.00%` Ev@5).
+   - `Alloprof` FR dev (`692` q, `2,556` docs): `H1a` gave `+0.0115` nDCG@10 (`[+0.0053, +0.0180]`); `H1a + Agree` gave `+0.0129` nDCG@10 (`[+0.0064, +0.0195]`, H@1 `+2.31 pp`).
+   - Rejected on DEV before pre-registration: pre-fusion source aggregation (`-1.3` to `-2.4 pp` chat), fusion floor shifts, RRF (`k=60`, `-9.7` to `-10.3 pp` `LoCoMo`), adaptive `alpha` (mixed, hurt French), pairwise GBDT reranking (`-6` to `-13 pp` off-domain), pure-lexical text-agreement residual (`-1.32 pp` `LongMemEval-S`), and always-on entity-graph / second-hop expansion (zero CIs above zero, regressed `Alloprof`).
+2. **Sealed held-out suites (evaluated once, paired 10,000-resample bootstrap 95% CIs, `seed = 20261226`, `lexical_fallback_count == 0`):**
+   - `LoCoMo` held-out (`7` dialogs, `1,526` q, `locomo10.json` SHA-256 `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4`): MIT pair (`bekko-a8m + gte-small`) and `jina-v5-nano`.
+   - `LongMemEval-S` held-out (`349` q, complement of frozen dev IDs SHA-256 `2107de4653c6ec84be8c661f9cc921b888a52c95cd2c9a3ff97e2f5aa3247dfe`, `longmemeval_s_cleaned.json` SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`): `jina-v5-nano`.
+   - `Alloprof` FR held-out (`1,624` q, SHA-1 70% split): MIT pair.
+   - Guard: `bench/datasets/fr_en_memory_eval_v1.json` (`150` q, lexical + MIT hybrid via `scripts/eval_fr_en_memory.py --mode both`).
+   - Cost guards: warm resident hybrid MCP on `Alloprof` (`50` warm-up + `200` timed queries, 2 passes) and fresh `.tantivy` disk bytes (`0 B` delta).
+3. **Frozen candidates vs `origin/main` baseline (strictly under `per_source == Some(1)`):**
+   - **Arm A (`H1a`):** Path-only post-fusion diminishing multi-chunk source aggregation (`s_1 + 0.20*s_2 + 0.04*s_3` over positive fused chunks `> 0.0`) inside `crates/search/src/semantic/search.rs::build_answer`, keeping the highest-scoring chunk as representative.
+   - **Arm B (`H1a + Agree`):** Arm A plus fixed top-20 (`K_AGREE = 20`) anchored query-text agreement residual `z_h1a + 0.20 * exact_content_cov + 0.20 * bigram_cov` when the query contains at least `2` non-stopword tokens of length `>= 2`. Hydrates up to `K_AGREE` distinct chunk hits when `limit <= K_AGREE` and no records occupy slots, ensuring strict prefix consistency for all `limit <= 20`.
+4. **Hard adoption gates (all required):**
+   - Primary uplift (at least one with 95% CI strictly `> 0`): `Alloprof` FR held-out hybrid `Delta nDCG@10 >= +0.008` OR `LoCoMo` held-out hybrid (`MIT` or `jina-v5-nano`) `Delta Hit@1 >= +0.010`.
+   - Non-regression everywhere: `LoCoMo` held-out (MIT & `jina-v5-nano`) `Delta Hit@1 >= -0.005`, `Delta Hit@5 >= -0.005`, `Delta All@5 >= -0.005`; `LongMemEval-S` held-out `jina-v5-nano` (`n = 349`) `Delta Hit@1 >= -0.005`, `Delta Hit@5 >= -0.005`, `Delta All@5 >= -0.005`; `Alloprof` FR held-out MIT `Delta nDCG@10 >= -0.005`; `fr_en_memory_eval_v1.json` `0` scope/superseded leaks and `Delta nDCG@10 >= -0.005`.
+   - Cost & determinism: `0 B` `.tantivy` growth, warm hybrid MCP `Delta p50 <= +1.0 ms` and `Delta p95 <= +2.5 ms`, and `100%` 2-pass identical rankings.
+5. **Selection rule:**
+   - Adopt **Arm B** iff Arm B clears all gates AND beats Arm A by `>= +0.003` on at least one held-out primary metric (`LoCoMo` MIT/`jina-v5-nano` Hit@1, `LongMemEval-S` `jina-v5-nano` Hit@1, or `Alloprof` nDCG@10) without regressing any held-out corpus vs Arm A by `> 0.005`.
+   - Else adopt **Arm A** iff Arm A clears all gates.
+   - Else retain baseline unchanged and record the honest negative receipt.
+
+### Outcome (recorded 2026-12-26, LIB-49): retain baseline unchanged
+
+**Retain `origin/main` hybrid ranking unchanged.** Neither Arm A (`H1a`) nor Arm B (`H1a + Agree`) cleared all pre-registered held-out gates (paired 10,000-resample bootstrap 95% CIs, `seed = 20261226`, `100%` 2-pass determinism and `lexical_fallback_count == 0` across all four suites). No engine code ships under `#1094`.
+
+| Held-out suite (`n`) | `off` baseline | `h1a` vs `off` (delta [95% CI], W/L) | `h1a_agree` vs `off` (delta [95% CI], W/L) | `h1a_agree` vs `h1a` |
+|---|---|---|---|---|
+| `LoCoMo` MIT (`1,526`, `247` multi-ev) | H@1 `0.7189`, H@5 `0.9391`, MRR `0.8164`, All@5 `0.8552`, Ev@5 `0.8970` | H@1 `0.7110` (`-0.0079 [-0.0157, +0.0000]`, `12W/24L`, **fails `-0.005`**), All@5 `0.8539` (`-0.0013`) | H@1 `0.7189` (`+0.0000 [-0.0085, +0.0085]`, `21W/21L`), MRR `0.8180` (`+0.0016`), All@5 `0.8545` (`-0.0007`) | H@1 **`+0.0079 [+0.0026, +0.0131]`** (`14W/2L`), MRR `+0.0050 [+0.0023, +0.0078]` |
+| `LoCoMo` `jina-v5-nano` (`1,526`, `247` multi-ev) | H@1 `0.7307`, H@5 `0.9489`, MRR `0.8242`, All@5 `0.8709`, Ev@5 `0.9094` | H@1 `0.7326` (`+0.0020 [-0.0052, +0.0092]`, `18W/15L`), All@5 `0.8637` (`-0.0072 [-0.0125, -0.0020]`, `3W/14L`, **fails `-0.005`**) | H@1 `0.7405` (`+0.0098 [+0.0026, +0.0177]`, `25W/10L`, **misses `+0.010` by `0.0002`**), H@5 `0.9528` (`+0.0039`), MRR `0.8313` (`+0.0071`), All@5 `0.8670` (`-0.0039`), Ev@5 `0.9097` (`+0.0003`) | H@1 **`+0.0079 [+0.0033, +0.0131]`** (`13W/1L`), All@5 `+0.0033 [+0.0007, +0.0066]` (`5W/0L`) |
+| `LongMemEval-S` `jina-v5-nano` (`349`, `229` multi-ev) | H@1 `0.9341`, H@5 `0.9885`, MRR `0.9564`, All@5 `0.9226`, Ev@5 `0.9625` | H@1 `0.9312` (`-0.0029 [-0.0086, +0.0000]`, `0W/1L`), H@5 `0.9914` (`+0.0029`), All@5 `0.9255` (`+0.0029`) | H@1 `0.9284` (`-0.0057 [-0.0143, +0.0000]`, `0W/2L`, **fails `-0.005`**), H@5 `0.9914` (`+0.0029`), All@5 `0.9226` (`+0.0000`) | H@1 `-0.0029 [-0.0086, +0.0000]` (`0W/1L`), All@5 `-0.0029` |
+| `Alloprof` FR MIT (`1,624`) | nDCG@10 `0.4779`, H@1 `0.3153`, H@5 `0.5671`, MRR `0.4206` | nDCG@10 `0.4815` (`+0.0036 [+0.0003, +0.0070]`, `86W/59L`, **misses `+0.008`**), H@1 `0.3220` (`+0.0068`) | nDCG@10 `0.4810` (`+0.0031 [-0.0003, +0.0066]`, `98W/70L`, **misses `+0.008`**), H@1 `0.3196` (`+0.0043`) | nDCG@10 `-0.0005 [-0.0019, +0.0008]` (`28W/27L`) |
+
+- **Guards & receipts:**
+  - `fr_en_memory_eval_v1.json` (`120` answerable, `150` safety): bit-exact identical across all three arms (`lexical` `nDCG@10` `0.637144`, `rankings_sha256` `e3395539c421e4714ba99c76d1356cd2d44868a05e314a56e0472f2a715f06f4`; `hybrid` MIT `nDCG@10` `0.914601`, `rankings_sha256` `44cabc2e307272c74aa5ac4ecee8231ca02913c84c15bd95742f62f972ae2484`; `0 / 150` scope leaks, `0 / 150` superseded leaks, `100%` repeat determinism).
+  - Pre-flight parity `10/10` (`0` mismatches vs installed `0.42.1`), `100%` 2-pass determinism and `lexical_fallback_count == 0` across all suites, and `LongMemEval-S` held-out cache hydration `198,316 / 198,316` chunks (`0` encoded, `49.8 s`).
+  - Fresh `.tantivy` disk bytes: `30,871 -> 30,871 B` (`0 B` delta).
+  - Warm resident hybrid MCP latency (`Alloprof`, `50` warm-up + `200` timed × `2` passes): `off` p50 `13.504 / 13.806 ms` (mean `13.655 ms`, p95 `22.717 / 22.400 ms`, mean `22.558 ms`); `h1a` p50 `13.981 / 14.164 ms` (mean `14.072 ms`, `+0.42 ms`; p95 `21.969 / 22.416 ms`, mean `22.193 ms`); `h1a_agree` p50 `14.980 / 14.256 ms` (mean `14.618 ms`, `+0.96 ms`; p95 `23.603 / 22.376 ms`, mean `22.990 ms`).
+- **Diagnostic observation (no post-hoc tuning applied):** `h1a_agree` outperformed `h1a` cleanly on both `LoCoMo` models (`+0.0079` Hit@1 on both MIT `14W/2L` and `jina-v5-nano` `13W/1L`, `+0.0033` All@5 on `jina-v5-nano` `5W/0L`), while `h1a` itself caused the `LoCoMo` MIT Hit@1 (`-0.0079`) and `LoCoMo` `jina-v5-nano` All@5 (`-0.0072`) regressions. Any follow-up testing standalone top-20 query-text agreement without `H1a`, opt-in neural reranking, or structured turn indexing requires a new issue and fresh pre-registered rules. See the [sanitized receipt](../docs/assets/hybrid-source-ranking-1094.json).
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -440,3 +485,5 @@ The date and proximity probes used the public lexical response and the pre-regis
 - 2026-12-16: #11 results recorded (MEM-39): every threshold in the pre-registered `min_score` sweep fails `no_answer_abstain_rate >= 0.80` and `F1 >= 0.80`; `RecallOptions::default().min_score` stays `None` (opt-in).
 - 2026-12-25: pre-registered zero-model lexical precision and source aggregation rules (#1065).
 - 2026-12-26: #1065 outcome and dated gate amendment recorded (LIB-47): adopted pre-stem EN/FR stopword downweighting (`STOPWORD_WEIGHT = 0.15`) and path-only diminishing secondary chunks (`SECONDARY_CHUNK_BETA = 0.20`, `K_RERANK = 64`), dropped `L1b`/`L2`/`L3b`, and transparently recorded both literal LongMemEval-S gate misses alongside significant gains across LoCoMo, `Alloprof` FR, and `fr_en_memory_eval_v1`.
+- 2026-12-26: pre-registered hybrid per-source aggregation (`H1a`) and fixed top-20 query-text agreement residual (`H1a + Agree`) rules (#1094).
+- 2026-12-26: #1094 outcome recorded (LIB-49): neither Arm A (`H1a`) nor Arm B (`H1a + Agree`) cleared all pre-registered held-out gates; hybrid ranking stays unchanged on `origin/main` (`docs/assets/hybrid-source-ranking-1094.json`).
