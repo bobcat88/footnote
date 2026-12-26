@@ -1505,6 +1505,13 @@ fn unshared_pool(c: &Connection, scope: Option<&str>, tags: &[String]) -> Result
     Ok((std::sync::Arc::new(pool), None))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on a cache miss, after the generation recheck and before the insert, so a test can write there.
+    static BEFORE_CACHE_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn shared_pool(c: &Connection, scope: Option<&str>, tags: &[String]) -> Result<SharedPool> {
     let db_path = c.path().unwrap_or_default();
     // An encrypted database reads neither this cache nor the hot index below.
@@ -1579,7 +1586,10 @@ fn shared_pool(c: &Connection, scope: Option<&str>, tags: &[String]) -> Result<S
     if post_gen != Some((generation, instance_id)) {
         return Ok((std::sync::Arc::new(pool), None));
     }
-    let post_check = conn_state_key(c)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_CACHE_INSERT.take() {
+        hook();
+    }
     let ids = std::sync::Arc::new(IdSet::new_public_verified(&pool.ids));
     let pool = std::sync::Arc::new(pool);
     {
@@ -1597,7 +1607,8 @@ fn shared_pool(c: &Connection, scope: Option<&str>, tags: &[String]) -> Result<S
                 used: 0,
                 instance_id,
                 generation,
-                conn_checks: vec![post_check],
+                // Read before both generation reads, as in `hot_index`: a write since then shows up as a changed state.
+                conn_checks: vec![conn_check],
                 pool: pool.clone(),
                 ids: ids.clone(),
             },
@@ -2216,6 +2227,33 @@ mod tests {
         assert_eq!(ids.len(), pool.ids.len());
         assert!(pool.ids.iter().all(|&id| ids.contains_i64(id)));
         assert_eq!(candidate_pool(&c, Some("proj"), &[]).unwrap().ids, pool.ids);
+    }
+
+    #[test]
+    fn candidate_cache_sees_a_write_committed_before_the_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("race.db");
+        let mut c = footnote_search::store::open(&path, true).unwrap();
+        remember_one(&mut c);
+        let mut writer = footnote_search::store::open(&path, true).unwrap();
+        BEFORE_CACHE_INSERT.set(Some(Box::new(move || {
+            crate::write::remember(
+                &mut writer,
+                &json!([{"kind": "fact", "scope": "proj", "text": "written mid-miss", "observed_at": "2026-12-02"}]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        })));
+
+        let first = candidate_pool(&c, Some("proj"), &[]).unwrap();
+        assert_eq!(first.ids.len(), 1);
+        let fresh = candidate_pool_uncached(&c, Some("proj"), &[]).unwrap();
+        assert_eq!(fresh.ids.len(), 2);
+        assert_eq!(
+            candidate_pool(&c, Some("proj"), &[]).unwrap().ids,
+            fresh.ids
+        );
     }
 
     #[cfg(feature = "encryption")]
