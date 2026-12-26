@@ -57,8 +57,8 @@ footnote --version
 git clone https://gitlab.com/johanproust/footnote.git
 Set-Location footnote
 
-# Tip: if sccache is configured globally and hits Windows path-length limits, clear RUSTC_WRAPPER for the build:
-$env:RUSTC_WRAPPER = ''
+# Keep sccache if you use it. Only if the build fails with `os error 206` or `sccache: error:`,
+# run `$env:RUSTC_WRAPPER = ''` and build again.
 cargo build --locked --release
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE); see 'Docker (when Windows blocks local builds)' below" }
 
@@ -376,8 +376,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 ```powershell
-# Windows (from repo root)
-$env:RUSTC_WRAPPER = ''
+# Windows (from repo root). If a command fails with `os error 206` or `sccache: error:`,
+# run `$env:RUSTC_WRAPPER = ''` and run it again.
 cargo test --locked --test run --test lean_d2 --test grep --test audit_prefix --test usage --test mcp
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
@@ -485,7 +485,7 @@ To also remove all local data, indexes, and downloaded models, delete the state 
 | `cargo build` fails with `An Application Control policy has blocked this file (os error 4551)` | Windows Smart App Control / WDAC blocks unsigned build scripts (and an unsigned `footnote.exe`); self-signing does not get past it | Use Docker ([DOCKER.md](DOCKER.md)); do not weaken the policy (turning Smart App Control off cannot be undone without reinstalling Windows). Through Footnote Lean (`footnote run -- cargo …`), the run ends at the first block and shows that one, and the next cargo command in the same folder within 15 s is not started (the rest of a chain such as `cargo clippy; cargo test`) |
 | `install` says config file changed while updating | Agent (e.g. Claude Code) rewrote its settings file mid-write | Close the agent session and re-run `footnote install ...` |
 | MCP host fails to spawn `footnote` | Non-interactive GUI host does not inherit shell `PATH` | Use the absolute path to `footnote` / `footnote.exe` (or `docker.exe` in Docker mode) in MCP config |
-| `sccache` fails with `os error 206` on Windows | Long worktree paths exceed Windows `MAX_PATH` under `sccache` | Run `$env:RUSTC_WRAPPER = ''` before `cargo` commands |
+| `cargo` fails with `os error 206` or `sccache: error:` on Windows | Long worktree paths overflow the command line under `sccache`, or its server drops the connection | Run `$env:RUSTC_WRAPPER = ''`, then the command again; otherwise keep `sccache` enabled |
 | Linux state dir permission warning | Private state folder expects owner-only mode (`0700`) | `chmod 700 ~/.local/state/footnote` |
 | `footnote code-index` slow on first Rust run | `rust-analyzer scip` builds the workspace on first index | Expected for compiler-grade Rust graphs; tree-sitter runs in milliseconds on non-Rust projects |
 | Need strictly offline testing | `footnote find` or `docs` commands may reach cached doc origins | Set `FOOTNOTE_NO_LIVE_FETCH=1` or run `footnote config set library.crawler_enabled false` |
