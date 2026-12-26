@@ -193,6 +193,76 @@ fn glob_and_git_readonly_guards_work() {
 }
 
 #[test]
+fn git_status_diff_and_impact_never_run_submodule_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("super");
+    let subsrc = dir.path().join("subsrc");
+    let marker = dir.path().join("marker");
+    let git_in = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "protocol.file.allow=always"])
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    for d in [&root, &subsrc] {
+        std::fs::create_dir_all(d).unwrap();
+        git_in(d, &["init", "-q"]);
+    }
+    std::fs::write(subsrc.join("a.txt"), "one\n").unwrap();
+    git_in(&subsrc, &["add", "."]);
+    git_in(&subsrc, &["commit", "-qm", "init"]);
+    std::fs::write(root.join("main.txt"), "x\n").unwrap();
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-qm", "init"]);
+    git_in(
+        &root,
+        &["submodule", "add", "-q", subsrc.to_str().unwrap(), "sub"],
+    );
+    git_in(&root, &["commit", "-qm", "add sub"]);
+    let marker_arg = marker.to_str().unwrap().replace('\\', "/");
+    let mut cfg = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".git/modules/sub/config"))
+        .unwrap();
+    std::io::Write::write_all(
+        &mut cfg,
+        format!("[filter \"x\"]\n\tclean = touch '{marker_arg}'\n").as_bytes(),
+    )
+    .unwrap();
+    drop(cfg);
+    std::fs::write(root.join("sub/.gitattributes"), "* filter=x\n").unwrap();
+
+    let canon = root.canonicalize().unwrap();
+    // An unchanged file with a stale mtime forces git to hash it, which runs the clean filter.
+    let touch = || {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(root.join("sub/a.txt"))
+            .unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        f.set_modified(old).unwrap();
+    };
+    for q in ["status", "diff"] {
+        touch();
+        let _ = run_git_readonly(&canon, q);
+        assert!(!marker.exists(), "submodule filter ran for git:{q}");
+    }
+    let db = dir.path().join("code.db");
+    touch();
+    let _ = footnote_code::impact_diff(&db, &canon, None, 1, 10);
+    assert!(!marker.exists(), "submodule filter ran for impact_diff");
+
+    for q in ["status", "diff"] {
+        assert!(submodule_guard_args(q).contains(&"--ignore-submodules=all"));
+    }
+    assert!(submodule_guard_args("log").is_empty());
+}
+
+#[test]
 fn git_search_blocks_hunk_breakout_show_tree_blob_and_ls_files_filter() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

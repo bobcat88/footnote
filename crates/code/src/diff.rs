@@ -403,6 +403,46 @@ pub(crate) fn filter_driver_overrides(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The read-only `git diff` command for `git_diff`. Submodules are ignored so a submodule's own clean
+/// filter never runs (#1113).
+fn diff_command(root: &Path, base: Option<&str>) -> Result<std::process::Command> {
+    let mut cmd = footnote_core::git_command(root)?;
+    for ov in filter_driver_overrides(root) {
+        cmd.args(["-c", &ov]);
+    }
+    cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--unified=0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+        "--ignore-submodules=all",
+    ]);
+    if let Some(b) = base {
+        cmd.args([b, "--"]);
+    } else {
+        let has_head = footnote_core::git_command(root)
+            .and_then(|mut cmd| {
+                cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"])
+                    .output()
+            })
+            .is_ok_and(|o| o.status.success());
+        if has_head {
+            cmd.args(["HEAD", "--"]);
+        } else {
+            cmd.args(["--cached", "--"]);
+        }
+    }
+    Ok(cmd)
+}
+
 /// Run read-only `git diff --unified=0` inside `root` against `HEAD` (working tree) or `base`,
 /// returning `(unified_diff, untracked_files)` (#85).
 pub(crate) fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
@@ -426,39 +466,7 @@ pub(crate) fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<S
     {
         bail!("invalid git diff base ref {b:?}");
     }
-    let mut cmd = footnote_core::git_command(root)?;
-    for ov in filter_driver_overrides(root) {
-        cmd.args(["-c", &ov]);
-    }
-    cmd.args([
-        "-c",
-        "core.quotepath=false",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "-c",
-        "diff.noprefix=false",
-        "diff",
-        "--unified=0",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--relative",
-    ]);
-    if let Some(b) = base {
-        cmd.args([b, "--"]);
-    } else {
-        let has_head = footnote_core::git_command(root)
-            .and_then(|mut cmd| {
-                cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"])
-                    .output()
-            })
-            .is_ok_and(|o| o.status.success());
-        if has_head {
-            cmd.args(["HEAD", "--"]);
-        } else {
-            cmd.args(["--cached", "--"]);
-        }
-    }
+    let mut cmd = diff_command(root, base)?;
     let out = cmd.output().context("failed to run git diff")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -808,6 +816,22 @@ pub fn impact_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_command_ignores_submodules() {
+        let dir = tempfile::tempdir().unwrap();
+        for base in [None, Some("main")] {
+            let cmd = diff_command(dir.path(), base).unwrap();
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|a| a == "--ignore-submodules=all"),
+                "{args:?}"
+            );
+        }
+    }
 
     fn brute_hunk_symbol_indexes(spans: &[(i64, i64)], start: i64, count: i64) -> Vec<usize> {
         let overlapping: Vec<usize> = (0..spans.len())
