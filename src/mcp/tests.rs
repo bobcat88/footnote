@@ -110,6 +110,47 @@ fn tool_definitions_stay_within_byte_budget() {
     );
 }
 
+#[test]
+fn footnote_info_lists_no_format_but_still_accepts_it() {
+    let defs = tool_definitions();
+    let info = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "footnote_info")
+        .unwrap();
+    assert!(info["inputSchema"]["properties"]["format"].is_null());
+    known_args("footnote_info", &json!({"op": "export", "format": "json"})).unwrap();
+    assert!(known_args("footnote_info", &json!({"formats": "json"})).is_err());
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn code_op_unresolved_honours_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let calls: String = (0..60).map(|i| format!("    missing_{i}();\n")).collect();
+    std::fs::write(root.join("a.rs"), format!("pub fn f() {{\n{calls}}}\n")).unwrap();
+    let root = app::canonical(&root).unwrap();
+    let state = crate::state::state_dir().unwrap();
+    let db = app::code_db_in(&state, &root).unwrap();
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    footnote_code::index_parser(&root, &db).unwrap();
+
+    let shared = Shared::new(&dir.path().join("m.db"), None, None);
+    let call = |limit: Value| {
+        let args = json!({"op": "unresolved", "target": "a.rs", "root": root, "limit": limit});
+        dispatch(&shared, "footnote_code", &args, &SessionMeta::default())
+    };
+    let shown = |v: Value| v["unresolved"].as_array().map(Vec::len);
+    assert_eq!(shown(call(json!(3)).unwrap()), Some(3));
+    assert_eq!(shown(call(json!(55)).unwrap()), Some(55));
+    assert_eq!(shown(call(Value::Null).unwrap()), Some(50));
+    assert!(call(json!(201)).is_err());
+    let _ = std::fs::remove_file(&db);
+}
+
 #[cfg(feature = "memory")]
 #[test]
 fn remember_scope_hint_names_project() {
@@ -3270,6 +3311,7 @@ fn known_project_accepts_git_linked_worktrees_in_every_root_spelling() {
         std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
         std::fs::write(&main_db, b"graph").unwrap();
 
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut roots = vec![wt.clone(), wt.join("src")];
         #[cfg(windows)]
         {

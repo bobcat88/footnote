@@ -6,7 +6,7 @@ use super::{
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -840,6 +840,10 @@ pub(crate) fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
             [e.as_str()],
         )?;
     }
+    // A full rebuild compacts the graph it is about to publish (#1092). A file-backed copy keeps a large graph out of memory.
+    // With no journal a failed VACUUM leaves `building` unusable, so the error stops the rename.
+    conn.execute_batch("PRAGMA temp_store = FILE; VACUUM;")
+        .context("compact the rebuilt graph")?;
     drop(conn);
     replace_db(&building, b.db)?;
     building_guard.disarm();
@@ -1386,7 +1390,9 @@ pub(crate) fn write_known_open(
     {
         let mut add = tx.prepare("INSERT INTO refs VALUES(?1, ?2, ?3, ?4, ?5)")?;
         let mut guess = tx.prepare("INSERT INTO guesses VALUES(?1, ?2, ?3, ?4, ?5)")?;
-        let mut miss = tx.prepare("INSERT INTO unresolved VALUES(?1, ?2, ?3, ?4, ?5)")?;
+        let mut miss = tx.prepare("INSERT INTO unresolved_calls VALUES(?1, ?2, ?3, ?4, ?5)")?;
+        let mut add_list = tx.prepare("INSERT INTO candidate_lists(text) VALUES(?1)")?;
+        let mut lists: HashMap<String, i64> = HashMap::new();
         for (i, ((from_base, d, _, _), &file)) in valid_docs.iter().zip(&file_ids).enumerate() {
             let origin = if *from_base { origin } else { "resolved" };
             // Items of this file that can hold a reference (not the module itself), innermost found by the smallest span.
@@ -1455,13 +1461,14 @@ pub(crate) fn write_known_open(
             for (u, caller_sym) in d.unresolved.iter().zip(unres_callers) {
                 let caller =
                     caller_sym.and_then(|s| own.get(&(i, s)).or_else(|| ids.get(s)).copied());
-                miss.execute(params![
-                    file,
-                    u.line,
-                    caller,
-                    u.name,
-                    u.candidates.join(",")
-                ])?;
+                let list = match lists.entry(u.candidates.join(",")) {
+                    Entry::Occupied(e) => *e.get(),
+                    Entry::Vacant(e) => {
+                        add_list.execute([e.key()])?;
+                        *e.insert(tx.last_insert_rowid())
+                    }
+                };
+                miss.execute(params![file, u.line, caller, u.name, list])?;
             }
         }
     }
@@ -1490,6 +1497,55 @@ pub(crate) fn write_known_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_rebuild_leaves_nothing_for_vacuum_to_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+        let db = dir.path().join(".footnote.db");
+        let _lock = sync::lock(&db).unwrap();
+        let snap = sync::Snapshot::take(dir.path());
+        let mut store = sync::Store::open(&db, false).unwrap();
+        // Distinct lists in scattered key order: their unique index splits into half-empty pages.
+        let unresolved = (0..6000_u64)
+            .map(|i| scip::Unresolved {
+                line: 1,
+                name: "f".into(),
+                candidates: vec![format!(
+                    "src/{:016x}.rs:1",
+                    i.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                )],
+            })
+            .collect();
+        write_and_replace_locked(BuildWrite {
+            root: dir.path(),
+            db: &db,
+            started: Instant::now(),
+            snap: &snap,
+            store: &mut store,
+            name: "test".into(),
+            docs: vec![scip::Document {
+                path: "a.rs".into(),
+                unresolved,
+                ..Default::default()
+            }],
+            origin: "resolved",
+            split: 1,
+            upgrade: None,
+            report: Vec::new(),
+            parsed: None,
+            digests: HashMap::new(),
+            parser_failed: None,
+            reparsed_paths: &HashSet::new(),
+        })
+        .unwrap();
+
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let pages = || -> i64 { c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap() };
+        let built = pages();
+        c.execute_batch("VACUUM").unwrap();
+        assert_eq!(built, pages(), "the rebuilt graph was not compacted");
+    }
 
     #[test]
     fn write_and_replace_locked_filters_invalid_docs_from_sync_record() {

@@ -216,10 +216,14 @@ pub(crate) fn validate_scip_doc(
 /// line and origin of each reference after the symbol, so the reads of a symbol's callers (lookup, impact, reference counts)
 /// are answered from the index alone. A graph built before that keeps its narrower `refs_symbol` and answers the same; its
 /// next write (every index or sync rebuilds the file) creates the wider one.
+///
+/// Unresolved calls repeat the same candidate list many times, so each distinct list is stored once in `candidate_lists`
+/// (#1092). `unresolved` is a view with the columns the older table had (`candidates` as text, and `rowid`), so one query
+/// reads both shapes of graph. Nothing looks a symbol up by `scip` or an unresolved call by `name`: neither is indexed.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL);
-CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL,
+CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
   signature TEXT NOT NULL, file_id INTEGER REFERENCES files(id), line INTEGER, end_line INTEGER);
 CREATE INDEX symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS symbols_file_line ON symbols(file_id, line);
@@ -231,11 +235,13 @@ CREATE INDEX refs_caller ON refs(caller_id, symbol_id, line);
 CREATE TABLE guesses(symbol_id INTEGER NOT NULL REFERENCES symbols(id), file_id INTEGER NOT NULL REFERENCES files(id),
   line INTEGER NOT NULL, caller_id INTEGER REFERENCES symbols(id), rule TEXT NOT NULL);
 CREATE INDEX guesses_symbol ON guesses(symbol_id);
-CREATE TABLE unresolved(file_id INTEGER NOT NULL REFERENCES files(id), line INTEGER NOT NULL, caller_id INTEGER REFERENCES symbols(id),
-  name TEXT NOT NULL, candidates TEXT NOT NULL);
-CREATE INDEX unresolved_name ON unresolved(name);
-CREATE INDEX IF NOT EXISTS unresolved_file ON unresolved(file_id);
-CREATE INDEX IF NOT EXISTS unresolved_caller ON unresolved(caller_id);
+CREATE TABLE candidate_lists(id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE);
+CREATE TABLE unresolved_calls(file_id INTEGER NOT NULL REFERENCES files(id), line INTEGER NOT NULL,
+  caller_id INTEGER REFERENCES symbols(id), name TEXT NOT NULL, candidates_id INTEGER NOT NULL REFERENCES candidate_lists(id));
+CREATE VIEW unresolved AS SELECT u.rowid AS rowid, u.file_id, u.line, u.caller_id, u.name, u.candidates_id, c.text AS candidates
+  FROM unresolved_calls u JOIN candidate_lists c ON c.id = u.candidates_id;
+CREATE INDEX IF NOT EXISTS unresolved_file ON unresolved_calls(file_id);
+CREATE INDEX IF NOT EXISTS unresolved_caller ON unresolved_calls(caller_id);
 CREATE TABLE outside(file_id INTEGER NOT NULL REFERENCES files(id), package TEXT NOT NULL, version TEXT NOT NULL,
   refs INTEGER NOT NULL);";
 

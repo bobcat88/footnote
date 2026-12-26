@@ -48,8 +48,7 @@ pub(super) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["health", "stats", "export"], "default": "health"},
-                    "format": {"const": "json"}
+                    "op": {"type": "string", "enum": ["health", "stats", "export"], "default": "health"}
                 }
             }
         },
