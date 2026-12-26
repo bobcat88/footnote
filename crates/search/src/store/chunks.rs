@@ -118,11 +118,385 @@ pub fn insert_chunks(c: &Connection, id: i64, chunks: &[PlannedChunk]) -> Result
     Ok(())
 }
 
+/// Target size in characters when packing whole turns of a detected named-speaker dialogue (#1099).
+const NAMED_DIALOGUE_TARGET: usize = 1000;
+const CHUNK_MAX: usize = 3000;
+
+/// Sorted lowercase metadata/code labels (EN/FR) that must never count as named speakers.
+pub(super) const DIALOGUE_META_KEYS: &[&str] = &[
+    "answer",
+    "arg",
+    "args",
+    "astuce",
+    "attention",
+    "auteur",
+    "author",
+    "body",
+    "caution",
+    "class",
+    "code",
+    "conclusion",
+    "conseil",
+    "const",
+    "context",
+    "date",
+    "def",
+    "definition",
+    "description",
+    "details",
+    "définition",
+    "error",
+    "etape",
+    "example",
+    "examples",
+    "exemple",
+    "file",
+    "fn",
+    "formule",
+    "from",
+    "ftp",
+    "goal",
+    "header",
+    "headers",
+    "http",
+    "https",
+    "id",
+    "import",
+    "important",
+    "indice",
+    "input",
+    "key",
+    "label",
+    "labels",
+    "let",
+    "link",
+    "mailto",
+    "methode",
+    "méthode",
+    "name",
+    "note",
+    "objectif",
+    "output",
+    "param",
+    "params",
+    "path",
+    "question",
+    "ref",
+    "remarque",
+    "reponse",
+    "request",
+    "response",
+    "result",
+    "resume",
+    "return",
+    "returns",
+    "réponse",
+    "résumé",
+    "see",
+    "session",
+    "solution",
+    "source",
+    "status",
+    "step",
+    "steps",
+    "summary",
+    "tag",
+    "tags",
+    "tip",
+    "title",
+    "titre",
+    "type",
+    "url",
+    "value",
+    "var",
+    "version",
+    "warning",
+    "étape",
+];
+
+fn is_dialogue_preamble(line: &str) -> bool {
+    if line.trim().is_empty() || line.starts_with("# ") {
+        return true;
+    }
+    let lower_prefix = |prefix: &str| {
+        line.len() >= prefix.len()
+            && line.is_char_boundary(prefix.len())
+            && line[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    lower_prefix("session:") || lower_prefix("date:")
+}
+
+/// Extract a speaker label from `Name: text` or `**Name**: text` (1..=24 ASCII label chars,
+/// starting with an ASCII letter, followed by `: ` and at least one non-whitespace character).
+fn parse_turn_speaker(trimmed: &str) -> Option<&str> {
+    let (raw_lbl, rest) = if let Some(inner) = trimmed.strip_prefix("**") {
+        let end = inner.find("**:")?;
+        (&inner[..end], &inner[end + 3..])
+    } else {
+        let colon = trimmed.find(':')?;
+        (&trimmed[..colon], &trimmed[colon + 1..])
+    };
+    let mut chars = rest.chars();
+    if !chars.next().is_some_and(char::is_whitespace) || rest.trim().is_empty() {
+        return None;
+    }
+    let lbl = raw_lbl.trim();
+    let bytes = lbl.as_bytes();
+    if bytes.is_empty() || bytes.len() > 24 || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(lbl)
+}
+
+fn is_ai_role(lower: &str) -> bool {
+    matches!(lower, "user" | "assistant" | "system" | "human")
+}
+
+fn is_named_speaker_label(raw_lbl: &str, lower: &str) -> bool {
+    if is_ai_role(lower) || DIALOGUE_META_KEYS.binary_search(&lower).is_ok() {
+        return false;
+    }
+    let mut words = raw_lbl.split_whitespace();
+    let mut count = 0usize;
+    for w in &mut words {
+        count += 1;
+        if count > 2 {
+            return false;
+        }
+        let mut wc = w.chars();
+        if !wc.next().is_some_and(char::is_uppercase) || !w.chars().all(char::is_alphabetic) {
+            return false;
+        }
+        let wl = w.to_ascii_lowercase();
+        if DIALOGUE_META_KEYS.binary_search(&wl.as_str()).is_ok() {
+            return false;
+        }
+    }
+    count >= 1
+}
+
+/// Conservatively detect short-turn multi-speaker human dialogues (`0` false positives on ordinary
+/// documentation, scientific papers, YAML/code, and long-turn AI transcripts).
+pub(crate) fn is_named_dialogue(text: &str) -> bool {
+    let mut lines = text.lines().peekable();
+    while let Some(&l) = lines.peek() {
+        if is_dialogue_preamble(l) {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let mut in_fence = false;
+    let mut nonempty = 0usize;
+    let mut ai_user = 0usize;
+    let mut ai_asst = 0usize;
+    let mut speakers: HashMap<&str, usize> = HashMap::new();
+    for line in lines {
+        let st = line.trim();
+        if st.starts_with("```") || st.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || st.is_empty() {
+            continue;
+        }
+        nonempty += 1;
+        if let Some(raw_lbl) = parse_turn_speaker(st) {
+            let lower = raw_lbl.to_ascii_lowercase();
+            match lower.as_str() {
+                "user" | "human" => ai_user += 1,
+                "assistant" => ai_asst += 1,
+                "system" => {}
+                _ if is_named_speaker_label(raw_lbl, &lower) => {
+                    *speakers.entry(raw_lbl).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if nonempty < 4 || (ai_user >= 2 && ai_asst >= 2) {
+        return false;
+    }
+    let mut repeated_speakers = 0usize;
+    let mut rep_total = 0usize;
+    for &cnt in speakers.values() {
+        if cnt >= 2 {
+            repeated_speakers += 1;
+            rep_total += cnt;
+        }
+    }
+    repeated_speakers >= 2
+        && rep_total >= 6
+        && rep_total.saturating_mul(5) >= nonempty.saturating_mul(3)
+}
+
+fn dialogue_part_heading(title: &str, date: &str, part: usize) -> String {
+    let suffix = if date.is_empty() {
+        format!("Part {part}")
+    } else {
+        format!("{date} | Part {part}")
+    };
+    let joined = if title.is_empty() {
+        suffix
+    } else if date.is_empty() {
+        format!("{title} | {suffix}")
+    } else {
+        format!("{title} > {suffix}")
+    };
+    joined.chars().take(500).collect()
+}
+
+/// Whole-turn chunking for detected named-speaker dialogues (`NAMED_DIALOGUE_TARGET` chars, never
+/// splitting mid-turn unless a single turn exceeds `CHUNK_MAX`, preserving exact 1-based line
+/// numbers and any leading `Date:` header in each chunk heading).
+fn plan_named_dialogue_chunks(
+    text: &str,
+    page: Option<i64>,
+    title: &Arc<str>,
+) -> Vec<PlannedChunk> {
+    let mut date = "";
+    let mut turns: Vec<(i64, String)> = Vec::new();
+    let mut in_preamble = true;
+    let mut in_fence = false;
+    let mut cur_line = 1i64;
+    let mut cur_text = String::new();
+
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx as i64 + 1;
+        if in_preamble && is_dialogue_preamble(line) {
+            if date.is_empty()
+                && line.len() >= 5
+                && line.is_char_boundary(5)
+                && line[..5].eq_ignore_ascii_case("date:")
+            {
+                date = line[5..].trim();
+            }
+            continue;
+        }
+        in_preamble = false;
+        let st = line.trim();
+        if st.starts_with("```") || st.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        let is_new_turn = if !in_fence {
+            parse_turn_speaker(st).is_some_and(|raw_lbl| {
+                let lower = raw_lbl.to_ascii_lowercase();
+                is_ai_role(&lower) || is_named_speaker_label(raw_lbl, &lower)
+            })
+        } else {
+            false
+        };
+        if is_new_turn && !cur_text.is_empty() {
+            turns.push((cur_line, std::mem::take(&mut cur_text)));
+        }
+        if cur_text.is_empty() {
+            cur_line = line_no;
+        }
+        cur_text.push_str(line);
+        cur_text.push('\n');
+    }
+    if !cur_text.is_empty() {
+        turns.push((cur_line, cur_text));
+    }
+
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut buf_chars = 0usize;
+    let mut buf_line = 1i64;
+    let mut part = 1usize;
+
+    let flush_buf = |out: &mut Vec<PlannedChunk>,
+                     buf: &mut String,
+                     buf_chars: &mut usize,
+                     buf_line: i64,
+                     part: &mut usize| {
+        if !buf.trim().is_empty() {
+            out.push(PlannedChunk {
+                heading: dialogue_part_heading(title, date, *part),
+                page,
+                line: buf_line,
+                text: std::mem::take(buf),
+                title: title.clone(),
+            });
+            *part += 1;
+        } else {
+            buf.clear();
+        }
+        *buf_chars = 0;
+    };
+
+    for (t_line, t_text) in turns {
+        let t_chars = if t_text.is_ascii() {
+            t_text.len()
+        } else {
+            t_text.chars().count()
+        };
+        if t_chars > CHUNK_MAX {
+            flush_buf(&mut out, &mut buf, &mut buf_chars, buf_line, &mut part);
+            let mut slice_line = t_line;
+            let mut start = 0usize;
+            let mut count = 0usize;
+            let mut newlines_in_slice = 0i64;
+            for (bi, ch) in t_text.char_indices() {
+                if count == CHUNK_MAX {
+                    let piece = &t_text[start..bi];
+                    if !piece.trim().is_empty() {
+                        out.push(PlannedChunk {
+                            heading: dialogue_part_heading(title, date, part),
+                            page,
+                            line: slice_line,
+                            text: piece.to_string(),
+                            title: title.clone(),
+                        });
+                        part += 1;
+                    }
+                    slice_line += newlines_in_slice;
+                    newlines_in_slice = 0;
+                    start = bi;
+                    count = 0;
+                }
+                count += 1;
+                if ch == '\n' {
+                    newlines_in_slice += 1;
+                }
+            }
+            let tail = &t_text[start..];
+            if !tail.trim().is_empty() {
+                out.push(PlannedChunk {
+                    heading: dialogue_part_heading(title, date, part),
+                    page,
+                    line: slice_line,
+                    text: tail.to_string(),
+                    title: title.clone(),
+                });
+                part += 1;
+            }
+            continue;
+        }
+        if buf_chars > 0 && buf_chars + t_chars > NAMED_DIALOGUE_TARGET {
+            flush_buf(&mut out, &mut buf, &mut buf_chars, buf_line, &mut part);
+        }
+        if buf_chars == 0 {
+            buf_line = t_line;
+        }
+        buf.push_str(&t_text);
+        buf_chars += t_chars;
+    }
+    flush_buf(&mut out, &mut buf, &mut buf_chars, buf_line, &mut part);
+    out
+}
+
 /// The chunks [`text_chunks`] stores for one page.
 pub fn plan_chunks(text: &str, page: Option<i64>) -> Vec<PlannedChunk> {
     const FLOOR: usize = 500;
     const TARGET: usize = 2000;
-    const MAX: usize = 3000;
+    const MAX: usize = CHUNK_MAX;
     let title = text
         .lines()
         .find_map(|l| l.strip_prefix("# "))
@@ -132,6 +506,9 @@ pub fn plan_chunks(text: &str, page: Option<i64>) -> Vec<PlannedChunk> {
         .take(500)
         .collect::<String>();
     let title: Arc<str> = title.into();
+    if is_named_dialogue(text) {
+        return plan_named_dialogue_chunks(text, page, &title);
+    }
     let mut out = Vec::new();
     // Blank chunks are never stored (see `add_chunk`), so they are not planned either.
     let push = |out: &mut Vec<PlannedChunk>, heading: &str, line: i64, chunk: &str| {

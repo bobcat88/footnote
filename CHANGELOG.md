@@ -7,6 +7,10 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Turn-aligned chunking for multi-speaker dialogues:** Short-turn human-to-human transcripts detected by a conservative zero-false-positive check are now packed into 1,000-character whole-turn chunks with session dates preserved in headings, lifting held-out multi-speaker chat Hit@1 by +2.42 pp lexical, +4.32 pp with the default model pair, and +4.98 pp with `jina-v5-nano` without changing ordinary documents, AI dialogues, or the index schema (#1099).
+
 ## 0.43.0 - 2026-12-26
 
 [Visual gains report](docs/releases/v0.43.0.html) (Waves 8–10, MRs !777–!794; 14 issues closed).

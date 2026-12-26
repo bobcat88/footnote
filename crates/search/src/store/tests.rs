@@ -575,6 +575,135 @@ mod fastpath_tests {
         assert_eq!(got, reference_chunks(&text));
     }
 
+    #[test]
+    fn named_dialogue_meta_keys_are_sorted_and_unique() {
+        assert!(
+            chunks::DIALOGUE_META_KEYS.windows(2).all(|w| w[0] < w[1]),
+            "DIALOGUE_META_KEYS must stay strictly sorted for binary_search"
+        );
+    }
+
+    #[test]
+    fn named_dialogue_detector_rejects_docs_code_french_and_ai_transcripts() {
+        let prose = "# Guide\n\nNote: keep lines short.\nExample: run the test.\nWarning: check output.\nNote: second note.\nExample: second example.\nWarning: second warning.\n";
+        assert!(!chunks::is_named_dialogue(prose));
+
+        let fr_doc = "# Algèbre\n\nRemarque: vérifie le signe.\nExemple: x + 2 = 5.\nAstuce: isole x.\nRemarque: autre détail.\nExemple: 2x = 8.\nAstuce: divise par 2.\n";
+        assert!(!chunks::is_named_dialogue(fr_doc));
+
+        let ai_chat = "# Conversation\nSession: s1\nDate: 2023/05/01\n\nuser: Hello there\nassistant: Hi! How can I help?\nuser: What is Rust?\nassistant: A systems language.\n";
+        assert!(!chunks::is_named_dialogue(ai_chat));
+
+        let fenced = "# Spec\n\n```text\nAlice: hi\nBob: hello\nAlice: more\nBob: reply\nAlice: again\nBob: done\n```\n";
+        assert!(!chunks::is_named_dialogue(fenced));
+
+        let yaml_like = "name: app\ntype: bin\nname: lib\ntype: rlib\nversion: 1\nversion: 2\n";
+        assert!(!chunks::is_named_dialogue(yaml_like));
+
+        let short = "Alice: hi\nBob: hello\nAlice: bye\nBob: bye\n";
+        assert!(!chunks::is_named_dialogue(short));
+
+        // Ordinary doc must produce unchanged chunks via plan_chunks.
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("doc.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','p','h',1,'indexed','t')",
+            [],
+        )
+        .unwrap();
+        text_chunks(&c, 1, prose, None).unwrap();
+        let headings: Vec<String> = c
+            .prepare("SELECT heading FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(headings, vec!["Guide"]);
+    }
+
+    #[test]
+    fn named_dialogue_chunks_pack_whole_turns_with_date_lines_and_utf8_cap() {
+        let mut text = String::from("# Session sess-7\nDate: 2:14 pm on 9 May, 2023\n\n");
+        let filler = "we talked about hiking trails and gear ";
+        for i in 0..8 {
+            let speaker = if i % 2 == 0 { "Alice" } else { "Bob Smith" };
+            text += &format!("{speaker}: turn {i} {}\n", filler.repeat(5));
+        }
+        // Continuation line and fenced code block containing a speaker-like line must stay inside the turn.
+        text += "Alice: look at this snippet\ncontinuation line\n```\nBob: inside fence\n```\n";
+        text += "Bob Smith: final reply\n";
+        assert!(chunks::is_named_dialogue(&text));
+
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("dlg.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','p','h',1,'indexed','t')",
+            [],
+        )
+        .unwrap();
+        text_chunks(&c, 1, &text, None).unwrap();
+        let rows: Vec<(String, i64, String)> = c
+            .prepare("SELECT heading, line, text FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            rows.len() >= 2,
+            "expected multiple ~1000-char parts, got {}",
+            rows.len()
+        );
+        assert_eq!(
+            rows[0].0,
+            "Session sess-7 > 2:14 pm on 9 May, 2023 | Part 1"
+        );
+        assert_eq!(
+            rows[0].1, 4,
+            "first chunk starts at line 4 after header/blank"
+        );
+        let full_text: String = rows.iter().map(|r| r.2.as_str()).collect();
+        assert!(full_text.contains("```\nBob: inside fence\n```"));
+        // Verify exact 1-based line numbers match chunk text prefixes.
+        let src_lines: Vec<&str> = text.lines().collect();
+        for (idx, (heading, line, body)) in rows.iter().enumerate() {
+            assert!(
+                heading.ends_with(&format!("| Part {}", idx + 1)),
+                "unexpected heading: {heading}"
+            );
+            let first = body.lines().next().unwrap();
+            assert_eq!(src_lines[(*line - 1) as usize], first);
+        }
+
+        // Single UTF-8 turn over CHUNK_MAX (3000 chars) splits safely on char boundaries.
+        let mut huge = String::from("# Session huge\n\n");
+        for i in 0..3 {
+            huge += &format!("Alice: short {i}\nBob: short {i}\n");
+        }
+        huge += &format!("Alice: {}\nBob: ok\n", "é".repeat(3200));
+        let huge_chunks = plan_chunks(&huge, None);
+        assert!(huge_chunks.len() >= 2);
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,'r','p2','h2',1,'indexed','t')",
+            [],
+        )
+        .unwrap();
+        insert_chunks(&c, 2, &huge_chunks).unwrap();
+        let huge_headings: Vec<String> = c
+            .prepare("SELECT heading FROM chunks WHERE source_id=2 ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            huge_headings
+                .iter()
+                .all(|h| h.starts_with("Session huge | Part "))
+        );
+    }
+
     fn explain(c: &Connection, sql: &str) -> String {
         let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         // Unbound parameters read as NULL, which does not change the plan.
