@@ -15,6 +15,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   X,
+  Zap,
 } from "lucide-react";
 import "./codemap.css";
 import {
@@ -25,6 +26,7 @@ import {
 import {
   createCodeMapLayoutEngine,
   loadFastFlatLayout,
+  saveFastFlatLayout,
 } from "./codeMap/hybridLayout.js";
 import { openOrCopySource } from "./code/openSource.js";
 import { footnote, num } from "./data.js";
@@ -190,7 +192,13 @@ async function layout(L, engine, measure, layoutEngine, langLayout = "split") {
       labels: lblText ? [{ text: lblText, width: textWidth(lblText) + 14, height: 19 }] : [] });
     place[i] = c;
   });
-  const out = await layoutEngine.layout(root);
+  const { out, engine: usedEngine } =
+    typeof layoutEngine.layoutWithMeta === "function"
+      ? await layoutEngine.layoutWithMeta(root).then((meta) => ({
+          out: meta.result,
+          engine: meta.engine,
+        }))
+      : { out: await layoutEngine.layout(root), engine: "elkjs" };
   const at = { root: { x: 0, y: 0 } }, groups = [], boxes = {}, edgeOut = {};
   const collect = (node, ox, oy) => {
     for (const e of node.edges ?? []) edgeOut[e.id] = e;
@@ -206,7 +214,18 @@ async function layout(L, engine, measure, layoutEngine, langLayout = "split") {
     }
   };
   collect(out, 0, 0);
-  return { boxes, groups, edgeOut, at, place, width: out.width, height: out.height, maxLines };
+  return { boxes, groups, edgeOut, at, place, width: out.width, height: out.height, maxLines, engine: usedEngine };
+}
+
+function teardownLayoutEngine(layoutEngine) {
+  if (typeof layoutEngine?.terminateWorker !== "function") return;
+  try {
+    Promise.resolve(layoutEngine.terminateWorker()).catch(() => {
+      // ignore: best-effort layout worker teardown
+    });
+  } catch {
+    // ignore: best-effort layout worker teardown
+  }
 }
 
 function roundPath(pts, r = 9) {
@@ -347,15 +366,22 @@ export default function CodeMap({
   onSnapshot,
   onNavigate,
 }) {
+  const [fastFlat, setFastFlat] = useState(() =>
+    typeof fastFlatLayout === "boolean" ? fastFlatLayout : loadFastFlatLayout(),
+  );
+  const [activeEngine, setActiveEngine] = useState(null);
+  useEffect(() => {
+    if (typeof fastFlatLayout === "boolean") setFastFlat(fastFlatLayout);
+  }, [fastFlatLayout]);
   const effectiveCreateLayoutEngine = useCallback(
     () =>
       createLayoutEngine
         ? createLayoutEngine()
         : createCodeMapLayoutEngine({
             createElkEngine: createElk,
-            fastFlat: fastFlatLayout ?? loadFastFlatLayout(),
+            fastFlat,
           }),
-    [createLayoutEngine, fastFlatLayout],
+    [createLayoutEngine, fastFlat],
   );
   const stage = useRef(null), vp = useRef(null), coolVp = useRef(null), measure = useRef(null);
   const drawn = useRef(null);
@@ -363,9 +389,17 @@ export default function CodeMap({
   const layoutCacheRef = useRef(new WeakMap());
   const view = useRef({ x: 0, y: 0, k: 1 });
   useEffect(() => () => {
-    elkRef.current?.terminateWorker?.();
+    teardownLayoutEngine(elkRef.current);
     elkRef.current = null;
   }, []);
+  const toggleFastFlat = useCallback(() => {
+    const next = saveFastFlatLayout(!fastFlat);
+    layoutCacheRef.current = new WeakMap();
+    teardownLayoutEngine(elkRef.current);
+    elkRef.current = null;
+    setActiveEngine(null);
+    setFastFlat(next);
+  }, [fastFlat]);
   const pendingRestoreRef = useRef(null);
   const lastRestoreSeq = useRef(0);
   const ioPanelId = useId();
@@ -532,6 +566,7 @@ export default function CodeMap({
     if (cachedG) {
       drawn.current = render(vp.current, raw.L, cachedG, engine, project);
       setLevel({ L: raw.L, G: cachedG, data: raw.data });
+      setActiveEngine(cachedG.engine ?? "elkjs");
       if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
       return () => { live = false; };
     }
@@ -551,6 +586,7 @@ export default function CodeMap({
         modeMap.set(langLayout, G);
         drawn.current = render(vp.current, raw.L, G, engine, project);
         setLevel({ L: raw.L, G, data: raw.data });
+        setActiveEngine(G.engine ?? "elkjs");
         if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
       })
       .catch((err) => {
@@ -560,7 +596,7 @@ export default function CodeMap({
     return () => {
       live = false;
       if (!settled && elkRef.current === layoutEngine) {
-        layoutEngine.terminateWorker?.();
+        teardownLayoutEngine(layoutEngine);
         elkRef.current = null;
       }
     };
@@ -831,6 +867,22 @@ export default function CodeMap({
               </button>
             ))}
           </div>
+        )}
+        {!coolView && (
+          <button
+            type="button"
+            className={`cmap-fast-toggle${fastFlat ? " on" : ""}`}
+            aria-pressed={fastFlat}
+            data-engine={activeEngine ?? "elkjs"}
+            onClick={toggleFastFlat}
+            title="Toggle experimental WebAssembly fast flat layout for dense file views"
+          >
+            <Zap size={13} strokeWidth={1.9} aria-hidden="true" />
+            <span>Fast flat</span>{" "}
+            {fastFlat && activeEngine === "sugiyama-wasm" && (
+              <small className="cmap-fast-tag">WASM</small>
+            )}
+          </button>
         )}
         <button
           type="button"

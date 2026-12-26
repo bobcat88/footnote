@@ -3,7 +3,11 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import CodeMap from "./CodeMap.jsx";
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  window.localStorage.removeItem("footnote.codemap.fastFlatLayout");
+});
 
 it("navigates up once on Escape in StrictMode without render warnings", () => {
   const onNavigate = vi.fn();
@@ -45,13 +49,66 @@ it("calls terminateWorker on unmount when given a custom layout engine", async (
   expect(terminateWorker).toHaveBeenCalledTimes(1);
 });
 
-it("keeps fastFlatLayout off by default with zero WASM fetches", () => {
-  window.localStorage.removeItem("footnote.codemap.fastFlatLayout");
-  const fetchSpy = vi.spyOn(globalThis, "fetch");
+it("keeps fastFlatLayout off by default with zero WASM fetches even after exec resolves", async () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+  const data = {
+    blocks: [{ name: "src/a.js", files: 1, symbols: 2, lines: 10 }],
+    links: [],
+    outside: [],
+  };
+  const exec = vi.fn(async () => data);
   const { unmount } = render(
-    <CodeMap root="D:/work/atlas" project="atlas" exec={() => new Promise(() => {})} />,
+    <CodeMap root="D:/work/atlas" project="atlas" exec={exec} />,
   );
+  const toggle = await screen.findByRole("button", { name: /Fast flat/i });
+  await vi.waitFor(() => expect(exec).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(screen.queryByText(/Laying out/i)).toBeNull());
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toMatch(/ElkWorker/i);
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
   expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBeNull();
   expect(fetchSpy).not.toHaveBeenCalled();
+  unmount();
+});
+
+it("toggles Fast flat layout, persists preference, clears cache, and displays WASM tag", async () => {
+  const terminateWorker = vi.fn(async () => {});
+  const layoutWithMeta = vi.fn(async (graph) => ({
+    result: { ...graph, width: 100, height: 80, children: [], edges: [] },
+    engine: "sugiyama-wasm",
+  }));
+  const createLayoutEngine = vi.fn(() => ({ layout: vi.fn(), layoutWithMeta, terminateWorker }));
+  const data = {
+    blocks: [{ name: "src", files: 1, symbols: 2, lines: 10 }],
+    links: [],
+    outside: [],
+  };
+  const { unmount } = render(
+    <CodeMap
+      root="D:/work/atlas"
+      project="atlas"
+      exec={async () => data}
+      createLayoutEngine={createLayoutEngine}
+    />,
+  );
+  const toggle = await screen.findByRole("button", { name: /Fast flat/i });
+  await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(1));
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  expect(screen.queryByText("WASM")).toBeNull();
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBe("on");
+  await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(2));
+  expect(terminateWorker).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(toggle.getAttribute("data-engine")).toBe("sugiyama-wasm"));
+  expect(screen.getByText("WASM")).toBeTruthy();
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  expect(window.localStorage.getItem("footnote.codemap.fastFlatLayout")).toBe("off");
+  await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(3));
+  expect(terminateWorker).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText("WASM")).toBeNull();
   unmount();
 });
