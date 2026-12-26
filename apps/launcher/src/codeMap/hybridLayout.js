@@ -1,7 +1,8 @@
 /**
- * Opt-in hybrid layout engine for CodeMap.
+ * Hybrid layout engine for CodeMap.
  *
- * - Default flag (`footnote.codemap.fastFlatLayout`) is OFF so `elkjs` handles every view unless opted in.
+ * - Default flag (`footnote.codemap.fastFlatLayout`) is ON; explicit `"off"`, `"0"`, or `"false"`
+ *   keeps `elkjs` handling every view with zero WASM fetches.
  * - Compound graphs (child nodes with non-empty `children`) always route directly to `elkEngine`.
  * - Empty `children: []` arrays are treated as flat leaf nodes.
  * - Flat graphs meeting size thresholds run in the zero-import Rust-to-WASM flat Sugiyama engine
@@ -13,25 +14,25 @@ import { initSugiyama } from "./sugiyama.js";
 
 export const FAST_FLAT_LAYOUT_KEY = "footnote.codemap.fastFlatLayout";
 
-// Zero-import wasm-size build of the flat Sugiyama engine (33,558 B gz9, 90,188 B raw).
-export const SUGIYAMA_WASM_SHA256 = "d0c4cc38958f4593dfafd7f9142f4306e2613ac65e21616c4fac719a151db994";
+// Zero-import wasm-size build of the flat Sugiyama engine (38,506 B gz9, 102,736 B raw).
+export const SUGIYAMA_WASM_SHA256 = "90063724d98cbf40908f80150e7e64dc84e020640c27f7c8c963b64d7e480f90";
 
 const defaultStorage = () => (typeof localStorage === "undefined" ? null : localStorage);
 
-/** Read the opt-in fast flat layout preference (defaults to `false`). */
+/** Read the fast flat layout preference (defaults to `true`; explicit `"off"`/`"0"`/`"false"` opts out). */
 export function loadFastFlatLayout(storage = defaultStorage()) {
   try {
     const raw = storage?.getItem?.(FAST_FLAT_LAYOUT_KEY);
-    if (raw === null || raw === undefined) return false;
+    if (raw === null || raw === undefined) return true;
     const norm = String(raw).trim().toLowerCase();
-    return norm === "on" || norm === "1" || norm === "true";
+    return !(norm === "off" || norm === "0" || norm === "false");
   } catch {
     // ignore: storage may be unavailable or denied in restricted webviews
-    return false;
+    return true;
   }
 }
 
-/** Persist the opt-in fast flat layout preference and return the normalized boolean. */
+/** Persist the fast flat layout preference and return the normalized boolean. */
 export function saveFastFlatLayout(enabled, storage = defaultStorage()) {
   const next = Boolean(enabled);
   try {
@@ -386,11 +387,12 @@ async function defaultWorkerFactory() {
 
 /**
  * Create the CodeMap layout engine.
- * When `fastFlat` is false (default), returns `createElkEngine()` directly with zero extra imports or fetches.
+ * When `fastFlat` is true (default), wraps `createElkEngine()` in the hybrid engine; when false,
+ * returns `createElkEngine()` directly with zero extra imports or fetches.
  */
 export function createCodeMapLayoutEngine({
   createElkEngine,
-  fastFlat = false,
+  fastFlat = true,
   workerFactory = defaultWorkerFactory,
   loadWasmBytes = defaultLoadWasmBytes,
   expectedSha256 = SUGIYAMA_WASM_SHA256,

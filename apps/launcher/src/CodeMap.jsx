@@ -887,7 +887,7 @@ export default function CodeMap({
             aria-pressed={fastFlat}
             data-engine={activeEngine ?? "elkjs"}
             onClick={toggleFastFlat}
-            title="Toggle experimental WebAssembly fast flat layout for dense file views"
+            title="Toggle WebAssembly fast flat layout for dense file views"
           >
             <Zap size={13} strokeWidth={1.9} aria-hidden="true" />
             <span>Fast flat</span>{" "}
