@@ -3,7 +3,10 @@ import { cancelInstall, footnote, footnoteFresh, mb, pollVisible, restartApp } f
 import { gpuView, runningWorkers } from "./gpu.js";
 import { Switch, toast } from "./ui.jsx";
 
-export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisible }) {
+export function GpuEmbedding({
+  status, options, jobs, onChanged, poll = pollVisible,
+  run = footnote, runFresh = footnoteFresh, restart = restartApp,
+}) {
   const view = gpuView(status, options, jobs);
   const [pendingToggle, setPendingToggle] = useState(null);
   const busy = pendingToggle !== null;
@@ -27,7 +30,7 @@ export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisi
     let active = true;
     const stop = poll(
       () =>
-        footnote("jobs").then((j) => {
+        run("jobs").then((j) => {
           if (!active) return;
           const job = (j?.jobs ?? []).find((x) => x.kind === "gpu.download" && x.state === "running");
           if (job) setProgress({ done: job.done, total: job.total });
@@ -39,23 +42,24 @@ export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisi
       active = false;
       stop();
     };
-  }, [downloading, poll]);
+  }, [downloading, poll, run]);
 
   if (!view.discrete) return null;
 
   const finishRestart = async (next) => {
     const [latestStatus, latestJobs] = await Promise.all([
-      footnoteFresh("status").catch(() => status),
-      footnote("jobs").catch(() => ({ jobs })),
+      runFresh("status").catch(() => status),
+      run("jobs").catch(() => ({ jobs })),
     ]);
     const workers = runningWorkers(latestStatus, latestJobs?.jobs ?? jobs);
     if (!workers.any) {
       setRestarting(true);
       try {
-        await restartApp();
+        await restart();
         toast(next ? "GPU embedding enabled." : "Switched document embedding back to the CPU.");
       } catch (e) {
         setError(String(e));
+        setRestartAsk({ next, reason: "" }); // the setting is saved: only the restart is left to retry
       } finally {
         setRestarting(false);
         onChanged?.();
@@ -73,7 +77,7 @@ export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisi
     setRestartAsk(null);
     setPendingToggle(next);
     try {
-      await footnote("gpu", next ? "enable" : "disable");
+      await run("gpu", next ? "enable" : "disable");
       await finishRestart(next);
     } catch (e) {
       if (!cancelling.current) {
@@ -96,6 +100,7 @@ export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisi
 
   const dismissRestart = () => {
     setRestartAsk(null);
+    setError(null); // a failed restart must not leave a "Try again" that flips the setting
     onChanged?.();
     requestAnimationFrame(() => toggleRef.current?.focus());
   };
@@ -104,7 +109,7 @@ export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisi
     setRestarting(true);
     setError(null);
     try {
-      await restartApp();
+      await restart();
       setRestartAsk(null);
       toast(restartAsk?.next ? "Restarted with GPU embedding." : "Restarted with CPU embedding.");
       onChanged?.();
@@ -217,7 +222,7 @@ export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisi
       {error && (
         <p className="copy warn" role="alert">
           {error}{" "}
-          {view.canToggle && !downloading && (
+          {view.canToggle && !downloading && !restartAsk && (
             <button type="button" className="btn" onClick={() => onToggle(!view.enabled)}>Try again</button>
           )}
         </p>
@@ -226,6 +231,5 @@ export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisi
   );
 }
 
-/** Auto-fetch library docs (#633): inline ask-once prompt per project, toggle for `library.auto_docs`,
- * per-project consent controls, quarantine alerts, and passive crawling/embedding job status. */
+/** Library card for the opt-in GPU document-embedding add-on (#677). */
 export default GpuEmbedding;
