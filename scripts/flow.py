@@ -5,7 +5,8 @@ Subcommands:
   check    Run scripts/check.sh with --fast, --scoped, or --full.
   mr       Validate MR title/hygiene, render UTF-8 body from template, and open/update GitLab MR.
   land     Validate open disjoint MRs, run one combined full gate in an integration worktree,
-           squash-merge, clean up, and reinstall locally when engine/launcher changed.
+           squash-merge while origin/main still holds what was tested, clean up, and reinstall locally
+           when engine/launcher changed.
   release  Checkpointed resumable release flow: preflight -> bump_and_changelog -> release_mr ->
            tag -> build_sign_publish -> verify_live.
 """
@@ -49,6 +50,8 @@ DEFAULT_SIGNATURE = (
     'width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**'
 )
 CI_GUARD = ' && $RUN_GITLAB_RELEASE == "1"'
+# check.sh fails instead of passing when a mandatory step was skipped.
+STRICT_GATE = {"FOOTNOTE_GATE_STRICT": "1"}
 RELEASE_STEPS = (
     "preflight",
     "bump_and_changelog",
@@ -380,16 +383,25 @@ def cmd_land(
             raise FlowError(f"integration worktree {wt} has uncommitted changes")
         _run(["git", "checkout", "--detach", "origin/main"], cwd=wt, runner=runner)
 
+    def tree_of(ref: str, cwd: Path) -> str:
+        return _run(["git", "rev-parse", f"{ref}^{{tree}}"], cwd=cwd, capture=True, runner=runner).stdout.strip()
+
+    # trees[k] is what origin/main must hold after k squash merges: the MRs are file-disjoint.
+    trees = [tree_of("HEAD", wt)]
     for iid in args.mrs:
         branch = str(mrs[iid]["source_branch"])
         _run(["git", "fetch", "origin", branch], cwd=wt, runner=runner)
         _run(["git", "merge", "--no-ff", "--no-edit", str(mrs[iid]["sha"])], cwd=wt, runner=runner)
+        trees.append(tree_of("HEAD", wt))
 
     bash = release_local.find_git_bash()
-    _run([bash, "scripts/check.sh", "--full"], cwd=wt, runner=runner)
+    _run([bash, "scripts/check.sh", "--full"], cwd=wt, env=STRICT_GATE, runner=runner)
 
     pref = gitlab_api.project_ref(project)
-    for iid in args.mrs:
+    for done, iid in enumerate(args.mrs):
+        _run(["git", "fetch", "origin", "main"], cwd=root, runner=runner)
+        if tree_of("origin/main", root) != trees[done]:
+            raise FlowError(f"origin/main moved since the gate ran; !{iid} is not merged. Run land again.")
         client.request(
             "PUT",
             f"/projects/{pref}/merge_requests/{iid}/merge",
@@ -518,6 +530,10 @@ def cmd_release(
         remote = _run(["git", "rev-parse", "origin/main"], cwd=root, capture=True, runner=runner).stdout.strip()
         if not head or head != remote:
             raise FlowError("main checkout does not match origin/main")
+        tree = _run(["git", "rev-parse", "origin/main^{tree}"], cwd=root, capture=True, runner=runner).stdout.strip()
+        if tree not in _common.stamped_trees(git_common_dir(root, runner), "full"):
+            bash = release_local.find_git_bash()
+            _run([bash, "scripts/check.sh", "--full"], cwd=root, env=STRICT_GATE, runner=runner)
         _run(["git", "tag", tag, "origin/main"], cwd=root, runner=runner)
         _run(["git", "push", "origin", tag], cwd=root, runner=runner)
 

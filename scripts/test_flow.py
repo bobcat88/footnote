@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import io
 import os
 import subprocess
 import sys
@@ -11,7 +13,12 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common  # noqa: E402
 import flow  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("pre_push", Path(__file__).with_name("pre_push.py"))
+pre_push = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pre_push)
 
 
 class TestFlow(unittest.TestCase):
@@ -335,6 +342,161 @@ class TestFlow(unittest.TestCase):
         ):
             with self.subTest(extra=extra), self.assertRaisesRegex(flow.FlowError, message):
                 flow.cmd_land(args, gl=_one_mr_gl("scripts/a.py", **extra))
+
+    def test_land_runs_a_strict_gate_and_rechecks_origin_main(self) -> None:
+        for moved in (False, True):
+            gate_env: list[str | None] = []
+            merged: list[str] = []
+
+            class Gl:
+                def request(self, method, url, data=None):
+                    if method == "PUT":
+                        merged.append(url)
+                        return {}
+                    return _one_mr_gl("scripts/a.py").request(method, url)
+
+            def runner(cmd, **kwargs):
+                out = ""
+                if cmd[-1] == "--full":
+                    gate_env.append(kwargs["env"].get("FOOTNOTE_GATE_STRICT"))
+                if cmd[:3] == ["git", "rev-parse", "HEAD^{tree}"]:
+                    out = "base"
+                elif cmd[:3] == ["git", "rev-parse", "origin/main^{tree}"]:
+                    out = "other" if moved else "base"
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+            with self.subTest(moved=moved), tempfile.TemporaryDirectory() as tmp:
+                args = flow.build_parser().parse_args(
+                    ["land", "1", "--project", "johanproust/footnote", "--apply", "--worktree", str(Path(tmp) / "gate")]
+                )
+                with mock.patch.object(flow.release_local, "find_git_bash", return_value="bash"):
+                    if moved:
+                        with self.assertRaisesRegex(flow.FlowError, "origin/main moved"):
+                            flow.cmd_land(args, root=Path(tmp), gl=Gl(), runner=runner)
+                    else:
+                        flow.cmd_land(args, root=Path(tmp), gl=Gl(), runner=runner)
+                self.assertEqual(gate_env, ["1"])
+                self.assertEqual(len(merged), 0 if moved else 1)
+
+    def test_release_tags_only_a_tree_with_a_full_gate(self) -> None:
+        args = flow.build_parser().parse_args(["release", "0.32.0", "--resume"])
+        for stamp, gate_fails, runs_gate, tags in (
+            ("t1 full", False, False, True),
+            ("t1 rust-scoped", False, True, True),
+            ("t1", False, True, True),
+            ("", True, True, False),
+        ):
+            with self.subTest(stamp=stamp), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cp = flow.checkpoint_path("release-0.32.0", common_dir=root)
+                flow.save_checkpoint(cp, {"completed": ["preflight", "bump_and_changelog", "release_mr"]})
+                (root / _common.STAMP).write_text(stamp + "\n", encoding="utf-8")
+                calls: list[list[str]] = []
+
+                def runner(cmd, **kwargs):
+                    calls.append(cmd)
+                    out, code = "", 0
+                    if cmd[:3] == ["git", "branch", "--show-current"]:
+                        out = "main"
+                    elif cmd[:2] == ["git", "show"]:
+                        out = '[workspace.package]\nversion="0.32.0"'
+                    elif cmd[:3] == ["git", "rev-parse", "origin/main^{tree}"]:
+                        out = "t1"
+                    elif cmd[:2] == ["git", "rev-parse"]:
+                        out = "abc"
+                    elif cmd[-1] == "--full":
+                        self.assertEqual(kwargs["env"].get("FOOTNOTE_GATE_STRICT"), "1")
+                        code = int(gate_fails)
+                    return subprocess.CompletedProcess(cmd, code, stdout=out, stderr="")
+
+                with mock.patch.object(flow, "git_common_dir", return_value=root), \
+                     mock.patch.object(flow.release_local, "find_git_bash", return_value="bash"):
+                    if gate_fails:
+                        with self.assertRaises(flow.FlowError):
+                            flow.cmd_release(args, root=root, runner=runner, head_fn=lambda url: True)
+                    else:
+                        flow.cmd_release(args, root=root, runner=runner, head_fn=lambda url: True)
+                self.assertEqual(any(c[-1] == "--full" for c in calls), runs_gate)
+                self.assertEqual(any(c[:2] == ["git", "tag"] for c in calls), tags)
+
+
+class TestPrePushGate(unittest.TestCase):
+    def test_stamp_mode_must_cover_the_required_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / _common.STAMP).write_text(
+                "f full\nr rust-scoped\np python-only\nl launcher-only\nv release-prep\nold\n", encoding="utf-8")
+            for required, trees in (
+                ("full", {"f"}),
+                ("rust-scoped", {"f", "r"}),
+                ("python-only", {"f", "r", "p"}),
+                ("docs", {"f", "r", "p", "l"}),
+                ("launcher-only", {"f", "l"}),
+                ("release-prep", {"f", "v"}),
+            ):
+                self.assertEqual(_common.stamped_trees(Path(tmp), required), trees, required)
+
+    def push(self, ref: str, changed: str, stamps: str, gate_code: int = 0):
+        """Run pre_push.run() with git faked; return (exit code, gate calls)."""
+        sha = "d" * 40
+        calls: list[tuple[list[str], dict]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            common = Path(tmp)
+            (common / _common.STAMP).write_text(stamps, encoding="utf-8")
+
+            def fake_git(*args):
+                if args[0] in ("fetch", "status"):
+                    return ""
+                if args == ("rev-parse", "HEAD") or args == ("rev-parse", f"{sha}^{{commit}}"):
+                    return sha
+                if args == ("rev-parse", f"{sha}^{{tree}}"):
+                    return "t1"
+                if args[0] == "merge-base":
+                    return "e" * 40
+                if args[0] == "diff":
+                    return changed
+                if args == ("rev-parse", "--git-common-dir"):
+                    return str(common)
+                if args == ("rev-parse", "--show-toplevel"):
+                    return str(common)
+                raise AssertionError(f"unexpected git call: {args}")
+
+            def fake_run(cmd, **kwargs):
+                if "scripts/check.sh" in cmd:
+                    calls.append((cmd, kwargs["env"]))
+                    return subprocess.CompletedProcess(cmd, gate_code)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            line = f"{ref} {sha} {ref} {'0' * 40}\n"
+            with mock.patch.object(pre_push, "git", side_effect=fake_git), \
+                 mock.patch.object(pre_push.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(pre_push.release_local, "find_git_bash", return_value="bash"), \
+                 mock.patch.dict(os.environ, {"GIT_DIR": "x", "FOOTNOTE_SKIP_CHECK": ""}), \
+                 mock.patch.object(pre_push.sys, "stdin", io.StringIO(line)):
+                return pre_push.run(), calls
+
+    def test_gate_runs_strictly_and_its_failure_refuses_the_push(self) -> None:
+        for gate_code, expected in ((0, 0), (1, 1)):
+            code, calls = self.push("refs/heads/topic", "scripts/flow.py", "", gate_code)
+            self.assertEqual(code, expected)
+            (cmd, env), = calls
+            self.assertEqual(cmd, ["bash", "scripts/check.sh"])
+            self.assertEqual(env["FOOTNOTE_GATE_STRICT"], "1")
+            self.assertNotIn("GIT_DIR", env)
+
+    def test_scoped_stamp_serves_a_branch_but_not_a_tag(self) -> None:
+        code, calls = self.push("refs/heads/topic", "scripts/flow.py", "t1 python-only\n")
+        self.assertEqual((code, calls), (0, []))
+        code, calls = self.push("refs/tags/v1.2.3", "scripts/flow.py", "t1 rust-scoped\n")
+        self.assertEqual((code, calls[0][0]), (0, ["bash", "scripts/check.sh", "--full"]))
+
+    def test_docs_only_tag_still_needs_a_full_gate(self) -> None:
+        _, calls = self.push("refs/tags/v1.2.3", "CHANGELOG.md", "")
+        self.assertEqual(calls[0][0], ["bash", "scripts/check.sh", "--full"])
+        self.assertEqual(self.push("refs/heads/topic", "CHANGELOG.md", "")[1], [])
+
+    def test_compiled_readme_is_not_docs_only(self) -> None:
+        _, calls = self.push("refs/heads/topic", "README.md", "")
+        self.assertEqual(len(calls), 1)
 
 
 def _one_mr_gl(path: str, **extra: object):

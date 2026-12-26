@@ -2,6 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# What is skipped, and what that does to the run:
+#   mandatory  no Python, no Node or no Launcher Rust toolchain while the Launcher changed, no GGUF toolchain while the
+#              FFI crates changed, a fast or downgraded --scoped run, a commit made during the run. Never stamped, and
+#              FOOTNOTE_GATE_STRICT=1 (set by the pre-push hook, `flow land` and `flow release`) makes it fail.
+#   optional   what a fresh worktree may lack: .venv (pip check), artifacts/models/gte-small (one ignored test), and a
+#              tool for a part that did not change. Never stamped, but a strict run passes, so such a worktree can
+#              still push and land; it just runs the gate again next time.
+STRICT="${FOOTNOTE_GATE_STRICT:-0}"
+unset FOOTNOTE_GATE_STRICT
+
 REQ_MODE="${FOOTNOTE_GATE_MODE:-auto}"
 for arg in "$@"; do
   case "$arg" in
@@ -73,12 +83,12 @@ print_timings() {
 }
 # <<< step timings
 
-aux_log=""
-aux_pid=""
-rel_log=""
-rel_pid=""
-aux_start=0
-rel_start=0
+# Background jobs: `<prefix>_pid`, `<prefix>_log`, `<prefix>_start`. aux is the Launcher Rust job.
+aux_log="" aux_pid="" aux_start=0
+js_log="" js_pid="" js_start=0
+rel_log="" rel_pid="" rel_start=0
+py_log="" py_pid="" py_start=0
+JOBS=(aux:launcher js:launcher-js rel:release-check py:python)
 kill_tree() {
   local pid=$1 winpid=""
   if [[ -r /proc/$pid/winpid ]] && command -v taskkill >/dev/null 2>&1; then
@@ -94,23 +104,19 @@ kill_tree() {
   kill "$pid" 2>/dev/null || true
 }
 on_exit() {
-  local status=$?
-  if [[ -n ${aux_pid:-} ]]; then
-    kill_tree "$aux_pid"
-    wait "$aux_pid" 2>/dev/null || true
-    add_job "launcher stopped" "$aux_log" "$aux_start"
-  fi
-  if [[ -n ${rel_pid:-} ]]; then
-    kill_tree "$rel_pid"
-    wait "$rel_pid" 2>/dev/null || true
-    add_job "release-check stopped" "$rel_log" "$rel_start"
-  fi
-  if [[ -n ${aux_log:-} ]]; then
-    rm -f "$aux_log"
-  fi
-  if [[ -n ${rel_log:-} ]]; then
-    rm -f "$rel_log"
-  fi
+  local status=$? job prefix pid_var log_var start_var
+  for job in "${JOBS[@]}"; do
+    prefix=${job%%:*}
+    pid_var=${prefix}_pid log_var=${prefix}_log start_var=${prefix}_start
+    if [[ -n ${!pid_var:-} ]]; then
+      kill_tree "${!pid_var}"
+      wait "${!pid_var}" 2>/dev/null || true
+      add_job "${job#*:} stopped" "${!log_var}" "${!start_var}"
+    fi
+    if [[ -n ${!log_var:-} ]]; then
+      rm -f "${!log_var}" "${!log_var}.skipped" "${!log_var}.optional"
+    fi
+  done
   print_timings "$status"
   return "$status"
 }
@@ -125,6 +131,63 @@ pick_python() {
   done
   return 1
 }
+
+# >>> gate stamp
+GATE_SKIPPED=0
+GATE_OPTIONAL=0
+GATE_TREE=""
+GATE_CLEAN=0
+skip_mandatory() {
+  GATE_SKIPPED=1
+  printf 'check.sh: skipped (mandatory): %s\n' "$1" >&2
+}
+skip_optional() {
+  GATE_OPTIONAL=1
+  printf 'check.sh: skipped (optional): %s\n' "$1" >&2
+}
+# A background job cannot set the parent's flags: it leaves "<log>.skipped" (mandatory) or "<log>.optional".
+collect_skips() {
+  if [[ -f "$1.skipped" ]]; then
+    GATE_SKIPPED=1
+    rm -f "$1.skipped"
+  fi
+  if [[ -f "$1.optional" ]]; then
+    GATE_OPTIONAL=1
+    rm -f "$1.optional"
+  fi
+}
+# A Launcher step that cannot run here: mandatory when the Launcher changed.
+launcher_skip() {
+  if launcher_changed; then
+    touch "$1.skipped"
+  else
+    touch "$1.optional"
+  fi
+}
+# The tree under test is the one checked out when the gate starts, not the one at its end.
+gate_snapshot() {
+  GATE_TREE="$(git rev-parse 'HEAD^{tree}' 2>/dev/null || true)"
+  if [[ -z $(git status --porcelain) ]]; then
+    GATE_CLEAN=1
+  fi
+}
+stamp_passed() {
+  [[ $GATE_SKIPPED -eq 0 && $GATE_OPTIONAL -eq 0 && $GATE_CLEAN -eq 1 && -n $GATE_TREE ]] || return 0
+  if [[ -z $(git status --porcelain) && $(git rev-parse 'HEAD^{tree}') == "$GATE_TREE" ]]; then
+    printf '%s %s\n' "$GATE_TREE" "$MODE" >>"$(git rev-parse --git-common-dir)/footnote-gate-passed"
+  fi
+}
+finish_gate() {
+  if [[ -n $GATE_TREE && $(git rev-parse 'HEAD^{tree}' 2>/dev/null || true) != "$GATE_TREE" ]]; then
+    skip_mandatory "HEAD changed during the run, so the tree it started on was not what every step tested"
+  fi
+  stamp_passed
+  if [[ $STRICT -eq 1 && $GATE_SKIPPED -ne 0 ]]; then
+    printf '%s\n' 'check.sh: strict run failed: a mandatory step was skipped (see "skipped (mandatory)" above)' >&2
+    return 1
+  fi
+}
+# <<< gate stamp
 
 PY=""
 if [[ -x .venv/Scripts/python.exe ]]; then PY=.venv/Scripts/python.exe
@@ -150,7 +213,7 @@ cargo_retry() {
 # Agent-directing lint rules (#327, docs/RUST-RULES.md): each runs in well under a second, so they go first and
 # fail fast with the file:line and what to write instead. Ratchet baselines live in scripts/lint-baseline.json.
 PYL="${PY:-$PY_SYS}"
-GATE_SKIPPED=0
+gate_snapshot
 step lints
 if [[ -n $PYL ]]; then
   "$PYL" scripts/check_network_boundary.py
@@ -159,8 +222,7 @@ if [[ -n $PYL ]]; then
   "$PYL" scripts/lint_rust_rules.py
   "$PYL" scripts/lint_python_rules.py
 else
-  GATE_SKIPPED=1
-  printf '%s\n' 'python not found: skipped the agent lint rules (network boundary, crate layering, duplicate versions, Rust and Python rules)' >&2
+  skip_mandatory 'python not found: the agent lint rules (network boundary, crate layering, duplicate versions, Rust and Python rules)'
 fi
 
 MODE="full"
@@ -169,6 +231,8 @@ RUN_LAUNCHER=1
 RUN_ENCRYPTION=1
 RUN_RELEASE_CHECK=1
 RUN_PYTHON=1
+RUN_FFI=1
+RUN_LLAMA=1
 CHANGED_PACKAGES=""
 ALT_FEATURES="library,memory,code,none"
 
@@ -185,6 +249,8 @@ if [[ $REQ_MODE != "full" && -n $PYL && -f scripts/gate_scope.py ]]; then
         RUN_ENCRYPTION) RUN_ENCRYPTION="$v" ;;
         RUN_RELEASE_CHECK) RUN_RELEASE_CHECK="$v" ;;
         RUN_PYTHON) RUN_PYTHON="$v" ;;
+        RUN_FFI) RUN_FFI="$v" ;;
+        RUN_LLAMA) RUN_LLAMA="$v" ;;
         CHANGED_PACKAGES) CHANGED_PACKAGES="$v" ;;
         ALT_FEATURES) ALT_FEATURES="$v" ;;
       esac
@@ -199,6 +265,11 @@ elif [[ $REQ_MODE == "scoped" && $MODE == "full" ]]; then
   MODE="rust-scoped"
   GATE_SKIPPED=1
   printf '%s\n' 'check.sh: scoped run downgraded from full; gate pass will not be stamped' >&2
+fi
+# Fail before the long steps when the run can no longer pass.
+if [[ $STRICT -eq 1 && $GATE_SKIPPED -ne 0 ]]; then
+  printf 'check.sh: strict run refused: mode=%s cannot pass (fast, downgraded --scoped or a missing tool)\n' "$MODE" >&2
+  exit 1
 fi
 
 printf 'check.sh: mode=%s (rust=%s launcher=%s encryption=%s release_check=%s python=%s pkgs=%s)\n' \
@@ -235,17 +306,62 @@ timed() {
   return "$status"
 }
 
-# The Launcher is its own workspace: when CARGO_TARGET_DIR is exported (T3 worktrees, CI), its clippy and its tests share
-# `<dir>-launcher`, apart from the root build.
-launcher_cargo() {
+# The Launcher and the FFI crates are their own workspaces: when CARGO_TARGET_DIR is exported (T3 worktrees, CI), each
+# gets `<dir>-<suffix>`, apart from the root build.
+side_cargo() {
+  local suffix=$1
+  shift
   (
     if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
       tdir="${CARGO_TARGET_DIR%/}"
       tdir="${tdir%\\}"
-      export CARGO_TARGET_DIR="${tdir}-launcher"
+      export CARGO_TARGET_DIR="${tdir}-$suffix"
     fi
     "$@"
   )
+}
+launcher_cargo() {
+  side_cargo launcher "$@"
+}
+
+# The optional GGUF runtime builds llama.cpp: CMake, a C++ compiler and libclang. On Windows the CMake first on PATH may be
+# an old one from another toolchain (Strawberry Perl) that does not know the installed Visual Studio, so prefer Kitware's.
+WINDOWS_CMAKE="C:/Program Files/CMake/bin/cmake.exe"
+gguf_toolchain() {
+  [[ -x $WINDOWS_CMAKE ]] || command -v cmake >/dev/null 2>&1 || return 1
+  [[ -n ${LIBCLANG_PATH:-} ]] || command -v clang >/dev/null 2>&1 || [[ -f "/c/Program Files/LLVM/bin/libclang.dll" ]]
+}
+
+# Runs in side_cargo's subshell, so the exports stay here.
+gguf_checks() {
+  local target lib
+  if [[ -z ${CMAKE:-} && -x $WINDOWS_CMAKE ]]; then
+    export CMAKE="$WINDOWS_CMAKE"
+  fi
+  cargo_retry cargo clippy --locked --manifest-path crates/gguf-runtime/Cargo.toml --all-targets -- -D warnings
+  cargo_retry cargo test --locked --manifest-path crates/gguf-runtime/Cargo.toml --no-run
+  # The test binary loads llama.cpp's shared libraries, which stay in llama-cpp-sys-2's build folder.
+  target="${CARGO_TARGET_DIR:-crates/gguf-runtime/target}"
+  lib="$(find "$target/debug/build" \( -name llama.dll -o -name libllama.so -o -name libllama.dylib \) -print -quit)"
+  if [[ -n $lib ]]; then
+    lib="$(cd "$(dirname "$lib")" && pwd)"
+    export PATH="$lib:$PATH" LD_LIBRARY_PATH="$lib:${LD_LIBRARY_PATH:-}"
+  fi
+  cargo_retry timed cargo test --locked --manifest-path crates/gguf-runtime/Cargo.toml --no-fail-fast
+}
+
+# Clippy and tests for the crates behind a C ABI, which the root workspace excludes.
+run_ffi_checks() {
+  step ffi
+  side_cargo ffi cargo_retry cargo clippy --locked --manifest-path crates/lang-cpp/Cargo.toml --all-targets -- -D warnings
+  side_cargo ffi cargo_retry timed cargo test --locked --manifest-path crates/lang-cpp/Cargo.toml --no-fail-fast
+  if gguf_toolchain; then
+    side_cargo ffi gguf_checks
+  elif git diff --quiet origin/main -- crates/gguf-runtime 2>/dev/null; then
+    skip_optional 'cmake or libclang not found: crates/gguf-runtime clippy and tests (unchanged)'
+  else
+    skip_mandatory 'cmake or libclang not found, and crates/gguf-runtime changed (or origin/main is missing)'
+  fi
 }
 
 USE_NEXTEST=0
@@ -263,8 +379,7 @@ run_python_checks() {
       "$PY" -m pip check
     fi
   else
-    GATE_SKIPPED=1
-    printf '%s\n' 'Optional .venv missing: skipped Python environment check' >&2
+    skip_optional '.venv missing: Python environment check'
   fi
   local pyx="${PY:-$PY_SYS}"
   if [[ -n $pyx ]]; then
@@ -273,6 +388,8 @@ run_python_checks() {
     "$pyx" scripts/check_wiki.py
     "$pyx" scripts/code_mode_bench/check.py --self-test
     "$pyx" -m unittest discover -s scripts -p "test_*.py"
+  else
+    skip_mandatory 'python not found: AST, repository hygiene, wiki and script tests'
   fi
 }
 
@@ -285,16 +402,10 @@ run_commits_and_diff() {
   git diff --check
 }
 
-stamp_passed() {
-  if [[ -z $(git status --porcelain) && $GATE_SKIPPED -eq 0 ]]; then
-    git rev-parse 'HEAD^{tree}' >>"$(git rev-parse --git-common-dir)/footnote-gate-passed"
-  fi
-}
-
 if [[ $MODE == "docs" ]]; then
   run_python_checks
   run_commits_and_diff
-  stamp_passed
+  finish_gate
   exit 0
 fi
 
@@ -305,19 +416,19 @@ if [[ $MODE == "release-prep" ]]; then
     "$PYL" scripts/check_wiki.py --release
     "$PYL" scripts/check_repo_hygiene.py --strict
   else
-    GATE_SKIPPED=1
+    skip_mandatory 'python not found: version, wiki and hygiene checks'
   fi
   step lockfile
   cargo metadata --locked --format-version 1 >/dev/null
   run_commits_and_diff
-  stamp_passed
+  finish_gate
   exit 0
 fi
 
 if [[ $MODE == "python-only" ]]; then
   run_python_checks
   run_commits_and_diff
-  stamp_passed
+  finish_gate
   exit 0
 fi
 
@@ -360,6 +471,7 @@ if [[ $MODE == "fast" ]]; then
       "$PYL" -m unittest discover -s scripts -p "test_*.py"
     fi
   fi
+  finish_gate
   exit 0
 fi
 
@@ -382,7 +494,7 @@ if [[ $MODE == "launcher-only" ]]; then
       if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
         launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
       else
-        GATE_SKIPPED=1
+        skip_mandatory 'webkit2gtk-4.1 not found: Launcher Rust tests'
       fi
       ;;
     *)
@@ -395,10 +507,10 @@ if [[ $MODE == "launcher-only" ]]; then
     "$PYL" scripts/check_repo_hygiene.py --strict
     "$PYL" scripts/check_wiki.py
   else
-    GATE_SKIPPED=1
+    skip_mandatory 'python not found: repository hygiene and wiki checks'
   fi
   run_commits_and_diff
-  stamp_passed
+  finish_gate
   exit 0
 fi
 
@@ -408,11 +520,9 @@ cargo fmt --all --check
 if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
   step launcher
   cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
-  launcher_cargo cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
 fi
 step fmt
-# The optional GGUF runtime (#458) is outside the workspace: its formatting is checked here; building it needs CMake and a C++
-# toolchain, so its clippy and tests run where it is built (crates/gguf-runtime/Cargo.toml, CI release jobs).
+# The optional GGUF runtime (#458) and the C++ grammar are outside the workspace; their clippy and tests are the ffi step.
 cargo fmt --manifest-path crates/gguf-runtime/Cargo.toml --check
 cargo fmt --manifest-path crates/lang-cpp/Cargo.toml --check
 step clippy
@@ -442,14 +552,22 @@ else
     cargo_retry cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
   fi
 fi
+# The GGUF loader and the GPU module code (#458, #677). Neither feature links llama.cpp or needs the Vulkan SDK.
+if [[ $RUN_LLAMA -eq 1 || $MODE == "full" ]]; then
+  cargo_retry cargo clippy --locked --workspace --all-targets --features llama -- -D warnings
+  cargo_retry cargo clippy --locked --workspace --all-targets --features gpu-module -- -D warnings
+fi
+if [[ $RUN_FFI -eq 1 || $MODE == "full" ]]; then
+  run_ffi_checks
+fi
 
-# Overlap checks that do not share the foreground Cargo target directory (Launcher JS/Vitest,
-# site build, and Tauri's separate workspace) while root Rust test binaries compile and execute.
+# Overlap checks that do not share the foreground Cargo target directory (Launcher JS/Vitest and site build, and Tauri's
+# separate workspace) while root Rust test binaries compile and execute.
 if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
-  aux_log="$(mktemp)"
-  aux_start=$SECONDS
+  js_log="$(mktemp)"
+  js_start=$SECONDS
   (
-    time_job "$aux_log"
+    time_job "$js_log"
     if command -v node >/dev/null 2>&1; then
       run_launcher_js_checks
     elif launcher_changed; then
@@ -458,10 +576,18 @@ if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
       exit 1
     else
       printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build (no Launcher or site change)' >&2
-      touch "$aux_log.skipped"
+      touch "$js_log.optional"
     fi
+  ) >"$js_log" 2>&1 &
+  js_pid=$!
 
+  aux_log="$(mktemp)"
+  aux_start=$SECONDS
+  (
+    time_job "$aux_log"
+    # tauri::generate_context! needs the frontend folder at compile time, for clippy as for the tests.
     mkdir -p apps/launcher/dist
+    launcher_cargo cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
     case "$(uname -s)" in
       MINGW*|MSYS*|CYGWIN*|Darwin*)
         launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
@@ -470,12 +596,12 @@ if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
         if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
           launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
         else
-          touch "$aux_log.skipped"
+          launcher_skip "$aux_log"
         fi
         ;;
       *)
         printf 'check.sh: skipped Launcher Rust tests on unsupported OS: %s\n' "$(uname -s)" >&2
-        touch "$aux_log.skipped"
+        launcher_skip "$aux_log"
         ;;
     esac
   ) >"$aux_log" 2>&1 &
@@ -487,31 +613,29 @@ if [[ $USE_NEXTEST -eq 1 ]]; then
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
     cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all
   else
-    GATE_SKIPPED=1
-    printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
+    skip_optional 'artifacts/models/gte-small missing: background_embeddings_and_opt_in_resident_recall'
     cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all -E 'not test(=background_embeddings_and_opt_in_resident_recall)'
   fi
   if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
     step encryption-tests
     # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption binaries.
-    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote-memory -p footnote --features encryption --lib --test search_crate_suite --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (test(/^encrypted_store::/) | test(sqlcipher) | test(encrypt))) | package(footnote-memory) | package(footnote)'
+    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote-memory -p footnote --features encryption --lib --test search_crate_suite --test memory_crate_suite --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (test(/^encrypted_store::/) | test(sqlcipher) | test(encrypt) | test(keyed_connection_waits_for_busy_timeout_under_lock))) | package(footnote-memory) | package(footnote)'
   fi
 else
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
     cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored
   else
-    GATE_SKIPPED=1
-    printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
+    skip_optional 'artifacts/models/gte-small missing: background_embeddings_and_opt_in_resident_recall'
     cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
   fi
   if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
     step encryption-tests
     # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption tests.
     cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test search_crate_suite -- encrypted_store::
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::chunk_tests::
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::existing_encrypted_
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-memory --features encryption --lib
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+    # libtest runs a test that matches any filter.
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::tests::chunk_tests:: store::tests::existing_encrypted_ sqlcipher encrypt keyed_connection_waits_for_busy_timeout_under_lock
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-memory --features encryption --lib --test memory_crate_suite
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --lib --test sqlcipher_rust --test personal_cli
   fi
 fi
 
@@ -535,37 +659,41 @@ if [[ $RUN_RELEASE_CHECK -eq 1 || $MODE == "full" ]]; then
   rel_pid=$!
 fi
 
-if [[ -n ${aux_pid:-} ]]; then
-  aux_status=0
-  wait "$aux_pid" || aux_status=$?
-  aux_pid=""
-  add_job launcher "$aux_log" "$aux_start"
-  if [[ -f "$aux_log.skipped" ]]; then
-    GATE_SKIPPED=1
-    rm -f "$aux_log.skipped"
+# The Python checks overlap the release build, never the tests.
+py_log="$(mktemp)"
+py_start=$SECONDS
+(
+  time_job "$py_log"
+  run_python_checks
+  if [[ $GATE_SKIPPED -ne 0 ]]; then
+    touch "$py_log.skipped"
   fi
-  cat "$aux_log"
-  rm -f "$aux_log"
-  aux_log=""
-  if [[ $aux_status -ne 0 ]]; then
-    # The cleanup trap stops the release build; its output is not wanted when the aux job already failed.
-    exit "$aux_status"
+  if [[ $GATE_OPTIONAL -ne 0 ]]; then
+    touch "$py_log.optional"
   fi
-fi
+) >"$py_log" 2>&1 &
+py_pid=$!
 
-if [[ -n ${rel_pid:-} ]]; then
-  rel_status=0
-  wait "$rel_pid" || rel_status=$?
-  rel_pid=""
-  add_job release-check "$rel_log" "$rel_start"
-  cat "$rel_log"
-  rm -f "$rel_log"
-  rel_log=""
-  if [[ $rel_status -ne 0 ]]; then
-    exit "$rel_status"
+# Wait for one job, print its output and take over its skips. A failed job ends the gate; the EXIT trap stops the rest.
+finish_job() {
+  local name=$1 prefix=$2 status=0
+  local pid_var=${prefix}_pid log_var=${prefix}_log start_var=${prefix}_start
+  [[ -n ${!pid_var} ]] || return 0
+  wait "${!pid_var}" || status=$?
+  printf -v "$pid_var" '%s' ""
+  add_job "$name" "${!log_var}" "${!start_var}"
+  collect_skips "${!log_var}"
+  cat "${!log_var}"
+  rm -f "${!log_var}"
+  printf -v "$log_var" '%s' ""
+  if [[ $status -ne 0 ]]; then
+    exit "$status"
   fi
-fi
+}
+finish_job launcher-js js
+finish_job launcher aux
+finish_job release-check rel
+finish_job python py
 
-run_python_checks
 run_commits_and_diff
-stamp_passed
+finish_gate

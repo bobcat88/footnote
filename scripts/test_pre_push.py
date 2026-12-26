@@ -22,7 +22,7 @@ def decide(**kw):
 
 class Decide(unittest.TestCase):
     def test_docs_only_needs_no_run(self):
-        self.assertEqual(decide(changed=["README.md", "docs/adr/0002-x.md"], behind_main=True, dirty=True), 0)
+        self.assertEqual(decide(changed=["CHANGELOG.md", "docs/adr/0002-x.md"], behind_main=True, dirty=True), 0)
 
     def test_compiled_markdown_is_code(self):
         self.assertFalse(pp.is_docs_only(["rules/lean/LEAN-B.md"]))
