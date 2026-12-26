@@ -357,7 +357,7 @@ fn verify_ort_plugin_at(state: &Path, lib_path: &Path, policy_file: Option<PathB
 
 /// Check company policy for `onnxruntime` (used both pre-load and post-load in `ort_env`, #685).
 #[cfg(any(feature = "ort-dynamic", test))]
-fn check_ort_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
+pub(crate) fn check_ort_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
     footnote_core::plugin_verify::check_plugin_policy_at(policy_file, ORT_PLUGIN_ID)
         .map_err(|e| anyhow!("{e}"))
 }

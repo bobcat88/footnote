@@ -105,6 +105,10 @@ pub struct Gguf {
         Vec<llama_cpp_2::token::LlamaToken>,
         Vec<llama_cpp_2::token::LlamaToken>,
     ),
+    /// Separator tokens placed between `query` and `doc` for cross-encoder (`pooling = "rank"`) pairs.
+    pair_sep: Vec<llama_cpp_2::token::LlamaToken>,
+    /// True when loaded with `pooling = "rank"` (raw logits, `dimension == 1`).
+    is_rank: bool,
     max_len: usize,
     /// Texts per decode, and the tokens one decode may hold (`n_ubatch`).
     seqs: usize,
@@ -440,7 +444,7 @@ fn inspect(path: &Path) -> Result<String> {
 }
 
 impl Gguf {
-    /// `pooling` is the manifest's: "last", "mean" or "cls". The file must already be verified by the caller.
+    /// `pooling` is the manifest's: "last", "mean", "cls" or "rank". The file must already be verified by the caller.
     pub fn load(
         path: &Path,
         pooling: &str,
@@ -450,10 +454,12 @@ impl Gguf {
         gpu_index: Option<usize>,
     ) -> Result<Self> {
         let sizes = context_sizes(threads, seqs)?;
+        let is_rank = pooling == "rank";
         let pooling = match pooling {
             "last" => LlamaPoolingType::Last,
             "mean" => LlamaPoolingType::Mean,
             "cls" => LlamaPoolingType::Cls,
+            "rank" => LlamaPoolingType::Rank,
             _ => bail!("unsupported pooling for a GGUF model"),
         };
         if !(8..=CTX as usize).contains(&max_len) {
@@ -478,13 +484,31 @@ impl Gguf {
             .with_n_threads_batch(sizes.threads)
             .with_embeddings(true)
             .with_pooling_type(pooling);
-        let dimension = validate_embedding_dimension(model.n_embd_out())?;
+        let raw_dim = validate_embedding_dimension(model.n_embd_out())?;
+        let dimension = if is_rank { 1 } else { raw_dim };
         let vocab = model.vocab();
         let specials = special_frame(
             &vocab.tokenize(b"a", true, false),
             &vocab.tokenize(b"a", false, false),
         )
         .context("the GGUF tokenizer does not keep a text's tokens between its special tokens")?;
+        let is_xlmr_pair = model
+            .meta_val_str("tokenizer.ggml.padding_token_id")
+            .ok()
+            .as_deref()
+            == Some("1")
+            && model
+                .meta_val_str("tokenizer.ggml.seperator_token_id")
+                .ok()
+                .as_deref()
+                .zip(
+                    model
+                        .meta_val_str("tokenizer.ggml.eos_token_id")
+                        .ok()
+                        .as_deref(),
+                )
+                .is_some_and(|(sep, eos)| sep == eos);
+        let pair_sep = detect_pair_sep(&specials.1, is_xlmr_pair);
         let ctx = model
             .new_context(b, params)
             .map_err(|e| anyhow!("llama.cpp context: {e}"))?;
@@ -496,6 +520,8 @@ impl Gguf {
             batch_cap: 1,
             token_scratch: Vec::new(),
             specials,
+            pair_sep,
+            is_rank,
             max_len,
             seqs,
             budget: token_budget(seqs),
@@ -528,6 +554,7 @@ impl Gguf {
 
     /// One unit vector per text, in order, `seqs` texts per decode (as many as fit the token budget).
     fn embed_many_into(&mut self, texts: &[&str], out: &mut [f32], flags: &mut [u8]) -> Result<()> {
+        anyhow::ensure!(!self.is_rank, "cannot embed with a ranker model");
         let mut all = Vec::with_capacity(texts.len());
         for t in texts {
             all.push(self.tokens(t)?);
@@ -538,6 +565,84 @@ impl Gguf {
             let start = range.start * dim;
             let end = range.end * dim;
             self.decode_group(&all[range.clone()], &mut out[start..end], &mut flags[range])?;
+        }
+        Ok(())
+    }
+
+    /// One raw finite cross-encoder logit per `(query, doc)` pair (no L2 normalization).
+    fn rank_many_into(
+        &mut self,
+        query: &str,
+        docs: &[&str],
+        out: &mut [f32],
+        flags: &mut [u8],
+    ) -> Result<()> {
+        anyhow::ensure!(self.is_rank, "cannot rank with an embedding model");
+        // SAFETY: the model guard remains live for this call and outlives the context.
+        let model = unsafe { self.model.0.as_ref() };
+        let vocab = model.vocab();
+        let q_raw = vocab.tokenize(query.as_bytes(), false, false);
+        let mut all = Vec::with_capacity(docs.len());
+        for d in docs {
+            self.token_scratch.clear();
+            self.token_scratch.reserve(d.len() / 2);
+            vocab.tokenize_into(d.as_bytes(), &mut self.token_scratch, false, false);
+            let (tokens, cut) = frame_pair(
+                &self.specials.0,
+                &q_raw,
+                &self.pair_sep,
+                &self.token_scratch,
+                &self.specials.1,
+                self.max_len,
+            );
+            if tokens.is_empty() || tokens.len() > CTX as usize {
+                bail!("ranking input bound exceeded");
+            }
+            all.push((tokens, cut));
+        }
+        let lengths: Vec<usize> = all.iter().map(|(t, _)| t.len()).collect();
+        for range in plan_groups(&lengths, self.seqs, self.budget) {
+            self.decode_rank_group(
+                &all[range.clone()],
+                &mut out[range.clone()],
+                &mut flags[range],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn decode_rank_group(
+        &mut self,
+        group: &[(Vec<llama_cpp_2::token::LlamaToken>, bool)],
+        out: &mut [f32],
+        flags: &mut [u8],
+    ) -> Result<()> {
+        let total: usize = group.iter().map(|(t, _)| t.len()).sum();
+        if total > self.batch_cap {
+            self.batch = LlamaBatch::new(total, 1);
+            self.batch_cap = total;
+        }
+        self.batch.clear();
+        for (i, (tokens, _)) in group.iter().enumerate() {
+            self.batch
+                .add_sequence(tokens, i32::try_from(i)?, true)
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        self.ctx.clear_kv_cache();
+        self.ctx
+            .decode(&mut self.batch)
+            .map_err(|e| anyhow!("llama.cpp decode: {e}"))?;
+        for (i, ((dst, flag), (_, cut))) in out.iter_mut().zip(flags).zip(group).enumerate() {
+            let v = self
+                .ctx
+                .embeddings_seq_ith(i32::try_from(i)?)
+                .map_err(|_| anyhow!("no rank score output"))?;
+            let logit = *v.first().context("empty rank score output")?;
+            if !logit.is_finite() {
+                bail!("invalid rank score output");
+            }
+            *dst = logit;
+            *flag = u8::from(*cut);
         }
         Ok(())
     }
@@ -612,6 +717,49 @@ fn special_frame<T: Clone + PartialEq>(framed: &[T], raw: &[T]) -> Option<(Vec<T
 /// not count against `limit`.
 fn frame_if_fits<T: Clone>(raw: &[T], limit: usize, before: &[T], after: &[T]) -> Option<Vec<T>> {
     (raw.len() <= limit).then(|| [before, raw, after].concat())
+}
+
+/// Pair separator between query and document tokens: XLM-R/RoBERTa uses `[sep, sep]` (e.g. `[2, 2]`),
+/// while BERT-style models use `[sep]`.
+fn detect_pair_sep<T: Clone>(after: &[T], is_xlmr_pair: bool) -> Vec<T> {
+    if is_xlmr_pair && after.len() == 1 {
+        vec![after[0].clone(), after[0].clone()]
+    } else {
+        after.to_vec()
+    }
+}
+
+/// Frame `[before..., query..., pair_sep..., doc..., after...]` within `max_len`, capping query to
+/// half the available budget so long queries never crowd out the entire passage.
+fn frame_pair<T: Clone>(
+    before: &[T],
+    q: &[T],
+    pair_sep: &[T],
+    d: &[T],
+    after: &[T],
+    max_len: usize,
+) -> (Vec<T>, bool) {
+    let overhead = before.len() + pair_sep.len() + after.len();
+    let avail = max_len.saturating_sub(overhead);
+    let q_cap = avail / 2;
+    let (q_slice, q_cut) = if q.len() > q_cap {
+        (&q[..q_cap], true)
+    } else {
+        (q, false)
+    };
+    let d_cap = avail.saturating_sub(q_slice.len());
+    let (d_slice, d_cut) = if d.len() > d_cap {
+        (&d[..d_cap], true)
+    } else {
+        (d, false)
+    };
+    let mut out = Vec::with_capacity(overhead + q_slice.len() + d_slice.len());
+    out.extend_from_slice(before);
+    out.extend_from_slice(q_slice);
+    out.extend_from_slice(pair_sep);
+    out.extend_from_slice(d_slice);
+    out.extend_from_slice(after);
+    (out, q_cut || d_cut)
 }
 
 /// Validate that the GGUF model reports a positive embedding dimension (#685).
@@ -837,6 +985,71 @@ pub unsafe extern "C" fn footnote_gguf_embed_f32(
 }
 
 /// # Safety
+/// See `abi::RankFn`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn footnote_gguf_rank_f32(
+    model: *mut c_void,
+    query: *const u8,
+    query_len: usize,
+    docs: *const *const u8,
+    doc_lens: *const usize,
+    n: usize,
+    scores: *mut f32,
+    cut: *mut u8,
+    err: *mut *mut c_char,
+) -> c_int {
+    guarded(err, || {
+        anyhow::ensure!(!model.is_null(), "no GGUF model");
+        if n == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            (!query.is_null() || query_len == 0)
+                && !docs.is_null()
+                && !doc_lens.is_null()
+                && !scores.is_null()
+                && !cut.is_null(),
+            "a ranking argument is missing"
+        );
+        // SAFETY: a live handle from `footnote_gguf_load`, used by one thread at a time.
+        let g = unsafe { &mut *model.cast::<Gguf>() };
+        let q_bytes = if query_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: the ABI's contract: `query_len` readable bytes at `query`.
+            unsafe { std::slice::from_raw_parts(query, query_len) }
+        };
+        let q_str = std::str::from_utf8(q_bytes).context("query is not UTF-8")?;
+        // SAFETY: the ABI's contract: `n` pointers and `n` lengths.
+        let (ptrs, sizes) = unsafe {
+            (
+                std::slice::from_raw_parts(docs, n),
+                std::slice::from_raw_parts(doc_lens, n),
+            )
+        };
+        let mut owned = Vec::with_capacity(n);
+        for (&p, &len) in ptrs.iter().zip(sizes) {
+            anyhow::ensure!(!p.is_null() || len == 0, "a document is missing");
+            let bytes = if len == 0 {
+                &[][..]
+            } else {
+                // SAFETY: the ABI's contract: `len` readable bytes at `p`.
+                unsafe { std::slice::from_raw_parts(p, len) }
+            };
+            owned.push(std::str::from_utf8(bytes).context("a document is not UTF-8")?);
+        }
+        // SAFETY: the ABI requires initialized, distinct output buffers for `n` scores and flags.
+        let (out, flags) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(scores, n),
+                std::slice::from_raw_parts_mut(cut, n),
+            )
+        };
+        g.rank_many_into(q_str, &owned, out, flags)
+    })
+}
+
+/// # Safety
 /// See `abi::FreeFn`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn footnote_gguf_free(model: *mut c_void) {
@@ -947,6 +1160,37 @@ mod tests {
         assert_eq!(frame_if_fits(&[7, 8, 9, 10], 3, &[1], &[2]), None);
         // No token and no special token stays empty, which `tokens` refuses.
         assert_eq!(frame_if_fits::<i32>(&[], 3, &[], &[]), Some(vec![]));
+    }
+
+    #[test]
+    fn pair_framing_handles_xlmr_double_sep_bert_single_sep_and_truncation() {
+        assert_eq!(detect_pair_sep(&[2], true), vec![2, 2]);
+        assert_eq!(detect_pair_sep(&[102], false), vec![102]);
+        assert_eq!(detect_pair_sep(&[2, 3], true), vec![2, 3]);
+
+        // XLM-R framing: [0] q [2, 2] d [2].
+        let (tokens, cut) = frame_pair(&[0], &[11, 12], &[2, 2], &[21, 22, 23], &[2], 16);
+        assert_eq!(tokens, vec![0, 11, 12, 2, 2, 21, 22, 23, 2]);
+        assert!(!cut);
+
+        // Long query caps at avail/2 so passage keeps the rest.
+        let (tokens, cut) = frame_pair(
+            &[0],
+            &[1, 2, 3, 4, 5, 6, 7],
+            &[2, 2],
+            &[21, 22, 23, 24, 25],
+            &[2],
+            12,
+        );
+        // avail = 12 - 4 = 8; q_cap = 4 -> q=[1,2,3,4], d_cap = 4 -> d=[21,22,23,24]
+        assert_eq!(tokens, vec![0, 1, 2, 3, 4, 2, 2, 21, 22, 23, 24, 2]);
+        assert!(cut);
+
+        // Short query lets passage use all remaining room.
+        let (tokens, cut) = frame_pair(&[101], &[11], &[102], &[21, 22, 23, 24, 25], &[102], 8);
+        // avail = 8 - 3 = 5; q_cap = 2 -> q=[11], d_cap = 4 -> d=[21,22,23,24]
+        assert_eq!(tokens, vec![101, 11, 102, 21, 22, 23, 24, 102]);
+        assert!(cut);
     }
 
     #[test]

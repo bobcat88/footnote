@@ -395,6 +395,8 @@ pub(super) fn joined_recall_response(
         "per_source",
         "per_session",
         "model",
+        "reranker",
+        "rerank_pool",
     ] {
         ensure!(
             args[key].is_null(),

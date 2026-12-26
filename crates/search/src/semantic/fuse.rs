@@ -1704,7 +1704,7 @@ pub(super) struct Cand {
     pub(super) dense: Option<f64>, // blended z-score over the shortlist, None when any model has no current vector
     pub(super) dense_cos: Option<f64>, // mean raw cosine across models, None when any model has no current vector
 }
-pub(super) fn zscore_stats<I>(len: usize, values: impl Fn() -> I) -> (f64, f64)
+pub(crate) fn zscore_stats<I>(len: usize, values: impl Fn() -> I) -> (f64, f64)
 where
     I: Iterator<Item = f64>,
 {

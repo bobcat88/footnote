@@ -36,12 +36,18 @@ impl ModelManifestHints {
     }
 }
 
+fn default_kind() -> String {
+    "embedding".into()
+}
+
 /// The one `manifest.json` contract for every runtime. Missing fields take their defaults so ONNX manifests, llama.cpp manifests
-/// and sparse metadata all parse; each consumer then checks what it needs (`validate_onnx`, `validate_llama`, `dimension_in_range`,
-/// `file_hash`), so an empty manifest never passes with width 0 or without file hashes. Malformed JSON is still an error.
+/// and sparse metadata all parse; each consumer then checks what it needs (`validate_onnx`, `validate_llama`, `validate_reranker`,
+/// `dimension_in_range`, `file_hash`), so an empty manifest never passes with width 0 or without file hashes. Malformed JSON is still an error.
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct ModelManifest {
+    #[serde(default = "default_kind")]
+    pub kind: String,
     pub files: HashMap<String, FileEntry>,
     pub pooling: String,
     pub query_prefix: String,
@@ -50,6 +56,7 @@ pub struct ModelManifest {
     pub dimension: usize,
     pub pad_token: Option<String>,
     pub runtime: String,
+    pub rerank_weight: Option<f64>,
     #[serde(flatten)]
     pub hints: ModelManifestHints,
 }
@@ -57,6 +64,7 @@ pub struct ModelManifest {
 impl Default for ModelManifest {
     fn default() -> Self {
         Self {
+            kind: default_kind(),
             files: HashMap::new(),
             pooling: String::new(),
             query_prefix: String::new(),
@@ -65,6 +73,7 @@ impl Default for ModelManifest {
             dimension: 0,
             pad_token: None,
             runtime: "onnx".into(),
+            rerank_weight: None,
             hints: ModelManifestHints::default(),
         }
     }
@@ -78,8 +87,16 @@ impl ModelManifest {
         Ok(serde_json::from_str(json)?)
     }
 
+    /// True when the manifest declares a cross-encoder reranker rather than an embedding model.
+    pub fn is_reranker(&self) -> bool {
+        self.kind == "reranker"
+    }
+
     /// Validate the fixed recipe required by the ONNX encoder.
     pub fn validate_onnx(&self) -> anyhow::Result<()> {
+        if self.is_reranker() {
+            anyhow::bail!("reranker model cannot be used as an embedding model");
+        }
         if self.pooling != "attention-mask-mean-l2"
             || !(1..=512).contains(&self.max_length)
             || self.dimension != crate::encoder::DIM
@@ -92,8 +109,30 @@ impl ModelManifest {
     /// Fields a llama.cpp encoder needs before it loads the weights; `llama::Gguf::load` then checks the pooling name, the
     /// length bound and that the model's own width matches `dimension`.
     pub fn validate_llama(&self) -> anyhow::Result<()> {
+        if self.is_reranker() {
+            anyhow::bail!("reranker model cannot be used as an embedding model");
+        }
         if self.pooling.is_empty() || self.dimension == 0 {
             anyhow::bail!("unsupported embedding recipe");
+        }
+        Ok(())
+    }
+
+    /// Validate a cross-encoder reranker manifest (`kind == "reranker"`, `pooling == "rank"`).
+    pub fn validate_reranker(&self) -> anyhow::Result<()> {
+        if !self.is_reranker() {
+            anyhow::bail!("embedding model cannot be used as a reranker");
+        }
+        if self.pooling != "rank"
+            || !(1..=1024).contains(&self.max_length)
+            || !matches!(self.runtime.as_str(), "onnx" | "llama.cpp")
+        {
+            anyhow::bail!("unsupported reranker recipe");
+        }
+        if let Some(w) = self.rerank_weight
+            && (!w.is_finite() || w <= 0.0 || w > 10.0)
+        {
+            anyhow::bail!("invalid rerank_weight: expected finite value in (0.0, 10.0]");
         }
         Ok(())
     }
@@ -216,5 +255,41 @@ mod tests {
 
         let manifest = ModelManifest::parse(r#"{"languages":["en","fr"]}"#).unwrap();
         assert!(!manifest.hints.is_english_only());
+    }
+
+    #[test]
+    fn reranker_manifest_validates_and_refuses_cross_kind_use() {
+        let reranker = ModelManifest::parse(
+            r#"{"kind":"reranker","runtime":"llama.cpp","pooling":"rank","max_length":512,"dimension":1,"rerank_weight":1.0,"files":{"model.gguf":{"sha256":"abc"}}}"#,
+        )
+        .unwrap();
+        assert!(reranker.is_reranker());
+        assert!(reranker.validate_reranker().is_ok());
+        assert!(reranker.validate_onnx().is_err());
+        assert!(reranker.validate_llama().is_err());
+
+        let onnx_reranker = ModelManifest::parse(
+            r#"{"kind":"reranker","runtime":"onnx","pooling":"rank","max_length":384,"dimension":1,"rerank_weight":0.5,"files":{"model.onnx":{"sha256":"abc"},"tokenizer.json":{"sha256":"def"}}}"#,
+        )
+        .unwrap();
+        assert!(onnx_reranker.validate_reranker().is_ok());
+        assert!(onnx_reranker.validate_onnx().is_err());
+
+        let emb = onnx_manifest();
+        assert!(!emb.is_reranker());
+        assert!(emb.validate_reranker().is_err());
+
+        for bad in [
+            r#"{"kind":"reranker","runtime":"onnx","pooling":"cls","max_length":384}"#,
+            r#"{"kind":"reranker","runtime":"onnx","pooling":"rank","max_length":0}"#,
+            r#"{"kind":"reranker","runtime":"onnx","pooling":"rank","max_length":1025}"#,
+            r#"{"kind":"reranker","runtime":"other","pooling":"rank","max_length":384}"#,
+            r#"{"kind":"reranker","runtime":"onnx","pooling":"rank","max_length":384,"rerank_weight":0.0}"#,
+            r#"{"kind":"reranker","runtime":"onnx","pooling":"rank","max_length":384,"rerank_weight":10.1}"#,
+            r#"{"kind":"reranker","runtime":"onnx","pooling":"rank","max_length":384,"rerank_weight":-1.0}"#,
+        ] {
+            let m = ModelManifest::parse(bad).unwrap();
+            assert!(m.validate_reranker().is_err(), "expected err for {bad}");
+        }
     }
 }

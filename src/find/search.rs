@@ -520,14 +520,14 @@ pub(super) fn resolve_search_models(state: &Path) -> SearchModels {
         .unwrap_or_default()
         .into_iter()
         .map(PathBuf::from)
-        .filter(|p| p.join("manifest.json").is_file())
+        .filter(|p| crate::models::is_embedding_model_dir(p))
         .collect();
     let mut installed_dirs: Vec<PathBuf> = std::fs::read_dir(crate::models::models_dir(state))
         .ok()
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.join("manifest.json").is_file())
+        .filter(|p| crate::models::is_embedding_model_dir(p))
         .collect();
     installed_dirs.sort();
     SearchModels {

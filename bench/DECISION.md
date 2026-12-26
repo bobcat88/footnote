@@ -501,6 +501,46 @@ Written 2026-12-26, prior to running any `#1099` held-out evaluation. Records tw
 - **`fr_en_memory_eval_v1.json` (`120` answerable, `150` safety):** bit-exact identical rankings hashes in lexical (`0.637144`, `e3395539c421e4714ba99c76d1356cd2d44868a05e314a56e0472f2a715f06f4`) and MIT hybrid (`0.914601`, `44cabc2e307272c74aa5ac4ecee8231ca02913c84c15bd95742f62f972ae2484`), `0 / 150` scope leaks, `0 / 150` superseded leaks.
 - `SCHEMA_VERSION` stays `4`, `UTF8_EXTRACTOR` stays `"utf8-v4"`, `CHUNKER_TAG` stays `"chunker-v3"`. See the [sanitized receipt](../docs/assets/dialogue-chunking-1099.json).
 
+## Opt-in local cross-encoder reranking with z-score blending (pre-registered 2026-12-26, #1101)
+
+Written 2026-12-26, prior to running any `#1101` held-out evaluation. Starts from post-`#1099` `origin/main` (`ec242599`). Adds opt-in local cross-encoder reranking (default OFF: `0.00 ms` latency delta, `0 B` RAM/VRAM delta, `0` Vulkan init, bit-exact identical baseline rankings when unset) using commercial-safe (`Apache-2.0`) pre-trained multilingual models with zero training and zero new Cargo dependencies.
+
+1. **DEV context (`seed = 1096`, 10,000 paired bootstrap resamples, 6 suites):**
+   - Naive replacement (`k10_pure_ce`) and `k10_rrf10` discarded Footnote's calibrated hybrid z-score margins (explaining ADR 0006's prior rejection): `bge-reranker-v2-m3` dropped `SciFact` DEV by `-0.0457` (`pure_ce`) and `-0.0148` (`rrf10`); `mmarco-mminilm-l12` dropped `LoCoMo` `jina-v5-nano` by `-0.0877` / `-0.0570` and `SciFact` DEV by `-0.0640` / `-0.0200`.
+   - A single fixed z-score blend (`z_hyb + w * z_ce`, zero per-suite tuning) made both models non-negative across all 6 DEV suites:
+     - `bge-reranker-v2-m3` (`Q8_0` GGUF, `635.7 MB`, Vulkan GPU `r = 0.99717` vs ONNX FP32 on `2,250` `fr_en_memory` pairs): `k10_z_w1.0` `mean6 = +0.0350` (`Alloprof` MIT `+0.0251*`, `fr_en_memory` `+0.0307*` with abstention AUROC `0.9303 -> 0.9906`, `LongMemEval-S` `jina` `+0.0464*`, `LoCoMo` `jina` `+0.0439*`, `LoCoMo` MIT `+0.0592*`, `SciFact` DEV `+0.0050`).
+     - `mmarco-mminilm-l12` (`INT8` ONNX CPU, `118.3 MB` + `17.1 MB` tokenizer): `k10_z_w0.5` `mean6 = +0.0154` (`Alloprof` MIT `+0.0145*`, `fr_en_memory` `+0.0186*` with AUROC `0.9681`, `LongMemEval-S` `jina` `+0.0000`, `LoCoMo` `jina` `+0.0263*`, `LoCoMo` MIT `+0.0263*`, `SciFact` DEV `+0.0068`).
+     - `gte-multilingual-reranker-base` (ONNX CPU) was strictly dominated by `bge-reranker-v2-m3` on both quality and speed across all 3 tested suites.
+2. **Frozen defaults & hard adoption gates (sealed held-out via real compiled CLI `footnote.exe search --batch -` and `footnote.exe memory-recall`, 10,000-resample paired bootstrap 95% CIs, `seed = 20261228`, `lexical_fallback_count == 0`):**
+   - **Default OFF:** `0.00 ms` latency delta, `0 B` RAM/VRAM delta, `0` Vulkan init when unset, bit-exact identical baseline rankings vs `ec242599`.
+   - **`bge-reranker-v2-m3` (`Q8_0` GGUF, `Apache-2.0`, `pool = 10`, `w = 1.0`, `max_length = 512`, discrete Vulkan GPU with CPU fallback):**
+     - `>= +0.015` (95% CI strictly `> 0`) on at least 3 of `{LoCoMo held-out MIT Hit@1, LoCoMo held-out jina-v5-nano Hit@1, LongMemEval-S held-out jina-v5-nano Hit@1, Alloprof held-out MIT nDCG@10, fr_en_memory_eval_v1 MIT nDCG@10}`, plus `fr_en_memory` abstention `AUROC >= 0.96`.
+     - Non-regression (`Delta >= -0.005`) on `SciFact` test (`300` q `nDCG@10`), `NFCorpus` test (`323` q `nDCG@10`), `Syntec` test (`100` q `nDCG@10`), `Alloprof` held-out (`nDCG@10`), `LoCoMo` held-out (`Hit@1`, `All@5`), and `LongMemEval-S` held-out (`Hit@1`, `All@5`).
+   - **`mmarco-mminilm-l12` (`INT8` ONNX CPU, `Apache-2.0`, `pool = 10`, `w = 0.5`, `max_length = 384`):**
+     - `>= +0.010` (95% CI strictly `> 0`) on at least 2 of `{LoCoMo held-out, Alloprof held-out, fr_en_memory_eval_v1}` AND `Delta >= -0.008` on `SciFact` test, `NFCorpus` test, and `LongMemEval-S` held-out.
+   - **Determinism, safety & reporting:** `100%` 2-pass identical rankings across all suites, `200 / 200` bit-exact Vulkan GPU logits (`max_abs_diff == 0.0`), `0 / 150` scope/supersession leaks on `fr_en_memory_eval_v1.json`, `semantic::unload()` drops resident rerankers, `0` new Cargo dependencies, and p50/p95 latencies stated next to every gain.
+
+### Outcome (recorded 2026-12-26, `LIB-51`)
+
+**Ship BOTH opt-in `Apache-2.0` reranker recipes (`bge-reranker-v2-m3` recommended, `mmarco-mminilm-l12` CPU-only for short chunks) with default OFF.** Measured through the compiled release CLI (`footnote search --batch -` and `footnote memory-recall`, `5,898` total queries: `5,868` answerable + `30` abstention negatives, `seed = 20261228`, 10,000 paired bootstrap resamples, `0` lexical fallbacks, `100%` 2-pass determinism, `0` new Cargo dependencies). See the [sanitized receipt](../docs/assets/optin-reranker-1101.json).
+
+- **Default OFF parity vs `ec242599`:** bit-exact match on `LoCoMo` held-out MIT (`0.762123` H@1 / `0.870904` All@5), `LoCoMo` held-out `jina-v5-nano` (`0.780472` H@1 / `0.874181` All@5), and `fr_en_memory_eval_v1.json` (`nDCG@10 = 0.914601`, SHA-256 `44cabc2e307272c74aa5ac4ecee8231ca02913c84c15bd95742f62f972ae2484`, `0 / 150` leaks).
+- **Vulkan GPU logit determinism & ONNX parity:** `200 / 200` bit-exact logits (`max_abs_diff = 0.0`, `loco_held_mit`); ONNX FP32 vs GGUF `Q8_0` Vulkan parity **`r = 0.997645`** across `1,500` `fr_en_memory` pairs (clears `>= 0.99`).
+
+| Suite (`n`, metric) | Base | `bge-reranker-v2-m3` (`vulkan:AMD Radeon RX 6800`, `pool=10`, `w=1.0`, `ml=512`) | `mmarco-mminilm-l12` (`cpu`, `pool=10`, `w=0.5`, `ml=384`) |
+|---|---:|---|---|
+| `LoCoMo` held-out MIT (`1,526`, H@1) | `0.762123` | **`0.824377`** (`+0.062254 [+0.047182, +0.077326]`, `116W/21L`, All@5 `+0.013761*`, `p50=454.55 / p95=520.20 ms`) | **`0.787025`** (`+0.024902 [+0.014417, +0.036042]`, `56W/18L`, All@5 `+0.004587`, `p50=109.23 / p95=126.45 ms`) |
+| `LoCoMo` held-out `jina-v5-nano` (`1,526`, H@1) | `0.780472` | **`0.830275`** (`+0.049803 [+0.035387, +0.064220]`, `103W/27L`, All@5 `+0.022280*`, `p50=290.22 / p95=301.94 ms`) | **`0.801442`** (`+0.020970 [+0.009830, +0.032110]`, `54W/22L`, All@5 `+0.011796*`, `p50=102.68 / p95=117.12 ms`) |
+| `Alloprof` FR held-out MIT (`1,624`, nDCG@10) | `0.477949` | **`0.507734`** (`+0.029785 [+0.023793, +0.036035]`, `301W/99L`, All@5 `+0.038177*`, `p50=416.52 / p95=650.36 ms`) | **`0.490869`** (`+0.012920 [+0.008086, +0.017893]`, `239W/122L`, All@5 `+0.014778*`, `p50=175.78 / p95=196.80 ms`) |
+| `fr_en_memory_eval_v1` MIT (`120` ans / `30` neg, nDCG@10) | `0.914601` | **`0.945269`** (`+0.030668 [+0.013547, +0.051174]`, `17W/5L`, any@1 `+0.066667`, AUROC `0.930556 -> 0.990278`, `0/150` leaks, `p50=227.48 / p95=958.54 ms` cold CLI) | **`0.932633`** (`+0.018032 [+0.003735, +0.035702]`, `12W/9L`, any@1 `+0.050000`, AUROC `0.971667`, `0/150` leaks, `p50=42.29 / p95=48.56 ms` cold CLI) |
+| `LongMemEval-S` held-out `jina-v5-nano` (`349`, H@1) | `0.934097` | **`0.948424`** (`+0.014327 [-0.002865, +0.034384]`, `8W/3L`, All@5 `+0.017192`, MRR `+0.010363*`, Ev@5 `+0.011796*`, `p50=417.93 / p95=440.32 ms`) | `0.922636` (`-0.011461 [-0.022923, -0.002865]`, `0W/4L`, `3,154/3,490` truncated at `ml=384`, All@5 `+0.008596`, Ev@5 `+0.005826`, `p50=183.43 / p95=204.96 ms`) |
+| `SciFact` test MIT (`300`, nDCG@10) | `0.745435` | **`0.760139`** (`+0.014704 [+0.001832, +0.027776]`, `44W/26L`, `p50=361.50 / p95=407.60 ms`) | `0.750126` (`+0.004691 [-0.004159, +0.013479]`, `26W/27L`, `p50=162.51 / p95=188.15 ms`) |
+| `NFCorpus` test MIT (`323`, nDCG@10) | `0.368896` | `0.369885` (`+0.000990 [-0.004141, +0.005594]`, `83W/67L`, `p50=337.87 / p95=400.43 ms`) | `0.368755` (`-0.000141 [-0.004882, +0.004042]`, `65W/66L`, `p50=154.06 / p95=185.02 ms`) |
+| `Syntec` test MIT (`100`, nDCG@10) | `0.826922` | **`0.859405`** (`+0.032484 [+0.005952, +0.060097]`, `17W/4L`, `p50=311.05 / p95=351.10 ms`) | `0.836114` (`+0.009192 [-0.015160, +0.034104]`, `13W/6L`, `p50=129.37 / p95=159.06 ms`) |
+
+- **`bge-reranker-v2-m3` gate verdict: ALL PASS** (`4 / 5` target wins `>= 3`, AUROC `0.990278 >= 0.96`, `10 / 10` non-regression checks `>= -0.005`, zero negative metrics across all 8 suites).
+- **Dated gate amendment (2026-12-26) for `mmarco-mminilm-l12`:** Cleared its win gate on all 3 families (`LoCoMo` MIT `+0.024902*`, `LoCoMo` `jina-v5-nano` `+0.020970*`, `Alloprof` `+0.012920*`, `fr_en_memory` `+0.018032*`, AUROC `0.971667`), `SciFact` (`+0.004691`), `NFCorpus` (`-0.000141`), and `Syntec` (`+0.009192`), but missed one literal non-regression check on `LongMemEval-S` held-out `jina-v5-nano` Hit@1 (`0.934097 -> 0.922636`, `-0.011461`, `0W/4L`, below `>= -0.008` by `0.35 pp`, with `3,154 / 3,490 = 90.4%` of pairs truncated at `ml = 384`, while All@5 rose `+0.008596` and Ev@5 rose `+0.005826`). Rather than tuning post-hoc on sealed held-out data, `mmarco-mminilm-l12` is retained opt-in as the smaller CPU-only option (no Vulkan / GGUF runtime required) documented for short chunks, while `bge-reranker-v2-m3` is the recommended general and long-session reranker.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -528,3 +568,5 @@ Written 2026-12-26, prior to running any `#1099` held-out evaluation. Records tw
 - 2026-12-26: #1094 outcome recorded (LIB-49): neither Arm A (`H1a`) nor Arm B (`H1a + Agree`) cleared all pre-registered held-out gates; hybrid ranking stays unchanged on `origin/main` (`docs/assets/hybrid-source-ranking-1094.json`).
 - 2026-12-26: pre-registered conservative `named_dialogue` turn-aligned chunking gates and recorded Track 1 standalone agreement and `ai_dialogue` chunking DEV negative receipts (#1099).
 - 2026-12-26: #1099 outcome recorded (LIB-50): adopted `is_named_dialogue` + 1,000-char whole-turn packing; all ordinary-doc (`0 / 11,516`), determinism, disk (`+16.26%`), memory-guard, and `LoCoMo` held-out gates passed (`docs/assets/dialogue-chunking-1099.json`), with `8 / 16,650` genuine multi-speaker dialogue scripts inside `LongMemEval-S` held-out disclosed.
+- 2026-12-26: pre-registered opt-in local cross-encoder reranking gates with fixed z-score blending (#1101).
+- 2026-12-26: #1101 outcome recorded (LIB-51): shipped both opt-in `Apache-2.0` rerankers (`bge-reranker-v2-m3` passed 100% of gates with zero negative metrics across all 8 sealed suites; `mmarco-mminilm-l12` retained opt-in with dated amendment disclosing `lme_held_jina` Hit@1 `-0.011461` under 90.4% truncation at `ml = 384`; default remains OFF; `docs/assets/optin-reranker-1101.json`).

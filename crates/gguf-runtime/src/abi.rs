@@ -11,7 +11,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 /// The ABI this file describes.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 pub const OK: c_int = 0;
 pub const ERR: c_int = 1;
@@ -54,7 +54,7 @@ pub type InspectFn = unsafe extern "C" fn(
 ) -> c_int;
 
 /// `footnote_gguf_load(path, pooling, max_len, threads, seqs, gpu_index, model, dimension, err)`: load a model and its context.
-/// `pooling` is "mean", "cls" or "last"; `gpu_index` < 0 keeps the model on the CPU, otherwise it is a device index from
+/// `pooling` is "mean", "cls", "last" or "rank"; `gpu_index` < 0 keeps the model on the CPU, otherwise it is a device index from
 /// `footnote_gguf_devices`. On `OK`, `*model` is an opaque handle released with `footnote_gguf_free`.
 pub const SYM_LOAD: &[u8] = b"footnote_gguf_load\0";
 pub type LoadFn = unsafe extern "C" fn(
@@ -79,6 +79,22 @@ pub type EmbedFn = unsafe extern "C" fn(
     lens: *const usize,
     n: usize,
     vectors: *mut f32,
+    cut: *mut u8,
+    err: *mut *mut c_char,
+) -> c_int;
+
+/// `footnote_gguf_rank_f32(model, query, query_len, docs, doc_lens, n, scores, cut, err)`: score each `(query, docs[i])` pair
+/// with a cross-encoder loaded using `pooling = "rank"`. Writes one raw finite logit to `scores[i]` (no L2 normalization) and
+/// whether the pair was truncated at `max_len` to `cut[i]`. Output buffers must be initialized and distinct.
+pub const SYM_RANK: &[u8] = b"footnote_gguf_rank_f32\0";
+pub type RankFn = unsafe extern "C" fn(
+    model: *mut c_void,
+    query: *const u8,
+    query_len: usize,
+    docs: *const *const u8,
+    doc_lens: *const usize,
+    n: usize,
+    scores: *mut f32,
     cut: *mut u8,
     err: *mut *mut c_char,
 ) -> c_int;

@@ -106,7 +106,7 @@ impl Default for ActivationConfig {
 }
 
 /// Options for [`recall_with_options`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RecallOptions {
     pub activation: ActivationConfig,
     /// Cap the number of returned memories sharing the same non-empty `session`.
@@ -115,6 +115,9 @@ pub struct RecallOptions {
     /// Optional minimum activation score required to return a memory (abstention floor).
     /// `None` (default) disables score-based abstention.
     pub min_score: Option<f32>,
+    /// Optional cross-encoder reranker applied to top hybrid winners after scope, supersession,
+    /// PPR, and `per_session` filtering (#1101). Default `None` (zero cost).
+    pub reranker: Option<footnote_search::rerank::RerankConfig>,
 }
 
 struct SessionCap {
@@ -1069,8 +1072,7 @@ pub fn recall_with_config(
         tags,
         RecallOptions {
             activation: cfg,
-            per_session: None,
-            min_score: None,
+            ..Default::default()
         },
     )
 }
@@ -1130,8 +1132,7 @@ pub(crate) fn recall_traced(
         tags,
         RecallOptions {
             activation: cfg,
-            per_session: None,
-            min_score: None,
+            ..Default::default()
         },
     )
 }
@@ -1144,6 +1145,19 @@ fn validate_recall_options(limit: usize, tags: &[String], options: &RecallOption
         && !min_score.is_finite()
     {
         bail!("min_score must be finite");
+    }
+    if let Some(ref rerank) = options.reranker {
+        if !(2..=footnote_search::rerank::MAX_POOL).contains(&rerank.pool) {
+            bail!(
+                "rerank_pool must be between 2 and {}",
+                footnote_search::rerank::MAX_POOL
+            );
+        }
+        if let Some(w) = rerank.weight
+            && (!w.is_finite() || w <= 0.0 || w > 10.0)
+        {
+            bail!("rerank weight must be finite and in (0.0, 10.0]");
+        }
     }
     if let Spread::ForwardPush(params) = options.activation.spread {
         params.validate()?;
@@ -1702,11 +1716,19 @@ fn rank_recall_candidates(
     is_hybrid: bool,
     prune_threshold: usize,
 ) -> Result<(Value, Option<PushStats>)> {
+    let reranker = options.reranker.clone();
+    let allow_rerank = is_hybrid && !found.lexical_fallback;
+    let rank_limit = match (&reranker, allow_rerank) {
+        (Some(rcfg), true) => limit
+            .max(rcfg.pool)
+            .min(footnote_search::MAX_INTERNAL_LIMIT),
+        _ => limit,
+    };
     with_ranked_recall(
         c,
         query,
         project,
-        limit,
+        rank_limit,
         tags,
         options,
         pool,
@@ -1717,8 +1739,25 @@ fn rank_recall_candidates(
         is_hybrid,
         prune_threshold,
         |ranked, push_stats| {
-            let memories = ranked.entries(0..ranked.len())?;
-            Ok((ranked.response(memories), push_stats))
+            let mut memories = ranked.entries(0..ranked.len())?;
+            let rerank_outcome = if allow_rerank && let Some(ref rcfg) = reranker {
+                let outcome = footnote_search::rerank::rerank_hits(
+                    rcfg,
+                    query,
+                    &mut memories,
+                    |h| h["text"].as_str().unwrap_or_default().to_string(),
+                    |h, idx| h["score"].as_f64().unwrap_or(1.0 - (idx as f64) * 0.02),
+                )?;
+                Some(outcome)
+            } else {
+                None
+            };
+            memories.truncate(limit);
+            let mut resp = ranked.response(memories);
+            if let Some(outcome) = rerank_outcome {
+                resp["reranker"] = outcome.to_json();
+            }
+            Ok((resp, push_stats))
         },
     )
 }
@@ -1994,6 +2033,9 @@ fn recall_traced_with_options_models(
     options: RecallOptions,
 ) -> Result<(Value, Option<PushStats>)> {
     validate_recall_options(limit, tags, &options)?;
+    if options.reranker.is_some() && models.is_empty() {
+        bail!("reranker requires hybrid recall (--model)");
+    }
     let project = normalize_scope(project.unwrap_or(""));
     // A database recalled from repeatedly gets its hot index built here (#983); the first calls stay on SQLite.
     let _ = crate::hot_index::observe(c);
@@ -3284,6 +3326,7 @@ mod tests {
                             activation: ActivationConfig::DEFAULT,
                             per_session,
                             min_score,
+                            reranker: None,
                         };
                         let found = search_recall_candidates(
                             &c,
@@ -3300,7 +3343,7 @@ mod tests {
                             "alpha",
                             limit,
                             &[],
-                            opts,
+                            opts.clone(),
                             pool.ids.len(),
                             pool.memories,
                             pool.newest.as_deref(),
@@ -3317,7 +3360,7 @@ mod tests {
                                 "alpha",
                                 limit,
                                 &[],
-                                opts,
+                                opts.clone(),
                                 pool.ids.len(),
                                 pool.memories,
                                 pool.newest.as_deref(),
@@ -3379,6 +3422,7 @@ mod tests {
                             },
                             per_session,
                             min_score,
+                            reranker: None,
                         };
                         let (unpruned, _) = rank_recall_candidates(
                             &c,
@@ -3386,7 +3430,7 @@ mod tests {
                             "alpha",
                             limit,
                             &[],
-                            opts,
+                            opts.clone(),
                             pool.ids.len(),
                             pool.memories,
                             pool.newest.as_deref(),
@@ -3403,7 +3447,7 @@ mod tests {
                                 "alpha",
                                 limit,
                                 &[],
-                                opts,
+                                opts.clone(),
                                 pool.ids.len(),
                                 pool.memories,
                                 pool.newest.as_deref(),
@@ -3585,6 +3629,63 @@ mod tests {
         assert_eq!(ranked["dense_strategy"], "exact_int8_scan");
         assert_eq!(ranked["with_vectors"], 2);
         assert_eq!(ranked["lexical_fallback"], false);
+
+        // 5. Fallback candidates skip reranking even when is_hybrid=true and options.reranker is set.
+        let chunk_ids: Vec<i64> = c
+            .prepare("SELECT id FROM chunks ORDER BY id LIMIT 2")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(chunk_ids.len(), 2);
+        let fallback_candidates = records::RecallCandidates {
+            mode: "hybrid_cc",
+            dense_strategy: Some("empty_skip"),
+            with_vectors: 0,
+            lexical_fallback: true,
+            hits: vec![
+                records::RecallCandidate {
+                    id: chunk_ids[0],
+                    text: "WAL checkpoint frame locking notes.".to_string(),
+                    fusion_score: Some(0.82),
+                    dense_cosine: None,
+                },
+                records::RecallCandidate {
+                    id: chunk_ids[1],
+                    text: "HTTP ETag caching validation notes.".to_string(),
+                    fusion_score: Some(0.50),
+                    dense_cosine: None,
+                },
+            ],
+        };
+        let opts = RecallOptions {
+            reranker: Some(footnote_search::rerank::RerankConfig {
+                model_dir: PathBuf::from("missing-reranker-1101"),
+                pool: 10,
+                weight: None,
+            }),
+            ..RecallOptions::default()
+        };
+        let (skipped, _) = rank_recall_candidates(
+            &c,
+            "WAL checkpoint",
+            "alpha",
+            1,
+            &[],
+            opts,
+            pool.ids.len(),
+            pool.memories,
+            pool.newest.as_deref(),
+            &fallback_candidates,
+            &pool.ids,
+            true,
+            PRUNE_NEIGHBORS_THRESHOLD,
+        )
+        .unwrap();
+        assert_eq!(skipped["lexical_fallback"], true);
+        assert!(skipped.get("reranker").is_none(), "{skipped}");
+        assert_eq!(skipped["memories"].as_array().unwrap().len(), 1);
     }
 
     #[test]

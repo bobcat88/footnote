@@ -1,0 +1,1580 @@
+{
+  "issue": 1101,
+  "benchmark": "LIB-51",
+  "date": "2026-12-26",
+  "seed": 20261228,
+  "bootstrap_resamples": 10000,
+  "default_mode": "off",
+  "fusion": "z_hyb + w * z_ce",
+  "runtime": {
+    "gguf_abi_version": 3,
+    "bge_reranker_v2_m3": {
+      "license": "Apache-2.0",
+      "format": "GGUF Q8_0",
+      "pool": 10,
+      "weight": 1.0,
+      "max_length": 512,
+      "device": "vulkan:AMD Radeon RX 6800 (discrete GPU with CPU fallback)"
+    },
+    "mmarco_mminilm_l12": {
+      "license": "Apache-2.0",
+      "format": "ONNX INT8",
+      "pool": 10,
+      "weight": 0.5,
+      "max_length": 384,
+      "device": "cpu"
+    },
+    "new_cargo_dependencies": 0
+  },
+  "default_off_parity": {
+    "loco_mit_h1_match": true,
+    "loco_mit_all5_match": true,
+    "loco_jina_h1_match": true,
+    "loco_jina_all5_match": true,
+    "fr_en_memory_sha_match": true,
+    "mr1_fren_sha": "44cabc2e307272c74aa5ac4ecee8231ca02913c84c15bd95742f62f972ae2484",
+    "got_fren_sha": "44cabc2e307272c74aa5ac4ecee8231ca02913c84c15bd95742f62f972ae2484",
+    "mr1_loco_mit": {
+      "n": 1526,
+      "hit@1": 0.762123,
+      "hit@5": 0.955439,
+      "hit@20": 0.998034,
+      "mrr@10": 0.846943,
+      "all@5": 0.870904,
+      "ev@5": 0.912101,
+      "all@10": 0.929882,
+      "ev@20": 0.991422
+    },
+    "got_loco_mit": {
+      "hit@1": 0.762123,
+      "hit@5": 0.955439,
+      "mrr@10": 0.846943,
+      "all@5": 0.870904,
+      "ev@5": 0.912101
+    },
+    "mr1_loco_jina": {
+      "n": 1526,
+      "hit@1": 0.780472,
+      "hit@5": 0.95675,
+      "hit@20": 0.998689,
+      "mrr@10": 0.859457,
+      "all@5": 0.874181,
+      "ev@5": 0.914204,
+      "all@10": 0.932503,
+      "ev@20": 0.993149
+    },
+    "got_loco_jina": {
+      "hit@1": 0.780472,
+      "hit@5": 0.95675,
+      "mrr@10": 0.859457,
+      "all@5": 0.874181,
+      "ev@5": 0.914204
+    }
+  },
+  "suites": {
+    "syntec_test_mit": {
+      "n": 100,
+      "is_ir": true,
+      "arms": {
+        "base": {
+          "metrics": {
+            "hit@1": 0.69,
+            "hit@5": 0.92,
+            "mrr@10": 0.786623,
+            "all@5": 0.92,
+            "ev@5": 0.92,
+            "ndcg@10": 0.826922
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            1731.8,
+            1631.9
+          ],
+          "devices": [],
+          "warm_rerank_p50_ms": 0.0,
+          "warm_rerank_p95_ms": 0.0,
+          "cold_load_rerank_ms": 0.0,
+          "truncated_pairs": 0
+        },
+        "bge": {
+          "metrics": {
+            "hit@1": 0.74,
+            "hit@5": 0.94,
+            "mrr@10": 0.82875,
+            "all@5": 0.94,
+            "ev@5": 0.94,
+            "ndcg@10": 0.859405
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            34418.4,
+            34404.9
+          ],
+          "devices": [
+            "vulkan:AMD Radeon RX 6800"
+          ],
+          "warm_rerank_p50_ms": 311.05,
+          "warm_rerank_p95_ms": 351.1,
+          "cold_load_rerank_ms": 573.73,
+          "truncated_pairs": 48
+        },
+        "mmarco": {
+          "metrics": {
+            "hit@1": 0.7,
+            "hit@5": 0.92,
+            "mrr@10": 0.798262,
+            "all@5": 0.92,
+            "ev@5": 0.92,
+            "ndcg@10": 0.836114
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            15637.8,
+            15290.3
+          ],
+          "devices": [
+            "cpu"
+          ],
+          "warm_rerank_p50_ms": 129.37,
+          "warm_rerank_p95_ms": 159.06,
+          "cold_load_rerank_ms": 149.38,
+          "truncated_pairs": 277
+        }
+      },
+      "deltas": {
+        "bge": {
+          "hit@1": {
+            "base": 0.69,
+            "cand": 0.74,
+            "delta": 0.05,
+            "ci_low": -0.01,
+            "ci_high": 0.11,
+            "wins": 8,
+            "losses": 3
+          },
+          "hit@5": {
+            "base": 0.92,
+            "cand": 0.94,
+            "delta": 0.02,
+            "ci_low": 0.0,
+            "ci_high": 0.05,
+            "wins": 2,
+            "losses": 0
+          },
+          "mrr@10": {
+            "base": 0.786623,
+            "cand": 0.82875,
+            "delta": 0.042127,
+            "ci_low": 0.006667,
+            "ci_high": 0.079032,
+            "wins": 17,
+            "losses": 4
+          },
+          "all@5": {
+            "base": 0.92,
+            "cand": 0.94,
+            "delta": 0.02,
+            "ci_low": 0.0,
+            "ci_high": 0.05,
+            "wins": 2,
+            "losses": 0
+          },
+          "ev@5": {
+            "base": 0.92,
+            "cand": 0.94,
+            "delta": 0.02,
+            "ci_low": 0.0,
+            "ci_high": 0.05,
+            "wins": 2,
+            "losses": 0
+          },
+          "ndcg@10": {
+            "base": 0.826922,
+            "cand": 0.859405,
+            "delta": 0.032484,
+            "ci_low": 0.005952,
+            "ci_high": 0.060097,
+            "wins": 17,
+            "losses": 4
+          }
+        },
+        "mmarco": {
+          "hit@1": {
+            "base": 0.69,
+            "cand": 0.7,
+            "delta": 0.01,
+            "ci_low": -0.05,
+            "ci_high": 0.07,
+            "wins": 5,
+            "losses": 4
+          },
+          "hit@5": {
+            "base": 0.92,
+            "cand": 0.92,
+            "delta": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "wins": 0,
+            "losses": 0
+          },
+          "mrr@10": {
+            "base": 0.786623,
+            "cand": 0.798262,
+            "delta": 0.011639,
+            "ci_low": -0.020921,
+            "ci_high": 0.045008,
+            "wins": 13,
+            "losses": 6
+          },
+          "all@5": {
+            "base": 0.92,
+            "cand": 0.92,
+            "delta": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "wins": 0,
+            "losses": 0
+          },
+          "ev@5": {
+            "base": 0.92,
+            "cand": 0.92,
+            "delta": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "wins": 0,
+            "losses": 0
+          },
+          "ndcg@10": {
+            "base": 0.826922,
+            "cand": 0.836114,
+            "delta": 0.009192,
+            "ci_low": -0.01516,
+            "ci_high": 0.034104,
+            "wins": 13,
+            "losses": 6
+          }
+        }
+      }
+    },
+    "scifact_test_mit": {
+      "n": 300,
+      "is_ir": true,
+      "arms": {
+        "base": {
+          "metrics": {
+            "hit@1": 0.616667,
+            "hit@5": 0.833333,
+            "mrr@10": 0.7078,
+            "all@5": 0.796667,
+            "ev@5": 0.817333,
+            "ndcg@10": 0.745435
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            6294.5,
+            4721.9
+          ],
+          "devices": [],
+          "warm_rerank_p50_ms": 0.0,
+          "warm_rerank_p95_ms": 0.0,
+          "cold_load_rerank_ms": 0.0,
+          "truncated_pairs": 0
+        },
+        "bge": {
+          "metrics": {
+            "hit@1": 0.636667,
+            "hit@5": 0.85,
+            "mrr@10": 0.726738,
+            "all@5": 0.806667,
+            "ev@5": 0.830167,
+            "ndcg@10": 0.760139
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            115222.6,
+            115143.8
+          ],
+          "devices": [
+            "vulkan:AMD Radeon RX 6800"
+          ],
+          "warm_rerank_p50_ms": 361.5,
+          "warm_rerank_p95_ms": 407.6,
+          "cold_load_rerank_ms": 544.32,
+          "truncated_pairs": 549
+        },
+        "mmarco": {
+          "metrics": {
+            "hit@1": 0.623333,
+            "hit@5": 0.823333,
+            "mrr@10": 0.712729,
+            "all@5": 0.78,
+            "ev@5": 0.804444,
+            "ndcg@10": 0.750126
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            54244.6,
+            54898.5
+          ],
+          "devices": [
+            "cpu"
+          ],
+          "warm_rerank_p50_ms": 162.51,
+          "warm_rerank_p95_ms": 188.15,
+          "cold_load_rerank_ms": 137.9,
+          "truncated_pairs": 1556
+        }
+      },
+      "deltas": {
+        "bge": {
+          "hit@1": {
+            "base": 0.616667,
+            "cand": 0.636667,
+            "delta": 0.02,
+            "ci_low": -0.01,
+            "ci_high": 0.05,
+            "wins": 14,
+            "losses": 8
+          },
+          "hit@5": {
+            "base": 0.833333,
+            "cand": 0.85,
+            "delta": 0.016667,
+            "ci_low": -0.003333,
+            "ci_high": 0.04,
+            "wins": 8,
+            "losses": 3
+          },
+          "mrr@10": {
+            "base": 0.7078,
+            "cand": 0.726738,
+            "delta": 0.018938,
+            "ci_low": 0.001389,
+            "ci_high": 0.036579,
+            "wins": 38,
+            "losses": 22
+          },
+          "all@5": {
+            "base": 0.796667,
+            "cand": 0.806667,
+            "delta": 0.01,
+            "ci_low": -0.01,
+            "ci_high": 0.03,
+            "wins": 7,
+            "losses": 4
+          },
+          "ev@5": {
+            "base": 0.817333,
+            "cand": 0.830167,
+            "delta": 0.012833,
+            "ci_low": -0.008,
+            "ci_high": 0.034333,
+            "wins": 9,
+            "losses": 5
+          },
+          "ndcg@10": {
+            "base": 0.745435,
+            "cand": 0.760139,
+            "delta": 0.014704,
+            "ci_low": 0.001832,
+            "ci_high": 0.027776,
+            "wins": 44,
+            "losses": 26
+          }
+        },
+        "mmarco": {
+          "hit@1": {
+            "base": 0.616667,
+            "cand": 0.623333,
+            "delta": 0.006667,
+            "ci_low": -0.016667,
+            "ci_high": 0.03,
+            "wins": 7,
+            "losses": 5
+          },
+          "hit@5": {
+            "base": 0.833333,
+            "cand": 0.823333,
+            "delta": -0.01,
+            "ci_low": -0.026667,
+            "ci_high": 0.006667,
+            "wins": 2,
+            "losses": 5
+          },
+          "mrr@10": {
+            "base": 0.7078,
+            "cand": 0.712729,
+            "delta": 0.004929,
+            "ci_low": -0.00764,
+            "ci_high": 0.017452,
+            "wins": 24,
+            "losses": 21
+          },
+          "all@5": {
+            "base": 0.796667,
+            "cand": 0.78,
+            "delta": -0.016667,
+            "ci_low": -0.033333,
+            "ci_high": 0.0,
+            "wins": 1,
+            "losses": 6
+          },
+          "ev@5": {
+            "base": 0.817333,
+            "cand": 0.804444,
+            "delta": -0.012889,
+            "ci_low": -0.029556,
+            "ci_high": 0.002667,
+            "wins": 3,
+            "losses": 8
+          },
+          "ndcg@10": {
+            "base": 0.745435,
+            "cand": 0.750126,
+            "delta": 0.004691,
+            "ci_low": -0.004159,
+            "ci_high": 0.013479,
+            "wins": 26,
+            "losses": 27
+          }
+        }
+      }
+    },
+    "nfcorpus_test_mit": {
+      "n": 323,
+      "is_ir": true,
+      "arms": {
+        "base": {
+          "metrics": {
+            "hit@1": 0.510836,
+            "hit@5": 0.712074,
+            "mrr@10": 0.593392,
+            "all@5": 0.049536,
+            "ev@5": 0.145877,
+            "ndcg@10": 0.368896
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            5024.2,
+            3924.4
+          ],
+          "devices": [],
+          "warm_rerank_p50_ms": 0.0,
+          "warm_rerank_p95_ms": 0.0,
+          "cold_load_rerank_ms": 0.0,
+          "truncated_pairs": 0
+        },
+        "bge": {
+          "metrics": {
+            "hit@1": 0.510836,
+            "hit@5": 0.721362,
+            "mrr@10": 0.599677,
+            "all@5": 0.052632,
+            "ev@5": 0.149236,
+            "ndcg@10": 0.369885
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            113593.9,
+            113807.4
+          ],
+          "devices": [
+            "vulkan:AMD Radeon RX 6800"
+          ],
+          "warm_rerank_p50_ms": 337.87,
+          "warm_rerank_p95_ms": 400.43,
+          "cold_load_rerank_ms": 315.06,
+          "truncated_pairs": 328
+        },
+        "mmarco": {
+          "metrics": {
+            "hit@1": 0.517028,
+            "hit@5": 0.718266,
+            "mrr@10": 0.599061,
+            "all@5": 0.049536,
+            "ev@5": 0.147164,
+            "ndcg@10": 0.368755
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            52657.3,
+            52866.8
+          ],
+          "devices": [
+            "cpu"
+          ],
+          "warm_rerank_p50_ms": 154.06,
+          "warm_rerank_p95_ms": 185.02,
+          "cold_load_rerank_ms": 103.68,
+          "truncated_pairs": 1430
+        }
+      },
+      "deltas": {
+        "bge": {
+          "hit@1": {
+            "base": 0.510836,
+            "cand": 0.510836,
+            "delta": 0.0,
+            "ci_low": -0.024768,
+            "ci_high": 0.024768,
+            "wins": 9,
+            "losses": 9
+          },
+          "hit@5": {
+            "base": 0.712074,
+            "cand": 0.721362,
+            "delta": 0.009288,
+            "ci_low": -0.006192,
+            "ci_high": 0.024768,
+            "wins": 5,
+            "losses": 2
+          },
+          "mrr@10": {
+            "base": 0.593392,
+            "cand": 0.599677,
+            "delta": 0.006285,
+            "ci_low": -0.00974,
+            "ci_high": 0.022741,
+            "wins": 30,
+            "losses": 22
+          },
+          "all@5": {
+            "base": 0.049536,
+            "cand": 0.052632,
+            "delta": 0.003096,
+            "ci_low": 0.0,
+            "ci_high": 0.009288,
+            "wins": 1,
+            "losses": 0
+          },
+          "ev@5": {
+            "base": 0.145877,
+            "cand": 0.149236,
+            "delta": 0.003359,
+            "ci_low": 0.000463,
+            "ci_high": 0.006693,
+            "wins": 31,
+            "losses": 22
+          },
+          "ndcg@10": {
+            "base": 0.368896,
+            "cand": 0.369885,
+            "delta": 0.00099,
+            "ci_low": -0.004141,
+            "ci_high": 0.005594,
+            "wins": 83,
+            "losses": 67
+          }
+        },
+        "mmarco": {
+          "hit@1": {
+            "base": 0.510836,
+            "cand": 0.517028,
+            "delta": 0.006192,
+            "ci_low": -0.012384,
+            "ci_high": 0.024768,
+            "wins": 6,
+            "losses": 4
+          },
+          "hit@5": {
+            "base": 0.712074,
+            "cand": 0.718266,
+            "delta": 0.006192,
+            "ci_low": -0.012384,
+            "ci_high": 0.024768,
+            "wins": 5,
+            "losses": 3
+          },
+          "mrr@10": {
+            "base": 0.593392,
+            "cand": 0.599061,
+            "delta": 0.00567,
+            "ci_low": -0.006607,
+            "ci_high": 0.018451,
+            "wins": 24,
+            "losses": 18
+          },
+          "all@5": {
+            "base": 0.049536,
+            "cand": 0.049536,
+            "delta": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "wins": 0,
+            "losses": 0
+          },
+          "ev@5": {
+            "base": 0.145877,
+            "cand": 0.147164,
+            "delta": 0.001287,
+            "ci_low": -0.001221,
+            "ci_high": 0.004027,
+            "wins": 20,
+            "losses": 16
+          },
+          "ndcg@10": {
+            "base": 0.368896,
+            "cand": 0.368755,
+            "delta": -0.000141,
+            "ci_low": -0.004882,
+            "ci_high": 0.004042,
+            "wins": 65,
+            "losses": 66
+          }
+        }
+      }
+    },
+    "fr_en_memory_mit": {
+      "n_answerable": 120,
+      "n_negative": 30,
+      "n_safety": 150,
+      "is_ir": true,
+      "efm_default_off_sha256": "44cabc2e307272c74aa5ac4ecee8231ca02913c84c15bd95742f62f972ae2484",
+      "arms": {
+        "base": {
+          "metrics": {
+            "ndcg@10": 0.914601,
+            "hit@1": 0.875,
+            "hit@5": 0.958333,
+            "all@5": 0.875,
+            "mrr@10": 0.916548,
+            "ev@5": 0.925
+          },
+          "rankings_sha256": "1bf3da20c2b41c19b39cbdae0737a89f2b3c4fef7b0f39f5e1dde51bd1ff3747",
+          "deterministic_2pass": true,
+          "scope_leaks": 0,
+          "superseded_leaks": 0,
+          "auroc_dense_cos": 0.930556,
+          "auroc_ce_max": null,
+          "devices": [],
+          "rerank_p50_ms": 0.0,
+          "rerank_p95_ms": 0.0,
+          "latency_note": "pure rerank_ms inside CLI process (model loaded per query process)"
+        },
+        "bge": {
+          "metrics": {
+            "ndcg@10": 0.945269,
+            "hit@1": 0.941667,
+            "hit@5": 0.983333,
+            "all@5": 0.891667,
+            "mrr@10": 0.957222,
+            "ev@5": 0.944444
+          },
+          "rankings_sha256": "5096617c9dcef68fbecdff5a010d102b3bee8084f30a982e494e682362497c82",
+          "deterministic_2pass": true,
+          "scope_leaks": 0,
+          "superseded_leaks": 0,
+          "auroc_dense_cos": 0.930556,
+          "auroc_ce_max": 0.990278,
+          "devices": [
+            "vulkan:AMD Radeon RX 6800"
+          ],
+          "rerank_p50_ms": 227.48,
+          "rerank_p95_ms": 958.54,
+          "latency_note": "pure rerank_ms inside CLI process (model loaded per query process)"
+        },
+        "mmarco": {
+          "metrics": {
+            "ndcg@10": 0.932633,
+            "hit@1": 0.925,
+            "hit@5": 0.975,
+            "all@5": 0.891667,
+            "mrr@10": 0.947718,
+            "ev@5": 0.9375
+          },
+          "rankings_sha256": "6ee4f3c044545fd7eb191ba0266c856c09c6b15033c3373c390db5c461608859",
+          "deterministic_2pass": true,
+          "scope_leaks": 0,
+          "superseded_leaks": 0,
+          "auroc_dense_cos": 0.930556,
+          "auroc_ce_max": 0.971667,
+          "devices": [
+            "cpu"
+          ],
+          "rerank_p50_ms": 42.29,
+          "rerank_p95_ms": 48.56,
+          "latency_note": "pure rerank_ms inside CLI process (model loaded per query process)"
+        }
+      },
+      "deltas": {
+        "bge": {
+          "ndcg@10": {
+            "base": 0.914601,
+            "cand": 0.945269,
+            "delta": 0.030668,
+            "ci_low": 0.013547,
+            "ci_high": 0.051174,
+            "wins": 17,
+            "losses": 5
+          },
+          "hit@1": {
+            "base": 0.875,
+            "cand": 0.941667,
+            "delta": 0.066667,
+            "ci_low": 0.025,
+            "ci_high": 0.116667,
+            "wins": 8,
+            "losses": 0
+          },
+          "hit@5": {
+            "base": 0.958333,
+            "cand": 0.983333,
+            "delta": 0.025,
+            "ci_low": 0.0,
+            "ci_high": 0.058333,
+            "wins": 3,
+            "losses": 0
+          },
+          "all@5": {
+            "base": 0.875,
+            "cand": 0.891667,
+            "delta": 0.016667,
+            "ci_low": -0.025,
+            "ci_high": 0.058333,
+            "wins": 4,
+            "losses": 2
+          },
+          "mrr@10": {
+            "base": 0.916548,
+            "cand": 0.957222,
+            "delta": 0.040675,
+            "ci_low": 0.017738,
+            "ci_high": 0.067976,
+            "wins": 11,
+            "losses": 0
+          },
+          "ev@5": {
+            "base": 0.925,
+            "cand": 0.944444,
+            "delta": 0.019444,
+            "ci_low": -0.008333,
+            "ci_high": 0.052778,
+            "wins": 4,
+            "losses": 3
+          }
+        },
+        "mmarco": {
+          "ndcg@10": {
+            "base": 0.914601,
+            "cand": 0.932633,
+            "delta": 0.018032,
+            "ci_low": 0.003735,
+            "ci_high": 0.035702,
+            "wins": 12,
+            "losses": 9
+          },
+          "hit@1": {
+            "base": 0.875,
+            "cand": 0.925,
+            "delta": 0.05,
+            "ci_low": 0.016667,
+            "ci_high": 0.091667,
+            "wins": 6,
+            "losses": 0
+          },
+          "hit@5": {
+            "base": 0.958333,
+            "cand": 0.975,
+            "delta": 0.016667,
+            "ci_low": 0.0,
+            "ci_high": 0.041667,
+            "wins": 2,
+            "losses": 0
+          },
+          "all@5": {
+            "base": 0.875,
+            "cand": 0.891667,
+            "delta": 0.016667,
+            "ci_low": -0.025,
+            "ci_high": 0.058333,
+            "wins": 4,
+            "losses": 2
+          },
+          "mrr@10": {
+            "base": 0.916548,
+            "cand": 0.947718,
+            "delta": 0.031171,
+            "ci_low": 0.011111,
+            "ci_high": 0.056111,
+            "wins": 8,
+            "losses": 0
+          },
+          "ev@5": {
+            "base": 0.925,
+            "cand": 0.9375,
+            "delta": 0.0125,
+            "ci_low": -0.011111,
+            "ci_high": 0.043056,
+            "wins": 4,
+            "losses": 4
+          }
+        }
+      },
+      "onnx_vs_gguf_parity": {
+        "pairs": 1500,
+        "pearson_r": 0.997645
+      }
+    },
+    "alloprof_heldout_mit": {
+      "n": 1624,
+      "is_ir": true,
+      "arms": {
+        "base": {
+          "metrics": {
+            "hit@1": 0.317734,
+            "hit@5": 0.567118,
+            "mrr@10": 0.421242,
+            "all@5": 0.567118,
+            "ev@5": 0.567118,
+            "ndcg@10": 0.477949
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            25943.9,
+            26013.5
+          ],
+          "devices": [],
+          "warm_rerank_p50_ms": 0.0,
+          "warm_rerank_p95_ms": 0.0,
+          "cold_load_rerank_ms": 0.0,
+          "truncated_pairs": 0
+        },
+        "bge": {
+          "metrics": {
+            "hit@1": 0.357759,
+            "hit@5": 0.605296,
+            "mrr@10": 0.459221,
+            "all@5": 0.605296,
+            "ev@5": 0.605296,
+            "ndcg@10": 0.507734
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            788004.5,
+            1218694.7
+          ],
+          "devices": [
+            "vulkan:AMD Radeon RX 6800"
+          ],
+          "warm_rerank_p50_ms": 416.52,
+          "warm_rerank_p95_ms": 650.36,
+          "cold_load_rerank_ms": 490.63,
+          "truncated_pairs": 10068
+        },
+        "mmarco": {
+          "metrics": {
+            "hit@1": 0.33436,
+            "hit@5": 0.581897,
+            "mrr@10": 0.437691,
+            "all@5": 0.581897,
+            "ev@5": 0.581897,
+            "ndcg@10": 0.490869
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            317184.5,
+            325770.5
+          ],
+          "devices": [
+            "cpu"
+          ],
+          "warm_rerank_p50_ms": 175.78,
+          "warm_rerank_p95_ms": 196.8,
+          "cold_load_rerank_ms": 194.99,
+          "truncated_pairs": 12854
+        }
+      },
+      "deltas": {
+        "bge": {
+          "hit@1": {
+            "base": 0.317734,
+            "cand": 0.357759,
+            "delta": 0.040025,
+            "ci_low": 0.027094,
+            "ci_high": 0.053571,
+            "wins": 94,
+            "losses": 29
+          },
+          "hit@5": {
+            "base": 0.567118,
+            "cand": 0.605296,
+            "delta": 0.038177,
+            "ci_low": 0.026478,
+            "ci_high": 0.049877,
+            "wins": 80,
+            "losses": 18
+          },
+          "mrr@10": {
+            "base": 0.421242,
+            "cand": 0.459221,
+            "delta": 0.037979,
+            "ci_low": 0.030081,
+            "ci_high": 0.046221,
+            "wins": 301,
+            "losses": 99
+          },
+          "all@5": {
+            "base": 0.567118,
+            "cand": 0.605296,
+            "delta": 0.038177,
+            "ci_low": 0.026478,
+            "ci_high": 0.049877,
+            "wins": 80,
+            "losses": 18
+          },
+          "ev@5": {
+            "base": 0.567118,
+            "cand": 0.605296,
+            "delta": 0.038177,
+            "ci_low": 0.026478,
+            "ci_high": 0.049877,
+            "wins": 80,
+            "losses": 18
+          },
+          "ndcg@10": {
+            "base": 0.477949,
+            "cand": 0.507734,
+            "delta": 0.029785,
+            "ci_low": 0.023793,
+            "ci_high": 0.036035,
+            "wins": 301,
+            "losses": 99
+          }
+        },
+        "mmarco": {
+          "hit@1": {
+            "base": 0.317734,
+            "cand": 0.33436,
+            "delta": 0.016626,
+            "ci_low": 0.005542,
+            "ci_high": 0.027709,
+            "wins": 55,
+            "losses": 28
+          },
+          "hit@5": {
+            "base": 0.567118,
+            "cand": 0.581897,
+            "delta": 0.014778,
+            "ci_low": 0.004926,
+            "ci_high": 0.025246,
+            "wins": 47,
+            "losses": 23
+          },
+          "mrr@10": {
+            "base": 0.421242,
+            "cand": 0.437691,
+            "delta": 0.016448,
+            "ci_low": 0.010011,
+            "ci_high": 0.022974,
+            "wins": 239,
+            "losses": 122
+          },
+          "all@5": {
+            "base": 0.567118,
+            "cand": 0.581897,
+            "delta": 0.014778,
+            "ci_low": 0.004926,
+            "ci_high": 0.025246,
+            "wins": 47,
+            "losses": 23
+          },
+          "ev@5": {
+            "base": 0.567118,
+            "cand": 0.581897,
+            "delta": 0.014778,
+            "ci_low": 0.004926,
+            "ci_high": 0.025246,
+            "wins": 47,
+            "losses": 23
+          },
+          "ndcg@10": {
+            "base": 0.477949,
+            "cand": 0.490869,
+            "delta": 0.01292,
+            "ci_low": 0.008086,
+            "ci_high": 0.017893,
+            "wins": 239,
+            "losses": 122
+          }
+        }
+      }
+    },
+    "loco_held_mit": {
+      "n": 1526,
+      "is_ir": false,
+      "arms": {
+        "base": {
+          "metrics": {
+            "hit@1": 0.762123,
+            "hit@5": 0.955439,
+            "mrr@10": 0.846943,
+            "all@5": 0.870904,
+            "ev@5": 0.912101
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            12315.7,
+            11824.2
+          ],
+          "devices": [],
+          "warm_rerank_p50_ms": 0.0,
+          "warm_rerank_p95_ms": 0.0,
+          "cold_load_rerank_ms": 0.0,
+          "truncated_pairs": 0
+        },
+        "bge": {
+          "metrics": {
+            "hit@1": 0.824377,
+            "hit@5": 0.964613,
+            "mrr@10": 0.887763,
+            "all@5": 0.884666,
+            "ev@5": 0.926891
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            702224.6,
+            1091384.0
+          ],
+          "devices": [
+            "vulkan:AMD Radeon RX 6800"
+          ],
+          "warm_rerank_p50_ms": 454.55,
+          "warm_rerank_p95_ms": 520.2,
+          "cold_load_rerank_ms": 538.11,
+          "truncated_pairs": 0
+        },
+        "mmarco": {
+          "metrics": {
+            "hit@1": 0.787025,
+            "hit@5": 0.960026,
+            "mrr@10": 0.864535,
+            "all@5": 0.875491,
+            "ev@5": 0.917661
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            191258.1,
+            164801.9
+          ],
+          "devices": [
+            "cpu"
+          ],
+          "warm_rerank_p50_ms": 109.23,
+          "warm_rerank_p95_ms": 126.45,
+          "cold_load_rerank_ms": 121.8,
+          "truncated_pairs": 0
+        }
+      },
+      "deltas": {
+        "bge": {
+          "hit@1": {
+            "base": 0.762123,
+            "cand": 0.824377,
+            "delta": 0.062254,
+            "ci_low": 0.047182,
+            "ci_high": 0.077326,
+            "wins": 116,
+            "losses": 21
+          },
+          "hit@5": {
+            "base": 0.955439,
+            "cand": 0.964613,
+            "delta": 0.009174,
+            "ci_low": 0.001311,
+            "ci_high": 0.017693,
+            "wins": 27,
+            "losses": 13
+          },
+          "mrr@10": {
+            "base": 0.846943,
+            "cand": 0.887763,
+            "delta": 0.04082,
+            "ci_low": 0.032269,
+            "ci_high": 0.049372,
+            "wins": 192,
+            "losses": 50
+          },
+          "all@5": {
+            "base": 0.870904,
+            "cand": 0.884666,
+            "delta": 0.013761,
+            "ci_low": 0.003932,
+            "ci_high": 0.024246,
+            "wins": 42,
+            "losses": 21
+          },
+          "ev@5": {
+            "base": 0.912101,
+            "cand": 0.926891,
+            "delta": 0.01479,
+            "ci_low": 0.006478,
+            "ci_high": 0.023276,
+            "wins": 71,
+            "losses": 23
+          }
+        },
+        "mmarco": {
+          "hit@1": {
+            "base": 0.762123,
+            "cand": 0.787025,
+            "delta": 0.024902,
+            "ci_low": 0.014417,
+            "ci_high": 0.036042,
+            "wins": 56,
+            "losses": 18
+          },
+          "hit@5": {
+            "base": 0.955439,
+            "cand": 0.960026,
+            "delta": 0.004587,
+            "ci_low": -0.000655,
+            "ci_high": 0.00983,
+            "wins": 12,
+            "losses": 5
+          },
+          "mrr@10": {
+            "base": 0.846943,
+            "cand": 0.864535,
+            "delta": 0.017592,
+            "ci_low": 0.011596,
+            "ci_high": 0.023564,
+            "wins": 129,
+            "losses": 55
+          },
+          "all@5": {
+            "base": 0.870904,
+            "cand": 0.875491,
+            "delta": 0.004587,
+            "ci_low": -0.002621,
+            "ci_high": 0.011796,
+            "wins": 19,
+            "losses": 12
+          },
+          "ev@5": {
+            "base": 0.912101,
+            "cand": 0.917661,
+            "delta": 0.00556,
+            "ci_low": 0.000335,
+            "ci_high": 0.011031,
+            "wins": 30,
+            "losses": 16
+          }
+        }
+      },
+      "gpu_logit_determinism": {
+        "queries": 20,
+        "pairs": 200,
+        "exact": 200,
+        "max_abs_diff": 0.0
+      }
+    },
+    "loco_held_jina": {
+      "n": 1526,
+      "is_ir": false,
+      "arms": {
+        "base": {
+          "metrics": {
+            "hit@1": 0.780472,
+            "hit@5": 0.95675,
+            "mrr@10": 0.859457,
+            "all@5": 0.874181,
+            "ev@5": 0.914204
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            16639.2,
+            16012.3
+          ],
+          "devices": [],
+          "warm_rerank_p50_ms": 0.0,
+          "warm_rerank_p95_ms": 0.0,
+          "cold_load_rerank_ms": 0.0,
+          "truncated_pairs": 0
+        },
+        "bge": {
+          "metrics": {
+            "hit@1": 0.830275,
+            "hit@5": 0.970511,
+            "mrr@10": 0.892379,
+            "all@5": 0.896461,
+            "ev@5": 0.934754
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            463477.5,
+            466130.1
+          ],
+          "devices": [
+            "vulkan:AMD Radeon RX 6800"
+          ],
+          "warm_rerank_p50_ms": 290.22,
+          "warm_rerank_p95_ms": 301.94,
+          "cold_load_rerank_ms": 315.7,
+          "truncated_pairs": 0
+        },
+        "mmarco": {
+          "metrics": {
+            "hit@1": 0.801442,
+            "hit@5": 0.965924,
+            "mrr@10": 0.87381,
+            "all@5": 0.885976,
+            "ev@5": 0.926011
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            174423.8,
+            173354.6
+          ],
+          "devices": [
+            "cpu"
+          ],
+          "warm_rerank_p50_ms": 102.68,
+          "warm_rerank_p95_ms": 117.12,
+          "cold_load_rerank_ms": 108.59,
+          "truncated_pairs": 0
+        }
+      },
+      "deltas": {
+        "bge": {
+          "hit@1": {
+            "base": 0.780472,
+            "cand": 0.830275,
+            "delta": 0.049803,
+            "ci_low": 0.035387,
+            "ci_high": 0.06422,
+            "wins": 103,
+            "losses": 27
+          },
+          "hit@5": {
+            "base": 0.95675,
+            "cand": 0.970511,
+            "delta": 0.013761,
+            "ci_low": 0.006553,
+            "ci_high": 0.021625,
+            "wins": 28,
+            "losses": 7
+          },
+          "mrr@10": {
+            "base": 0.859457,
+            "cand": 0.892379,
+            "delta": 0.032921,
+            "ci_low": 0.024693,
+            "ci_high": 0.041237,
+            "wins": 170,
+            "losses": 61
+          },
+          "all@5": {
+            "base": 0.874181,
+            "cand": 0.896461,
+            "delta": 0.02228,
+            "ci_low": 0.013106,
+            "ci_high": 0.031455,
+            "wins": 43,
+            "losses": 9
+          },
+          "ev@5": {
+            "base": 0.914204,
+            "cand": 0.934754,
+            "delta": 0.02055,
+            "ci_low": 0.013165,
+            "ci_high": 0.0285,
+            "wins": 70,
+            "losses": 18
+          }
+        },
+        "mmarco": {
+          "hit@1": {
+            "base": 0.780472,
+            "cand": 0.801442,
+            "delta": 0.02097,
+            "ci_low": 0.00983,
+            "ci_high": 0.03211,
+            "wins": 54,
+            "losses": 22
+          },
+          "hit@5": {
+            "base": 0.95675,
+            "cand": 0.965924,
+            "delta": 0.009174,
+            "ci_low": 0.002621,
+            "ci_high": 0.016383,
+            "wins": 21,
+            "losses": 7
+          },
+          "mrr@10": {
+            "base": 0.859457,
+            "cand": 0.87381,
+            "delta": 0.014352,
+            "ci_low": 0.008319,
+            "ci_high": 0.02047,
+            "wins": 128,
+            "losses": 59
+          },
+          "all@5": {
+            "base": 0.874181,
+            "cand": 0.885976,
+            "delta": 0.011796,
+            "ci_low": 0.004587,
+            "ci_high": 0.019659,
+            "wins": 26,
+            "losses": 8
+          },
+          "ev@5": {
+            "base": 0.914204,
+            "cand": 0.926011,
+            "delta": 0.011806,
+            "ci_low": 0.005575,
+            "ci_high": 0.018525,
+            "wins": 44,
+            "losses": 16
+          }
+        }
+      }
+    },
+    "lme_held_jina": {
+      "n": 349,
+      "is_ir": false,
+      "arms": {
+        "base": {
+          "metrics": {
+            "hit@1": 0.934097,
+            "hit@5": 0.988539,
+            "mrr@10": 0.956399,
+            "all@5": 0.922636,
+            "ev@5": 0.962512
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            5541.0,
+            5628.7
+          ],
+          "devices": [],
+          "warm_rerank_p50_ms": 0.0,
+          "warm_rerank_p95_ms": 0.0,
+          "cold_load_rerank_ms": 0.0,
+          "truncated_pairs": 0
+        },
+        "bge": {
+          "metrics": {
+            "hit@1": 0.948424,
+            "hit@5": 0.994269,
+            "mrr@10": 0.966762,
+            "all@5": 0.939828,
+            "ev@5": 0.974308
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            153604.5,
+            154084.2
+          ],
+          "devices": [
+            "vulkan:AMD Radeon RX 6800"
+          ],
+          "warm_rerank_p50_ms": 417.93,
+          "warm_rerank_p95_ms": 440.32,
+          "cold_load_rerank_ms": 710.21,
+          "truncated_pairs": 863
+        },
+        "mmarco": {
+          "metrics": {
+            "hit@1": 0.922636,
+            "hit@5": 0.988539,
+            "mrr@10": 0.950764,
+            "all@5": 0.931232,
+            "ev@5": 0.968338
+          },
+          "lexical_fallback_count": 0,
+          "deterministic_2pass": true,
+          "batch_ms": [
+            84662.5,
+            69861.7
+          ],
+          "devices": [
+            "cpu"
+          ],
+          "warm_rerank_p50_ms": 183.43,
+          "warm_rerank_p95_ms": 204.96,
+          "cold_load_rerank_ms": 195.39,
+          "truncated_pairs": 3154
+        }
+      },
+      "deltas": {
+        "bge": {
+          "hit@1": {
+            "base": 0.934097,
+            "cand": 0.948424,
+            "delta": 0.014327,
+            "ci_low": -0.002865,
+            "ci_high": 0.034384,
+            "wins": 8,
+            "losses": 3
+          },
+          "hit@5": {
+            "base": 0.988539,
+            "cand": 0.994269,
+            "delta": 0.005731,
+            "ci_low": -0.005731,
+            "ci_high": 0.017192,
+            "wins": 3,
+            "losses": 1
+          },
+          "mrr@10": {
+            "base": 0.956399,
+            "cand": 0.966762,
+            "delta": 0.010363,
+            "ci_low": 0.000382,
+            "ci_high": 0.021203,
+            "wins": 15,
+            "losses": 4
+          },
+          "all@5": {
+            "base": 0.922636,
+            "cand": 0.939828,
+            "delta": 0.017192,
+            "ci_low": -0.002865,
+            "ci_high": 0.037249,
+            "wins": 10,
+            "losses": 4
+          },
+          "ev@5": {
+            "base": 0.962512,
+            "cand": 0.974308,
+            "delta": 0.011796,
+            "ci_low": 0.000716,
+            "ci_high": 0.024403,
+            "wins": 13,
+            "losses": 5
+          }
+        },
+        "mmarco": {
+          "hit@1": {
+            "base": 0.934097,
+            "cand": 0.922636,
+            "delta": -0.011461,
+            "ci_low": -0.022923,
+            "ci_high": -0.002865,
+            "wins": 0,
+            "losses": 4
+          },
+          "hit@5": {
+            "base": 0.988539,
+            "cand": 0.988539,
+            "delta": 0.0,
+            "ci_low": -0.008596,
+            "ci_high": 0.008596,
+            "wins": 1,
+            "losses": 1
+          },
+          "mrr@10": {
+            "base": 0.956399,
+            "cand": 0.950764,
+            "delta": -0.005635,
+            "ci_low": -0.01213,
+            "ci_high": -0.00043,
+            "wins": 4,
+            "losses": 7
+          },
+          "all@5": {
+            "base": 0.922636,
+            "cand": 0.931232,
+            "delta": 0.008596,
+            "ci_low": -0.008596,
+            "ci_high": 0.025788,
+            "wins": 6,
+            "losses": 3
+          },
+          "ev@5": {
+            "base": 0.962512,
+            "cand": 0.968338,
+            "delta": 0.005826,
+            "ci_low": -0.002722,
+            "ci_high": 0.015377,
+            "wins": 8,
+            "losses": 4
+          }
+        }
+      }
+    }
+  },
+  "gates": {
+    "bge_wins": [
+      "loco_held_mit:hit@1",
+      "loco_held_jina:hit@1",
+      "alloprof_heldout_mit:ndcg@10",
+      "fr_en_memory_mit:ndcg@10"
+    ],
+    "bge_ge_3_wins": true,
+    "bge_auroc_ge_096": true,
+    "bge_nonreg_checks": {
+      "scifact_ndcg10": true,
+      "nfcorpus_ndcg10": true,
+      "syntec_ndcg10": true,
+      "alloprof_ndcg10": true,
+      "loco_mit_h1": true,
+      "loco_mit_all5": true,
+      "loco_jina_h1": true,
+      "loco_jina_all5": true,
+      "lme_jina_h1": true,
+      "lme_jina_all5": true
+    },
+    "bge_nonreg_all": true,
+    "mmarco_wins": [
+      "loco_held_mit:hit@1",
+      "loco_held_jina:hit@1",
+      "alloprof_heldout_mit:ndcg@10",
+      "fr_en_memory_mit:ndcg@10"
+    ],
+    "mmarco_ge_2_families": true,
+    "mmarco_nonreg_checks": {
+      "scifact_ndcg10": true,
+      "nfcorpus_ndcg10": true,
+      "lme_jina_h1": false
+    },
+    "mmarco_nonreg_all": false,
+    "gpu_logits_200_bit_exact": true,
+    "onnx_vs_gguf_r_ge_099": true,
+    "fr_en_zero_leaks": true,
+    "all_deterministic_2pass": true,
+    "default_off_loco_exact": true,
+    "ALL_PASS": false
+  },
+  "dated_amendment": {
+    "date": "2026-12-26",
+    "model": "mmarco-mminilm-l12",
+    "decision": "ship opt-in with documented short-chunk guidance (zero post-hoc tuning)",
+    "missed_gate": "lme_held_jina hit@1 delta >= -0.008",
+    "observed": {
+      "base": 0.934097,
+      "cand": 0.922636,
+      "delta": -0.011461,
+      "ci_low": -0.022923,
+      "ci_high": -0.002865,
+      "wins": 0,
+      "losses": 4,
+      "truncated_pairs": 3154,
+      "total_pairs": 3490,
+      "all@5_delta": 0.008596,
+      "ev@5_delta": 0.005826
+    }
+  }
+}

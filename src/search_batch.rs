@@ -44,6 +44,10 @@ pub(crate) struct BatchRequest {
     pub(crate) per_source: Option<u8>,
     #[serde(default)]
     pub(crate) strict_hybrid: bool,
+    #[serde(default)]
+    pub(crate) reranker: Option<String>,
+    #[serde(default)]
+    pub(crate) rerank_pool: Option<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -282,6 +286,17 @@ fn validate_request(req: &BatchRequest) -> Result<()> {
     if req.strict_hybrid && req.mode.as_deref() == Some("lexical") {
         bail!("--strict-hybrid cannot be used with --mode lexical");
     }
+    if req.rerank_pool.is_some() && req.reranker.is_none() {
+        bail!("rerank_pool requires reranker");
+    }
+    if let Some(pool) = req.rerank_pool
+        && !(2..=20).contains(&pool)
+    {
+        bail!("rerank_pool must be in 2..=20, got {pool}");
+    }
+    if req.reranker.is_some() && req.mode.as_deref() == Some("lexical") {
+        bail!("--reranker cannot be used with --mode lexical");
+    }
     Ok(())
 }
 
@@ -340,7 +355,28 @@ fn execute_request(req: BatchRequest) -> Result<Value> {
         only: None,
         only_set: None,
     };
-    if req.strict_hybrid {
+    let rerank_cfg = if let Some(ref spec) = req.reranker {
+        let state = footnote_core::state::state_dir()?;
+        let model_dir = crate::models::resolve_reranker(&state, spec, true)?;
+        let pool = req
+            .rerank_pool
+            .map_or(footnote_search::rerank::DEFAULT_POOL, usize::from);
+        Some(footnote_search::rerank::RerankConfig {
+            model_dir,
+            pool,
+            weight: None,
+        })
+    } else {
+        None
+    };
+    if rerank_cfg.is_some() && models.is_empty() {
+        bail!("--reranker requires hybrid search (embedding models with live vectors)");
+    }
+    let fetch_limit = match &rerank_cfg {
+        Some(rcfg) if limit <= MAX_LIMIT => limit.max(rcfg.pool).min(MAX_LIMIT),
+        _ => limit,
+    };
+    let mut out = if req.strict_hybrid {
         if models.is_empty() {
             if req.mode.as_deref() == Some("lexical") {
                 bail!("--strict-hybrid cannot be used with --mode lexical");
@@ -349,12 +385,16 @@ fn execute_request(req: BatchRequest) -> Result<Value> {
                 "strict hybrid search requires embedding models with live vectors: pass `model` or run `footnote rebuild-embeddings`"
             );
         }
-        filters.hybrid_search_strict(&conn, &req.query, limit, &models)
+        filters.hybrid_search_strict(&conn, &req.query, fetch_limit, &models)?
     } else if models.is_empty() {
-        footnote_search::store::search(&conn, &req.query, limit, &filters)
+        footnote_search::store::search(&conn, &req.query, fetch_limit, &filters)?
     } else {
-        crate::semantic::search(&conn, &req.query, limit, &filters, &models)
+        crate::semantic::search(&conn, &req.query, fetch_limit, &filters, &models)?
+    };
+    if let Some(ref rcfg) = rerank_cfg {
+        crate::app::rerank_library_results(&conn, &mut out, &req.query, limit, rcfg)?;
     }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -605,6 +645,39 @@ mod tests {
         assert_eq!(
             loaded, 1,
             "expected exactly 1 resident encoder across 2 DBs and 3 path spellings"
+        );
+    }
+
+    #[test]
+    fn validate_request_checks_reranker_constraints() {
+        let base =
+            |mode: Option<&str>, reranker: Option<&str>, rerank_pool: Option<u8>| BatchRequest {
+                db: PathBuf::from("a.db"),
+                query: "rust ownership".into(),
+                mode: mode.map(str::to_string),
+                model: Vec::new(),
+                limit: Some(5),
+                technology: None,
+                project: None,
+                tested_version: None,
+                status: None,
+                per_source: None,
+                strict_hybrid: false,
+                reranker: reranker.map(str::to_string),
+                rerank_pool,
+            };
+        assert!(
+            validate_request(&base(Some("hybrid"), Some("bge-reranker-v2-m3"), Some(10))).is_ok()
+        );
+        assert!(validate_request(&base(Some("hybrid"), None, Some(10))).is_err());
+        assert!(
+            validate_request(&base(Some("hybrid"), Some("bge-reranker-v2-m3"), Some(1))).is_err()
+        );
+        assert!(
+            validate_request(&base(Some("hybrid"), Some("bge-reranker-v2-m3"), Some(21))).is_err()
+        );
+        assert!(
+            validate_request(&base(Some("lexical"), Some("bge-reranker-v2-m3"), Some(10))).is_err()
         );
     }
 }

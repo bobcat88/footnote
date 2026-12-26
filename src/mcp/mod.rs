@@ -1732,12 +1732,8 @@ fn known_args(name: &str, args: &Value) -> Result<()> {
         }
         return Ok(());
     };
-    // Left out of the listed schema to save bytes (#1092), still taken from a client that sends it.
-    let unlisted: &[&str] = if name == "footnote_info" {
-        &["format"]
-    } else {
-        &[]
-    };
+    // Left out of the listed schema to save bytes (#1092, #1101), still taken from a client that sends it.
+    let unlisted: &[&str] = tool_spec(name).and_then(|t| t.unlisted_args).unwrap_or(&[]);
     fn check(schema: &Value, value: &Value, at: &str, unlisted: &[&str]) -> Result<()> {
         let (Some(known), Some(given)) = (schema["properties"].as_object(), value.as_object())
         else {
@@ -3106,8 +3102,9 @@ fn recall_with_conn(
     #[allow(unused_mut)]
     let mut filters = filters;
     let is_mem = is_memory_store(db, &c)?;
+    let rerank_cfg = parse_reranker_arg(args, is_mem, mode.as_deref())?;
     let overfetch = is_mem && per_session.is_some();
-    let fetch_limit = if overfetch {
+    let mut fetch_limit = if overfetch {
         limit
             .saturating_mul(4)
             .max(limit.saturating_add(30))
@@ -3115,6 +3112,14 @@ fn recall_with_conn(
     } else {
         limit
     };
+    if let Some(ref rcfg) = rerank_cfg {
+        let cap = if overfetch {
+            footnote_search::MAX_INTERNAL_LIMIT
+        } else {
+            20
+        };
+        fetch_limit = fetch_limit.max(rcfg.pool).min(cap);
+    }
     #[cfg(feature = "memory")]
     let recall_project = if is_mem {
         let project = filters
@@ -3175,8 +3180,12 @@ fn recall_with_conn(
         if per_session.is_some()
             && let Some(results) = out["results"].as_array().cloned()
         {
+            let keep = rerank_cfg.as_ref().map_or(limit, |r| limit.max(r.pool));
             out["results"] =
-                crate::memory::filter_results_by_session(&c, results, limit, per_session)?.into();
+                crate::memory::filter_results_by_session(&c, results, keep, per_session)?.into();
+        }
+        if let Some(ref rcfg) = rerank_cfg {
+            app::rerank_library_results(&c, &mut out, &query, limit, rcfg)?;
         }
         let ids: Vec<i64> = out["results"]
             .as_array()
@@ -3195,8 +3204,87 @@ fn recall_with_conn(
         );
     }
     #[cfg(not(feature = "memory"))]
-    let _ = (is_mem, session_meta, per_session);
+    {
+        let _ = (is_mem, session_meta, per_session);
+        if let Some(ref rcfg) = rerank_cfg {
+            app::rerank_library_results(&c, &mut out, &query, limit, rcfg)?;
+        }
+    }
+    #[cfg(feature = "memory")]
+    if !is_mem && let Some(ref rcfg) = rerank_cfg {
+        app::rerank_library_results(&c, &mut out, &query, limit, rcfg)?;
+    }
     Ok((out, Some(c), is_mem))
+}
+
+/// Resolve MCP `reranker` (`string | bool`) and `rerank_pool` (`2..=20`) strictly from Footnote's
+/// installed models directory (`allow_path = false`). Off by default unless `library.reranker` is set.
+fn parse_reranker_arg(
+    args: &Value,
+    is_mem: bool,
+    mode: Option<&str>,
+) -> Result<Option<footnote_search::rerank::RerankConfig>> {
+    let raw_pool = args.get("rerank_pool").filter(|v| !v.is_null());
+    let pool = match raw_pool {
+        None => footnote_search::rerank::DEFAULT_POOL,
+        Some(v) => match v.as_u64() {
+            Some(n) if (2..=footnote_search::rerank::MAX_POOL as u64).contains(&n) => n as usize,
+            _ => bail!(
+                "`rerank_pool` must be an integer from 2 to {}",
+                footnote_search::rerank::MAX_POOL
+            ),
+        },
+    };
+    let configured = || -> Result<Option<String>> {
+        let state = crate::state::state_dir()?;
+        Ok(footnote_core::config::product_settings(&state, "library")?
+            .get("reranker")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string))
+    };
+    let explicit_reranker = !matches!(args.get("reranker"), None | Some(Value::Null));
+    let spec: Option<String> = match args.get("reranker") {
+        None | Some(Value::Null) => {
+            if is_mem || mode == Some("lexical") {
+                None
+            } else {
+                configured()?
+            }
+        }
+        Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => {
+            let name = configured()?
+                .context("no default reranker configured (`library.reranker` is empty)")?;
+            Some(name)
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => bail!("`reranker` must be an installed model name string or boolean"),
+    };
+    let Some(name) = spec else {
+        if raw_pool.is_some() {
+            bail!("`rerank_pool` requires `reranker`");
+        }
+        return Ok(None);
+    };
+    if mode == Some("lexical") && explicit_reranker {
+        bail!("`reranker` cannot be used with `mode: \"lexical\"`");
+    }
+    let state = crate::state::state_dir()?;
+    let model_dir = crate::models::resolve_reranker(&state, &name, false)?;
+    Ok(Some(footnote_search::rerank::RerankConfig {
+        model_dir,
+        pool,
+        weight: None,
+    }))
 }
 
 #[cfg(feature = "memory")]
@@ -3238,6 +3326,7 @@ pub(crate) fn recall_around_anchors(
         tags,
         anchors,
         per_session,
+        None,
     )
 }
 
@@ -3252,6 +3341,7 @@ fn recall_around_anchors_resolved(
     tags: &[String],
     anchors: &[String],
     per_session: Option<usize>,
+    reranker: Option<footnote_search::rerank::RerankConfig>,
 ) -> Result<Value> {
     let anchored = if anchors.is_empty() {
         Vec::new()
@@ -3278,6 +3368,7 @@ fn recall_around_anchors_resolved(
         tags,
         crate::memory::RecallOptions {
             per_session,
+            reranker,
             ..Default::default()
         },
     )?;
@@ -3294,6 +3385,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let query = query_arg(args)?;
     let limit = limit_arg(args, 3)?;
     let per_session = per_session_arg(args)?;
+    let reranker = parse_reranker_arg(args, true, None)?;
     let project = optional_text(args, "project", MAX_FILTER)?.unwrap_or_default();
     let anchors = anchors_arg(args)?;
     let c = read_db(db)?;
@@ -3320,6 +3412,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
             &tags,
             &anchors,
             per_session,
+            reranker.clone(),
         )
     };
     // An encoder that cannot load or run would fail every call of a burst (#1066): answer by keyword and say so.
@@ -3333,7 +3426,17 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
         }
         Err(_) => {}
     }
-    let mut v = recall(&[])?;
+    let mut v = recall_around_anchors_resolved(
+        &c,
+        &query,
+        &project,
+        limit,
+        &[],
+        &tags,
+        &anchors,
+        per_session,
+        None,
+    )?;
     v["lexical_fallback"] = true.into();
     Ok(v)
 }
@@ -4016,5 +4119,73 @@ mod batch_read_tests {
         let changed = [(ids[1], "Alpha deploys at midnight.".to_string())];
         assert!(verify_public_project_memories(&c, "alpha", &changed).is_empty());
         assert!(verify_public_project_memories(&c, "personal", &[ask(3)]).is_empty());
+    }
+
+    #[test]
+    fn known_args_honors_unlisted_args_on_listed_tools() {
+        known_args(
+            "footnote_recall",
+            &json!({"query": "x", "reranker": "bge-reranker-v2-m3", "rerank_pool": 8}),
+        )
+        .unwrap();
+        known_args("footnote_info", &json!({"format": "compact"})).unwrap();
+        let err = known_args("footnote_recall", &json!({"query": "x", "bogus": 1}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown argument `bogus`"), "{err}");
+    }
+
+    #[test]
+    fn joined_recall_rejects_reranker_args_with_all_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        for key in ["reranker", "rerank_pool"] {
+            let args = match key {
+                "reranker" => json!({"query": "x", "all": true, "reranker": "bge-reranker-v2-m3"}),
+                _ => json!({"query": "x", "all": true, "rerank_pool": 8}),
+            };
+            let err = joined_recall_response(&db, &args, &SessionMeta::default())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("`{key}` is not supported with all=true")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_reranker_arg_handles_lexical_mode() {
+        let err = parse_reranker_arg(
+            &json!({"reranker": "bge-reranker-v2-m3"}),
+            false,
+            Some("lexical"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("mode: \"lexical\""), "{err}");
+
+        assert!(
+            parse_reranker_arg(&json!({}), false, Some("lexical"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_reranker_arg(&json!({"reranker": null}), false, Some("lexical"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_reranker_arg(&json!({"reranker": false}), false, Some("lexical"))
+                .unwrap()
+                .is_none()
+        );
+        let pool_err = parse_reranker_arg(&json!({"rerank_pool": 5}), false, Some("lexical"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            pool_err.contains("`rerank_pool` requires `reranker`"),
+            "{pool_err}"
+        );
     }
 }

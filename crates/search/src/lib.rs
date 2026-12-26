@@ -31,6 +31,7 @@ pub fn gguf_runtime_ready_in(state: &std::path::Path) -> bool {
 }
 pub mod manifest;
 pub mod records;
+pub mod rerank;
 pub mod semantic;
 pub mod store;
 

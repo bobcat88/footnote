@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import file_sha256  # noqa: E402
 
 ABI_VERSION = 1
-GGUF_ABI_VERSION = 2
+GGUF_ABI_VERSION = 3
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 
 

@@ -13,10 +13,13 @@ use std::{
 
 struct Recipe {
     name: &'static str,
+    kind: &'static str,
     repo: &'static str,
     revision: &'static str,
     /// The model file in the repository: `.onnx` (with `tokenizer.json`), or `.gguf` (llama.cpp, tokenizer inside).
     file: &'static str,
+    /// Extra `(remote, local)` files fetched alongside the primary file (e.g. `config.json` for ONNX rerankers).
+    extra_files: &'static [(&'static str, &'static str)],
     /// What `install` downloads, in bytes (model file plus tokenizer at the pinned revision, from the Hugging Face API).
     download_bytes: u64,
     query_prefix: &'static str,
@@ -34,21 +37,29 @@ struct Recipe {
     /// Calibrated `LEAN-18` skill meaning cosine gate for this model used standalone (#402).
     #[cfg_attr(not(feature = "library"), allow(dead_code))]
     skill_cosine_gate: Option<f64>,
+    /// Calibrated default z-score blend weight for reranker recipes (#1101).
+    rerank_weight: Option<f64>,
 }
 
 impl Recipe {
     fn gguf(&self) -> bool {
         self.file.ends_with(".gguf")
     }
+
+    fn is_reranker(&self) -> bool {
+        self.kind == "reranker"
+    }
 }
 
 const RECIPES: &[Recipe] = &[
     Recipe {
         name: "bekko-a8m",
+        kind: "embedding",
         download_bytes: 164462521,
         repo: "hotchpotch/bekko-embedding-v1-a8m",
         revision: "c721113d59a1d91b447450324f51c4b3332c924a",
         file: "onnx/model.onnx",
+        extra_files: &[],
         query_prefix: "",
         passage_prefix: "",
         max_length: 512,
@@ -68,13 +79,16 @@ const RECIPES: &[Recipe] = &[
         license: "MIT",
         cos_floor: None,
         skill_cosine_gate: None,
+        rerank_weight: None,
     },
     Recipe {
         name: "gte-small",
+        kind: "embedding",
         download_bytes: 34726087,
         repo: "Xenova/gte-small",
         revision: "5927d1727bb12db490052a1b33265ad78058de08",
         file: "onnx/model_quantized.onnx",
+        extra_files: &[],
         query_prefix: "",
         passage_prefix: "",
         max_length: 512,
@@ -94,13 +108,16 @@ const RECIPES: &[Recipe] = &[
         license: "MIT",
         cos_floor: None,
         skill_cosine_gate: None,
+        rerank_weight: None,
     },
     Recipe {
         name: "e5-small",
+        kind: "embedding",
         download_bytes: 135390915,
         repo: "Xenova/multilingual-e5-small",
         revision: "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
         file: "onnx/model_quantized.onnx",
+        extra_files: &[],
         query_prefix: "query: ",
         passage_prefix: "passage: ",
         max_length: 512,
@@ -120,13 +137,16 @@ const RECIPES: &[Recipe] = &[
         license: "MIT",
         cos_floor: None,
         skill_cosine_gate: None,
+        rerank_weight: None,
     },
     Recipe {
         name: "minilm",
+        kind: "embedding",
         download_bytes: 135391039,
         repo: "Xenova/paraphrase-multilingual-MiniLM-L12-v2",
         revision: "2c4055b12046f11709e9df2c122e59ffbdc2f900",
         file: "onnx/model_quantized.onnx",
+        extra_files: &[],
         query_prefix: "",
         passage_prefix: "",
         max_length: 128,
@@ -146,13 +166,16 @@ const RECIPES: &[Recipe] = &[
         license: "Apache-2.0",
         cos_floor: None,
         skill_cosine_gate: None,
+        rerank_weight: None,
     },
     Recipe {
         name: "jina-v5-nano",
+        kind: "embedding",
         download_bytes: 232883776,
         repo: "jinaai/jina-embeddings-v5-text-nano-retrieval-GGUF",
         revision: "59cfaceeeb7d738c404659435af4c0da74d06c96",
         file: "v5-nano-retrieval-Q8_0.gguf",
+        extra_files: &[],
         query_prefix: "Query: ",
         passage_prefix: "Document: ",
         max_length: 512,
@@ -166,6 +189,63 @@ const RECIPES: &[Recipe] = &[
         license: "CC-BY-NC-4.0 (no commercial use)",
         cos_floor: Some(0.48),
         skill_cosine_gate: Some(0.52),
+        rerank_weight: None,
+    },
+    Recipe {
+        name: "bge-reranker-v2-m3",
+        kind: "reranker",
+        download_bytes: 635676416,
+        repo: "gpustack/bge-reranker-v2-m3-GGUF",
+        revision: "3093af03b1a635e67b084b1d8c03c5f5e020fd05",
+        file: "bge-reranker-v2-m3-Q8_0.gguf",
+        extra_files: &[],
+        query_prefix: "",
+        passage_prefix: "",
+        max_length: 512,
+        pad_token: "",
+        quantization: "Q8_0",
+        sha256: &[(
+            "model.gguf",
+            "a43c7c9b11a4c1517e5bf95151960e1621d1b72f7a493364b01e386cf1aaa1d3",
+        )],
+        role: "cross-encoder reranker, opt-in (recommended; GPU/CPU)",
+        license: "Apache-2.0",
+        cos_floor: None,
+        skill_cosine_gate: None,
+        rerank_weight: Some(1.0),
+    },
+    Recipe {
+        name: "mmarco-mminilm-l12",
+        kind: "reranker",
+        download_bytes: 135360067,
+        repo: "keisuke-miyako/mmarco-mMiniLMv2-L12-H384-v1-onnx-int8",
+        revision: "af0aa000fa70759c92821f65ee6e14524e992bba",
+        file: "model_quantized.onnx",
+        extra_files: &[("config.json", "config.json")],
+        query_prefix: "",
+        passage_prefix: "",
+        max_length: 384,
+        pad_token: "<pad>",
+        quantization: "onnx-dynamic-int8",
+        sha256: &[
+            (
+                "model.onnx",
+                "e170efd82667178fef0b1dcfed2f3b25f51d9615344e4f4f6d4512e9e5fdef0c",
+            ),
+            (
+                "tokenizer.json",
+                "3a56def25aa40facc030ea8b0b87f3688e4b3c39eb8b45d5702b3a1300fe2a20",
+            ),
+            (
+                "config.json",
+                "773bb79a85adaacc7c15b3fb1c5f78246a2167e81df4aa593933c8c8dc096005",
+            ),
+        ],
+        role: "cross-encoder reranker, opt-in (CPU; best on short chunks)",
+        license: "Apache-2.0",
+        cos_floor: None,
+        skill_cosine_gate: None,
+        rerank_weight: Some(0.5),
     },
 ];
 const DEFAULT_PAIR: [&str; 2] = ["bekko-a8m", "gte-small"];
@@ -282,6 +362,23 @@ pub fn models_dir(state: &Path) -> PathBuf {
     footnote_core::state::models_dir(state)
 }
 
+/// True when `dir` holds a regular `manifest.json` that parses as an embedding model (not a reranker).
+pub(crate) fn is_embedding_model_dir(dir: &Path) -> bool {
+    let manifest = dir.join("manifest.json");
+    if !footnote_core::no_links_leaf_meta(&manifest)
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|m| m.is_file())
+    {
+        return false;
+    }
+    footnote_core::bounded_read(&manifest)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| footnote_search::manifest::ModelManifest::parse(&s).ok())
+        .is_some_and(|m| !m.is_reranker())
+}
+
 fn ensure_models_writable() -> Result<()> {
     ensure_models_writable_with(|k| std::env::var_os(k))
 }
@@ -332,15 +429,19 @@ pub fn list(state: &Path) -> Result<Value> {
                 .ok()
                 .and_then(Result::ok)
                 .is_some_and(|m| m.is_file());
-            let bytes: u64 = ["model.onnx", "tokenizer.json", "model.gguf"]
+            let bytes: u64 = ["model.onnx", "tokenizer.json", "config.json", "model.gguf"]
                 .iter()
                 .filter_map(|f| fs::metadata(dir.join(f)).ok())
                 .map(|m| m.len())
                 .sum();
-            json!({"name": r.name, "role": r.role, "installed": installed, "path": installed.then(|| dir.clone()),
+            let mut row = json!({"name": r.name, "kind": r.kind, "role": r.role, "installed": installed, "path": installed.then(|| dir.clone()),
                 "bytes": installed.then_some(bytes), "download_bytes": r.download_bytes, "used_by_memory": used.iter().any(|u| same_model(u, &dir)),
                 "source": format!("{}@{}", r.repo, &r.revision[..12]),
-                "license": (!r.license.is_empty()).then_some(r.license)})
+                "license": (!r.license.is_empty()).then_some(r.license)});
+            if let Some(w) = r.rerank_weight {
+                row["rerank_weight"] = json!(w);
+            }
+            row
         })
         .collect();
     // Models imported from a GGUF file (#556): any other folder of the models folder with a manifest.
@@ -691,6 +792,30 @@ fn manifest_text(r: &Recipe, files: &[(&str, String, u64, String)]) -> Result<St
             ))
         })
         .collect::<Result<Vec<_>>>()?;
+    if r.is_reranker() {
+        let runtime = if r.gguf() { "llama.cpp" } else { "onnx" };
+        let mut obj = json!({
+            "kind": "reranker",
+            "repository": r.repo,
+            "revision": r.revision,
+            "license": r.license,
+            "runtime": runtime,
+            "pooling": "rank",
+            "max_length": r.max_length,
+            "dimension": 1,
+            "quantization": r.quantization,
+            "rerank_weight": r.rerank_weight.unwrap_or(footnote_search::rerank::DEFAULT_WEIGHT),
+            "files": files.iter().map(|(local, sha, bytes, url)| (local.to_string(), json!({
+                "sha256": sha,
+                "bytes": bytes,
+                "url": url,
+            }))).collect::<serde_json::Map<String, Value>>(),
+        });
+        if !r.gguf() {
+            obj["pad_token"] = json!(r.pad_token);
+        }
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&obj)?));
+    }
     if r.gguf() {
         // Byte-identical to the manifest the benchmark lab wrote for test 6 (LF on every platform), so vectors stay valid.
         // shortcut: pooling and width are Jina v5 nano's, generalise when a second GGUF model is offered.
@@ -813,12 +938,13 @@ pub fn install(state: &Path, names: &[String], yes: bool) -> Result<Value> {
         let dir = models_dir(state).join(r.name);
         ignore_models(state)?;
         let mut files = Vec::new();
-        let wanted: &[(&str, &str)] = if r.gguf() {
-            &[(r.file, "model.gguf")]
+        let mut wanted: Vec<(&str, &str)> = if r.gguf() {
+            vec![(r.file, "model.gguf")]
         } else {
-            &[("tokenizer.json", "tokenizer.json"), (r.file, "model.onnx")]
+            vec![("tokenizer.json", "tokenizer.json"), (r.file, "model.onnx")]
         };
-        for &(remote, local) in wanted {
+        wanted.extend_from_slice(r.extra_files);
+        for &(remote, local) in &wanted {
             let path = dir.join(local);
             let url = format!(
                 "https://huggingface.co/{}/resolve/{}/{remote}",
@@ -928,6 +1054,12 @@ pub fn use_models(state: &Path, names: &[String]) -> Result<Value> {
         if !manifest.exists() {
             bail!("`{name}` is not installed; run `footnote models install {name}` first");
         }
+        let raw_manifest = String::from_utf8(footnote_core::bounded_read(&manifest)?)?;
+        if footnote_search::manifest::ModelManifest::parse(&raw_manifest)?.is_reranker() {
+            bail!(
+                "`{name}` is a reranker model and cannot be used for embeddings; pass `--reranker {name}` instead"
+            );
+        }
         // #515: configuring a model this build cannot load leaves recall on keywords and new memories without vectors.
         let gguf = dir.join("model.gguf").exists();
         ensure!(
@@ -948,6 +1080,41 @@ pub fn use_models(state: &Path, names: &[String]) -> Result<Value> {
     Ok(
         json!({"memory_models": paths, "note": "vectors these models do not have yet are computed in the background at the next session start (none when only the folder changed)"}),
     )
+}
+
+/// Resolve a reranker specification to a validated model directory.
+/// When `allow_path` is false (MCP/remote callers), only an installed folder name inside `models_dir(state)` is accepted.
+pub fn resolve_reranker(state: &Path, spec: &str, allow_path: bool) -> Result<PathBuf> {
+    let spec = spec.trim();
+    ensure!(!spec.is_empty(), "reranker model name must not be empty");
+    let dir = if valid_name(spec) {
+        let candidate = models_dir(state).join(spec);
+        if !candidate.exists() && allow_path && Path::new(spec).exists() {
+            PathBuf::from(spec)
+        } else {
+            candidate
+        }
+    } else if allow_path {
+        PathBuf::from(spec)
+    } else {
+        bail!(
+            "reranker must be an installed model name inside Footnote's models folder, got `{spec}`"
+        );
+    };
+    footnote_core::no_links(&dir)?;
+    let manifest_path = dir.join("manifest.json");
+    footnote_core::no_links(&manifest_path)?;
+    if !manifest_path.is_file() {
+        bail!(
+            "reranker `{spec}` is not installed; run `footnote models install {spec}` or pass a valid reranker directory"
+        );
+    }
+    let raw = String::from_utf8(footnote_core::bounded_read(&manifest_path)?)
+        .with_context(|| format!("{} is not UTF-8", manifest_path.display()))?;
+    footnote_search::manifest::ModelManifest::parse(&raw)?
+        .validate_reranker()
+        .with_context(|| format!("`{spec}` is not a valid reranker model"))?;
+    std::fs::canonicalize(&dir).with_context(|| format!("resolve reranker {}", dir.display()))
 }
 
 /// An imported model's folder name: lowercase ASCII, digits, `-`, `_` and `.`, never a path or `..`.
@@ -2420,5 +2587,61 @@ mod tests {
             std::os::unix::fs::symlink(&models, &link_models).unwrap();
         }
         run_child("linked", &link_models);
+    }
+
+    #[test]
+    fn reranker_recipes_emit_valid_manifests_and_are_refused_for_embeddings() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        for name in ["bge-reranker-v2-m3", "mmarco-mminilm-l12"] {
+            let r = super::recipe(name).unwrap();
+            assert!(r.is_reranker());
+            assert_eq!(r.license, "Apache-2.0");
+            let files: Vec<(&str, String, u64, String)> = r
+                .sha256
+                .iter()
+                .map(|&(f, h)| {
+                    (
+                        f,
+                        h.to_string(),
+                        100,
+                        format!("https://example.invalid/{f}"),
+                    )
+                })
+                .collect();
+            let text = super::manifest_text(r, &files).unwrap();
+            let m = footnote_search::manifest::ModelManifest::parse(&text).unwrap();
+            assert!(m.validate_reranker().is_ok());
+            assert!(m.validate_onnx().is_err());
+            assert!(m.validate_llama().is_err());
+
+            let dir = super::models_dir(state).join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("manifest.json"), &text).unwrap();
+
+            // `models use` refuses rerankers for embedding vectors.
+            let err = super::use_models(state, &[name.to_string()]).unwrap_err();
+            assert!(format!("{err:#}").contains("reranker"), "{err:#}");
+
+            // `resolve_reranker` accepts installed names with allow_path=false.
+            let resolved = super::resolve_reranker(state, name, false).unwrap();
+            assert_eq!(resolved, std::fs::canonicalize(&dir).unwrap());
+        }
+
+        // Arbitrary path is refused when allow_path=false and accepted when allow_path=true.
+        let ext = t.path().join("external-reranker");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("manifest.json"),
+            r#"{"kind":"reranker","runtime":"onnx","pooling":"rank","max_length":384,"dimension":1}"#,
+        )
+        .unwrap();
+        let ext_str = ext.to_string_lossy().into_owned();
+        assert!(super::resolve_reranker(state, &ext_str, false).is_err());
+        assert!(super::resolve_reranker(state, "../escape", false).is_err());
+        assert_eq!(
+            super::resolve_reranker(state, &ext_str, true).unwrap(),
+            std::fs::canonicalize(&ext).unwrap()
+        );
     }
 }
