@@ -370,9 +370,7 @@ export default function CodeMap({
     typeof fastFlatLayout === "boolean" ? fastFlatLayout : loadFastFlatLayout(),
   );
   const [activeEngine, setActiveEngine] = useState(null);
-  useEffect(() => {
-    if (typeof fastFlatLayout === "boolean") setFastFlat(fastFlatLayout);
-  }, [fastFlatLayout]);
+  const prevFastFlatPropRef = useRef(fastFlatLayout);
   const effectiveCreateLayoutEngine = useCallback(
     () =>
       createLayoutEngine
@@ -392,14 +390,28 @@ export default function CodeMap({
     teardownLayoutEngine(elkRef.current);
     elkRef.current = null;
   }, []);
-  const toggleFastFlat = useCallback(() => {
-    const next = saveFastFlatLayout(!fastFlat);
+  const resetFastFlatEngine = useCallback(() => {
     layoutCacheRef.current = new WeakMap();
     teardownLayoutEngine(elkRef.current);
     elkRef.current = null;
     setActiveEngine(null);
+  }, []);
+  useEffect(() => {
+    if (typeof fastFlatLayout !== "boolean") {
+      prevFastFlatPropRef.current = fastFlatLayout;
+      return;
+    }
+    if (prevFastFlatPropRef.current !== fastFlatLayout) {
+      prevFastFlatPropRef.current = fastFlatLayout;
+      resetFastFlatEngine();
+      setFastFlat(fastFlatLayout);
+    }
+  }, [fastFlatLayout, resetFastFlatEngine]);
+  const toggleFastFlat = useCallback(() => {
+    const next = saveFastFlatLayout(!fastFlat);
+    resetFastFlatEngine();
     setFastFlat(next);
-  }, [fastFlat]);
+  }, [fastFlat, resetFastFlatEngine]);
   const pendingRestoreRef = useRef(null);
   const lastRestoreSeq = useRef(0);
   const ioPanelId = useId();

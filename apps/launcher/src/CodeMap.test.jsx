@@ -112,3 +112,43 @@ it("toggles Fast flat layout, persists preference, clears cache, and displays WA
   expect(screen.queryByText("WASM")).toBeNull();
   unmount();
 });
+
+it("resets layout cache and tears down worker on controlled fastFlatLayout prop updates", async () => {
+  const terminateWorker = vi.fn(async () => {});
+  const layoutWithMeta = vi.fn(async (graph, _opts) => ({
+    result: { ...graph, width: 100, height: 80, children: [], edges: [] },
+    engine: "sugiyama-wasm",
+  }));
+  const createLayoutEngine = vi.fn(() => ({ layout: vi.fn(), layoutWithMeta, terminateWorker }));
+  const data = {
+    blocks: [{ name: "src", files: 1, symbols: 2, lines: 10 }],
+    links: [],
+    outside: [],
+  };
+  const exec = vi.fn(async () => data);
+  const { rerender, unmount } = render(
+    <CodeMap
+      root="D:/work/atlas"
+      project="atlas"
+      exec={exec}
+      createLayoutEngine={createLayoutEngine}
+      fastFlatLayout={false}
+    />,
+  );
+  await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(1));
+  expect(terminateWorker).toHaveBeenCalledTimes(0);
+
+  rerender(
+    <CodeMap
+      root="D:/work/atlas"
+      project="atlas"
+      exec={exec}
+      createLayoutEngine={createLayoutEngine}
+      fastFlatLayout={true}
+    />,
+  );
+  await vi.waitFor(() => expect(layoutWithMeta).toHaveBeenCalledTimes(2));
+  expect(terminateWorker).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(screen.getByText("WASM")).toBeTruthy());
+  unmount();
+});
