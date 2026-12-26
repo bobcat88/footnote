@@ -1353,6 +1353,7 @@ pub(crate) fn post_commit_enrich_with_mode(
             AsyncEmbedMode::Sync => {
                 // Only new or changed memories are encoded; the rest are reused. The memories are already committed, so a model
                 // that cannot load leaves them lexical-only and goes in the report, never fails the save (#357).
+                semantic::prewarm_passage_encoders(models);
                 let emb = match semantic::rebuild(c, models) {
                     Ok(emb) => emb,
                     Err(e) => json!({"error": format!("{e:#}")}),

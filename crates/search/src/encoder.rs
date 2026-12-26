@@ -465,6 +465,28 @@ fn init_ort_env() -> Result<ort::environment::Environment> {
     }
 }
 
+/// The model's tokenizer, from the very bytes that were hashed, truncating and padding as the manifest says.
+fn onnx_tokenizer(model: &Path, m: &ModelManifest) -> Result<Tokenizer> {
+    let mut tokenizer =
+        Tokenizer::from_bytes(verified_file(model, m, "tokenizer.json")?).map_err(err)?;
+    tokenizer
+        .with_truncation(Some(TruncationParams {
+            max_length: m.max_length,
+            ..Default::default()
+        }))
+        .map_err(err)?;
+    let pad_token = m.pad_token.clone().unwrap_or_else(|| "<pad>".into());
+    let pad_id = tokenizer
+        .token_to_id(&pad_token)
+        .with_context(|| format!("pad token not in vocabulary: {pad_token}"))?;
+    tokenizer.with_padding(Some(PaddingParams {
+        pad_id,
+        pad_token,
+        ..Default::default()
+    }));
+    Ok(tokenizer)
+}
+
 /// An ONNX session over `model.onnx`, loaded from the very bytes that were hashed (no window to swap the file).
 fn onnx_session(model: &Path, m: &ModelManifest, threads: usize) -> Result<OnnxSession> {
     let env = ort_env()?;
@@ -523,23 +545,7 @@ impl Encoder {
             bail!("unsupported embedding runtime: {}", m.runtime);
         }
         m.validate_onnx()?;
-        let mut tokenizer =
-            Tokenizer::from_bytes(verified_file(model, &m, "tokenizer.json")?).map_err(err)?;
-        tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: m.max_length,
-                ..Default::default()
-            }))
-            .map_err(err)?;
-        let pad_token = m.pad_token.clone().unwrap_or_else(|| "<pad>".into());
-        let pad_id = tokenizer
-            .token_to_id(&pad_token)
-            .with_context(|| format!("pad token not in vocabulary: {pad_token}"))?;
-        tokenizer.with_padding(Some(PaddingParams {
-            pad_id,
-            pad_token,
-            ..Default::default()
-        }));
+        let tokenizer = onnx_tokenizer(model, &m)?;
         crate::semantic::trim_allocator_heap();
         Ok(Self {
             model_sha256: footnote_core::hash(&manifest_bytes),
@@ -549,6 +555,34 @@ impl Encoder {
                 query: None,
                 bulk: None,
                 bulk_last_used: None,
+            },
+            m,
+        })
+    }
+
+    /// [`Self::load`] for a caller about to embed passages: an ONNX model's tokenizer parse and bulk session build run side
+    /// by side instead of one after the other (#1075). Both files are still hashed against the manifest; GGUF loads as usual.
+    pub fn load_for_passages(model: &Path) -> Result<Self> {
+        let manifest_bytes = footnote_core::bounded_read(&model.join("manifest.json"))?;
+        let m: ModelManifest =
+            serde_json::from_slice(&manifest_bytes).context("embedding manifest")?;
+        if m.runtime != "onnx" {
+            return Self::load(model);
+        }
+        m.validate_onnx()?;
+        let (tokenizer, session) = std::thread::scope(|s| {
+            let session = s.spawn(|| onnx_session(model, &m, bulk_threads()));
+            (onnx_tokenizer(model, &m), session.join())
+        });
+        let session = session.map_err(|_| anyhow!("model session thread panicked"))?;
+        Ok(Self {
+            model_sha256: footnote_core::hash(&manifest_bytes),
+            backend: Backend::Onnx {
+                tokenizer: Box::new(tokenizer?),
+                dir: model.to_path_buf(),
+                query: None,
+                bulk: Some(session?),
+                bulk_last_used: Some(std::time::Instant::now()),
             },
             m,
         })

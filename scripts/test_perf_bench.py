@@ -221,7 +221,7 @@ class RealProfileTests(unittest.TestCase):
         )
 
     def test_real_ops_inventory_and_profile_cli_validation(self):
-        for expected in ("memory-remember", "memory-pack", "memory-anchored", "mcp-recall", "code-index"):
+        for expected in ("memory-remember", "memory-pack", "memory-anchored", "mcp-recall", "code-index", "memory-remember-embed"):
             self.assertIn(expected, pb.REAL_OPS)
         self.assertNotIn("code-index", pb.REAL_DEFAULT_OPS)
         rc = pb.main(["--profile", "real", "--only", "not-a-valid-op", "--binary", "footnote"])

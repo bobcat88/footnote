@@ -24,7 +24,9 @@ mod rebuild;
 mod search;
 pub(crate) use self::journal::ensure_embedding_journal;
 pub(crate) use self::pool::trim_allocator_heap;
-pub use self::pool::{embed, loaded_sessions, register_heap_trim_hook, unload_idle_bulk};
+pub use self::pool::{
+    embed, loaded_sessions, prewarm_passage_encoders, register_heap_trim_hook, unload_idle_bulk,
+};
 pub use self::rebuild::{
     needs_rebuild, rebuild, rebuild_in_state, rebuild_stopping, rebuild_while,
     rebuild_while_in_state, rebuild_with,

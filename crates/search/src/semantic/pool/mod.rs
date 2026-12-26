@@ -207,6 +207,58 @@ pub(super) fn get_or_load_at<V: Clone>(
     Ok(v)
 }
 
+/// Load every model not yet resident, all at once, before passages are embedded one model after another: a one-shot
+/// `footnote remember` paid each cold load in turn (#1075). Only an optimisation: a model that fails here is left for
+/// the encode that follows, which loads it again and reports why.
+pub fn prewarm_passage_encoders(models: &[PathBuf]) {
+    let recipes: Vec<(&Path, String)> = models
+        .iter()
+        .filter_map(|m| identity(m).ok().map(|(sha, _)| (m.as_path(), sha)))
+        .collect();
+    prewarm_with(
+        ENCODERS.get_or_init(Default::default),
+        ENCODER_LOADS.get_or_init(Default::default),
+        &recipes,
+        |model| {
+            let e = crate::metrics::timed!(
+                "encoder.load",
+                crate::encoder::Encoder::load_for_passages(model)
+            )?;
+            Ok(std::sync::Arc::new(Mutex::new(e)))
+        },
+    );
+}
+
+/// One thread per recipe, behind the same per-model gate as [`get_or_load`], so a model is still loaded once. A failed
+/// load is not recorded: only the caller that needs the vectors starts the cooldown.
+fn prewarm_with<V: Send>(
+    pool: &Mutex<HashMap<PathBuf, (String, V)>>,
+    gates: &LoadGates,
+    recipes: &[(&Path, String)],
+    load: impl Fn(&Path) -> Result<V> + Sync,
+) {
+    std::thread::scope(|s| {
+        for (model, expected) in recipes {
+            let load = &load;
+            s.spawn(move || {
+                let Ok(mut gates) = gates.lock() else { return };
+                let gate = gates.entry(model.to_path_buf()).or_default().clone();
+                drop(gates);
+                let _loading = gate.lock().unwrap_or_else(|e| e.into_inner());
+                let resident = pool
+                    .lock()
+                    .is_ok_and(|p| p.get(*model).is_some_and(|(sha, _)| sha == expected));
+                if !resident
+                    && let Ok(v) = load(model)
+                    && let Ok(mut p) = pool.lock()
+                {
+                    p.insert(model.to_path_buf(), (expected.clone(), v));
+                }
+            });
+        }
+    });
+}
+
 pub(super) fn encode_batch(
     model: &Path,
     expected: &str,

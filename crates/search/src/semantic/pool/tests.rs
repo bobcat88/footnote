@@ -463,3 +463,51 @@ fn cascade_eval_receipt_matches_committed_json_without_drift() {
         "{RECEIPT_REL_PATH} drifted from deterministic run_eval(); regenerate with FOOTNOTE_RUN_BENCHES=1"
     );
 }
+
+#[test]
+fn prewarm_loads_models_side_by_side_once() {
+    let pool: Mutex<HashMap<PathBuf, (String, u8)>> = Mutex::default();
+    let gates = LoadGates::default();
+    let recipes = [
+        (Path::new("a"), "sha-a".to_string()),
+        (Path::new("b"), "sha-b".to_string()),
+    ];
+    // Each load waits for the other to start: one after the other, they would both time out and keep nothing.
+    let (to_a, at_a) = mpsc::channel();
+    let (to_b, at_b) = mpsc::channel();
+    let at_a = Mutex::new(at_a);
+    let at_b = Mutex::new(at_b);
+    prewarm_with(&pool, &gates, &recipes, |model| {
+        let (to_other, mine) = if model == Path::new("a") {
+            (&to_b, &at_a)
+        } else {
+            (&to_a, &at_b)
+        };
+        to_other.send(())?;
+        mine.lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .recv_timeout(Duration::from_secs(10))?;
+        Ok(1)
+    });
+    assert_eq!(pool.lock().unwrap().len(), 2);
+    prewarm_with(&pool, &gates, &recipes, |_| {
+        anyhow::bail!("already resident")
+    });
+    for (model, expected) in &recipes {
+        let hit = get_or_load(&pool, &gates, model, expected, || Ok(9)).unwrap();
+        assert_eq!(hit, 1);
+    }
+}
+
+#[test]
+fn a_failed_prewarm_starts_no_cooldown() {
+    let pool: Mutex<HashMap<PathBuf, (String, u8)>> = Mutex::default();
+    let gates = LoadGates::default();
+    let recipes = [(Path::new("a"), "sha-a".to_string())];
+    prewarm_with(&pool, &gates, &recipes, |_| anyhow::bail!("broken"));
+    let err = get_or_load(&pool, &gates, Path::new("a"), "sha-a", || {
+        anyhow::bail!("the real reason")
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "the real reason");
+}
