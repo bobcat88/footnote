@@ -1064,4 +1064,49 @@ mod write_private_tests {
             "sibling ../gpu must not resolve from a linked FOOTNOTE_PLUGINS_DIR"
         );
     }
+
+    #[test]
+    fn retention_days_default_to_sixty_and_clamp_to_the_range() {
+        for (value, days) in [
+            (None, 60),
+            (Some("45"), 45),
+            (Some(" 52 "), 52),
+            (Some("60"), 60),
+            (Some("10"), 45),
+            (Some("365"), 60),
+            (Some("soon"), 60),
+        ] {
+            assert_eq!(super::retention_days_from(value), days, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn prune_rotated_log_drops_rows_past_retention() {
+        use super::DAY_MS;
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("metrics.jsonl");
+        let old = t.path().join("metrics.jsonl.old");
+        let now = 1_000 * DAY_MS;
+        let row = |age: u64| format!("{{\"t\":{}}}\n", now - age);
+        let prune = || super::prune_rotated_log(&log, now, 60 * DAY_MS).unwrap();
+        prune();
+        assert!(!old.exists());
+
+        // Within a day of slack the file is left alone, so it is not rewritten on every start.
+        let slack = row(61 * DAY_MS) + &row(DAY_MS);
+        std::fs::write(&old, &slack).unwrap();
+        prune();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), slack);
+
+        let kept = row(60 * DAY_MS) + &row(59 * DAY_MS);
+        std::fs::write(&old, row(61 * DAY_MS + 1) + &row(60 * DAY_MS + 1) + &kept).unwrap();
+        std::fs::write(&log, row(90 * DAY_MS)).unwrap();
+        prune();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), kept);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), row(90 * DAY_MS));
+
+        std::fs::write(&old, row(90 * DAY_MS) + &row(80 * DAY_MS)).unwrap();
+        prune();
+        assert!(!old.exists(), "a fully expired archive is removed");
+    }
 }

@@ -1599,3 +1599,185 @@ fn load_key_and_verify_reject_non_regular_files() {
         assert!(verify(&fifo, None).is_err(), "verify must reject a FIFO");
     }
 }
+
+/// Segment rotation and retention (#1071).
+mod segments {
+    use super::*;
+    use crate::audit::segment::prune_segments;
+    use crate::audit::verify::verify_detailed_at;
+    use crate::state::DAY_MS;
+    use std::path::{Path, PathBuf};
+
+    const KEY: [u8; 32] = [0x42; 32];
+
+    fn archives(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn call(audit: &mut Audit) -> u64 {
+        audit
+            .append("s", "tool", &json!({}), true, &json!({}), 1)
+            .unwrap()
+            .seq
+    }
+
+    /// Two entries, then a third that seals them into an archive.
+    fn rotated(path: &Path) -> Audit {
+        let mut audit = Audit::open(path, Some(KEY.to_vec())).unwrap();
+        call(&mut audit);
+        call(&mut audit);
+        audit.rotate_after_ms = 0;
+        call(&mut audit);
+        audit.rotate_after_ms = u64::MAX;
+        audit
+    }
+
+    fn first_line(path: &Path) -> Value {
+        let text = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str(text.lines().next().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn young_segment_does_not_rotate() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        let mut audit = Audit::open(&path, Some(KEY.to_vec())).unwrap();
+        for expected in 1..=3 {
+            assert_eq!(call(&mut audit), expected);
+        }
+        assert!(archives(&root).is_empty());
+    }
+
+    #[test]
+    fn rotation_seals_the_whole_segment_and_both_verify() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        drop(rotated(&path));
+
+        let sealed = archives(&root);
+        assert_eq!(sealed.len(), 1);
+        let (count, head) = verify(&sealed[0], Some(&KEY)).unwrap();
+        assert_eq!(count, 2);
+        let boundary = first_line(&path);
+        assert_eq!(boundary["tool"], "audit.segment");
+        assert_eq!(boundary["seq"], 1);
+        assert_eq!(boundary["prev"], GENESIS);
+        assert_eq!(boundary["previous_hash"], head.as_str());
+        assert_eq!(boundary["previous_seq"], 2);
+        let report = verify_detailed(&path, Some(&KEY)).unwrap();
+        assert_eq!((report.entries, report.legacy_partial), (2, 0));
+        // Reopening verifies the new segment and continues it.
+        let mut reopened = Audit::open(&path, Some(KEY.to_vec())).unwrap();
+        assert_eq!(call(&mut reopened), 3);
+    }
+
+    #[test]
+    fn tampered_archive_or_boundary_fails_verify() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        drop(rotated(&path));
+        let sealed = archives(&root).remove(0);
+        let original = std::fs::read_to_string(&sealed).unwrap();
+
+        std::fs::write(&sealed, original.replacen("\"ok\":true", "\"ok\":false", 1)).unwrap();
+        assert!(verify(&path, Some(&KEY)).is_err());
+
+        // Cutting the archive's last entry leaves a valid chain that no longer ends at the boundary's head.
+        std::fs::write(&sealed, format!("{}\n", original.lines().next().unwrap())).unwrap();
+        let err = verify(&path, Some(&KEY)).unwrap_err().to_string();
+        assert!(err.contains("does not end"), "{err}");
+
+        std::fs::write(&sealed, &original).unwrap();
+        let active = std::fs::read_to_string(&path).unwrap();
+        let forged = active.replacen("\"previous_seq\":2", "\"previous_seq\":1", 1);
+        std::fs::write(&path, forged).unwrap();
+        assert!(verify(&path, Some(&KEY)).is_err());
+    }
+
+    #[test]
+    fn missing_archive_is_accepted_only_once_retention_could_remove_it() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        drop(rotated(&path));
+        std::fs::remove_file(archives(&root).remove(0)).unwrap();
+        let sealed_at = first_line(&path)["previous_last_ts_ms"].as_u64().unwrap();
+
+        let at = |age: u64| verify_detailed_at(&path, Some(&KEY), sealed_at + age);
+        assert!(at(45 * DAY_MS).is_err());
+        assert_eq!(at(45 * DAY_MS + 1).unwrap().entries, 2);
+    }
+
+    #[test]
+    fn prune_removes_only_segments_older_than_retention() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        let now = 1_000 * DAY_MS;
+        let name = |age: u64| root.join(format!("audit.jsonl.{}-00000000.seg", now - age));
+        let expired = name(60 * DAY_MS + 1);
+        let edge = name(60 * DAY_MS);
+        let other = root.join("routing.jsonl.1-00000000.seg");
+        for file in [&path, &expired, &edge, &other] {
+            std::fs::write(file, "").unwrap();
+        }
+        prune_segments(&path, now, 60 * DAY_MS);
+        assert!(!expired.exists());
+        assert!(edge.exists() && other.exists() && path.exists());
+    }
+
+    #[test]
+    fn writer_with_a_cached_handle_follows_a_rotation() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        let mut stale = Audit::open(&path, Some(KEY.to_vec())).unwrap();
+        call(&mut stale);
+        drop(rotated(&path));
+        assert_eq!(call(&mut stale), 3);
+        assert_eq!(verify(&path, Some(&KEY)).unwrap().0, 3);
+    }
+
+    #[test]
+    fn concurrent_writers_lose_no_entry_across_rotations() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        let mut rotator = Audit::open(&path, Some(KEY.to_vec())).unwrap();
+        call(&mut rotator);
+        call(&mut rotator);
+        rotator.rotate_after_ms = 0;
+        // Five rotations at most, so no writer can exhaust its reopen attempts.
+        let writers: Vec<_> = (0..3)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut audit = Audit::open(&path, Some(KEY.to_vec())).unwrap();
+                    for _ in 0..10 {
+                        call(&mut audit);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..5 {
+            call(&mut rotator);
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        verify(&path, Some(&KEY)).unwrap();
+        let mut logs = archives(&root);
+        assert!(!logs.is_empty());
+        logs.push(path);
+        let calls: usize = logs
+            .iter()
+            .map(|log| {
+                let text = std::fs::read_to_string(log).unwrap();
+                text.matches("\"tool\":\"tool\"").count()
+            })
+            .sum();
+        assert_eq!(calls, 37);
+    }
+}

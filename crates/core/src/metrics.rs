@@ -120,6 +120,23 @@ const MAX_OPEN_ENTRIES: usize = 1024;
 
 static SINK: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// Started by `cargo test` without its own state folder: the user's real metrics files are off limits.
+fn test_without_state_dir() -> bool {
+    std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+        && std::env::var_os("FOOTNOTE_STATE_DIR").is_none()
+}
+
+/// Apply the retention period to the rotated `metrics.jsonl.old` (#1071). Best effort: it runs even with metrics off,
+/// from the commands that read them.
+fn prune_archive(dir: &Path) {
+    // lint-ignore: let-underscore-write - best-effort cleanup; observability must not fail the observed operation
+    let _ = crate::state::prune_rotated_log(
+        &dir.join("metrics.jsonl"),
+        unix_ms(),
+        crate::state::retention_ms(),
+    );
+}
+
 fn write_line_capped(dir: &Path, v: &mut Value, cap: u64) {
     if crate::state::ensure_private_dir(dir).is_err() {
         return;
@@ -137,15 +154,13 @@ fn write_line_capped(dir: &Path, v: &mut Value, cap: u64) {
 
 fn write(mut v: Value) {
     let dir = SINK.get_or_init(|| {
-        // Started by `cargo test` without its own state folder: never write into the user's real metrics file.
-        if std::env::var_os("CARGO_MANIFEST_DIR").is_some()
-            && std::env::var_os("FOOTNOTE_STATE_DIR").is_none()
-        {
+        if test_without_state_dir() {
             return None;
         }
         let dir = crate::state::state_dir().ok()?;
         crate::state::ensure_private_dir(&dir).ok()?;
         crate::no_links(&dir.join("metrics.jsonl")).ok()?;
+        prune_archive(&dir);
         Some(dir)
     });
     if let Some(dir) = dir.as_ref() {
@@ -382,7 +397,11 @@ impl<'de> serde::Deserialize<'de> for Row<'de> {
 
 /// `footnote metrics`: per step, how many, failures, p50, p95 and max milliseconds; then steps that started and never ended.
 pub fn summary(top: usize) -> anyhow::Result<Value> {
-    let path = crate::state::state_dir()?.join("metrics.jsonl");
+    let dir = crate::state::state_dir()?;
+    if !test_without_state_dir() {
+        prune_archive(&dir);
+    }
+    let path = dir.join("metrics.jsonl");
     Ok(summarize(&path, top, unix_ms()))
 }
 
@@ -686,6 +705,7 @@ pub fn failing(text: &str, now_ms: u64, window_ms: u64, min: usize) -> Vec<Value
 /// Steps failing again and again in the last 24 hours, from `<state>/metrics.jsonl` (`footnote status`).
 #[must_use]
 pub fn recent_failures(state: &Path) -> Vec<Value> {
+    prune_archive(state);
     failing(
         &state_metrics(&state.join("metrics.jsonl")),
         unix_ms(),
@@ -1125,5 +1145,14 @@ mod tests {
                 .find(|s| s["step"] == "recent")
                 .is_some_and(|s| s["count"].as_u64().unwrap_or(0) > 0)
         );
+    }
+
+    #[test]
+    fn reading_failures_prunes_an_expired_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("metrics.jsonl.old");
+        std::fs::write(&old, "{\"t\":1,\"span\":\"a\",\"ms\":1.0,\"ok\":true}\n").unwrap();
+        let _ = recent_failures(dir.path());
+        assert!(!old.exists());
     }
 }

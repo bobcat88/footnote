@@ -53,6 +53,20 @@ release builds wrote nothing but the hook's own timings.
 - The memory hook writes `hook.recall` and `hook.embed` to the same file under the same option.
 - Processes started by `cargo test` without their own `FOOTNOTE_STATE_DIR` never write to the real file.
 
+## Telemetry retention
+
+`audit.jsonl` and `metrics.jsonl.old` are kept for 60 days. Set `FOOTNOTE_TELEMETRY_RETENTION_DAYS` to a number from 45 to
+60 to shorten that; a number outside the range is clamped, and any other value means 60.
+
+- Metrics: rows older than the retention period are removed from `metrics.jsonl.old`, at most about a day late. This happens
+  when a process first records a metric, and on `footnote metrics` and `footnote status`, so it also applies with metrics off.
+- Audit: every 7 days (at the next logged call) the whole log is sealed as `audit.jsonl.<last entry, ms>-<hash>.seg`, and a
+  new `audit.jsonl` starts with an `audit.segment` entry that records the sealed file and its last hash. A sealed file is
+  deleted once its newest entry is older than the retention period, so an entry can live up to 7 days longer.
+- `footnote audit verify --file <state dir>/audit.jsonl` checks the current log and every sealed file it links back to. A
+  sealed file that is missing fails the check unless it is more than 45 days old. Its entry count and `--expect-last` refer
+  to the current log. Keep the `.seg` files together with `audit.jsonl` and `audit.key`.
+
 ## Read-only runtime, plugin, and model overrides
 
 When isolating mutable state (`memory.db`, `embed-cache.db`, locks, logs, daemon state) with `FOOTNOTE_STATE_DIR`, you can share already-installed signed plugins and downloaded models read-only without copying them:
