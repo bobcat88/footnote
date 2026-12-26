@@ -63,7 +63,7 @@ REAL_DEFAULT_OPS = [
     "memory-pack",
     "memory-anchored",
 ]
-REAL_OPS = [*REAL_DEFAULT_OPS, "code-index"]
+REAL_OPS = [*REAL_DEFAULT_OPS, "code-index", "memory-remember-embed"]
 PROFILES = ("small", "real")
 REAL_CORPORA_COUNT = 24
 REAL_EMBEDDED_CORPORA = 4
@@ -686,6 +686,30 @@ def run_real_ops(sb: Sandbox, names: list[str], runs: int, warmup: int, use_mode
         res["command"] = ["footnote", "--db", "<state>/memory.db", "remember"]
         results["memory-remember"] = res
         log(f"  memory-remember: median {_ms(res['median'])} ms")
+
+    if "memory-remember-embed" in names:
+        # Cold CLI save with `--model` (#1075): loads the models seeded above, so it is skipped when none are installed.
+        models = sorted(real_info["models_used"])
+        if not models:
+            log("  memory-remember-embed: skipped (no local embedding models)")
+        else:
+            flags = [a for m in models for a in ("--model", str(state / "models" / m))]
+            samples = []
+            for i in range(warmup + runs):
+                tmp_state = sb.fresh_state()
+                try:
+                    dt = sb.run(tmp_state, ["--db", str(tmp_state / "memory.db"), "remember", *flags],
+                                stdin=json.dumps(REMEMBER_BENCH_ITEMS))
+                finally:
+                    shutil.rmtree(tmp_state, ignore_errors=True)
+                if i >= warmup:
+                    samples.append(dt)
+            res = summarize(samples)
+            res["cold"] = True
+            res["command"] = ["footnote", "--db", "<state>/memory.db", "remember",
+                              *(a for m in models for a in ("--model", m))]
+            results["memory-remember-embed"] = res
+            log(f"  memory-remember-embed: median {_ms(res['median'])} ms")
 
     if "memory-pack" in names:
         db_path = str(state / "memory.db")
