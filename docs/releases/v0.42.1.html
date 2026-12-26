@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.42.1 release gains</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 7px;
+  }
+  .legend-item {
+    display: block;
+    line-height: 1.38;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-height: 168px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.6px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.4px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .bar-track {
+    position: relative;
+    height: 8px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .trend {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+    align-items: end;
+    height: 168px;
+    padding: 10px 4px 4px;
+  }
+  .trend-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    height: 100%;
+  }
+  .trend-num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--foreground);
+  }
+  .trend-bar {
+    width: 100%;
+    max-width: 48px;
+    border-radius: 5px 5px 2px 2px;
+    background: color-mix(in srgb, var(--chart-1) 48%, transparent);
+    border: 1px solid color-mix(in srgb, var(--chart-1) 55%, transparent);
+  }
+  .trend-bar.current {
+    background: var(--success);
+    border-color: var(--success);
+  }
+  .trend-label {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.6px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 126px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.6px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.6px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.6px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.2px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.4px;
+    table-layout: fixed;
+  }
+  th, td {
+    text-align: left;
+    padding: 5px 7px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    white-space: nowrap;
+  }
+  td.issues {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.4px;
+    line-height: 1.38;
+    white-space: normal;
+    word-break: break-word;
+    color: var(--muted-foreground);
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.2px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.6px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">4</div>
+      <div class="kpi-label">Issues closed</div>
+      <div class="kpi-sub">+2 perf · MRs !766–!772</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">61 ms</div>
+      <div class="kpi-label">Warm docs list p50</div>
+      <div class="kpi-sub">-82.9% vs 356 ms</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">1,654 ms</div>
+      <div class="kpi-label">8-conc library recall</div>
+      <div class="kpi-sub">-25.2% vs 2,210 ms</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">3,404</div>
+      <div class="kpi-label">Default Rust tests</div>
+      <div class="kpi-sub">+14 vs v0.42.0 · 434 py</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">v0.42.1 measured gains</h2>
+        <span class="section-meta">Grade C · Waves 5–6</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Warm <code>docs list</code> p50 (<code>#1079</code>)</span>
+            <span class="speed-nums">356 → <strong>61 ms</strong> <span class="pill">-82.9%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:17.1%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">8-conc <code>docs list</code> p50 (<code>#1079</code>)</span>
+            <span class="speed-nums">1,117 → <strong>328 ms</strong> <span class="pill">-70.6%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:29.4%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Fresh <code>docs list</code> p50 (<code>#1079</code>)</span>
+            <span class="speed-nums">426 → <strong>193 ms</strong> <span class="pill">-54.7%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:45.3%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">8-conc <code>recall(all)</code> (<code>#1078</code>)</span>
+            <span class="speed-nums">2,210 → <strong>1,654 ms</strong> <span class="pill">-25.2%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:74.8%; background:var(--success)"></div></div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">1-session <code>recall(all)</code>: 365 → <strong>308 ms</strong> (−15.6%). <code>docs list</code> output is byte-identical. Cold-disk recall (<code>#1078</code>) and 73 s <code>projects</code> stall (<code>#1079</code>) stay open.</span></div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Default Rust gate trend</h2>
+        <span class="section-meta">3,404 passed · 1 skipped</span>
+      </div>
+      <div class="trend" role="img" aria-label="Rust gate test counts: v0.39.0 3293, v0.40.0 3348, v0.41.0 3371, v0.42.0 3390, v0.42.1 3404">
+        <div class="trend-col">
+          <div class="trend-num">3,293</div>
+          <div class="trend-bar" style="height:40%"></div>
+          <div class="trend-label">v0.39.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,348</div>
+          <div class="trend-bar" style="height:70%"></div>
+          <div class="trend-label">v0.40.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,371</div>
+          <div class="trend-bar" style="height:82%"></div>
+          <div class="trend-label">v0.41.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,390</div>
+          <div class="trend-bar" style="height:92%"></div>
+          <div class="trend-label">v0.42.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,404</div>
+          <div class="trend-bar current" style="height:100%"></div>
+          <div class="trend-label">v0.42.1</div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">24 files changed (<code>+5,162 / −319</code>, incl. <code>!768</code> visual reports &amp; <code>!770</code> ranking JSON). Warm <code>check.sh --full</code>: <strong>404 s</strong>.</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">What changed for you</h2>
+      <span class="section-meta">before → after</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Update &amp; plugins<span>#1059</span></div>
+        <div class="pipe-box before">Mirror fallback forgot primary signature floor; workers stopped before plugin downloads succeeded</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Rollback floor propagated across mirrors, stage-before-stop refresh, bounded <code>open_regular_read</code> copies</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">State &amp; store opens<span>#1062</span></div>
+        <div class="pipe-box before">Check-then-open races on lock/log/store paths; store folders created before ACLs; stray SQLite sidecars</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">No-follow <code>open_regular</code>, atomic <code>create_private_dir_new</code>, and sidecar cleanup on <code>StagingDir</code> drop</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Window <code>docs list</code><span>#1079</span></div>
+        <div class="pipe-box before">Every call reopened and counted all 400+ corpora serially; <code>docs list</code> &amp; <code>auto</code> shared one span</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">4,096-entry stamp cache + 8-worker probe (356 → 61 ms p50), live lock/job checks, <code>read.&lt;args&gt;</code> spans</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Library recall cache<span>#1078</span></div>
+        <div class="pipe-box before"><code>MAX_VERIFIED = 64</code> thrashed on 407 corpora, re-checking every corpus on every recall</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after"><code>MAX_VERIFIED = 1024</code> keeps full-library checks resident (−15.6% 1-sess, −25.2% 8-conc, flat RAM)</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="padding:12px 16px">
+    <div class="section-head"><h2 class="section-title">v0.42.1 changes</h2><span class="section-meta">MRs !766–!772 · 24 files</span></div>
+    <div class="table-wrap">
+      <table>
+        <colgroup>
+          <col style="width:20%">
+          <col style="width:18%">
+          <col style="width:52%">
+          <col style="width:10%">
+        </colgroup>
+        <thead>
+          <tr><th>Theme</th><th>Issue</th><th>Summary</th><th style="text-align:right">MR</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">Security</td><td class="issues">#1059</td><td>Update rollback floor across mirrors, stage-before-stop plugin refresh, hardened I/O</td><td class="mono" style="text-align:right">!766</td></tr>
+          <tr><td class="mono">Performance</td><td class="issues">Refs #1078</td><td>Raise <code>MAX_VERIFIED</code> 64 → 1024 for full-library recall fan-outs</td><td class="mono" style="text-align:right">!767</td></tr>
+          <tr><td class="mono">Security</td><td class="issues">#1062</td><td>Unified no-follow <code>open_regular</code>, atomic private dirs, SQLite sidecar cleanup</td><td class="mono" style="text-align:right">!771</td></tr>
+          <tr><td class="mono">Performance</td><td class="issues">Refs #1079</td><td>Stamp-keyed <code>docs list</code> cache, 8-worker probing, <code>read.&lt;args&gt;</code> telemetry</td><td class="mono" style="text-align:right">!772</td></tr>
+          <tr><td class="mono">Bench &amp; Docs</td><td class="issues">#1080 #1081</td><td>Restored bilingual memory CLI eval, lexical ranking study, <code>v0.41/0.42</code> visuals</td><td class="mono" style="text-align:right">!768–!770</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card footer-card">
+    <span><strong>Verified:</strong> <code>scripts/check.sh --full</code> (<code>404 s</code>): 3,404 Rust passed (2 slow, 1 skipped), 419 encryption (364 skipped), 84 Launcher Rust (2 ignored), 434 Python, <code>rust-rules</code> 435 files 0/0, <code>python-rules</code> 100 files 0/0, hygiene CLEAN.</span>
+    <span><strong>Release:</strong> signed &amp; published to GitLab and GitHub, installed locally with <code>gpu_module=True</code> and GGUF runtime.</span>
+  </div>
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--destructive':'#f85149','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--destructive':'#cf222e','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
