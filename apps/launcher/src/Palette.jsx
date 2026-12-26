@@ -70,11 +70,34 @@ export function handleRovingKey(e, values, current, onSelect, roleSelector) {
   });
 }
 
-export default function Palette({ run = footnote } = {}) {
+// The palette window is destroyed on blur, so the Capture draft lives in localStorage. Storage can throw
+// (disabled, quota, privacy mode); Capture must work without it.
+export const CAPTURE_DRAFT_KEY = "footnote.palette.captureDraft";
+
+function readCaptureDraft() {
+  try {
+    return localStorage.getItem(CAPTURE_DRAFT_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeCaptureDraft(text) {
+  try {
+    if (text) localStorage.setItem(CAPTURE_DRAFT_KEY, text);
+    else localStorage.removeItem(CAPTURE_DRAFT_KEY);
+  } catch {
+    // ignore: draft persistence is best effort
+  }
+}
+
+export default function Palette({ run = footnote, remember = rememberMemory } = {}) {
   const initial = useMemo(() => parsePaletteParams(location.search, location.hash), []);
   const [mode, setMode] = useState(initial.mode); // "search" | "capture"
   const [query, setQuery] = useState(initial.mode === "search" ? initial.query : "");
-  const [captureText, setCaptureText] = useState(initial.mode === "capture" ? initial.query : "");
+  const [captureText, setCaptureText] = useState(
+    () => (initial.mode === "capture" && initial.query ? initial.query : readCaptureDraft()),
+  );
   const [filter, setFilter] = useState(initial.filter);
   const [active, setActive] = useState(0);
   const [searchState, setSearchState] = useState({ loading: false, data: null, error: null });
@@ -106,6 +129,9 @@ export default function Palette({ run = footnote } = {}) {
   }, []);
 
   useEffect(() => () => clearTimeout(noticeTimer.current), []);
+
+  // Save every change at once: blur destroys the WebView with no chance to flush a debounce.
+  useEffect(() => { writeCaptureDraft(captureText); }, [captureText]);
 
   // Immediate focus on open and whenever the window regains focus; signal first paint to Rust.
   useEffect(() => {
@@ -216,7 +242,7 @@ export default function Palette({ run = footnote } = {}) {
     setMode(next);
     setCaptureError(null);
     setSaved(null);
-    if (next === "capture" && typeof seed === "string") {
+    if (next === "capture" && typeof seed === "string" && seed) {
       setCaptureText(seed);
     }
     focusInput();
@@ -266,7 +292,7 @@ export default function Palette({ run = footnote } = {}) {
     setCaptureError(null);
     setSaved(null);
     try {
-      const res = await rememberMemory({
+      const res = await remember({
         text: parsedCapture.text,
         scope: parsedCapture.scope,
         kind: parsedCapture.kind,
@@ -282,6 +308,7 @@ export default function Palette({ run = footnote } = {}) {
         duplicate: !first && dupes > 0,
       });
       setCaptureText("");
+      writeCaptureDraft("");
       flash(first?.id ? `Saved memory #${first.id} (${first.scope ?? parsedCapture.scope})` : "Memory already saved", "ok");
     } catch (err) {
       setCaptureError(String(err) === "ENGINE_MISSING" ? "The Footnote engine was not found." : String(err));
@@ -289,7 +316,7 @@ export default function Palette({ run = footnote } = {}) {
       setSaving(false);
       focusInput();
     }
-  }, [saving, parsedCapture, focusInput, flash]);
+  }, [saving, parsedCapture, focusInput, flash, remember]);
 
   const onInputChange = (e) => {
     const val = e.target.value;
