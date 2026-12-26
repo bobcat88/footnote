@@ -278,6 +278,10 @@ pub fn runtime_receipt_path(state: &Path) -> PathBuf {
     runtime_dir(state).join("installed.json")
 }
 
+/// An engine that runs on across a plugin update (an agent session serving in-process) still has its old version (#1087).
+const RESTART_HINT: &str =
+    "if the plugin was just updated, restart this agent session to pick up the updated plugin";
+
 // --- Verify before load ------------------------------------------------------------------------------------------------------
 
 /// The verified runtime: its folder and its libraries, in load order (the CPU module last; ggml loads it itself).
@@ -409,7 +413,14 @@ pub(crate) fn verify_runtime_for(
         crate::device::current_platform(),
     )
     .with_context(|| {
-        format!("plugin {id} failed receipt verification; run `footnote plugins upgrade --yes`")
+        let restart = if receipt.version == engine {
+            String::new()
+        } else {
+            format!("; {RESTART_HINT}")
+        };
+        format!(
+            "plugin {id} failed receipt verification; run `footnote plugins upgrade --yes`{restart}"
+        )
     })?;
     let r = &receipt.raw;
 
@@ -673,7 +684,7 @@ fn open(v: &VerifiedRuntime, allow_vulkan: bool) -> Result<Runtime> {
         let built_for = parse_engine_version(engine_version())?;
         ensure!(
             built_for == env!("CARGO_PKG_VERSION"),
-            "the GGUF runtime was built for engine {built_for}, not {}; run `footnote plugins upgrade --yes`",
+            "the GGUF runtime was built for engine {built_for}, not {}; run `footnote plugins upgrade --yes`; {RESTART_HINT}",
             env!("CARGO_PKG_VERSION")
         );
         let init =
@@ -1269,6 +1280,22 @@ mod tests {
             fake_install(t.path(), "1.2.3", "x64", edit);
             refused(t.path(), says);
         }
+    }
+
+    #[test]
+    fn a_version_mismatch_says_to_restart_the_agent_session() {
+        let t = tempfile::tempdir().unwrap();
+        fake_install(t.path(), "1.2.4", "x64", |_| {});
+        refused(
+            t.path(),
+            "restart this agent session to pick up the updated plugin",
+        );
+        // Another refusal is not a matter of restarting.
+        fake_install(t.path(), "1.2.3", "x64", |r| {
+            r["platform"] = "plan9-mips".into()
+        });
+        let err = check(t.path()).unwrap_err();
+        assert!(!format!("{err:#}").contains("restart"), "{err:#}");
     }
 
     #[test]

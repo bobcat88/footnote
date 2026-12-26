@@ -1297,13 +1297,15 @@ fn connect_or_start<S>(
 /// token are invisible to it and to the user.
 pub fn proxy(shared: &Shared) -> Result<()> {
     let db = &shared.db;
+    // Stamped before connecting, so a swap from here on is noticed.
+    let watch = std::env::current_exe().ok().and_then(EngineWatch::new);
     match connect_or_start(
         || connect(db),
         || start_resident_daemon(db, true),
         START_WAIT,
         START_POLL,
     ) {
-        Some(stream) => proxy_over_stream(stream, shared),
+        Some(stream) => proxy_over_stream(stream, shared, watch),
         None => {
             // The daemon is switched off or did not come up: stay functional, just not shared.
             eprintln!(
@@ -1320,7 +1322,69 @@ pub fn proxy(shared: &Shared) -> Result<()> {
     }
 }
 
-/// Times one session re-connects to a daemon that went away before it serves in-process for good.
+/// How often an idle relay looks whether the engine binary was replaced.
+const BINARY_CHECK: Duration = Duration::from_secs(1);
+/// How long a proxy that left a stale daemon waits for it to exit (its watcher looks every 5 s).
+const RETIRE_WAIT: Duration = Duration::from_secs(8);
+/// Wait before leaving the same daemon again, when other sessions kept it alive past `RETIRE_WAIT`.
+const RETIRE_RETRY: Duration = Duration::from_secs(30);
+
+/// The engine binary as this proxy last saw it. Once it is replaced, the proxy leaves the daemon between requests, so
+/// that the old daemon reaches zero sessions and retires (#1087).
+struct EngineWatch {
+    exe: std::path::PathBuf,
+    stamp: (u64, std::time::SystemTime),
+    not_before: Instant,
+}
+
+impl EngineWatch {
+    fn new(exe: std::path::PathBuf) -> Option<Self> {
+        let stamp = binary_stamp(&exe)?;
+        Some(Self {
+            exe,
+            stamp,
+            not_before: Instant::now(),
+        })
+    }
+
+    fn stale(&self) -> bool {
+        Instant::now() >= self.not_before && replaced(&self.exe, self.stamp)
+    }
+}
+
+/// What one relay shares with the next.
+#[derive(Default)]
+struct Link {
+    watch: Option<EngineWatch>,
+    /// The daemon answered a request on this connection.
+    healthy: bool,
+}
+
+impl Link {
+    fn stale(&self) -> bool {
+        self.watch.as_ref().is_some_and(EngineWatch::stale)
+    }
+}
+
+/// The process serving `stream`, where the platform tells.
+fn daemon_pid(stream: &Stream) -> Option<u32> {
+    let pid = stream.peer_creds().ok()?.pid()?;
+    #[cfg(windows)]
+    return Some(pid);
+    #[cfg(unix)]
+    u32::try_from(pid).ok()
+}
+
+/// Give a daemon this proxy left the time to exit: connecting before that would reach the old build again.
+fn wait_retired(pid: u32) {
+    let deadline = Instant::now() + RETIRE_WAIT;
+    while footnote_core::jobs::process_is_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(START_POLL);
+    }
+}
+
+/// Times in a row one session re-connects to a daemon that went away before it serves in-process for good. A healthy
+/// reply resets the count, and leaving a replaced build never counts.
 const MAX_RECONNECTS: usize = 3;
 /// Maximum stdin frames queued ahead of the daemon writer so memory stays bounded while replies drain concurrently.
 const MAX_IN_FLIGHT_INPUTS: usize = 64;
@@ -1452,7 +1516,7 @@ impl Drop for RelayThreads<'_> {
     }
 }
 
-fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
+fn proxy_over_stream(stream: Stream, shared: &Shared, watch: Option<EngineWatch>) -> Result<()> {
     // A single stdin reader survives reconnects. An unbounded event channel paired with a bounded input permit gate
     // guarantees daemon replies and writer completions can never block behind inbound stdin frames.
     let (send, events) = channel::<Event>();
@@ -1474,50 +1538,141 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
             }
         }
     });
-    let (mut stream, mut pending, mut reconnects) = (stream, Vec::new(), 0);
-    loop {
-        let lost = match relay(
-            stream,
-            &events,
-            send.clone(),
-            &input_gate,
-            reconnects,
-            std::mem::take(&mut pending),
-        )? {
-            Relay::Done => return Ok(()),
-            Relay::DaemonLost(line) => line,
-        };
-        // The daemon went away (stopped, crashed, or replaced by an install): start it again for this corpus (#391),
-        // or keep this agent's tools working in-process rather than closing its MCP connection. Either way the request
-        // that just failed is sent first.
-        // shortcut: a request already forwarded when the daemon died gets no answer (the agent sees a timeout for
-        // that one call); replaying unanswered requests would need per-id tracking, worth it only if this shows up.
-        let db = &shared.db;
-        let again = (reconnects < MAX_RECONNECTS)
-            .then(|| {
-                connect_or_start(
-                    || connect(db),
-                    || start_resident_daemon(db, false),
-                    START_WAIT,
-                    START_POLL,
-                )
-            })
-            .flatten();
-        reconnects += 1;
-        match again {
-            Some(next) => (stream, pending) = (next, lost),
-            None => {
-                eprintln!(
-                    "footnote: the shared daemon closed; serving in-process for the rest of this session"
-                );
-                let _idle_unload = spawn_in_process_idle_watcher();
-                let mut rest = BufReader::new(AgentInput {
-                    pending: Some(std::io::Cursor::new(lost)),
-                    events,
-                    input_gate,
-                });
-                return session_loop(&mut rest, &mut std::io::stdout().lock(), shared, false);
+    let db = &shared.db;
+    let daemon = daemon_pid(&stream);
+    let lost = proxy_session(
+        (stream, daemon),
+        &events,
+        &send,
+        &input_gate,
+        &mut std::io::stdout().lock(),
+        watch,
+        |planned, retiring| {
+            if let Some(pid) = retiring {
+                wait_retired(pid);
             }
+            // A planned move may start a model-free daemon again: the one just left was deliberately replaced.
+            let next = connect_or_start(
+                || connect(db),
+                || start_resident_daemon(db, planned),
+                START_WAIT,
+                START_POLL,
+            )?;
+            let pid = daemon_pid(&next);
+            Some((next, pid))
+        },
+    )?;
+    let Some(lost) = lost else {
+        return Ok(());
+    };
+    eprintln!(
+        "footnote: the shared daemon closed; serving in-process for the rest of this session"
+    );
+    let _idle_unload = spawn_in_process_idle_watcher();
+    let mut rest = BufReader::new(AgentInput {
+        pending: Some(std::io::Cursor::new(lost)),
+        events,
+        input_gate,
+    });
+    session_loop(&mut rest, &mut std::io::stdout().lock(), shared, false)
+}
+
+/// Relay the agent's session, moving to another daemon when this one goes away or its build is replaced. `connect`
+/// takes whether the move is planned and, if so, the daemon being left. `Some`: no daemon to be had; the request
+/// still to be served in-process.
+fn proxy_session(
+    (mut stream, mut daemon): (Stream, Option<u32>),
+    events: &Receiver<Event>,
+    send: &Sender<Event>,
+    input_gate: &InputGate,
+    out: &mut impl Write,
+    watch: Option<EngineWatch>,
+    mut connect: impl FnMut(bool, Option<u32>) -> Option<(Stream, Option<u32>)>,
+) -> Result<Option<Vec<u8>>> {
+    let mut link = Link {
+        watch,
+        healthy: false,
+    };
+    let (mut pending, mut failures, mut attempt) = (Vec::new(), 0, 0);
+    loop {
+        link.healthy = false;
+        let end = relay(
+            stream,
+            events,
+            send.clone(),
+            input_gate,
+            attempt,
+            std::mem::take(&mut pending),
+            &mut link,
+            out,
+        )?;
+        attempt += 1;
+        if link.healthy {
+            failures = 0;
+        }
+        match end {
+            Relay::Done => return Ok(None),
+            Relay::Retire(mut line) => {
+                // Left while idle: nothing to connect for until the agent asks again.
+                if line.is_empty() {
+                    let Some(next) = next_request(events, input_gate, out)? else {
+                        return Ok(None);
+                    };
+                    line = next;
+                }
+                let stamp = link.watch.as_ref().and_then(|w| binary_stamp(&w.exe));
+                let Some((next, pid)) = connect(true, daemon) else {
+                    return Ok(Some(line));
+                };
+                if let Some(watch) = &mut link.watch {
+                    if pid.is_some() && pid == daemon {
+                        // Other sessions still hold the old daemon: serve from it and try again later.
+                        watch.not_before = Instant::now() + RETIRE_RETRY;
+                    } else if let Some(stamp) = stamp {
+                        watch.stamp = stamp;
+                    }
+                }
+                (stream, daemon, pending) = (next, pid, line);
+            }
+            // The daemon went away (stopped or crashed): start it again for this corpus (#391), or keep this agent's
+            // tools working in-process rather than closing its MCP connection. Either way the request that just failed
+            // is sent first.
+            // shortcut: a request already forwarded when the daemon died gets no answer (the agent sees a timeout for
+            // that one call); replaying unanswered requests would need per-id tracking, worth it only if this shows up.
+            Relay::DaemonLost(lost) => {
+                let next = (failures < MAX_RECONNECTS)
+                    .then(|| connect(false, None))
+                    .flatten();
+                failures += 1;
+                let Some((next, pid)) = next else {
+                    return Ok(Some(lost));
+                };
+                (stream, daemon, pending) = (next, pid, lost);
+            }
+        }
+    }
+}
+
+/// The agent's next frame for a daemon, while none is connected. `None`: the agent closed its input.
+fn next_request(
+    events: &Receiver<Event>,
+    input_gate: &InputGate,
+    out: &mut impl Write,
+) -> Result<Option<Vec<u8>>> {
+    loop {
+        // Anything else is left over from the connection just closed.
+        let Event::Input(line) = events.recv()? else {
+            continue;
+        };
+        release_input_permit(input_gate, 1);
+        if is_oversize(&line) {
+            out.write_all(&oversize_reply())?;
+            out.flush()?;
+            continue;
+        }
+        match line? {
+            Some(line) if line.iter().all(u8::is_ascii_whitespace) => {}
+            line => return Ok(line),
         }
     }
 }
@@ -1531,6 +1686,9 @@ enum Relay {
     Done,
     /// The daemon disconnected. Keep any request that did not go through.
     DaemonLost(Vec<u8>),
+    /// The engine binary was replaced and nothing is in flight: leave this daemon. Holds the request not yet sent,
+    /// empty when the agent is idle.
+    Retire(Vec<u8>),
 }
 
 enum Event {
@@ -1734,6 +1892,7 @@ impl<'de> serde::Deserialize<'de> for Skim {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay(
     stream: Stream,
     events: &Receiver<Event>,
@@ -1741,8 +1900,12 @@ fn relay(
     input_gate: &InputGate,
     attempt: usize,
     first: Vec<u8>,
+    link: &mut Link,
+    out: &mut impl Write,
 ) -> Result<Relay> {
     let token = crate::state::load_or_create_token()?;
+    // Read before the deadline starts: finding the project and its bindings can take a while on a busy machine.
+    let meta = crate::mcp::local_session_meta();
     {
         // A full daemon drops the pipe before sending a hello. Never send agent
         // traffic until the peer proves it holds the token.
@@ -1752,25 +1915,25 @@ fn relay(
             &mut &stream,
             &token,
             &crate::state::random_hex(32)?,
-            &crate::mcp::local_session_meta(),
+            &meta,
         ) {
             eprintln!("footnote: daemon handshake failed: {e:#}");
             return Ok(Relay::DaemonLost(first));
         }
     }
     let stream = Arc::new(RelayStream::new(stream));
-    let mut out = std::io::stdout().lock();
     relay_io(
         ArcStream(Arc::clone(&stream)),
         ArcStream(Arc::clone(&stream)),
         &|| stream.close(),
-        &mut out,
+        out,
         events,
         send,
         input_gate,
         attempt,
         first,
         DRAIN_LIMIT,
+        link,
     )
 }
 
@@ -1787,6 +1950,7 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
     attempt: usize,
     first: Vec<u8>,
     drain_limit: Duration,
+    link: &mut Link,
 ) -> Result<Relay> {
     let send_out = send.clone();
     let reader = std::thread::spawn(move || {
@@ -1877,7 +2041,17 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
                 }
             }
         } else {
-            events.recv()?
+            match events.recv_timeout(BINARY_CHECK) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => {
+                    if !stdin_eof && outstanding == 0 && write_has_permit.is_empty() && link.stale()
+                    {
+                        return Ok(Relay::Retire(Vec::new()));
+                    }
+                    continue;
+                }
+                Err(e @ RecvTimeoutError::Disconnected) => return Err(e.into()),
+            }
         };
         match event {
             Event::Input(line) => {
@@ -1911,6 +2085,11 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
                 if line.iter().all(u8::is_ascii_whitespace) {
                     release_input_permit(input_gate, 1);
                     continue;
+                }
+                // Between requests only: a disconnect with one in flight would lose its reply.
+                if outstanding == 0 && write_has_permit.is_empty() && link.stale() {
+                    release_input_permit(input_gate, 1);
+                    return Ok(Relay::Retire(line));
                 }
                 if let Some(tx) = write_tx.as_ref() {
                     let expects_reply = has_rpc_id(&line);
@@ -1962,6 +2141,7 @@ fn relay_io<R: Read + Send + 'static, W: Write + Send + 'static, Out: Write>(
                     return Err(e.into());
                 }
                 if has_rpc_id(&line) {
+                    link.healthy = true;
                     outstanding = outstanding.saturating_sub(1);
                     drain = drain.map(|_| Instant::now() + drain_limit);
                 }
@@ -2201,7 +2381,17 @@ mod tests {
         let pending = b"pending\n".to_vec();
         let (send, events) = channel::<Event>();
         let gate: InputGate = Arc::new((Mutex::new(0), Condvar::new()));
-        let outcome = relay(client, &events, send, &gate, 0, pending.clone()).unwrap();
+        let outcome = relay(
+            client,
+            &events,
+            send,
+            &gate,
+            0,
+            pending.clone(),
+            &mut Link::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert!(matches!(outcome, Relay::DaemonLost(line) if line == pending));
     }
 
@@ -2946,6 +3136,7 @@ mod tests {
                 0,
                 Vec::new(),
                 DRAIN_LIMIT,
+                &mut Link::default(),
             )
             .map(|r| (matches!(r, Relay::Done), out));
             let _ = done_tx.send(res);
@@ -3024,6 +3215,7 @@ mod tests {
             0,
             Vec::new(),
             DRAIN_LIMIT,
+            &mut Link::default(),
         )
         .unwrap();
         assert!(matches!(res, Relay::Done));
@@ -3077,6 +3269,7 @@ mod tests {
                 0,
                 Vec::new(),
                 limit,
+                &mut Link::default(),
             );
             let end = end.map(|_| ()).map_err(|e| e.to_string());
             let _ = done.send((end, String::from_utf8(out).unwrap()));
@@ -3258,6 +3451,7 @@ mod tests {
             0,
             Vec::new(),
             limit,
+            &mut Link::default(),
         );
         assert_eq!(
             Arc::strong_count(&stream),
@@ -3332,6 +3526,205 @@ mod tests {
             .read_until(b'\n', &mut line)
             .unwrap();
         assert_eq!(line, note);
+    }
+
+    /// What a fake daemon saw: a connection opened or closed, numbered in order.
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Open(u32),
+        Closed(u32),
+    }
+
+    struct Replies(Sender<String>);
+    impl Write for Replies {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(String::from_utf8_lossy(buf).into_owned());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A proxy session over real local sockets, each connection to its own fake daemon.
+    struct Session {
+        send: Sender<Event>,
+        gate: InputGate,
+        replies: Receiver<String>,
+        seen: Receiver<Seen>,
+        proxy: std::thread::JoinHandle<Option<Vec<u8>>>,
+        exe: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Session {
+        /// `one_reply`: each daemon dies after its first answer.
+        fn start(label: &'static str, one_reply: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("footnote.exe");
+            std::fs::write(&exe, b"build").unwrap();
+            let watch = EngineWatch::new(exe.clone());
+            let token = crate::state::load_or_create_token().unwrap();
+            let (seen_tx, seen) = channel();
+            let mut generation = 0;
+            let mut dial = move || {
+                let n = generation;
+                generation += 1;
+                let (client, server) = connected_pair(&format!("{label}-{n}"));
+                let (token, seen) = (token.clone(), seen_tx.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(&server);
+                    server_handshake(&mut reader, &mut &server, &token, SN).unwrap();
+                    seen.send(Seen::Open(n)).unwrap();
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        line.clear();
+                        // Slower than the proxy's binary check: a swap must wait for this reply.
+                        if request["method"] == "slow" {
+                            std::thread::sleep(BINARY_CHECK * 2);
+                        }
+                        let reply = serde_json::json!(
+                            {"jsonrpc": "2.0", "id": request["id"], "result": {"daemon": n}}
+                        );
+                        (&server)
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .unwrap();
+                        if one_reply {
+                            break;
+                        }
+                    }
+                    // Reported before the socket drops, so it precedes the reconnect that causes.
+                    let _ = seen.send(Seen::Closed(n));
+                });
+                // A made-up process id per daemon: they all live in this test process.
+                (client, Some(n))
+            };
+            let (send, events) = channel::<Event>();
+            let gate: InputGate = Arc::new((Mutex::new(0), Condvar::new()));
+            let (reply_tx, replies) = channel();
+            let (proxy_send, proxy_gate) = (send.clone(), Arc::clone(&gate));
+            let proxy = std::thread::spawn(move || {
+                let first = dial();
+                proxy_session(
+                    first,
+                    &events,
+                    &proxy_send,
+                    &proxy_gate,
+                    &mut Replies(reply_tx),
+                    watch,
+                    |_, _| Some(dial()),
+                )
+                .unwrap()
+            });
+            Self {
+                send,
+                gate,
+                replies,
+                seen,
+                proxy,
+                exe,
+                _dir: dir,
+            }
+        }
+
+        fn input(&self, line: Option<String>) {
+            acquire_input_permit(&self.gate);
+            self.send
+                .send(Event::Input(Ok(line.map(String::into_bytes))))
+                .unwrap();
+        }
+
+        fn ask(&self, id: u32, method: &str) {
+            self.input(Some(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\"}}\n"
+            )));
+        }
+
+        /// The daemon that answered request `id`.
+        fn answer(&self, id: u32) -> u64 {
+            let reply = self
+                .replies
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|e| panic!("request {id} got no reply: {e}"));
+            let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["id"], id, "{reply}");
+            reply["result"]["daemon"].as_u64().unwrap()
+        }
+
+        fn saw(&self, what: &Seen) {
+            let got = self.seen.recv_timeout(Duration::from_secs(10));
+            assert_eq!(got.as_ref(), Ok(what));
+        }
+
+        /// A new build of another size, after time for the last write to be accounted for.
+        fn swap(&self, build: usize) {
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(&self.exe, vec![b'x'; 16 + build]).unwrap();
+        }
+
+        fn end(self) -> Option<Vec<u8>> {
+            self.input(None);
+            self.proxy.join().unwrap()
+        }
+    }
+
+    #[test]
+    fn five_binary_swaps_drop_no_request_and_never_fall_back_in_process() {
+        let session = Session::start("swap", false);
+        session.saw(&Seen::Open(0));
+        session.ask(1, "ping");
+        assert_eq!(session.answer(1), 0);
+        for build in 1..=5 {
+            session.swap(build);
+            session.ask(build as u32 + 1, "ping");
+            assert_eq!(session.answer(build as u32 + 1), build as u64);
+            // The old connection closes and the new one opens in either order.
+            let seen: Vec<_> = (0..2)
+                .map(|_| session.seen.recv_timeout(Duration::from_secs(10)).unwrap())
+                .collect();
+            assert!(seen.contains(&Seen::Closed(build as u32 - 1)), "{seen:?}");
+            assert!(seen.contains(&Seen::Open(build as u32)), "{seen:?}");
+        }
+        assert_eq!(session.end(), None);
+    }
+
+    #[test]
+    fn an_idle_proxy_leaves_a_replaced_daemon_and_reconnects_on_the_next_request() {
+        let session = Session::start("idle", false);
+        session.saw(&Seen::Open(0));
+        session.swap(1);
+        session.saw(&Seen::Closed(0));
+        assert!(
+            session.seen.recv_timeout(BINARY_CHECK).is_err(),
+            "an idle proxy must not hold a daemon"
+        );
+        session.ask(1, "ping");
+        assert_eq!(session.answer(1), 1);
+        assert_eq!(session.end(), None);
+    }
+
+    #[test]
+    fn a_swap_during_a_request_waits_for_its_reply() {
+        let session = Session::start("busy", false);
+        session.saw(&Seen::Open(0));
+        session.ask(1, "slow");
+        session.swap(1);
+        assert_eq!(session.answer(1), 0);
+        session.saw(&Seen::Closed(0));
+        assert_eq!(session.end(), None);
+    }
+
+    #[test]
+    fn healthy_replies_reset_the_reconnect_limit() {
+        let session = Session::start("crash", true);
+        for n in 0..=MAX_RECONNECTS as u32 + 1 {
+            session.saw(&Seen::Open(n));
+            session.ask(n, "ping");
+            assert_eq!(session.answer(n), u64::from(n));
+            session.saw(&Seen::Closed(n));
+        }
+        assert_eq!(session.end(), None);
     }
 
     #[test]
