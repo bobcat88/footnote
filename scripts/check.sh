@@ -332,6 +332,35 @@ gguf_toolchain() {
   [[ -n ${LIBCLANG_PATH:-} ]] || command -v clang >/dev/null 2>&1 || [[ -f "/c/Program Files/LLVM/bin/libclang.dll" ]]
 }
 
+# Normalize Windows drive paths (D:/... or D:\...) to /d/... so colon-delimited PATH never splits on the drive letter.
+posix_path() {
+  local p=$1
+  if [[ $p =~ ^([A-Za-z]):[/\\](.*)$ ]]; then
+    if command -v cygpath >/dev/null 2>&1; then
+      cygpath -u "$p"
+    else
+      local drive="${BASH_REMATCH[1],,}"
+      local rest="${BASH_REMATCH[2]//\\//}"
+      printf '/%s/%s\n' "$drive" "$rest"
+    fi
+  else
+    printf '%s\n' "$p"
+  fi
+}
+
+# Prefer installed out/bin or out/lib over intermediate out/build/* and pick the newest hash when several exist.
+gguf_dll_dir() {
+  local root="$1/debug/build" pick="" dir=""
+  [[ -d $root ]] || return 0
+  pick="$(find "$root" \( -name llama.dll -o -name libllama.so -o -name libllama.dylib \) ! -path '*/out/build/*' -exec ls -1t {} + 2>/dev/null | head -n 1 || true)"
+  if [[ -z $pick ]]; then
+    pick="$(find "$root" \( -name llama.dll -o -name libllama.so -o -name libllama.dylib \) -exec ls -1t {} + 2>/dev/null | head -n 1 || true)"
+  fi
+  [[ -n $pick ]] || return 0
+  dir="$(cd "$(dirname "$pick")" && pwd)"
+  posix_path "$dir"
+}
+
 # Runs in side_cargo's subshell, so the exports stay here.
 gguf_checks() {
   local target lib
@@ -342,9 +371,8 @@ gguf_checks() {
   cargo_retry cargo test --locked --manifest-path crates/gguf-runtime/Cargo.toml --no-run
   # The test binary loads llama.cpp's shared libraries, which stay in llama-cpp-sys-2's build folder.
   target="${CARGO_TARGET_DIR:-crates/gguf-runtime/target}"
-  lib="$(find "$target/debug/build" \( -name llama.dll -o -name libllama.so -o -name libllama.dylib \) -print -quit)"
+  lib="$(gguf_dll_dir "$target")"
   if [[ -n $lib ]]; then
-    lib="$(cd "$(dirname "$lib")" && pwd)"
     export PATH="$lib:$PATH" LD_LIBRARY_PATH="$lib:${LD_LIBRARY_PATH:-}"
   fi
   cargo_retry timed cargo test --locked --manifest-path crates/gguf-runtime/Cargo.toml --no-fail-fast
