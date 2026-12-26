@@ -12,6 +12,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,8 @@ BINARY_MARKERS = (b"llama.dll", b"ggml-vulkan.dll", b"footnote_gguf")
 LLAMA_DLLS = ("llama.dll", "ggml.dll", "ggml-base.dll", "llama-common.dll")
 RUNTIME_MANIFEST = Path("crates") / "gguf-runtime" / "Cargo.toml"
 LAUNCHER_DIR = Path("apps") / "launcher"
+# Same pattern as cargo_retry in scripts/check.sh: the failures that are sccache's, not the code's.
+SCCACHE_FAILURE = re.compile(r"os error 206|sccache: error:")
 
 
 def launcher_exe_name(platform: str = sys.platform) -> str:
@@ -154,7 +157,6 @@ def build_env(
     """Prepare environment variables for cargo build; building llama.cpp (the GGUF runtime) needs a steadier CMake."""
     env = dict(base_env)
     if platform == "win32" and builds_llama:
-        env["RUSTC_WRAPPER"] = ""
         env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
         env["MSBUILDDISABLENODEREUSE"] = "1"
         if not env.get("LIBCLANG_PATH") and llvm_bin.exists():
@@ -173,6 +175,45 @@ def build_cargo_cmd(features: str) -> list[str]:
 def build_launcher_cmd() -> list[str]:
     """Build the Tauri CLI command list for the launcher release binary."""
     return ["npx", "tauri", "build", "--no-bundle"]
+
+
+def run_teed(
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+    cwd: Path | None = None,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run a build, echoing its output as it arrives and also returning it (stderr merged into stdout)."""
+    sys.stdout.flush()
+    echo = getattr(sys.stdout, "buffer", None)
+    lines: list[str] = []
+    with subprocess.Popen(cmd, env=dict(env), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            lines.append(raw.decode("utf-8", errors="replace"))
+            if echo is None:
+                sys.stdout.write(lines[-1])
+            else:
+                echo.write(raw)
+                echo.flush()
+    res = subprocess.CompletedProcess(list(cmd), proc.returncode, "".join(lines), "")
+    if check:
+        res.check_returncode()
+    return res
+
+
+def cargo_retry(
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+    cwd: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_teed,
+) -> int:
+    """Run a cargo-backed build with the caller's RUSTC_WRAPPER; retry once without it on an sccache failure."""
+    res = runner(cmd, env=dict(env), cwd=cwd, check=False)
+    if res.returncode == 0 or not SCCACHE_FAILURE.search(f"{res.stdout or ''}{res.stderr or ''}"):
+        return res.returncode
+    print("sccache failed; retrying once with RUSTC_WRAPPER empty", flush=True)
+    return runner(cmd, env={**env, "RUSTC_WRAPPER": ""}, cwd=cwd, check=False).returncode
 
 
 def launcher_target_dir(
@@ -442,13 +483,14 @@ def install_gguf_runtime(
     exe_path: Path,
     target_dir: Path,
     env: Mapping[str, str],
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> Path | None:
     """Build crates/gguf-runtime and place it for the installed engine."""
-    res = runner(["cargo", "build", "--locked", "--release", "--manifest-path", str(RUNTIME_MANIFEST)], env=dict(env), check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"building the GGUF runtime failed with exit code {res.returncode}")
-    offer_res = runner(
+    build_cmd = ["cargo", "build", "--locked", "--release", "--manifest-path", str(RUNTIME_MANIFEST)]
+    returncode = cargo_retry(build_cmd, env, runner=runner or run_teed)
+    if returncode != 0:
+        raise RuntimeError(f"building the GGUF runtime failed with exit code {returncode}")
+    offer_res = (runner or subprocess.run)(
         [str(exe_path), "plugins", "install", "gguf-runtime"], capture_output=True, text=True, encoding="utf-8", check=False
     )
     if offer_res.returncode != 0:
@@ -632,9 +674,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
-    build_res = subprocess.run(cargo_cmd, env=env, check=False)
-    if build_res.returncode != 0:
-        return build_res.returncode
+    build_code = cargo_retry(cargo_cmd, env)
+    if build_code != 0:
+        return build_code
 
     installed_exe = install_binary(built_exe, install_dir)
     for moved in set_aside(stale_llama_dlls(install_dir)):
@@ -650,9 +692,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.launcher:
         launcher_cmd = build_launcher_cmd()
         launcher_cmd[0] = shutil.which(launcher_cmd[0]) or launcher_cmd[0]
-        launcher_res = subprocess.run(launcher_cmd, cwd=LAUNCHER_DIR, env=env, check=False)
-        if launcher_res.returncode != 0:
-            return launcher_res.returncode
+        launcher_code = cargo_retry(launcher_cmd, env, cwd=LAUNCHER_DIR)
+        if launcher_code != 0:
+            return launcher_code
         built_launcher = launcher_built_exe(env)
         if not built_launcher.is_file():
             raise RuntimeError(f"missing built launcher binary: {built_launcher}")

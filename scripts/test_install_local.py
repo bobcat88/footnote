@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -76,10 +77,52 @@ class TestInstallLocal(unittest.TestCase):
                 platform="win32",
                 llvm_bin=llvm_bin,
             )
-            self.assertEqual(env["RUSTC_WRAPPER"], "")
+            self.assertEqual(env["RUSTC_WRAPPER"], "sccache")
             self.assertEqual(env["CMAKE_BUILD_PARALLEL_LEVEL"], "1")
             self.assertEqual(env["MSBUILDDISABLENODEREUSE"], "1")
             self.assertEqual(env["LIBCLANG_PATH"], str(llvm_bin))
+
+    def _build_with(self, *results: tuple[int, str]) -> tuple[int, list[dict[str, str]]]:
+        pending = list(results)
+        envs: list[dict[str, str]] = []
+
+        def runner(cmd, env, cwd=None, check=False) -> subprocess.CompletedProcess[str]:
+            envs.append(env)
+            code, output = pending.pop(0)
+            return subprocess.CompletedProcess(cmd, code, output, "")
+
+        with redirect_stdout(io.StringIO()):
+            code = install_local.cargo_retry(["cargo", "build"], {"RUSTC_WRAPPER": "sccache"}, runner=runner)
+        return code, envs
+
+    def test_a_normal_build_keeps_rustc_wrapper(self) -> None:
+        code, envs = self._build_with((0, "Finished"))
+        self.assertEqual(code, 0)
+        self.assertEqual(envs, [{"RUSTC_WRAPPER": "sccache"}])
+
+    def test_an_sccache_failure_retries_once_without_the_wrapper(self) -> None:
+        failures = ("Filename too long. (os error 206)", "sccache: error: failed to execute compile")
+        for output in failures:
+            for retry_code in (0, 101):
+                with self.subTest(output=output, retry_code=retry_code):
+                    code, envs = self._build_with((101, output), (retry_code, output))
+                    self.assertEqual(code, retry_code)
+                    self.assertEqual(envs, [{"RUSTC_WRAPPER": "sccache"}, {"RUSTC_WRAPPER": ""}])
+
+    def test_other_build_failures_are_not_retried(self) -> None:
+        code, envs = self._build_with((101, "error[E0308]: mismatched types"))
+        self.assertEqual(code, 101)
+        self.assertEqual(envs, [{"RUSTC_WRAPPER": "sccache"}])
+
+    def test_run_teed_echoes_and_captures_both_streams(self) -> None:
+        script = "import sys; print('out', flush=True); print('sccache: error: x', file=sys.stderr); sys.exit(3)"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            res = install_local.run_teed([sys.executable, "-c", script], env=dict(os.environ))
+        self.assertEqual(res.returncode, 3)
+        for text in (res.stdout, buf.getvalue()):
+            self.assertIn("out", text)
+            self.assertIn("sccache: error: x", text)
 
     def test_install_binary_rotates_existing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
