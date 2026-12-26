@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 /// The runtime's plugin id: its policy key, its folder and its receipt (`plugins/gguf-runtime/installed.json`).
 pub const RUNTIME_PLUGIN_ID: &str = "gguf-runtime";
@@ -386,7 +386,10 @@ struct RuntimeVerifyKey {
     files: Vec<(String, RuntimeStamp)>,
 }
 
-static VERIFIED_RUNTIME: OnceLock<Mutex<Option<RuntimeVerifyKey>>> = OnceLock::new();
+/// The last verified runtime, so an unchanged one is not hashed again.
+type VerifyCache = Mutex<Option<RuntimeVerifyKey>>;
+
+static VERIFIED_RUNTIME: VerifyCache = Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
@@ -394,6 +397,15 @@ thread_local! {
 }
 
 pub(crate) fn verify_runtime_for(
+    state: &Path,
+    engine: &str,
+    has: impl Fn(Feat) -> bool,
+) -> Result<VerifiedRuntime> {
+    verify_runtime_cached(&VERIFIED_RUNTIME, state, engine, has)
+}
+
+fn verify_runtime_cached(
+    cache: &VerifyCache,
     state: &Path,
     engine: &str,
     has: impl Fn(Feat) -> bool,
@@ -529,7 +541,6 @@ pub(crate) fn verify_runtime_for(
         entries,
         files,
     };
-    let cache = VERIFIED_RUNTIME.get_or_init(|| Mutex::new(None));
     let hit = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(&key);
     if !hit {
         for (name, sha) in &recorded {
@@ -1331,6 +1342,13 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         fake_install(t.path(), "1.2.3", "x64", |_| {});
         VERIFY_HASHES.with(|n| n.set(0));
+        // Its own cache: sibling tests running in parallel overwrite the process-wide one.
+        let cache = VerifyCache::default();
+        let check = |state| verify_runtime_cached(&cache, state, "1.2.3", |_| true);
+        let refused = |state, says: &str| {
+            let err = format!("{:#}", check(state).unwrap_err());
+            assert!(err.contains(says), "expected {says:?}: {err}");
+        };
         check(t.path()).unwrap();
         let count = VERIFY_HASHES.with(|n| n.get());
         assert!(count > 0);
