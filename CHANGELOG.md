@@ -7,6 +7,21 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.42.0 - 2026-12-26
+
+### Added
+
+- **60-day retention rotation for audit and metrics logs:** `audit.jsonl` now seals weekly into chained `.seg` files verified end-to-end by `footnote audit verify` (with a 45-day minimum tamper floor), and expired rows are pruned from `metrics.jsonl.old` under `FOOTNOTE_TELEMETRY_RETENTION_DAYS` (45–60 days, default 60) (#1071, !762).
+
+### Performance
+
+- **Faster cold `footnote remember --model` saves:** Cold CLI memory saves with ONNX models now load models in parallel and parse tokenizers alongside ONNX session creation, cutting median default-pair latency from 1,122 ms to 759 ms (-32%) and p95 from 1,304 ms to 855 ms (-34%) (#1075, !764).
+
+### Fixed
+
+- **Tighter MCP schemas and one-line error examples:** `footnote_code` now declares `limit` bounds in its schema, `footnote_get` and `footnote_remember` document their argument shapes within the 4,000-byte `tools/list` budget, and bad arguments or search regex errors return a single-line working example (#1068, !763).
+- **Daemon hook RPC argument bounds:** `skills_args` now bounds configured model lists to the daemon's limits (falling back to `null` when none fits) and multi-file `edit_impact` skips oversized plan paths instead of rejecting the entire batch (#1067, !761).
+
 ## 0.41.0 - 2026-12-26
 
 ### Added
