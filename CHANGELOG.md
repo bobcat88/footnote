@@ -7,6 +7,40 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **`footnote gc` reclaims state disk space:** A dry run unless `--apply`, it removes old hook files and orphaned code graphs and vacuums caches, never models, logs, keys or memory databases (#1088, !787).
+- **`footnote docs compact` shrinks docs databases:** A dry run unless `--apply`, it migrates v5 corpora to v6 and vacuums them, with opt-in `--ntfs-compress` for `.pages` folders on Windows (#1089, !788).
+
+### Performance
+
+- **Parallel cross-library search with deadlines:** Related lookups (2 s) and `find` / `recall(all)` (5 s) now return partial hits plus `skipped`, and scans of 32 or more corpora no longer evict hot search indexes (#1084, Refs #1078, !779).
+- **Smaller code graph databases:** Unresolved calls now share deduplicated candidate lists, redundant indexes are gone, and full rebuilds run `VACUUM` (#1092, Refs #1083, !783).
+- **Faster `docs_auto` tests:** Local HTTP fixtures now listen on both `127.0.0.1` and `[::1]`, cutting `docs_auto` from 142.92 s to 10.34 s (#1090, !785).
+
+### Security & Hardening
+
+- **Bounded refactor plans and `SKILL.md` reads:** `code_refactor` plans are size-capped (16 MiB on stdin), `--out` is written atomically, and symlinked `SKILL.md` entries are skipped (#1033, !777).
+- **Pinned and verified release artifacts:** Releases pin `pdfium.dll` and `onnxruntime.dll` hashes, compare asset SHA-256 on retries, verify the build manifest on resume, and ship Linux assets again (#1082, !778).
+
+### Fixed
+
+- **Launcher plugin removal, errors and daemon pipes:** Plugin removal no longer reports false success, stopping an active model download asks first, screens stop showing healthy or empty defaults on errors, and the daemon bridge pools 3 pipes (#1085, !780).
+- **Partial hook probe replies are kept:** A stalled skills suggestion no longer discards a memory recall that already arrived, and Windows pipe polling sleeps at most 4 ms for the first 250 ms (#1086, !781).
+- **Local gate blind spots:** `check.sh` now treats compiled-in docs and fixtures as code, tests shipped FFI/GPU code and more encryption suites, and refuses stale or partial gate stamps (#1083, Refs #1090, !784).
+- **Benchmark and Launcher lint checks:** Benchmark scripts now fail instead of masking errors, and the Launcher CSS linter catches more raw values (#1090, !785).
+- **Stale daemons retire after an upgrade:** The MCP proxy now replaces an idle daemon whose binary changed, without dropping in-flight calls or using up reconnect attempts (#1087, !786).
+- **Embedding cache shrinkage and hook-file pruning:** `embed-cache.db` now releases all its free pages, and only real removals count toward the 32-file prune cap (#1088, !787).
+- **Palette queries skip live docs fetches on the warm daemon:** `footnote find` gained `--no-live-fetch` for Palette's partial queries without setting `FOOTNOTE_NO_LIVE_FETCH`, keeping the daemon path active (#1093, !789).
+- **GPU embedding restart retry no longer flips the toggle:** Failed restarts keep **Restart now** active instead of offering a **Try again** button that reverted the setting, and **Later** clears the error (!790).
+- **Isolated `llama` verification cache test:** Passed the cache slot into `verify_runtime_cached` so parallel `--features llama` tests stop racing the shared process cache (!791).
+
+### Changed
+
+- **`code_unresolved` limits and clearer dead-code results:** `op=unresolved` now obeys `limit` (default 50, max 200), `op=dead` notes it is COBOL-only, and `tools/list` drops from 3,993 to 3,967 bytes (#1092, !783).
+- **Removed about 3,000 lines of dead code:** Unwired cascade and routing experiments are gone, and privacy, HTML sanitizer and prompt-budget tests now exercise the shipped code (#1091, !782).
+- **Launcher cleanup and shared helpers:** Removed 13 dead CSS classes, 2 unused tokens, dead props and test-only exports, 6 unused allowlist entries, and duplicate `public/favicon.png`; broke the `Sidebar`/`App` cycle, paused Enterprise tour glow when idle, and shared `is_valid_npm_part`, `is_not_found`, `table_exists`, and `eval_fr_en_memory.py` metrics (#1093, !789).
+
 ## 0.42.1 - 2026-12-26
 
 [Visual gains report](docs/releases/v0.42.1.html) (Waves 5–6, MRs !766–!772; 4 issues closed, 2 performance improvements).
