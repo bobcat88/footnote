@@ -2260,16 +2260,30 @@ fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
     })
 }
 
+/// Refuse a `root` that [`known_project`] does not accept, naming a folder that is gone rather than unindexed (#1069).
 #[cfg(feature = "code")]
-fn verified_rpc_root(args: &Value) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
-    let root = resolve_mcp_root(args, None)?;
-    let state = crate::state::state_dir()?;
-    if !known_project(&state, &root) {
+fn ensure_known_project(state: &std::path::Path, root: &std::path::Path) -> Result<()> {
+    if !known_project(state, root) {
+        if std::fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            bail!(
+                "{} does not exist (a removed or pruned worktree?): pass the root of an existing checkout",
+                root.display()
+            );
+        }
         bail!(
             "{} is not a project Footnote knows: run `footnote code-index` or start an agent session there and try again",
             root.display()
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+fn verified_rpc_root(args: &Value) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let root = resolve_mcp_root(args, None)?;
+    let state = crate::state::state_dir()?;
+    ensure_known_project(&state, &root)?;
     Ok((state, root))
 }
 
