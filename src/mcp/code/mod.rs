@@ -437,12 +437,17 @@ fn related_has_hits(related: &Value) -> bool {
         || related["library"].as_array().is_some_and(|a| !a.is_empty())
 }
 
+/// Hits to show, or corpora the fan-out deadline left unsearched: an empty answer that was cut short must say so (#1084).
+fn related_worth_keeping(related: &Value) -> bool {
+    related_has_hits(related) || related["skipped"].as_u64().is_some_and(|n| n > 0)
+}
+
 /// Attach non-empty `related` context to `v` while trimming `library` then `memory` hits if needed
 /// so the serialized response stays within `max_bytes` (`MAX_RESPONSE`). Returns the serialized size
 /// of `v` once `related` is attached (`None` when nothing was attached), measured without
 /// re-serializing the whole response: `v` once, then only `related` per trim step.
 fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) -> Option<usize> {
-    if !related.is_object() || !related_has_hits(&related) {
+    if !related.is_object() || !related_worth_keeping(&related) {
         return None;
     }
     let obj = v.as_object_mut()?;
@@ -469,7 +474,7 @@ fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) -
                 .and_then(pop_sized)?,
         };
         related_len -= removed;
-        if !related_has_hits(&related) {
+        if !related_worth_keeping(&related) {
             return None;
         }
     }
@@ -750,3 +755,24 @@ pub(super) fn joined_code(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod skipped_tests {
+    use super::*;
+
+    /// #1084: a fan-out cut by its deadline with nothing found still says how many corpora it left out.
+    #[test]
+    fn attach_bounded_related_keeps_skipped_without_hits() {
+        let related = json!({"memory": [], "library": [], "skipped": 7});
+        let mut v = json!({"mode": "symbol"});
+        let size = attach_bounded_related(&mut v, related.clone(), MAX_RESPONSE);
+        assert_eq!(v["related"], related);
+        assert_eq!(size, Some(json_len(&v)));
+
+        // Trimming every hit away keeps the count too.
+        let rich = json!({"memory": [], "library": [{"text": "x".repeat(500)}], "skipped": 7});
+        let mut tight = json!({"mode": "symbol"});
+        attach_bounded_related(&mut tight, rich, 200);
+        assert_eq!(tight["related"], related);
+    }
+}

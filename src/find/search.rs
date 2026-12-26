@@ -328,23 +328,30 @@ pub(super) fn related_now(
     #[cfg(not(feature = "memory"))]
     let memory: Vec<Value> = Vec::new();
     #[cfg(feature = "library")]
-    let library: Vec<Value> = if with_library && on(&state, "library") {
+    let (library, skipped): (Vec<Value>, usize) = if with_library && on(&state, "library") {
         let mut probe = Presence::default();
-        corpora(&state)
-            .iter()
+        let list: Vec<PathBuf> = corpora(&state)
+            .into_iter()
             .filter(|db| probe.of(db) == Some(true))
-            .filter_map(|db| words(db).ok())
-            .flatten()
-            .take(limit)
+            .collect();
+        let deadline = std::time::Instant::now() + RELATED_DEADLINE;
+        let (hits, skipped) = related_library(&list, limit, deadline, words);
+        let hits = hits
+            .into_iter()
             .map(|h| json!({"path": h["path"], "line": h["line"], "heading": h["heading"],
                             "text": text(if h["text"].is_string() { &h["text"] } else { &h["snippet"] }, 300)}))
-            .collect()
+            .collect();
+        (hits, skipped)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     #[cfg(not(feature = "library"))]
-    let library: Vec<Value> = Vec::new();
-    json!({"memory": memory, "library": library})
+    let (library, skipped): (Vec<Value>, usize) = (Vec::new(), 0);
+    let mut out = json!({"memory": memory, "library": library});
+    if skipped > 0 {
+        out["skipped"] = json!(skipped);
+    }
+    out
 }
 
 /// Adds `memories: {count, recent}` to each block of an architecture map: memories anchored to files under that block
@@ -692,6 +699,182 @@ pub(super) fn best_ranked(mut hits: Vec<Ranked>, limit: usize) -> Vec<Ranked> {
     hits
 }
 
+/// Longest a code answer's Library passages may keep starting corpus searches (#1084).
+#[cfg(all(feature = "code", feature = "library"))]
+const RELATED_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Longest `find` and `recall` with `all` may keep starting corpus searches (#1084).
+#[cfg(feature = "library")]
+const LIBRARY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Threads that search `corpora` corpora side by side.
+#[cfg(feature = "library")]
+fn search_workers(corpora: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 16))
+        .min(corpora)
+}
+
+/// Searches `dbs` on up to `workers` threads and returns the answers in corpus order, with how many corpora the deadline
+/// left out. No corpus is started past `deadline`, nor once the answers hold `enough` hits (`count` of each). The searched
+/// corpora are always the first ones of the list, so stopping on `enough` cannot change which hits come first. A search
+/// already running is not interrupted. A sweep of more corpora than the index cache holds does not fill it.
+#[cfg(feature = "library")]
+pub(super) fn fan_out<T: Send>(
+    dbs: &[PathBuf],
+    workers: usize,
+    deadline: std::time::Instant,
+    enough: usize,
+    search: impl Fn(&Path) -> T + Sync,
+    count: impl Fn(&T) -> usize + Sync,
+) -> (Vec<T>, usize) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let bulk = dbs.len() >= footnote_search::lexical::MAX_OPEN;
+    let (next, hits) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let expired = AtomicBool::new(false);
+    let work = || {
+        let mut done = Vec::new();
+        // Check before claiming: a claimed corpus is always searched.
+        while hits.load(Ordering::Relaxed) < enough {
+            if std::time::Instant::now() >= deadline {
+                expired.store(true, Ordering::Relaxed);
+                break;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(db) = dbs.get(i) else { break };
+            let found = if bulk {
+                footnote_search::lexical::bulk_scan(|| search(db))
+            } else {
+                search(db)
+            };
+            hits.fetch_add(count(&found), Ordering::Relaxed);
+            done.push((i, found));
+        }
+        done
+    };
+    let mut done = if workers <= 1 {
+        work()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect::<Vec<_>>()
+        })
+    };
+    done.sort_by_key(|(i, _)| *i);
+    let skipped = if expired.into_inner() {
+        dbs.len() - done.len()
+    } else {
+        0
+    };
+    (done.into_iter().map(|(_, found)| found).collect(), skipped)
+}
+
+/// The first `limit` passages `words` finds across `dbs`, in corpus order, and the corpora the deadline left out.
+#[cfg(all(feature = "code", feature = "library"))]
+fn related_library(
+    dbs: &[PathBuf],
+    limit: usize,
+    deadline: std::time::Instant,
+    words: impl Fn(&Path) -> Result<Vec<Value>> + Sync,
+) -> (Vec<Value>, usize) {
+    let (found, skipped) = fan_out(
+        dbs,
+        search_workers(dbs.len()),
+        deadline,
+        limit,
+        // The flag is per thread: set it in each worker, or one builds a missing index inline (#421).
+        |db| footnote_search::lexical::ready_only(|| words(db).unwrap_or_default()),
+        Vec::len,
+    );
+    (found.into_iter().flatten().take(limit).collect(), skipped)
+}
+
+#[cfg(all(test, feature = "code", feature = "library"))]
+mod fan_out_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn dbs(n: usize) -> Vec<PathBuf> {
+        (0..n).map(|i| PathBuf::from(format!("c{i:02}"))).collect()
+    }
+
+    fn name(db: &Path) -> Value {
+        json!(db.to_string_lossy())
+    }
+
+    #[test]
+    fn related_library_answers_in_corpus_order_from_several_threads() {
+        let dbs = dbs(40);
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        let (hits, skipped) = related_library(
+            &dbs,
+            dbs.len(),
+            Instant::now() + Duration::from_secs(60),
+            |db| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+                // Earlier corpora answer later, so completion order differs from corpus order.
+                let i = dbs.iter().position(|d| d == db).unwrap();
+                std::thread::sleep(Duration::from_millis((40 - i) as u64 / 4));
+                Ok(vec![name(db)])
+            },
+        );
+        assert_eq!(hits, dbs.iter().map(|d| name(d)).collect::<Vec<_>>());
+        assert_eq!(skipped, 0);
+        assert!(threads.lock().unwrap().len() > 1, "searched in parallel");
+    }
+
+    #[test]
+    fn related_library_stops_at_enough_hits_without_calling_them_skipped() {
+        let dbs = dbs(400);
+        let searched = std::sync::atomic::AtomicUsize::new(0);
+        let (hits, skipped) =
+            related_library(&dbs, 3, Instant::now() + Duration::from_secs(60), |db| {
+                searched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(vec![name(db)])
+            });
+        assert_eq!(hits, [json!("c00"), json!("c01"), json!("c02")]);
+        assert_eq!(skipped, 0);
+        assert!(searched.into_inner() < 100);
+    }
+
+    #[test]
+    fn an_expired_deadline_returns_partial_hits_and_the_skipped_count() {
+        let dbs = dbs(100);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (hits, skipped) = related_library(&dbs, 1000, deadline, |db| {
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(vec![name(db)])
+        });
+        assert!(!hits.is_empty() && skipped > 0, "{} {skipped}", hits.len());
+        assert_eq!(hits.len() + skipped, dbs.len());
+        assert_eq!(hits[0], json!("c00"));
+
+        let (hits, skipped) = related_library(&dbs, 3, Instant::now(), |db| Ok(vec![name(db)]));
+        assert_eq!((hits.len(), skipped), (0, dbs.len()));
+    }
+
+    #[test]
+    fn every_worker_thread_searches_ready_only_and_bulk_only_past_the_cache() {
+        for n in [1, footnote_search::lexical::MAX_OPEN + 8] {
+            let (hits, _) =
+                related_library(&dbs(n), n, Instant::now() + Duration::from_secs(60), |_| {
+                    Ok(vec![json!([
+                        footnote_search::lexical::is_ready_only(),
+                        footnote_search::lexical::is_bulk_scan(),
+                    ])])
+                });
+            let bulk = n >= footnote_search::lexical::MAX_OPEN;
+            assert_eq!(hits, vec![json!([true, bulk]); n]);
+        }
+        assert!(!footnote_search::lexical::is_ready_only());
+    }
+}
+
 #[cfg(all(test, feature = "library"))]
 pub(super) fn best(hits: Vec<Ranked>, limit: usize) -> Vec<Value> {
     best_ranked(hits, limit)
@@ -725,47 +908,15 @@ pub(super) fn library(
         if list.is_empty() {
             return Ok(json!({"state": "empty", "results": [], "missing": missing.len()}));
         }
-        let mut found: Vec<(&PathBuf, Result<Vec<Value>>)> = if list.len() <= 1 {
-            list.iter()
-                .map(|db| (db, search_db(db, query, limit, models, false, Some(timing))))
-                .collect()
-        } else {
-            let workers = std::thread::available_parallelism()
-                .map_or(4, |n| n.get().clamp(2, 16))
-                .min(list.len());
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<Result<Vec<Value>>>>> = (0..list.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        loop {
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= list.len() {
-                                break;
-                            }
-                            let res =
-                                search_db(&list[idx], query, limit, models, false, Some(timing));
-                            if let Ok(mut slot) = slots[idx].lock() {
-                                *slot = Some(res);
-                            }
-                        }
-                    });
-                }
-            });
-            list.iter()
-                .zip(slots)
-                .map(|(db, slot)| {
-                    let res = slot
-                        .into_inner()
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| Err(anyhow::anyhow!("corpus search panicked")));
-                    (db, res)
-                })
-                .collect()
-        };
+        let (answers, skipped) = fan_out(
+            &list,
+            search_workers(list.len()),
+            std::time::Instant::now() + LIBRARY_DEADLINE,
+            usize::MAX,
+            |db| search_db(db, query, limit, models, false, Some(timing)),
+            |_| 0,
+        );
+        let mut found: Vec<(&PathBuf, Result<Vec<Value>>)> = list.iter().zip(answers).collect();
         // Fetch on miss: no corpus has a strong passage, so the missing pages of the cached docs sites are fetched live and the
         // query is searched once more (see miss.rs). With many corpora a live fetch walks the sites one after the other, so it
         // is kept for a library that came up short and goes to the (at most two) corpora the query names (#670).
@@ -776,7 +927,9 @@ pub(super) fn library(
             .map(Vec::len)
             .sum();
         // FOOTNOTE_NO_LIVE_FETCH=1 or `library.crawler_enabled = false` keeps search strictly offline.
+        // A search the deadline cut is already slow, and what it left out may hold the answer: fetch nothing.
         if allow_live_fetch
+            && skipped == 0
             && std::env::var_os("FOOTNOTE_NO_LIVE_FETCH").is_none()
             && may_rescue(list.len(), hits, limit)
             && found
@@ -838,12 +991,15 @@ pub(super) fn library(
             .collect();
         let state = if !results.is_empty() {
             "ok"
-        } else if problems.len() == list.len() {
+        } else if !problems.is_empty() && problems.len() == list.len() - skipped {
             "error"
         } else {
             "nothing_found"
         };
         let mut v = json!({"state": state, "results": results, "corpora": list.len(), "missing": missing.len(), "problems": problems});
+        if skipped > 0 {
+            v["skipped"] = json!(skipped);
+        }
         if !live.is_empty() {
             v["live_fetch"] = json!({
                 "note": format!("Live fetch: the cached docs had no strong match for this query, so Footnote fetched {} page(s) from the docs site and searched again.", live.len()),

@@ -3304,3 +3304,15 @@ fn known_project_refusal_tells_a_missing_folder_from_an_unindexed_one() {
     assert!(gone.contains("pruned-worktree does not exist"), "{gone}");
     assert!(!gone.contains("code-index"), "{gone}");
 }
+
+/// #1084: the Library's `skipped` count survives the lean `recall(all=true)` answer.
+#[test]
+fn lean_find_keeps_the_skipped_count() {
+    let found = json!({"query": "q", "products": [
+        {"product": "library", "state": "nothing_found", "results": [], "corpora": 407, "skipped": 300}
+    ]});
+    assert_eq!(
+        compact_find(found, &json!({}))["products"][0]["skipped"],
+        300
+    );
+}

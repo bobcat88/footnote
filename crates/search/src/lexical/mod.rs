@@ -106,7 +106,7 @@ enum OpenMode {
 
 /// Indexes kept open at once. Memory and every corpus a `find` visits stay open side by side, so alternating between them
 /// (a hook recall, then a docs search, then the next corpus) never re-opens an index from disk (#670).
-const MAX_OPEN: usize = 32;
+pub const MAX_OPEN: usize = 32;
 /// The open indexes, least recently used first, shared: the lock only guards finding or refreshing one, searches run outside it
 /// (#152; tantivy's reader and searcher are thread-safe).
 static OPEN: OnceLock<Mutex<Vec<std::sync::Arc<Open>>>> = OnceLock::new();
@@ -116,6 +116,8 @@ thread_local! {
     static OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Inside `ready_only`: searches use a derived index only when it is already current and free, else FTS5.
     static READY_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Inside `bulk_scan`: searches reuse open indexes but add none to the cache.
+    static BULK_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `f` with searches on this thread that never build, extend or wait for a derived index: an index that is missing,
@@ -133,7 +135,27 @@ pub fn ready_only<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn is_ready_only() -> bool {
+/// Run `f` with searches on this thread that leave the open-index cache as it was: a cached index is reused without moving
+/// it in the eviction order, any other is opened for that search and dropped. For a sweep over more corpora than the cache
+/// holds, which in cycle never hits and only evicts the indexes of memory and recent docs (#1084).
+pub fn bulk_scan<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BULK_SCAN.with(|r| r.set(self.0));
+        }
+    }
+    let _restore = Restore(BULK_SCAN.with(|r| r.replace(true)));
+    f()
+}
+
+/// Whether this thread is inside [`bulk_scan`].
+pub fn is_bulk_scan() -> bool {
+    BULK_SCAN.with(std::cell::Cell::get)
+}
+
+/// Whether this thread is inside [`ready_only`].
+pub fn is_ready_only() -> bool {
     READY_ONLY.with(std::cell::Cell::get)
 }
 
@@ -701,10 +723,21 @@ fn insert_cached(cell: &Mutex<Vec<std::sync::Arc<Open>>>, o: std::sync::Arc<Open
         let mut cache = cell
             .lock()
             .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
-        if let Some(i) = cache
+        let same = cache
             .iter()
-            .position(|existing| existing.dir == o.dir && existing.cipher_salt == o.cipher_salt)
-        {
+            .position(|existing| existing.dir == o.dir && existing.cipher_salt == o.cipher_salt);
+        // A bulk scan only refreshes an index already cached, in its place. Encrypted RAM indexes are outside the LRU
+        // and costly to rebuild, so they are always kept.
+        if o.cipher_salt.is_none() && is_bulk_scan() {
+            let dropped = match same {
+                Some(i) => std::mem::replace(&mut cache[i], o),
+                None => o,
+            };
+            drop(cache);
+            drop(dropped);
+            return Ok(());
+        }
+        if let Some(i) = same {
             cache.remove(i);
         }
         cache.push(o);
@@ -745,6 +778,9 @@ fn promote_cached(
     cell: &Mutex<Vec<std::sync::Arc<Open>>>,
     cached: &std::sync::Arc<Open>,
 ) -> Result<()> {
+    if is_bulk_scan() {
+        return Ok(());
+    }
     let mut cache = cell
         .lock()
         .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
@@ -834,8 +870,12 @@ fn take_current_cached(
                     .iter()
                     .position(|o| std::sync::Arc::ptr_eq(o, &cached))
                 {
-                    cache.remove(i);
-                    cache.push(refreshed.clone());
+                    if is_bulk_scan() {
+                        cache[i] = refreshed.clone();
+                    } else {
+                        cache.remove(i);
+                        cache.push(refreshed.clone());
+                    }
                 }
                 return Ok(Some(refreshed));
             }
@@ -1026,4 +1066,57 @@ pub(crate) fn filtered_hits_in(
 /// Same as `top_hits`, ids only.
 pub fn top_ids(c: &Connection, query: &str, n: usize) -> Result<Option<Vec<i64>>> {
     Ok(top_hits(c, query, n)?.map(|h| h.into_iter().map(|(id, _)| id).collect()))
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+
+    fn corpus(dir: &Path, name: &str) -> Connection {
+        let c = crate::store::open(&dir.join(name), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','1','alpha beta')",
+            [],
+        )
+        .unwrap();
+        sync(&c).unwrap();
+        c
+    }
+
+    /// #1084: a bulk scan of more corpora than the cache holds leaves the hot indexes open and keeps none of its own.
+    #[test]
+    fn bulk_scan_reuses_hot_indexes_and_evicts_none() {
+        let t = tempfile::tempdir().unwrap();
+        let dbs: Vec<Connection> = (0..MAX_OPEN + 4)
+            .map(|i| corpus(t.path(), &format!("c{i}.db")))
+            .collect();
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache = exclusive_cache();
+        unload();
+        let hits = |c: &Connection| top_hits(c, "alpha", 5).unwrap().unwrap().len();
+        let (hot, cold) = dbs.split_at(2);
+        for c in hot {
+            assert_eq!(hits(c), 1);
+        }
+        let start = opened();
+        bulk_scan(|| {
+            for c in &dbs {
+                assert_eq!(hits(c), 1);
+            }
+        });
+        assert_eq!(opened() - start, cold.len() as u64, "hot ones are reused");
+        assert!(!is_bulk_scan(), "the flag is restored");
+        let after = opened();
+        for c in hot {
+            assert_eq!(hits(c), 1);
+        }
+        assert_eq!(opened(), after, "hot indexes survived the sweep");
+        assert_eq!(hits(&cold[0]), 1);
+        assert_eq!(opened(), after + 1, "a bulk scan keeps nothing it opened");
+    }
 }
