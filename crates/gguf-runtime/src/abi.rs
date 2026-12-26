@@ -39,6 +39,12 @@ pub type InitFn = unsafe extern "C" fn(
     err: *mut *mut c_char,
 ) -> c_int;
 
+/// Optional Windows ROCm extension: register a verified HIP module by absolute path after `init`.
+/// The caller has verified its DLLs and data, and preloaded any dynamically resolved dependencies.
+pub const SYM_REGISTER_ROCM: &[u8] = b"footnote_gguf_register_rocm\0";
+pub type RegisterRocmFn =
+    unsafe extern "C" fn(module: *const c_char, err: *mut *mut c_char) -> c_int;
+
 /// `footnote_gguf_devices(out, err)`: the backend devices as a JSON array of
 /// `{"index", "name", "backend", "discrete", "memory_free"}`.
 pub const SYM_DEVICES: &[u8] = b"footnote_gguf_devices\0";

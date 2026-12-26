@@ -12,6 +12,8 @@
 //! use a GPU.
 #[path = "../../gguf-runtime/src/abi.rs"]
 mod abi;
+#[cfg(all(windows, feature = "gpu-module"))]
+mod rocm;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -591,6 +593,10 @@ struct Runtime {
     rank: abi::RankFn,
     free: abi::FreeFn,
     vulkan_tried: std::sync::atomic::AtomicBool,
+    #[cfg(all(windows, feature = "gpu-module"))]
+    register_rocm: Option<abi::RegisterRocmFn>,
+    #[cfg(all(windows, feature = "gpu-module"))]
+    rocm: std::sync::OnceLock<std::result::Result<rocm::Bundle, String>>,
 }
 
 /// The loaded runtime. Only success is kept: a process that started before the runtime was installed finds it at the next use.
@@ -740,6 +746,12 @@ fn open(v: &VerifiedRuntime, allow_vulkan: bool) -> Result<Runtime> {
                 abi::SYM_FREE,
             )?),
             vulkan_tried: std::sync::atomic::AtomicBool::new(vulkan.is_some()),
+            #[cfg(all(windows, feature = "gpu-module"))]
+            register_rocm: sys::symbol(lib, abi::SYM_REGISTER_ROCM)
+                .ok()
+                .map(|symbol| std::mem::transmute::<*const c_void, abi::RegisterRocmFn>(symbol)),
+            #[cfg(all(windows, feature = "gpu-module"))]
+            rocm: std::sync::OnceLock::new(),
         };
         let dir = c_path(&v.dir)?;
         let mut err = std::ptr::null_mut();
@@ -809,14 +821,24 @@ mod sys {
     /// Load one verified library by full path. Its imports come from its own folder (the runtime's), then the application folder
     /// (the VC++ runtime) and System32; a missing import shows no error dialog.
     pub fn load(path: &Path) -> Result<Lib> {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+        load_scoped(
+            path,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+
+    pub fn load_scoped(path: &Path, search: u32) -> Result<Lib> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::System::Diagnostics::Debug::{
             GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
         };
-        use windows_sys::Win32::System::LibraryLoader::{
-            LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-        };
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if !path.is_absolute() || wide.contains(&0) {
             bail!("not an absolute path");
@@ -827,13 +849,7 @@ mod sys {
             let mode = GetThreadErrorMode();
             let quiet =
                 SetThreadErrorMode(mode | SEM_FAILCRITICALERRORS, std::ptr::null_mut()) != 0;
-            let module = LoadLibraryExW(
-                wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
-                    | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
-                    | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
+            let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), search);
             if quiet {
                 SetThreadErrorMode(mode, std::ptr::null_mut());
             }
@@ -843,6 +859,14 @@ mod sys {
             bail!("{}", std::io::Error::last_os_error());
         }
         Ok(module)
+    }
+
+    #[cfg(feature = "gpu-module")]
+    pub fn module_already_loaded(name: &str) -> bool {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: NUL-terminated UTF-16 DLL basename; GetModuleHandleW does not acquire a reference.
+        !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
     }
 
     pub fn symbol(lib: Lib, name: &[u8]) -> Result<*const c_void> {
@@ -925,10 +949,63 @@ mod sys {
 
 // --- The model API -----------------------------------------------------------------------------------------------------------
 
+#[cfg(all(windows, feature = "gpu-module"))]
+pub(crate) fn rocm_available(state: &Path) -> bool {
+    rocm::available(state)
+}
+
+#[cfg(all(windows, feature = "gpu-module"))]
+fn register_rocm(rt: &Runtime, state: &Path) -> Result<rocm::Bundle> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    let register = rt
+        .register_rocm
+        .context("the GGUF runtime has no ROCm support")?;
+    let bundle = rocm::verify(state)?;
+    for name in rocm::DEPENDENCIES.iter().copied().chain([rocm::MODULE]) {
+        ensure!(
+            !sys::module_already_loaded(name),
+            "a DLL named {name} is already loaded"
+        );
+    }
+    let mut loaded = LoadedLibs(Vec::with_capacity(rocm::DEPENDENCIES.len()));
+    for name in rocm::DEPENDENCIES {
+        let handle = sys::load_scoped(
+            &bundle.dir.join(name),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .with_context(|| format!("could not preload ROCm dependency {name}"))?;
+        loaded.0.push(handle);
+    }
+    let module = c_path(&bundle.dir.join(rocm::MODULE))?;
+    let mut err = std::ptr::null_mut();
+    // SAFETY: the module and its dependency bundle are verified and the path is absolute and NUL-terminated.
+    let code = unsafe { register(module.as_ptr(), &mut err) };
+    rt.check(code, err)?;
+    loaded.commit();
+    Ok(bundle)
+}
+
 /// The devices llama.cpp found, as plain data for `device::pick`. Creates the Vulkan instance on first use in a process that
 /// allowed it (`device::allow_gpu_for_bulk`); otherwise the list holds the CPU only.
 pub fn gpu_candidates() -> Result<Vec<crate::device::Candidate>> {
-    gpu_candidates_with(crate::device::gpu_allowed())
+    let allowed = crate::device::gpu_allowed();
+    let rt = runtime_with(allowed)?;
+    #[cfg(all(windows, feature = "gpu-module"))]
+    if allowed
+        && crate::device::rocm_requested()
+        && let Ok(state) = footnote_core::state::state_dir()
+        && rocm::available(&state)
+    {
+        rt.rocm.get_or_init(|| {
+            register_rocm(rt, &state).map_err(|why| {
+                eprintln!("footnote: ROCm embedding unavailable ({why:#}); trying Vulkan");
+                format!("{why:#}")
+            })
+        });
+    }
+    list_gpu_candidates(rt)
 }
 
 /// Probe GPU candidates without mutating the process-wide `BULK` flag (used by `device::describe`).
@@ -937,7 +1014,10 @@ pub(crate) fn probe_gpu_candidates() -> Result<Vec<crate::device::Candidate>> {
 }
 
 fn gpu_candidates_with(allow_vulkan: bool) -> Result<Vec<crate::device::Candidate>> {
-    let rt = runtime_with(allow_vulkan)?;
+    list_gpu_candidates(runtime_with(allow_vulkan)?)
+}
+
+fn list_gpu_candidates(rt: &Runtime) -> Result<Vec<crate::device::Candidate>> {
     // SAFETY: valid out-pointers per the ABI.
     let rows = rt.json(|out, err| unsafe { (rt.devices)(out, err) })?;
     rows.as_array()
@@ -1617,6 +1697,10 @@ mod tests {
             rank: mock_rank,
             free: mock_free,
             vulkan_tried: AtomicBool::new(false),
+            #[cfg(all(windows, feature = "gpu-module"))]
+            register_rocm: None,
+            #[cfg(all(windows, feature = "gpu-module"))]
+            rocm: std::sync::OnceLock::new(),
         };
         ensure_vulkan_initialized(&rt, false, || Some(PathBuf::from("ggml-vulkan.dll"))).unwrap();
         assert!(!SAW_VULKAN.load(Ordering::Acquire));

@@ -154,7 +154,12 @@ fn metal_registered() -> bool {
 }
 
 fn gpu_backend_registered() -> bool {
-    vulkan_registered() || metal_registered()
+    vulkan_registered() || metal_registered() || rocm_registered()
+}
+
+fn rocm_registered() -> bool {
+    // SAFETY: a NUL-terminated name; HIP registers as ROCm in ggml.
+    !unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"ROCm".as_ptr()) }.is_null()
 }
 
 fn should_empty_devices_for_cpu(gpu_index: Option<usize>, gpu_registered: bool) -> bool {
@@ -210,7 +215,7 @@ fn devices_json() -> Result<String> {
 
 /// The backend `footnote_gguf_init` made.
 static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
-/// Serializes ggml's backend registry: late Vulkan registration takes a write lock; readers take a read lock.
+/// Serializes ggml's backend registry: late GPU registration takes a write lock; readers take a read lock.
 /// Lock order is strictly `BACKEND` -> `REGISTRY_LOCK`.
 static REGISTRY_LOCK: RwLock<()> = RwLock::new(());
 static VULKAN_TRIED: AtomicBool = AtomicBool::new(false);
@@ -350,6 +355,11 @@ fn load_cpu_modules(dir: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn load_vulkan_module(path: &Path) -> bool {
+    load_windows_module(path, DLL_SEARCH, c"Vulkan")
+}
+
+#[cfg(windows)]
+fn load_windows_module(path: &Path, search: u32, backend: &CStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -363,12 +373,12 @@ fn load_vulkan_module(path: &Path) -> bool {
         return false;
     }
     wide.push(0);
-    // Missing Vulkan dependencies should trigger CPU fallback without a Windows error dialog.
+    // Missing dependencies should trigger fallback without a Windows error dialog.
     // SAFETY: this validated absolute path is NUL-terminated UTF-16.
     let module = unsafe {
         let mode = GetThreadErrorMode();
         let quiet = SetThreadErrorMode(mode | SEM_FAILCRITICALERRORS, std::ptr::null_mut()) != 0;
-        let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DLL_SEARCH);
+        let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), search);
         if quiet {
             SetThreadErrorMode(mode, std::ptr::null_mut());
         }
@@ -389,9 +399,13 @@ fn load_vulkan_module(path: &Path) -> bool {
         const GGML_BACKEND_API_VERSION: c_int = 3;
         // SAFETY: when non-null, init returned a pointer to the module's backend registration.
         if !reg.is_null() && unsafe { reg.cast::<c_int>().read() } == GGML_BACKEND_API_VERSION {
-            // SAFETY: the registration matches ggml's ABI. Keep the module mapped for the process lifetime.
-            unsafe { llama_cpp_sys_2::ggml_backend_register(reg) };
-            return true;
+            // SAFETY: the matching ABI supports getting this registration's NUL-terminated name.
+            let name = unsafe { llama_cpp_sys_2::ggml_backend_reg_name(reg) };
+            if !name.is_null() && unsafe { CStr::from_ptr(name) } == backend {
+                // SAFETY: the registration matches ggml's ABI. Keep the module mapped for the process lifetime.
+                unsafe { llama_cpp_sys_2::ggml_backend_register(reg) };
+                return true;
+            }
         }
     }
     // SAFETY: this reference has not been registered and is still owned by this function.
@@ -864,6 +878,41 @@ pub unsafe extern "C" fn footnote_gguf_init(
             Some(Path::new(unsafe { arg(vulkan, "Vulkan module path") }?))
         };
         init(Path::new(dir), vk, verbose != 0)
+    })
+}
+
+/// # Safety
+/// See `abi::RegisterRocmFn`.
+#[cfg(all(windows, feature = "rocm"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn footnote_gguf_register_rocm(
+    module: *const c_char,
+    err: *mut *mut c_char,
+) -> c_int {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    guarded(err, || {
+        backend()?;
+        // SAFETY: the ABI's contract.
+        let path = Path::new(unsafe { arg(module, "ROCm module path") }?);
+        anyhow::ensure!(
+            path.is_absolute() && path.file_name().is_some_and(|n| n == "ggml-hip.dll"),
+            "expected the absolute path to ggml-hip.dll"
+        );
+        let _registry_guard = REGISTRY_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(
+            rocm_registered()
+                || load_windows_module(
+                    path,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    c"ROCm",
+                ),
+            "could not register the ROCm module at {}",
+            path.display()
+        );
+        Ok(())
     })
 }
 
