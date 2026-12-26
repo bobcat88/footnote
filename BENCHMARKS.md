@@ -186,6 +186,26 @@ Same machine and fixture, before (`3209f1e5`) and after, release build with `--f
 
 The change: `footnote remember` with ONNX `--model`s loads all of them at once, and builds each tokenizer and session on separate threads. Vectors, hash verification, policy checks and the stored report are computed as before. **Cost:** peak working set of one `remember` with `bekko-a8m` rises from about `443` to `619 MiB` (`668 MiB` with both models, median of 5), for under a second. Resident processes that already hold a model are unaffected. The "after" remember figures were repeated in two more alternating rounds (`bekko-a8m` + `gte-small` p50 `746–748 ms` against `1,091–1,093 ms` before).
 
+### `#1079` Window `footnote/read` tail latency (Grade `C`, 2026-12-26)
+
+**Where the time went.** From 21 days of local span logs, 1,907 `daemon.footnote/read` calls ran at p50 `13 ms`, p95 `1,016 ms`, max `73,400 ms`. Each of the 18 calls over 2 s spent all but a few milliseconds inside the command itself (`cli.docs` 16, `cli.projects` 2), not in the pipe, handshake or request queue. Every other read stayed under `250 ms`.
+
+**The change.** `docs list` keeps each corpus's page count, chunk and vector counts and index state while its files are unchanged, and probes the corpora on up to 8 threads. Job state and the index lock are still asked for on every call. The output is byte-identical (same SHA-256 before and after on the fixture). Each window read now also records its own span (`read.docs list`, `read.docs auto`, `read.projects`).
+
+Before (`e4b775c1`) and after, release build, Windows 11, isolated temp `FOOTNOTE_STATE_DIR`, `serve --mcp --daemon`, `footnote/read` timed by the client. Fixture: 400 copies of one 2.8 MB keyword-only corpus and 15 registered small git repositories.
+
+| `docs list` (ms, p50 / p95) | n | Before | After |
+|---|---:|---:|---:|
+| First read of a new daemon | 10 | `426` / `429` | `193` / `215` |
+| Warm, one connection | 40 | `356` / `377` | `61` / `63` |
+| 2 at once | 12 | `435` / `438` | `103` / `104` |
+| 4 at once | 24 | `570` / `576` | `173` / `184` |
+| 8 at once | 48 | `1,117` / `1,165` | `328` / `333` |
+
+- A second alternating round agreed within 8% on every `docs list` median.
+- The first-read column is a new process with a warm file cache. A cold file cache was not measured, and the cache does not help the first read.
+- **`projects` is not changed and its stall is not explained.** On the fixture it read `113–148 ms` p50 warm and `759–900 ms` p50 with 8 at once, in both builds. `git status` on the 12 real git projects took a median of `17–74 ms` each, so the `73 s` call was not reproduced.
+
 ---
 
 ## Do-Not-Quote List

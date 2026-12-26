@@ -165,3 +165,49 @@ fn the_window_reads_the_same_bytes_over_the_daemon_as_from_a_spawned_command() {
         "an agent session reached the window reads: {hidden}"
     );
 }
+
+/// `docs list` and `docs auto` share the `cli.docs` span, so each window read also records which one it was (#1079).
+#[test]
+fn a_window_read_records_which_read_it_was() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut daemon = common::KillOnDrop::new(
+        common::std_cmd(&state)
+            .env("FOOTNOTE_METRICS", "1")
+            .arg("--db")
+            .arg(t.path().join("memory.db"))
+            .args([
+                "serve",
+                "--mcp",
+                "--daemon",
+                "--no-audit",
+                "--idle-seconds",
+                "60",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    common::wait_for_daemon_endpoint(&mut daemon, &state);
+    let mut window = Client::connect(&state, true);
+    for args in [["docs", "list"], ["docs", "auto"]] {
+        let reply = window.read(&args);
+        assert!(reply["result"]["output"].is_string(), "{reply}");
+    }
+    let refused = window.read(&["status", "--secret-looking-argument"]);
+    assert!(refused["error"].is_object(), "{refused}");
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let metrics = std::fs::read_to_string(state.join("metrics.jsonl")).unwrap();
+    let reads: Vec<String> = metrics
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|line| line["span"].as_str().map(str::to_string))
+        .filter(|span| span.starts_with("read."))
+        .collect();
+    assert_eq!(reads, ["read.docs list", "read.docs auto"], "{metrics}");
+    assert!(!metrics.contains("secret-looking"), "{metrics}");
+}

@@ -167,7 +167,7 @@ fn is_missing_table(err: &rusqlite::Error) -> bool {
 /// Missing tables in a readable legacy DB count as `0`, while any other SQLite error
 /// (corrupted, locked, unexpected SQL failure) is returned so callers never mistake it
 /// for a confirmed empty embedding state.
-fn read_embed_counts(
+pub(crate) fn read_embed_counts(
     c: &rusqlite::Connection,
     want_total: bool,
 ) -> rusqlite::Result<(i64, i64, i64)> {
@@ -212,26 +212,8 @@ pub(crate) fn status_with_conn(
     conn: Option<&rusqlite::Connection>,
     want_total: bool,
 ) -> (Status, i64) {
-    let label = db.to_string_lossy();
-    let running = |j: &&Value| j["kind"] == "docs.embed" && j["state"] == "running";
-    if let Some(j) = now
-        .jobs
-        .iter()
-        .filter(running)
-        .find(|j| j["label"] == label.as_ref())
-    {
-        let n = |k: &str| j[k].as_u64().unwrap_or(0);
-        return (("embedding", Some((n("done"), n("total")))), 0);
-    }
-    // shortcut: "a docs.embed job is running" stands for "the worker is alive"; between two libraries this reads
-    // keyword-only for an instant. Upgrade if the Library list ever flickers.
-    if let Some(pos) = now.queue.iter().position(|q| q == db)
-        && now.has_running_embed()
-    {
-        return (
-            ("queued", Some((pos as u64 + 1, now.queue.len() as u64))),
-            0,
-        );
+    if let Some(status) = live_status(db, now) {
+        return (status, 0);
     }
     let opened;
     let c = match conn {
@@ -249,15 +231,39 @@ pub(crate) fn status_with_conn(
     let Ok((chunks, embedded, total)) = read_embed_counts(c, want_total) else {
         return (("unreadable", None), 0);
     };
-    let state = if chunks > 0 && embedded >= chunks {
+    (counts_status(chunks, embedded), total)
+}
+
+/// What a running job says about `db`: it holds it ("embedding") or will reach it ("queued").
+pub(crate) fn live_status(db: &Path, now: &Now) -> Option<Status> {
+    let label = db.to_string_lossy();
+    let running = |j: &&Value| j["kind"] == "docs.embed" && j["state"] == "running";
+    if let Some(j) = now
+        .jobs
+        .iter()
+        .filter(running)
+        .find(|j| j["label"] == label.as_ref())
+    {
+        let n = |k: &str| j[k].as_u64().unwrap_or(0);
+        return Some(("embedding", Some((n("done"), n("total")))));
+    }
+    // shortcut: "a docs.embed job is running" stands for "the worker is alive"; between two libraries this reads
+    // keyword-only for an instant. Upgrade if the Library list ever flickers.
+    let pos = now.queue.iter().position(|q| q == db)?;
+    now.has_running_embed()
+        .then(|| ("queued", Some((pos as u64 + 1, now.queue.len() as u64))))
+}
+
+/// What a database's own chunk and vector counts say about it.
+pub(crate) fn counts_status(chunks: i64, embedded: i64) -> Status {
+    if chunks > 0 && embedded >= chunks {
         ("ready", None)
     } else if embedded > 0 {
         // A killed worker's batches are committed: show the real n/m, the next run resumes there.
         ("keyword-only", Some((embedded as u64, chunks as u64)))
     } else {
         ("keyword-only", None)
-    };
-    (state, total)
+    }
 }
 
 pub(crate) fn chunk_count(db: &Path) -> i64 {

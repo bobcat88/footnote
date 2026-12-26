@@ -1218,7 +1218,12 @@ fn handle(
             struct Read<T> {
                 output: T,
             }
-            match crate::app::window_read(&args) {
+            // Several reads share a `cli.<command>` span (#1079). `args` is one of the fixed lists just checked.
+            let read = crate::metrics::timed!(
+                format!("read.{}", args.join(" ")),
+                crate::app::window_read(&args)
+            );
+            match read {
                 Ok(output) => rpc_ok(id, to_json(Read { output })),
                 Err(e) => rpc_error(id, -32000, e.to_string()),
             }
