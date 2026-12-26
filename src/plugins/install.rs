@@ -10,8 +10,8 @@ use super::receipt::{
     remove_hash,
 };
 use super::spec::{
-    InstallKind, MANIFEST_FORMAT, MANIFEST_NAME, MAX_MANIFEST_BYTES, PluginSpec, USER_AGENT,
-    safe_name,
+    InstallKind, MANIFEST_FORMAT, MANIFEST_NAME, MAX_MANIFEST_BYTES, MAX_RECEIPT_BYTES, PluginSpec,
+    USER_AGENT, safe_name,
 };
 use super::{Ctx, change_lock, ensure_allowed, policy_rule};
 
@@ -430,18 +430,23 @@ fn install_release_with_sources_and(
     ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
     let _lock = change_lock(state, spec)?;
     ensure_idle_for_swap_with(state, spec, &mut workers_running)?;
+    let staged = stage_from_sources(state, spec, sources, ctx, cache)?;
+    swap_staged(state, spec, staged, &mut workers_running)
+}
+
+/// Fetch, check and stage `spec` from the first source that serves it; nothing installed is touched. The caller holds the
+/// change lock.
+fn stage_from_sources(
+    state: &Path,
+    spec: &PluginSpec,
+    sources: &[ReleaseSource],
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+) -> Result<StagedInstall> {
     let mut errors = Vec::new();
     let mut manifest_required = false;
     for source in sources {
-        match install_from_source_with(
-            state,
-            spec,
-            source,
-            ctx,
-            cache,
-            &mut manifest_required,
-            &mut workers_running,
-        ) {
+        match stage_from_source(state, spec, source, ctx, cache, &mut manifest_required) {
             Ok(done) => return Ok(done),
             Err(AttemptError::Fatal(err)) => return Err(err),
             Err(AttemptError::Transport(err)) => errors.push(format!("{err:#}")),
@@ -464,15 +469,80 @@ fn remove_staged(dir: &Path, checked: &[CheckedAsset<'_>]) {
     }
 }
 
-fn install_from_source_with(
+/// A release fetched, checked and staged beside the installed files, not yet placed.
+pub(super) struct StagedInstall {
+    /// `(name, destination, staged copy, fetch)`, the main file first; no staged copy when the placed file already passes.
+    prepared: Vec<(
+        &'static str,
+        PathBuf,
+        Option<PathBuf>,
+        crate::models::Fetched<crate::signing::VerifiedSignature>,
+    )>,
+    source: String,
+    manifest_verified: bool,
+}
+
+impl StagedInstall {
+    fn discard(&self) {
+        for (_, _, staged, _) in &self.prepared {
+            if let Some(staged) = staged {
+                let _ = std::fs::remove_file(staged);
+            }
+        }
+    }
+
+    fn ensure_unchanged(&self) -> Result<()> {
+        for (name, dest, staged, fetched) in &self.prepared {
+            let file = staged.as_ref().unwrap_or(dest);
+            ensure!(
+                crate::models::sha256_file(file)? == fetched.sha256,
+                "{name} changed while it was waiting to be installed; nothing was installed"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Download, check and stage `spec` without placing it, so that workers can be stopped only once everything is here. The
+/// change lock is released on return; [`install_staged`] takes it again and re-checks the staged files.
+pub(super) fn stage_release(
+    state: &Path,
+    spec: &PluginSpec,
+    release_api_url: &str,
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+) -> Result<StagedInstall> {
+    spec.validate()?;
+    ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
+    let _lock = change_lock(state, spec)?;
+    let sources = default_release_sources(release_api_url);
+    stage_from_sources(state, spec, &sources, ctx, cache)
+}
+
+/// Place what [`stage_release`] staged.
+pub(super) fn install_staged(
+    state: &Path,
+    spec: &PluginSpec,
+    staged: StagedInstall,
+    ctx: &Ctx,
+) -> Result<Installed> {
+    ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
+    let _lock = change_lock(state, spec)?;
+    if let Err(err) = staged.ensure_unchanged() {
+        staged.discard();
+        return Err(err);
+    }
+    swap_staged(state, spec, staged, crate::gpu::workers_running)
+}
+
+fn stage_from_source(
     state: &Path,
     spec: &PluginSpec,
     source: &ReleaseSource,
     ctx: &Ctx,
     cache: &mut ReleaseCache,
     manifest_required: &mut bool,
-    mut workers_running: impl FnMut(&Path) -> bool,
-) -> std::result::Result<Installed, AttemptError> {
+) -> std::result::Result<StagedInstall, AttemptError> {
     use crate::signing::fetch_small_text;
     let files = match source {
         ReleaseSource::Api(url) => release_files_cached(url, spec, cache, manifest_required)?,
@@ -626,22 +696,41 @@ fn install_from_source_with(
         return Err(AttemptError::Transport(err));
     }
 
+    Ok(StagedInstall {
+        prepared,
+        source: files.assets[0].file.clone(),
+        manifest_verified,
+    })
+}
+
+/// Swap the staged files into place and record them. The caller holds the change lock.
+fn swap_staged(
+    state: &Path,
+    spec: &PluginSpec,
+    staged: StagedInstall,
+    mut workers_running: impl FnMut(&Path) -> bool,
+) -> Result<Installed> {
+    // Re-check immediately before swapping: a daemon or worker may have started during the
+    // download/staging window (#826). Clean up staged copies before refusing.
+    if let Err(err) = ensure_idle_for_swap_with(state, spec, &mut workers_running) {
+        staged.discard();
+        return Err(err);
+    }
+    let StagedInstall {
+        prepared,
+        source,
+        manifest_verified,
+    } = staged;
     let swaps: Vec<(PathBuf, PathBuf)> = prepared
         .iter()
         .filter_map(|(_, dest, staged, _)| staged.clone().map(|s| (s, dest.clone())))
         .collect();
-    // Re-check immediately before swapping: a daemon or worker may have started during the
-    // download/staging window (#826). Clean up staged copies before refusing.
-    if let Err(err) = ensure_idle_for_swap_with(state, spec, &mut workers_running) {
-        remove_staged(dir, &checked);
-        return Err(AttemptError::Fatal(err));
-    }
     let hash_files: Vec<(PathBuf, String)> = prepared
         .iter()
         .map(|(_, dest, _, fetched)| (dest.clone(), fetched.sha256.clone()))
         .collect();
-    let checked_len = checked.len();
-    let source_url = files.assets[0].file.clone();
+    let checked_len = prepared.len();
+    let to = spec.binary_path(state);
     commit_install(
         state,
         spec,
@@ -659,7 +748,7 @@ fn install_from_source_with(
                 sha256: main.sha256,
                 cached,
                 signature_key_id: Some(main.checked.key_id),
-                source: source_url,
+                source,
                 manifest_verified,
                 files: companions,
             })
@@ -667,7 +756,6 @@ fn install_from_source_with(
         record_hash,
         record_install,
     )
-    .map_err(AttemptError::Fatal)
 }
 
 /// Refuse to swap a multi-file plugin that is already placed while a Footnote daemon or worker may hold its files: half of
@@ -803,9 +891,7 @@ fn snapshot_sidecar(dest: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(&sidecar) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", sidecar.display())),
-        Ok(meta) if meta.is_file() => std::fs::read(&sidecar)
-            .with_context(|| format!("read {}", sidecar.display()))
-            .map(Some),
+        Ok(meta) if meta.is_file() => read_small_file(&sidecar, MAX_RECEIPT_BYTES).map(Some),
         Ok(_) => Ok(None),
     }
 }
@@ -903,7 +989,15 @@ pub(super) fn remove_strays(state: &Path, spec: &PluginSpec) {
     let dir = plugin_dir(state, spec.id);
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_shared_lib_name(&name) && !files.contains(&name.as_str()) {
+        // Windows file names ignore case: `Companion.DLL` is the plugin's own `companion.dll`.
+        let own = files.iter().any(|f| {
+            if cfg!(windows) {
+                f.eq_ignore_ascii_case(&name)
+            } else {
+                *f == name
+            }
+        });
+        if is_shared_lib_name(&name) && !own {
             let path = dir.join(&name);
             if std::fs::remove_file(&path).is_ok() {
                 remove_hash(&path);
@@ -937,7 +1031,7 @@ fn read_sig(path: &Path, named: bool) -> Result<Option<String>> {
 /// Copy `from` into a new private file at `to`.
 fn copy_private(from: &Path, to: &Path) -> Result<()> {
     let mut out = footnote_core::state::create_private_file_new(to)?;
-    std::io::copy(&mut std::fs::File::open(from)?, &mut out)?;
+    crate::update::copy_regular(from, &mut out, crate::update::MAX_COPY_BYTES)?;
     out.sync_all()?;
     Ok(())
 }

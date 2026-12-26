@@ -37,7 +37,10 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
-use install::{ReleaseCache, install_release_cached, remove_strays};
+use install::{
+    ReleaseCache, StagedInstall, install_release_cached, install_staged, remove_strays,
+    stage_release,
+};
 pub(crate) use install::{install_file, install_release};
 pub use receipt::Receipt;
 use receipt::remove_hash;
@@ -441,7 +444,12 @@ pub(crate) fn remove_files(state: &Path, spec: &PluginSpec, blocked: bool) -> bo
             let _ = std::fs::remove_file(dir.join(format!("{name}.staged")));
             let _ = std::fs::remove_file(dir.join(format!("{name}.bak")));
         }
-        if !path.exists() || std::fs::remove_file(&path).is_ok() {
+        // Not `exists()`: it follows links, so a dangling one would count as gone while it is still there.
+        let gone = match std::fs::symlink_metadata(&path) {
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(_) => std::fs::remove_file(&path).is_ok(),
+        };
+        if gone {
             remove_hash(&path);
         } else {
             removed = false;
@@ -619,13 +627,79 @@ fn should_trigger_memory_backfill(upgraded: &[Value]) -> bool {
         .any(|u| matches!(u["id"].as_str(), Some("gguf-runtime" | "onnxruntime")))
 }
 
+/// One step of a plugin refresh: fetch and check the files, or place them.
+#[derive(Clone, Copy)]
+enum Step {
+    Stage,
+    Install,
+}
+
+/// What a refresh keeps between its steps.
+#[derive(Default)]
+struct Refresh {
+    cache: ReleaseCache,
+    staged: std::collections::HashMap<&'static str, StagedInstall>,
+}
+
+impl Refresh {
+    fn step(
+        &mut self,
+        state: &Path,
+        spec: &PluginSpec,
+        release_api_url: &str,
+        ctx: &Ctx,
+        step: Step,
+    ) -> Result<Value> {
+        ensure_plugins_writable()?;
+        let done = match step {
+            Step::Stage => {
+                let staged = stage_release(state, spec, release_api_url, ctx, &mut self.cache)?;
+                self.staged.insert(spec.id, staged);
+                return Ok(Value::Null);
+            }
+            Step::Install => match self.staged.remove(spec.id) {
+                Some(staged) => install_staged(state, spec, staged, ctx),
+                None => install_release_cached(state, spec, release_api_url, ctx, &mut self.cache),
+            },
+        };
+        done.map(|done| done.to_json(spec))
+    }
+}
+
+/// [`refresh_staged_with`] for an installer that has nothing to stage.
+#[cfg(test)]
 fn refresh_after_update_with(
     state: &Path,
     specs: &[PluginSpec],
     policy_file: Option<PathBuf>,
     workers_running: impl FnOnce(&Path) -> bool,
+    restart_workers: impl FnMut(&Path) -> Result<Value>,
+    mut install: impl FnMut(&PluginSpec) -> Result<Value>,
+    backfill: impl FnOnce(&Path) -> bool,
+) -> Value {
+    refresh_staged_with(
+        state,
+        specs,
+        policy_file,
+        workers_running,
+        restart_workers,
+        |spec, step| match step {
+            Step::Stage => Ok(Value::Null),
+            Step::Install => install(spec),
+        },
+        backfill,
+    )
+}
+
+/// Upgrade the due plugins. When workers have to stop, every file is fetched and checked first, and workers keep running if
+/// nothing that needs them stopped could be staged.
+fn refresh_staged_with(
+    state: &Path,
+    specs: &[PluginSpec],
+    policy_file: Option<PathBuf>,
+    workers_running: impl FnOnce(&Path) -> bool,
     mut restart_workers: impl FnMut(&Path) -> Result<Value>,
-    install: impl FnMut(&PluginSpec) -> Result<Value>,
+    mut run: impl FnMut(&PluginSpec, Step) -> Result<Value>,
     backfill: impl FnOnce(&Path) -> bool,
 ) -> Value {
     if let Err(err) = ensure_plugins_writable() {
@@ -639,17 +713,39 @@ fn refresh_after_update_with(
         })
         .collect();
     if due_specs.is_empty() {
-        return upgrade_installed_with(state, specs, true, policy_file, install);
+        return upgrade_installed_with(state, specs, true, policy_file, |s| run(s, Step::Install));
     }
-    let needs_worker_restart = due_specs.iter().any(|s| {
-        s.files().len() > 1
-            && policy_rule(s, policy_file.clone())
+    let allowed: Vec<&PluginSpec> = due_specs
+        .into_iter()
+        .filter(|s| {
+            policy_rule(s, policy_file.clone())
                 .and_then(|rule| ensure_allowed(s, rule.as_ref()))
                 .is_ok()
+        })
+        .collect();
+    let mut unstaged = std::collections::HashMap::new();
+    let mut restarted = None;
+    if allowed.iter().any(|s| s.files().len() > 1) && workers_running(state) {
+        let mut ready = false;
+        for spec in allowed {
+            match run(spec, Step::Stage) {
+                Ok(_) => ready |= spec.files().len() > 1,
+                Err(e) => {
+                    unstaged.insert(spec.id, format!("{e:#}"));
+                }
+            }
+        }
+        if ready {
+            restarted =
+                Some(restart_workers(state).unwrap_or_else(|e| json!({"error": format!("{e:#}")})));
+        }
+    }
+    let mut out = upgrade_installed_with(state, specs, true, policy_file, |spec| {
+        match unstaged.remove(spec.id) {
+            Some(error) => Err(anyhow::anyhow!(error)),
+            None => run(spec, Step::Install),
+        }
     });
-    let restarted = (needs_worker_restart && workers_running(state))
-        .then(|| restart_workers(state).unwrap_or_else(|e| json!({"error": format!("{e:#}")})));
-    let mut out = upgrade_installed_with(state, specs, true, policy_file, install);
     if let Some(info) = restarted {
         out["workers_restarted"] = info;
     }
@@ -667,14 +763,14 @@ fn refresh_after_update_with(
 /// pinned Ed25519 signatures, SHA-256 checksums, and signed manifests.
 pub fn refresh_after_update(state: &Path) -> Value {
     let ctx = Ctx::runtime();
-    let mut cache = ReleaseCache::default();
-    refresh_after_update_with(
+    let mut refresh = Refresh::default();
+    refresh_staged_with(
         state,
         &catalog(),
         ctx.policy_file.clone(),
         crate::gpu::workers_running,
         crate::gpu::restart_workers,
-        |spec| upgrade_spec_cached(state, spec, &spec.release_api_url(), &ctx, &mut cache),
+        |spec, step| refresh.step(state, spec, &spec.release_api_url(), &ctx, step),
         |st| {
             #[cfg(feature = "memory")]
             {
@@ -687,4 +783,174 @@ pub fn refresh_after_update(state: &Path) -> Value {
             }
         },
     )
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::signing::testkit::{Server, keypair};
+
+    fn spec(version: &str) -> PluginSpec {
+        PluginSpec {
+            id: "test-multi",
+            name: "Test multi-file plugin",
+            purpose: "test",
+            trigger: "test",
+            platform: current_platform(),
+            version: version.to_string(),
+            abi_version: ABI_VERSION,
+            asset_name: "test-plugin.bin",
+            companions: &["companion.bin"],
+            estimated_bytes: 16,
+            install_kind: InstallKind::PluginDir,
+            release_base_url: "https://example.invalid",
+            job_kind: "test.download",
+            pinned_sha256: None,
+        }
+    }
+
+    #[test]
+    fn downloads_are_fetched_before_live_workers_are_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let (pkcs8, public) = keypair();
+        let ctx = Ctx {
+            policy_file: Some(dir.path().join("policy.json")),
+            pinned: vec![public],
+            revoked: Vec::new(),
+        };
+        let spec = spec("2.0.0");
+        std::fs::create_dir_all(receipt::plugin_dir(&state, spec.id)).unwrap();
+        std::fs::write(spec.binary_path(&state), b"old-main").unwrap();
+        let sign = |name: &str, bytes: &[u8]| {
+            crate::signing::sign_detached(&pkcs8, name, "2.0.0", &footnote_core::hash(bytes))
+                .unwrap()
+        };
+        let main_sig = sign("test-plugin.bin", b"new-main");
+        let comp_sig = sign("companion.bin", b"new-comp");
+        let server = Server::start(move |base: &str| {
+            let mut assets = Vec::new();
+            let mut routes = Vec::new();
+            for (name, bytes, sig) in [
+                ("test-plugin.bin", &b"new-main"[..], &main_sig),
+                ("companion.bin", &b"new-comp"[..], &comp_sig),
+            ] {
+                let sum = format!("{}  {name}\n", footnote_core::hash(bytes));
+                for (file, body) in [
+                    (name.to_string(), bytes.to_vec()),
+                    (format!("{name}.sha256"), sum.into_bytes()),
+                    (format!("{name}.sig"), sig.clone().into_bytes()),
+                ] {
+                    assets
+                        .push(json!({"name": file, "direct_asset_url": format!("{base}/{file}")}));
+                    routes.push((format!("/{file}"), body));
+                }
+            }
+            let rel = json!({"tag_name": "v2.0.0", "assets": {"links": assets}});
+            routes.push(("/release".to_string(), rel.to_string().into_bytes()));
+            routes
+        });
+        let url = format!("{}/release", server.base);
+        let mut refresh = Refresh::default();
+        let at_restart = std::cell::RefCell::new(Vec::new());
+        let out = refresh_staged_with(
+            &state,
+            std::slice::from_ref(&spec),
+            ctx.policy_file.clone(),
+            |_| true,
+            |_| {
+                *at_restart.borrow_mut() = server.hits();
+                Ok(json!({"stopped": 1}))
+            },
+            |s, step| refresh.step(&state, s, &url, &ctx, step),
+            |_| false,
+        );
+        let hits = at_restart.into_inner();
+        for file in ["/test-plugin.bin", "/companion.bin"] {
+            assert!(hits.contains(&file.to_string()), "{file}: {hits:?} {out}");
+        }
+        assert_eq!(out["upgraded"][0]["id"], spec.id, "{out}");
+        assert_eq!(
+            std::fs::read(spec.binary_path(&state)).unwrap(),
+            b"new-main"
+        );
+    }
+
+    #[test]
+    fn workers_keep_running_when_the_download_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let ctx = Ctx {
+            policy_file: Some(dir.path().join("policy.json")),
+            pinned: Vec::new(),
+            revoked: Vec::new(),
+        };
+        let spec = spec("2.0.0");
+        std::fs::create_dir_all(receipt::plugin_dir(&state, spec.id)).unwrap();
+        std::fs::write(spec.binary_path(&state), b"old-main").unwrap();
+        let server = Server::start(|_| Vec::new());
+        let url = format!("{}/release", server.base);
+        let mut refresh = Refresh::default();
+        let out = refresh_staged_with(
+            &state,
+            std::slice::from_ref(&spec),
+            ctx.policy_file.clone(),
+            |_| true,
+            |_| panic!("workers must not stop before the files are here"),
+            |s, step| refresh.step(&state, s, &url, &ctx, step),
+            |_| false,
+        );
+        assert_eq!(out["failed"][0]["id"], spec.id, "{out}");
+        assert_eq!(
+            std::fs::read(spec.binary_path(&state)).unwrap(),
+            b"old-main"
+        );
+    }
+
+    #[test]
+    fn a_dangling_link_is_not_reported_as_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let spec = spec("1.0.0");
+        std::fs::create_dir_all(receipt::plugin_dir(&state, spec.id)).unwrap();
+        let link = spec.binary_path(&state);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        #[cfg(windows)]
+        {
+            // A junction needs no privilege; removing its target leaves it dangling.
+            let target = dir.path().join("gone");
+            std::fs::create_dir(&target).unwrap();
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            std::fs::remove_dir(&target).unwrap();
+        }
+        let removed = remove_files(&state, &spec, false);
+        let left = std::fs::symlink_metadata(&link).is_ok();
+        assert!(
+            !(removed && left),
+            "a link still there was reported removed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_companion_in_another_letter_case_is_not_a_stray() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let spec = PluginSpec {
+            companions: &["companion.dll"],
+            ..spec("1.0.0")
+        };
+        let folder = receipt::plugin_dir(&state, spec.id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Companion.DLL"), b"keep").unwrap();
+        remove_strays(&state, &spec);
+        assert!(folder.join("Companion.DLL").is_file());
+    }
 }
