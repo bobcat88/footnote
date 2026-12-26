@@ -168,6 +168,10 @@ name = "daemon"
 path = "tests/daemon.rs"
 
 [[test]]
+name = "daemon_recall_burst"
+path = "tests/daemon_recall_burst.rs"
+
+[[test]]
 name = "hook"
 path = "tests/hook.rs"
 
