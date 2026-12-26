@@ -40,6 +40,7 @@ section is also its GitHub release notes.
 - **`code_unresolved` limits and clearer dead-code results:** `op=unresolved` now obeys `limit` (default 50, max 200), `op=dead` notes it is COBOL-only, and `tools/list` drops from 3,993 to 3,967 bytes (#1092, !783).
 - **Removed about 3,000 lines of dead code:** Unwired cascade and routing experiments are gone, and privacy, HTML sanitizer and prompt-budget tests now exercise the shipped code (#1091, !782).
 - **Launcher cleanup and shared helpers:** Removed 13 dead CSS classes, 2 unused tokens, dead props and test-only exports, 6 unused allowlist entries, and duplicate `public/favicon.png`; broke the `Sidebar`/`App` cycle, paused Enterprise tour glow when idle, and shared `is_valid_npm_part`, `is_not_found`, `table_exists`, and `eval_fr_en_memory.py` metrics (#1093, !789).
+- **Recorded hybrid per-source ranking and agreement study:** Benchmarked post-fusion multi-chunk aggregation and a fixed top-20 query-text agreement residual across held-out corpora and kept the existing hybrid ranker unchanged after neither arm cleared all pre-registered gates (#1094, LIB-49).
 
 ## 0.42.1 - 2026-12-26
 
