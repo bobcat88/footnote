@@ -2559,6 +2559,50 @@ pub(crate) fn spawn_precise_upgrade(root: &Path) -> Result<()> {
     spawn_background_for_root(&["code-index", "--precise-upgrade"], root)
 }
 
+/// The text of `--plan`: `-` reads `stdin`, anything else a regular file reached through no link. Both are capped.
+#[cfg(feature = "code")]
+fn read_refactor_plan(p: &Path, stdin: impl std::io::Read) -> Result<String> {
+    use anyhow::Context as _;
+    use std::io::Read as _;
+    let bytes = if p == Path::new("-") {
+        let mut bytes = Vec::new();
+        stdin
+            .take(footnote_core::MAX_FILE + 1)
+            .read_to_end(&mut bytes)
+            .context("failed to read JSON refactor plan from stdin")?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= footnote_core::MAX_FILE,
+            "refactor plan on stdin exceeds 16 MiB"
+        );
+        bytes
+    } else {
+        footnote_core::bounded_read(p)
+            .with_context(|| format!("failed to read refactor plan `{}`", p.display()))?
+    };
+    String::from_utf8(bytes).context("refactor plan must be UTF-8")
+}
+
+/// Writes the `--out` plan file whole, through no link.
+#[cfg(feature = "code")]
+fn write_refactor_plan(out: &Path, body: &str) -> Result<()> {
+    use anyhow::Context as _;
+    use std::path::Component;
+    footnote_core::no_links(out)
+        .with_context(|| format!("refusing symlink/reparse point `{}`", out.display()))?;
+    // The atomic writer refuses `..`; folding it by name is sound because no component may be a link.
+    let mut clean = PathBuf::new();
+    for part in std::path::absolute(out)?.components() {
+        match part {
+            Component::ParentDir => {
+                clean.pop();
+            }
+            part => clean.push(part),
+        }
+    }
+    crate::atomic::write_bytes_atomic(&clean, body.as_bytes())
+        .with_context(|| format!("failed to write refactor plan `{}`", out.display()))
+}
+
 #[cfg(feature = "code")]
 #[allow(clippy::too_many_arguments)]
 fn code_refactor(
@@ -2573,21 +2617,9 @@ fn code_refactor(
 ) -> Result<Value> {
     use anyhow::Context as _;
     use footnote_code::{RefactorKind, RefactorPlan, apply_plan, plan_refactor};
-    use std::io::Read as _;
 
     let (abs_root, plan) = if let Some(p) = plan_path {
-        let raw = if p == Path::new("-") {
-            let mut s = String::new();
-            std::io::stdin()
-                .read_to_string(&mut s)
-                .context("failed to read JSON refactor plan from stdin")?;
-            s
-        } else {
-            footnote_core::no_links(p)
-                .with_context(|| format!("refusing symlink/reparse point `{}`", p.display()))?;
-            std::fs::read_to_string(p)
-                .with_context(|| format!("failed to read refactor plan `{}`", p.display()))?
-        };
+        let raw = read_refactor_plan(p, std::io::stdin().lock())?;
         let parsed_val: Value =
             serde_json::from_str(&raw).context("refactor plan must be valid JSON")?;
         let plan = RefactorPlan::from_json(&parsed_val)?;
@@ -2614,20 +2646,7 @@ fn code_refactor(
     };
 
     if let Some(out) = out_path {
-        let check_output = || {
-            footnote_core::no_links(out)
-                .with_context(|| format!("refusing symlink/reparse point `{}`", out.display()))
-        };
-        check_output()?;
-        if let Some(parent) = out.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-            check_output()?;
-        }
-        let body = serde_json::to_string_pretty(&plan.to_json())?;
-        std::fs::write(out, body)
-            .with_context(|| format!("failed to write refactor plan `{}`", out.display()))?;
+        write_refactor_plan(out, &serde_json::to_string_pretty(&plan.to_json())?)?;
     }
 
     if apply {
@@ -3684,6 +3703,71 @@ mod bypass_clap_tests {
         ] {
             assert!(cli_fast_path(args).is_none(), "{args:?}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "code"))]
+mod refactor_io_tests {
+    use super::{read_refactor_plan, write_refactor_plan};
+    use std::path::Path;
+
+    const OVER: usize = footnote_core::MAX_FILE as usize + 1;
+
+    #[test]
+    fn refactor_plan_reads_a_small_file_and_stdin() {
+        let t = tempfile::tempdir().unwrap();
+        let plan = t.path().canonicalize().unwrap().join("plan.json");
+        std::fs::write(&plan, "{}").unwrap();
+        assert_eq!(read_refactor_plan(&plan, std::io::empty()).unwrap(), "{}");
+        let stdin = read_refactor_plan(Path::new("-"), &b"{}"[..]).unwrap();
+        assert_eq!(stdin, "{}");
+    }
+
+    #[test]
+    fn refactor_plan_rejects_oversized_file_and_stdin() {
+        let t = tempfile::tempdir().unwrap();
+        let plan = t.path().canonicalize().unwrap().join("plan.json");
+        std::fs::write(&plan, vec![b' '; OVER]).unwrap();
+        assert!(read_refactor_plan(&plan, std::io::empty()).is_err());
+        let stdin = vec![b' '; OVER];
+        assert!(read_refactor_plan(Path::new("-"), stdin.as_slice()).is_err());
+    }
+
+    #[test]
+    fn refactor_plan_and_out_reject_a_symlinked_file() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let real = dir.join("real.json");
+        let link = dir.join("plan.json");
+        std::fs::write(&real, "{}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&real, &link).is_err() {
+            return; // no symlink privilege on this machine
+        }
+        assert!(read_refactor_plan(&link, std::io::empty()).is_err());
+        assert!(write_refactor_plan(&link, "[]").is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{}");
+    }
+
+    /// A replaced file leaves its other hard link alone; a write in place would change both.
+    #[test]
+    fn refactor_out_replaces_the_file_instead_of_writing_in_place() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let out = dir.join("nested").join("plan.json");
+        write_refactor_plan(&out, "old").unwrap();
+        let other = dir.join("other.json");
+        std::fs::hard_link(&out, &other).unwrap();
+        let through_parent = dir
+            .join("nested")
+            .join("..")
+            .join("nested")
+            .join("plan.json");
+        write_refactor_plan(&through_parent, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
     }
 }
 

@@ -100,6 +100,9 @@ fn collect_skill_entries(folders: &[PathBuf]) -> Result<(Map<String, Value>, usi
     let mut skipped = 0;
     for folder in folders {
         ensure!(folder.is_dir(), "{} is not a folder", folder.display());
+        // The folder the user names may be a link (a dotfiles setup); nothing under it may be.
+        let real =
+            fs::canonicalize(folder).with_context(|| format!("resolve {}", folder.display()))?;
         for e in walkdir::WalkDir::new(folder)
             .into_iter()
             .filter_entry(|e| {
@@ -110,8 +113,13 @@ fn collect_skill_entries(folders: &[PathBuf]) -> Result<(Map<String, Value>, usi
             if e.file_name() != "SKILL.md" {
                 continue;
             }
-            let Some((name, desc)) = fs::read_to_string(e.path())
+            let Some((name, desc)) = e
+                .path()
+                .strip_prefix(folder)
                 .ok()
+                .filter(|_| !e.path_is_symlink())
+                .and_then(|rel| footnote_core::bounded_read(&real.join(rel)).ok())
+                .and_then(|bytes| String::from_utf8(bytes).ok())
                 .as_deref()
                 .and_then(front_matter)
             else {
@@ -1017,6 +1025,69 @@ mod tests {
         );
         assert_eq!(front_matter("---\nname: x\n---\n"), None);
         assert_eq!(front_matter("no front matter"), None);
+    }
+
+    #[test]
+    fn scan_skips_oversized_skill_files() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("big");
+        fs::create_dir_all(&dir).unwrap();
+        let mut body = b"---\nname: big\ndescription: Too big.\n---\n".to_vec();
+        body.resize(footnote_core::MAX_FILE as usize + 1, b'x');
+        fs::write(dir.join("SKILL.md"), body).unwrap();
+        let (found, skipped) = collect_skill_entries(&[t.path().to_path_buf()]).unwrap();
+        assert!(found.is_empty(), "oversized SKILL.md was read");
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn scan_skips_symlinked_skill_files() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside.md");
+        fs::write(&outside, "---\nname: linked\ndescription: Linked.\n---\n").unwrap();
+        let root = t.path().join("root");
+        fs::create_dir_all(root.join("linked")).unwrap();
+        let link = root.join("linked").join("SKILL.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&outside, &link).is_err() {
+            return; // no symlink privilege on this machine
+        }
+        let (found, _) = collect_skill_entries(&[root]).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// The folder the user names may itself be a link (a dotfiles setup); links under it are not followed.
+    #[test]
+    fn scan_reads_skills_under_a_linked_root_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        fs::create_dir_all(real.join("one")).unwrap();
+        fs::write(
+            real.join("one").join("SKILL.md"),
+            "---\nname: one\ndescription: One.\n---\n",
+        )
+        .unwrap();
+        let link = t.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&link, &real])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let (found, skipped) = collect_skill_entries(std::slice::from_ref(&link)).unwrap();
+        assert_eq!((found.len(), skipped), (1, 0));
+        assert_eq!(
+            found["one"]["path"],
+            json!(link.join("one").join("SKILL.md"))
+        );
     }
 
     #[test]
