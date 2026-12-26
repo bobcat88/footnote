@@ -9,7 +9,7 @@ rust-version.workspace = true
 autotests = false
 
 [features]
-encryption = ["footnote-search/encryption", "dep:getrandom", "dep:zeroize", "dep:windows-sys"]
+encryption = ["footnote-search/encryption", "dep:constant_time_eq", "dep:getrandom", "dep:zeroize", "dep:windows-sys"]
 # Unwired recall prototypes (#67): abstention, adaptive_depth, intent, provenance, relations.
 experimental-memory = []
 
@@ -22,6 +22,7 @@ rusqlite.workspace = true
 serde_json.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
+constant_time_eq = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 

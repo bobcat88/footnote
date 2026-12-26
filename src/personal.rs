@@ -29,6 +29,9 @@ pub enum PersonalAction {
         store: PathBuf,
     },
     /// Explicitly print the recovery key as text. Protect terminal history and redirected output.
+    ///
+    /// Anyone holding this key can read a copy of the store. There is no confirmation flag: naming this command is the
+    /// confirmation, so existing scripts that pipe the key keep working. To keep it off the screen as text, use recovery-qr.
     RecoveryText {
         #[arg(long)]
         store: PathBuf,
@@ -99,7 +102,7 @@ fn render_qr(output: &mut impl Write, width: usize, modules: &[u8]) -> Result<()
 }
 
 pub fn run(action: &PersonalAction) -> Result<()> {
-    crate::app::keep_heap_out_of_crash_reports();
+    crate::app::keep_heap_out_of_crash_reports()?;
     match action {
         PersonalAction::Use { store } => {
             drop(personal_store::open_existing(store, false)?); // unlocks now, or fails before anything changes

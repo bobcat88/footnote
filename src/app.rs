@@ -76,16 +76,32 @@ pub(crate) fn personal_dir(path: &Path) -> Option<&Path> {
 
 /// A process that opens an encrypted store holds decrypted memory in its heap: Windows Error Reporting must leave the heap out of
 /// any crash report it writes for this process (#173). Set once, for the life of the process; other processes are not affected.
+/// A refusal by Windows is warned about once and returned to every caller, who decides whether to go on.
 #[cfg(all(feature = "encryption", windows))]
-pub(crate) fn keep_heap_out_of_crash_reports() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+pub(crate) fn keep_heap_out_of_crash_reports() -> Result<()> {
+    static HRESULT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    wer_flag_result(*HRESULT.get_or_init(|| {
         use windows_sys::Win32::System::ErrorReporting::{
             WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags,
         };
         // SAFETY: plain Win32 call with a constant flag; it affects only this process's future crash reports.
-        unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
-    });
+        let hr = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+        if let Err(e) = wer_flag_result(hr) {
+            eprintln!("footnote: warning: {e}");
+        }
+        hr
+    }))
+}
+
+/// `WerSetFlags` succeeded only on `S_OK`.
+#[cfg(all(feature = "encryption", windows))]
+fn wer_flag_result(hr: i32) -> Result<()> {
+    if hr != 0 {
+        bail!(
+            "WerSetFlags failed (HRESULT 0x{hr:08X}): a Windows crash report could include decrypted memory"
+        );
+    }
+    Ok(())
 }
 
 #[path = "reader_pool.rs"]
@@ -102,7 +118,8 @@ pub fn open(path: &Path, write: bool) -> Result<rusqlite::Connection> {
     if let Some(dir) = personal_dir(path) {
         #[cfg(all(feature = "encryption", windows))]
         {
-            keep_heap_out_of_crash_reports();
+            // Warned about inside; an ordinary open goes on, `footnote personal` refuses.
+            let _ = keep_heap_out_of_crash_reports();
             return footnote_memory::personal_store::open_existing(dir, write);
         }
         #[cfg(not(all(feature = "encryption", windows)))]
@@ -3198,6 +3215,15 @@ fn run_cli(cli: Cli) {
 #[cfg(all(test, feature = "encryption", windows))]
 mod crash_report_tests {
     #[test]
+    fn only_a_zero_hresult_counts_as_the_heap_flag_being_set() {
+        assert!(super::wer_flag_result(0).is_ok());
+        for hr in [1, 0x8007_0057_u32.cast_signed()] {
+            let err = super::wer_flag_result(hr).unwrap_err().to_string();
+            assert!(err.contains("WerSetFlags"), "{err}");
+        }
+    }
+
+    #[test]
     fn personal_command_keeps_the_heap_out_of_crash_reports() {
         use windows_sys::Win32::System::ErrorReporting::{
             WER_FAULT_REPORTING_FLAG_NOHEAP, WerGetFlags,
@@ -3236,7 +3262,7 @@ mod crash_report_tests {
             WER_FAULT_REPORTING_FLAG_NOHEAP, WerGetFlags,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        super::keep_heap_out_of_crash_reports();
+        super::keep_heap_out_of_crash_reports().unwrap();
         let mut flags = 0;
         // SAFETY: reads this process's own WER flags into a local.
         let hr = unsafe { WerGetFlags(GetCurrentProcess(), &mut flags) };
