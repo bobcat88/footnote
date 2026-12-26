@@ -63,6 +63,24 @@ CRATE_DIR_TO_PACKAGE = {
     "sqlcipher-rust": "footnote-sqlcipher-rust",
 }
 
+# The `-p footnote` alternate-feature clippy passes of rust-scoped mode ("none" is --no-default-features alone).
+ALT_FEATURE_PASSES = ("library", "memory", "code", "none")
+
+# The passes that compile each crate, from the dependency graph in the manifests (test_gate_scope checks it against them).
+CRATE_ALT_PASSES: dict[str, tuple[str, ...]] = {
+    "core": ALT_FEATURE_PASSES,
+    "search": ALT_FEATURE_PASSES,
+    "fellowship": ALT_FEATURE_PASSES,
+    "prose-lint": ALT_FEATURE_PASSES,
+    "library": ("library",),
+    "memory": ("memory",),
+    "code": ("code",),
+    "sqlcipher-rust": (),
+}
+
+# Paths the root package's release build never reads (besides Rust tests and docs).
+OUTSIDE_RELEASE_BUILD_PREFIXES = ("apps/launcher/", "site/", "scripts/lint_launcher")
+
 FORCE_FULL_EXACT = frozenset(
     {
         "scripts/_common.py",
@@ -258,12 +276,36 @@ def _is_rust_test_only_path(path: str) -> bool:
 
 
 def needs_release_check(paths: list[str]) -> bool:
-    """True unless every non-doc change is strictly under tests/ or crates/*/tests/."""
+    """True unless every non-doc change is a Rust test, a Python script or a Launcher/site file."""
     normed = [_norm(p) for p in paths]
-    non_doc = [p for p in normed if not is_docs_only([p])]
+    return any(
+        not (
+            _is_rust_test_only_path(p)
+            or p.startswith(OUTSIDE_RELEASE_BUILD_PREFIXES)
+            or (p.startswith("scripts/") and p.endswith(".py"))
+        )
+        for p in normed
+        if not is_docs_only([p])
+    )
+
+
+def alt_feature_passes(paths: list[str]) -> list[str]:
+    """The alternate-feature clippy passes whose compile inputs the change can reach.
+
+    Fail-closed: every pass runs unless each non-doc path is under src/ or tests/ of a known crate. `-p footnote` never
+    compiles a dependency's tests/.
+    """
+    non_doc = [p for p in map(_norm, paths) if not is_docs_only([p])]
     if not non_doc:
-        return False
-    return any(not _is_rust_test_only_path(p) for p in non_doc)
+        return list(ALT_FEATURE_PASSES)
+    selected: set[str] = set()
+    for p in non_doc:
+        parts = p.split("/")
+        if len(parts) < 4 or parts[0] != "crates" or parts[1] not in CRATE_ALT_PASSES or parts[2] not in ("src", "tests"):
+            return list(ALT_FEATURE_PASSES)
+        if parts[2] == "src":
+            selected.update(CRATE_ALT_PASSES[parts[1]])
+    return [name for name in ALT_FEATURE_PASSES if name in selected]
 
 
 def changed_rust_packages(paths: list[str]) -> list[str]:
@@ -291,6 +333,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": True,
             "run_release_check": True,
             "run_python": True,
+            "alt_features": list(ALT_FEATURE_PASSES),
             "changed_packages": [],
         }
 
@@ -302,6 +345,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": False,
             "run_release_check": False,
             "run_python": False,
+            "alt_features": [],
             "changed_packages": [],
         }
 
@@ -317,6 +361,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
                 "run_encryption": False,
                 "run_release_check": False,
                 "run_python": False,
+                "alt_features": [],
                 "changed_packages": [],
             }
 
@@ -328,6 +373,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": True,
             "run_release_check": True,
             "run_python": True,
+            "alt_features": list(ALT_FEATURE_PASSES),
             "changed_packages": changed_rust_packages(normed),
         }
 
@@ -339,6 +385,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": False,
             "run_release_check": False,
             "run_python": True,
+            "alt_features": [],
             "changed_packages": [],
         }
 
@@ -350,6 +397,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
             "run_encryption": False,
             "run_release_check": False,
             "run_python": False,
+            "alt_features": [],
             "changed_packages": [],
         }
 
@@ -360,6 +408,7 @@ def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = Non
         "run_encryption": needs_encryption(normed),
         "run_release_check": needs_release_check(normed),
         "run_python": True,
+        "alt_features": alt_feature_passes(normed),
         "changed_packages": changed_rust_packages(normed),
     }
 
@@ -404,6 +453,7 @@ def detect_from_git(root: Path = ROOT, base: str = "origin/main") -> dict[str, o
 def format_shell_env(plan: dict[str, object]) -> str:
     """Emit shell-safe KEY=VALUE assignments for scripts/check.sh."""
     pkgs = ",".join(str(p) for p in plan["changed_packages"])  # type: ignore[union-attr]
+    alts = ",".join(str(p) for p in plan["alt_features"])  # type: ignore[union-attr]
     lines = [
         f"MODE={plan['mode']}",
         f"RUN_RUST={1 if plan['run_rust'] else 0}",
@@ -411,6 +461,7 @@ def format_shell_env(plan: dict[str, object]) -> str:
         f"RUN_ENCRYPTION={1 if plan['run_encryption'] else 0}",
         f"RUN_RELEASE_CHECK={1 if plan['run_release_check'] else 0}",
         f"RUN_PYTHON={1 if plan['run_python'] else 0}",
+        f"ALT_FEATURES={alts}",
         f"CHANGED_PACKAGES={pkgs}",
     ]
     return "\n".join(lines) + "\n"
