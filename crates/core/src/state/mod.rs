@@ -323,6 +323,76 @@ pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<
     append_line_unchecked(path, line)
 }
 
+pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Days that rotated telemetry is kept: `FOOTNOTE_TELEMETRY_RETENTION_DAYS`, 45 to 60.
+pub const ENV_RETENTION_DAYS: &str = "FOOTNOTE_TELEMETRY_RETENTION_DAYS";
+pub const MIN_RETENTION_DAYS: u64 = 45;
+pub const MAX_RETENTION_DAYS: u64 = 60;
+
+/// The retention setting's value: out-of-range numbers are clamped, anything else means the 60-day default.
+#[must_use]
+pub fn retention_days_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(MAX_RETENTION_DAYS, |days| {
+            days.clamp(MIN_RETENTION_DAYS, MAX_RETENTION_DAYS)
+        })
+}
+
+#[must_use]
+pub fn retention_ms() -> u64 {
+    retention_days_from(std::env::var(ENV_RETENTION_DAYS).ok().as_deref()) * DAY_MS
+}
+
+/// The `"t"` (unix ms) of one log row.
+fn row_time(row: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(row).ok()?["t"].as_u64()
+}
+
+/// Drop rows older than `retention_ms` from `<path>.old`, the rotated generation of a log written by
+/// [`append_line_capped`], and delete it once none are left. The active log is not touched. Rows are in time order, so
+/// the first one decides: nothing is rewritten until it is a day past retention.
+pub fn prune_rotated_log(path: &Path, now_ms: u64, retention_ms: u64) -> std::io::Result<()> {
+    use std::io::BufRead as _;
+    let old = crate::with_suffix(path, ".old");
+    if !old.try_exists()? {
+        return Ok(());
+    }
+    crate::no_links(&old).map_err(std::io::Error::other)?;
+    let lock_file = open_lock_file(&crate::with_suffix(path, ".lock"))
+        .map_err(|e| e.downcast().unwrap_or_else(std::io::Error::other))?;
+    lock_file.lock()?;
+    let _guard = FileUnlockGuard(lock_file);
+    let open = || {
+        open_regular_read(&old)
+            .map(std::io::BufReader::new)
+            .map_err(std::io::Error::other)
+    };
+    let cutoff = now_ms.saturating_sub(retention_ms);
+    let mut first = Vec::new();
+    open()?.read_until(b'\n', &mut first)?;
+    if row_time(&first).is_some_and(|t| t >= cutoff.saturating_sub(DAY_MS)) {
+        return Ok(());
+    }
+    let mut reader = open()?;
+    let (mut row, mut kept) = (Vec::new(), Vec::new());
+    while read_bounded_line(&mut reader, &mut row, MAX_PRUNE_ROW_BYTES)?.is_some() {
+        if row_time(&row).is_some_and(|t| t >= cutoff) {
+            kept.extend_from_slice(&row);
+        }
+    }
+    drop(reader);
+    if kept.is_empty() {
+        std::fs::remove_file(&old)
+    } else {
+        write_atomic_private(&old, &kept).map_err(std::io::Error::other)
+    }
+}
+
+/// A longer row is not one Footnote wrote, and pruning drops it.
+const MAX_PRUNE_ROW_BYTES: usize = 64 * 1024;
+
 /// Discard bytes up to and including the next newline using only `reader`'s internal buffer,
 /// returning `Ok(None)` if more than `max_bytes` are read without seeing `\n`.
 pub fn discard_until_newline_bounded<R: std::io::BufRead>(

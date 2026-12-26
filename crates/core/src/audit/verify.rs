@@ -1,6 +1,8 @@
 //! Chain verification and repair of a log tail cut short by a crash.
 use super::crypto::{MacVersion, entry_hash, hmac_key, mac_version, verify_entry_mac};
-use super::{AuditHead, MAX_LINE_BYTES, UnlockGuard};
+use super::segment::{self, Link};
+use super::{AuditHead, MAX_LINE_BYTES, UnlockGuard, now_ms};
+use crate::state::{DAY_MS, MIN_RETENTION_DAYS};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
@@ -161,6 +163,7 @@ pub(super) fn last_entry(
         bail!("last audit line: no seq, hash, or prev");
     };
     let version = mac_version(&entry).context("last audit line")?;
+    let ts_ms = entry["ts_ms"].as_u64().unwrap_or(0);
     if seq == 0 {
         bail!("last audit line: seq must be at least 1");
     }
@@ -170,6 +173,7 @@ pub(super) fn last_entry(
     let hash = verify_entry_body(entry, &prev, declared_hash, version, key, &label)?;
     Ok(Some(AuditHead {
         seq,
+        ts_ms,
         hash,
         mac_version: version,
     }))
@@ -193,9 +197,42 @@ pub struct VerifyReport {
     pub legacy_partial: usize,
 }
 
-/// Recompute the chain like [`verify`], and count the entries whose MAC authenticates only part of the entry.
+/// Recompute the chain like [`verify`], and count the entries whose MAC authenticates only part of the entry. Sealed
+/// segments named by the log's boundary entry are verified too, back to the oldest one that retention kept.
 pub fn verify_detailed(path: &Path, key: Option<&[u8]>) -> Result<VerifyReport> {
-    let (head, _, legacy_partial) = verify_inner(path, key)?;
+    verify_detailed_at(path, key, now_ms())
+}
+
+pub(super) fn verify_detailed_at(
+    path: &Path,
+    key: Option<&[u8]>,
+    now_ms: u64,
+) -> Result<VerifyReport> {
+    let (head, mut legacy_partial, mut link) = verify_inner(path, key)?;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(previous) = link.take() {
+        let sealed = previous.path(path)?;
+        if !seen.insert(previous.name) {
+            bail!("audit segment boundaries form a loop");
+        }
+        if !sealed.try_exists()? {
+            // Only retention removes a segment, and never one this young.
+            if now_ms.saturating_sub(previous.last_ts_ms) > MIN_RETENTION_DAYS * DAY_MS {
+                break;
+            }
+            bail!("audit segment {} is missing", sealed.display());
+        }
+        let (before, legacy, earlier) = verify_inner(&sealed, key)
+            .with_context(|| format!("audit segment {}", sealed.display()))?;
+        if before.seq != previous.seq || before.hash != previous.hash {
+            bail!(
+                "audit segment {} does not end where the next one says it did",
+                sealed.display()
+            );
+        }
+        legacy_partial += legacy;
+        link = earlier;
+    }
     Ok(VerifyReport {
         entries: usize::try_from(head.seq).context("audit entry count")?,
         last_hash: head.hash,
@@ -203,7 +240,9 @@ pub fn verify_detailed(path: &Path, key: Option<&[u8]>) -> Result<VerifyReport> 
     })
 }
 
-fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64, usize)> {
+type Verified = (AuditHead, usize, Option<Link>);
+
+fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<Verified> {
     crate::no_links(path)?;
     let mut file = crate::state::open_regular_read(path)
         .with_context(|| format!("open audit log {}", path.display()))?;
@@ -212,14 +251,8 @@ fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64, usiz
     file.lock_shared()
         .with_context(|| format!("lock audit log {}", path.display()))?;
     let _guard = UnlockGuard(&mut file);
-    verify_inner_locked(_guard.0, key)
-}
-
-fn verify_inner_locked(file: &mut File, key: Option<&[u8]>) -> Result<(AuditHead, u64, usize)> {
-    file.seek(SeekFrom::Start(0))?;
-    let (head, legacy_partial) = verify_reader_locked(&mut *file, key)?;
-    let len = file.seek(SeekFrom::End(0))?;
-    Ok((head, len, legacy_partial))
+    _guard.0.seek(SeekFrom::Start(0))?;
+    verify_reader_locked(&mut *_guard.0, key)
 }
 
 pub(super) fn verify_prefix_locked(
@@ -228,10 +261,11 @@ pub(super) fn verify_prefix_locked(
     key: Option<&[u8]>,
 ) -> Result<(AuditHead, usize)> {
     file.seek(SeekFrom::Start(0))?;
-    verify_reader_locked((&mut *file).take(prefix_len), key)
+    let (head, legacy_partial, _) = verify_reader_locked((&mut *file).take(prefix_len), key)?;
+    Ok((head, legacy_partial))
 }
 
-fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<(AuditHead, usize)> {
+fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<Verified> {
     let key = key.map(hmac_key);
     let mut head = AuditHead::default();
     let mut reader = BufReader::new(input);
@@ -240,6 +274,7 @@ fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<(AuditH
     let mut buf = Vec::new();
     let mut number = 0_usize;
     let mut legacy_partial = 0_usize;
+    let mut link = None;
     loop {
         buf.clear();
         number += 1;
@@ -275,6 +310,10 @@ fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<(AuditH
             bail!("audit line {number}: legacy entry after versioned MAC");
         }
         let declared = entry["hash"].as_str().unwrap_or("").to_string();
+        let ts_ms = entry["ts_ms"].as_u64().unwrap_or(0);
+        if seq == 1 {
+            link = segment::link_of(&entry);
+        }
         let label = || format!("audit line {number}");
         let hash = verify_entry_body(entry, &head.hash, declared, version, key.as_ref(), &label)?;
         if key.is_some() && version == MacVersion::Legacy {
@@ -282,9 +321,10 @@ fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<(AuditH
         }
         head = AuditHead {
             seq,
+            ts_ms,
             hash,
             mac_version: version,
         };
     }
-    Ok((head, legacy_partial))
+    Ok((head, legacy_partial, link))
 }

@@ -17,6 +17,7 @@ use std::{
 };
 
 mod crypto;
+mod segment;
 #[cfg(test)]
 mod tests;
 mod verify;
@@ -164,6 +165,10 @@ pub struct Audit {
     head: AuditHead,
     file: Option<File>,
     known_len: Option<u64>,
+    /// Age past which the next append seals the segment.
+    rotate_after_ms: u64,
+    /// Time of the open segment's first entry, read once per opened file.
+    segment_start_ms: Option<u64>,
     #[cfg(unix)]
     known_id: Option<(u64, u64)>,
     #[cfg(windows)]
@@ -257,6 +262,20 @@ fn tighten_audit_permissions(path: &Path, meta: &std::fs::Metadata) -> Result<()
     Ok(())
 }
 
+/// The log was replaced (a rotation by another process) between opening it and checking it.
+#[derive(Debug)]
+struct Swapped(PathBuf);
+
+impl std::fmt::Display for Swapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "audit log {} changed while opening", self.0.display())
+    }
+}
+
+impl std::error::Error for Swapped {}
+
+const MAX_OPEN_ATTEMPTS: u8 = 8;
+
 fn open_audit_file(path: &Path) -> Result<File> {
     let file = match open_audit_options(true).open(path) {
         Ok(file) => file,
@@ -275,7 +294,7 @@ fn open_audit_file(path: &Path) -> Result<File> {
     #[cfg(not(any(unix, windows)))]
     let id = None;
     if !path_matches_open_file(path, id)? {
-        bail!("audit log {} changed while opening", path.display());
+        return Err(Swapped(path.to_path_buf()).into());
     }
     tighten_audit_permissions(path, &meta)?;
     Ok(file)
@@ -346,6 +365,8 @@ fn path_matches_open_file(path: &Path, _known_id: Option<()>) -> Result<bool> {
 
 struct AuditHead {
     seq: u64,
+    /// `ts_ms` of the head entry.
+    ts_ms: u64,
     hash: String,
     mac_version: MacVersion,
 }
@@ -354,6 +375,7 @@ impl Default for AuditHead {
     fn default() -> Self {
         Self {
             seq: 0,
+            ts_ms: 0,
             hash: GENESIS.to_string(),
             mac_version: MacVersion::Legacy,
         }
@@ -361,6 +383,34 @@ impl Default for AuditHead {
 }
 
 use crate::state::FileUnlockGuard as UnlockGuard;
+
+/// One log line, newline included, with its MAC and chain hash.
+fn encode_entry(
+    key: Option<&ring::hmac::Key>,
+    prev: &str,
+    entry: &Value,
+) -> Result<(Vec<u8>, Option<String>, String)> {
+    // Encoded once: the MAC and then the chain hash are spliced in where their keys sort.
+    let mut payload = serde_json::to_vec(entry).context("serialize audit entry")?;
+    let mac = match key {
+        Some(key) => {
+            let mac = mac_of_encoded(key, &payload);
+            insert_field(&mut payload, ",\"mac_version\":", "mac", &mac)?;
+            Some(mac)
+        }
+        None => None,
+    };
+    // Hash covers the previous link plus the entry body (mac included).
+    let entry_hash = chain_hash(prev, &payload);
+    let anchor = if mac.is_some() {
+        ",\"mac\":"
+    } else {
+        ",\"ok\":"
+    };
+    insert_field(&mut payload, anchor, "hash", &entry_hash)?;
+    payload.push(b'\n');
+    Ok((payload, mac, entry_hash))
+}
 
 fn verify_and_prepare_existing(
     file: &mut File,
@@ -379,7 +429,7 @@ fn verify_and_prepare_existing(
         .with_context(|| format!("lock audit log {}", path.display()))?;
     let locked = UnlockGuard(file);
     if !path_matches_open_file(path, id)? {
-        bail!("audit log {} changed while opening", path.display());
+        return Err(Swapped(path.to_path_buf()).into());
     }
     let torn_offset = torn_tail_offset(locked.0)?;
     let prefix_len = match torn_offset {
@@ -405,9 +455,34 @@ fn verify_and_prepare_existing(
 }
 
 impl Audit {
+    /// Drop the cached handle, so the next use reopens the path.
+    fn forget_file(&mut self) {
+        self.file = None;
+        self.known_len = None;
+        #[cfg(any(unix, windows))]
+        {
+            self.known_id = None;
+        }
+    }
+
     /// Open (or create) the log, verifying any existing chain first. A broken
     /// chain refuses to serve: an unaccountable session must not start.
     pub fn open(path: &Path, key: Option<Vec<u8>>) -> Result<Self> {
+        let mut attempts = 1;
+        loop {
+            match Self::open_once(path, key.clone()) {
+                Err(e) if e.is::<Swapped>() && attempts < MAX_OPEN_ATTEMPTS => attempts += 1,
+                opened => {
+                    if opened.is_ok() {
+                        segment::prune_segments(path, now_ms(), crate::state::retention_ms());
+                    }
+                    return opened;
+                }
+            }
+        }
+    }
+
+    fn open_once(path: &Path, key: Option<Vec<u8>>) -> Result<Self> {
         crate::no_links(path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -461,6 +536,8 @@ impl Audit {
             head,
             file: Some(file),
             known_len,
+            rotate_after_ms: segment::SEGMENT_MS,
+            segment_start_ms: None,
             #[cfg(any(unix, windows))]
             known_id,
             #[cfg(test)]
@@ -544,9 +621,10 @@ impl Audit {
         // The `no_links` walk runs when the log is (re)opened below, and `path_matches_open_file` verifies under `file.lock()`
         // so a rotation or swap before or while waiting for the lock is detected before appending.
         let mut attempts = 0_u8;
+        let mut sealed = false;
         let locked = loop {
             attempts += 1;
-            if attempts > 8 {
+            if attempts > MAX_OPEN_ATTEMPTS {
                 bail!(
                     "audit log {} changed repeatedly under lock",
                     self.path.display()
@@ -554,12 +632,16 @@ impl Audit {
             }
             if self.file.is_none() {
                 crate::no_links(&self.path)?;
-                let file = open_audit_file(&self.path)?;
+                let file = match open_audit_file(&self.path) {
+                    Err(e) if e.is::<Swapped>() => continue,
+                    file => file?,
+                };
                 #[cfg(any(unix, windows))]
                 {
                     self.known_id = file_id(&file);
                 }
                 self.known_len = None;
+                self.segment_start_ms = None;
                 self.file = Some(file);
             }
             let file = self
@@ -571,37 +653,61 @@ impl Audit {
             let guard = UnlockGuard(file);
             if !path_matches_open_file(&self.path, self.known_id)? {
                 drop(guard);
-                self.file = None;
-                self.known_len = None;
-                #[cfg(any(unix, windows))]
-                {
-                    self.known_id = None;
-                }
+                self.forget_file();
                 continue;
+            }
+            let cur_len = guard.0.seek(SeekFrom::End(0))?;
+            if self.known_len != Some(cur_len) {
+                self.known_len = None;
+                // Another session may have been killed mid-write since this log was opened.
+                if let Some(offset) = torn_tail_offset(guard.0)? {
+                    drop_torn_tail(guard.0, offset, &self.path)?;
+                }
+                ensure_trailing_newline(guard.0)?;
+                self.head = last_entry(guard.0, self.key.as_deref())?.unwrap_or_default();
+            }
+            if self.head.mac_version == MacVersion::FullEntry && self.key.is_none() {
+                bail!(
+                    "audit log {} requires a MAC key to append",
+                    self.path.display()
+                );
+            }
+            if self.head.seq > 1 && !sealed {
+                if self.segment_start_ms.is_none() {
+                    self.segment_start_ms = segment::start_ms(guard.0)?;
+                }
+                let due = self
+                    .segment_start_ms
+                    .is_some_and(|start| now_ms().saturating_sub(start) >= self.rotate_after_ms);
+                if due {
+                    match segment::seal(guard.0, &self.path, &self.head, self.key.as_deref()) {
+                        Ok(()) => {
+                            sealed = true;
+                            drop(guard);
+                            self.forget_file();
+                            segment::prune_segments(
+                                &self.path,
+                                now_ms(),
+                                crate::state::retention_ms(),
+                            );
+                            continue;
+                        }
+                        // Retention is housekeeping: the call is still logged, in the old segment.
+                        Err(e) => {
+                            eprintln!("footnote: audit log not rotated: {e:#}");
+                            self.rotate_after_ms = u64::MAX;
+                        }
+                    }
+                }
             }
             break guard;
         };
-        let cur_len = locked.0.seek(SeekFrom::End(0))?;
-        if self.known_len != Some(cur_len) {
-            self.known_len = None;
-            // Another session may have been killed mid-write since this log was opened.
-            if let Some(offset) = torn_tail_offset(locked.0)? {
-                drop_torn_tail(locked.0, offset, &self.path)?;
-            }
-            ensure_trailing_newline(locked.0)?;
-            self.head = last_entry(locked.0, self.key.as_deref())?.unwrap_or_default();
-        }
-        if self.head.mac_version == MacVersion::FullEntry && self.key.is_none() {
-            bail!(
-                "audit log {} requires a MAC key to append",
-                self.path.display()
-            );
-        }
         // Everything below depends on the head read under the lock, so it stays inside it.
         let seq = self.head.seq + 1;
+        let ts_ms = now_ms();
         let mut entry = json!({
             "seq": seq,
-            "ts_ms": now_ms(),
+            "ts_ms": ts_ms,
             "session": session,
             "tool": tool,
             "args_sha256": args_sha256,
@@ -618,25 +724,8 @@ impl Audit {
         if self.key.is_some() {
             entry["mac_version"] = json!(FULL_ENTRY_MAC_VERSION);
         }
-        // Encoded once: the MAC and then the chain hash are spliced in where their keys sort.
-        let mut payload = serde_json::to_vec(&entry).context("serialize audit entry")?;
-        let mac = match &self.key {
-            Some(key) => {
-                let mac = mac_of_encoded(key, &payload);
-                insert_field(&mut payload, ",\"mac_version\":", "mac", &mac)?;
-                Some(mac)
-            }
-            None => None,
-        };
-        // Hash covers the previous link plus the entry body (mac included).
-        let entry_hash = chain_hash(&self.head.hash, &payload);
-        let anchor = if mac.is_some() {
-            ",\"mac\":"
-        } else {
-            ",\"ok\":"
-        };
-        insert_field(&mut payload, anchor, "hash", &entry_hash)?;
-        payload.push(b'\n');
+        let (payload, mac, entry_hash) =
+            encode_entry(self.key.as_deref(), &self.head.hash, &entry)?;
         self.known_len = None;
         // Not opened for append (Windows refuses `set_len` on such a handle), so land at the end explicitly.
         let cur_len = locked.0.seek(SeekFrom::End(0))?;
@@ -661,6 +750,7 @@ impl Audit {
 
         self.head = AuditHead {
             seq,
+            ts_ms,
             hash: entry_hash,
             mac_version: if mac.is_some() {
                 MacVersion::FullEntry
