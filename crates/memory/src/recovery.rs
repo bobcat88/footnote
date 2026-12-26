@@ -86,8 +86,26 @@ pub fn decode(input: &str) -> Result<Zeroizing<[u8; 32]>> {
         *dest = hex_pair(pair[0], pair[1])
             .ok_or_else(|| anyhow::anyhow!("invalid recovery key encoding"))?;
     }
-    if given != checksum(&key) {
+    if !constant_time_eq::constant_time_eq(&given, &checksum(&key)) {
         bail!("recovery key checksum does not match");
     }
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_a_checksum_wrong_in_any_position() {
+        let valid = encode(&[0x23; 32]);
+        assert_eq!(*decode(&valid).unwrap(), [0x23; 32]);
+        for at in valid.len() - 16..valid.len() {
+            let mut bad = valid.to_string();
+            let other = if &bad[at..=at] == "0" { "1" } else { "0" };
+            bad.replace_range(at..=at, other);
+            let err = decode(&bad).expect_err("changed checksum accepted");
+            assert_eq!(err.to_string(), "recovery key checksum does not match");
+        }
+    }
 }

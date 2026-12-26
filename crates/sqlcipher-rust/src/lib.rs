@@ -392,6 +392,9 @@ unsafe extern "C" fn provider_hmac(
     })
 }
 
+/// Longest key `provider_kdf` derives.
+const MAX_KDF_SZ: usize = 1024;
+
 unsafe extern "C" fn provider_kdf(
     _ctx: *mut c_void,
     algorithm: c_int,
@@ -420,7 +423,8 @@ unsafe extern "C" fn provider_kdf(
         let Ok(out_len) = usize::try_from(key_sz) else {
             return SQLITE_ERROR;
         };
-        if out_len == 0 || key.is_null() {
+        // Bound the heap fallback below: SQLCipher asks for 32 bytes, so a huge `key_sz` is a bug or an attack.
+        if out_len == 0 || out_len > MAX_KDF_SZ || key.is_null() {
             return SQLITE_ERROR;
         }
 
@@ -467,6 +471,13 @@ unsafe extern "C" fn provider_kdf(
 
         SQLITE_OK
     })
+}
+
+/// Compare AES keys without stopping at the first differing byte.
+// ring marks the module deprecated (internal, to be removed) but still ships it; a ring upgrade that drops it fails the build.
+#[allow(deprecated)]
+fn same_key(a: &[u8; AES256_KEY_SZ], b: &[u8; AES256_KEY_SZ]) -> bool {
+    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 unsafe extern "C" fn provider_cipher(
@@ -549,7 +560,7 @@ unsafe extern "C" fn provider_cipher(
             let cipher = if let Some(provider_ctx) = provider_ctx {
                 let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((cached_key, cached_cipher)) = &cache.enc
-                    && cached_key.as_slice() == key_copy.as_slice()
+                    && same_key(cached_key, &key_copy)
                 {
                     cached_cipher.clone()
                 } else {
@@ -566,7 +577,7 @@ unsafe extern "C" fn provider_cipher(
             let cipher = if let Some(provider_ctx) = provider_ctx {
                 let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((cached_key, cached_cipher)) = &cache.dec
-                    && cached_key.as_slice() == key_copy.as_slice()
+                    && same_key(cached_key, &key_copy)
                 {
                     cached_cipher.clone()
                 } else {
@@ -951,6 +962,31 @@ mod tests {
             SQLITE_OK
         );
         assert_eq!(&dk80[..64], &dk64);
+    }
+
+    #[test]
+    fn kdf_rejects_a_derived_key_longer_than_the_cap() {
+        let kdf_fn = setup_provider().kdf.unwrap();
+        let derive = |out: &mut [u8]| {
+            // SAFETY: test passes valid buffers and `out.len()` writable bytes.
+            unsafe {
+                kdf_fn(
+                    ptr::null_mut(),
+                    SQLCIPHER_PBKDF2_HMAC_SHA512,
+                    b"password".as_ptr(),
+                    8,
+                    b"salt".as_ptr(),
+                    4,
+                    1,
+                    out.len() as c_int,
+                    out.as_mut_ptr(),
+                )
+            }
+        };
+        assert_eq!(derive(&mut [0u8; 1024]), SQLITE_OK);
+        let mut too_long = [0u8; 1025];
+        assert_eq!(derive(&mut too_long), SQLITE_ERROR);
+        assert_eq!(too_long, [0u8; 1025], "a rejected request writes nothing");
     }
 
     #[test]
