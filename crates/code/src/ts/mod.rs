@@ -180,6 +180,7 @@ pub(crate) const MAX_TOTAL_BYTES: u64 = 512 << 20;
 
 /// One definition: its name, kind (`function` or `type`), the file, the name's range and the whole item's range.
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 struct Def {
     name: String,
     #[serde(deserialize_with = "def_kind")]
@@ -381,6 +382,7 @@ enum Step {
     Try,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 enum FieldSpec {
     /// Explicit type annotation on a class/struct/interface/record field, parameter property, or `self.x: T`.
     Explicit(String),
@@ -392,6 +394,7 @@ enum FieldSpec {
 
 /// One call: the called name, its qualifier (`os` in `os.path.join`, `self`, or empty) and where it is.
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 struct Call {
     name: String,
     qualifier: String,

@@ -1,0 +1,217 @@
+{
+  "body_edit": {
+    "calls": 206647,
+    "calls_in_edited_file": 417,
+    "calls_reused": 206230,
+    "definitions": 14873,
+    "fallback": false,
+    "files_reused": 523,
+    "parity": true,
+    "samples_ms": [
+      {
+        "full": 349.78959999999995,
+        "replay": 24.935100000000002
+      },
+      {
+        "full": 355.0186,
+        "replay": 23.1563
+      },
+      {
+        "full": 344.93800000000005,
+        "replay": 25.1773
+      },
+      {
+        "full": 355.4658,
+        "replay": 22.234199999999998
+      },
+      {
+        "full": 342.33200000000005,
+        "replay": 23.7613
+      },
+      {
+        "full": 345.8907,
+        "replay": 22.7847
+      },
+      {
+        "full": 360.9234,
+        "replay": 24.6233
+      },
+      {
+        "full": 355.48999999999995,
+        "replay": 24.2114
+      },
+      {
+        "full": 360.3791,
+        "replay": 26.0321
+      },
+      {
+        "full": 356.8157,
+        "replay": 25.0828
+      },
+      {
+        "full": 355.703,
+        "replay": 26.572599999999998
+      },
+      {
+        "full": 363.7759,
+        "replay": 25.1301
+      },
+      {
+        "full": 375.1551,
+        "replay": 25.323600000000003
+      },
+      {
+        "full": 362.0088,
+        "replay": 26.458
+      },
+      {
+        "full": 362.79339999999996,
+        "replay": 24.192800000000002
+      },
+      {
+        "full": 358.058,
+        "replay": 24.3302
+      },
+      {
+        "full": 354.3846,
+        "replay": 25.0793
+      },
+      {
+        "full": 353.6899,
+        "replay": 22.452099999999998
+      },
+      {
+        "full": 340.5465,
+        "replay": 24.039499999999997
+      },
+      {
+        "full": 324.956,
+        "replay": 23.0684
+      }
+    ],
+    "full_median_ms": 355.4779,
+    "replay_median_ms": 24.476750000000003,
+    "replay_pct_of_full_median": 6.885589793345804
+  },
+  "duplicate_definition": {
+    "calls": 206647,
+    "calls_in_edited_file": 417,
+    "calls_reused": 0,
+    "definitions": 14875,
+    "fallback": true,
+    "files_reused": 0,
+    "parity": true,
+    "samples_ms": [
+      {
+        "full": 323.033,
+        "replay": 321.5543
+      },
+      {
+        "full": 323.595,
+        "replay": 325.5969
+      },
+      {
+        "full": 320.618,
+        "replay": 321.7758
+      },
+      {
+        "full": 323.0981,
+        "replay": 322.52
+      },
+      {
+        "full": 321.9611,
+        "replay": 322.29580000000004
+      },
+      {
+        "full": 323.4057,
+        "replay": 323.1669
+      },
+      {
+        "full": 322.7799,
+        "replay": 324.153
+      },
+      {
+        "full": 325.9954,
+        "replay": 322.19759999999997
+      },
+      {
+        "full": 324.101,
+        "replay": 322.2208
+      },
+      {
+        "full": 323.0549,
+        "replay": 323.9294
+      },
+      {
+        "full": 325.4073,
+        "replay": 324.1483
+      },
+      {
+        "full": 322.73249999999996,
+        "replay": 323.8702
+      },
+      {
+        "full": 324.1546,
+        "replay": 323.2948
+      },
+      {
+        "full": 322.9207,
+        "replay": 322.953
+      },
+      {
+        "full": 327.4255,
+        "replay": 321.6908
+      },
+      {
+        "full": 322.7637,
+        "replay": 325.3183
+      },
+      {
+        "full": 324.10650000000004,
+        "replay": 329.6382
+      },
+      {
+        "full": 338.2982,
+        "replay": 338.2412
+      },
+      {
+        "full": 346.01730000000003,
+        "replay": 346.7939
+      },
+      {
+        "full": 347.3548,
+        "replay": 342.3027
+      }
+    ],
+    "full_median_ms": 323.50035,
+    "replay_median_ms": 323.5825,
+    "replay_pct_of_full_median": 100.02539409926449
+  },
+  "edited_file": "crates/code/src/ts/parse/mod.rs",
+  "files": 524,
+  "scope": "resolver table construction and linking, with rule recording enabled",
+  "warmup_pairs": 2,
+  "command": [
+    "cargo",
+    "test",
+    "--offline",
+    "--locked",
+    "--profile",
+    "release-check",
+    "-p",
+    "footnote-code",
+    "--lib",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "ts::parse::incremental_refs::bench_rust_reference_resolution"
+  ],
+  "corpus_commit": "c95d2b0c40de9d09ace648aa915992d926642dd1",
+  "harness_commit": "c95d2b0c40de9d09ace648aa915992d926642dd1",
+  "platform": "Windows-11-10.0.28000-SP0",
+  "processor": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+  "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "corpus_dirty": false,
+  "timing_environment": "local workstation; machine load is not controlled by the runner"
+}
