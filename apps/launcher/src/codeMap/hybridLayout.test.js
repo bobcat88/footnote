@@ -339,5 +339,6 @@ test("async workerFactory deduplicates concurrent calls, terminates on dispose, 
   });
   assert.equal((await syncCrash.layoutWithMeta(dense)).engine, "elkjs-fallback");
   assert.equal((await syncCrash.layoutWithMeta(dense)).result.via, "sync-w2");
+  assert.equal(syncSpawns, 2);
   await syncCrash.dispose();
 });
