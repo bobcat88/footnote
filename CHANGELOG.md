@@ -7,6 +7,10 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.43.0 - 2026-12-26
+
+[Visual gains report](docs/releases/v0.43.0.html) (Waves 8–10, MRs !777–!794; 14 issues closed).
+
 ### Added
 
 - **`footnote gc` reclaims state disk space:** A dry run unless `--apply`, it removes old hook files and orphaned code graphs and vacuums caches, never models, logs, keys or memory databases (#1088, !787).
