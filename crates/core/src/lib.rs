@@ -23,6 +23,17 @@ pub mod routing;
 pub mod state;
 pub use path_map::path_hash_key;
 
+/// Returns whether `part` is a valid npm scope or package segment.
+pub fn is_valid_npm_part(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with('.')
+        && !part.ends_with('.')
+        && !part.contains("..")
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
 /// Resolve an executable by its path relative to the Windows system directory.
 #[cfg(windows)]
 pub fn windows_system_executable(executable: &str) -> std::io::Result<std::path::PathBuf> {

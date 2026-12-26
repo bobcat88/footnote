@@ -1,9 +1,7 @@
-import { footnote, num } from "./data.js";
 import FolderBrowser from "./FolderBrowser.jsx";
-import { toast } from "./ui.jsx";
 
 /** Index a local folder offline into the configured or policy corpora directory (#123, #135). */
-export function IndexLocalFolder({ onStart, done, disabled, busy, corporaDir, corporaDirLocked }) {
+export function IndexLocalFolder({ onStart, disabled, busy, corporaDir, corporaDirLocked }) {
   const where = corporaDir ? ` into ${corporaDir}` : "";
   const tip = busy
     ? "Indexing local folder…"
@@ -33,14 +31,7 @@ export function IndexLocalFolder({ onStart, done, disabled, busy, corporaDir, co
       action="Index this folder"
       acting="Starting…"
       pick={async (path) => {
-        if (onStart) {
-          onStart(path);
-          return;
-        }
-        const r = await footnote("corpora", "index", path);
-        const total = Number(r?.indexed ?? 0) + Number(r?.unchanged ?? 0);
-        toast(`Indexed ${num(total)} ${total === 1 ? "file" : "files"} from ${r?.name ?? path}.`);
-        done?.(r);
+        onStart?.(path);
       }}
     />
   );

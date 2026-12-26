@@ -511,13 +511,8 @@ fn validate_root(c: &Connection, root: &Path, allow: &[PathBuf]) -> Result<PathB
     Ok(root)
 }
 
-fn has_table(c: &Connection, name: &str) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [name],
-        |r| r.get::<_, i64>(0),
-    )? != 0)
-}
+#[cfg(test)]
+use footnote_search::store::table_exists as has_table;
 
 /// Strip Windows extended-length prefixes (`\\?\C:\...` and `\\?\UNC\...`) for JSON display
 /// while leaving volume/device verbatim paths and all Unix paths untouched.
@@ -545,7 +540,7 @@ fn display_scan_root(root: &str) -> String {
 /// Roots whose last scan committed batches without finishing. An actively running multi-batch scan also has an open
 /// entry until its final commit.
 pub fn partial_scans(c: &Connection) -> Result<Vec<Value>> {
-    if !has_table(c, "index_scans")? {
+    if !footnote_search::store::table_exists(c, "index_scans")? {
         return Ok(Vec::new());
     }
     let mut stmt = c.prepare(

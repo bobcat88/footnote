@@ -3,7 +3,6 @@ import { Activity as ActivityIcon, BarChart3, BookOpen, Brain, Building2, Cpu, F
 import { mb, num, shortDate } from "./data.js";
 import { NAV_GROUPS, SETUP_ITEMS } from "./nav.js";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
-import { Options, Updater } from "./App.jsx";
 import { Scroll, Tip } from "./ui.jsx";
 
 const RAIL_KPI_KEY = "footnote.rail.kpi";
@@ -58,7 +57,7 @@ function RailKpiBubble({ status, projects }) {
   );
 }
 
-export function Sidebar({ status, projects, inboxCounts, screen, go, collapsed }) {
+export function Sidebar({ status, projects, inboxCounts, screen, go, collapsed, options, updater }) {
   const memory = status?.products?.memory;
   const library = status?.products?.library;
   const code = status?.products?.code;
@@ -203,14 +202,14 @@ export function Sidebar({ status, projects, inboxCounts, screen, go, collapsed }
         )}
       </div>
       <div className="foot">
-        <Options version={status?.version} />
+        {options}
         {!collapsed && (
           <span className="foot-txt">
             <span>Free and open source</span>
             {onDisk > 0 && <span className="mono">{mb(onDisk)} of models</span>}
           </span>
         )}
-        <Updater version={status?.version} />
+        {updater}
       </div>
     </aside>
   );

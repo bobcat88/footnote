@@ -315,7 +315,16 @@ export default function App({ loadScopes = load } = {}) {
         </div>
       </header>
       <div className="shell">
-        <Sidebar status={status} projects={projects} inboxCounts={inboxCounts} screen={screen} go={go} collapsed={collapsed} />
+        <Sidebar
+          status={status}
+          projects={projects}
+          inboxCounts={inboxCounts}
+          screen={screen}
+          go={go}
+          collapsed={collapsed}
+          options={<Options version={status?.version} />}
+          updater={<Updater version={status?.version} />}
+        />
         <main className="viewport">
           <Scroll label={meta.title} key={screen}>
           {updateError && <div className="inbox-error card surface sq" role="alert">

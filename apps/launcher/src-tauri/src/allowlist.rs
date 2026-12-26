@@ -55,15 +55,12 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         | ["projects", "--quick"]
         | ["activity"]
         | ["jobs"]
-        | ["gain"]
         | ["models", "list"]
         | ["corpora"]
         | ["docs", "list"]
         | ["docs", "auto"]
         | ["memory-list"] => true,
-        ["docs", "auto", project] => plain(project),
         ["docs", "auto", "--yes" | "--no", project] => plain(project),
-        ["docs", "remove", site] => plain(site),
         ["docs", "remove", site, "--version", version] => plain(site) && plain(version),
         // Build one corpus's keyword search index now (#425): rebuildable derived data, nothing is deleted.
         ["docs", "reindex", site, "--version", version] => plain(site) && plain(version),
@@ -103,7 +100,9 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         }
         ["memory-clean", "--undo-reanchor", id] => id.parse::<i64>().is_ok_and(|n| n > 0),
         // The query follows `--`, so text starting with a dash is never read as an option.
-        ["find", "--", q] => !q.trim().is_empty() && q.chars().count() <= 500,
+        ["find", "--", q] | ["find", "--no-live-fetch", "--", q] => {
+            !q.trim().is_empty() && q.chars().count() <= 500
+        }
         // One model by its catalogue name; the engine refuses names it does not know.
         ["models", "install", name] => model_name(name),
         // The same, with consent to the GGUF runtime the model runs on (#458); the engine showed its size first.
@@ -181,7 +180,6 @@ pub(crate) fn allowed(args: &[String]) -> bool {
             "memory.lean_prose",
             "off" | "lite" | "full" | "ultra",
         ] => true,
-        ["docs", "pause" | "resume"] => true,
         // Keep in memory (#555): how long the models stay loaded after the last recall, in whole seconds.
         ["config", "set", "memory.idle_seconds", s] => s.parse::<u32>().is_ok_and(|s| s > 0),
         // Memory health (#312): how long handoffs (hours) and session notes (days) stay in recall; the engine checks the
@@ -246,7 +244,6 @@ pub(crate) fn allowed(args: &[String]) -> bool {
             "--sig",
             sig,
         ] => plugin_name(id) && local_path(file) && local_path(sig),
-        ["install", "--memory"] => true,
         ["install", "--memory", "--agent", agent] => {
             matches!(
                 *agent,
@@ -276,7 +273,10 @@ pub(crate) fn allowed_for_window(label: &str, args: &[String]) -> bool {
             a.as_slice(),
             ["status", "--memory"] | ["usage", "--days", _] | ["projects"] | ["options"]
         ),
-        "palette" => matches!(a.as_slice(), ["projects", "--quick"] | ["find", "--", _]),
+        "palette" => matches!(
+            a.as_slice(),
+            ["projects", "--quick"] | ["find", "--", _] | ["find", "--no-live-fetch", "--", _]
+        ),
         _ => false,
     };
     in_view && allowed(args)
@@ -301,7 +301,7 @@ mod tests {
         );
         assert!(!ok("jobs --bad"));
         assert!(
-            ok("install --memory") && !ok("install --memory --dry-run") && !ok("install --lean")
+            !ok("install --memory") && !ok("install --memory --dry-run") && !ok("install --lean")
         );
         assert!(ok("install --memory --agent codex"));
         assert!(!ok("install --memory --agent unknown") && !ok("install --memory --agent --help"));
@@ -335,7 +335,7 @@ mod tests {
         assert!(ok("agent-ask footnote") && ok("agent-ask footnote --cancel"));
         assert!(
             ok("docs auto")
-                && ok("docs auto myproj")
+                && !ok("docs auto myproj")
                 && ok("docs auto --yes myproj")
                 && ok("docs auto --no myproj")
                 && !ok("docs auto --yes")
@@ -407,7 +407,7 @@ mod tests {
             ok("usage --days 30")
                 && ok("usage --days 7 --sync-prices")
                 && ok("activity --days 7")
-                && ok("gain")
+                && !ok("gain")
                 && ok("gain --days 7")
                 && !ok("usage --days x")
         );
@@ -425,7 +425,14 @@ mod tests {
                 && !ok("models use ../x")
         );
         assert!(
-            ok("find -- daemon") && ok("find -- --db") && !ok("find daemon") && !ok("find -- ")
+            ok("find -- daemon")
+                && ok("find -- --db")
+                && ok("find --no-live-fetch -- daemon")
+                && ok("find --no-live-fetch -- --db")
+                && !ok("find daemon")
+                && !ok("find -- ")
+                && !ok("find --no-live-fetch daemon")
+                && !ok("find --no-live-fetch -- ")
         );
         assert!(
             ok("corpora")
@@ -513,13 +520,13 @@ mod tests {
                 && ok("config set library.embed_effort low")
                 && ok("config set library.embed_effort medium")
                 && ok("config set library.embed_effort high")
-                && ok("docs pause")
-                && ok("docs resume")
-                && ok("docs remove serde")
+                && !ok("docs pause")
+                && !ok("docs resume")
+                && !ok("docs remove serde")
                 && ok("docs remove serde --version 1.0")
-                && !ok("docs remove --bad")
+                && !ok("docs remove --bad --version 1.0")
                 && !ok("docs remove serde --version --bad")
-                && !ok("docs remove serde extra")
+                && !ok("docs remove serde --version 1.0 extra")
                 && ok("docs reindex serde --version 1.0")
                 && !ok("docs reindex serde")
                 && !ok("docs reindex --bad --version 1.0")
@@ -600,7 +607,13 @@ mod tests {
     }
 
     const MINI_READS: &[&str] = &["status --memory", "usage --days 1", "projects", "options"];
-    const PALETTE_READS: &[&str] = &["projects --quick", "find -- daemon", "find -- --db"];
+    const PALETTE_READS: &[&str] = &[
+        "projects --quick",
+        "find -- daemon",
+        "find -- --db",
+        "find --no-live-fetch -- daemon",
+        "find --no-live-fetch -- --db",
+    ];
     /// Commands the full window may run and the compact windows may not.
     const MAIN_ONLY_COMMANDS: &[&str] = &[
         "config set memory.enabled false",
@@ -623,7 +636,7 @@ mod tests {
         "projects ignore scratch",
         "usage --days 7 --sync-prices",
         "update --download",
-        "install --memory",
+        "install --memory --agent codex",
         "memory-list",
         "status",
     ];
@@ -663,11 +676,25 @@ mod tests {
         for line in ["usage --days x", "usage --days", "options --bad"] {
             assert!(!ok_in("mini", line), "mini allowed: {line}");
         }
-        for line in ["find -- ", "find daemon", "find -- a b"] {
+        for line in [
+            "find -- ",
+            "find daemon",
+            "find -- a b",
+            "find --no-live-fetch -- ",
+            "find --no-live-fetch daemon",
+            "find --no-live-fetch -- a b",
+        ] {
             assert!(!ok_in("palette", line), "palette allowed: {line}");
         }
         let long = ["find".into(), "--".into(), "x".repeat(501)];
         assert!(!allowed_for_window("palette", &long));
+        let long_offline = [
+            "find".into(),
+            "--no-live-fetch".into(),
+            "--".into(),
+            "x".repeat(501),
+        ];
+        assert!(!allowed_for_window("palette", &long_offline));
     }
 
     #[test]

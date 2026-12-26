@@ -10,7 +10,7 @@ pub(super) const SEARCHED: &str = "corpora-searched.json";
 pub(super) const LOCK: &str = ".corpora.json.lock";
 const SEARCHED_LOCK: &str = ".corpora-searched.json.lock";
 
-fn is_not_found(err: &anyhow::Error) -> bool {
+pub(crate) fn is_not_found(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()

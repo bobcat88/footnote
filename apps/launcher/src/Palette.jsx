@@ -150,7 +150,7 @@ export default function Palette({ run = footnote } = {}) {
       return;
     }
     setSearchState((prev) => ({ ...prev, loading: true, error: null }));
-    run("find", "--", q).then(
+    run("find", "--no-live-fetch", "--", q).then(
       (data) => {
         if (seqRef.current !== id) return;
         setSearchState({ loading: false, data, error: null });

@@ -145,13 +145,7 @@ pub(crate) struct Sidecar {
 /// How long a page found empty is skipped before a refresh fetches it again, in case it gained content: 30 days.
 const RETRY_EMPTY: u64 = 30 * 24 * 3600;
 
-fn is_not_found(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    })
-}
+use crate::find::is_not_found;
 
 /// Reject any `Sidecar.pages` key that is not a single plain `*.md` filename in the pages folder.
 pub(crate) fn validate_page_key(key: &str) -> Result<()> {

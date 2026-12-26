@@ -36,11 +36,13 @@
 .ent-contour-bar {
   fill: none; stroke: var(--tile-c); stroke-width: 2.25; stroke-linecap: round;
   stroke-dasharray: 100; stroke-dashoffset: 0;
+}
+.ent-tile.is-cycling .ent-contour-bar {
+  stroke-dashoffset: 100; animation: ent-trace 4s linear forwards;
   filter: drop-shadow(0 0 6px color-mix(in srgb, var(--tile-c) 65%, transparent));
 }
-.ent-tile.is-cycling .ent-contour-bar { stroke-dashoffset: 100; animation: ent-trace 4s linear forwards; }
 .ent-tile.is-paused .ent-contour-bar,
-.ent-showcase:has(.ent-tile:focus-visible) .ent-contour-bar { animation-play-state: paused; }
+.ent-showcase:has(.ent-tile:focus-visible) .ent-contour-bar { animation-play-state: paused; filter: none; }
 @keyframes ent-trace { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
 
 .ent-detail { padding: 24px 28px 26px; display: grid; gap: 14px; background: color-mix(in srgb, var(--panel) 55%, transparent); }

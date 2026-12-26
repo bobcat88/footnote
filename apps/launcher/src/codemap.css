@@ -195,12 +195,12 @@
 .cmap-lang-switch button.on { background: color-mix(in srgb, var(--acc) 14%, var(--raise)); color: var(--acc); font-weight: 600; }
 .cmap-lang-switch button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
 
-.cmap-io-toggle, .cmap-lang-toggle, .cmap-cool-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border: 1px solid var(--line2); border-radius: var(--r-ctl);
+.cmap-io-toggle, .cmap-cool-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border: 1px solid var(--line2); border-radius: var(--r-ctl);
   background: var(--panel); color: var(--mute); font: 500 var(--t-s) var(--f-ui); cursor: pointer;
   transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), background-color var(--fast) var(--ease); }
-.cmap-io-toggle:hover, .cmap-lang-toggle:hover, .cmap-cool-toggle:hover { color: var(--text); border-color: var(--dim); }
-.cmap-io-toggle.on, .cmap-lang-toggle.on, .cmap-cool-toggle.on { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 55%, var(--line)); background: color-mix(in srgb, var(--acc) 11%, var(--panel)); }
-.cmap-io-toggle:focus-visible, .cmap-lang-toggle:focus-visible, .cmap-cool-toggle:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.cmap-io-toggle:hover, .cmap-cool-toggle:hover { color: var(--text); border-color: var(--dim); }
+.cmap-io-toggle.on, .cmap-cool-toggle.on { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 55%, var(--line)); background: color-mix(in srgb, var(--acc) 11%, var(--panel)); }
+.cmap-io-toggle:focus-visible, .cmap-cool-toggle:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 
 .bridge-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .bridge-item { padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--cm-bridge);

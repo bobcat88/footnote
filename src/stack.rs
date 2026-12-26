@@ -49,15 +49,7 @@ impl Lib {
     }
 }
 
-fn is_valid_npm_part(part: &str) -> bool {
-    !part.is_empty()
-        && !part.starts_with('.')
-        && !part.ends_with('.')
-        && !part.contains("..")
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
-}
+use footnote_core::is_valid_npm_part;
 
 pub(crate) fn validate_package_name(eco: &str, name: &str) -> std::result::Result<(), String> {
     if name.is_empty() {

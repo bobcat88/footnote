@@ -27,8 +27,6 @@
 .nav .item .n.kbd { font-family: var(--f-mono); border: 1px solid var(--line); border-radius: var(--r-4); padding: 0 4px; font-size: var(--t-xs); line-height: 16px; }
 .nav .item .n.inbox-cnt { color: var(--text); font-weight: 600; }
 .nav .item .dot.inbox-dot.warn { background: var(--warn); }
-.nav .item.ghost, .nav .item.ent { color: var(--dim); }
-.nav .item.ent { font-style: italic; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; }
 .dot.off { background: var(--dim); }
 .inbox-rail-pip {
@@ -171,13 +169,6 @@
 
 /* Options menu & palette swatches */
 .palettes { display: grid; gap: 2px; min-width: 210px; }
-.pal { display: grid; grid-template-columns: 30px minmax(0, 1fr) 16px; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--r-9);
-  color: var(--mute); font-size: var(--t-s); width: 100%; }
-.pal:hover, .pal:focus-visible { background: color-mix(in srgb, var(--acc) 12%, transparent); color: var(--text); outline: none; }
-.pal[aria-checked="true"] { color: var(--text); }
-.pal i { width: 30px; height: 20px; border-radius: var(--r-7); box-shadow: inset 0 0 0 1px var(--mid-35); }
-.pal svg { opacity: 0; color: var(--acc); }
-.pal[aria-checked="true"] svg { opacity: 1; }
 .menu-title { padding: 6px 8px 4px; color: var(--dim); font-size: var(--t-xs); text-transform: uppercase; letter-spacing: 0.06em; }
 .anchor-self { anchor-name: var(--anchor); }
 .menu.options { position-area: top span-right; transform-origin: bottom left; width: 268px; padding: 6px 8px 10px; }
@@ -422,7 +413,6 @@ button.stat.sent:hover:not(:disabled) .stat-ic { color: var(--acc-ink); }
 .line-row > * { min-width: 0; }
 .cell-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-dim { color: var(--mute); font-size: var(--t-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cell-end { justify-self: end; display: inline-flex; align-items: center; gap: 8px; }
 .rows .line-row, .row-head { grid-template-columns: var(--cols); }
 .row-head { display: grid; gap: 14px; padding: 0 10px 0 15px; color: var(--dim); font-size: var(--t-xs); text-transform: uppercase;
   letter-spacing: 0.06em; }
