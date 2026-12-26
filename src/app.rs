@@ -2709,7 +2709,8 @@ fn code_refactor(
             anyhow::anyhow!("`--to` is required with --rename, --move, or --dissolve")
         })?;
         let abs_root = canonical(root_opt.unwrap_or_else(|| Path::new(".")))?;
-        let db = resolve_code_db(&abs_root).ok().filter(|p| p.is_file());
+        // Fresh graph first: stale line numbers would rewrite the wrong lines (#1120).
+        let db = code_db_fresh(&abs_root).ok().filter(|p| p.is_file());
         let plan = plan_refactor(db.as_deref(), &abs_root, kind, target, to)?;
         (abs_root, plan)
     };
