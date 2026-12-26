@@ -4,11 +4,35 @@ from __future__ import annotations
 
 import math
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import eval_fr_en_memory as ev
 
 
 class EvalFrEnMemoryTests(unittest.TestCase):
+    def test_hybrid_accepts_an_empty_project_scope(self) -> None:
+        dataset = {
+            "memories": [{"id": "m1", "scope": "other"}],
+            "queries": [{
+                "id": "q1", "query": "example", "project": "empty",
+                "category": "abstention_wrong_scope", "expect_abstain": True,
+                "relevant": {},
+            }],
+        }
+        manifest = {"dataset_id": "test", "sha256": "test"}
+        empty = {
+            "memories": [], "candidates": 0, "lexical_fallback": False, "with_vectors": 0,
+        }
+        with (
+            mock.patch.object(ev, "ingest_corpus", return_value={}),
+            mock.patch.object(ev, "run_cli", side_effect=[{}, empty, empty]),
+        ):
+            result = ev.run_mode(Path(__file__), dataset, manifest, "hybrid", [Path("model")], 10, True)
+
+        self.assertTrue(result["determinism"]["identical_rankings"])
+        self.assertEqual(result["metrics"]["abstention"]["abstain_raw"], 1.0)
+
     def test_frozen_dataset_verifies_cleanly(self) -> None:
         dataset, manifest = ev.load_and_verify()
         self.assertEqual(manifest["dataset_id"], "fr_en_memory_eval_v1")
