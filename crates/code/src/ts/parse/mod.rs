@@ -352,6 +352,10 @@ fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -
                     {
                         continue;
                     }
+                    // Skip minified JS/TS/CSS bundles (#1158).
+                    if crate::ts::walk::is_minified_or_bundle(rel, Some(&b)) {
+                        continue;
+                    }
                     // Deterministic: the first file that would pass the budget ends the walk, so a later small file is not
                     // taken in its place and the same repository always yields the same set.
                     let len = b.len() as u64;

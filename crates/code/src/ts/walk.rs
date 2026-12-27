@@ -26,11 +26,78 @@ pub(crate) fn is_skipped_dir(name: &str) -> bool {
     SKIP.contains(&name)
 }
 
-/// Whether a repo-relative `/` path lives under a dot/skipped folder or matches `.footnoteignore`.
+/// File suffixes produced by bundlers or minifiers (never hand-written source).
+const BUNDLE_SUFFIXES: &[&str] = &[
+    ".bundle.js",
+    ".bundle.mjs",
+    ".bundle.cjs",
+    ".min.js",
+    ".min.mjs",
+    ".min.cjs",
+    ".min.css",
+];
+
+/// Extensions eligible for content-based minification detection.
+const MINIFIABLE_EXTS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "css"];
+
+/// Minimum byte length before content-based minification heuristics apply.
+const MINIFIED_MIN_BYTES: usize = 8192;
+/// Average line length (bytes) above which a large JS/TS/CSS file is treated as minified.
+const MINIFIED_MAX_AVG_LINE: usize = 300;
+/// Single line length (bytes) above which a large JS/TS/CSS file with few lines is treated as minified.
+const MINIFIED_MAX_LINE: usize = 4000;
+/// Maximum line count for the long-single-line rule (so a long file with one data/regex line is kept).
+const MINIFIED_FEW_LINES: usize = 10;
+
+/// Whether a repo-relative path names a bundled or minified asset by suffix (case-insensitive).
+pub(crate) fn is_bundle_file_name(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    BUNDLE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
+/// Whether `path` has a JS/TS/CSS extension eligible for content-based minification checks.
+fn is_minifiable_ext(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| MINIFIABLE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
+/// Whether a JS/TS/CSS file's bytes look minified (never skips non-JS/TS/CSS files).
+///
+/// Triggers when `content.len() >= 8192` and either average line length exceeds 300 bytes or a
+/// single line exceeds 4000 bytes in a file of at most 10 lines.
+pub(crate) fn looks_minified(path: &str, content: &[u8]) -> bool {
+    if content.len() < MINIFIED_MIN_BYTES || !is_minifiable_ext(path) {
+        return false;
+    }
+    let trimmed = content.strip_suffix(b"\n").unwrap_or(content);
+    let mut lines = 0usize;
+    let mut max_line = 0usize;
+    for line in trimmed.split(|&b| b == b'\n') {
+        let len = line.strip_suffix(b"\r").unwrap_or(line).len();
+        lines += 1;
+        if len > max_line {
+            max_line = len;
+        }
+    }
+    let lines = lines.max(1);
+    let avg_line = content.len() / lines;
+    avg_line > MINIFIED_MAX_AVG_LINE
+        || (max_line > MINIFIED_MAX_LINE && lines <= MINIFIED_FEW_LINES)
+}
+
+/// Whether `path` (and optionally its bytes) is a bundled or minified asset to skip (#1158).
+pub(crate) fn is_minified_or_bundle(path: &str, content: Option<&[u8]>) -> bool {
+    is_bundle_file_name(path) || content.is_some_and(|bytes| looks_minified(path, bytes))
+}
+
+/// Whether a repo-relative `/` path lives under a dot/skipped folder, matches `.footnoteignore`, or is a bundle/min asset.
 pub(crate) fn is_ignored_rel(ig: &ignore::gitignore::Gitignore, rel: &str) -> bool {
     let mut dirs: Vec<&str> = rel.split('/').collect();
     dirs.pop();
     dirs.iter().any(|d| d.starts_with('.') || SKIP.contains(d))
+        || is_bundle_file_name(rel)
         || ig.matched_path_or_any_parents(rel, false).is_ignore()
 }
 
@@ -458,5 +525,124 @@ mod tests {
                 "symlinked .gitignore must not be read"
             );
         }
+    }
+
+    #[test]
+    fn skips_bundle_and_minified_file_names() {
+        for p in [
+            "scenes/motion-studies/spatial.bundle.js",
+            "SPATIAL.BUNDLE.JS",
+            "dist/mod.bundle.mjs",
+            "mod.bundle.cjs",
+            "app.min.js",
+            "vendor/lib.min.mjs",
+            "vendor/lib.min.cjs",
+            "styles.min.css",
+            "ASSETS/THEME.MIN.CSS",
+        ] {
+            assert!(is_bundle_file_name(p), "expected bundle/min skip for {p}");
+            assert!(
+                is_minified_or_bundle(p, None),
+                "expected is_minified_or_bundle skip for {p}"
+            );
+        }
+        let ig = ignore::gitignore::Gitignore::empty();
+        assert!(is_ignored_rel(
+            &ig,
+            "scenes/motion-studies/spatial.bundle.js"
+        ));
+        assert!(is_ignored_rel(&ig, "app.min.js"));
+        assert!(is_ignored_rel(&ig, "styles.min.css"));
+        assert!(!is_ignored_rel(&ig, "src/app.js"));
+        assert!(!is_ignored_rel(&ig, "src/bundle.js"));
+        assert!(!is_ignored_rel(&ig, "src/min.js"));
+    }
+
+    #[test]
+    fn looks_minified_heuristic_thresholds() {
+        let single_line_10k = format!("const a={};", "1+".repeat(5120));
+        assert!(single_line_10k.len() >= 10_240);
+        assert!(is_minified_or_bundle(
+            "scenes/spatial.js",
+            Some(single_line_10k.as_bytes())
+        ));
+        assert!(is_minified_or_bundle(
+            "src/gen.ts",
+            Some(single_line_10k.as_bytes())
+        ));
+        assert!(is_minified_or_bundle(
+            "src/app.css",
+            Some(single_line_10k.as_bytes())
+        ));
+
+        // 4-line license header + 9 KB minified line: few lines with > 4000-byte line.
+        let banner_plus_min = format!("/*\n * lib\n * MIT\n */\nvar x={};\n", "a".repeat(9000));
+        assert!(is_minified_or_bundle(
+            "src/lib.js",
+            Some(banner_plus_min.as_bytes())
+        ));
+
+        // Non-JS/TS/CSS files are never skipped by the content heuristic.
+        assert!(!is_minified_or_bundle(
+            "src/generated.rs",
+            Some(single_line_10k.as_bytes())
+        ));
+        assert!(!is_minified_or_bundle(
+            "src/data.py",
+            Some(single_line_10k.as_bytes())
+        ));
+        assert!(!is_minified_or_bundle(
+            "src/table.go",
+            Some(single_line_10k.as_bytes())
+        ));
+
+        // Small 500-byte single-line helper must NOT be skipped.
+        let small_helper = format!("export const f = () => '{}';\n", "x".repeat(470));
+        assert!(small_helper.len() < MINIFIED_MIN_BYTES);
+        assert!(!is_minified_or_bundle(
+            "src/helper.js",
+            Some(small_helper.as_bytes())
+        ));
+
+        // Normal multi-line .js/.ts/.rs files must NOT be skipped even when > 8 KB.
+        let normal_js = "export function add(a, b) { return a + b; }\n".repeat(250);
+        assert!(normal_js.len() >= MINIFIED_MIN_BYTES);
+        assert!(!is_minified_or_bundle(
+            "src/math.js",
+            Some(normal_js.as_bytes())
+        ));
+        assert!(!is_minified_or_bundle(
+            "src/math.ts",
+            Some(normal_js.as_bytes())
+        ));
+
+        // Hand-written JS file with many normal lines and one long data/regex line must NOT be skipped.
+        let with_one_long_line = format!(
+            "{}const RE = '{}';\n",
+            "const line = 1;\n".repeat(300),
+            "a".repeat(5000)
+        );
+        assert!(with_one_long_line.len() >= MINIFIED_MIN_BYTES);
+        assert!(!is_minified_or_bundle(
+            "src/patterns.js",
+            Some(with_one_long_line.as_bytes())
+        ));
+    }
+
+    #[test]
+    fn candidates_skips_bundle_and_min_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scenes/motion-studies")).unwrap();
+        std::fs::write(
+            root.join("scenes/motion-studies/spatial.bundle.js"),
+            "var a=1;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("app.min.js"), "var b=2;\n").unwrap();
+        std::fs::write(root.join("styles.min.css"), "body{}\n").unwrap();
+        std::fs::write(root.join("main.js"), "export function ok() { return 1; }\n").unwrap();
+        let files = candidates(root);
+        assert_eq!(files, vec!["main.js"]);
     }
 }
