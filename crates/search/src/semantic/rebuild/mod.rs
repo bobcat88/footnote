@@ -23,7 +23,7 @@ pub(super) use self::state::{
 
 use self::execute::{Embedded, embed_pending, finish_without_encoding, pause_model};
 pub use self::execute::{RetireReport, retire_unlisted_models};
-use self::plan::{ScannedChunk, plan_model, scan_chunks};
+use self::plan::{SignedChunk, plan_model, scan_chunks};
 #[cfg(test)]
 use self::state::mark_dirty_embedding_state;
 use self::state::{
@@ -318,7 +318,7 @@ fn rebuild_batches_inner(
     let mut batches = 0usize;
     let mut report = RebuildReport::default();
     // Multi-model chunk scan is deferred lazily so incremental journal drains never full-scan (#737).
-    let mut scanned: Option<Vec<ScannedChunk>> = None;
+    let mut scanned: Option<Vec<SignedChunk>> = None;
     let mut scanned_state: Option<super::cache::CorpusState> = None;
     let query_only: bool = c
         .pragma_query_value(None, "query_only", |r| r.get(0))
@@ -355,8 +355,15 @@ fn rebuild_batches_inner(
                 if models.len() > 1 {
                     let current_state = super::cache::corpus_state(c)?;
                     if scanned_state != Some(current_state) {
+                        // Ids and signatures only: the text of each chunk is read again when it is encoded (#1118).
                         let mut all = Vec::new();
-                        scan_chunks(c, |ch| all.push(ch))?;
+                        scan_chunks(c, |ch| {
+                            all.push(SignedChunk {
+                                id: ch.id,
+                                signature: ch.signature,
+                            });
+                            Ok(())
+                        })?;
                         scanned = Some(all);
                         scanned_state = Some(current_state);
                     }
@@ -367,7 +374,7 @@ fn rebuild_batches_inner(
             };
         report.dimensions.push(plan.dim);
         let active_cache: Option<&crate::embed_cache::EmbedCache> =
-            if unmatched.iter().any(|(_, _, _, ok)| *ok) {
+            if unmatched.iter().any(|(_, _, ok)| *ok) {
                 match cache_target {
                     CacheTarget::Default => owned_cache
                         .get_or_insert_with(crate::embed_cache::EmbedCache::open_default)

@@ -8,8 +8,8 @@ use crate::semantic::pool::{ENCODERS, QUERY_VECTORS, loaded_sessions};
 use crate::semantic::resident_tests::{cache_db, state_table_only};
 use crate::semantic::search::search;
 use crate::semantic::{
-    DIM, chunk_text, chunk_vector_signature, embedding_recipe, helper_hash, identity,
-    old_chunk_signature, read_snapshot, signatures, unload,
+    BATCH, DIM, chunk_signature, chunk_text, chunk_vector_signature, embedding_recipe, helper_hash,
+    identity, old_chunk_signature, read_snapshot, signatures, unload,
 };
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
@@ -17,6 +17,68 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Live heap bytes of the current thread, counted by a global allocator, so a test can read how much
+/// text a rebuild holds at once (#1118). Thread-local, so parallel tests do not disturb each other.
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn grow(bytes: isize) {
+        // `try_with`: the counters may already be gone while a thread shuts down.
+        let _ = LIVE.try_with(|live| {
+            let now = live.get() + bytes;
+            live.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    struct Counting;
+
+    // SAFETY: every call forwards its arguments unchanged to the system allocator; the counters only
+    // touch thread-local cells and never allocate.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            grow(layout.size() as isize);
+            // SAFETY: the caller upholds the `GlobalAlloc::alloc` contract that `System` relies on.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            grow(layout.size() as isize);
+            // SAFETY: the caller upholds the `GlobalAlloc::alloc_zeroed` contract.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            grow(-(layout.size() as isize));
+            // SAFETY: `ptr` came from this allocator, which passed it on from `System`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            grow(new_size as isize - layout.size() as isize);
+            // SAFETY: `ptr` and `layout` come from this allocator, which passed them on from `System`.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// Run `f`; return its result and how far this thread's live heap grew while it ran (the peak).
+    pub(super) fn peak_growth<R>(f: impl FnOnce() -> R) -> (R, isize) {
+        let base = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(base));
+        let out = f();
+        (out, PEAK.with(Cell::get) - base)
+    }
+}
 
 fn copy_model_fixture(fixture: &Path, dst: &Path) {
     std::fs::create_dir(dst).unwrap();
@@ -1274,7 +1336,7 @@ fn needs_rebuild_fast_path_and_mutation_detection() {
 }
 
 #[test]
-fn two_model_rebuild_hashes_each_chunk_once_and_stores_what_one_model_runs_store() {
+fn two_model_rebuild_scans_chunks_once_and_stores_what_one_model_runs_store() {
     let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     let t = tempfile::tempdir().unwrap();
     let models = [
@@ -1324,7 +1386,12 @@ fn two_model_rebuild_hashes_each_chunk_once_and_stores_what_one_model_runs_store
     };
 
     let (both, signed) = cold("both.db", &models);
-    assert_eq!(signed, 40, "each chunk is hashed once, not once per model");
+    // One scan hashes each chunk once for both models; each model then checks the text it encodes against its signature (#1118).
+    assert_eq!(
+        signed,
+        40 + 2 * 40,
+        "scan once, then one check per encoded entry"
+    );
     assert_eq!(both.len(), 80);
     let (first, _) = cold("first.db", &models[..1]);
     let (second, _) = cold("second.db", &models[1..]);
@@ -1459,6 +1526,135 @@ fn multi_model_rebuild_refreshes_corpus_between_models() {
 }
 
 #[test]
+fn multi_model_full_scan_holds_one_batch_of_text_not_the_corpus() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let models = [
+        make_synthetic_model(t.path(), "held-a", DIM),
+        make_synthetic_model(t.path(), "held-b", DIM),
+    ];
+    // Returns (peak heap growth, bytes of chunk text) for a cold two-model rebuild of `count` chunks of ~4 KB.
+    let measure = |name: &str, count: usize| -> (isize, usize) {
+        let texts: Vec<(String, String)> = (0..count)
+            .map(|i| (format!("Heading {i}"), format!("Section {i}. ").repeat(300)))
+            .collect();
+        let text_bytes: usize = texts.iter().map(|(h, b)| h.len() + b.len()).sum();
+        let chunks: Vec<(&str, &str)> = texts
+            .iter()
+            .map(|(h, b)| (h.as_str(), b.as_str()))
+            .collect();
+        let mut c = seed_doc_chunks(&t.path().join(format!("{name}.db")), &chunks);
+        let cache = EmbedCache::open(
+            &t.path().join(format!("{name}.cache")),
+            CacheConfig::default(),
+        )
+        .unwrap();
+        let (report, grown) = heap::peak_growth(|| {
+            rebuild_batches_with_encoder(
+                &mut c,
+                &models,
+                CacheTarget::Explicit(&cache),
+                &mut |_, _| true,
+                usize::MAX,
+                &mut make_fake_encoder(Arc::new(AtomicUsize::new(0))),
+            )
+            .unwrap()
+        });
+        assert_eq!(report["embedded"], json!(2 * count));
+        eprintln!("{name}: {count} chunks, {text_bytes} B text, peak heap growth {grown} B");
+        (grown, text_bytes)
+    };
+    let (small, small_text) = measure("small", 600);
+    let (large, large_text) = measure("large", 2400);
+    assert!(
+        large < large_text as isize / 4,
+        "peak {large} B holds too much of the {large_text} B of chunk text"
+    );
+    assert!(
+        large - small < (large_text - small_text) as isize / 4,
+        "peak grew {} B with {} B more text: the rebuild holds the corpus",
+        large - small,
+        large_text - small_text
+    );
+}
+
+#[test]
+fn a_chunk_edited_after_planning_pauses_and_the_next_run_stores_its_new_text() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let models = [
+        make_synthetic_model(t.path(), "edit-a", 4),
+        make_synthetic_model(t.path(), "edit-b", 4),
+    ];
+    // More chunks than one encode batch, so the edited chunk is read again only after the first batch was encoded.
+    let texts: Vec<(String, String)> = (0..BATCH + 6)
+        .map(|i| (format!("Heading {i}"), format!("Body {i} of the corpus.")))
+        .collect();
+    let chunks: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(h, b)| (h.as_str(), b.as_str()))
+        .collect();
+    let db_path = t.path().join("edit.db");
+    let mut c = seed_doc_chunks(&db_path, &chunks);
+    let cache = EmbedCache::open(&t.path().join("edit.cache"), CacheConfig::default()).unwrap();
+    let writer = crate::store::open(&db_path, true).unwrap();
+    let mut edited = false;
+    let mut inner = make_fake_encoder(Arc::new(AtomicUsize::new(0)));
+    let mut encoder = |model: &Path, texts: &[String], role: &str| {
+        let out = inner(model, texts, role)?;
+        if !edited {
+            edited = true;
+            writer
+                .execute(
+                    "UPDATE chunks SET text='Edited after planning.' WHERE id=(SELECT max(id) FROM chunks)",
+                    [],
+                )
+                .unwrap();
+        }
+        Ok(out)
+    };
+    let paused = rebuild_batches_with_encoder(
+        &mut c,
+        &models,
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut encoder,
+    )
+    .unwrap();
+    assert_eq!(paused["paused"], json!(true));
+
+    let finished = rebuild_batches_with_encoder(
+        &mut c,
+        &models,
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut make_fake_encoder(Arc::new(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    assert!(finished.get("paused").is_none(), "{finished}");
+    let last_id: i64 = c
+        .query_row("SELECT max(id) FROM chunks", [], |r| r.get(0))
+        .unwrap();
+    let stored: String = c
+        .query_row(
+            "SELECT signature FROM embeddings WHERE model=?1 AND kind='chunk' AND id=?2",
+            params![identity(&models[0]).unwrap().0, last_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        chunk_signature(&chunk_text(
+            &format!("Heading {}", BATCH + 5),
+            "Edited after planning."
+        )),
+        "the edited chunk is stored under the signature of its current text"
+    );
+}
+
+#[test]
 fn prepare_shortlist_uses_json_each_plan() {
     let c = Connection::open_in_memory().unwrap();
     c.execute_batch(crate::semantic::MIGRATION).unwrap();
@@ -1513,12 +1709,12 @@ fn take_unmatched_moves_last_hit_and_preserves_duplicates_and_order() {
     assert_eq!(written, 2);
 
     let unmatched = vec![
-        (1, "sig-a".to_owned(), "a1".to_owned(), true),
-        (2, "sig-miss".to_owned(), "m".to_owned(), true),
-        (3, "sig-b".to_owned(), "b1".to_owned(), true),
-        (4, "sig-a".to_owned(), "a2".to_owned(), true),
-        (5, "sig-uncache".to_owned(), "u".to_owned(), false),
-        (6, "sig-a".to_owned(), "a3".to_owned(), true),
+        (1, "sig-a".to_owned(), true),
+        (2, "sig-miss".to_owned(), true),
+        (3, "sig-b".to_owned(), true),
+        (4, "sig-a".to_owned(), true),
+        (5, "sig-uncache".to_owned(), false),
+        (6, "sig-a".to_owned(), true),
     ];
     let mut plan = ModelSyncPlan {
         identity,
@@ -1579,7 +1775,7 @@ fn bench_take_unmatched_warm_cache() {
         (0..n)
             .map(|i| {
                 let k = if unique { i } else { i % (n / 2) };
-                (i as i64, format!("sig-{k:06}"), String::new(), true)
+                (i as i64, format!("sig-{k:06}"), true)
             })
             .collect()
     };
