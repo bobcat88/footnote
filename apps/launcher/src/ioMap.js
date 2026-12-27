@@ -17,11 +17,38 @@ export const IO_DIRECTIONS = [
   { id: "output", label: "Outputs" },
 ];
 
-/** Match `crates/code`'s `block(path, depth)`: the first `depth` folder segments, or `.` at repo root. */
+const JAVA_SOURCE_ROOTS = [
+  ["src", "main", "java"],
+  ["src", "main", "kotlin"],
+  ["src", "test", "java"],
+  ["src", "test", "kotlin"],
+  ["src", "java"],
+];
+const SINGLE_SOURCE_ROOTS = new Set(["src", "lib", "pkg", "app"]);
+
+function startsWithSegs(dirs, at, prefix) {
+  if (at + prefix.length > dirs.length) return false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (dirs[at + i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+/** Match `crates/code`'s `module_block(path, depth)`: peel sub-module source roots so
+ *  `libs/alpha/src/index.ts` -> `libs/alpha` and `billing/src/main/java/...` -> `billing`,
+ *  while root-level `src/routes/orders.rs` stays `src/routes` and repo-root files are `.`. */
 export function blockOfPath(path, depth = 2) {
   const parts = String(path ?? "").replace(/\\/g, "/").split("/").filter(Boolean);
   const dirs = parts.slice(0, -1);
   if (!dirs.length) return ".";
+  for (let i = 1; i < dirs.length; i += 1) {
+    if (JAVA_SOURCE_ROOTS.some((prefix) => startsWithSegs(dirs, i, prefix))) {
+      return dirs.slice(0, i).join("/");
+    }
+    if (SINGLE_SOURCE_ROOTS.has(dirs[i]) && (dirs[i] === "src" || dirs[0] !== "src")) {
+      return dirs.slice(0, i).join("/");
+    }
+  }
   return dirs.slice(0, Math.max(1, depth)).join("/");
 }
 

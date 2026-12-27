@@ -87,6 +87,10 @@ test("blockOfPath mirrors Rust code-map depth-2 block grouping", () => {
   assert.equal(blockOfPath("src/app.rs"), "src");
   assert.equal(blockOfPath("Cargo.toml"), ".");
   assert.equal(blockOfPath("crates\\store\\src\\orders.rs"), "crates/store");
+  assert.equal(blockOfPath("billing/src/main/java/com/example/billing/App.java"), "billing");
+  assert.equal(blockOfPath("site/src/index.js"), "site");
+  assert.equal(blockOfPath("src/lib/util.rs"), "src/lib");
+  assert.equal(blockOfPath("src/app/routes.rs"), "src/app");
 });
 
 test("matchesScope handles block scope (level 1) and exact file scope (level 2)", () => {

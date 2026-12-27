@@ -93,6 +93,42 @@ export function linkNames(l) {
 }
 
 const last = (p) => p.split("/").pop();
+
+/** Compute auto-disambiguated display names for a list of module IDs.
+ *  Mirrors `crates/code`'s `disambiguate_display_names`: colliding leaf names expand with parent
+ *  segments (e.g. `foo/src` and `bar/src` stay `foo/src` and `bar/src`, never bare `"src"`). */
+export function disambiguateLabels(names) {
+  const unique = [...new Set(names.filter(Boolean))];
+  const segs = unique.map((id) => (id === "." ? ["."] : id.split("/").filter(Boolean)));
+  const take = segs.map((s) => (s.length ? 1 : 0));
+  const labelOf = (i) => {
+    const s = segs[i];
+    if (!s.length) return ".";
+    const n = Math.min(take[i], s.length);
+    return s.slice(s.length - n).join("/");
+  };
+  for (;;) {
+    const byLabel = new Map();
+    for (let i = 0; i < unique.length; i += 1) {
+      const lbl = labelOf(i);
+      const list = byLabel.get(lbl);
+      if (list) list.push(i); else byLabel.set(lbl, [i]);
+    }
+    let expanded = false;
+    for (const group of byLabel.values()) {
+      if (group.length < 2) continue;
+      for (const i of group) {
+        if (take[i] < segs[i].length) {
+          take[i] += 1;
+          expanded = true;
+        }
+      }
+    }
+    if (!expanded) break;
+  }
+  return new Map(unique.map((id, i) => [id, labelOf(i)]));
+}
+
 const edge = (l) => ({ from: l.from, to: l.to, refs: l.references, label: `${l.references}`, names: linkNames(l) });
 const bridgeEdge = (b) => {
   const items = Array.isArray(b.items) ? b.items : [];
@@ -146,8 +182,9 @@ export function engineLevel(map) {
     }
   }
   const pkgs = (b) => badgesOf.get(b) ?? [];
+  const labels = disambiguateLabels(shown.map((b) => b.name));
   const nodes = shown.map((b) => ({
-    id: b.name, kind: "block", title: last(b.name), path: b.name, desc: b.description ?? null, descSource: b.described_in ?? null,
+    id: b.name, kind: "block", title: b.display_name || labels.get(b.name) || last(b.name), path: b.name, desc: b.description ?? null, descSource: b.described_in ?? null,
     stats: { files: b.files, symbols: b.symbols }, badges: pkgs(b.name), memories: b.memories?.recent ?? [],
     memoryCount: b.memories?.count ?? 0, drill: b.files > 1 && b.name !== "." ? `files:${b.name}` : null,
     language: b.language ?? b.languages?.[0]?.name ?? null,

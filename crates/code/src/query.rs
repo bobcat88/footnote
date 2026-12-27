@@ -1,4 +1,4 @@
-use super::{block, lookup_shape, origin, read, sync};
+use super::{lookup_shape, origin, read, sync};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
@@ -837,7 +837,10 @@ pub(crate) fn impact_conn(c: &Connection, name: &str, depth: usize, limit: usize
     let seeds: Vec<i64> = start.iter().map(|s| s.0).collect();
     let (callers, graded) = walk_impact_callers(c, &seeds, depth, limit)?;
     let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
-    let blocks: std::collections::BTreeSet<String> = files.iter().map(|f| block(f, 2)).collect();
+    let blocks: std::collections::BTreeSet<String> = files
+        .iter()
+        .map(|f| crate::modules::module_block(f, 2))
+        .collect();
     Ok(json!({
         "symbol": name,
         "found": start.iter().map(|s| json!({"kind": s.1, "path": s.2.replace('\\', "/")})).collect::<Vec<_>>(),

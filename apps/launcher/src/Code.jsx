@@ -6,6 +6,7 @@ import DiffImpact from "./DiffImpact.jsx";
 import DeadCandidates from "./DeadCandidates.jsx";
 import { defaultOpenSource, openOrCopySource } from "./code/openSource.js";
 import { dismissCppProject, formatCppOfferMessage, loadDismissedCppProjects, shouldOfferCppModule } from "./code/cppModuleOffer.js";
+import { disambiguateLabels } from "./layout.js";
 import { Boxes, ChevronLeft, ChevronRight, ExternalLink, FileCode2, FolderGit2, GitFork, Waypoints } from "lucide-react";
 
 export { defaultOpenSource, openOrCopySource };
@@ -438,6 +439,9 @@ function Layers({ root }) {
   if (error) return <Failed error={error} />;
   if (loading || !data) return <span className="skel" />;
   const blocks = (data.blocks ?? []).filter((b) => b.symbols > 0);
+  const disambiguated = disambiguateLabels(blocks.map((b) => b.name));
+  const labelMap = new Map(blocks.map((b) => [b.name, b.display_name || disambiguated.get(b.name) || short(b.name)]));
+  const labelOf = (n) => labelMap.get(n) ?? disambiguated.get(n) ?? short(n);
   const links = (data.links ?? []).filter((l) => blocks.some((b) => b.name === l.from) && blocks.some((b) => b.name === l.to));
   const calls = (b) => links.some((l) => l.from === b.name);
   const entry = blocks.filter((b) => b.entry);
@@ -459,7 +463,7 @@ function Layers({ root }) {
           <div className="cells">
             {list.map((b) => (
               <div key={b.name} className="cell">
-                <b className="mono">{b.name}</b>
+                <b className="mono" title={b.name}>{labelOf(b.name)}</b>
                 <span className="dimmed">{num(b.symbols)} symbols · {num(b.files)} files</span>
                 {b.memories?.count > 0 && <span className="mems">{b.memories.count === 1 ? "1 memory" : `${b.memories.count} memories`}</span>}
               </div>
@@ -469,7 +473,7 @@ function Layers({ root }) {
             <ul className="down">
               {down(list).map((l) => (
                 <li key={l.from + l.to} className={l.references / max > 0.5 ? "heavy" : ""}>
-                  {short(l.from)} → <b>{short(l.to)}</b> {num(l.references)}
+                  {labelOf(l.from)} → <b>{labelOf(l.to)}</b> {num(l.references)}
                   <i style={{ width: Math.max(4, 90 * (l.references / max)) }} />
                 </li>
               ))}
@@ -484,7 +488,7 @@ function Layers({ root }) {
             {kinds.flatMap(([label, list]) => list.map((o) => (
               <div key={o.package} className="cell">
                 <b className="mono">{o.package}</b>
-                <span className="dimmed">{label.toLowerCase()} · {num(o.references)} refs · {o.used_by.map(short).join(", ")}</span>
+                <span className="dimmed">{label.toLowerCase()} · {num(o.references)} refs · {o.used_by.map(labelOf).join(", ")}</span>
               </div>
             )))}
           </div>

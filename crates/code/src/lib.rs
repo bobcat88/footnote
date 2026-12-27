@@ -12,6 +12,7 @@ pub mod cobol_dead;
 pub mod deep;
 pub mod io_map;
 pub(crate) mod lookup_shape;
+pub mod modules;
 pub mod radius;
 pub mod read;
 pub mod refactor;
@@ -32,6 +33,9 @@ pub use cobol_dead::{
     analyze_cobol_source, cobol_dead_candidates,
 };
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
+pub use modules::{
+    MANIFEST_FILES, ModuleInfo, ModuleResolver, disambiguate_display_names, module_block, raw_block,
+};
 pub use radius::{
     DirectCaller, EDIT_IMPACT_DEPTH, EditImpact, EditSite, ImpactCounts, LineRange, Radius, Spread,
     SymbolImpact, changed_ranges, edit_impact, edit_impact_in, replacement_ranges, symbol_impacts,
@@ -564,6 +568,7 @@ pub use indexer::{
     INSTALL_INDEXER, index, index_fast, index_parser, upgrade_precise, version_probe,
 };
 
+#[cfg(test)]
 use map::block;
 pub use map::{map, map_in};
 
