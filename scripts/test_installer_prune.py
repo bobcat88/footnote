@@ -4,6 +4,8 @@ Inno Setup code cannot run here, so this pins the order of the calls in `install
 `installer/smoke-test.ps1` covers the behaviour on a Windows runner.
 """
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -68,6 +70,57 @@ class StampIsUtc(unittest.TestCase):
         self.assertNotIn("GetDateTimeString", body)
         self.assertRegex(ISS, r"external 'GetSystemTime@kernel32\.dll stdcall'")
 
+
+def uninstall_section(name: str) -> str:
+    m = re.search(rf"^\[{name}\]\r?\n(.*?)(?=^\[|\Z)", ISS, re.S | re.M)
+    assert m, f"no [{name}] section"
+    return m.group(1)
+
+
+class UninstallCleanup(unittest.TestCase):
+    """#1133: uninstall must not leave the logon task or the rolled-back / staged copies behind."""
+
+    def test_uninstall_delete_covers_every_set_aside_copy(self):
+        section = uninstall_section("UninstallDelete")
+        for pattern in ("*.replaced-*", "*.rolled-back-*", "*.staged-*"):
+            self.assertRegex(section, rf'(?m)^Type: files; Name: "\{{app\}}\\{re.escape(pattern)}"')
+
+    def logon_task_command(self) -> str:
+        line = next(
+            (l for l in uninstall_section("UninstallRun").splitlines() if 'RunOnceId: "RemoveLogonTasks"' in l), None
+        )
+        self.assertIsNotNone(line, "no RemoveLogonTasks entry in [UninstallRun]")
+        params = re.search(r'Parameters: "(.*?)"; Flags', line).group(1)
+        command = params.split("-Command ", 1)[1].strip('"')
+        return command.replace('""', '"').replace("{{", "{")
+
+    def test_logon_task_removal_is_scoped_to_footnote_tasks_in_app(self):
+        command = self.logon_task_command()
+        self.assertIn("FOOTNOTE_UNINSTALL_DIR", command)
+        self.assertIn("'footnote-*'", command)
+        self.assertIn("StartsWith($d", command)
+        self.assertIn("Unregister-ScheduledTask", command)
+
+    @unittest.skipUnless(shutil.which("powershell") or shutil.which("pwsh"), "needs PowerShell")
+    def test_logon_task_filter_matches_only_footnote_tasks_in_app(self):
+        app = "C:\\Users\\me\\AppData\\Local\\Programs\\Footnote One"
+        tasks = [
+            ("footnote-a1", app + "\\footnote.exe"),  # ours
+            ("footnote-b2", app.lower() + "\\footnote.exe"),  # ours, other case
+            ("footnote-c3", app + "-2\\footnote.exe"),  # sibling folder with the same prefix
+            ("footnote-d4", "D:\\other\\footnote.exe"),  # other install
+            ("Backup-nightly", app + "\\footnote.exe"),  # unrelated name
+        ]
+        fakes = "; ".join(f"[pscustomobject]@{{TaskName='{n}'; Actions=@([pscustomobject]@{{Execute='{e}'}})}}" for n, e in tasks)
+        script = (
+            f"function Get-ScheduledTask {{ param($ErrorAction) @({fakes}) }}\n"
+            "function Unregister-ScheduledTask { param($Confirm, $ErrorAction) process { Write-Output $_.TaskName } }\n"
+            f"$env:FOOTNOTE_UNINSTALL_DIR = '{app}'\n" + self.logon_task_command()
+        )
+        exe = shutil.which("powershell") or shutil.which("pwsh")
+        out = subprocess.run([exe, "-NoProfile", "-Command", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(sorted(out.stdout.split()), ["footnote-a1", "footnote-b2"])
 
 if __name__ == "__main__":
     unittest.main()
