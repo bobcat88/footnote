@@ -55,6 +55,72 @@ describe("ui controls (#707)", () => {
     expect(screen.getByText("Ignored repo")).toBeTruthy();
   });
 
+  it("Toasts keeps a sticky note after a later transient one expires (#1128)", () => {
+    vi.useFakeTimers();
+    render(<Toasts />);
+    act(() => {
+      toast("Committed abc123", "ok", { sticky: true });
+      toast("Copied", "ok");
+    });
+    expect(screen.getByText("Committed abc123")).toBeTruthy();
+    expect(screen.getByText("Copied")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(4300);
+    });
+    expect(screen.queryByText("Copied")).toBeNull();
+    expect(screen.getByText("Committed abc123")).toBeTruthy();
+  });
+
+  it("Toasts pauses the timer on hover and focus, and resumes after (#1128)", () => {
+    vi.useFakeTimers();
+    render(<Toasts />);
+    act(() => {
+      toast("Copied", "ok");
+    });
+    const region = screen.getByRole("status");
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    fireEvent.mouseEnter(region);
+    act(() => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(screen.getByText("Copied")).toBeTruthy();
+    fireEvent.mouseLeave(region);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(screen.getByText("Copied")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(screen.queryByText("Copied")).toBeNull();
+    act(() => {
+      toast("Again", "ok");
+    });
+    fireEvent.focus(region);
+    act(() => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(screen.getByText("Again")).toBeTruthy();
+  });
+
+  it("Toasts keeps warn and error notes past 4200 ms (#1128)", () => {
+    vi.useFakeTimers();
+    render(<Toasts />);
+    act(() => {
+      toast("Careful", "warn");
+      toast("Broke", "error");
+    });
+    act(() => {
+      vi.advanceTimersByTime(4300);
+    });
+    expect(screen.getByText("Broke")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(screen.queryByText("Broke")).toBeNull();
+  });
   it("PALETTES defines all five launcher palettes including Daylight", () => {
     expect(PALETTES.map((p) => p.id)).toEqual(["afterglow", "graphite", "midnight", "ember", "daylight"]);
   });
