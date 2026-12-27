@@ -716,6 +716,7 @@ pub(super) enum TurnSection {
     IdleNotice,
     DiffSliceCue,
     KeywordOnlyNotice,
+    ProseLint,
     ReviewNotice,
     #[cfg(feature = "library")]
     SkillsReviewNotice,

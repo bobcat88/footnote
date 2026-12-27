@@ -567,17 +567,23 @@ fn prose_lint_latency_overhead_stays_under_budget() {
     };
 
     let measure = |path: &Path, expect_some: bool| -> Vec<u128> {
-        let ev = post_edit(
-            &repo,
-            Some("s-lat"),
-            "Edit",
-            json!({"file_path": path.to_string_lossy()}),
-        );
+        // Each call is its own host turn: identical findings repeat only within a turn (#1140).
+        let ev_at = |turn: usize| {
+            let mut ev = post_edit(
+                &repo,
+                Some("s-lat"),
+                "Edit",
+                json!({"file_path": path.to_string_lossy()}),
+            );
+            ev["turn_id"] = json!(format!("lat-{}-{turn}", path.display()));
+            ev
+        };
         // Warm up once.
-        let warm = handle(&state, &settings, &ev).unwrap();
+        let warm = handle(&state, &settings, &ev_at(0)).unwrap();
         assert_eq!(warm.is_some(), expect_some);
         let mut samples = Vec::with_capacity(25);
-        for _ in 0..25 {
+        for turn in 1..=25 {
+            let ev = ev_at(turn);
             let start = Instant::now();
             let out = handle(&state, &settings, &ev).unwrap();
             let elapsed_us = start.elapsed().as_micros();
@@ -612,4 +618,124 @@ fn prose_lint_latency_overhead_stays_under_budget() {
         json!({"file_path": "src/does_not_exist.rs"}),
     );
     assert!(handle(&state, &settings, &missing_code).unwrap().is_none());
+}
+
+const DIRTY_DOC: &str = concat!(
+    "# Guide\n\n",
+    "We leverage the cache.\n",
+    "We cache it in order to save time.\n",
+    "This could potentially break.\n",
+    "It works \u{2014} mostly.\n",
+    "  Great question! I hope this helps.\n",
+);
+
+fn post_edit_turn(repo: &Path, session: &str, turn: &str, doc: &Path) -> Value {
+    let mut ev = post_edit(
+        repo,
+        Some(session),
+        "Write",
+        json!({"file_path": doc.to_string_lossy()}),
+    );
+    ev["turn_id"] = json!(turn);
+    ev
+}
+
+#[test]
+fn prose_lint_shares_the_per_turn_ceiling_with_other_hooks() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    init_git_repo(&repo);
+    let settings = Settings {
+        prose_lint: true,
+        resident: false,
+        ..Default::default()
+    };
+
+    let mut total = post_ctx(
+        handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "s-turn-cap",
+                "turn_id": "turn-1",
+                "cwd": repo.to_string_lossy(),
+                "prompt": "Explain the cache loader"
+            }),
+        )
+        .unwrap(),
+    )
+    .len();
+    let mut per_edit = Vec::new();
+    for name in ["a.md", "b.md", "c.md"] {
+        let doc = repo.join("docs").join(name);
+        fs::write(&doc, DIRTY_DOC).unwrap();
+        let ev = post_edit_turn(&repo, "s-turn-cap", "turn-1", &doc);
+        let ctx = post_ctx(handle(&state, &settings, &ev).unwrap());
+        per_edit.push(ctx.len());
+        total += ctx.len();
+    }
+    assert!(
+        per_edit[0] > 0,
+        "the first edit must still report findings: {per_edit:?}"
+    );
+    assert!(
+        total <= PROMPT_TURN_BUDGET_BYTES,
+        "prompt + 3 prose-lint edits emitted {total}B (> {PROMPT_TURN_BUDGET_BYTES}B turn ceiling): {per_edit:?}"
+    );
+    let st = load_session(&session_path(&state.join("memory-hook"), "s-turn-cap"));
+    assert_eq!(st.turn_emitted_bytes as usize, total);
+}
+
+#[test]
+fn prose_lint_does_not_repeat_identical_findings_within_a_turn() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    init_git_repo(&repo);
+    let settings = Settings {
+        prose_lint: true,
+        resident: false,
+        ..Default::default()
+    };
+    let doc = repo.join("docs/dup.md");
+    fs::write(&doc, DIRTY_DOC).unwrap();
+
+    let first = post_ctx(
+        handle(
+            &state,
+            &settings,
+            &post_edit_turn(&repo, "s-dedup", "turn-1", &doc),
+        )
+        .unwrap(),
+    );
+    assert!(first.contains("docs/dup.md"), "first edit reports: {first}");
+    let second = handle(
+        &state,
+        &settings,
+        &post_edit_turn(&repo, "s-dedup", "turn-1", &doc),
+    )
+    .unwrap();
+    assert!(
+        second.is_none(),
+        "identical findings on a same-turn re-edit must not repeat: {second:?}"
+    );
+    let st = load_session(&session_path(&state.join("memory-hook"), "s-dedup"));
+    assert_eq!(st.turn_emitted_bytes as usize, first.len());
+
+    // A new turn restores the allowance and reports the still-unfixed findings again.
+    let next = post_ctx(
+        handle(
+            &state,
+            &settings,
+            &post_edit_turn(&repo, "s-dedup", "turn-2", &doc),
+        )
+        .unwrap(),
+    );
+    assert_eq!(next, first);
 }

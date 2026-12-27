@@ -805,7 +805,7 @@ pub(super) fn handle_post_tool_failure(
     }
     let tool = hook_tool_name(event);
     if is_edit_tool(tool) {
-        return super::prose_lint::handle_post_tool_edit(s, e, event);
+        return super::prose_lint::handle_post_tool_edit(state, s, e, event);
     }
     if !is_shell_tool(tool) {
         return Ok(None);
