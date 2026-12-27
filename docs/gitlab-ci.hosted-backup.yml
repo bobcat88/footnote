@@ -187,6 +187,8 @@ mr:commits:
     # The title is read live: a retried job would otherwise judge the title the pipeline started with.
     - python3 scripts/check-commits.py --mr-title
     # docs/VERSIONING.md: every manifest carries the same version.
+    # Docs-only pushes skip the local gate, so docs links and repo hygiene are checked here for every MR.
+    - python3 scripts/check_repo_hygiene.py --strict
     - python3 scripts/next-version.py --check
 
 # The github:release job's order (#362) is tested offline against a fake GitHub. check.sh runs it locally, but only where jq
