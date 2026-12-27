@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DAY: &str = "2026-12-24";
+fn today() -> String {
+    time::OffsetDateTime::now_utc().date().to_string()
+}
 /// Every variable a host may name its session or conversation with: none may leak in from the machine running the test.
 const SESSION_VARS: [&str; 8] = [
     "FOOTNOTE_SKILL_SESSION",
@@ -157,7 +159,7 @@ fn ids(report: &Value) -> Vec<i64> {
 }
 
 fn item(kind: &str, scope: &str, text: &str) -> Value {
-    json!({"kind": kind, "scope": scope, "text": text, "observed_at": DAY})
+    json!({"kind": kind, "scope": scope, "text": text, "observed_at": today()})
 }
 
 fn with(mut item: Value, key: &str, value: Value) -> Value {
