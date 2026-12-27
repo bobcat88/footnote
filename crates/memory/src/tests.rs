@@ -3818,6 +3818,32 @@ fn health_check_never_retires_global_or_personal_memories_or_other_kinds() {
 }
 
 #[test]
+fn a_handoff_saved_west_of_utc_keeps_its_full_lifetime() {
+    // UTC-8 user saving at 20:00 local on 2026-12-25: 04:00 UTC on the 26th, after the UTC end of the observed day.
+    let eod = super::end_of_day("2026-12-25").unwrap();
+    let saved = eod + 4 * 3600;
+    assert!(!super::handoff_expired(
+        "2026-12-25",
+        Some(saved),
+        48,
+        saved + 45 * 3600
+    ));
+    assert!(super::handoff_expired(
+        "2026-12-25",
+        Some(saved),
+        48,
+        saved + 49 * 3600
+    ));
+    // A save more than a day past the observed day is a backdated row: it still counts from the end of the day.
+    assert!(super::handoff_expired(
+        "2026-12-25",
+        Some(eod + 3 * 86_400),
+        48,
+        eod + 49 * 3600
+    ));
+}
+
+#[test]
 fn a_handoff_without_a_saved_time_counts_from_the_end_of_its_day() {
     let now = 1_800_000_000; // 2027-01-15 08:00:00 UTC
     let day_of = |secs: i64| super::format_days(secs.div_euclid(86_400));
