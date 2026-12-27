@@ -314,7 +314,9 @@ impl Default for Settings {
 impl Settings {
     fn load(state: &Path) -> Result<Self> {
         let merged = footnote_core::config::product_settings_arc(state, "memory")?;
-        let s: Self = serde::Deserialize::deserialize(&*merged)?;
+        let mut s: Self = serde::Deserialize::deserialize(&*merged)?;
+        // The catalogue limit is enforced only by config set; a hand-edited file must not reach days_after (#1136).
+        s.clean_days = s.clean_days.min(crate::clean::MAX_CLEAN_DAYS);
         ensure!(
             (1..=20).contains(&s.recall_limit),
             "recall_limit must be between 1 and 20"
