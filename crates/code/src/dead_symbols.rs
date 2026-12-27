@@ -187,15 +187,20 @@ fn finding(d: &Def, status: &str, why: &[String]) -> Value {
     })
 }
 
+/// Whether a definition is an entry point by signature or name (public/exported or `main`).
+fn is_entry_point(d: &Def) -> bool {
+    d.public || d.name == "main"
+}
+
 /// Definitions no production root reaches, with the test-only and unreferenced split and a confidence per finding.
 /// `limit` caps the list; the counts cover all of it.
 pub fn dead_symbols(c: &Connection, limit: usize) -> Result<Value> {
     let defs = load_defs(c)?;
     let links = load_links(c, &defs)?;
     let (name_only, guessed) = name_only_evidence(c)?;
-    let prod_roots = defs.iter().filter(|(id, d)| {
-        !d.test && (d.public || d.name == "main" || links.module_prod.contains(*id))
-    });
+    let prod_roots = defs
+        .iter()
+        .filter(|(id, d)| !d.test && (is_entry_point(d) || links.module_prod.contains(*id)));
     let live = reach(prod_roots.map(|(id, _)| *id), &links.calls);
     let test_roots = defs
         .iter()
@@ -301,7 +306,9 @@ pub fn trace_cut(
             .collect::<rusqlite::Result<_>>()?;
         for d_id in callees {
             let Some(d) = defs.get(&d_id) else { continue };
-            if removed.contains(&d_id) {
+            // Skip already-removed symbols and roots (public/exported, `main`, test definitions) so they are neither
+            // reported as orphaned nor cascaded into their callees.
+            if removed.contains(&d_id) || d.test || is_entry_point(d) {
                 continue;
             }
             let callers: Vec<Option<i64>> = c
@@ -334,7 +341,7 @@ pub fn trace_cut(
     v["cut"] = json!(true);
     v["note"] = json!(
         "Read-only: nothing was edited. `callers` and `tests` are links the graph shows; deleting breaks them. \
-         `possible_callers` and `orphaned` marked `perhaps` rest on name-only or public evidence: check before deleting."
+         `possible_callers` and `orphaned` marked `perhaps` rest on name-only, importable, or method-dispatch evidence: check before deleting."
     );
     Ok(v)
 }
@@ -472,6 +479,23 @@ mod tests {
             .unwrap();
         let v = trace_cut(&c, Path::new("unused.db"), "helper", 3, 50).unwrap();
         assert_eq!(v["counts"]["orphaned"], 0, "{v}");
+    }
+
+    #[test]
+    fn trace_cut_does_not_orphan_public_roots_or_their_callees() {
+        let c = sample();
+        // `live` calls `pub fn api()` (id 9), which calls `helper()` (id 3); deleting `live` must orphan neither
+        // `api` nor its callees (`helper`, `leaf`).
+        c.execute_batch(
+            "DELETE FROM refs WHERE symbol_id = 3 AND caller_id = 2;
+             INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                 (9, 1, 6, 2, 'resolved'),
+                 (3, 1, 30, 9, 'resolved');",
+        )
+        .unwrap();
+        let v = trace_cut(&c, Path::new("unused.db"), "live", 3, 50).unwrap();
+        assert_eq!(v["counts"]["orphaned"], 0, "{v}");
+        assert_eq!(v["orphaned"], json!([]), "{v}");
     }
 
     #[test]
