@@ -310,7 +310,7 @@ pub fn parse_symbol_query(raw: &str) -> ReadTarget {
     }
 }
 
-fn qualifier_matches(qualifier: &str, path: &str, signature: &str, scip: &str) -> bool {
+pub(crate) fn qualifier_matches(qualifier: &str, path: &str, signature: &str, scip: &str) -> bool {
     let hay = format!(
         "{} {} {}",
         path.replace('\\', "/"),

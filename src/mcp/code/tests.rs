@@ -1990,6 +1990,28 @@ fn a_batch_refuses_the_arguments_a_single_target_refuses() {
     );
 }
 
+#[test]
+fn impact_truncation_note_emits_narrowing_hint_only_when_truncated() {
+    let mut trunc = json!({
+        "found": [{"kind": "function", "path": "a.rs"}, {"kind": "function", "path": "b.rs"}],
+        "found_total": 12,
+        "truncated": true,
+    });
+    annotate_impact_truncation(&mut trunc);
+    let note = trunc["note"].as_str().expect("truncated impact has note");
+    assert!(note.contains("2 of 12"), "note={note}");
+    assert!(note.contains("path::name"), "note={note}");
+    assert!(note.contains("Owner::name"), "note={note}");
+
+    let mut exact = json!({
+        "found": [{"kind": "function", "path": "a.rs"}],
+        "found_total": 1,
+        "truncated": false,
+    });
+    annotate_impact_truncation(&mut exact);
+    assert!(exact.get("note").is_none(), "unexpected note: {exact}");
+}
+
 /// #1112: `log.showSignature` and `gpg.program` in a repository's own config must not start a program.
 #[test]
 fn git_queries_never_run_the_repository_signature_program() {

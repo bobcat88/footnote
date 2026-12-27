@@ -248,7 +248,9 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
                         base.is_none(),
                         "`base` applies only to diff impact (omit `target` or set `target=\"diff\"`)"
                     );
-                    app::code_impact(&root, sym, depth, limit)
+                    let mut v = app::code_impact(&root, sym, depth, limit)?;
+                    annotate_impact_truncation(&mut v);
+                    Ok(v)
                 }
             }
         }
@@ -313,6 +315,17 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
             }
             Ok(v)
         }
+    }
+}
+
+/// Add a concise narrowing hint when `impact` capped matching definitions before walking callers (#1122).
+fn annotate_impact_truncation(v: &mut Value) {
+    if v["truncated"] == true {
+        let walked = v["found"].as_array().map_or(0, Vec::len);
+        let total = v["found_total"].as_u64().unwrap_or(walked as u64);
+        v["note"] = json!(format!(
+            "Walked {walked} of {total} matching definitions; narrow with `path::name` or `Owner::name`."
+        ));
     }
 }
 

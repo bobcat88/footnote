@@ -165,7 +165,7 @@ pub(super) fn code_batch(
         let impact_depth = depth.unwrap_or(3);
         return crate::code_pool::global_pool().with_conn(&db, |c| {
             collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| {
-                app::code_impact_in(
+                let mut v = app::code_impact_in(
                     c,
                     &db,
                     Some(&guard),
@@ -173,7 +173,9 @@ pub(super) fn code_batch(
                     impact_depth,
                     limit,
                     project.as_deref(),
-                )
+                )?;
+                super::annotate_impact_truncation(&mut v);
+                Ok(v)
             })
         });
     }
