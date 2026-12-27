@@ -260,8 +260,9 @@ fn complex_functions(c: &Corpus, max: usize) -> Vec<ComplexFunction> {
     out
 }
 
-/// Import cycles between modules: the file edges of `files` folded onto `ModuleResolver` modules. Each cycle is reported
-/// once, as a closed path that starts at its first module.
+/// Import cycles between modules: the file edges of `files` folded onto `ModuleResolver` modules. Ancestor/descendant
+/// edges (such as `src` <-> `src/hook` or `.` <-> `simulator`) are ignored so module-tree links are not reported as
+/// cycles. Each cycle is reported once, as a closed path that starts at its first module.
 fn import_cycles(root: &Path, files: &[String]) -> Vec<ImportCycle> {
     let module_of = ModuleResolver::from_root(root, MODULE_DEPTH)
         .resolve_all(files)
@@ -272,9 +273,13 @@ fn import_cycles(root: &Path, files: &[String]) -> Vec<ImportCycle> {
             continue;
         };
         for to in targets {
-            if let Some(b) = module_of.get(&to).filter(|b| *b != a) {
-                edges.entry(a.clone()).or_default().insert(b.clone());
+            let Some(b) = module_of.get(&to) else {
+                continue;
+            };
+            if b == a || is_ancestor_module(a, b) || is_ancestor_module(b, a) {
+                continue;
             }
+            edges.entry(a.clone()).or_default().insert(b.clone());
         }
     }
     let mut seen: FxHashSet<String> = FxHashSet::default();
@@ -296,6 +301,20 @@ fn import_cycles(root: &Path, files: &[String]) -> Vec<ImportCycle> {
         });
     }
     out
+}
+
+/// True when `parent` is a strict ancestor module of `child` (`"."` contains every nested module; `"src"` contains
+/// `"src/hook"`, not `"src2"`).
+fn is_ancestor_module(parent: &str, child: &str) -> bool {
+    if parent == child {
+        return false;
+    }
+    if parent == "." {
+        return true;
+    }
+    child
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Test files by path (`tests/`, `*_test.go`, `*.test.ts`, `test_*.py`, the crate's `tests.rs`).

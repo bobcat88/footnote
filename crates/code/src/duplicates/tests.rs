@@ -510,6 +510,114 @@ fn import_cycles_between_two_and_three_modules_are_reported() {
     assert!(chain.import_cycles.is_empty(), "{chain:?}");
 }
 
+#[test]
+fn parent_child_edges_are_ignored_in_import_cycles() {
+    assert!(is_ancestor_module(".", "simulator"));
+    assert!(is_ancestor_module("src", "src/hook"));
+    assert!(!is_ancestor_module("src", "src"));
+    assert!(!is_ancestor_module("src", "src2"));
+    assert!(!is_ancestor_module("src/hook", "src/mcp"));
+
+    // Rust crate root (`src`) <-> submodule (`src/hook`).
+    let rust_files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/main.rs", "mod cli;\nmod hook;\nfn main() {}\n"),
+        (
+            "src/cli.rs",
+            "use crate::hook::run;\npub fn helper() { run(); }\n",
+        ),
+        (
+            "src/hook/mod.rs",
+            "use crate::cli::helper;\npub fn run() { helper(); }\n",
+        ),
+    ];
+    let rust_dir = tempfile::tempdir().unwrap();
+    write_files(rust_dir.path(), &rust_files);
+    let rust_paths = vec![
+        "src/main.rs".to_string(),
+        "src/cli.rs".to_string(),
+        "src/hook/mod.rs".to_string(),
+    ];
+    let raw_rust = import_edges(rust_dir.path(), &rust_paths);
+    assert!(
+        raw_rust
+            .get("src/cli.rs")
+            .is_some_and(|t| t.contains("src/hook/mod.rs")),
+        "expected src -> src/hook edge: {raw_rust:?}"
+    );
+    assert!(
+        raw_rust
+            .get("src/hook/mod.rs")
+            .is_some_and(|t| t.contains("src/cli.rs")),
+        "expected src/hook -> src edge: {raw_rust:?}"
+    );
+    let rust_report = code_audit(rust_dir.path(), AuditOptions::default()).unwrap();
+    assert!(rust_report.import_cycles.is_empty(), "{rust_report:?}");
+
+    // Repo root (`.`) <-> top-level folder (`simulator`).
+    let js_files = [
+        (
+            "app.js",
+            "import { sim } from './simulator/sim.js';\nexport const cfg = 1;\nsim();\n",
+        ),
+        (
+            "simulator/sim.js",
+            "import { cfg } from '../app.js';\nexport function sim() { return cfg; }\n",
+        ),
+    ];
+    let js_dir = tempfile::tempdir().unwrap();
+    write_files(js_dir.path(), &js_files);
+    let js_paths = vec!["app.js".to_string(), "simulator/sim.js".to_string()];
+    let raw_js = import_edges(js_dir.path(), &js_paths);
+    assert!(
+        raw_js
+            .get("app.js")
+            .is_some_and(|t| t.contains("simulator/sim.js")),
+        "expected root -> simulator edge: {raw_js:?}"
+    );
+    assert!(
+        raw_js
+            .get("simulator/sim.js")
+            .is_some_and(|t| t.contains("app.js")),
+        "expected simulator -> root edge: {raw_js:?}"
+    );
+    let js_report = code_audit(js_dir.path(), AuditOptions::default()).unwrap();
+    assert!(js_report.import_cycles.is_empty(), "{js_report:?}");
+
+    // True sibling cycle (`src/hook` <-> `src/mcp`) stays reported even when `src` connects to both.
+    let sibling_report = default_audit(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/main.rs",
+            "mod cli;\nmod hook;\nmod mcp;\nfn main() {}\n",
+        ),
+        (
+            "src/cli.rs",
+            "use crate::hook::run;\nuse crate::mcp::serve;\npub fn helper() { run(); serve(); }\n",
+        ),
+        (
+            "src/hook/mod.rs",
+            "use crate::cli::helper;\nuse crate::mcp::serve;\npub fn run() { helper(); serve(); }\n",
+        ),
+        (
+            "src/mcp/mod.rs",
+            "use crate::cli::helper;\nuse crate::hook::run;\npub fn serve() { helper(); run(); }\n",
+        ),
+    ]);
+    assert_eq!(sibling_report.import_cycles.len(), 1, "{sibling_report:?}");
+    assert_eq!(sibling_report.import_cycles[0].id, "cycle:src/hook,src/mcp");
+    assert_eq!(
+        sibling_report.import_cycles[0].modules,
+        ["src/hook", "src/mcp", "src/hook"]
+    );
+}
+
 fn write_files(root: &std::path::Path, files: &[(&str, &str)]) {
     for (rel, text) in files {
         let path = root.join(rel);
