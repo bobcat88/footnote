@@ -478,39 +478,74 @@ export function toast(text, tone = "ok", { sticky = false, action = null } = {})
   dispatchEvent(new CustomEvent("footnote-toast", { detail: { id, text, tone, sticky: keepOpen, action, at: Date.now() } }));
 }
 
+const TOAST_MS = 4200;
+const TOAST_LONG_MS = 9000;
+const MAX_STICKY = 3;
+const toastLife = (tone) => (tone === "warn" || tone === "error" ? TOAST_LONG_MS : TOAST_MS);
+
+/** Sticky notes (and Undo actions) stay in a small stack; the latest transient one sits above them. Hover or focus
+ * pauses the transient timer, and warn/error notes last longer. */
 export function Toasts() {
-  const [note, setNote] = useState(null);
+  const [sticky, setSticky] = useState([]);
+  const [transient, setTransient] = useState(null);
+  const [paused, setPaused] = useState(false);
+  const left = useRef(0);
   useEffect(() => {
-    let timer;
     const on = (e) => {
-      setNote(e.detail);
-      clearTimeout(timer);
-      if (!e.detail.sticky && !e.detail.action) timer = setTimeout(() => setNote(null), 4200);
+      const d = e.detail;
+      if (d.sticky || d.action) setSticky((list) => [...list.filter((n) => n.id !== d.id), d].slice(-MAX_STICKY));
+      else {
+        left.current = toastLife(d.tone);
+        setTransient(d);
+      }
     };
     addEventListener("footnote-toast", on);
-    return () => {
-      removeEventListener("footnote-toast", on);
-      clearTimeout(timer);
-    };
+    return () => removeEventListener("footnote-toast", on);
   }, []);
+  const tid = transient?.id;
+  useEffect(() => {
+    if (tid === undefined || paused) return undefined;
+    const started = Date.now();
+    const timer = setTimeout(() => setTransient(null), left.current);
+    return () => {
+      clearTimeout(timer);
+      left.current = Math.max(0, left.current - (Date.now() - started));
+    };
+  }, [tid, paused]);
+  const drop = (note) => (note === transient ? setTransient(null) : setSticky((list) => list.filter((n) => n !== note)));
+  const stack = transient ? [...sticky, transient] : sticky;
   return (
-    <div className="toasts" role="status" aria-live="polite">
-      {note && (
-        <div key={note.id ?? note.at} className={`toast lglass sq${note.tone === "warn" ? " warn" : ""}`}>
-          {note.tone === "warn" ? <CircleAlert size={15} strokeWidth={1.9} /> : <Check size={15} strokeWidth={2} />}
-          <span>{note.text}</span>
-          {note.action && (
-            <button type="button" className="btn" onClick={() => { setNote(null); note.action.run(); }}>{note.action.label}</button>
-          )}
-          {(note.sticky || note.action) && (
-            <button type="button" className="mw-btn" onClick={() => setNote(null)} aria-label="Dismiss"><X size={13} strokeWidth={2} /></button>
-          )}
-        </div>
-      )}
+    <div
+      className="toasts"
+      role="status"
+      aria-live="polite"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={() => setPaused(false)}
+    >
+      {stack.map((note, i) => {
+        const bad = note.tone === "warn" || note.tone === "error";
+        return (
+          <div
+            key={note.id ?? note.at}
+            className={`toast lglass sq${bad ? " warn" : ""}`}
+            style={{ bottom: 22 + (stack.length - 1 - i) * 52 }}
+          >
+            {bad ? <CircleAlert size={15} strokeWidth={1.9} /> : <Check size={15} strokeWidth={2} />}
+            <span>{note.text}</span>
+            {note.action && (
+              <button type="button" className="btn" onClick={() => { drop(note); note.action.run(); }}>{note.action.label}</button>
+            )}
+            {(note.sticky || note.action) && (
+              <button type="button" className="mw-btn" onClick={() => drop(note)} aria-label="Dismiss"><X size={13} strokeWidth={2} /></button>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
-
 /** The five palettes. Afterglow is the family's own; the others are for taste and light rooms. */
 export const PALETTES = [
   { id: "afterglow", name: "Afterglow" },
