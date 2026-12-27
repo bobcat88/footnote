@@ -420,6 +420,29 @@ impl GraphData {
         }
     }
 
+    /// Call sites the indexer could not resolve to a definition, whose called name is `name`, as `(path, line)`.
+    /// An unindexed (in-memory) graph records none.
+    pub(super) fn unresolved_named(&self, name: &str) -> Result<Vec<(String, usize)>> {
+        let GraphSource::Db(c) = &self.source else {
+            return Ok(Vec::new());
+        };
+        let mut q = c.prepare(
+            "SELECT f.path, u.line FROM unresolved_calls u JOIN files f ON f.id = u.file_id
+             WHERE u.name = ?1 ORDER BY f.path, u.line",
+        )?;
+        let rows = q.query_map([name], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(1) as usize))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw, line) = row?;
+            if let Ok(path) = normalize_rel_path(&raw) {
+                out.push((path, line));
+            }
+        }
+        Ok(out)
+    }
+
     /// References to any of `ids`, by path, line and symbol.
     pub(super) fn refs_to(&self, ids: &[i64]) -> Result<Vec<RefEntry>> {
         if ids.is_empty() {
