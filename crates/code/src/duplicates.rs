@@ -553,11 +553,7 @@ impl Lower<'_> {
         self.locals.clear();
         self.body = None;
         if let Some((start, end)) = self.body_range.take().filter(|&(start, end)| end > start) {
-            let name = node
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(self.src).ok())
-                .unwrap_or("")
-                .to_string();
+            let name = function_name(node, self.src).unwrap_or("").to_string();
             let mut score = 0;
             cognitive(body, 0, self.src, &mut score);
             let private = !name.is_empty() && self.is_hint_candidate(node, &name);
@@ -710,6 +706,42 @@ fn is_function(kind: &str) -> bool {
             | "function_expression"
             | "generator_function_declaration"
     )
+}
+
+/// Name of a function-like node: the `name` field directly, or for C/C++ `function_definition` nodes the name nested
+/// under `declarator`.
+fn function_name<'a>(node: Node, src: &'a [u8]) -> Option<&'a str> {
+    if let Some(name) = node.child_by_field_name("name") {
+        return name.utf8_text(src).ok();
+    }
+    if node.kind() != "function_definition" {
+        return None;
+    }
+    let mut cur = node.child_by_field_name("declarator")?;
+    for _ in 0..16 {
+        match cur.kind() {
+            "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name" => {
+                return cur.utf8_text(src).ok();
+            }
+            _ => cur = unwrap_declarator(cur)?,
+        }
+    }
+    None
+}
+
+/// One step into a C/C++ declarator wrapper (`function_declarator`, pointer, reference, parens, attribute or array).
+fn unwrap_declarator(node: Node) -> Option<Node> {
+    match node.kind() {
+        "function_declarator" => node.child_by_field_name("declarator"),
+        "pointer_declarator"
+        | "reference_declarator"
+        | "parenthesized_declarator"
+        | "attributed_declarator"
+        | "array_declarator" => node
+            .child_by_field_name("declarator")
+            .or_else(|| node.named_child(0)),
+        _ => None,
+    }
 }
 
 /// Branch and loop kinds across the supported grammars. Each one adds 1 plus its nesting depth.

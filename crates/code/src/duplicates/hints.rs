@@ -6,7 +6,9 @@
 //! Trait impl methods, decorated or attributed functions (a trait or a framework calls them) and items marked
 //! `footnote-allow(abstraction): <reason>` get no hint. Names are counted during the one walk: every identifier, in test
 //! code and suppressed items too, so a name used as a value or called elsewhere is never single-caller.
-use super::{Corpus, Directive, FnCand, HINT_DIRECTIVE, Hint, Lower, Site, directive};
+use super::{
+    Corpus, Directive, FnCand, HINT_DIRECTIVE, Hint, Lower, Site, directive, unwrap_declarator,
+};
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 
@@ -94,7 +96,7 @@ fn single_caller(c: &Corpus, f: &FnCand) -> Option<Site> {
 /// order, to a callee other than the function itself. Anything added (an operator, a conversion, `?`, a closure, a default
 /// value, a call on the result) means it is not a wrapper.
 pub(super) fn forwarded_call(node: Node, body: Node, src: &[u8], name: &str) -> Option<String> {
-    let params = param_names(node.child_by_field_name("parameters")?, src)?;
+    let params = param_names(function_parameters(node)?, src)?;
     let stmts = statements(body);
     let [stmt] = stmts.as_slice() else {
         return None;
@@ -127,6 +129,21 @@ pub(super) fn forwarded_call(node: Node, body: Node, src: &[u8], name: &str) -> 
     forwards.then(|| callee.to_string())
 }
 
+/// Parameter list of a function node: `parameters` directly, or inside C/C++ `declarator` wrappers.
+fn function_parameters(node: Node) -> Option<Node> {
+    if let Some(params) = node.child_by_field_name("parameters") {
+        return Some(params);
+    }
+    let mut cur = node.child_by_field_name("declarator")?;
+    for _ in 0..16 {
+        if cur.kind() == "function_declarator" {
+            return cur.child_by_field_name("parameters");
+        }
+        cur = unwrap_declarator(cur)?;
+    }
+    None
+}
+
 /// The plain parameter names, in order, or `None` when one is not a plain name (a pattern, a splat, a default value).
 /// Receivers (`self`, `&self`, `cls`) are not parameters.
 fn param_names<'s>(params: Node, src: &'s [u8]) -> Option<Vec<&'s str>> {
@@ -138,7 +155,7 @@ fn param_names<'s>(params: Node, src: &'s [u8]) -> Option<Vec<&'s str>> {
         if p.kind().contains("default") {
             return None;
         }
-        let name = if p.kind() == "identifier" {
+        let mut name = if p.kind() == "identifier" {
             p
         } else {
             ["pattern", "name", "declarator"]
@@ -146,6 +163,15 @@ fn param_names<'s>(params: Node, src: &'s [u8]) -> Option<Vec<&'s str>> {
                 .find_map(|field| p.child_by_field_name(field))
                 .or_else(|| significant(p).into_iter().next())?
         };
+        for _ in 0..16 {
+            if !matches!(
+                name.kind(),
+                "pointer_declarator" | "reference_declarator" | "parenthesized_declarator"
+            ) {
+                break;
+            }
+            name = unwrap_declarator(name)?;
+        }
         if name.kind() != "identifier" {
             return None;
         }

@@ -1098,3 +1098,51 @@ fn code_audit_since_counts_reflect_filtered_report() {
     assert_eq!(json["counts"]["invalid_suppressions"], 0, "{json}");
     assert_eq!(json["base"], "HEAD");
 }
+
+#[test]
+fn c_static_functions_extract_names_and_emit_private_hints() {
+    let c_src = r#"int inner(int x) {
+    return x + 1;
+}
+
+char *other(char *a) {
+    return a;
+}
+
+static int helper(int x) {
+    int y = x * 2;
+    return y + 1;
+}
+
+static int wrap(int x) {
+    return inner(x);
+}
+
+static char *pick(char *a) {
+    return other(a);
+}
+
+int public_wrap(int x) {
+    return inner(x);
+}
+
+int entry(int v) {
+    return helper(v);
+}
+"#;
+    let report = default_audit(&[("src/mod.c", c_src)]);
+    assert_eq!(
+        hinted(&report, "pass_through_wrapper"),
+        vec!["wrap", "pick"],
+        "{report:?}"
+    );
+    assert_eq!(
+        hinted(&report, "single_caller_helper"),
+        vec!["helper"],
+        "{report:?}"
+    );
+    assert!(
+        report.hints.iter().all(|h| h.name != "public_wrap"),
+        "non-static C function must not emit private hint: {report:?}"
+    );
+}
