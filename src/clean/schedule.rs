@@ -134,6 +134,33 @@ pub(super) fn next_state(
     st
 }
 
+/// With an encrypted store active, remove what an earlier release wrote as plaintext: a merge proposal and the
+/// stale-anchor memory text in the saved report (counts stay) (#1143).
+pub(super) fn scrub_sealed_state(state: &Path) -> Result<()> {
+    let proposal = super::merge::proposal_file(state);
+    if !file(state).exists() && !proposal.exists() {
+        return Ok(());
+    }
+    let _lock = lock_clean_state(state)?;
+    match std::fs::remove_file(&proposal) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let mut st = read_state(state);
+    let mut changed = false;
+    if let Some(stale) = st["report"]["stale_anchors"]["stale"].as_array_mut() {
+        for entry in stale {
+            changed |= entry
+                .as_object_mut()
+                .is_some_and(|o| o.remove("text").is_some());
+        }
+    }
+    if changed {
+        write_state(state, &st)?;
+    }
+    Ok(())
+}
+
 /// What `footnote status` shows about the schedule.
 pub(crate) fn status(state: &Path) -> Value {
     let st = read_state(state);
@@ -177,5 +204,41 @@ mod tests {
         f.set_len(footnote_core::MAX_FILE + 1).unwrap();
         drop(f);
         assert_eq!(read_state(&real), json!({}));
+    }
+
+    #[test]
+    fn scrub_sealed_state_removes_the_proposal_and_stale_text_but_keeps_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::write(
+            super::super::merge::proposal_file(state),
+            r#"{"groups":[{"text":"x"}]}"#,
+        )
+        .unwrap();
+        write_state(
+            state,
+            &json!({"next_due": "2026-12-30", "report": {"stale_anchors": {
+                "counts": {"stale_memories": 2},
+                "stale": [{"id": 1, "text": "secret"}, {"id": 2, "text": "secret too"}]}}}),
+        )
+        .unwrap();
+        scrub_sealed_state(state).unwrap();
+        assert!(!super::super::merge::proposal_file(state).exists());
+        let st = read_state(state);
+        assert_eq!(st["next_due"], "2026-12-30");
+        assert_eq!(st["report"]["stale_anchors"]["counts"]["stale_memories"], 2);
+        assert_eq!(
+            st["report"]["stale_anchors"]["stale"],
+            json!([{"id": 1}, {"id": 2}])
+        );
+        assert!(
+            !std::fs::read_to_string(file(state))
+                .unwrap()
+                .contains("secret")
+        );
+        // Nothing to scrub is not an error, and creates nothing.
+        let empty = dir.path().join("none");
+        scrub_sealed_state(&empty).unwrap();
+        assert!(!empty.exists());
     }
 }

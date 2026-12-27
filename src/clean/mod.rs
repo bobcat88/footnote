@@ -78,7 +78,10 @@ pub(crate) use schedule::{start_if_due, status};
 use anchors::run_stale_anchors;
 use merge::review_merges;
 use retire::clean;
-use schedule::{lock_clean_state, next_state, read_state, today, try_lock_clean_run, write_state};
+use schedule::{
+    lock_clean_state, next_state, read_state, scrub_sealed_state, today, try_lock_clean_run,
+    write_state,
+};
 
 #[cfg(test)]
 use agent::{claude_command, codex_command};
@@ -185,6 +188,10 @@ fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
         if let Some(m) = opts.model {
             footnote_core::config::set_value(state, "memory", "clean_model", json!(m))?;
         }
+    }
+    if crate::session_context::encrypted_store(&db) {
+        // Before `pending` is read: a proposal an earlier release left is plaintext and can never be approved (#1143).
+        scrub_sealed_state(state)?;
     }
     if !opts.approve.is_empty() {
         return review_merges(state, &settings, opts.approve);

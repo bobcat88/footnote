@@ -1563,3 +1563,107 @@ fn an_encrypted_store_is_never_sent_to_an_agent_or_written_as_plaintext() {
     assert!(err.to_string().contains("encrypted store"), "{err:#}");
     assert_eq!(live_ids(&store.db), ids);
 }
+
+/// #1143: on an encrypted store, `memory-clean` needs no registered agent, and plaintext an earlier release left in the
+/// state folder (a merge proposal, stale-anchor memory text in the saved report) is scrubbed, with counts kept.
+#[cfg(all(feature = "encryption", windows))]
+#[test]
+fn an_encrypted_store_needs_no_agent_and_loses_legacy_plaintext_state() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let store = crate::session_context::EncryptedStore::create(&state).unwrap();
+    let mut c = crate::app::open(&store.db, true).unwrap();
+    crate::memory::remember(
+        &mut c,
+        &json!([item(
+            "Zebrafinch pool size is sixty-four.",
+            "alpha",
+            "fact",
+            &[],
+            &[]
+        )]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    drop(c);
+    let ids = live_ids(&store.db);
+    std::fs::write(
+        proposal_file(&state),
+        json!({"groups": [{"ids": ids, "text": "Zebrafinch merged.", "reason": "old"}]})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        file(&state),
+        json!({"report": {"stale_anchors": {"counts": {"stale_memories": 1},
+            "stale": [{"id": 1, "text": "Zebrafinch stale text"}]}}})
+        .to_string(),
+    )
+    .unwrap();
+
+    // An agent that is not registered anywhere is never picked.
+    let report = clean(
+        &store.db,
+        &state,
+        &json!({}),
+        false,
+        Some("claude"),
+        None,
+        Passes {
+            retire: true,
+            merge: false,
+        },
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report["model_review"], "skipped_encrypted_store");
+
+    assert!(!proposal_file(&state).exists());
+    let saved = std::fs::read_to_string(file(&state)).unwrap();
+    assert!(!saved.contains("Zebrafinch"), "{saved}");
+    assert!(saved.contains("\"stale_memories\": 1"), "{saved}");
+}
+
+/// #1143: `memory-clean` run on an encrypted store with no agent argument and no registration succeeds.
+#[cfg(all(feature = "encryption", windows))]
+#[test]
+fn an_encrypted_store_is_cleaned_without_a_registered_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let store = crate::session_context::EncryptedStore::create(&state).unwrap();
+    let mut c = crate::app::open(&store.db, true).unwrap();
+    crate::memory::remember(
+        &mut c,
+        &json!([item(
+            "Zebrafinch pool size is sixty-four.",
+            "alpha",
+            "fact",
+            &[],
+            &[]
+        )]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    drop(c);
+    let report = clean(
+        &store.db,
+        &state,
+        &json!({}),
+        false,
+        None,
+        None,
+        Passes {
+            retire: true,
+            merge: false,
+        },
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report["model_review"], "skipped_encrypted_store");
+}

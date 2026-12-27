@@ -9,7 +9,7 @@ use super::agent::{ask_claude, ask_codex, pick};
 use super::anchors::sweep_with_conn;
 use super::db::{deterministic, live, parse_reply};
 use super::merge::{MergeReview, merge_pass, proposal_file, save_proposal};
-use super::schedule::{file, lock_clean_state, read_state, write_state};
+use super::schedule::{file, lock_clean_state, read_state, scrub_sealed_state, write_state};
 use super::{CAP_PERCENT, MAX_CANDIDATES, Memory, PROMPT, Passes, TEXT_CHARS};
 use crate::session_context::encrypted_store;
 
@@ -89,10 +89,18 @@ pub(super) fn clean(
     if !db.exists() {
         return Ok(json!({"retired": [], "note": "no memories yet"}));
     }
-    let (agent, model) = pick(
-        agent.or(settings["clean_agent"].as_str()),
-        model.or(settings["clean_model"].as_str()),
-    )?;
+    // An encrypted store never reaches an agent, so it needs none registered (#1143).
+    let (agent, model) = if encrypted_store(db) {
+        (
+            agent.unwrap_or("none").to_string(),
+            model.unwrap_or_default().to_string(),
+        )
+    } else {
+        pick(
+            agent.or(settings["clean_agent"].as_str()),
+            model.or(settings["clean_model"].as_str()),
+        )?
+    };
     let program = resolve_agent_on_path(
         &agent,
         &std::env::var_os("PATH").unwrap_or_default(),
@@ -173,6 +181,7 @@ pub(super) fn clean_with_inner(run: &Run<'_>, ask: Ask<'_>) -> Result<Value> {
         sweep_with_conn(&read, run.state, run.root, run.project, run.code_db, false)?;
     if sealed {
         stale_anchors["stale"] = json!([]);
+        scrub_sealed_state(run.state)?;
     }
     let prev_state = read_state(run.state);
     let review_cursor = prev_state["review_cursor"].as_i64().unwrap_or(0);

@@ -683,6 +683,9 @@ fn write_process_delivery_unlocked(dir: &Path, path: &Path, delivery: &Delivery)
 #[must_use]
 pub(crate) fn load_process_delivery(dir: &Path, binding: &Binding, db: &Path) -> Option<Delivery> {
     let (_, filename, lock_filename) = binding.process_filenames(db)?;
+    if encrypted_store(db) {
+        scrub_legacy_process_files(dir);
+    }
     let path = dir.join(filename);
     if !path.exists() {
         return None;
@@ -913,6 +916,55 @@ pub(crate) fn remove_stale_pair(
 }
 
 const PRUNE_STAMP: &str = ".proc-prune.stamp";
+const SCRUB_STAMP: &str = ".proc-scrub.stamp";
+
+/// Whether a delivery record is one an earlier release wrote for an encrypted store: unsealed, or with a real digest.
+fn is_legacy_plaintext_record(bytes: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    let real_digest = v["shown"].as_object().is_some_and(|m| {
+        m.values().any(|d| {
+            d.as_array()
+                .is_some_and(|a| a.iter().any(|b| b.as_u64() != Some(0)))
+        })
+    });
+    v["sealed"] != true || real_digest
+}
+
+/// Once per state directory, with an encrypted store active: remove `proc-*.json` records an earlier release wrote with
+/// real digests (#1143). Best-effort: a locked, vanished or unreadable file is left, and the stamp is not written, so
+/// the next recall tries again.
+fn scrub_legacy_process_files(dir: &Path) {
+    let stamp = dir.join(SCRUB_STAMP);
+    if fs::symlink_metadata(&stamp).is_ok() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut done = true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_record = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("proc-") && n.ends_with(".json"));
+        if !is_record || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let Ok(bytes) = footnote_core::bounded_read(&path) else {
+            done = false;
+            continue;
+        };
+        if is_legacy_plaintext_record(&bytes) && fs::remove_file(&path).is_err() {
+            done = false;
+        }
+    }
+    if done {
+        stamp_prune(&stamp);
+    }
+}
 
 /// Prune now and remember when, whatever the stamp says: `SessionStart`, once after all its bindings are reset.
 pub(crate) fn prune_process_files(dir: &Path) {
@@ -2469,5 +2521,71 @@ mod prune_race_tests {
             assert!(Binding::load_from_path(&sym_binding).is_none());
             assert!(try_lock_existing(&sym_lock).is_none());
         }
+    }
+
+    /// #1143: legacy `proc-*.json` records (real digests, or no `sealed` flag) are removed when an encrypted store is
+    /// active; sealed records stay, and a second pass leaves the stamp alone.
+    #[test]
+    fn scrub_legacy_process_files_removes_digest_records_and_keeps_sealed_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let digests: Vec<u8> = vec![7; 32];
+        let legacy_digest =
+            serde_json::json!({"key": vec![1u8; 32], "project": "alpha", "shown": {"1": digests}});
+        let legacy_empty =
+            serde_json::json!({"key": vec![1u8; 32], "project": "alpha", "shown": {}});
+        let sealed_real = serde_json::json!({"key": vec![1u8; 32], "project": "alpha", "sealed": true, "shown": {"1": vec![7u8; 32]}});
+        let sealed = serde_json::json!({"key": vec![1u8; 32], "project": "alpha", "sealed": true, "shown": {"1": vec![0u8; 32]}});
+        for (name, v) in [
+            ("proc-a.json", &legacy_digest),
+            ("proc-b.json", &legacy_empty),
+            ("proc-c.json", &sealed_real),
+            ("proc-d.json", &sealed),
+        ] {
+            fs::write(dir.join(name), v.to_string()).unwrap();
+        }
+        fs::write(dir.join("proc-e.json"), "not json").unwrap();
+        fs::write(dir.join("other.json"), legacy_digest.to_string()).unwrap();
+
+        scrub_legacy_process_files(dir);
+        for gone in ["proc-a.json", "proc-b.json", "proc-c.json"] {
+            assert!(!dir.join(gone).exists(), "{gone} should be removed");
+        }
+        for kept in ["proc-d.json", "proc-e.json", "other.json"] {
+            assert!(dir.join(kept).exists(), "{kept} should stay");
+        }
+        assert!(dir.join(SCRUB_STAMP).exists());
+        // A vanished directory is not an error.
+        scrub_legacy_process_files(&dir.join("missing"));
+    }
+
+    /// #1143: recall on an encrypted store removes a legacy record and never fails for it.
+    #[cfg(all(feature = "encryption", windows))]
+    #[test]
+    fn loading_a_delivery_on_an_encrypted_store_removes_a_legacy_digest_record() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let store = EncryptedStore::create(&state).unwrap();
+        let hook = state.join("memory-hook");
+        fs::create_dir_all(&hook).unwrap();
+        let cwd = root.path().join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let proc_a = ProcessIdentity {
+            pid: 4300,
+            start_time: 10_000_001,
+        };
+        let bind = Binding::from_process(proc_a, "alpha", &cwd).unwrap();
+        let (_, filename, _) = bind.process_filenames(&store.db).unwrap();
+        let legacy = serde_json::json!({
+            "key": bind.key(&store.db).unwrap().to_vec(),
+            "project": "alpha",
+            "shown": {"1": vec![7u8; 32]}
+        });
+        fs::write(hook.join(&filename), legacy.to_string()).unwrap();
+        fs::write(hook.join("proc-other.json"), legacy.to_string()).unwrap();
+
+        assert!(load_process_delivery(&hook, &bind, &store.db).is_none());
+        assert!(!hook.join(&filename).exists());
+        assert!(!hook.join("proc-other.json").exists());
     }
 }
