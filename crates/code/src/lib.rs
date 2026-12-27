@@ -24,6 +24,7 @@ mod symbol_ids;
 pub mod sync;
 pub mod telemetry;
 pub(crate) mod ts;
+pub mod unbuilt_variants;
 pub use c_boundary::{
     BoundaryCall, BoundaryDirection, HeaderExport, ModuleBoundaryReport, c_module_boundaries,
 };
@@ -587,6 +588,9 @@ pub use query::{
     SymbolSpan, enclosing_symbols, file_dependents, file_dependents_in, impact, impact_in, lookup,
     lookup_in, lookup_in_without_guesses, lookup_summary, lookup_summary_in, lookup_targeted,
     open_reader, outline, outline_in, unresolved, unresolved_in,
+};
+pub use unbuilt_variants::{
+    VariantInputs, query_variant_inputs, scan_unbuilt_variants, unbuilt_variants,
 };
 
 #[cfg(test)]

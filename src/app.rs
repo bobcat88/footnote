@@ -1502,8 +1502,15 @@ pub(crate) fn code_dead_command(root: &Path) -> Result<Value> {
     let report = footnote_code::cobol_dead_candidates(&db, &abs)?;
     let mut v = serde_json::to_value(report)?;
     // The language-agnostic pass (#1153) beside the COBOL report, which keeps its keys.
-    v["symbols"] =
-        crate::code_pool::global_pool().with_conn(&db, |c| footnote_code::dead_symbols(c, 200))?;
+    let (syms, variant_inputs) = crate::code_pool::global_pool().with_conn(&db, |c| {
+        Ok((
+            footnote_code::dead_symbols(c, 200)?,
+            footnote_code::query_variant_inputs(c)?,
+        ))
+    })?;
+    let variants = footnote_code::scan_unbuilt_variants(variant_inputs, &abs, 200)?;
+    v["symbols"] = syms;
+    v["unbuilt_variants"] = variants;
     Ok(v)
 }
 

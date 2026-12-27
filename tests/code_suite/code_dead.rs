@@ -199,3 +199,60 @@ fn cli_and_mcp_trace_cut_reports_callers_orphans_and_guards() {
         replies[3]
     );
 }
+
+#[test]
+fn cli_and_mcp_code_dead_reports_rust_unbuilt_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        repo.join("src/main.rs"),
+        r#"
+enum Mode {
+    Active,
+    Ghost,
+}
+
+fn main() {
+    let m = Mode::Active;
+    let _ = match m {
+        Mode::Active => 1,
+        Mode::Ghost => 2,
+    };
+}
+"#,
+    )
+    .unwrap();
+
+    let root = repo.to_str().unwrap();
+    let (idx_ok, idx) = run_footnote(&state, &["code-index", root]);
+    assert!(idx_ok, "{idx}");
+
+    let (cli_ok, via_cli) = run_footnote(&state, &["code-dead", "--root", root]);
+    assert!(cli_ok, "{via_cli}");
+    assert_eq!(
+        via_cli["unbuilt_variants"]["supported_languages"],
+        json!(["rust"]),
+        "{via_cli}"
+    );
+    let findings = via_cli["unbuilt_variants"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{via_cli}");
+    assert_eq!(findings[0]["name"], "Mode::Ghost", "{via_cli}");
+    assert_eq!(findings[0]["status"], "unbuilt-variant", "{via_cli}");
+    assert_eq!(findings[0]["confidence"], "likely", "{via_cli}");
+
+    let kb = state.join("kb.db");
+    let replies = crate::common::mcp_batch(
+        &state,
+        Some(&kb),
+        None,
+        &[(1, "footnote_code", json!({"op": "dead", "root": root}))],
+    );
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    let via_mcp: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(via_mcp["unbuilt_variants"], via_cli["unbuilt_variants"]);
+}

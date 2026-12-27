@@ -150,6 +150,24 @@ pub(in crate::ts) fn rust_has_inner_cfg_test(container: Node, src: &[u8]) -> boo
     })
 }
 
+/// Return true if `node` itself opens a Rust test scope (test module, `#[cfg(test)]` impl/mod,
+/// `#[test]`/`#[cfg(test)]` item, or container with `#![cfg(test)]`), without walking ancestors.
+pub(crate) fn rust_node_is_test_scope(node: Node, src: &[u8]) -> bool {
+    match node.kind() {
+        "mod_item" => {
+            node.child_by_field_name("name")
+                .and_then(|n| n.utf8_text(src).ok())
+                .is_some_and(is_rust_test_mod_name)
+                || rust_preceding_attr_matches(node, src, rust_attr_is_cfg_test)
+        }
+        "impl_item" => rust_preceding_attr_matches(node, src, rust_attr_is_cfg_test),
+        "function_item" | "const_item" | "static_item" | "enum_item" | "type_item"
+        | "use_declaration" => rust_preceding_attr_matches(node, src, rust_attr_is_test_fn),
+        "declaration_list" | "source_file" => rust_has_inner_cfg_test(node, src),
+        _ => false,
+    }
+}
+
 pub(in crate::ts) fn rust_is_test_def(node: Node, src: &[u8]) -> bool {
     if rust_preceding_attr_matches(node, src, rust_attr_is_test_fn) {
         return true;
