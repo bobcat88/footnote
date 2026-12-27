@@ -6,7 +6,9 @@
 //! looked at.
 //!
 //! Time rule for handoffs: a handoff's age starts at the earlier of the moment it was saved (`memory_saved_at`, unix seconds,
-//! written by `remember`) and the end of its `observed_at` day (UTC). `observed_at` itself is a date (YYYY-MM-DD), so a
+//! written by `remember`) and the end of its `observed_at` day (UTC), except that a saved time more than a day past that end
+//! (a backdated row) is ignored, since `observed_at` is the user's local date and a save west of UTC lands after the UTC
+//! end of the day (#1115). `observed_at` itself is a date (YYYY-MM-DD), so a
 //! handoff saved before this table existed counts as saved at the end of that day: it is never retired earlier than its
 //! lifetime, at most one day later. A handoff is expired when its age is strictly more than the lifetime (48 h kept, 48 h and
 //! a second retired). Session notes keep the day rule: expired when `observed_at` is older than the lifetime in days.
@@ -27,7 +29,9 @@ pub fn handoff_expired(observed_at: &str, saved_at: Option<i64>, ttl_hours: u64,
     let Some(eod) = end_of_day(observed_at) else {
         return false;
     };
-    let start = saved_at.map_or(eod, |s| s.min(eod));
+    // `observed_at` is the user's local date, so a save west of UTC lands after the UTC end of that day: trust a saved time
+    // up to a day past it. Anything later is a backdated row and falls back to the end of the day.
+    let start = saved_at.map_or(eod, |s| if s <= eod.saturating_add(DAY) { s } else { eod });
     let ttl = i64::try_from(ttl_hours)
         .unwrap_or(i64::MAX / 3600)
         .saturating_mul(3600);
