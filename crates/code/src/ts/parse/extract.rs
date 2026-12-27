@@ -2,11 +2,11 @@
 use super::Compiled;
 use super::{
     LangQueries, MacroFn, Query, Worker, class_fields, class_supers, enclosing_classes,
-    has_enclosing_ts_fn, head, impl_names_a_path, impl_owner, in_anonymous, java_fields,
-    java_supers, py_callable_fields, py_value_defs, receiver, receiver_dyn, receiver_java,
-    rust_extra_and_trait_links, rust_is_test_def, rust_macro_closures, rust_tuple_variants,
-    rust_use_orig_name, ts_callable_and_generic, ts_const_defs, ts_decorated_span,
-    ts_infer_new_return, ts_resolve_type_param,
+    has_enclosing_ts_fn, head, impl_names_a_path, impl_owner, in_anonymous,
+    is_dom_event_handler_assign, java_fields, java_supers, py_callable_fields, py_value_defs,
+    receiver, receiver_dyn, receiver_java, rust_extra_and_trait_links, rust_is_test_def,
+    rust_macro_closures, rust_tuple_variants, rust_use_orig_name, ts_callable_and_generic,
+    ts_const_defs, ts_decorated_span, ts_infer_new_return, ts_resolve_type_param,
 };
 use crate::ts::{
     Base, Call, Def, FieldSpec, FileFacts, Lang, bindings, c, cpp, macro_calls, py_module_name,
@@ -153,8 +153,12 @@ pub(in crate::ts) fn extract_with_tree(
             let Some(name) = variant.child_by_field_name("name") else {
                 continue;
             };
+            let text = name.utf8_text(src).unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
             let mut def = Def::new(
-                name.utf8_text(src).unwrap_or_default().into(),
+                text.into(),
                 "type",
                 range(&name),
                 range(&variant),
@@ -187,11 +191,16 @@ pub(in crate::ts) fn extract_with_tree(
             continue;
         };
         let Ok(text) = n.utf8_text(src) else { continue };
+        if text.trim().is_empty() {
+            continue;
+        }
         if cap.starts_with("definition.") {
             if !seen.insert(node.id()) {
                 continue; // Rust methods match both `definition.method` and `definition.function`
             }
-            if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) && has_enclosing_ts_fn(node) {
+            if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js)
+                && (has_enclosing_ts_fn(node) || is_dom_event_handler_assign(node, text))
+            {
                 continue;
             }
             let kind = match cap {
@@ -528,6 +537,7 @@ pub(in crate::ts) fn extract_with_tree(
             }
         }
     }
+    out.defs.retain(|d| !d.name.trim().is_empty());
     out.raw_fields = raw_fields
         .into_iter()
         .map(|((class, field), specs)| (class, field, specs))
