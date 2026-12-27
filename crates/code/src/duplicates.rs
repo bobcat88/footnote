@@ -128,12 +128,57 @@ pub struct ImportCycle {
     pub modules: Vec<String>,
 }
 
+/// Summary counts for the final (possibly diff-scoped) `AuditReport`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AuditCounts {
+    pub duplicate_functions: usize,
+    pub repeated_blocks: usize,
+    pub complex_functions: usize,
+    pub import_cycles: usize,
+    pub pass_through_wrappers: usize,
+    pub single_caller_helpers: usize,
+    pub invalid_suppressions: usize,
+}
+
+impl AuditCounts {
+    fn of(report: &AuditReport) -> Self {
+        let mut duplicate_functions = 0;
+        let mut repeated_blocks = 0;
+        for f in &report.findings {
+            match f.kind {
+                "duplicate_function" => duplicate_functions += 1,
+                "repeated_block" => repeated_blocks += 1,
+                _ => {}
+            }
+        }
+        let mut pass_through_wrappers = 0;
+        let mut single_caller_helpers = 0;
+        for h in &report.hints {
+            match h.kind {
+                "pass_through_wrapper" => pass_through_wrappers += 1,
+                "single_caller_helper" => single_caller_helpers += 1,
+                _ => {}
+            }
+        }
+        Self {
+            duplicate_functions,
+            repeated_blocks,
+            complex_functions: report.complex_functions.len(),
+            import_cycles: report.import_cycles.len(),
+            pass_through_wrappers,
+            single_caller_helpers,
+            invalid_suppressions: report.invalid_suppressions.len(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct AuditReport {
     pub options: AuditOptions,
     pub files_scanned: usize,
     pub functions_scanned: usize,
     pub tokens_scanned: usize,
+    pub counts: AuditCounts,
     pub findings: Vec<Finding>,
     pub complex_functions: Vec<ComplexFunction>,
     pub import_cycles: Vec<ImportCycle>,
@@ -177,6 +222,7 @@ impl AuditReport {
         self.import_cycles
             .retain(|c| !cycles.contains(c.id.as_str()));
         self.hints.retain(|h| !hint_ids.contains(h.id.as_str()));
+        self.counts = AuditCounts::of(self);
         total - count(self)
     }
 }
@@ -211,11 +257,12 @@ pub fn code_audit(root: &Path, opts: AuditOptions) -> Result<AuditReport> {
     }
     let (mut findings, covered) = duplicate_functions(&corpus, opts);
     findings.extend(repeated_blocks(&corpus, opts, &covered));
-    Ok(AuditReport {
+    let mut report = AuditReport {
         options: opts,
         files_scanned: scanned.len(),
         functions_scanned: corpus.fns.len(),
         tokens_scanned: corpus.toks.len(),
+        counts: AuditCounts::default(),
         findings,
         complex_functions: complex_functions(&corpus, opts.max_complexity),
         import_cycles: import_cycles(root, &scanned),
@@ -223,7 +270,9 @@ pub fn code_audit(root: &Path, opts: AuditOptions) -> Result<AuditReport> {
         invalid_suppressions: corpus.invalid,
         base: None,
         pre_existing: 0,
-    })
+    };
+    report.counts = AuditCounts::of(&report);
+    Ok(report)
 }
 
 /// `code_audit` of the working tree, reduced to what is new or worse than at `base` (a commit, tag or branch). The base is

@@ -24,6 +24,7 @@ struct Def {
     kind: String,
     path: String,
     line: i64,
+    scip: String,
     test: bool,
     /// A signature that begins `pub`, `export` or `public`: an export, so a root (never listed).
     public: bool,
@@ -80,6 +81,7 @@ fn load_defs(c: &Connection) -> Result<HashMap<i64, Def>> {
                 kind,
                 path,
                 line,
+                scip,
             },
         );
     }
@@ -244,6 +246,21 @@ fn is_entry_point(d: &Def) -> bool {
     d.public || d.name == "main"
 }
 
+/// Whether a row is SCIP metadata noise (empty name, `kind == "other"`, parameter `).(` or module marker ending in `:`).
+fn is_scip_noise(d: &Def) -> bool {
+    d.name.trim().is_empty() || d.kind == "other" || d.scip.contains(").(") || d.scip.ends_with(':')
+}
+
+/// Sort priority for dead-symbol status: `unreferenced` first, then `unreachable`, then `test-only`.
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "unreferenced" => 0,
+        "unreachable" => 1,
+        "test-only" => 2,
+        _ => 3,
+    }
+}
+
 /// Definitions no production root reaches, with the test-only and unreferenced split and a confidence per finding.
 /// `limit` caps the list; the counts cover all of it.
 pub fn dead_symbols(c: &Connection, limit: usize) -> Result<Value> {
@@ -260,18 +277,14 @@ pub fn dead_symbols(c: &Connection, limit: usize) -> Result<Value> {
         .map(|(id, _)| *id);
     let test_reach = reach(test_roots, &links.calls);
 
-    let mut ids: Vec<i64> = defs
+    let ids: Vec<i64> = defs
         .iter()
-        .filter(|(id, d)| !d.test && !live.contains(id))
+        .filter(|(id, d)| !d.test && !live.contains(id) && !is_scip_noise(d))
         .map(|(id, _)| *id)
         .collect();
-    ids.sort_by(|a, b| {
-        let (da, db) = (&defs[a], &defs[b]);
-        (&da.path, da.line, &da.name).cmp(&(&db.path, db.line, &db.name))
-    });
     let (mut likely, mut perhaps, mut unreferenced, mut unreachable, mut test_only) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
-    let mut findings = Vec::new();
+    let mut ranked = Vec::with_capacity(ids.len());
     for id in &ids {
         let d = &defs[id];
         let status = if test_reach.contains(id) {
@@ -285,14 +298,24 @@ pub fn dead_symbols(c: &Connection, limit: usize) -> Result<Value> {
             "unreferenced"
         };
         let why = possible_use(d, &name_only, guessed.contains(id));
-        if why.is_empty() {
+        let is_likely = why.is_empty();
+        if is_likely {
             likely += 1;
         } else {
             perhaps += 1;
         }
-        findings.push(finding(d, status, &why));
+        let key = (
+            u8::from(!is_likely),
+            status_rank(status),
+            u8::from(d.kind != "function"),
+            d.path.as_str(),
+            d.line,
+            d.name.as_str(),
+        );
+        ranked.push((key, finding(d, status, &why)));
     }
-    findings.truncate(limit);
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    let findings: Vec<Value> = ranked.into_iter().take(limit).map(|(_, f)| f).collect();
     Ok(json!({
         "origin": origin(c)?,
         "findings": findings,
@@ -829,5 +852,101 @@ fn main() {
         assert!(is_method("fn get(&self) -> u8"));
         assert!(is_method("def get(self, key)"));
         assert!(!is_method("fn selfish()"));
+    }
+
+    #[test]
+    fn dead_symbols_ranks_likely_functions_before_perhaps_types_and_truncates() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'apps/a.rs', 'h1'), (2, 'src/z.rs', 'h2'), (3, 'tests/t.rs', 'h3');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_type', 'EarlyType', 'type', 'struct EarlyType', 1, 1, 5),
+                (2, 's_val', 'EARLY_VAL', 'value', 'const EARLY_VAL: u8', 1, 10, 10),
+                (3, 's_fn_test', 'only_in_spec_fn', 'function', 'fn only_in_spec_fn()', 1, 15, 17),
+                (4, 's_fn_unreach', 'unreach_fn', 'function', 'fn unreach_fn()', 1, 20, 22),
+                (5, 's_fn_dead', 'likely_dead_fn', 'function', 'fn likely_dead_fn()', 2, 50, 55),
+                (6, 's_test', 'check', 'function', 'fn check()', 3, 1, 3);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (4, 2, 51, 5, 'resolved'),
+                (3, 3, 2, 6, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 2).unwrap();
+        let names: Vec<&str> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["likely_dead_fn", "EARLY_VAL"], "{v}");
+        assert_eq!(v["truncated"], true, "{v}");
+        // Counts reflect full untruncated totals.
+        assert_eq!(v["counts"]["found"], 5, "{v}");
+        assert_eq!(v["counts"]["likely"], 4, "{v}");
+        assert_eq!(v["counts"]["perhaps"], 1, "{v}");
+        assert_eq!(v["counts"]["unreferenced"], 3, "{v}");
+        assert_eq!(v["counts"]["unreachable"], 1, "{v}");
+        assert_eq!(v["counts"]["test_only"], 1, "{v}");
+
+        // Full order check without truncation.
+        let all = dead_symbols(&c, 10).unwrap();
+        let all_names: Vec<&str> = all["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            all_names,
+            vec![
+                "likely_dead_fn",
+                "EARLY_VAL",
+                "unreach_fn",
+                "only_in_spec_fn",
+                "EarlyType",
+            ],
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn dead_symbols_skips_scip_parameter_empty_name_and_module_marker_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES (1, 'pkg/__init__.py', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 'scip-python python pkg 0.1 pkg/mod.Cls#__init__().(self)', '', 'other', '', 1, 2, 2),
+                (2, 'scip-python python pkg 0.1 pkg/mod.Cls#__init__().(data_path)', '', 'other', '', 1, 2, 2),
+                (3, 'scip-python python pkg 0.1 pkg/__init__:', '', 'other', '', 1, 1, 1),
+                (4, 'scip-python python pkg 0.1 pkg/mod.Cls#__init__().(param)', 'param', 'value', '', 1, 3, 3),
+                (5, 'scip-python python pkg 0.1 pkg/mod.other_sym', 'other_sym', 'other', '', 1, 4, 4),
+                (6, 'scip-python python pkg 0.1 pkg/mod.marker:', 'marker', 'value', '', 1, 5, 5),
+                (7, 'scip-python python pkg 0.1 pkg/mod.ws', '   ', 'function', 'def ws():', 1, 6, 7),
+                (8, 'scip-python python pkg 0.1 pkg/mod._real_dead().', '_real_dead', 'function', 'def _real_dead():', 1, 9, 10);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        let names: Vec<&str> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["_real_dead"], "{v}");
+        assert_eq!(v["counts"]["found"], 1, "{v}");
+        assert_eq!(v["counts"]["unreferenced"], 1, "{v}");
+        assert_eq!(v["counts"]["likely"], 1, "{v}");
+        assert_eq!(v["counts"]["perhaps"], 0, "{v}");
     }
 }
