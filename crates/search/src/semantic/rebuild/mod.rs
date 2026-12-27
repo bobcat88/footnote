@@ -21,6 +21,7 @@ pub(super) use self::state::{
 };
 
 use self::execute::{Embedded, embed_pending, finish_without_encoding, pause_model};
+pub use self::execute::{RetireReport, retire_unlisted_models};
 use self::plan::{ScannedChunk, plan_model, scan_chunks};
 #[cfg(test)]
 use self::state::mark_dirty_embedding_state;
@@ -119,6 +120,21 @@ pub fn rebuild(c: &mut Connection, models: &[PathBuf]) -> Result<Value> {
     rebuild_with(c, models, &mut |_, _| {})
 }
 
+/// Like `rebuild`, but once every model in `models` finishes without pausing, retires every other
+/// identity in `embedding_models` (deleting its vectors, journal cursor, state, and model row) and
+/// prunes `embedding_journal`. Only call when `models` is the complete active set (#1117).
+pub fn rebuild_retiring(c: &mut Connection, models: &[PathBuf]) -> Result<Value> {
+    rebuild_batches_inner(
+        c,
+        models,
+        CacheTarget::Default,
+        &mut |_, _| true,
+        usize::MAX,
+        None,
+        true,
+    )
+}
+
 /// `rebuild` that reports `(entries handled, entries in total)` for the model being embedded.
 pub fn rebuild_with(
     c: &mut Connection,
@@ -195,7 +211,15 @@ pub(super) fn rebuild_batches(
     keep_going: &mut dyn FnMut(usize, usize) -> bool,
     max_batches: usize,
 ) -> Result<Value> {
-    rebuild_batches_inner(c, models, cache_target, keep_going, max_batches, None)
+    rebuild_batches_inner(
+        c,
+        models,
+        cache_target,
+        keep_going,
+        max_batches,
+        None,
+        false,
+    )
 }
 
 pub(super) type EncodeFn<'a> = &'a mut dyn FnMut(&Path, &[String], &str) -> Result<Encoded>;
@@ -206,6 +230,8 @@ struct RebuildReport {
     embedded: usize,
     cache_hits: usize,
     cache_misses: usize,
+    retired_models: usize,
+    deleted_embeddings: usize,
     models: Vec<Value>,
     dimensions: Vec<usize>,
 }
@@ -220,6 +246,10 @@ impl RebuildReport {
 
     fn finish(self, paused: bool) -> Value {
         let mut out = json!({"embedded":self.embedded,"cache_hits":self.cache_hits,"cache_misses":self.cache_misses,"models":self.models,"dimension":self.dimensions[0],"dimensions":self.dimensions,"storage":"int8","derived_only":true});
+        if self.retired_models > 0 {
+            out["retired_models"] = json!(self.retired_models);
+            out["deleted_embeddings"] = json!(self.deleted_embeddings);
+        }
         if paused {
             out["paused"] = json!(true);
         }
@@ -243,6 +273,27 @@ pub(super) fn rebuild_batches_with_encoder(
         keep_going,
         max_batches,
         Some(encode_fn),
+        false,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn rebuild_batches_with_encoder_retiring(
+    c: &mut Connection,
+    models: &[PathBuf],
+    cache_target: CacheTarget<'_>,
+    keep_going: &mut dyn FnMut(usize, usize) -> bool,
+    max_batches: usize,
+    encode_fn: EncodeFn<'_>,
+) -> Result<Value> {
+    rebuild_batches_inner(
+        c,
+        models,
+        cache_target,
+        keep_going,
+        max_batches,
+        Some(encode_fn),
+        true,
     )
 }
 
@@ -253,6 +304,7 @@ fn rebuild_batches_inner(
     keep_going: &mut dyn FnMut(usize, usize) -> bool,
     max_batches: usize,
     mut encode_fn: Option<EncodeFn<'_>>,
+    retire_others: bool,
 ) -> Result<Value> {
     if models.is_empty() || models.len() > MAX_MODELS {
         bail!("give 1 to {MAX_MODELS} --model directories");
@@ -270,8 +322,10 @@ fn rebuild_batches_inner(
     let query_only: bool = c
         .pragma_query_value(None, "query_only", |r| r.get(0))
         .unwrap_or(false);
+    let mut active_identities: Vec<String> = Vec::with_capacity(models.len());
     for model in models.iter() {
         let (model_id, manifest) = identity(model)?;
+        active_identities.push(model_id.clone());
         let journal_attempt = super::journal::try_plan_model_from_journal(
             c,
             model,
@@ -385,6 +439,12 @@ fn rebuild_batches_inner(
                 return Ok(report.finish(true));
             }
         }
+    }
+    if retire_others && !query_only {
+        let keep: Vec<&str> = active_identities.iter().map(String::as_str).collect();
+        let retired = retire_unlisted_models(c, &keep)?;
+        report.retired_models = retired.retired_models;
+        report.deleted_embeddings = retired.deleted_embeddings;
     }
     Ok(report.finish(false))
 }

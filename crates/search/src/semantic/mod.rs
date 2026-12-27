@@ -29,8 +29,8 @@ pub use self::pool::{
     embed, loaded_sessions, prewarm_passage_encoders, register_heap_trim_hook, unload_idle_bulk,
 };
 pub use self::rebuild::{
-    needs_rebuild, rebuild, rebuild_in_state, rebuild_stopping, rebuild_while,
-    rebuild_while_in_state, rebuild_with,
+    RetireReport, needs_rebuild, rebuild, rebuild_in_state, rebuild_retiring, rebuild_stopping,
+    rebuild_while, rebuild_while_in_state, rebuild_with, retire_unlisted_models,
 };
 pub use self::search::{
     ResolvedModel, embedded_among, embedded_with, resolve, search, search_resolved,

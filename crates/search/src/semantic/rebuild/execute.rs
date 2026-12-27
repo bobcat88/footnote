@@ -5,14 +5,77 @@ use super::super::quant::quantize_into;
 use super::EncodeFn;
 use super::plan::{ModelSyncPlan, PendingEntry, verify_model_files};
 use super::state::{
-    invalidate_needs_rebuild_clean, is_embedding_state_clean, mark_dirty_embedding_state,
-    rebuild_fingerprint, record_needs_rebuild_clean, save_clean_embedding_state,
+    has_embedding_state_table, invalidate_needs_rebuild_clean, is_embedding_state_clean,
+    mark_dirty_embedding_state, rebuild_fingerprint, record_needs_rebuild_clean,
+    save_clean_embedding_state,
 };
 use crate::store::write_tx;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+/// Counts returned by [`retire_unlisted_models`] so callers can report reclaimed models and vectors.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetireReport {
+    pub retired_models: usize,
+    pub deleted_embeddings: usize,
+}
+
+/// Explicitly retire every model in `embedding_models` whose identity is not in `keep_identities`.
+///
+/// Deletes dependent rows in foreign-key-safe order (`embeddings`, `embedding_journal_cursor`,
+/// `embedding_state`, `embedding_generation`, then `embedding_models`), prunes `embedding_journal`
+/// now that retired identities no longer pin its watermark, and invalidates the clean-state cache.
+/// Refuses an empty `keep_identities` list so a caller error can never wipe every model's vectors.
+pub fn retire_unlisted_models(c: &Connection, keep_identities: &[&str]) -> Result<RetireReport> {
+    if keep_identities.is_empty() {
+        bail!("refusing to retire all embedding models with an empty keep list");
+    }
+    let keep: HashSet<&str> = keep_identities.iter().copied().collect();
+    let db_path = c.path().unwrap_or("");
+    let (to_retire, deleted_embeddings) = write_tx(c, |tx| {
+        if !crate::store::table_exists(tx, "embedding_models")? {
+            return Ok((Vec::new(), 0usize));
+        }
+        let existing: Vec<String> = tx
+            .prepare("SELECT identity FROM embedding_models ORDER BY identity")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let to_retire: Vec<String> = existing
+            .into_iter()
+            .filter(|id| !keep.contains(id.as_str()))
+            .collect();
+        if to_retire.is_empty() {
+            return Ok((to_retire, 0usize));
+        }
+        let has_state = has_embedding_state_table(tx);
+        let has_gen = crate::store::table_exists(tx, "embedding_generation")?;
+        let mut deleted = 0usize;
+        for old_id in &to_retire {
+            // Delete vectors before `embedding_models` to respect the foreign-key reference.
+            deleted += tx.execute("DELETE FROM embeddings WHERE model=?1", [old_id])?;
+            super::super::journal::delete_cursor(tx, old_id)?;
+            if has_state {
+                tx.execute("DELETE FROM embedding_state WHERE model=?1", [old_id])?;
+            }
+            if has_gen {
+                // Also clears the row touched by the `embedding_generation_d` trigger above.
+                tx.execute("DELETE FROM embedding_generation WHERE model=?1", [old_id])?;
+            }
+            tx.execute("DELETE FROM embedding_models WHERE identity=?1", [old_id])?;
+        }
+        super::super::journal::prune_journal(tx)?;
+        Ok((to_retire, deleted))
+    })?;
+    for old_id in &to_retire {
+        invalidate_needs_rebuild_clean(db_path, old_id);
+    }
+    Ok(RetireReport {
+        retired_models: to_retire.len(),
+        deleted_embeddings,
+    })
+}
 
 /// Pending entries sharing the same `(kind, signature)` and exact `text`, encoded once and fanned
 /// out to every matching target row inside the same batch transaction (#1050).
