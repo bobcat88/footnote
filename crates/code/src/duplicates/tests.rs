@@ -969,3 +969,132 @@ fn code_audit_skips_minified_and_bundle_files() {
     assert_eq!(report.files_scanned, 1, "{report:?}");
     assert!(report.findings.is_empty(), "{report:?}");
 }
+
+#[test]
+fn audit_report_serializes_accurate_top_level_counts() {
+    let block_file_a = concat!(
+        "fn first() -> i32 {\n",
+        "    let a = 1 + 2;\n",
+        "    let b = a * 3;\n",
+        "    let c = b - 4;\n",
+        "    let d = c + 5;\n",
+        "    let e = d * 6;\n",
+        "    let f = e - 7;\n",
+        "    let g = f + 8;\n",
+        "    g\n",
+        "}\n",
+    );
+    let block_file_b = concat!(
+        "fn second() -> i32 {\n",
+        "    let x = 1 + 2;\n",
+        "    let y = x * 3;\n",
+        "    let z = y - 4;\n",
+        "    let w = z + 5;\n",
+        "    let u = w * 6;\n",
+        "    let v = u - 7;\n",
+        "    let t = v + 8;\n",
+        "    let extra = t * 9 + 10;\n",
+        "    extra\n",
+        "}\n",
+    );
+    let opts = AuditOptions {
+        min_block_tokens: 20,
+        min_block_lines: 4,
+        max_complexity: 8,
+        ..AuditOptions::default()
+    };
+    let report = audit(
+        &[
+            ("src/a.rs", RUST_A),
+            ("src/b.rs", RUST_B),
+            ("src/blk1.rs", block_file_a),
+            ("src/blk2.rs", block_file_b),
+            ("src/cx.rs", CLASSIFY),
+            (
+                "src/w.rs",
+                "// footnote-allow(abstraction)\nfn inner(a: i32, b: i32) -> i32 {\n    a * b\n}\n\nfn outer(a: i32, b: i32) -> i32 {\n    inner(a, b)\n}\n",
+            ),
+            (
+                "alpha/a.js",
+                "import { b } from '../beta/b.js';\nexport const a = 1;\n",
+            ),
+            (
+                "beta/b.js",
+                "import { a } from '../alpha/a.js';\nexport const b = 1;\n",
+            ),
+        ],
+        opts,
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    let counts = &json["counts"];
+    let dup_fns = of_kind(&report, "duplicate_function").len();
+    let rep_blks = of_kind(&report, "repeated_block").len();
+    let wrappers = hinted(&report, "pass_through_wrapper").len();
+    let single_callers = hinted(&report, "single_caller_helper").len();
+    assert!(dup_fns >= 1, "{json}");
+    assert!(rep_blks >= 1, "{json}");
+    assert!(!report.complex_functions.is_empty(), "{json}");
+    assert_eq!(report.import_cycles.len(), 1, "{json}");
+    assert_eq!(wrappers, 1, "{json}");
+    assert_eq!(single_callers, 1, "{json}");
+    assert_eq!(report.invalid_suppressions.len(), 1, "{json}");
+    assert_eq!(counts["duplicate_functions"], dup_fns, "{json}");
+    assert_eq!(counts["repeated_blocks"], rep_blks, "{json}");
+    assert_eq!(
+        counts["complex_functions"],
+        report.complex_functions.len(),
+        "{json}"
+    );
+    assert_eq!(
+        counts["import_cycles"],
+        report.import_cycles.len(),
+        "{json}"
+    );
+    assert_eq!(counts["pass_through_wrappers"], wrappers, "{json}");
+    assert_eq!(counts["single_caller_helpers"], single_callers, "{json}");
+    assert_eq!(
+        counts["invalid_suppressions"],
+        report.invalid_suppressions.len(),
+        "{json}"
+    );
+    // Existing top-level keys remain present.
+    for key in [
+        "options",
+        "files_scanned",
+        "functions_scanned",
+        "tokens_scanned",
+        "findings",
+        "complex_functions",
+        "import_cycles",
+        "hints",
+        "invalid_suppressions",
+        "pre_existing",
+    ] {
+        assert!(json.get(key).is_some(), "missing key {key}: {json}");
+    }
+}
+
+#[test]
+fn code_audit_since_counts_reflect_filtered_report() {
+    let base = [
+        ("src/a.rs", RUST_A),
+        ("src/b.rs", RUST_B),
+        ("src/cx.rs", CLASSIFY),
+        ("src/w.rs", FORWARDER),
+    ];
+    let dir = repo_with(&base, &[("src/d.rs", RUST_C), ("src/e.rs", RUST_C)]);
+    let opts = AuditOptions {
+        max_complexity: 8,
+        ..AuditOptions::default()
+    };
+    let report = code_audit_since(dir.path(), "HEAD", opts).unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["counts"]["duplicate_functions"], 1, "{json}");
+    assert_eq!(json["counts"]["repeated_blocks"], 0, "{json}");
+    assert_eq!(json["counts"]["complex_functions"], 0, "{json}");
+    assert_eq!(json["counts"]["import_cycles"], 0, "{json}");
+    assert_eq!(json["counts"]["pass_through_wrappers"], 0, "{json}");
+    assert_eq!(json["counts"]["single_caller_helpers"], 0, "{json}");
+    assert_eq!(json["counts"]["invalid_suppressions"], 0, "{json}");
+    assert_eq!(json["base"], "HEAD");
+}
