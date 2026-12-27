@@ -522,7 +522,7 @@ pub(super) fn try_plan_model_from_journal(
                 unmatched_had_vector.insert(id, had_vector);
                 pending_seqs.insert((0, id), seq);
                 pending_had_vector.insert((0, id), had_vector);
-                unmatched.push((id, signature, text, cacheable));
+                unmatched.push((id, signature, cacheable));
             }
         } else {
             let live_row: Option<(String, i64, String)> = c
@@ -549,7 +549,7 @@ pub(super) fn try_plan_model_from_journal(
                     kind: "record".into(),
                     id,
                     signature,
-                    text: record_text(&payload)?,
+                    text: Some(record_text(&payload)?),
                     cacheable: false,
                 });
             }

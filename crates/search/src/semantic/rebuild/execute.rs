@@ -1,9 +1,9 @@
 //! Rebuild execution: apply model headers, batched encoding commits, removals, and early pauses.
-use super::super::BATCH;
 use super::super::pool::check_identity;
 use super::super::quant::quantize_into;
+use super::super::{BATCH, chunk_signature};
 use super::EncodeFn;
-use super::plan::{ModelSyncPlan, PendingEntry, verify_model_files};
+use super::plan::{ModelSyncPlan, PendingEntry, load_chunk_texts, verify_model_files};
 use super::state::{
     has_embedding_state_table, invalidate_needs_rebuild_clean, is_embedding_state_clean,
     mark_dirty_embedding_state, rebuild_fingerprint, record_needs_rebuild_clean,
@@ -323,9 +323,33 @@ pub(super) fn embed_pending(
             }
             bail!("stopped after {batches} batches");
         }
+        // Chunk text is read now, for this batch only (#1118). A chunk edited since planning keeps its planned signature,
+        // so the rebuild stops here as a pause does, and the next run plans it again.
+        let chunk_ids: Vec<i64> = batch
+            .iter()
+            .map(|group| &plan.pending[group.primary])
+            .filter(|entry| entry.text.is_none())
+            .map(|entry| entry.id)
+            .collect();
+        let mut loaded = load_chunk_texts(c, &chunk_ids)?;
         texts.resize_with(batch.len(), String::new);
         for (text, group) in texts.iter_mut().zip(batch) {
-            text.clone_from(&plan.pending[group.primary].text);
+            let entry = &plan.pending[group.primary];
+            match &entry.text {
+                Some(stored) => text.clone_from(stored),
+                None => match loaded.remove(&entry.id) {
+                    Some(current) if chunk_signature(&current) == entry.signature => {
+                        *text = current;
+                    }
+                    _ => {
+                        return Ok(Embedded::Paused {
+                            embedded,
+                            truncated,
+                            header_written,
+                        });
+                    }
+                },
+            }
         }
         let encoded = encode_fn(model, &texts, "passage")?;
         check_identity(identity, &encoded)?;

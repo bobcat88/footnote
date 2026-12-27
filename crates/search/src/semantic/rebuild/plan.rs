@@ -7,8 +7,7 @@ use super::execute::apply_model_writes;
 use super::{IN_BATCH_SIZE, in_placeholders};
 use crate::manifest::ModelManifest;
 use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
-use std::borrow::Cow;
+use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +16,8 @@ pub(in crate::semantic) struct PendingEntry {
     pub(in crate::semantic) kind: String,
     pub(in crate::semantic) id: i64,
     pub(in crate::semantic) signature: String,
-    pub(in crate::semantic) text: String,
+    /// `None` for a chunk: its text is read from the database when the entry is encoded (#1118).
+    pub(in crate::semantic) text: Option<String>,
     pub(in crate::semantic) cacheable: bool,
 }
 
@@ -30,11 +30,20 @@ pub(super) struct ScannedChunk {
     pub(in crate::semantic) signature: String,
 }
 
+/// An indexed chunk's id and signature, without its text.
+pub(super) struct SignedChunk {
+    pub(super) id: i64,
+    pub(super) signature: String,
+}
+
 /// `CROSS JOIN` keeps `chunks` outer, so rows come in id order without a temp sort (#965).
 const SCAN_CHUNKS_SQL: &str = "SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c CROSS JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id";
 
 /// Every chunk of an indexed source in id order, with its embedding text and signature.
-pub(super) fn scan_chunks(c: &Connection, mut each: impl FnMut(ScannedChunk)) -> Result<()> {
+pub(super) fn scan_chunks(
+    c: &Connection,
+    mut each: impl FnMut(ScannedChunk) -> Result<()>,
+) -> Result<()> {
     let mut s = c.prepare(SCAN_CHUNKS_SQL)?;
     let mut rows = s.query([])?;
     while let Some(r) = rows.next()? {
@@ -48,9 +57,42 @@ pub(super) fn scan_chunks(c: &Connection, mut each: impl FnMut(ScannedChunk)) ->
             revision,
             text,
             signature,
-        });
+        })?;
     }
     Ok(())
+}
+
+/// The current text of the given indexed chunks, as `chunk_text` builds it, keyed by id. Read per encode batch so the
+/// rebuild holds only one batch of chunk text at a time (#1118).
+pub(super) fn load_chunk_texts(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for batch in ids.chunks(IN_BATCH_SIZE) {
+        let sql = format!(
+            "SELECT c.id,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' AND c.id IN ({})",
+            in_placeholders(batch.len())
+        );
+        let mut s = c.prepare(&sql)?;
+        let mut rows = s.query(rusqlite::params_from_iter(batch.iter()))?;
+        while let Some(r) = rows.next()? {
+            let (id, heading, text): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            out.insert(id, chunk_text(&heading, &text));
+        }
+    }
+    Ok(out)
+}
+
+/// The signature a chunk's stored vector had before 17 Nov 2026, read from the database for one chunk; `None` if the chunk is
+/// no longer indexed.
+pub(super) fn old_signature_of(c: &Connection, id: i64) -> Result<Option<String>> {
+    let row: Option<(String, i64, String, String)> = c
+        .prepare_cached(
+            "SELECT s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id=?1 AND s.status='indexed'",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    Ok(row.map(|(sha, revision, heading, text)| {
+        old_chunk_signature(&sha, revision, &chunk_text(&heading, &text))
+    }))
 }
 
 pub(in crate::semantic) fn personal_chunk_set(c: &Connection) -> Result<HashSet<i64>> {
@@ -109,8 +151,8 @@ pub(super) fn fetch_chunk_vectors_by_ids(
     Ok(out)
 }
 
-/// A chunk with no reusable vector: `(id, signature, text, cacheable)`, where `cacheable` says the global cache may serve or keep it.
-pub(in crate::semantic) type UnmatchedChunk = (i64, String, String, bool);
+/// A chunk with no reusable vector: `(id, signature, cacheable)`, where `cacheable` says the global cache may serve or keep it.
+pub(in crate::semantic) type UnmatchedChunk = (i64, String, bool);
 
 /// What one model's rebuild has to do, decided before anything is written.
 pub(in crate::semantic) struct ModelSyncPlan {
@@ -166,8 +208,8 @@ impl ModelSyncPlan {
         if let Some(cache) = cache {
             let lookup_keys: Vec<&str> = unmatched
                 .iter()
-                .filter(|(_, _, _, ok)| *ok)
-                .map(|(_, sig, _, _)| sig.as_str())
+                .filter(|(_, _, ok)| *ok)
+                .map(|(_, sig, _)| sig.as_str())
                 .collect();
             let mut lookup = cache.get_batch(&self.identity, helper, self.dim, &lookup_keys);
             drop(lookup_keys);
@@ -179,14 +221,14 @@ impl ModelSyncPlan {
             } else {
                 let mut seen: HashSet<&str> = HashSet::with_capacity(lookup.hits.len());
                 let mut last = vec![false; unmatched.len()];
-                for (i, (_, sig, _, cacheable)) in unmatched.iter().enumerate().rev() {
+                for (i, (_, sig, cacheable)) in unmatched.iter().enumerate().rev() {
                     if *cacheable && lookup.hits.contains_key(sig.as_str()) && seen.insert(sig) {
                         last[i] = true;
                     }
                 }
                 last
             };
-            for (i, (id, signature, text, cacheable)) in unmatched.into_iter().enumerate() {
+            for (i, (id, signature, cacheable)) in unmatched.into_iter().enumerate() {
                 let vector = if cacheable && !lookup.hits.is_empty() {
                     if is_last[i] {
                         lookup.hits.remove(&signature)
@@ -211,18 +253,18 @@ impl ModelSyncPlan {
                         kind: "chunk".into(),
                         id,
                         signature,
-                        text,
+                        text: None,
                         cacheable,
                     });
                 }
             }
         } else {
-            for (id, signature, text, _) in unmatched {
+            for (id, signature, _) in unmatched {
                 chunks.push(PendingEntry {
                     kind: "chunk".into(),
                     id,
                     signature,
-                    text,
+                    text: None,
                     cacheable: false,
                 });
             }
@@ -239,7 +281,7 @@ pub(super) fn plan_model(
     helper: &str,
     db_encrypted: bool,
     personal_ids: &HashSet<i64>,
-    scanned: Option<&[ScannedChunk]>,
+    scanned: Option<&[SignedChunk]>,
 ) -> Result<(ModelSyncPlan, Vec<UnmatchedChunk>)> {
     let (identity, manifest) = identity(model)?;
     let dim = ModelManifest::parse(&manifest)?
@@ -273,44 +315,37 @@ pub(super) fn plan_model(
     let mut reused_copies: Vec<(i64, String, Vec<u8>)> = Vec::new();
     let mut unmatched: Vec<UnmatchedChunk> = Vec::new();
     {
+        // `old` gives the signature the chunk's stored vector would carry in the form before 17 Nov 2026; it is asked for only
+        // when a stored vector differs from the current signature.
         let mut classify =
-            |id: i64, sha: &str, revision: i64, text: Cow<'_, str>, signature: Cow<'_, str>| {
+            |id: i64, signature: &str, old: &dyn Fn() -> Result<Option<String>>| -> Result<()> {
                 live.insert((0, id));
                 let current = have.get(&(0, id)).map(|s| s.as_ref());
-                if current == Some(signature.as_ref()) {
+                if current == Some(signature) {
                     reused += 1;
-                } else if current.is_some_and(|c| c == old_chunk_signature(sha, revision, &text)) {
-                    sig_updates.push((id, signature.into_owned()));
+                } else if current.is_some() && old()?.as_deref() == current {
+                    sig_updates.push((id, signature.to_owned()));
                     reused += 1;
-                } else if let Some(&donor_id) = sig_to_id.get(signature.as_ref()) {
-                    reused_donors.push((id, signature.into_owned(), donor_id));
+                } else if let Some(&donor_id) = sig_to_id.get(signature) {
+                    reused_donors.push((id, signature.to_owned(), donor_id));
                     reused += 1;
                 } else {
                     let cacheable = !db_encrypted && !personal_ids.contains(&id);
-                    unmatched.push((id, signature.into_owned(), text.into_owned(), cacheable));
+                    unmatched.push((id, signature.to_owned(), cacheable));
                 }
+                Ok(())
             };
         if let Some(scanned) = scanned {
-            // Several models: the rows, their text and signatures were computed once above.
+            // Several models: the signatures were computed once above; text is read only for the old-form check.
             for ch in scanned {
-                classify(
-                    ch.id,
-                    &ch.sha,
-                    ch.revision,
-                    Cow::Borrowed(&ch.text),
-                    Cow::Borrowed(&ch.signature),
-                );
+                classify(ch.id, &ch.signature, &|| old_signature_of(c, ch.id))?;
             }
         } else {
             // One model: stream the rows, so a warm corpus never sits in memory.
             scan_chunks(c, |ch| {
-                classify(
-                    ch.id,
-                    &ch.sha,
-                    ch.revision,
-                    Cow::Owned(ch.text),
-                    Cow::Owned(ch.signature),
-                )
+                classify(ch.id, &ch.signature, &|| {
+                    Ok(Some(old_chunk_signature(&ch.sha, ch.revision, &ch.text)))
+                })
             })?;
         }
     }
@@ -345,7 +380,7 @@ pub(super) fn plan_model(
                     kind: "record".into(),
                     id,
                     signature,
-                    text: record_text(&payload)?,
+                    text: Some(record_text(&payload)?),
                     cacheable: false,
                 });
             }
