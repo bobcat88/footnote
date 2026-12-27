@@ -482,18 +482,26 @@ impl Drop for ChildGuard {
     }
 }
 
+/// The git command for Footnote's push. `git_command` empties every `gpg.*.program`, so a signed push (`push.gpgSign`
+/// set globally or in the repo's own config) would fail on the empty program. Footnote's push stays unsigned instead of
+/// restoring a program path, which a repo's `.git/config` could point at anything it likes.
+fn push_command(root: &str, args: &[String]) -> Result<std::process::Command> {
+    let mut cmd = footnote_core::git_command(Path::new(root))?;
+    cmd.args(["-c", "push.gpgSign=false"]).args(args);
+    Ok(cmd)
+}
+
 fn run_push(root: &str, args: &[String]) -> Result<()> {
     use anyhow::Context;
     use std::process::Stdio;
     use wait_timeout::ChildExt;
-    let mut cmd = footnote_core::git_command(Path::new(root))?;
+    let mut cmd = push_command(root, args)?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -1057,6 +1065,52 @@ fn memories_by_project(state: &Path) -> Result<std::collections::HashMap<String,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn push_stays_unsigned_under_push_gpgsign() {
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = footnote_core::git_command(dir)
+                .unwrap()
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        let t = tempfile::tempdir().unwrap();
+        let remote = t.path().join("remote.git");
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&remote, &["init", "-q", "--bare"]);
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@example.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["config", "push.gpgSign", "true"]);
+        git(
+            &repo,
+            &[
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        let root = repo.to_str().unwrap();
+        let args = ["push", "-u", "origin", "HEAD"].map(String::from).to_vec();
+        super::run_push(root, &args).expect("push under push.gpgSign=true must stay unsigned");
+        let heads = footnote_core::git_command(&remote)
+            .unwrap()
+            .args(["branch", "--list"])
+            .output()
+            .unwrap();
+        assert!(!heads.stdout.is_empty(), "the push reached the remote");
+    }
+
     #[test]
     fn list_records_one_span_per_phase() {
         const NAME: &str = "projects::tests::list_records_one_span_per_phase";

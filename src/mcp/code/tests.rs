@@ -107,7 +107,7 @@ fn glob_and_git_readonly_guards_work() {
         vec!["config", "user.email", "test@example.com"],
         vec!["config", "user.name", "Test"],
         vec!["add", "README.md"],
-        vec!["commit", "-q", "-m", "init commit"],
+        vec!["commit", "--no-gpg-sign", "-q", "-m", "init commit"],
     ] {
         assert!(
             footnote_core::git_command(repo)
@@ -214,15 +214,15 @@ fn git_status_diff_and_impact_never_run_submodule_filters() {
     }
     std::fs::write(subsrc.join("a.txt"), "one\n").unwrap();
     git_in(&subsrc, &["add", "."]);
-    git_in(&subsrc, &["commit", "-qm", "init"]);
+    git_in(&subsrc, &["commit", "--no-gpg-sign", "-qm", "init"]);
     std::fs::write(root.join("main.txt"), "x\n").unwrap();
     git_in(&root, &["add", "."]);
-    git_in(&root, &["commit", "-qm", "init"]);
+    git_in(&root, &["commit", "--no-gpg-sign", "-qm", "init"]);
     git_in(
         &root,
         &["submodule", "add", "-q", subsrc.to_str().unwrap(), "sub"],
     );
-    git_in(&root, &["commit", "-qm", "add sub"]);
+    git_in(&root, &["commit", "--no-gpg-sign", "-qm", "add sub"]);
     let marker_arg = marker.to_str().unwrap().replace('\\', "/");
     let mut cfg = std::fs::OpenOptions::new()
         .append(true)
@@ -286,7 +286,7 @@ fn git_search_blocks_hunk_breakout_show_tree_blob_and_ls_files_filter() {
     };
     git(&["init", "-q"]);
     git(&["add", "src/ok.rs", "secrets/prod.env", ".footnoteignore"]);
-    git(&["commit", "-qm", "initial"]);
+    git(&["commit", "--no-gpg-sign", "-qm", "initial"]);
 
     // Annotated tag pointing directly at the ignored blob must also be refused by git:show.
     let blob_oid = String::from_utf8(git(&["rev-parse", "HEAD:secrets/prod.env"]).stdout)
@@ -465,11 +465,11 @@ fn git_search_refuses_forged_diff_headers_and_tree_blob_targets() {
     write(1);
     std::fs::write(root.join("forged.txt"), format!("{FORGED}\n")).unwrap();
     git(&["add", "."]);
-    git(&["commit", "-qm", "initial"]);
+    git(&["commit", "--no-gpg-sign", "-qm", "initial"]);
     write(2);
     // The last paragraph forges the headers behind characters that look like `--graph` edges.
     let message = format!("subject\n\n{FORGED}\n\n| diff --git a/x b/x\n| @@ -1,9999 +1,9999 @@");
-    git(&["commit", "-qam", &message]);
+    git(&["commit", "--no-gpg-sign", "-qam", &message]);
     git(&["tag", "-a", "v1", "-m", FORGED]);
 
     let refused = |query: &str| {
@@ -600,7 +600,7 @@ fn git_search_honors_footnoteignore_for_tracked_and_untracked_files() {
     };
     git(&["init", "-q"]);
     git(&["add", "src/ok.rs", ".env", "secrets/key.txt"]);
-    git(&["commit", "-qm", "initial"]);
+    git(&["commit", "--no-gpg-sign", "-qm", "initial"]);
 
     // Modify tracked files (both visible and ignored) and add untracked files (both visible and ignored).
     std::fs::write(
@@ -762,7 +762,7 @@ fn git_search_neutralizes_diff_prefix_config_stat_truncation_and_underscore_grap
         "__private.env",
         "_visible.rs",
     ]);
-    git(&["commit", "-qm", "initial"]);
+    git(&["commit", "--no-gpg-sign", "-qm", "initial"]);
 
     // Second commit on a side branch and merge back so `--graph` emits branch/merge prefixes.
     git(&["checkout", "-qb", "side"]);
@@ -775,7 +775,7 @@ fn git_search_neutralizes_diff_prefix_config_stat_truncation_and_underscore_grap
         "// underscore_dir_visible_side\n",
     )
     .unwrap();
-    git(&["commit", "-qam", "side underscore changes"]);
+    git(&["commit", "--no-gpg-sign", "-qam", "side underscore changes"]);
 
     git(&["checkout", "-q", "-"]);
     std::fs::write(root.join("src/ok.rs"), "// visible_v2\n").unwrap();
@@ -784,7 +784,7 @@ fn git_search_neutralizes_diff_prefix_config_stat_truncation_and_underscore_grap
     std::fs::write(root.join(&ignored_deep_rel), format!("{SECRET}=deep2\n")).unwrap();
     std::fs::write(root.join(&visible_deep_rel), "// deep_visible_v2\n").unwrap();
     git(&["add", "src", "secrets"]);
-    git(&["commit", "-qm", "main deep changes"]);
+    git(&["commit", "--no-gpg-sign", "-qm", "main deep changes"]);
     git(&["merge", "--no-ff", "-qm", "merge side", "side"]);
 
     // Working-tree edits for `git:diff` and `git:diff --stat`.
@@ -1694,7 +1694,7 @@ fn run_git_readonly_blocks_no_index_paginate_and_outside_pathspecs() {
     run(&["init", "-q"]);
     std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
     run(&["add", "a.txt"]);
-    run(&["commit", "-qm", "init"]);
+    run(&["commit", "--no-gpg-sign", "-qm", "init"]);
 
     let outside_str = outside.display().to_string();
     let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };

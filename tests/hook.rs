@@ -88,6 +88,7 @@ fn fix_capture_replays_edited_test_recoveries() {
         "-c",
         "commit.gpgsign=false",
         "commit",
+        "--no-gpg-sign",
         "--quiet",
         "-m",
         "fixed the test",
@@ -265,6 +266,7 @@ fn git_commit(repo: &Path, subject: &str, date: Option<&str>) {
         "-c",
         "commit.gpgsign=false",
         "commit",
+        "--no-gpg-sign",
         "--quiet",
         "--allow-empty",
         "-m",
@@ -2990,12 +2992,15 @@ fn branch_and_worktree_context_switch_cue_e2e_scope_budget_dedup_and_zero_noise(
     fs::write(primary.join("src/search.rs"), "fn search() {}\n").unwrap();
     fs::write(primary.join("README.md"), "# alpha-app\n").unwrap();
     run_git(&primary, &["add", "."]);
-    run_git(&primary, &["commit", "-qm", "init"]);
+    run_git(&primary, &["commit", "--no-gpg-sign", "-qm", "init"]);
 
     // Feature branch `feat/billing-88` in primary checkout modifies `src/billing.rs`.
     run_git(&primary, &["checkout", "-qb", "feat/billing-88"]);
     fs::write(primary.join("src/billing.rs"), "fn bill() { /* v2 */ }\n").unwrap();
-    run_git(&primary, &["commit", "-qam", "billing update"]);
+    run_git(
+        &primary,
+        &["commit", "--no-gpg-sign", "-qam", "billing update"],
+    );
 
     // Linked worktree `wt-search` on `feat/search-77` modifies `src/search.rs`.
     run_git(
@@ -3015,7 +3020,10 @@ fn branch_and_worktree_context_switch_cue_e2e_scope_budget_dedup_and_zero_noise(
         "fn search() { /* v2 */ }\n",
     )
     .unwrap();
-    run_git(&wt_search, &["commit", "-qam", "search update"]);
+    run_git(
+        &wt_search,
+        &["commit", "--no-gpg-sign", "-qam", "search update"],
+    );
 
     // Unmatched branch `feat/docs-only` modifies only `README.md`.
     run_git(&primary, &["branch", "feat/docs-only", "main"]);
@@ -3158,7 +3166,7 @@ fn branch_and_worktree_context_switch_cue_e2e_scope_budget_dedup_and_zero_noise(
     // 5. Switching to unmatched branch `feat/docs-only` injects zero noise.
     run_git(&primary, &["checkout", "-q", "feat/docs-only"]);
     fs::write(primary.join("README.md"), "# alpha-app updated\n").unwrap();
-    run_git(&primary, &["commit", "-qam", "docs only"]);
+    run_git(&primary, &["commit", "--no-gpg-sign", "-qam", "docs only"]);
     assert_eq!(
         hook(
             &state,

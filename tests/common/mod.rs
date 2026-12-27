@@ -17,6 +17,15 @@ const SCRUBBED_GIT_VARS: &[&str] = &[
 const SCRUBBED_AGENT_HOME_VARS: &[&str] =
     &["CLAUDE_CONFIG_DIR", "CODEX_HOME", "DSH_HOME", "GEMINI_HOME"];
 
+/// Variable-name prefixes scrubbed from a child's environment: git state, plus the agent-session variables that make the
+/// hook treat a run as a subagent (CLAUDE*, T3_*, T3CODE_*, FOOTNOTE_SUBAGENT), so tests pass inside a delegated shell.
+fn scrubbed_by_prefix(var: &std::ffi::OsStr) -> bool {
+    let name = var.to_string_lossy().to_ascii_uppercase();
+    ["GIT_", "CLAUDE", "T3_", "T3CODE_", "FOOTNOTE_SUBAGENT"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// Build an isolated `assert_cmd::Command` for the `footnote` binary.
 ///
 /// Sets `FOOTNOTE_STATE_DIR` to `state`, points `FOOTNOTE_POLICY_FILE` at a
@@ -44,11 +53,7 @@ pub fn cli_cmd_for(exe: impl AsRef<std::ffi::OsStr>, state: &Path) -> assert_cmd
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .env("FOOTNOTE_INSTALL_SKIP_DAEMON", "1");
     for (var, _) in std::env::vars_os() {
-        if var
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
+        if scrubbed_by_prefix(&var) {
             cmd.env_remove(var);
         }
     }
@@ -91,11 +96,7 @@ pub fn std_cmd_for(exe: &Path, state: &Path) -> Command {
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .env("FOOTNOTE_INSTALL_SKIP_DAEMON", "1");
     for (var, _) in std::env::vars_os() {
-        if var
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
+        if scrubbed_by_prefix(&var) {
             cmd.env_remove(var);
         }
     }
@@ -210,11 +211,7 @@ impl Drop for KillDaemonOnDrop {
 #[allow(dead_code)]
 pub fn scrub_git_env(cmd: &mut Command) {
     for (var, _) in std::env::vars_os() {
-        if var
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
+        if scrubbed_by_prefix(&var) {
             cmd.env_remove(var);
         }
     }
