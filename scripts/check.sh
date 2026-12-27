@@ -430,6 +430,12 @@ run_commits_and_diff() {
   git diff --check
 }
 
+# footnote-code scans every .py/.js/.rs source of the repository, so a Python or Launcher change needs it too.
+run_live_repo_rust_test() {
+  step live-repo-test
+  cargo_retry timed cargo test --locked -p footnote-code --lib strip_comments_matches_the_full_scan_on_this_repos_sources
+}
+
 if [[ $MODE == "docs" ]]; then
   run_python_checks
   run_commits_and_diff
@@ -455,6 +461,7 @@ fi
 
 if [[ $MODE == "python-only" ]]; then
   run_python_checks
+  run_live_repo_rust_test
   run_commits_and_diff
   finish_gate
   exit 0
@@ -537,6 +544,7 @@ if [[ $MODE == "launcher-only" ]]; then
   else
     skip_mandatory 'python not found: repository hygiene and wiki checks'
   fi
+  run_live_repo_rust_test
   run_commits_and_diff
   finish_gate
   exit 0

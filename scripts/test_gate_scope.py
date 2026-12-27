@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -549,6 +550,60 @@ class TestGateStamp(unittest.TestCase):
         self.assertLess(CHECK_SH.index("\ngate_snapshot\n"), CHECK_SH.index("\nstep lints\n"))
         self.assertEqual(len(re.findall(r"(?m)^\s*finish_gate$", CHECK_SH)), 6)
         self.assertIn("unset FOOTNOTE_GATE_STRICT", CHECK_SH)
+
+
+class TestCrossWorkspaceInputs(unittest.TestCase):
+    """Rows of issue #1137: a change that one workspace's test reads from another must turn that step on."""
+
+    def plan(self, path: str) -> dict[str, object]:
+        return gate_scope.classify([path])
+
+    def test_launcher_daemon_source_is_a_root_crate_input(self) -> None:
+        plan = self.plan("apps/launcher/src-tauri/src/daemon.rs")
+        self.assertNotEqual(plan["mode"], "launcher-only")
+        self.assertTrue(plan["run_rust"])
+        self.assertTrue(plan["run_launcher"])
+
+    def test_root_app_source_runs_the_launcher_step(self) -> None:
+        plan = self.plan("src/app.rs")
+        self.assertTrue(plan["run_rust"])
+        self.assertTrue(plan["run_launcher"])
+
+    def test_root_lint_config_forces_the_full_matrix(self) -> None:
+        for path in ("clippy.toml", "build.rs"):
+            plan = self.plan(path)
+            self.assertEqual(plan["mode"], "full", path)
+            self.assertTrue(plan["run_ffi"] and plan["run_llama"] and plan["run_encryption"], path)
+
+    def test_live_repo_rust_test_runs_in_python_and_launcher_only_modes(self) -> None:
+        for mode in ("python-only", "launcher-only"):
+            block = CHECK_SH[CHECK_SH.index(f'if [[ $MODE == "{mode}" ]]; then'):]
+            block = block[: block.index("\nfi\n")]
+            self.assertIn("run_live_repo_rust_test", block, mode)
+        self.assertIn("strip_comments_matches_the_full_scan_on_this_repos_sources", CHECK_SH)
+
+    def test_include_targets_outside_the_including_crate_are_covered(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        pattern = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)')
+        tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--", "*.rs"], cwd=root, capture_output=True, check=True, timeout=30
+        ).stdout.decode("utf-8").split("\0")
+        missed: list[str] = []
+        for rel in filter(None, tracked):
+            source = root / rel
+            if not source.is_file():
+                continue
+            crate = next(d for d in source.parents if (d / "Cargo.toml").is_file())
+            for target in pattern.findall(source.read_text(encoding="utf-8", errors="replace")):
+                resolved = Path(os.path.normpath(source.parent / target))
+                if resolved.is_relative_to(crate):
+                    continue
+                path = resolved.relative_to(root).as_posix()
+                plan = gate_scope.classify([path])
+                step = "run_launcher" if crate.relative_to(root).as_posix().startswith("apps/launcher") else "run_rust"
+                if plan["mode"] != "full" and not plan[step]:
+                    missed.append(f"{rel} includes {path}: mode={plan['mode']} {step}=False")
+        self.assertEqual(missed, [])
 
 
 if __name__ == "__main__":

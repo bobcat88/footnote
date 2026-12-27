@@ -112,6 +112,8 @@ RUST_INPUTS = (
     ("docs/benchmarks/*.json", "footnote-search"),
     ("bench/datasets/fr_en_memory_eval_v1*.json", "footnote-memory"),
     ("bench/datasets/memory-hook-prompts/dataset.json", "footnote"),
+    # Read by a root-crate test (src/app/tests.rs) while it sits in the Launcher workspace.
+    ("apps/launcher/src-tauri/src/daemon.rs", "footnote"),
 )
 # Docs that the Python checks read: they are not compiled, but a change to them must not skip the gate.
 PYTHON_CHECKED_DOCS = ("docs/ARCHITECTURE.md", "docs/gitlab-ci.hosted-backup.yml", "docs/wiki/*")

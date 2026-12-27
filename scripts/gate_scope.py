@@ -81,6 +81,9 @@ CRATE_ALT_PASSES: dict[str, tuple[str, ...]] = {
 # Paths the root package's release build never reads (besides Rust tests and docs).
 OUTSIDE_RELEASE_BUILD_PREFIXES = ("apps/launcher/", "site/", "scripts/lint_launcher")
 
+# Root-crate sources the Launcher's tests read with include_str! (the daemon.rs side is in _common.RUST_INPUTS).
+LAUNCHER_READS_ROOT_SOURCES = frozenset({"src/app.rs"})
+
 FORCE_FULL_EXACT = frozenset(
     {
         "scripts/_common.py",
@@ -90,6 +93,9 @@ FORCE_FULL_EXACT = frozenset(
         "scripts/lint-baseline.json",
         ".gitlab-ci.yml",
         "dist-workspace.toml",
+        # Read by every crate's clippy that has no clippy.toml of its own, and by build scripts.
+        "clippy.toml",
+        "build.rs",
     }
 )
 
@@ -248,6 +254,8 @@ def is_launcher_only(paths: list[str]) -> bool:
         return False
     has_ui = False
     for p in normed:
+        if rust_input_package(p) is not None:
+            return False
         if p.startswith(("apps/launcher/", "site/", "scripts/lint_launcher")):
             has_ui = True
         elif is_docs_only([p]) or p.startswith("docs/wiki/"):  # launcher-only runs check_wiki.py
@@ -259,7 +267,9 @@ def is_launcher_only(paths: list[str]) -> bool:
 
 def _is_launcher_changed(paths: list[str]) -> bool:
     return any(
-        p.startswith(("apps/launcher/", "site/", "scripts/lint_launcher")) or p == "scripts/lint-baseline.json"
+        p.startswith(("apps/launcher/", "site/", "scripts/lint_launcher"))
+        or p == "scripts/lint-baseline.json"
+        or p in LAUNCHER_READS_ROOT_SOURCES
         for p in paths
     )
 
