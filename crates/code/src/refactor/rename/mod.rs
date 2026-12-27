@@ -476,7 +476,43 @@ fn collect_rename_file_plans(
         }
     }
 
+    if resolved.def_info.is_member {
+        flag_unlinked_member_calls(graph, resolved, &file_plans, conflicts)?;
+    }
+
     Ok((file_plans, cross_file_ref_count))
+}
+
+/// A member call on a receiver the indexer could not type is recorded in `unresolved_calls`, so no ref or
+/// `self.`/`this.` rule renames it. Each such call site not already edited blocks the plan.
+fn flag_unlinked_member_calls(
+    graph: &GraphData,
+    resolved: &ResolvedRenameTarget,
+    file_plans: &[FilePlan],
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Result<()> {
+    let name = &resolved.def.name;
+    for (path, line) in graph.unresolved_named(name)? {
+        if !CodeLang::from_path(&path).is_some_and(|l| l.same_family(resolved.def_lang)) {
+            continue;
+        }
+        let renamed = file_plans
+            .iter()
+            .any(|f| f.path == path && f.edits.iter().any(|e| e.line == line));
+        if !renamed {
+            conflicts.push(RefactorConflict::at(
+                "unlinked_member_call",
+                &path,
+                Some(line),
+                format!(
+                    "call to `{name}` at {path}:{line} has an untyped receiver and was not linked to `{}`; \
+                     it would be left unrenamed",
+                    resolved.def.path
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check_rename_visibility_boundaries(
@@ -580,3 +616,6 @@ pub(super) fn def_matches_qualifier(d: &DefEntry, qualifier: &str) -> bool {
     let mod_q = qualifier.replace("::", "/");
     stem == qualifier || d.path.contains(&mod_q) || d.signature.contains(qualifier)
 }
+
+#[cfg(test)]
+mod tests;
