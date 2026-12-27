@@ -263,12 +263,16 @@ fn code_audit_parses_defaults_and_thresholds() {
             min_function_tokens,
             min_block_tokens,
             min_block_lines,
+            max_complexity,
+            base,
             include_tests,
         } => {
             assert_eq!(root, None);
             assert_eq!(min_function_tokens, 25);
             assert_eq!(min_block_tokens, 50);
             assert_eq!(min_block_lines, 5);
+            assert_eq!(max_complexity, 25);
+            assert_eq!(base, None);
             assert!(!include_tests);
         }
         _ => panic!("expected Action::CodeAudit"),
@@ -280,6 +284,10 @@ fn code_audit_parses_defaults_and_thresholds() {
         "/tmp/proj",
         "--min-function-tokens",
         "30",
+        "--max-complexity",
+        "12",
+        "--base",
+        "origin/main",
         "--include-tests",
     ])
     .expect("code-audit with options");
@@ -287,11 +295,15 @@ fn code_audit_parses_defaults_and_thresholds() {
         Action::CodeAudit {
             root,
             min_function_tokens,
+            max_complexity,
+            base,
             include_tests,
             ..
         } => {
             assert_eq!(root, Some(PathBuf::from("/tmp/proj")));
             assert_eq!(min_function_tokens, 30);
+            assert_eq!(max_complexity, 12);
+            assert_eq!(base.as_deref(), Some("origin/main"));
             assert!(include_tests);
         }
         _ => panic!("expected Action::CodeAudit"),

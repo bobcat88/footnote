@@ -1,13 +1,15 @@
 //! Import-cycle detection after proposed move/dissolve rewrites.
 
-use super::imports::{PyModuleResolution, js_import_sources, strip_quotes};
+use super::imports::{PyModuleResolution, PyWorkspaceCtx, js_import_sources, strip_quotes};
 use super::rust_mod::{
-    RustUseLeaf, resolve_rust_segs, rust_crate_for_file, rust_module_path, visit_rust_use_leaves,
+    RustCrate, RustUseLeaf, discover_rust_crates_with_guard, resolve_rust_segs,
+    rust_crate_for_file, rust_module_path, visit_rust_use_leaves,
 };
 use super::transfer::TransferSpec;
 use super::{
     BTreeMap, BTreeSet, CodeLang, HashMap, HashSet, JsAliasResolution, Node, ParseDepthExceeded,
-    ParseFailure, PlanFileCache, RefactorConflict, node_text, resolve_js_import,
+    ParseFailure, PlanFileCache, RefactorConflict, TsConfigMap, load_tsconfigs_with_guard,
+    node_text, resolve_js_import,
 };
 use std::path::Path;
 
@@ -29,6 +31,37 @@ pub(super) fn check_import_cycle_after_rewrite(
     );
 }
 
+/// The workspace facts the import rules resolve against: Rust crates, tsconfig aliases and Python modules.
+struct ImportCtx<'a> {
+    crates: &'a [RustCrate],
+    tsconfigs: &'a TsConfigMap,
+    py_ctx: &'a PyWorkspaceCtx,
+}
+
+/// File-level import edges of `files` under `root`, for `footnote code-audit`: the rules this planner checks cycles with,
+/// over the workspace as it is (nothing is moved and no edge is dropped).
+pub(crate) fn import_edges(root: &Path, files: &[String]) -> BTreeMap<String, BTreeSet<String>> {
+    let guard = crate::read::GuardCtx::new(root);
+    let crates = discover_rust_crates_with_guard(&guard, files);
+    let tsconfigs = load_tsconfigs_with_guard(&guard, files);
+    let py_ctx = PyWorkspaceCtx::with_extra(files, "");
+    let ctx = ImportCtx {
+        crates: &crates,
+        tsconfigs: &tsconfigs,
+        py_ctx: &py_ctx,
+    };
+    let identity = |p: String| p;
+    file_import_edges(
+        &guard,
+        &mut PlanFileCache::default(),
+        files,
+        &ctx,
+        false,
+        &identity,
+        &mut Vec::new(),
+    )
+}
+
 pub(super) fn check_import_cycle_after_rewrite_with_guard(
     guard: &crate::read::GuardCtx<'_>,
     cache: &mut PlanFileCache,
@@ -36,12 +69,57 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
     spec: &TransferSpec<'_>,
     conflicts: &mut Vec<RefactorConflict>,
 ) {
-    let crates = spec.crates;
     let from_norm = spec.from_norm;
     let to_norm = spec.to_norm;
-    let is_dissolve = spec.is_dissolve;
-    let tsconfigs = spec.tsconfigs;
-    let py_ctx = spec.py_ctx;
+    let remap = |p: String| -> String {
+        if p == from_norm {
+            to_norm.to_string()
+        } else {
+            p
+        }
+    };
+    let ctx = ImportCtx {
+        crates: spec.crates,
+        tsconfigs: spec.tsconfigs,
+        py_ctx: spec.py_ctx,
+    };
+    let edges = file_import_edges(
+        guard,
+        cache,
+        files,
+        &ctx,
+        spec.is_dissolve,
+        &remap,
+        conflicts,
+    );
+    // BFS/DFS from `to_norm` checking if `to_norm` reaches back to `to_norm`.
+    if let Some(cycle_path) = find_cycle_from(&edges, to_norm) {
+        conflicts.push(RefactorConflict::at(
+            "import_cycle",
+            to_norm,
+            None,
+            format!(
+                "refactor introduces/participates in an import cycle: {}",
+                cycle_path.join(" -> ")
+            ),
+        ));
+    }
+}
+
+/// Import edges between `files`, as importer -> imported paths after `remap` (a planned move). With `is_dissolve`, an edge
+/// that stays inside one file is dropped.
+fn file_import_edges(
+    guard: &crate::read::GuardCtx<'_>,
+    cache: &mut PlanFileCache,
+    files: &[String],
+    ctx: &ImportCtx<'_>,
+    is_dissolve: bool,
+    remap: &dyn Fn(String) -> String,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let crates = ctx.crates;
+    let tsconfigs = ctx.tsconfigs;
+    let py_ctx = ctx.py_ctx;
     let mod_to_file: HashMap<(String, Vec<String>), String> = files
         .iter()
         .filter_map(|f| {
@@ -51,13 +129,6 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
     let js_set: HashSet<&str> = files.iter().map(String::as_str).collect();
 
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let remap = |p: String| -> String {
-        if p == from_norm {
-            to_norm.to_string()
-        } else {
-            p
-        }
-    };
 
     for f in files {
         let Some(lang) = CodeLang::from_path(f) else {
@@ -201,21 +272,10 @@ pub(super) fn check_import_cycle_after_rewrite_with_guard(
         }
     }
 
-    // BFS/DFS from `to_norm` checking if `to_norm` reaches back to `to_norm`.
-    if let Some(cycle_path) = find_cycle_from(&edges, to_norm) {
-        conflicts.push(RefactorConflict::at(
-            "import_cycle",
-            to_norm,
-            None,
-            format!(
-                "refactor introduces/participates in an import cycle: {}",
-                cycle_path.join(" -> ")
-            ),
-        ));
-    }
+    edges
 }
 
-pub(super) fn find_cycle_from(
+pub(crate) fn find_cycle_from(
     edges: &BTreeMap<String, BTreeSet<String>>,
     start: &str,
 ) -> Option<Vec<String>> {

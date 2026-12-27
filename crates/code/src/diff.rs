@@ -4,7 +4,7 @@ use super::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Change kind of a file parsed from unified diff output (#85).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,10 +461,8 @@ pub(crate) fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<S
         );
     }
     let base = base.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(b) = base
-        && (b.starts_with('-') || b.chars().any(char::is_control))
-    {
-        bail!("invalid git diff base ref {b:?}");
+    if let Some(b) = base {
+        check_base_ref(b)?;
     }
     let mut cmd = diff_command(root, base)?;
     let out = cmd.output().context("failed to run git diff")?;
@@ -498,6 +496,77 @@ pub(crate) fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<S
         untracked.dedup();
     }
     Ok((String::from_utf8_lossy(&out.stdout).into_owned(), untracked))
+}
+
+/// A git base ref from the command line: never an option, never control characters.
+pub(crate) fn check_base_ref(base: &str) -> Result<&str> {
+    if base.starts_with('-') || base.chars().any(char::is_control) {
+        bail!("invalid git diff base ref {base:?}");
+    }
+    Ok(base)
+}
+
+/// A read-only copy of one git revision's tree, under a temporary folder that is removed on drop.
+pub(crate) struct RevisionCheckout {
+    dir: PathBuf,
+    audit_root: PathBuf,
+}
+
+impl RevisionCheckout {
+    /// The folder that the audited root maps to inside the checkout.
+    pub(crate) fn path(&self) -> &Path {
+        &self.audit_root
+    }
+}
+
+impl Drop for RevisionCheckout {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Writes the tree of `rev` (a commit, tag or branch) to a temporary folder through a temporary index, so the repository's
+/// own index and work tree stay as they are. Filter drivers and symlinks are off, as in `git_diff`.
+pub(crate) fn checkout_revision(root: &Path, rev: &str) -> Result<RevisionCheckout> {
+    let rev = check_base_ref(rev.trim())?;
+    let seq = crate::TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("footnote-rev-{}-{seq}", std::process::id()));
+    let tree = dir.join("tree");
+    // New and private: never a folder someone else made, and not readable by other users.
+    footnote_core::state::create_private_dir_new(&dir)
+        .context("failed to create the temporary checkout folder")?;
+    std::fs::create_dir(&tree).context("failed to create the temporary checkout folder")?;
+    // Built before any git call, so a failure below still removes the folder.
+    let mut checkout = RevisionCheckout {
+        dir: dir.clone(),
+        audit_root: tree.clone(),
+    };
+    let index = dir.join("index");
+    let overrides = filter_driver_overrides(root);
+    let run = |args: &[&str]| -> Result<String> {
+        let mut cmd = footnote_core::git_command(root)
+            .context("failed to locate git; ensure git is installed and on PATH")?;
+        for ov in &overrides {
+            cmd.args(["-c", ov.as_str()]);
+        }
+        let out = cmd
+            .args(["-c", "core.symlinks=false"])
+            .env("GIT_INDEX_FILE", &index)
+            .args(args)
+            .output()
+            .context("failed to run git")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("git {} failed for {rev:?}: {err}", args[0]);
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    run(&["read-tree", rev])?;
+    let prefix = run(&["rev-parse", "--show-prefix"])?;
+    let target = format!("{}/", tree.to_string_lossy().replace('\\', "/"));
+    run(&["checkout-index", "-a", "--prefix", &target])?;
+    checkout.audit_root = tree.join(prefix.trim());
+    Ok(checkout)
 }
 
 /// One definition of a changed file.

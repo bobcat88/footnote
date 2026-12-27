@@ -910,14 +910,18 @@ fn run_code(cli: &Cli) -> Result<Value> {
             min_function_tokens,
             min_block_tokens,
             min_block_lines,
+            max_complexity,
+            base,
             include_tests,
         } => code_audit_command(
             root.as_deref(),
+            base.as_deref(),
             footnote_code::AuditOptions {
                 min_function_tokens: *min_function_tokens,
                 min_block_tokens: *min_block_tokens,
                 min_block_lines: *min_block_lines,
                 include_tests: *include_tests,
+                max_complexity: *max_complexity,
             },
         ),
         Action::CodeBoundaries { root, migrated } => {
@@ -1481,15 +1485,19 @@ pub(crate) fn code_unsafe_command(root: Option<&Path>) -> Result<Value> {
     Ok(serde_json::to_value(report)?)
 }
 
-/// `footnote code-audit`: duplicate functions and repeated blocks under `root`, as JSON. Reads the sources directly, so it
-/// needs no `code-index` first.
+/// `footnote code-audit`: duplicates, complex functions and import cycles under `root`, as JSON; with `base`, only what is
+/// new or worse than that revision. Reads the sources directly, so it needs no `code-index` first.
 #[cfg(feature = "code")]
 pub(crate) fn code_audit_command(
     root: Option<&Path>,
+    base: Option<&str>,
     opts: footnote_code::AuditOptions,
 ) -> Result<Value> {
-    let root = root.unwrap_or_else(|| Path::new("."));
-    let report = footnote_code::code_audit(&canonical(root)?, opts)?;
+    let root = canonical(root.unwrap_or_else(|| Path::new(".")))?;
+    let report = match base {
+        Some(base) => footnote_code::code_audit_since(&root, base, opts)?,
+        None => footnote_code::code_audit(&root, opts)?,
+    };
     Ok(serde_json::to_value(report)?)
 }
 
