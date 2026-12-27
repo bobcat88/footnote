@@ -16,7 +16,8 @@ mod tests;
 #[allow(unused_imports)]
 pub(super) use self::snapshot::{
     DEFAULT_SNAPSHOT_MAX_BYTES, FallbackReason, PrivacyScope, ResidentSnapshot, SnapshotCache,
-    SnapshotConfig, SnapshotKey, SnapshotLookup, SnapshotStats,
+    SnapshotConfig, SnapshotKey, SnapshotLookup, SnapshotStats, estimate_matrix_bytes,
+    estimate_verified_bytes,
 };
 
 /// Every stored vector of one model, decoded once per process: a long-lived session (the MCP front-end, the daemon) pays the load on the
@@ -69,15 +70,63 @@ impl std::ops::Index<usize> for SigStore {
 }
 pub(super) type ConnStateKey = (u32, i64, u64);
 pub(super) const MAX_CONN_CHECKS: usize = 8;
-/// Resident vector matrices kept at once (about 10 to 40 MB each at `SCAN_LIMIT`): a daemon serving many projects and libraries
-/// holds the most recently used ones and reloads an evicted one from SQLite on its next search.
-pub(super) const MAX_MATRICES: usize = 8;
+/// Default total byte budget shared by resident vector matrices, 1-bit RaBitQ indexes, and verified row sets (256 MiB).
+/// Override with `FOOTNOTE_CACHE_MAX_BYTES`. Entries larger than the budget are still served from SQLite without caching.
+pub(super) const DEFAULT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Remembered clean `(database, model)` pairs: a few bytes each, bounded so the map cannot grow with every database ever opened.
 pub(super) const MAX_CLEAN_ENTRIES: usize = 64;
-/// Row checks kept at once. `footnote_recall(all: true)` visits every library corpus in the same order each call, so a cap
-/// under the corpus count never hits and every corpus is checked again on every recall (#1078: 407 corpora, cap 64). An entry
-/// is one flag per vector plus the live ids (tens of MB at most for 961,000 chunks), dropped with the other idle RAM.
-pub(super) const MAX_VERIFIED: usize = 1024;
+#[cfg(test)]
+static CACHE_MAX_BYTES_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static CACHE_MAX_BYTES_OVERRIDE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Configured total byte budget shared across `MATRICES`, `RABITQ_INDICES`, and `VERIFIED`.
+/// Reads `FOOTNOTE_CACHE_MAX_BYTES` if set to a valid integer (0 disables caching and falls back to SQLite).
+pub(super) fn cache_max_bytes() -> usize {
+    #[cfg(test)]
+    if CACHE_MAX_BYTES_OVERRIDE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return CACHE_MAX_BYTES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    std::env::var("FOOTNOTE_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_CACHE_MAX_BYTES)
+}
+
+#[cfg(test)]
+pub(super) struct CacheBudgetGuard;
+
+#[cfg(test)]
+impl CacheBudgetGuard {
+    pub(super) fn set(max_bytes: usize) -> Self {
+        CACHE_MAX_BYTES_OVERRIDE.store(max_bytes, std::sync::atomic::Ordering::Relaxed);
+        CACHE_MAX_BYTES_OVERRIDE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for CacheBudgetGuard {
+    fn drop(&mut self) {
+        CACHE_MAX_BYTES_OVERRIDE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Which byte-budgeted pool an insertion targets.
+#[derive(Clone, Copy)]
+pub(super) enum BudgetPool {
+    Matrices,
+    Rabitq,
+    Verified,
+}
+
+fn estimate_key_bytes(key: &MatrixKey) -> usize {
+    std::mem::size_of::<MatrixKey>()
+        .saturating_add(key.0.capacity())
+        .saturating_add(key.2.capacity())
+}
 pub(super) static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A monotonic use stamp for least-recently-used eviction.
 pub(super) fn next_tick() -> u64 {
@@ -122,67 +171,102 @@ pub(super) fn record_conn_check(checks: &mut Vec<ConnStateKey>, check: ConnState
 }
 
 /// One cached value per `(database path, application id, model identity)`, valid for the connection states recorded with it and
-/// for the database state `S` it was built from. Shared by the resident matrices, their row checks and the clean-state fast path
-/// of `needs_rebuild`: each keeps at most `cap` entries and evicts the least recently used.
+/// for the database state `S` it was built from. Shared by the resident matrices, their row checks, RaBitQ indexes (all sharing a
+/// single byte budget), and the clean-state fast path of `needs_rebuild` (count-capped at `MAX_CLEAN_ENTRIES`).
 pub(super) struct ConnScopedCache<S, V> {
-    map: OnceLock<Mutex<HashMap<MatrixKey, ConnScoped<S, V>>>>,
+    inner: OnceLock<Mutex<ScopedInner<S, V>>>,
     cap: usize,
     poisoned: &'static str,
+}
+struct ScopedInner<S, V> {
+    map: HashMap<MatrixKey, ConnScoped<S, V>>,
+    used_bytes: usize,
+}
+impl<S, V> Default for ScopedInner<S, V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            used_bytes: 0,
+        }
+    }
 }
 #[derive(Default)]
 struct ConnScoped<S, V> {
     used: u64,
+    bytes: usize,
     conn_checks: Vec<ConnStateKey>,
     state: S,
     value: V,
 }
-type ScopedMap<'a, S, V> = std::sync::MutexGuard<'a, HashMap<MatrixKey, ConnScoped<S, V>>>;
+impl<S, V> ScopedInner<S, V> {
+    fn remove_entry(&mut self, key: &MatrixKey) -> bool {
+        if let Some(removed) = self.map.remove(key) {
+            self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
+            true
+        } else {
+            false
+        }
+    }
+    fn oldest(&self) -> Option<(u64, MatrixKey)> {
+        self.map
+            .iter()
+            .min_by_key(|(_, e)| e.used)
+            .map(|(k, e)| (e.used, k.clone()))
+    }
+    fn insert_entry(&mut self, key: MatrixKey, entry: ConnScoped<S, V>) {
+        let bytes = entry.bytes;
+        if let Some(prev) = self.map.insert(key, entry) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.bytes);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+    }
+}
+type ScopedGuard<'a, S, V> = std::sync::MutexGuard<'a, ScopedInner<S, V>>;
 impl<S, V> ConnScopedCache<S, V> {
     pub(super) const fn new(cap: usize, poisoned: &'static str) -> Self {
         ConnScopedCache {
-            map: OnceLock::new(),
+            inner: OnceLock::new(),
             cap,
             poisoned,
         }
     }
-    fn lock(&self) -> Result<ScopedMap<'_, S, V>> {
-        self.map
+    fn lock(&self) -> Result<ScopedGuard<'_, S, V>> {
+        self.inner
             .get_or_init(Default::default)
             .lock()
             .map_err(|_| anyhow::anyhow!(self.poisoned))
     }
-    /// Make room for one new entry: drop the least recently used (smallest stamp) until fewer than `cap` remain.
-    fn evict_lru(&self, map: &mut HashMap<MatrixKey, ConnScoped<S, V>>) {
-        while map.len() >= self.cap {
-            let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| k.clone())
-            else {
+    /// Make room for one new entry in a count-capped cache: drop the least recently used (smallest stamp) until fewer than `cap` remain.
+    fn evict_lru(&self, inner: &mut ScopedInner<S, V>) {
+        while inner.map.len() >= self.cap {
+            let Some((_, oldest)) = inner.oldest() else {
                 break;
             };
-            map.remove(&oldest);
+            inner.remove_entry(&oldest);
         }
     }
     /// The value for `key` on `c`: cached while `c`'s connection state was seen before, or while `state()` still equals the state
-    /// it was built from (this connection state is then remembered too); otherwise `build` it and cache it. A database without a
-    /// path (in memory) is never cached; while `c` has a write under way the cache is neither read nor written.
-    pub(super) fn get_or_build(
+    /// it was built from (this connection state is then remembered too); otherwise `build` it and cache it under the shared byte
+    /// budget across `MATRICES`, `RABITQ_INDICES`, and `VERIFIED`. A database without a path (in memory) is never cached; while `c`
+    /// has a write under way the cache is neither read nor written.
+    pub(super) fn get_or_build_budgeted(
         &self,
         c: &Connection,
         key: MatrixKey,
+        pool: BudgetPool,
         state: impl FnOnce() -> Result<S>,
         build: impl FnOnce(&S) -> Result<V>,
+        estimate: impl FnOnce(&V) -> usize,
     ) -> Result<(V, S)>
     where
-        S: Clone + PartialEq,
-        V: Clone,
+        S: Clone + PartialEq + 'static,
+        V: Clone + 'static,
     {
         let conn_check = if key.0.is_empty() || write_under_way(c) {
             None
         } else {
             let check = conn_state_key(c)?;
-            if let Some(entry) = self.lock()?.get_mut(&key)
+            if let Some(entry) = self.lock()?.map.get_mut(&key)
                 && entry.conn_checks.contains(&check)
             {
                 entry.used = next_tick();
@@ -192,7 +276,7 @@ impl<S, V> ConnScopedCache<S, V> {
         };
         let state = state()?;
         if let Some(check) = conn_check
-            && let Some(entry) = self.lock()?.get_mut(&key)
+            && let Some(entry) = self.lock()?.map.get_mut(&key)
             && entry.state == state
         {
             entry.state = state; // equal, but it may carry a newer shortcut (`VerifiedState::clean`)
@@ -203,19 +287,8 @@ impl<S, V> ConnScopedCache<S, V> {
         let value = build(&state)?;
         if conn_check.is_some() {
             let check = conn_state_key(c)?;
-            let mut map = self.lock()?;
-            if !map.contains_key(&key) {
-                self.evict_lru(&mut map);
-            }
-            map.insert(
-                key,
-                ConnScoped {
-                    used: next_tick(),
-                    conn_checks: vec![check],
-                    state: state.clone(),
-                    value: value.clone(),
-                },
-            );
+            let entry_bytes = estimate_key_bytes(&key).saturating_add(estimate(&value));
+            insert_in_budget(pool, key, check, state.clone(), value.clone(), entry_bytes)?;
         }
         Ok((value, state))
     }
@@ -231,7 +304,7 @@ impl<S, V> ConnScopedCache<S, V> {
             return Ok(None);
         }
         let check = conn_state_key(c)?;
-        Ok(self.lock()?.get_mut(key).and_then(|e| {
+        Ok(self.lock()?.map.get_mut(key).and_then(|e| {
             e.conn_checks.contains(&check).then(|| {
                 e.used = next_tick();
                 read(&e.state)
@@ -244,11 +317,11 @@ impl<S, V> ConnScopedCache<S, V> {
         key: &MatrixKey,
         read: impl FnOnce(&S) -> Option<R>,
     ) -> Result<Option<R>> {
-        Ok(self.lock()?.get(key).and_then(|e| read(&e.state)))
+        Ok(self.lock()?.map.get(key).and_then(|e| read(&e.state)))
     }
     /// Whether `check` is a connection state recorded for `key`; a present entry counts as used either way.
     pub(super) fn knows(&self, key: &MatrixKey, check: &ConnStateKey) -> Result<bool> {
-        Ok(self.lock()?.get_mut(key).is_some_and(|e| {
+        Ok(self.lock()?.map.get_mut(key).is_some_and(|e| {
             e.used = next_tick();
             e.conn_checks.contains(check)
         }))
@@ -259,21 +332,29 @@ impl<S, V> ConnScopedCache<S, V> {
         S: Default,
         V: Default,
     {
-        let mut map = self.lock()?;
-        if !map.contains_key(&key) {
-            self.evict_lru(&mut map);
+        let mut inner = self.lock()?;
+        if !inner.map.contains_key(&key) {
+            self.evict_lru(&mut inner);
         }
-        let entry = map.entry(key).or_default();
+        let entry = inner.map.entry(key).or_default();
         entry.used = next_tick();
         record_conn_check(&mut entry.conn_checks, check);
         Ok(())
     }
     /// Keep only the entries whose key passes `keep`; nothing to do when the cache was never used or is poisoned.
     pub(super) fn retain(&self, mut keep: impl FnMut(&MatrixKey) -> bool) {
-        if let Some(map) = self.map.get()
-            && let Ok(mut map) = map.lock()
+        if let Some(inner) = self.inner.get()
+            && let Ok(mut inner) = inner.lock()
         {
-            map.retain(|k, _| keep(k));
+            let mut freed = 0usize;
+            inner.map.retain(|k, e| {
+                let retained = keep(k);
+                if !retained {
+                    freed = freed.saturating_add(e.bytes);
+                }
+                retained
+            });
+            inner.used_bytes = inner.used_bytes.saturating_sub(freed);
         }
     }
     /// Drop every entry.
@@ -282,18 +363,131 @@ impl<S, V> ConnScopedCache<S, V> {
     }
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.map.get().map_or(0, |m| m.lock().unwrap().len())
+        self.inner.get().map_or(0, |m| m.lock().unwrap().map.len())
     }
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
     #[cfg(test)]
-    pub(super) fn keys(&self) -> Vec<MatrixKey> {
-        self.map
-            .get()
-            .map_or_else(Vec::new, |m| m.lock().unwrap().keys().cloned().collect())
+    pub(super) fn used_bytes(&self) -> usize {
+        self.inner.get().map_or(0, |m| m.lock().unwrap().used_bytes)
     }
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> Vec<MatrixKey> {
+        self.inner.get().map_or_else(Vec::new, |m| {
+            m.lock().unwrap().map.keys().cloned().collect()
+        })
+    }
+}
+
+/// Evict the globally least-recently-used entries across `MATRICES`, `RABITQ_INDICES`, and `VERIFIED`
+/// until `incoming_bytes` fits within [`cache_max_bytes`], then insert into `pool`.
+///
+/// Locks are always acquired in the fixed order `MATRICES -> RABITQ_INDICES -> VERIFIED` to prevent deadlock.
+/// Entries larger than the budget are never inserted (any stale entry for the same key is removed instead).
+fn insert_in_budget<S: 'static, V: 'static>(
+    pool: BudgetPool,
+    key: MatrixKey,
+    check: ConnStateKey,
+    state: S,
+    value: V,
+    incoming_bytes: usize,
+) -> Result<()> {
+    let max_bytes = cache_max_bytes();
+    let mut matrices = MATRICES.lock()?;
+    let mut rabitq = RABITQ_INDICES.lock()?;
+    let mut verified = VERIFIED.lock()?;
+
+    // Remove any existing entry for this key so its bytes are freed before checking fit.
+    match pool {
+        BudgetPool::Matrices => {
+            matrices.remove_entry(&key);
+        }
+        BudgetPool::Rabitq => {
+            rabitq.remove_entry(&key);
+        }
+        BudgetPool::Verified => {
+            verified.remove_entry(&key);
+        }
+    }
+
+    // Oversized entries stay servable directly from SQLite and never wedge the cache.
+    if incoming_bytes > max_bytes {
+        return Ok(());
+    }
+
+    loop {
+        let total = matrices
+            .used_bytes
+            .saturating_add(rabitq.used_bytes)
+            .saturating_add(verified.used_bytes);
+        if total.saturating_add(incoming_bytes) <= max_bytes {
+            break;
+        }
+        let m_old = matrices.oldest().map(|(t, k)| (t, BudgetPool::Matrices, k));
+        let r_old = rabitq.oldest().map(|(t, k)| (t, BudgetPool::Rabitq, k));
+        let v_old = verified.oldest().map(|(t, k)| (t, BudgetPool::Verified, k));
+        let Some((_, victim_pool, victim_key)) = [m_old, r_old, v_old]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(t, _, _)| *t)
+        else {
+            break;
+        };
+        match victim_pool {
+            BudgetPool::Matrices => {
+                matrices.remove_entry(&victim_key);
+            }
+            BudgetPool::Rabitq => {
+                rabitq.remove_entry(&victim_key);
+            }
+            BudgetPool::Verified => {
+                verified.remove_entry(&victim_key);
+            }
+        }
+    }
+
+    // Insert via a type-erased closure on the already-locked target guard by using `Any` downcasting.
+    let entry_any: Box<dyn std::any::Any> = Box::new(ConnScoped {
+        used: next_tick(),
+        bytes: incoming_bytes,
+        conn_checks: vec![check],
+        state,
+        value,
+    });
+    match pool {
+        BudgetPool::Matrices => {
+            let entry = *entry_any
+                .downcast::<ConnScoped<EmbeddingFingerprint, Arc<Matrix>>>()
+                .map_err(|_| anyhow::anyhow!("cache pool type mismatch"))?;
+            matrices.insert_entry(key, entry);
+        }
+        BudgetPool::Rabitq => {
+            let entry = *entry_any
+                .downcast::<ConnScoped<
+                    (EmbeddingFingerprint, Option<CorpusState>),
+                    Arc<super::rabitq::RabitqIndex>,
+                >>()
+                .map_err(|_| anyhow::anyhow!("cache pool type mismatch"))?;
+            rabitq.insert_entry(key, entry);
+        }
+        BudgetPool::Verified => {
+            let entry = *entry_any
+                .downcast::<ConnScoped<VerifiedState, Arc<Verified>>>()
+                .map_err(|_| anyhow::anyhow!("cache pool type mismatch"))?;
+            verified.insert_entry(key, entry);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn total_budget_bytes() -> usize {
+    MATRICES
+        .used_bytes()
+        .saturating_add(RABITQ_INDICES.used_bytes())
+        .saturating_add(VERIFIED.used_bytes())
 }
 
 /// The second half of a double-checked single flight, once a first `lookup` missed: hold `gate`, look again, and only then `load`
@@ -393,11 +587,11 @@ pub(super) fn matrix_key(c: &Connection, identity: &str) -> Result<MatrixKey> {
 
 pub(super) type MatrixKey = (String, i64, String);
 pub(super) static MATRICES: ConnScopedCache<EmbeddingFingerprint, Arc<Matrix>> =
-    ConnScopedCache::new(MAX_MATRICES, "vector cache poisoned");
+    ConnScopedCache::new(usize::MAX, "vector cache poisoned");
 pub(super) static RABITQ_INDICES: ConnScopedCache<
     (EmbeddingFingerprint, Option<CorpusState>),
     Arc<super::rabitq::RabitqIndex>,
-> = ConnScopedCache::new(MAX_MATRICES, "rabitq cache poisoned");
+> = ConnScopedCache::new(usize::MAX, "rabitq cache poisoned");
 
 /// The vectors of `identity`, from the cache when its connection state or embedding fingerprint still matches.
 /// Every rebuild that adds, replaces or removes a vector changes one of the two; damaged vectors are refused while loading, never ranked.
@@ -409,11 +603,13 @@ pub(super) fn matrix_with_fp(
     c: &Connection,
     identity: &str,
 ) -> Result<(Arc<Matrix>, EmbeddingFingerprint)> {
-    MATRICES.get_or_build(
+    MATRICES.get_or_build_budgeted(
         c,
         matrix_key(c, identity)?,
+        BudgetPool::Matrices,
         || embedding_fingerprint(c, identity),
         |fingerprint| load_matrix(c, identity, fingerprint),
+        |m| estimate_matrix_bytes(m),
     )
 }
 
@@ -436,9 +632,10 @@ pub(super) fn rabitq_index(
     identity: &str,
 ) -> Result<Arc<super::rabitq::RabitqIndex>> {
     Ok(RABITQ_INDICES
-        .get_or_build(
+        .get_or_build_budgeted(
             c,
             matrix_key(c, identity)?,
+            BudgetPool::Rabitq,
             || {
                 let fp = embedding_fingerprint(c, identity)?;
                 let cs = if has_corpus_tables(c) {
@@ -449,6 +646,7 @@ pub(super) fn rabitq_index(
                 Ok((fp, cs))
             },
             |_| Ok(Arc::new(super::rabitq::RabitqIndex::from_db(c, identity)?)),
+            |idx| idx.estimate_bytes(),
         )?
         .0)
 }
@@ -746,7 +944,7 @@ fn verified_state(
     })
 }
 pub(super) static VERIFIED: ConnScopedCache<VerifiedState, Arc<Verified>> =
-    ConnScopedCache::new(MAX_VERIFIED, "vector cache poisoned");
+    ConnScopedCache::new(usize::MAX, "vector cache poisoned");
 
 pub(super) fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
     let mut v = Verified {
@@ -852,9 +1050,10 @@ pub(super) fn verified_with_fp(
     fp: Option<EmbeddingFingerprint>,
 ) -> Result<Arc<Verified>> {
     let key = matrix_key(c, identity)?;
-    let (v, _) = VERIFIED.get_or_build(
+    let (v, _) = VERIFIED.get_or_build_budgeted(
         c,
         key.clone(),
+        BudgetPool::Verified,
         || {
             let emb_fp = match fp {
                 Some(f) => f,
@@ -870,6 +1069,7 @@ pub(super) fn verified_with_fp(
                 }
             })?))
         },
+        |v| estimate_verified_bytes(v),
     )?;
     Ok(v)
 }

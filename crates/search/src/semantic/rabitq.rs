@@ -77,6 +77,13 @@ impl RabitqRotator {
         self.padded_dim.div_ceil(64)
     }
 
+    pub(crate) fn estimate_bytes(&self) -> usize {
+        self.signs1
+            .capacity()
+            .saturating_add(self.signs2.capacity())
+            .saturating_mul(std::mem::size_of::<f64>())
+    }
+
     /// Apply the orthogonal rotation `H_N D_2 H_N D_1` to `v`, writing into `buf` (length `padded_dim`).
     pub(crate) fn rotate_into(&self, v: &[f32], buf: &mut [f64]) {
         self.rotate_values(v.iter().copied().map(f64::from), buf);
@@ -1393,7 +1400,7 @@ impl RabitqIndex {
             let inv_slice = &mut inv_o_bar_dot_o[base_row..];
             let bases_slice = &mut base_over_o_bar_dot_o[base_row..];
 
-            let threads = if batch_len >= parallel_threshold && max_threads > 1 {
+            let requested_threads = if batch_len >= parallel_threshold && max_threads > 1 {
                 std::thread::available_parallelism()
                     .map_or(1, |p| p.get())
                     .min(max_threads)
@@ -1401,6 +1408,8 @@ impl RabitqIndex {
             } else {
                 1
             };
+            let helpers = super::HelperSlots::acquire(requested_threads.saturating_sub(1));
+            let threads = 1 + helpers.count();
 
             let encode_slice = |blobs_slice: &[u8],
                                 w_slice: &mut [u64],
@@ -1458,6 +1467,7 @@ impl RabitqIndex {
             } else {
                 encode_slice(b_blobs, words_slice, inv_slice, bases_slice)?;
             }
+            drop(helpers);
             Ok(())
         };
 
@@ -1538,6 +1548,32 @@ impl RabitqIndex {
             + self.base_over_o_bar_dot_o.len() * std::mem::size_of::<f32>()
     }
 
+    /// Conservative estimate of heap memory retained by this index.
+    pub(crate) fn estimate_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.keys
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u8, i64)>()),
+            )
+            .saturating_add(
+                self.words
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(
+                self.inv_o_bar_dot_o
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.base_over_o_bar_dot_o
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(self.rotator.estimate_bytes())
+    }
+
     /// Whether `other` indexes the same rows in the same order, so one keep mask serves both.
     pub(crate) fn same_rows(&self, other: &Self) -> bool {
         self.keys == other.keys
@@ -1580,6 +1616,25 @@ impl RabitqIndex {
             keep,
             super::PARALLEL_SCAN_THRESHOLD,
             super::PARALLEL_SCAN_MAX_THREADS,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn top_m_with_options_test(
+        &self,
+        query: &[f32],
+        m: usize,
+        mask: &[bool],
+        parallel_threshold: usize,
+        max_threads: usize,
+    ) -> Result<Vec<(u8, i64)>> {
+        self.top_m_masked_with_kernel(
+            query,
+            m,
+            mask,
+            parallel_threshold,
+            max_threads,
+            rabitq_score_kernel(),
         )
     }
 
@@ -1677,7 +1732,7 @@ impl RabitqIndex {
             }
         }
 
-        let threads = if self.keys.len() >= parallel_threshold && max_threads > 1 {
+        let requested_threads = if self.keys.len() >= parallel_threshold && max_threads > 1 {
             std::thread::available_parallelism()
                 .map_or(1, |p| p.get())
                 .min(max_threads)
@@ -1731,6 +1786,8 @@ impl RabitqIndex {
             }
             heap
         };
+        let helpers = super::HelperSlots::acquire(requested_threads.saturating_sub(1));
+        let threads = 1 + helpers.count();
         let heap = if threads > 1 {
             let chunk_size = self.keys.len().div_ceil(threads);
             std::thread::scope(|s| -> Result<std::collections::BinaryHeap<Entry>> {
@@ -1786,6 +1843,7 @@ impl RabitqIndex {
                 keep_mask,
             )
         };
+        drop(helpers);
 
         Ok(heap.into_sorted_vec().into_iter().map(|e| e.key).collect())
     }
