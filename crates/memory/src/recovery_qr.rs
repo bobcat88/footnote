@@ -33,6 +33,9 @@ struct Scratch {
     base: [u8; MODULES],
     trial: [u8; MODULES],
     best: [u8; MODULES],
+    /// Scratch buffers for false-finder connected-component checks.
+    comp: [u8; MODULES],
+    stack: [u16; MODULES],
 }
 
 impl Scratch {
@@ -44,6 +47,8 @@ impl Scratch {
             base: [0; MODULES],
             trial: [0; MODULES],
             best: [0; MODULES],
+            comp: [0; MODULES],
+            stack: [0; MODULES],
         }
     }
 
@@ -56,6 +61,8 @@ impl Scratch {
             base,
             trial,
             best,
+            comp,
+            stack,
         } = self;
         data.zeroize();
         ec.zeroize();
@@ -63,6 +70,8 @@ impl Scratch {
         base.zeroize();
         trial.zeroize();
         best.zeroize();
+        comp.zeroize();
+        stack.zeroize();
     }
 }
 
@@ -90,7 +99,7 @@ fn build(s: &mut Scratch, payload: &[u8], force: Option<u8>) -> Result<()> {
     let (dark, func) = function_modules();
     s.base = dark;
     place_words(s, &func);
-    let mut best_score = u32::MAX;
+    let mut best_score = (true, u32::MAX);
     for mask in force.map_or(0..8, |m| m..m + 1) {
         s.trial.copy_from_slice(&s.base);
         for y in 0..SIZE {
@@ -101,7 +110,8 @@ fn build(s: &mut Scratch, payload: &[u8], force: Option<u8>) -> Result<()> {
             }
         }
         format_cells(mask, |x, y, dark| s.trial[y * SIZE + x] = u8::from(dark));
-        let score = penalty(&s.trial);
+        // Prefer any mask without a false finder look-alike so scanners like quircs never lock onto data (#1156).
+        let score = (force.is_none() && has_false_finder(s), penalty(&s.trial));
         if score < best_score {
             best_score = score;
             s.best.copy_from_slice(&s.trial);
@@ -355,6 +365,90 @@ fn penalty(m: &[u8; MODULES]) -> u32 {
     score + u32::try_from(k).unwrap_or(0) * 10
 }
 
+/// Conservative continuous-limit check for `quirc`/`quircs`'s `1:1:3:1:1` horizontal run heuristic
+/// (`avg = (pb[0]+pb[1]+pb[3]+pb[4])/4`, `err = avg*3/4`, scaled by 16 for exact integer math).
+fn is_finder_run(pb: [usize; 5]) -> bool {
+    let avg4 = pb[0] + pb[1] + pb[3] + pb[4];
+    let in1 = |v: usize| avg4 <= 16 * v && 16 * v <= 7 * avg4;
+    let in3 = |v: usize| 9 * avg4 <= 16 * v && 16 * v <= 15 * avg4;
+    in1(pb[0]) && in1(pb[1]) && in3(pb[2]) && in1(pb[3]) && in1(pb[4])
+}
+
+/// Flood-fill the 4-connected dark component containing `start`, marking cells with `label`.
+fn flood_dark(s: &mut Scratch, start: usize, label: u8) -> usize {
+    if s.trial[start] != 1 || s.comp[start] != 0 {
+        return 0;
+    }
+    let mut top = 1_usize;
+    s.stack[0] = u16::try_from(start).unwrap_or(0);
+    s.comp[start] = label;
+    let mut count = 0_usize;
+    while top > 0 {
+        top -= 1;
+        let idx = usize::from(s.stack[top]);
+        count += 1;
+        let x = idx % SIZE;
+        let y = idx / SIZE;
+        let neighbors = [
+            (x > 0).then(|| idx - 1),
+            (x + 1 < SIZE).then(|| idx + 1),
+            (y > 0).then(|| idx - SIZE),
+            (y + 1 < SIZE).then(|| idx + SIZE),
+        ];
+        for n in neighbors.into_iter().flatten() {
+            if s.trial[n] == 1 && s.comp[n] == 0 {
+                s.comp[n] = label;
+                s.stack[top] = u16::try_from(n).unwrap_or(0);
+                top += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Detect false capstone patterns in `s.trial` that match `quirc`/`quircs`'s horizontal
+/// `1:1:3:1:1` scan and concentric ring/core area ratio (10%..=70%) outside the three real finders.
+fn has_false_finder(s: &mut Scratch) -> bool {
+    for y in 0..SIZE {
+        let row = y * SIZE;
+        let mut last = 0_u8;
+        let mut run = 0_usize;
+        let mut run_count = 0_usize;
+        let mut pb = [0_usize; 5];
+        for x in 0..=SIZE {
+            let color = if x < SIZE { s.trial[row + x] } else { 0 };
+            if x != 0 && color != last {
+                pb.copy_within(1.., 0);
+                pb[4] = run;
+                run = 0;
+                run_count += 1;
+                if color == 0 && run_count >= 5 && is_finder_run(pb) {
+                    let start_x = x - (pb[0] + pb[1] + pb[2] + pb[3] + pb[4]);
+                    let real_finder = (start_x == 0 && !(7..SIZE - 7).contains(&y))
+                        || (start_x == SIZE - 7 && y < 7);
+                    if !real_finder {
+                        let rl = row + start_x;
+                        let st = row + x - pb[4] - pb[3] - pb[2];
+                        let rr = row + x - pb[4];
+                        s.comp.zeroize();
+                        let ring_count = flood_dark(s, rl, 1);
+                        if s.comp[rr] == 1 && s.comp[st] == 0 {
+                            let stone_count = flood_dark(s, st, 2);
+                            let ratio = stone_count * 100 / ring_count;
+                            if (10..=70).contains(&ratio) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            run += 1;
+            last = color;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,6 +542,100 @@ mod tests {
         );
         s.wipe();
         assert_eq!(live(&s), [false; 6]);
+        assert!(!s.comp.iter().any(|&b| b != 0));
+        assert!(!s.stack.iter().any(|&b| b != 0));
         assert!(std::mem::needs_drop::<Scratch>());
+    }
+
+    fn scan_with_scale(modules: &[u8], scale: usize) -> Vec<u8> {
+        let edge = (SIZE + 8) * scale;
+        let mut image = vec![255_u8; edge * edge];
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                if modules[y * SIZE + x] == 1 {
+                    for py in (y + 4) * scale..(y + 5) * scale {
+                        for px in (x + 4) * scale..(x + 5) * scale {
+                            image[py * edge + px] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        let mut scanner = quircs::Quirc::default();
+        let codes: Vec<_> = scanner.identify(edge, edge, &image).collect();
+        assert_eq!(codes.len(), 1);
+        let code = codes.into_iter().next().unwrap().unwrap();
+        code.decode().unwrap().payload.to_vec()
+    }
+
+    #[test]
+    fn false_finder_keys_from_issue_1156_decode_cleanly() {
+        // Reproducers found via seeded splitmix64 probe (indices 23995, 40693, 91550).
+        // Under mask 2 each forms a false horizontal capstone at rows 0-1, cols 9-16 that
+        // trips quircs::identify at scale >= 4 while decoding directly with quircs::decode.
+        const FAILING_KEYS: [[u8; 32]; 3] = [
+            [
+                0xf9, 0x32, 0xe5, 0x34, 0x79, 0xdc, 0x13, 0x19, 0x91, 0xe7, 0xc9, 0xa0, 0x6d, 0xc2,
+                0xfa, 0x1b, 0x13, 0xa9, 0xeb, 0xe3, 0xbe, 0x17, 0xdb, 0x4c, 0xe7, 0x5d, 0xba, 0xd6,
+                0x09, 0x6f, 0x83, 0x39,
+            ],
+            [
+                0xa9, 0x0a, 0x7c, 0xc0, 0xe9, 0x2b, 0x72, 0xdd, 0xdf, 0x13, 0xaa, 0x35, 0x9f, 0xa9,
+                0x59, 0x31, 0xc3, 0x95, 0x3c, 0xeb, 0x62, 0x0b, 0x06, 0xea, 0x7b, 0x7e, 0xcd, 0x76,
+                0x06, 0xdc, 0x4d, 0x3a,
+            ],
+            [
+                0xfe, 0x6c, 0x79, 0x7d, 0x3b, 0x65, 0x74, 0xda, 0x4d, 0x60, 0x2d, 0xac, 0x95, 0x19,
+                0xd6, 0x85, 0x15, 0x3b, 0x36, 0x5d, 0x0f, 0x43, 0x84, 0x94, 0xc1, 0xe5, 0x85, 0xc2,
+                0x7a, 0xca, 0xbe, 0x97,
+            ],
+        ];
+        for key in FAILING_KEYS {
+            let payload = payload_for(&key);
+            let mut s = Scratch::new();
+            build(&mut s, payload.as_bytes(), Some(2)).unwrap();
+            s.trial.copy_from_slice(&s.best);
+            assert!(
+                has_false_finder(&mut s),
+                "expected false finder detector to flag mask 2"
+            );
+            let (width, modules) = encode(payload.as_bytes()).unwrap();
+            assert_eq!(width, SIZE);
+            for scale in [2, 3, 4, 6, 8, 10] {
+                assert_eq!(
+                    scan_with_scale(&modules, scale),
+                    payload.as_bytes(),
+                    "scale {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "slow stress test; run with cargo test --release -- --ignored"]
+    fn stress_chosen_mask_decodes_for_100k_keys() {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let total = 100_000_usize;
+        let mut bad = 0_usize;
+        for _ in 0..total {
+            let mut key = [0_u8; 32];
+            for chunk in key.as_chunks_mut::<8>().0 {
+                chunk.copy_from_slice(&next_u64().to_le_bytes());
+            }
+            let payload = payload_for(&key);
+            let (_, modules) = encode(payload.as_bytes()).unwrap();
+            if scan_with_scale(&modules, 6) != payload.as_bytes() {
+                bad += 1;
+            }
+        }
+        eprintln!("bad={bad}/{total}");
+        assert_eq!(bad, 0);
     }
 }
