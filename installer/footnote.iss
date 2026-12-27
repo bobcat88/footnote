@@ -123,9 +123,21 @@ var
   SetAsideCount: Integer;
   ReachedPostInstall: Boolean;
 
+type
+  TSystemTime = record
+    wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds: Word;
+  end;
+
+procedure GetSystemTime(var T: TSystemTime);
+  external 'GetSystemTime@kernel32.dll stdcall';
+
+// UTC, like stamp() in src/update.rs: both writers of .replaced-* copies are sorted by name (#1132).
 function Stamp: String;
+var
+  T: TSystemTime;
 begin
-  Result := GetDateTimeString('yyyymmddhhnnss', #0, #0);
+  GetSystemTime(T);
+  Result := Format('%.4d%.2d%.2d%.2d%.2d%.2d', [T.wYear, T.wMonth, T.wDay, T.wHour, T.wMinute, T.wSecond]);
 end;
 
 { Windows lets a running program be renamed, not overwritten. The agents keep footnote.exe open (MCP server, daemon), so the

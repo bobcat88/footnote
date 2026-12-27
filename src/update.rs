@@ -36,12 +36,13 @@ fn aside(exe: &Path, tag: &str) -> Result<PathBuf> {
         .context("too many leftover copies of the binary beside it")
 }
 
-/// The replaced copies beside `exe`, newest first (the time in their name sorts them).
+/// The replaced copies beside `exe`, newest first.
 fn replaced(exe: &Path) -> Result<Vec<PathBuf>> {
     copies(exe, "replaced")
 }
 
-/// The `<name>.<tag>-*` files beside `exe`, newest first.
+/// The `<name>.<tag>-*` files beside `exe`, newest first: by modified time, then by the time in the name. Installers
+/// before #1132 stamped local time, which can put an older copy's name ahead of a newer one's; the file time cannot lie.
 fn copies(exe: &Path, tag: &str) -> Result<Vec<PathBuf>> {
     let name = exe
         .file_name()
@@ -49,17 +50,24 @@ fn copies(exe: &Path, tag: &str) -> Result<Vec<PathBuf>> {
         .to_string_lossy()
         .into_owned();
     let prefix = format!("{name}.{tag}-");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(exe.parent().context("binary folder")?)?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
-        })
-        .collect();
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> =
+        std::fs::read_dir(exe.parent().context("binary folder")?)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+            })
+            .map(|p| {
+                let modified = std::fs::symlink_metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (modified, p)
+            })
+            .collect();
     found.sort();
     found.reverse();
-    Ok(found)
+    Ok(found.into_iter().map(|(_, p)| p).collect())
 }
 
 /// Keep only the newest replaced copy (the one `rollback` uses) and drop every `.rolled-back-*` file: those are binaries a
@@ -909,6 +917,53 @@ mod tests {
         // Newest first, even when the stamp repeats.
         let found = super::replaced(&exe).unwrap();
         assert_eq!(found, made.iter().rev().cloned().collect::<Vec<_>>());
+    }
+
+    /// #1132: an installer from before the UTC fix named its copy in local time, one hour ahead of a later `update` copy.
+    fn legacy_layout(
+        t: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let put = |n: &str, age_secs: u64| {
+            let p = t.join(n);
+            std::fs::write(&p, n).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            p
+        };
+        let exe = put("footnote.exe", 0);
+        let installer = put("footnote.exe.replaced-20260101110000", 7200);
+        let update = put("footnote.exe.replaced-20260101100000", 60);
+        (exe, installer, update)
+    }
+
+    #[test]
+    fn a_legacy_local_time_copy_does_not_outrank_a_newer_update_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let (exe, installer, update) = legacy_layout(t.path());
+        assert_eq!(
+            super::replaced(&exe).unwrap(),
+            vec![update.clone(), installer.clone()]
+        );
+        super::prune(&exe).unwrap();
+        assert!(update.exists() && !installer.exists());
+    }
+
+    #[test]
+    fn rollback_restores_the_newer_update_copy_not_the_legacy_named_one() {
+        let t = tempfile::tempdir().unwrap();
+        let (exe, installer, update) = legacy_layout(t.path());
+        let out = super::rollback_exe(&exe).unwrap();
+        assert_eq!(out["from"], serde_json::json!(update));
+        assert_eq!(
+            std::fs::read_to_string(&exe).unwrap(),
+            "footnote.exe.replaced-20260101100000"
+        );
+        assert!(installer.exists());
     }
 
     #[test]

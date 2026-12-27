@@ -58,5 +58,16 @@ class RestoreOnFailedUpgrade(unittest.TestCase):
         self.assertNotRegex(restore, r"RaiseException|Abort")
 
 
+class StampIsUtc(unittest.TestCase):
+    """#1132: `footnote update` stamps UTC, so the installer must too; copies are ordered by name."""
+
+    def test_stamp_uses_utc_not_local_time(self):
+        body = ISS[ISS.index("function Stamp") :]
+        body = body[: body.index("\nend;")]
+        self.assertIn("GetSystemTime(", body)
+        self.assertNotIn("GetDateTimeString", body)
+        self.assertRegex(ISS, r"external 'GetSystemTime@kernel32\.dll stdcall'")
+
+
 if __name__ == "__main__":
     unittest.main()
