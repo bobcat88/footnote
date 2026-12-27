@@ -255,6 +255,51 @@ fn code_unsafe_parses_default_and_root() {
 
 #[cfg(feature = "code")]
 #[test]
+fn code_audit_parses_defaults_and_thresholds() {
+    let cli = parse(&["code-audit"]).expect("code-audit without options");
+    match cli.command {
+        Action::CodeAudit {
+            root,
+            min_function_tokens,
+            min_block_tokens,
+            min_block_lines,
+            include_tests,
+        } => {
+            assert_eq!(root, None);
+            assert_eq!(min_function_tokens, 25);
+            assert_eq!(min_block_tokens, 50);
+            assert_eq!(min_block_lines, 5);
+            assert!(!include_tests);
+        }
+        _ => panic!("expected Action::CodeAudit"),
+    }
+
+    let cli = parse(&[
+        "code-audit",
+        "--root",
+        "/tmp/proj",
+        "--min-function-tokens",
+        "30",
+        "--include-tests",
+    ])
+    .expect("code-audit with options");
+    match cli.command {
+        Action::CodeAudit {
+            root,
+            min_function_tokens,
+            include_tests,
+            ..
+        } => {
+            assert_eq!(root, Some(PathBuf::from("/tmp/proj")));
+            assert_eq!(min_function_tokens, 30);
+            assert!(include_tests);
+        }
+        _ => panic!("expected Action::CodeAudit"),
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
 fn code_boundaries_parses_default_root_and_migrated() {
     let cli = parse(&["code-boundaries"]).expect("code-boundaries without flags");
     assert!(matches!(

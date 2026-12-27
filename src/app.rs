@@ -430,6 +430,7 @@ fn classify(command: &Action, has_db: bool) -> Family {
         | Action::CodeIo { .. }
         | Action::CodeDead { .. }
         | Action::CodeUnsafe { .. }
+        | Action::CodeAudit { .. }
         | Action::CodeBoundaries { .. }
         | Action::Code { .. }
         | Action::CodeUnresolved { .. }
@@ -904,6 +905,21 @@ fn run_code(cli: &Cli) -> Result<Value> {
         } => footnote_code::unresolved(&code_db_fresh(root)?, target, *limit),
         Action::CodeDead { root } => code_dead_command(root),
         Action::CodeUnsafe { root } => code_unsafe_command(root.as_deref()),
+        Action::CodeAudit {
+            root,
+            min_function_tokens,
+            min_block_tokens,
+            min_block_lines,
+            include_tests,
+        } => code_audit_command(
+            root.as_deref(),
+            footnote_code::AuditOptions {
+                min_function_tokens: *min_function_tokens,
+                min_block_tokens: *min_block_tokens,
+                min_block_lines: *min_block_lines,
+                include_tests: *include_tests,
+            },
+        ),
         Action::CodeBoundaries { root, migrated } => {
             code_boundaries_command(root.as_deref(), migrated)
         }
@@ -1462,6 +1478,18 @@ pub(crate) fn code_unsafe_command(root: Option<&Path>) -> Result<Value> {
     let root = root.unwrap_or_else(|| Path::new("."));
     let (abs, db) = (canonical(root)?, code_db_fresh(root)?);
     let report = footnote_code::c_unsafe_hotspots(&abs, &db)?;
+    Ok(serde_json::to_value(report)?)
+}
+
+/// `footnote code-audit`: duplicate functions and repeated blocks under `root`, as JSON. Reads the sources directly, so it
+/// needs no `code-index` first.
+#[cfg(feature = "code")]
+pub(crate) fn code_audit_command(
+    root: Option<&Path>,
+    opts: footnote_code::AuditOptions,
+) -> Result<Value> {
+    let root = root.unwrap_or_else(|| Path::new("."));
+    let report = footnote_code::code_audit(&canonical(root)?, opts)?;
     Ok(serde_json::to_value(report)?)
 }
 
@@ -2839,6 +2867,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::CodeDead { .. } => "code-dead",
         #[cfg(feature = "code")]
         Action::CodeUnsafe { .. } => "code-unsafe",
+        #[cfg(feature = "code")]
+        Action::CodeAudit { .. } => "code-audit",
         #[cfg(feature = "code")]
         Action::CodeBoundaries { .. } => "code-boundaries",
         Action::Options => "options",

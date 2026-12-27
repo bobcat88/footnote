@@ -77,6 +77,11 @@ pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
     })
 }
 
+/// The tree-sitter grammar of a source file, when it has one (COBOL, JCL and HLASM are read by line scanners).
+pub(crate) fn language_for(path: &str) -> Option<Language> {
+    grammar(lang_of(path)?).map(|g| g.0)
+}
+
 /// Short content-addressed cache key for parser `FileFacts` across projects (`None` when extraction depends on path).
 pub(crate) fn lang_cache_key(path: &str) -> Option<&'static str> {
     Some(match lang_of(path)? {
