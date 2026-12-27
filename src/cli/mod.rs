@@ -935,9 +935,9 @@ pub(crate) enum Action {
         #[arg(long)]
         root: Option<PathBuf>,
     },
-    /// Report duplicated functions and repeated code blocks.
+    /// Audit duplicated functions, repeated blocks, complex functions and import cycles.
     ///
-    /// Footnote Code: finds functions whose bodies match once their locals and parameters are renamed, and token sequences that repeat across the project. Test code is skipped unless `--include-tests`. A `footnote-allow(duplicate): <reason>` comment on the line above an item leaves it out; a comment without a reason is listed and ignored.
+    /// Footnote Code: finds functions whose bodies match once their locals and parameters are renamed, token sequences that repeat across the project, functions whose cognitive complexity is above `--max-complexity`, and import cycles between modules. Test code is skipped unless `--include-tests`. A `footnote-allow(duplicate): <reason>` comment on the line above an item leaves it out; a comment without a reason is listed and ignored. With `--base <ref>`, only what is new or worse than at that commit, tag or branch is reported.
     #[cfg(feature = "code")]
     #[command(display_order = 82)]
     CodeAudit {
@@ -953,6 +953,12 @@ pub(crate) enum Action {
         /// Shortest repeated block, in lines.
         #[arg(long, default_value_t = footnote_code::DEFAULT_MIN_BLOCK_LINES)]
         min_block_lines: usize,
+        /// Highest cognitive complexity a function may have before it is reported.
+        #[arg(long, default_value_t = footnote_code::DEFAULT_MAX_COMPLEXITY)]
+        max_complexity: usize,
+        /// Report only what is new or worse than at this commit, tag or branch.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
         /// Also compare test code.
         #[arg(long)]
         include_tests: bool,

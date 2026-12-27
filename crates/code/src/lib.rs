@@ -34,8 +34,8 @@ pub use cobol_dead::{
     analyze_cobol_source, cobol_dead_candidates,
 };
 pub use duplicates::{
-    AuditOptions, AuditReport, DEFAULT_MIN_BLOCK_LINES, DEFAULT_MIN_BLOCK_TOKENS,
-    DEFAULT_MIN_FUNCTION_TOKENS, code_audit,
+    AuditOptions, AuditReport, DEFAULT_MAX_COMPLEXITY, DEFAULT_MIN_BLOCK_LINES,
+    DEFAULT_MIN_BLOCK_TOKENS, DEFAULT_MIN_FUNCTION_TOKENS, code_audit, code_audit_since,
 };
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
 pub use modules::{

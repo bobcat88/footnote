@@ -298,6 +298,7 @@ fn validate_non_overlapping_edits(path: &str, edits: &[TextEdit]) -> Result<()> 
 }
 
 mod cycle;
+pub(crate) use cycle::{find_cycle_from, import_edges};
 mod decls;
 mod graph;
 mod imports;

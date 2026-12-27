@@ -1,17 +1,23 @@
-//! Duplicate code for `footnote code-audit` (#1151): functions whose bodies match once their locals and parameters are
-//! renamed, and token sequences that repeat across the project.
+//! Code audit for `footnote code-audit` (#1151, #1152): duplicate functions, repeated token sequences, functions above a
+//! cognitive complexity threshold, and import cycles between modules. `code_audit_since` keeps only what is new or worse
+//! than at a git revision.
 //!
 //! Files are listed, read and parsed with what the code graph already uses (`ts::candidates`, `read::safe_read_source`,
 //! `ts::language_for`). Each leaf token of a file becomes an interned id; identifiers bound inside a function (parameters,
 //! `let`/`var`/`:=` names, assignment targets) are renamed by order of first use, so `fn a(x)` and `fn b(y)` match.
-//! Comments, test code and items under a `footnote-allow(duplicate): <reason>` comment are left out.
+//! Comments, test code and items under a `footnote-allow(duplicate): <reason>` comment are left out. A body that is one
+//! `match` yielding literals (an enum-to-string table) is not a duplicate: every enum has one.
 //!
 //! Functions are grouped by a hash of their body tokens. Repeated blocks come from a rolling hash over the whole token
 //! stream: windows are sorted by hash and only equal-hash runs are compared, so no pair of windows is compared.
+//! Import cycles come from the refactor planner's file-level import rules, folded onto `ModuleResolver` modules.
+use crate::modules::ModuleResolver;
 use crate::read::safe_read_source;
+use crate::refactor::{find_cycle_from, import_edges};
 use anyhow::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tree_sitter::{Node, Parser};
 
@@ -21,9 +27,13 @@ pub const DEFAULT_MIN_FUNCTION_TOKENS: usize = 25;
 pub const DEFAULT_MIN_BLOCK_TOKENS: usize = 50;
 /// Shortest repeated block, in lines.
 pub const DEFAULT_MIN_BLOCK_LINES: usize = 5;
+/// Highest cognitive complexity a function may have before it is reported.
+pub const DEFAULT_MAX_COMPLEXITY: usize = 25;
 
 /// Deepest syntax tree read. Deeper files are skipped, as the refactor planner skips them, so the walks below stay bounded.
 const MAX_DEPTH: usize = 512;
+/// Folder depth of the modules that import cycles are counted between, for files with no manifest.
+const MODULE_DEPTH: usize = 2;
 /// The suppression directive: `footnote-allow(duplicate): <reason>`. A reason is required.
 const DIRECTIVE: &str = "footnote-allow(duplicate)";
 const BASE: u64 = 1_000_003;
@@ -35,6 +45,7 @@ pub struct AuditOptions {
     pub min_block_tokens: usize,
     pub min_block_lines: usize,
     pub include_tests: bool,
+    pub max_complexity: usize,
 }
 
 impl Default for AuditOptions {
@@ -44,6 +55,7 @@ impl Default for AuditOptions {
             min_block_tokens: DEFAULT_MIN_BLOCK_TOKENS,
             min_block_lines: DEFAULT_MIN_BLOCK_LINES,
             include_tests: false,
+            max_complexity: DEFAULT_MAX_COMPLEXITY,
         }
     }
 }
@@ -75,6 +87,26 @@ pub struct InvalidSuppression {
     pub line: usize,
 }
 
+/// A function whose cognitive complexity is above the threshold. `id` names it by path and name, so a base comparison
+/// matches it across edits that move it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComplexFunction {
+    pub id: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub line: usize,
+    pub end_line: usize,
+    pub score: usize,
+}
+
+/// Modules that import each other in a loop. `modules` is a witness path: it starts and ends on the same module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportCycle {
+    pub id: String,
+    pub modules: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AuditReport {
     pub options: AuditOptions,
@@ -82,16 +114,53 @@ pub struct AuditReport {
     pub functions_scanned: usize,
     pub tokens_scanned: usize,
     pub findings: Vec<Finding>,
+    pub complex_functions: Vec<ComplexFunction>,
+    pub import_cycles: Vec<ImportCycle>,
     pub invalid_suppressions: Vec<InvalidSuppression>,
+    /// The base ref this report is compared with (`code_audit_since`); absent for a plain audit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Findings that were already at the base, left out of this report.
+    pub pre_existing: usize,
 }
 
-/// Finds duplicate functions and repeated blocks under `root`. Output is deterministic: files are visited in path order.
+impl AuditReport {
+    /// Drops what `before` already reports and keeps new findings, findings with more copies than before, functions more
+    /// complex than before, and new cycles. Returns how many were dropped.
+    fn keep_new_or_worse(&mut self, before: &AuditReport) -> usize {
+        let copies: FxHashMap<&str, usize> = before
+            .findings
+            .iter()
+            .map(|f| (f.id.as_str(), f.occurrences.len()))
+            .collect();
+        let scores: FxHashMap<&str, usize> = before
+            .complex_functions
+            .iter()
+            .map(|c| (c.id.as_str(), c.score))
+            .collect();
+        let cycles: FxHashSet<&str> = before.import_cycles.iter().map(|c| c.id.as_str()).collect();
+        let total = self.findings.len() + self.complex_functions.len() + self.import_cycles.len();
+        self.findings.retain(|f| {
+            copies
+                .get(f.id.as_str())
+                .is_none_or(|&n| f.occurrences.len() > n)
+        });
+        self.complex_functions
+            .retain(|c| scores.get(c.id.as_str()).is_none_or(|&s| c.score > s));
+        self.import_cycles
+            .retain(|c| !cycles.contains(c.id.as_str()));
+        total - (self.findings.len() + self.complex_functions.len() + self.import_cycles.len())
+    }
+}
+
+/// Audits the working tree under `root`: duplicate functions, repeated blocks, functions above `max_complexity` and import
+/// cycles. Output is deterministic: files are visited in path order.
 pub fn code_audit(root: &Path, opts: AuditOptions) -> Result<AuditReport> {
     let mut corpus = Corpus::default();
     let mut files = crate::ts::candidates(root);
     files.sort();
     files.dedup();
-    let mut files_scanned = 0;
+    let mut scanned = Vec::new();
     for rel in &files {
         if !opts.include_tests && is_test_file(rel) {
             continue;
@@ -103,19 +172,101 @@ pub fn code_audit(root: &Path, opts: AuditOptions) -> Result<AuditReport> {
             continue;
         };
         if lower_file(&mut corpus, rel, &guarded.text, opts) {
-            files_scanned += 1;
+            scanned.push(rel.clone());
         }
     }
     let (mut findings, covered) = duplicate_functions(&corpus, opts);
     findings.extend(repeated_blocks(&corpus, opts, &covered));
     Ok(AuditReport {
         options: opts,
-        files_scanned,
+        files_scanned: scanned.len(),
         functions_scanned: corpus.fns.len(),
         tokens_scanned: corpus.toks.len(),
         findings,
+        complex_functions: complex_functions(&corpus, opts.max_complexity),
+        import_cycles: import_cycles(root, &scanned),
         invalid_suppressions: corpus.invalid,
+        base: None,
+        pre_existing: 0,
     })
+}
+
+/// `code_audit` of the working tree, reduced to what is new or worse than at `base` (a commit, tag or branch). The base is
+/// audited from a temporary checkout of that revision with the same rules, so both sides are comparable.
+pub fn code_audit_since(root: &Path, base: &str, opts: AuditOptions) -> Result<AuditReport> {
+    let before_checkout = crate::diff::checkout_revision(root, base)?;
+    let before = code_audit(before_checkout.path(), opts)?;
+    let mut report = code_audit(root, opts)?;
+    report.pre_existing = report.keep_new_or_worse(&before);
+    report.base = Some(base.to_string());
+    Ok(report)
+}
+
+/// Functions above `max` in cognitive complexity, in file order. Same-named functions in one file (`draw` in two impls)
+/// are told apart by their order there, so each has its own id.
+fn complex_functions(c: &Corpus, max: usize) -> Vec<ComplexFunction> {
+    let mut ordinal: FxHashMap<(u32, &str), usize> = FxHashMap::default();
+    let mut out = Vec::new();
+    for f in &c.fns {
+        let seen = ordinal.entry((f.file, f.name.as_str())).or_insert(0);
+        *seen += 1;
+        if f.score <= max {
+            continue;
+        }
+        let path = c.paths[f.file as usize].clone();
+        let name = (!f.name.is_empty()).then(|| f.name.clone());
+        let id = match &name {
+            Some(name) => format!("complex:{path}::{name}#{seen}"),
+            None => format!("complex:{path}:{}", f.line),
+        };
+        out.push(ComplexFunction {
+            id,
+            path,
+            name,
+            line: f.line,
+            end_line: f.end_line,
+            score: f.score,
+        });
+    }
+    out
+}
+
+/// Import cycles between modules: the file edges of `files` folded onto `ModuleResolver` modules. Each cycle is reported
+/// once, as a closed path that starts at its first module.
+fn import_cycles(root: &Path, files: &[String]) -> Vec<ImportCycle> {
+    let module_of = ModuleResolver::from_root(root, MODULE_DEPTH)
+        .resolve_all(files)
+        .0;
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (from, targets) in import_edges(root, files) {
+        let Some(a) = module_of.get(&from) else {
+            continue;
+        };
+        for to in targets {
+            if let Some(b) = module_of.get(&to).filter(|b| *b != a) {
+                edges.entry(a.clone()).or_default().insert(b.clone());
+            }
+        }
+    }
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    let mut out = Vec::new();
+    for start in edges.keys() {
+        if seen.contains(start) {
+            continue;
+        }
+        let Some(path) = find_cycle_from(&edges, start) else {
+            continue;
+        };
+        seen.extend(path.iter().cloned());
+        let mut members: Vec<&str> = path.iter().map(String::as_str).collect();
+        members.sort_unstable();
+        members.dedup();
+        out.push(ImportCycle {
+            id: format!("cycle:{}", members.join(",")),
+            modules: path,
+        });
+    }
+    out
 }
 
 /// Test files by path (`tests/`, `*_test.go`, `*.test.ts`, `test_*.py`, the crate's `tests.rs`).
@@ -149,6 +300,8 @@ struct FnCand {
     start: usize,
     end: usize,
     span: (usize, usize),
+    /// Cognitive complexity of the body (`cognitive`).
+    score: usize,
 }
 
 impl Corpus {
@@ -256,6 +409,10 @@ impl Lower<'_> {
         let Some(body) = node.child_by_field_name("body") else {
             return;
         };
+        // An enum-to-string table is left out of the token stream, so neither its function nor any block inside it is compared.
+        if is_literal_table(body) {
+            return;
+        }
         let mut bindings = FxHashSet::default();
         collect_bindings(node, self.src, &mut bindings);
         self.locals = bindings;
@@ -277,6 +434,8 @@ impl Lower<'_> {
                 .and_then(|n| n.utf8_text(self.src).ok())
                 .unwrap_or("")
                 .to_string();
+            let mut score = 0;
+            cognitive(body, 0, self.src, &mut score);
             self.corpus.fns.push(FnCand {
                 file: self.file,
                 name,
@@ -285,6 +444,7 @@ impl Lower<'_> {
                 start,
                 end,
                 span,
+                score,
             });
         }
     }
@@ -393,10 +553,8 @@ fn is_test_item(node: Node, src: &[u8]) -> bool {
         "function_definition" => name.starts_with("test_"),
         "class_definition" => name.starts_with("Test"),
         "function_declaration" => name.starts_with("Test"),
-        "method_declaration" => (0..node.child_count()).any(|i| {
-            node.child(i).is_some_and(|c| {
-                c.kind() == "modifiers" && c.utf8_text(src).is_ok_and(|t| t.contains("@Test"))
-            })
+        "method_declaration" => node.children(&mut node.walk()).any(|c| {
+            c.kind() == "modifiers" && c.utf8_text(src).is_ok_and(|t| t.contains("@Test"))
         }),
         _ => false,
     }
@@ -426,6 +584,143 @@ fn is_function(kind: &str) -> bool {
             | "function_expression"
             | "generator_function_declaration"
     )
+}
+
+/// Branch and loop kinds across the supported grammars. Each one adds 1 plus its nesting depth.
+const CONTROL: &[&str] = &[
+    "while_expression",
+    "while_statement",
+    "loop_expression",
+    "for_expression",
+    "for_statement",
+    "for_in_statement",
+    "enhanced_for_statement",
+    "do_statement",
+    "match_expression",
+    "match_statement",
+    "switch_statement",
+    "switch_expression",
+    "expression_switch_statement",
+    "type_switch_statement",
+    "catch_clause",
+    "except_clause",
+    "conditional_expression",
+    "ternary_expression",
+];
+/// Kinds whose contents sit one level deeper, without adding to the score: closures and nested functions.
+const NESTED: &[&str] = &[
+    "closure_expression",
+    "lambda",
+    "lambda_expression",
+    "func_literal",
+];
+/// Rust literal kinds: a `match` arm that yields one of these belongs to an enum-to-string table.
+const LITERALS: &[&str] = &[
+    "string_literal",
+    "raw_string_literal",
+    "char_literal",
+    "integer_literal",
+    "float_literal",
+    "boolean_literal",
+];
+
+/// A body that is one `match` whose arms all yield a literal: the enum-to-string tables that repeat in every enum.
+fn is_literal_table(body: Node) -> bool {
+    let stmts: Vec<Node> = body
+        .named_children(&mut body.walk())
+        .filter(|n| !n.is_extra())
+        .collect();
+    let [first] = stmts.as_slice() else {
+        return false;
+    };
+    // The grammar wraps a block-like `match` in an expression statement.
+    let only = if first.kind() == "expression_statement" {
+        first
+            .named_children(&mut first.walk())
+            .next()
+            .unwrap_or(*first)
+    } else {
+        *first
+    };
+    if only.kind() != "match_expression" {
+        return false;
+    }
+    let Some(block) = only.child_by_field_name("body") else {
+        return false;
+    };
+    let arms: Vec<Node> = block
+        .named_children(&mut block.walk())
+        .filter(|n| !n.is_extra())
+        .collect();
+    !arms.is_empty()
+        && arms.iter().all(|arm| {
+            arm.kind() == "match_arm"
+                && arm
+                    .child_by_field_name("value")
+                    .is_some_and(|v| LITERALS.contains(&v.kind()))
+        })
+}
+
+fn is_if(kind: &str) -> bool {
+    matches!(kind, "if_expression" | "if_statement")
+}
+
+/// An `if` that continues an `if`: the `if` after an `else` (Rust, JavaScript), or the `alternative` of an `if` (Go, Java).
+fn is_else_if(node: Node) -> bool {
+    node.parent().is_some_and(|p| {
+        p.kind() == "else_clause"
+            || (is_if(p.kind()) && p.child_by_field_name("alternative") == Some(node))
+    })
+}
+
+/// The operator of a boolean node (`&&`, `||`, `and`, `or`).
+fn logical_op<'a>(node: Node, src: &'a [u8]) -> Option<&'a str> {
+    if !matches!(node.kind(), "binary_expression" | "boolean_operator") {
+        return None;
+    }
+    let op = node.child_by_field_name("operator")?.utf8_text(src).ok()?;
+    matches!(op, "&&" | "||" | "and" | "or").then_some(op)
+}
+
+/// Cognitive complexity, after Sonar's rules over tree-sitter kinds, added into `score`. Each `if`, `else if`, `else`, loop,
+/// `match`/`switch`, `catch`/`except` and ternary adds 1, and a structure also adds its nesting depth. Each run of one
+/// boolean operator adds 1. Closures and nested functions add nesting, not score.
+fn cognitive(node: Node, nesting: usize, src: &[u8], score: &mut usize) {
+    let kind = node.kind();
+    let mut inner = nesting;
+    if is_if(kind) {
+        if is_else_if(node) {
+            *score += 1;
+        } else {
+            *score += 1 + nesting;
+            inner = nesting + 1;
+        }
+        // A bare `else` block in the `alternative` field (Go, Java). Rust and JavaScript wrap theirs in `else_clause`.
+        if node
+            .child_by_field_name("alternative")
+            .is_some_and(|alt| alt.kind() != "else_clause" && !is_if(alt.kind()))
+        {
+            *score += 1;
+        }
+    } else if kind == "elif_clause" {
+        *score += 1;
+    } else if kind == "else_clause" {
+        if !node.children(&mut node.walk()).any(|c| is_if(c.kind())) {
+            *score += 1;
+        }
+    } else if CONTROL.contains(&kind) {
+        *score += 1 + nesting;
+        inner = nesting + 1;
+    } else if NESTED.contains(&kind) || is_function(kind) {
+        inner = nesting + 1;
+    } else if let Some(op) = logical_op(node, src)
+        && node.parent().and_then(|p| logical_op(p, src)) != Some(op)
+    {
+        *score += 1;
+    }
+    for child in node.children(&mut node.walk()) {
+        cognitive(child, inner, src, score);
+    }
 }
 
 /// Every name bound anywhere under `node`.

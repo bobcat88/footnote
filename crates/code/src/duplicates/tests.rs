@@ -354,3 +354,265 @@ fn cfg_not_test_code_is_audited() {
     let report = code_audit(dir.path(), AuditOptions::default()).unwrap();
     assert_eq!(report.findings.len(), 1);
 }
+
+/// An enum-to-string table: five literal arms, long enough to be compared with any other body.
+const TABLE: &str = r#"impl Alpha {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::One => "one",
+            Self::Two => "two",
+            Self::Three => "three",
+            Self::Four => "four",
+            Self::Five => "five",
+        }
+    }
+}
+"#;
+
+/// The same table for another enum.
+const TABLE_BETA: &str = r#"impl Beta {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::One => "one",
+            Self::Two => "two",
+            Self::Three => "three",
+            Self::Four => "four",
+            Self::Five => "five",
+        }
+    }
+}
+"#;
+
+/// A `match` whose arms are arithmetic, not literals: a real repeated body.
+const ARITHMETIC_MATCH: &str = r#"impl Alpha {
+    pub fn weight(&self) -> i64 {
+        match self {
+            Self::One => 1 + 1,
+            Self::Two => 2 + 2,
+            Self::Three => 3 + 3,
+            Self::Four => 4 + 4,
+            Self::Five => 5 + 5,
+        }
+    }
+}
+"#;
+
+#[test]
+fn enum_to_string_tables_are_not_duplicates_but_other_matches_are() {
+    let report = default_audit(&[
+        ("src/alpha.rs", TABLE),
+        ("src/beta.rs", TABLE_BETA),
+        ("src/gamma.rs", ARITHMETIC_MATCH),
+        ("src/delta.rs", ARITHMETIC_MATCH),
+    ]);
+    let groups = of_kind(&report, "duplicate_function");
+    assert_eq!(groups.len(), 1, "{report:?}");
+    assert_eq!(paths(groups[0]), ["src/delta.rs", "src/gamma.rs"]);
+}
+
+/// Cognitive complexity 9: `if` 1, `for` 2, nested `if` 3, `&&` 1, `else if` 1, `else` 1.
+const CLASSIFY: &str = r#"pub fn classify(v: i64, w: i64) -> i64 {
+    let mut total = 0;
+    if v > 0 {
+        for i in 0..v {
+            if i > w && v < w {
+                total += i;
+            }
+        }
+    } else if w > 0 {
+        total = w;
+    } else {
+        total = -1;
+    }
+    total
+}
+"#;
+
+#[test]
+fn complex_functions_above_the_threshold_are_reported_with_their_score() {
+    let files = [("src/cx.rs", CLASSIFY)];
+    let report = audit(
+        &files,
+        AuditOptions {
+            max_complexity: 8,
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(report.complex_functions.len(), 1, "{report:?}");
+    let f = &report.complex_functions[0];
+    assert_eq!(
+        (f.id.as_str(), f.line, f.score),
+        ("complex:src/cx.rs::classify#1", 1, 9)
+    );
+    assert!(default_audit(&files).complex_functions.is_empty());
+}
+
+#[test]
+fn a_run_of_one_boolean_operator_scores_once() {
+    // `a && b && c || a` is one `&&` run and one `||` run.
+    let report = audit(
+        &[(
+            "src/m.rs",
+            "pub fn mixed(a: bool, b: bool, c: bool) -> bool {\n    a && b && c || a\n}\n",
+        )],
+        AuditOptions {
+            max_complexity: 1,
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(report.complex_functions.len(), 1, "{report:?}");
+    assert_eq!(report.complex_functions[0].score, 2);
+}
+
+#[test]
+fn import_cycles_between_two_and_three_modules_are_reported() {
+    let two = default_audit(&[
+        (
+            "alpha/a.js",
+            "import { b } from '../beta/b.js';\nexport const a = 1;\n",
+        ),
+        (
+            "beta/b.js",
+            "import { a } from '../alpha/a.js';\nexport const b = 1;\n",
+        ),
+    ]);
+    assert_eq!(two.import_cycles.len(), 1, "{two:?}");
+    assert_eq!(two.import_cycles[0].modules, ["alpha", "beta", "alpha"]);
+    assert_eq!(two.import_cycles[0].id, "cycle:alpha,beta");
+
+    let three = default_audit(&[
+        (
+            "alpha/a.js",
+            "import { b } from '../beta/b.js';\nexport const a = 1;\n",
+        ),
+        (
+            "beta/b.js",
+            "import { c } from '../gamma/c.js';\nexport const b = 1;\n",
+        ),
+        (
+            "gamma/c.js",
+            "import { a } from '../alpha/a.js';\nexport const c = 1;\n",
+        ),
+    ]);
+    assert_eq!(three.import_cycles.len(), 1, "{three:?}");
+    assert_eq!(
+        three.import_cycles[0].modules,
+        ["alpha", "beta", "gamma", "alpha"]
+    );
+
+    let chain = default_audit(&[
+        (
+            "alpha/a.js",
+            "import { b } from '../beta/b.js';\nexport const a = 1;\n",
+        ),
+        ("beta/b.js", "export const b = 1;\n"),
+    ]);
+    assert!(chain.import_cycles.is_empty(), "{chain:?}");
+}
+
+fn write_files(root: &std::path::Path, files: &[(&str, &str)]) {
+    for (rel, text) in files {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+fn git(root: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=audit",
+            "-c",
+            "user.email=audit@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A repository whose first commit holds `base`, with `head` written over it afterwards.
+fn repo_with(base: &[(&str, &str)], head: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_files(dir.path(), base);
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "base"]);
+    write_files(dir.path(), head);
+    dir
+}
+
+#[test]
+fn code_audit_since_leaves_out_what_the_base_already_reports() {
+    let base = [
+        ("src/a.rs", RUST_A),
+        ("src/b.rs", RUST_B),
+        ("src/cx.rs", CLASSIFY),
+    ];
+    let dir = repo_with(&base, &[]);
+    let opts = AuditOptions {
+        max_complexity: 8,
+        ..AuditOptions::default()
+    };
+    let report = code_audit_since(dir.path(), "HEAD", opts).unwrap();
+    assert!(
+        report.findings.is_empty()
+            && report.complex_functions.is_empty()
+            && report.import_cycles.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(report.pre_existing, 2);
+    assert_eq!(report.base.as_deref(), Some("HEAD"));
+}
+
+#[test]
+fn code_audit_since_reports_new_and_worse_findings() {
+    let base = [("src/a.rs", RUST_A), ("src/b.rs", RUST_B)];
+    // `c.rs` adds a third copy of the base pair (worse); `d.rs` and `e.rs` are a new pair.
+    let dir = repo_with(
+        &base,
+        &[
+            ("src/c.rs", RUST_A),
+            ("src/d.rs", RUST_C),
+            ("src/e.rs", RUST_C),
+        ],
+    );
+    let report = code_audit_since(dir.path(), "HEAD", AuditOptions::default()).unwrap();
+    assert_eq!(report.findings.len(), 2, "{report:?}");
+    assert_eq!(report.pre_existing, 0);
+    let sites: Vec<Vec<&str>> = report.findings.iter().map(paths).collect();
+    assert!(
+        sites
+            .iter()
+            .any(|p| p.len() == 3 && p.contains(&"src/c.rs")),
+        "{sites:?}"
+    );
+    assert!(sites.contains(&vec!["src/d.rs", "src/e.rs"]), "{sites:?}");
+}
+
+#[test]
+fn code_audit_since_rejects_a_base_that_is_an_option() {
+    let dir = repo_with(&[("src/a.rs", RUST_A)], &[]);
+    assert!(code_audit_since(dir.path(), "--output=x", AuditOptions::default()).is_err());
+}
+
+/// `RUST_C` is a second body, long enough to be compared, with no overlap with `RUST_A` or `RUST_B`.
+const RUST_C: &str = r#"pub fn spread(values: &[i64]) -> i64 {
+    let mut low = i64::MAX;
+    let mut high = i64::MIN;
+    for value in values {
+        low = low.min(*value);
+        high = high.max(*value);
+    }
+    high - low
+}
+"#;
