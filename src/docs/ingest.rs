@@ -192,6 +192,9 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
     let db = cache_db_path(state, &site, &version);
     let _entry_lock = super::store::lock_entry(&db)?;
     if db.is_file() && !a.force {
+        if let Some(u) = a.url {
+            ensure_reuse_covers(&db, u, &site, &version)?;
+        }
         find::register(state, &db)?;
         return Ok(json!({"site": site, "version": version, "db": db, "reused": true}));
     }
@@ -229,6 +232,47 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
     res
 }
 
+/// The directory part of a URL path: a trailing document file name (`index.html`, `guide.md`) is dropped.
+fn scope_dir(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((dir, last)) if !path.ends_with('/') && last.contains('.') => dir,
+        _ => trimmed,
+    }
+}
+
+/// Whether the crawl scope `stored` (from `refresh.json`) covers the requested start URL `want`. A different origin is
+/// not judged: a site that moved hosts keeps its original request as the scope's origin only until redirected (#1124).
+fn scope_covers(stored: &str, want: &str) -> bool {
+    let (Ok(s), Ok(w)) = (url::Url::parse(stored), url::Url::parse(want)) else {
+        return true;
+    };
+    if s.scheme() != w.scheme()
+        || s.host_str().map(str::to_ascii_lowercase) != w.host_str().map(str::to_ascii_lowercase)
+        || s.port_or_known_default() != w.port_or_known_default()
+    {
+        return true;
+    }
+    let dir = scope_dir(s.path());
+    let req = scope_dir(w.path());
+    req == dir || req.strip_prefix(dir).is_some_and(|t| t.starts_with('/'))
+}
+
+/// Reuse of a cached entry without `--force` must not hand back another library's docs when two start URLs on one host
+/// default to the same site key (#1124): the stored crawl scope has to cover the requested URL.
+fn ensure_reuse_covers(db: &Path, url: &str, site: &str, version: &str) -> Result<()> {
+    let sidecar = db.with_extension("pages").join("refresh.json");
+    let Ok(side) = crate::refresh::Sidecar::load(&sidecar) else {
+        return Ok(());
+    };
+    ensure!(
+        scope_covers(&side.scope, url),
+        "docs site {site:?} ({version}) is already cached from {}, which does not cover {url}; \
+         pass --site <name> to keep it as a separate entry, or --force to replace the cached one",
+        side.scope
+    );
+    Ok(())
+}
 /// The concurrency level each host reached on its last crawl (`<state>/crawl-hosts.json`), so a site that slowed us
 /// down starts low next time. Advisory: an unreadable file is an empty memory, and a failed write is dropped.
 struct HostConcurrency {

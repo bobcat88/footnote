@@ -699,7 +699,7 @@ fn docs_auto_rejects_crafted_manifest_entries_and_encodes_scoped_npm() {
         vec![
             "@types+node-npm",
             "docsrs-serde",
-            "github.com-gin-gonic-gin-go",
+            "github.com-gin-gonic-gin-13e11a3478b317fe-go",
             "requests-pypi"
         ],
         "{res}"
