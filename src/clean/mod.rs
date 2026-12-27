@@ -26,6 +26,8 @@ use std::time::Duration;
 /// Share of live memories one run may retire; above it the run applies a bounded batch up to this cap and defers the rest.
 const CAP_PERCENT: usize = 15;
 const MAX_FAILURES: u64 = 7;
+/// The memory.clean_days catalogue limit; config set enforces it, a hand-edited file must be clamped to it (#1136).
+pub(crate) const MAX_CLEAN_DAYS: u64 = 90;
 /// Prompt bound: bounded slice of project memories per pass, rotating by cursor so older items never starve.
 const MAX_CANDIDATES: usize = 400;
 const TEXT_CHARS: usize = 300;
@@ -225,7 +227,10 @@ fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
     );
     if opts.scheduled {
         let _lock = lock_clean_state(state)?;
-        let interval = settings["clean_days"].as_u64().unwrap_or(7);
+        let interval = settings["clean_days"]
+            .as_u64()
+            .unwrap_or(7)
+            .min(MAX_CLEAN_DAYS);
         let st = next_state(read_state(state), &outcome, today(), interval);
         write_state(state, &st)?;
     }

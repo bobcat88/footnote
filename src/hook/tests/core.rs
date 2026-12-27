@@ -1541,3 +1541,53 @@ fn keyword_only_notice_distinguishes_missing_and_outdated_runtime() {
     );
     assert!(outdated.contains("automatically backfills"), "{outdated}");
 }
+
+#[test]
+fn oversized_clean_days_is_clamped_and_session_start_still_delivers_the_pack() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("clean-days-repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    {
+        let mut c = crate::app::open(&state.join("memory.db"), true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([{
+                "text": "Binding guardrail: clamp clean_days before it reaches date arithmetic.",
+                "kind": "preference",
+                "scope": "global",
+                "observed_at": "2026-11-25",
+                "tags": ["binding"]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    for days in [json!(100_000_000u64), json!(u64::MAX)] {
+        fs::write(
+            state.join("memory.json"),
+            serde_json::to_string(&json!({"clean_days": days, "resident": false})).unwrap(),
+        )
+        .unwrap();
+        let s = Settings::load(&state).unwrap();
+        assert_eq!(s.clean_days, 90, "clean_days {days} must clamp to 90");
+        let start = handle(
+            &state,
+            &s,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sess-clean-days",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap()
+        .expect("SessionStart output");
+        let ctx = start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains("Binding guardrail"), "{ctx}");
+    }
+}

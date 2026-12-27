@@ -51,8 +51,15 @@ pub(super) fn today() -> time::Date {
     time::OffsetDateTime::now_utc().date()
 }
 
+/// The date n days after d; an interval too large for the calendar yields "9999-12-31", which never comes due (#1136).
 pub(super) fn days_after(d: time::Date, n: u64) -> String {
-    (d + time::Duration::days(i64::try_from(n).unwrap_or(i64::MAX / 86_400 / 2))).to_string()
+    i64::try_from(n)
+        .ok()
+        .filter(|days| *days <= 4_000_000) // past year 9999, and keeps Duration::days from overflowing
+        .map(time::Duration::days)
+        .and_then(|span| d.checked_add(span))
+        .unwrap_or(time::Date::MAX)
+        .to_string()
 }
 
 /// Called at SessionStart: claim a due run (so parallel sessions start one) and start it in the background. The first
@@ -174,6 +181,15 @@ pub(crate) fn status(state: &Path) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn days_after_never_panics_on_oversized_intervals() {
+        let today = time::Date::from_calendar_date(2026, time::Month::December, 27).unwrap();
+        assert_eq!(days_after(today, 0), "2026-12-27");
+        assert_eq!(days_after(today, 7), "2027-01-03");
+        for n in [100_000_000, u64::try_from(i64::MAX).unwrap(), u64::MAX] {
+            assert_eq!(days_after(today, n), time::Date::MAX.to_string());
+        }
+    }
     #[test]
     fn read_state_and_try_lock_clean_run_refuse_links_and_oversized_files() {
         let dir = tempfile::tempdir().unwrap();
