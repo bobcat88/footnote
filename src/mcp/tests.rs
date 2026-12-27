@@ -3290,7 +3290,14 @@ fn linked_worktree(t: &Path, relative_paths: bool) -> (PathBuf, PathBuf) {
         assert!(ok, "git {args:?}");
     };
     git(&["init", "-q"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&[
+        "commit",
+        "--no-gpg-sign",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ]);
     let relative = format!("worktree.useRelativePaths={relative_paths}");
     let target = wt.to_string_lossy().into_owned();
     git(&[

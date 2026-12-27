@@ -1301,7 +1301,7 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
     git(&repo, &["config", "user.name", "Test User"]);
     git(&repo, &["config", "user.email", "test@example.com"]);
     git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "initial"]);
+    git(&repo, &["commit", "--no-gpg-sign", "-m", "initial"]);
 
     let root = repo.to_str().unwrap();
     footnote(&state, &["code-index", root]);
@@ -1515,7 +1515,15 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
     // 3. Commit the change, remove untracked file, re-index, and run explicit base-ref diff (`HEAD~1` and `HEAD~1..HEAD`).
     fs::remove_file(repo.join("scratch.py")).unwrap();
     git(&repo, &["add", "core.py"]);
-    git(&repo, &["commit", "-m", "update helper and internal_wrap"]);
+    git(
+        &repo,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "update helper and internal_wrap",
+        ],
+    );
     footnote(&state, &["code-index", root]);
 
     for base_arg in ["HEAD~1", "HEAD~1..HEAD"] {
@@ -1845,7 +1853,7 @@ fn code_impact_surfaces_js_null_caller_tests_and_inline_rust_tests() {
         git(&repo, &["config", "user.name", "Test User"]);
         git(&repo, &["config", "user.email", "test@example.com"]);
         git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "initial"]);
+        git(&repo, &["commit", "--no-gpg-sign", "-m", "initial"]);
 
         let root = repo.to_str().unwrap();
         let idx = footnote(&state, &["code-index", root]);
