@@ -7,6 +7,25 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.46.0 - 2026-12-27
+
+[Visual gains report](docs/releases/v0.46.0.html): first published release after `v0.44.0` (`v0.45.0` was tagged without binaries), adding MCP `trace` and safety/reliability fixes (!858–!863).
+
+### Added
+
+- **MCP `trace` op:** ask agents what deleting a symbol breaks and orphans via `footnote_code` with `op="trace"` and `cut: true`, read-only (#1153, !863).
+
+### Fixed
+
+- **Reliable recovery QR codes:** avoid masks that mimic QR finder squares so scanners decode every random key cleanly, 0 failures in 100,000 tests (#1156, !861).
+- **Safer `trace --cut`:** public exports, `main`, and test functions are no longer reported as orphaned or cascaded when an internal caller goes away (#1153, !862).
+- **Taint variable-URL fetches:** `footnote fetch "$URL"` now marks output as untrusted content even when the URL is not a literal (#1004, !859).
+- **Clearer `code-dead` help:** describe unused and test-only symbols across indexed languages alongside COBOL checks (!859).
+
+### Performance
+
+- **Faster Windows checks:** cap default nextest concurrency at 12 threads on large Windows hosts, cutting full test time from 540 s to 216 s (#1150, !860).
+
 ## 0.45.0 - 2026-12-27
 
 [Visual gains report](docs/releases/v0.45.0.html): tools to clean up a messy codebase (!850-!856).
