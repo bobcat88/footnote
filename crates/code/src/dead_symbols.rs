@@ -102,9 +102,61 @@ fn name_only_evidence(c: &Connection) -> Result<(HashSet<String>, HashSet<i64>)>
     Ok((names, guessed))
 }
 
+/// Python data-model lifecycle hooks invoked implicitly by the runtime rather than by explicit calls.
+const PYTHON_DUNDER_HOOKS: &[&str] = &[
+    "__init__",
+    "__new__",
+    "__del__",
+    "__str__",
+    "__repr__",
+    "__enter__",
+    "__exit__",
+    "__aenter__",
+    "__aexit__",
+    "__eq__",
+    "__hash__",
+    "__len__",
+    "__iter__",
+    "__next__",
+    "__call__",
+    "__getitem__",
+    "__setitem__",
+    "__getattr__",
+    "__getattribute__",
+];
+
+/// Standard Rust trait methods often invoked via trait bounds, operators, or derives.
+/// `symbols` has no owner/trait column in tree-sitter graphs, so these downgrade to `perhaps` rather than being hidden.
+const RUST_TRAIT_METHODS: &[&str] = &["default", "fmt", "from", "try_from", "clone"];
+
+/// Whether a definition is an unambiguous implicit lifecycle hook (a root, never reported as dead).
+/// `symbols` has no owner/trait column in tree-sitter graphs, so Rust `drop` requires `self` in the signature
+/// to avoid hiding a free function `fn drop(x)`.
+fn is_implicit_hook(d: &Def) -> bool {
+    if d.kind != "function" {
+        return false;
+    }
+    if d.path.ends_with(".rs") && d.name == "drop" && d.method {
+        return true;
+    }
+    d.path.ends_with(".py") && PYTHON_DUNDER_HOOKS.contains(&d.name.as_str())
+}
+
 /// Why a definition may still have a use the graph does not show; empty when none.
 fn possible_use(d: &Def, name_only: &HashSet<String>, guessed: bool) -> Vec<String> {
     let mut why = Vec::new();
+    if d.kind == "type" {
+        why.push("type references are not tracked in the call graph".to_string());
+    }
+    if d.kind == "function"
+        && d.path.ends_with(".rs")
+        && RUST_TRAIT_METHODS.contains(&d.name.as_str())
+    {
+        why.push(
+            "may implement a standard Rust trait (owner/trait is not tracked in symbols)"
+                .to_string(),
+        );
+    }
     if d.importable {
         why.push("module-level name, importable by convention".to_string());
     }
@@ -198,9 +250,9 @@ pub fn dead_symbols(c: &Connection, limit: usize) -> Result<Value> {
     let defs = load_defs(c)?;
     let links = load_links(c, &defs)?;
     let (name_only, guessed) = name_only_evidence(c)?;
-    let prod_roots = defs
-        .iter()
-        .filter(|(id, d)| !d.test && (is_entry_point(d) || links.module_prod.contains(*id)));
+    let prod_roots = defs.iter().filter(|(id, d)| {
+        !d.test && (is_entry_point(d) || is_implicit_hook(d) || links.module_prod.contains(*id))
+    });
     let live = reach(prod_roots.map(|(id, _)| *id), &links.calls);
     let test_roots = defs
         .iter()
@@ -306,9 +358,9 @@ pub fn trace_cut(
             .collect::<rusqlite::Result<_>>()?;
         for d_id in callees {
             let Some(d) = defs.get(&d_id) else { continue };
-            // Skip already-removed symbols and roots (public/exported, `main`, test definitions) so they are neither
-            // reported as orphaned nor cascaded into their callees.
-            if removed.contains(&d_id) || d.test || is_entry_point(d) {
+            // Skip already-removed symbols, roots (public/exported, `main`, test definitions), and implicit lifecycle
+            // hooks so they are neither reported as orphaned nor cascaded into their callees.
+            if removed.contains(&d_id) || d.test || is_entry_point(d) || is_implicit_hook(d) {
                 continue;
             }
             let callers: Vec<Option<i64>> = c
@@ -339,10 +391,19 @@ pub fn trace_cut(
     v["counts"]["possible_callers"] = json!(possible.len());
     v["counts"]["orphaned"] = json!(orphan_count);
     v["cut"] = json!(true);
-    v["note"] = json!(
+    let mut note = String::from(
         "Read-only: nothing was edited. `callers` and `tests` are links the graph shows; deleting breaks them. \
-         `possible_callers` and `orphaned` marked `perhaps` rest on name-only, importable, or method-dispatch evidence: check before deleting."
+         `possible_callers` and `orphaned` marked `perhaps` rest on name-only, importable, or method-dispatch evidence: check before deleting.",
     );
+    if seeds
+        .iter()
+        .any(|id| defs.get(id).is_some_and(|d| d.kind == "type"))
+    {
+        note.push_str(
+            " Note: type references are not tracked in the call graph, so zero callers for a type seed does not mean it is unused.",
+        );
+    }
+    v["note"] = json!(note);
     Ok(v)
 }
 
@@ -614,6 +675,149 @@ fn rs_unused() -> u8 { 2 }
         let cut = trace_cut(&c, &db, "helper", 3, 50).unwrap();
         assert_eq!(cut["cut"], true, "{cut}");
         assert_eq!(cut["counts"]["callers"], 1, "{cut}");
+    }
+
+    #[test]
+    fn types_and_trait_methods_are_perhaps_and_lifecycle_hooks_are_roots() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/daemon.rs', 'h1'), (2, 'src/model.py', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_pipe', 'PipeCancel', 'type', 'struct PipeCancel', 1, 10, 15),
+                (2, 's_drop_m', 'drop', 'function', 'fn drop(&mut self)', 1, 20, 22),
+                (3, 's_drop_f', 'drop', 'function', 'fn drop(x: u8)', 1, 25, 27),
+                (4, 's_drop_helper', 'drop_helper', 'function', 'fn drop_helper()', 1, 29, 31),
+                (5, 's_default', 'default', 'function', 'fn default() -> Self', 1, 33, 35),
+                (6, 's_from', 'from', 'function', 'fn from(v: u8) -> Self', 1, 37, 39),
+                (7, 's_init', '__init__', 'function', 'def __init__(self):', 2, 1, 3),
+                (8, 's_new', '__new__', 'function', 'def __new__(cls):', 2, 5, 7);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (4, 1, 21, 2, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        let findings = v["findings"].as_array().unwrap();
+        let by_key = |name: &str, path: &str, line: i64| {
+            findings
+                .iter()
+                .find(|f| f["name"] == name && f["path"] == path && f["line"] == line)
+        };
+
+        // Type definitions with 0 refs are always `perhaps`, never `likely`.
+        let pipe = by_key("PipeCancel", "src/daemon.rs", 10).expect("PipeCancel finding");
+        assert_eq!(pipe["status"], "unreferenced", "{v}");
+        assert_eq!(pipe["confidence"], "perhaps", "{v}");
+        assert!(
+            pipe["why"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("type references")),
+            "{v}"
+        );
+
+        // `Drop::drop` (method) and Python `__init__` / `__new__` are roots: neither listed nor hiding callees' liveness.
+        assert!(by_key("drop", "src/daemon.rs", 20).is_none(), "{v}");
+        assert!(by_key("drop_helper", "src/daemon.rs", 29).is_none(), "{v}");
+        assert!(by_key("__init__", "src/model.py", 1).is_none(), "{v}");
+        assert!(by_key("__new__", "src/model.py", 5).is_none(), "{v}");
+
+        // A standalone Rust free function named `drop` is still flagged as `likely` unreferenced.
+        let free_drop = by_key("drop", "src/daemon.rs", 25).expect("free drop finding");
+        assert_eq!(free_drop["status"], "unreferenced", "{v}");
+        assert_eq!(free_drop["confidence"], "likely", "{v}");
+
+        // Associated Rust trait method names (`default`, `from`) are downgraded to `perhaps`, not hidden.
+        for (name, line) in [("default", 33), ("from", 37)] {
+            let f = by_key(name, "src/daemon.rs", line).expect("trait method finding");
+            assert_eq!(f["confidence"], "perhaps", "{v}");
+            assert!(
+                f["why"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.as_str().unwrap().contains("trait")),
+                "{v}"
+            );
+        }
+
+        // `trace_cut` on a type seed explains that type references are not tracked.
+        let cut_type = trace_cut(&c, Path::new("unused.db"), "PipeCancel", 3, 50).unwrap();
+        assert!(
+            cut_type["note"]
+                .as_str()
+                .unwrap()
+                .contains("type references are not tracked"),
+            "{cut_type}"
+        );
+        // `trace_cut` on a non-type seed does not append the type-seed caveat.
+        let cut_fn = trace_cut(&c, Path::new("unused.db"), "drop_helper", 3, 50).unwrap();
+        assert!(
+            !cut_fn["note"]
+                .as_str()
+                .unwrap()
+                .contains("type references are not tracked"),
+            "{cut_fn}"
+        );
+    }
+
+    #[test]
+    fn dead_symbols_handles_indexed_rust_type_drop_and_python_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("proj");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/daemon.rs"),
+            "struct PipeCancel { flag: bool }
+impl Drop for PipeCancel {
+    fn drop(&mut self) {
+        let _ = self.flag;
+    }
+}
+fn main() {
+    let _p = PipeCancel { flag: false };
+}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/widget.py"),
+            "class Widget:
+    def __init__(self, x):
+        self.x = x
+",
+        )
+        .unwrap();
+        crate::indexer::index(&repo, &db).unwrap();
+        let c = Connection::open(&db).unwrap();
+        let v = dead_symbols(&c, 100).unwrap();
+        let findings = v["findings"].as_array().unwrap();
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f["name"] == "drop" || f["name"] == "__init__"),
+            "{v}"
+        );
+        for ty in ["PipeCancel", "Widget"] {
+            if let Some(f) = findings.iter().find(|f| f["name"] == ty) {
+                assert_eq!(f["confidence"], "perhaps", "{v}");
+                assert!(
+                    f["why"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|w| w.as_str().unwrap().contains("type references")),
+                    "{v}"
+                );
+            }
+        }
     }
 
     #[test]
