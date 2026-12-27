@@ -623,7 +623,8 @@ mod walk;
 pub(crate) use walk::IGNORE_LOADS;
 pub use walk::is_sibling_linked_worktree;
 pub(crate) use walk::{
-    IGNORE_FILE, candidates, is_ignored_rel, is_skipped_dir, keep_listed, load_footnote_ignore,
+    IGNORE_FILE, candidates, is_ignored_rel, is_minified_or_bundle, is_skipped_dir, keep_listed,
+    load_footnote_ignore,
 };
 #[cfg(test)]
 use walk::{listed, walk_candidates};

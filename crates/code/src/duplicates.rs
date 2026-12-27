@@ -193,9 +193,15 @@ pub fn code_audit(root: &Path, opts: AuditOptions) -> Result<AuditReport> {
         if crate::ts::language_for(rel).is_none() {
             continue;
         }
+        if crate::ts::is_minified_or_bundle(rel, None) {
+            continue;
+        }
         let Ok(guarded) = safe_read_source(root, rel) else {
             continue;
         };
+        if crate::ts::is_minified_or_bundle(rel, Some(guarded.text.as_bytes())) {
+            continue;
+        }
         // Test files are read only for the names they use, so a helper that a test calls is not single-caller.
         let names_only = !opts.include_tests && is_test_file(rel);
         let parsed = lower_file(&mut corpus, rel, &guarded.text, opts, names_only);

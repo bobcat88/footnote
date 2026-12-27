@@ -955,3 +955,17 @@ fn code_audit_since_leaves_out_hints_the_base_already_has() {
     assert!(report.hints.is_empty(), "{report:?}");
     assert_eq!(report.pre_existing, 2);
 }
+
+#[test]
+fn code_audit_skips_minified_and_bundle_files() {
+    let min_body = format!("function a(){{return '{}';}}", "x".repeat(10_240));
+    let helper = "export function ok(v) { return v + 1; }\n";
+    let report = default_audit(&[
+        ("scenes/motion-studies/spatial.bundle.js", &min_body),
+        ("app.min.js", &min_body),
+        ("generated.js", &min_body),
+        ("src/helper.js", helper),
+    ]);
+    assert_eq!(report.files_scanned, 1, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+}
