@@ -362,6 +362,90 @@ pub fn build_editor_command(
     Ok(EditorCommand { program, args })
 }
 
+/// Terminal editors need an interactive console. The launcher has none, so on Windows they are not spawned: a
+/// hidden, stdin-less process would be reported as opened while the user sees nothing.
+fn is_terminal_editor(program: &str) -> bool {
+    matches!(
+        program_stem(program).as_str(),
+        "hx" | "helix" | "nvim" | "vim" | "vi" | "nano" | "emacs"
+    )
+}
+
+fn is_cmd_shim(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// Resolve a bare program name through `pathext` on the absolute entries of `path_var`.
+/// Relative entries (including the current directory) are skipped so a planted file in the cwd never wins.
+/// Names that already contain a path separator are left to the OS.
+pub fn resolve_program_in(
+    program: &str,
+    path_var: &std::ffi::OsStr,
+    pathext: &str,
+) -> Option<PathBuf> {
+    if program.contains(['/', '\\']) || program.is_empty() {
+        return None;
+    }
+    let mut exts: Vec<String> = pathext
+        .split(';')
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), ".exe" | ".cmd" | ".bat" | ".com"))
+        .collect();
+    if exts.is_empty() {
+        exts = [".com", ".exe", ".bat", ".cmd"].map(String::from).to_vec();
+    }
+    let has_known_ext = exts
+        .iter()
+        .any(|e| program.to_ascii_lowercase().ends_with(e));
+    for dir in std::env::split_paths(path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        if has_known_ext {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        for ext in &exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Build the `cmd.exe /d /s /c` tail for a `.cmd`/`.bat` shim. Every token is double-quoted, which makes
+/// `& | ^ ( ) !` and spaces literal. `"`, `%` and line breaks cannot be quoted safely for cmd, so they are refused.
+pub fn cmd_shim_command_line(shim: &Path, args: &[String]) -> Result<String, String> {
+    let mut line = String::from("\"");
+    for (i, tok) in std::iter::once(editor_path(shim))
+        .chain(args.iter().cloned())
+        .enumerate()
+    {
+        if tok
+            .chars()
+            .any(|c| matches!(c, '"' | '%' | '\r' | '\n' | '\0'))
+        {
+            return Err(format!(
+                "refusing editor argument with a quote, '%' or line break for a .cmd shim: {tok}"
+            ));
+        }
+        if i > 0 {
+            line.push(' ');
+        }
+        line.push('"');
+        line.push_str(&tok);
+        line.push('"');
+    }
+    line.push('"');
+    Ok(line)
+}
+
 /// Resolve the configured editor command from an explicit override or environment variables.
 pub fn configured_editor() -> Option<String> {
     for key in ["FOOTNOTE_EDITOR", "VISUAL", "EDITOR"] {
@@ -412,6 +496,19 @@ where
     };
 
     let cmd = build_editor_command(editor_cmd_str, &canon_file, line)?;
+    if cfg!(windows) && is_terminal_editor(&cmd.program) {
+        return Ok(OpenOutcome {
+            status: OpenStatus::NoEditor,
+            opened: false,
+            fallback_copy: true,
+            reference,
+            message: format!(
+                "'{}' is a terminal editor and cannot be opened from the launcher; set FOOTNOTE_EDITOR to a graphical editor or copy the reference",
+                cmd.program
+            ),
+            resolved_path: Some(canon_file),
+        });
+    }
     match spawn_fn(&cmd) {
         Ok(()) => Ok(OpenOutcome {
             status: OpenStatus::Opened,
@@ -432,6 +529,39 @@ where
     }
 }
 
+/// The process to run: on Windows a bare name is resolved through `PATHEXT` and `.cmd`/`.bat` shims run via
+/// `cmd.exe /d /s /c` with quoted arguments; elsewhere the program is run directly.
+fn editor_process(cmd: &EditorCommand) -> std::io::Result<Command> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        let resolved = std::env::var_os("PATH")
+            .and_then(|p| resolve_program_in(&cmd.program, &p, &pathext))
+            .unwrap_or_else(|| PathBuf::from(&cmd.program));
+        if is_cmd_shim(&resolved) {
+            let tail = cmd_shim_command_line(&resolved, &cmd.args)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let comspec = std::env::var_os("SystemRoot")
+                .map(|r| PathBuf::from(r).join("System32").join("cmd.exe"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+            let mut c = Command::new(comspec);
+            c.args(["/d", "/s", "/c"]).raw_arg(tail);
+            return Ok(c);
+        }
+        let mut c = Command::new(resolved);
+        c.args(&cmd.args);
+        Ok(c)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new(&cmd.program);
+        c.args(&cmd.args);
+        Ok(c)
+    }
+}
+
 /// Validate `rel_path` under `root` and launch the configured editor directly via `Command`.
 pub fn open_source_location(
     root: &Path,
@@ -440,9 +570,8 @@ pub fn open_source_location(
 ) -> Result<OpenOutcome, String> {
     let editor = configured_editor();
     open_source_location_with(root, rel_path, line, editor.as_deref(), |cmd| {
-        let mut proc_cmd = Command::new(&cmd.program);
+        let mut proc_cmd = editor_process(cmd)?;
         proc_cmd
-            .args(&cmd.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -726,6 +855,97 @@ mod tests {
 
         let res = resolve_source_path(&root.path, "src/escape.rs");
         assert!(res.is_err(), "expected out-of-root symlink to be refused");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_editor_never_reports_opened_on_windows() -> Result<(), String> {
+        let tmp = TempDir::new("terminal")?;
+        tmp.write_file("src/lib.rs", "pub fn x() {}\n")?;
+        for editor in ["nvim", "vim", "vi", "hx", "nano", "emacs"] {
+            let spawned = RefCell::new(0u32);
+            let out =
+                open_source_location_with(&tmp.path, "src/lib.rs", Some(3), Some(editor), |_| {
+                    *spawned.borrow_mut() += 1;
+                    Ok(())
+                })?;
+            assert_ne!(
+                out.status,
+                OpenStatus::Opened,
+                "{editor} must not report Opened"
+            );
+            assert_eq!(out.status, OpenStatus::NoEditor, "{editor}");
+            assert!(!out.opened && out.fallback_copy, "{editor}");
+            assert_eq!(*spawned.borrow(), 0, "{editor} must not be spawned hidden");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn code_resolves_to_code_cmd_via_pathext() -> Result<(), String> {
+        let tmp = TempDir::new("pathext")?;
+        let shim = tmp.write_file("bin/code.cmd", "@echo off\r\n")?;
+        let path = std::env::join_paths([tmp.path.join("bin")]).map_err(|e| e.to_string())?;
+        let got = resolve_program_in("code", &path, ".COM;.EXE;.BAT;.CMD");
+        assert_eq!(got, Some(shim));
+        assert!(is_cmd_shim(&got.unwrap_or_default()));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_skips_relative_path_entries() -> Result<(), String> {
+        let tmp = TempDir::new("relpath")?;
+        tmp.write_file("code.cmd", "@echo off\r\n")?;
+        let path = std::env::join_paths([PathBuf::from("."), PathBuf::new()])
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resolve_program_in("code", &path, ".EXE;.CMD"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn cmd_shim_quotes_spaces_and_ampersand() -> Result<(), String> {
+        let shim = PathBuf::from(r"C:\Program Files\Tools\code.cmd");
+        let args = vec![
+            "--goto".to_string(),
+            r"C:\a b\x & calc ^ (1)!.rs:3".to_string(),
+        ];
+        let line = cmd_shim_command_line(&shim, &args)?;
+        assert_eq!(
+            line,
+            r##"+"C:\Program Files\Tools\code.cmd" "--goto" "C:\a b\x & calc ^ (1)!.rs:3"+"##
+                .replace('+', "\"")
+        );
+        assert!(cmd_shim_command_line(&shim, &["a\"b".to_string()]).is_err());
+        assert!(cmd_shim_command_line(&shim, &["%PATH%".to_string()]).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_shim_passes_ampersand_path_without_running_a_second_command() -> Result<(), String> {
+        let tmp = TempDir::new("shimrun")?;
+        let shim = tmp.write_file(
+            "bin dir/ed.cmd",
+            "@echo off\r\n>\"%~dp0out.txt\" echo \"%~1\"\r\n",
+        )?;
+        let arg = tmp.path.join("a b & echo pwned > pwned.txt.rs");
+        let cmd = EditorCommand {
+            program: shim.to_string_lossy().into_owned(),
+            args: vec![arg.to_string_lossy().into_owned()],
+        };
+        let status = editor_process(&cmd)
+            .map_err(|e| e.to_string())?
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(status.success());
+        let out =
+            std::fs::read_to_string(tmp.path.join("bin dir/out.txt")).map_err(|e| e.to_string())?;
+        assert_eq!(out.trim_end().trim_matches('"'), arg.to_string_lossy());
+        assert!(
+            !tmp.path.join("pwned.txt.rs").exists()
+                && !tmp.path.join("bin dir/pwned.txt.rs").exists()
+        );
         Ok(())
     }
 }
