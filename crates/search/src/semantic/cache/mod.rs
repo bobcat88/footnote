@@ -1,6 +1,8 @@
 //! Connection-scoped caches: resident vector matrices and the per-corpus-state check of their rows.
 use super::quant::check_blob;
-use super::rebuild::{has_embedding_state_table, is_embedding_state_clean, rebuild_fingerprint};
+use super::rebuild::{
+    has_embedding_state_table, is_embedding_state_clean, read_embedding_state, rebuild_fingerprint,
+};
 #[cfg(test)]
 use super::record_signature;
 use super::{chunk_signature_matches, chunk_text, helper_hash, record_signature_matches};
@@ -857,13 +859,13 @@ fn is_plaintext(c: &Connection) -> bool {
     }
 }
 
-fn clean_triggers_intact(c: &Connection) -> Result<bool> {
+fn triggers_intact(c: &Connection, expected: &[(&str, &str, &str)]) -> Result<bool> {
     let mut stmt = c.prepare_cached("SELECT name,sql FROM sqlite_master WHERE type='trigger'")?;
     let mut rows = stmt.query([])?;
     let mut intact = 0usize;
     while let Some(r) = rows.next()? {
         let name = r.get_ref(0)?.as_str()?;
-        let Some((_, event, action)) = CLEAN_TRIGGERS.iter().find(|t| t.0 == name) else {
+        let Some((_, event, action)) = expected.iter().find(|t| t.0 == name) else {
             continue;
         };
         let words: Vec<&str> = r.get_ref(1)?.as_str()?.split_whitespace().collect();
@@ -872,8 +874,16 @@ fn clean_triggers_intact(c: &Connection) -> Result<bool> {
         intact +=
             usize::from(sql.contains(&format!("AFTER {event} BEGIN ")) && sql.contains(action));
     }
-    Ok(intact == CLEAN_TRIGGERS.len())
+    Ok(intact == expected.len())
 }
+
+fn clean_triggers_intact(c: &Connection) -> Result<bool> {
+    triggers_intact(c, &CLEAN_TRIGGERS)
+}
+
+/// The 7 `embedding_state_dirty_*` triggers (tail of [`CLEAN_TRIGGERS`]): if all are intact and `dirty == 0`,
+/// no previously embedded chunk, record, source, or vector has been updated or deleted.
+const DIRTY_TRIGGER_OFFSET: usize = 12;
 
 /// The clean generation of `identity` in `c`, or `None` (use [`corpus_state`]) unless every condition holds: a plaintext
 /// database file, no write under way in this connection (a rollback would let a generation be used twice), all of
@@ -946,7 +956,15 @@ fn verified_state(
 pub(super) static VERIFIED: ConnScopedCache<VerifiedState, Arc<Verified>> =
     ConnScopedCache::new(usize::MAX, "vector cache poisoned");
 
+#[cfg(test)]
+thread_local! {
+    /// Full-text `verify()` scans on this thread, so tests can prove append-only clean writes skip them.
+    pub(super) static FULL_VERIFY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
+    #[cfg(test)]
+    FULL_VERIFY_CALLS.with(|n| n.set(n.get() + 1));
     let mut v = Verified {
         current: vec![false; m.keys.len()],
         chunks: HashSet::new(),
@@ -977,35 +995,25 @@ pub(super) fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
     }
     Ok(v)
 }
-pub(super) fn verified_from_clean_state(
+fn build_verified_from_clean_snapshot(
     c: &Connection,
-    identity: &str,
     m: &Matrix,
+    emb_chunks: i64,
+    max_emb_chunk_id: i64,
+    emb_records: i64,
+    max_emb_record_id: i64,
 ) -> Result<Option<Verified>> {
-    if !has_embedding_state_table(c) {
-        return Ok(None);
-    }
-    let fp = rebuild_fingerprint(c, identity)?;
-    let helper = helper_hash()?;
-    if !is_embedding_state_clean(c, identity, &helper, &fp) {
-        return Ok(None);
-    }
-    if fp.live_chunks != fp.emb_chunks
-        || fp.record_count != fp.emb_records
-        || fp.max_chunk_id != fp.max_emb_chunk_id
-        || fp.max_record_id != fp.max_emb_record_id
-        || usize::try_from(fp.emb_chunks + fp.emb_records).ok() != Some(m.keys.len())
-    {
+    if usize::try_from(emb_chunks + emb_records).ok() != Some(m.keys.len()) {
         return Ok(None);
     }
     let personal = crate::store::personal_chunk_ids(c)?;
     let mut current = Vec::with_capacity(m.keys.len());
     let mut chunks = HashSet::with_capacity(
-        usize::try_from(fp.emb_chunks)
+        usize::try_from(emb_chunks)
             .unwrap_or(0)
             .saturating_sub(personal.len()),
     );
-    let mut records = HashSet::with_capacity(usize::try_from(fp.emb_records).unwrap_or(0));
+    let mut records = HashSet::with_capacity(usize::try_from(emb_records).unwrap_or(0));
     let mut total_chunks = 0i64;
     let mut max_chunk_id = 0i64;
     let mut max_record_id = 0i64;
@@ -1024,10 +1032,10 @@ pub(super) fn verified_from_clean_state(
             current.push(true);
         }
     }
-    if total_chunks != fp.emb_chunks
-        || i64::try_from(records.len()).ok() != Some(fp.emb_records)
-        || max_chunk_id != fp.max_emb_chunk_id
-        || max_record_id != fp.max_emb_record_id
+    if total_chunks != emb_chunks
+        || i64::try_from(records.len()).ok() != Some(emb_records)
+        || max_chunk_id != max_emb_chunk_id
+        || max_record_id != max_emb_record_id
     {
         return Ok(None);
     }
@@ -1036,6 +1044,103 @@ pub(super) fn verified_from_clean_state(
         chunks,
         records,
     }))
+}
+
+pub(super) fn verified_from_clean_state(
+    c: &Connection,
+    identity: &str,
+    m: &Matrix,
+) -> Result<Option<Verified>> {
+    if !has_embedding_state_table(c) {
+        return Ok(None);
+    }
+    let fp = rebuild_fingerprint(c, identity)?;
+    let helper = helper_hash()?;
+    if !is_embedding_state_clean(c, identity, &helper, &fp) {
+        return Ok(None);
+    }
+    if fp.live_chunks != fp.emb_chunks
+        || fp.record_count != fp.emb_records
+        || fp.max_chunk_id != fp.max_emb_chunk_id
+        || fp.max_record_id != fp.max_emb_record_id
+    {
+        return Ok(None);
+    }
+    build_verified_from_clean_snapshot(
+        c,
+        m,
+        fp.emb_chunks,
+        fp.max_emb_chunk_id,
+        fp.emb_records,
+        fp.max_emb_record_id,
+    )
+}
+
+/// Fast path for an append-only corpus after a clean rebuild (e.g. a single `footnote_remember` before async
+/// embedding finishes, #1078). When `embedding_state.dirty == 0`, all 7 dirty triggers are intact, records and
+/// embeddings are unchanged, and no chunk was inserted at or below the clean `max_chunk_id`, every existing
+/// embedded row stays verified without reading chunk text or re-hashing SHA-256; only newly appended public
+/// chunk IDs (`c.id > stored.max_chunk_id`) are queried as lexical-only hits.
+pub(super) fn verified_from_append_only_clean_state(
+    c: &Connection,
+    identity: &str,
+    m: &Matrix,
+) -> Result<Option<Verified>> {
+    let Some((stored_helper, stored_fp, 0)) = read_embedding_state(c, identity) else {
+        return Ok(None);
+    };
+    let helper = helper_hash()?;
+    if stored_helper != helper
+        || stored_fp.live_chunks != stored_fp.emb_chunks
+        || stored_fp.max_chunk_id != stored_fp.max_emb_chunk_id
+        || stored_fp.record_count != stored_fp.emb_records
+        || stored_fp.max_record_id != stored_fp.max_emb_record_id
+        || !triggers_intact(c, &CLEAN_TRIGGERS[DIRTY_TRIGGER_OFFSET..]).unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    let fp = rebuild_fingerprint(c, identity)?;
+    if fp.emb_chunks != stored_fp.emb_chunks
+        || fp.max_emb_chunk_id != stored_fp.max_emb_chunk_id
+        || fp.emb_records != stored_fp.emb_records
+        || fp.max_emb_record_id != stored_fp.max_emb_record_id
+        || fp.record_count != stored_fp.record_count
+        || fp.max_record_id != stored_fp.max_record_id
+        || fp.record_rev != stored_fp.record_rev
+        || fp.live_chunks <= stored_fp.live_chunks
+        || fp.max_chunk_id <= stored_fp.max_chunk_id
+        || fp.chunk_seq < stored_fp.chunk_seq
+    {
+        return Ok(None);
+    }
+    let live_at_or_before: i64 = c.query_row(
+        "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' AND c.id<=?1",
+        [stored_fp.max_chunk_id],
+        |r| r.get(0),
+    )?;
+    if live_at_or_before != stored_fp.live_chunks {
+        return Ok(None);
+    }
+    let Some(mut v) = build_verified_from_clean_snapshot(
+        c,
+        m,
+        fp.emb_chunks,
+        fp.max_emb_chunk_id,
+        fp.emb_records,
+        fp.max_emb_record_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    let public = crate::store::public_chunk_sql();
+    let mut s = c.prepare(&format!(
+        "SELECT c.id FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' AND {public} AND c.id>?1"
+    ))?;
+    let mut rows = s.query([stored_fp.max_chunk_id])?;
+    while let Some(r) = rows.next()? {
+        v.chunks.insert(r.get(0)?);
+    }
+    Ok(Some(v))
 }
 
 /// The check of `m` for the current state of `c`: cached while the connection state or vectors/corpus are unchanged.
@@ -1065,7 +1170,10 @@ pub(super) fn verified_with_fp(
             Ok(Arc::new(crate::metrics::timed!("search.verify", {
                 match verified_from_clean_state(c, identity, m) {
                     Ok(Some(fast)) => Ok(fast),
-                    _ => verify(c, m),
+                    _ => match verified_from_append_only_clean_state(c, identity, m) {
+                        Ok(Some(fast)) => Ok(fast),
+                        _ => verify(c, m),
+                    },
                 }
             })?))
         },

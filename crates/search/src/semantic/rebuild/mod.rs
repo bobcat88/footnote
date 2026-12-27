@@ -17,7 +17,8 @@ pub(super) use self::plan::{ModelSyncPlan, PendingEntry, UnmatchedChunk, persona
 #[cfg(test)]
 pub(super) use self::state::EMBEDDING_STATE_SCHEMA;
 pub(super) use self::state::{
-    NEEDS_REBUILD_CLEAN, has_embedding_state_table, is_embedding_state_clean, rebuild_fingerprint,
+    NEEDS_REBUILD_CLEAN, has_embedding_state_table, is_embedding_state_clean, read_embedding_state,
+    rebuild_fingerprint,
 };
 
 use self::execute::{Embedded, embed_pending, finish_without_encoding, pause_model};

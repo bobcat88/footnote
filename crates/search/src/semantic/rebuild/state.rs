@@ -168,43 +168,51 @@ pub(in crate::semantic) fn has_embedding_state_table(c: &Connection) -> bool {
     crate::store::table_exists(c, "embedding_state").unwrap_or(false)
 }
 
+pub(in crate::semantic) fn read_embedding_state(
+    c: &Connection,
+    identity: &str,
+) -> Option<(String, RebuildFingerprint, i64)> {
+    if !has_embedding_state_table(c) {
+        return None;
+    }
+    c.query_row(
+        "SELECT helper_sha256, live_chunks, max_chunk_id, chunk_seq, source_count, source_rev, record_count, max_record_id, record_rev, emb_chunks, max_emb_chunk_id, emb_records, max_emb_record_id, dirty FROM embedding_state WHERE model=?1",
+        [identity],
+        |r| {
+            Ok((
+                r.get(0)?,
+                RebuildFingerprint {
+                    live_chunks: r.get(1)?,
+                    max_chunk_id: r.get(2)?,
+                    chunk_seq: r.get(3)?,
+                    source_count: r.get(4)?,
+                    source_rev: r.get(5)?,
+                    record_count: r.get(6)?,
+                    max_record_id: r.get(7)?,
+                    record_rev: r.get(8)?,
+                    emb_chunks: r.get(9)?,
+                    max_emb_chunk_id: r.get(10)?,
+                    emb_records: r.get(11)?,
+                    max_emb_record_id: r.get(12)?,
+                },
+                r.get(13)?,
+            ))
+        },
+    )
+    .optional()
+    .unwrap_or(None)
+}
+
 pub(in crate::semantic) fn is_embedding_state_clean(
     c: &Connection,
     identity: &str,
     helper: &str,
     fp: &RebuildFingerprint,
 ) -> bool {
-    if !has_embedding_state_table(c) {
-        return false;
-    }
-    let row: Option<(String, RebuildFingerprint, i64)> = c
-        .query_row(
-            "SELECT helper_sha256, live_chunks, max_chunk_id, chunk_seq, source_count, source_rev, record_count, max_record_id, record_rev, emb_chunks, max_emb_chunk_id, emb_records, max_emb_record_id, dirty FROM embedding_state WHERE model=?1",
-            [identity],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    RebuildFingerprint {
-                        live_chunks: r.get(1)?,
-                        max_chunk_id: r.get(2)?,
-                        chunk_seq: r.get(3)?,
-                        source_count: r.get(4)?,
-                        source_rev: r.get(5)?,
-                        record_count: r.get(6)?,
-                        max_record_id: r.get(7)?,
-                        record_rev: r.get(8)?,
-                        emb_chunks: r.get(9)?,
-                        max_emb_chunk_id: r.get(10)?,
-                        emb_records: r.get(11)?,
-                        max_emb_record_id: r.get(12)?,
-                    },
-                    r.get(13)?,
-                ))
-            },
-        )
-        .optional()
-        .unwrap_or(None);
-    matches!(row, Some((h, stored_fp, 0)) if h == helper && stored_fp == *fp)
+    matches!(
+        read_embedding_state(c, identity),
+        Some((h, stored_fp, 0)) if h == helper && stored_fp == *fp
+    )
 }
 
 pub(in crate::semantic) fn save_clean_embedding_state(
