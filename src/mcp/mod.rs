@@ -3327,6 +3327,7 @@ pub(crate) fn recall_around_anchors(
         anchors,
         per_session,
         None,
+        None,
     )
 }
 
@@ -3342,6 +3343,7 @@ fn recall_around_anchors_resolved(
     anchors: &[String],
     per_session: Option<usize>,
     reranker: Option<footnote_search::rerank::RerankConfig>,
+    min_rerank_logit: Option<f32>,
 ) -> Result<Value> {
     let anchored = if anchors.is_empty() {
         Vec::new()
@@ -3369,6 +3371,7 @@ fn recall_around_anchors_resolved(
         crate::memory::RecallOptions {
             per_session,
             reranker,
+            min_rerank_logit,
             ..Default::default()
         },
     )?;
@@ -3386,6 +3389,21 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let limit = limit_arg(args, 3)?;
     let per_session = per_session_arg(args)?;
     let reranker = parse_reranker_arg(args, true, None)?;
+    let min_rerank_logit = match args.get("min_rerank_logit").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let raw = v
+                .as_f64()
+                .context("`min_rerank_logit` must be a finite number")?;
+            let tau = raw as f32;
+            ensure!(
+                tau.is_finite(),
+                "`min_rerank_logit` must be a finite number"
+            );
+            ensure!(reranker.is_some(), "`min_rerank_logit` requires `reranker`");
+            Some(tau)
+        }
+    };
     let project = optional_text(args, "project", MAX_FILTER)?.unwrap_or_default();
     let anchors = anchors_arg(args)?;
     let c = read_db(db)?;
@@ -3413,6 +3431,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
             &anchors,
             per_session,
             reranker.clone(),
+            min_rerank_logit,
         )
     };
     // An encoder that cannot load or run would fail every call of a burst (#1066): answer by keyword and say so.
@@ -3435,6 +3454,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
         &tags,
         &anchors,
         per_session,
+        None,
         None,
     )?;
     v["lexical_fallback"] = true.into();
