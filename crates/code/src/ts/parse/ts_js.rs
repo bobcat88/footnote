@@ -320,6 +320,134 @@ pub(in crate::ts) fn is_ts_direct_rebind(s: Node, name: &str, src: &[u8]) -> boo
     false
 }
 
+/// Whether `node` is a JS/TS member assignment of an inline function to a standard DOM `on*` event handler
+/// (e.g. `script.onload = () => ...`, `el.onerror = function() {}`), which is invoked by the runtime rather than callers.
+pub(in crate::ts) fn is_dom_event_handler_assign(node: Node, name: &str) -> bool {
+    if node.kind() != "assignment_expression" {
+        return false;
+    }
+    if !node
+        .child_by_field_name("left")
+        .is_some_and(|l| l.kind() == "member_expression")
+    {
+        return false;
+    }
+    if !node
+        .child_by_field_name("right")
+        .is_some_and(|r| matches!(r.kind(), "arrow_function" | "function_expression"))
+    {
+        return false;
+    }
+    is_dom_event_handler_prop(name)
+}
+
+fn is_dom_event_handler_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "onabort"
+            | "onanimationcancel"
+            | "onanimationend"
+            | "onanimationiteration"
+            | "onanimationstart"
+            | "onbeforeunload"
+            | "onblur"
+            | "oncancel"
+            | "oncanplay"
+            | "oncanplaythrough"
+            | "onchange"
+            | "onclick"
+            | "onclose"
+            | "oncontextmenu"
+            | "oncopy"
+            | "oncut"
+            | "ondblclick"
+            | "ondrag"
+            | "ondragend"
+            | "ondragenter"
+            | "ondragleave"
+            | "ondragover"
+            | "ondragstart"
+            | "ondrop"
+            | "ondurationchange"
+            | "onended"
+            | "onerror"
+            | "onfocus"
+            | "onfocusin"
+            | "onfocusout"
+            | "onformdata"
+            | "onhashchange"
+            | "oninput"
+            | "oninvalid"
+            | "onkeydown"
+            | "onkeypress"
+            | "onkeyup"
+            | "onlanguagechange"
+            | "onload"
+            | "onloadeddata"
+            | "onloadedmetadata"
+            | "onloadend"
+            | "onloadstart"
+            | "onmessage"
+            | "onmessageerror"
+            | "onmousedown"
+            | "onmouseenter"
+            | "onmouseleave"
+            | "onmousemove"
+            | "onmouseout"
+            | "onmouseover"
+            | "onmouseup"
+            | "onoffline"
+            | "ononline"
+            | "onopen"
+            | "onpagehide"
+            | "onpageshow"
+            | "onpaste"
+            | "onpause"
+            | "onplay"
+            | "onplaying"
+            | "onpointercancel"
+            | "onpointerdown"
+            | "onpointerenter"
+            | "onpointerleave"
+            | "onpointermove"
+            | "onpointerout"
+            | "onpointerover"
+            | "onpointerup"
+            | "onpopstate"
+            | "onprogress"
+            | "onratechange"
+            | "onreadystatechange"
+            | "onrejectionhandled"
+            | "onreset"
+            | "onresize"
+            | "onscroll"
+            | "onscrollend"
+            | "onseeked"
+            | "onseeking"
+            | "onselect"
+            | "onselectionchange"
+            | "onstalled"
+            | "onstorage"
+            | "onsubmit"
+            | "onsuspend"
+            | "ontimeupdate"
+            | "ontoggle"
+            | "ontouchcancel"
+            | "ontouchend"
+            | "ontouchmove"
+            | "ontouchstart"
+            | "ontransitioncancel"
+            | "ontransitionend"
+            | "ontransitionrun"
+            | "ontransitionstart"
+            | "onunhandledrejection"
+            | "onunload"
+            | "onvolumechange"
+            | "onwaiting"
+            | "onwheel"
+    )
+}
+
 /// Fused single-pass TS/JS AST walk extracting callable fields (`public_field_definition` / `property_signature`
 /// typed with a `function_type`) and, for TypeScript/TSX, generic call expressions (`fn<T>(...)`).
 pub(in crate::ts) fn ts_callable_and_generic(

@@ -100,6 +100,7 @@ pub(in crate::ts) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<D
                             .child_by_field_name("left")
                             .filter(|l| l.kind() == "identifier")
                         && let Ok(name) = left.utf8_text(src)
+                        && !name.trim().is_empty()
                         // Only a name bound to another name (`response_class = Response`) can be called through
                         // the class; `x = 1`, `names = []` or `n = f()` are data, and ALL_CAPS ones are constants.
                         && assign.child_by_field_name("right").is_some_and(|r| {
@@ -168,6 +169,9 @@ pub(in crate::ts) fn py_value_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) 
         let Ok(name) = left.utf8_text(src) else {
             continue;
         };
+        if name.trim().is_empty() {
+            continue;
+        }
         let r = range(&left);
         let ret = assign
             .child_by_field_name("type")

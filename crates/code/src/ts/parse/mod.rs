@@ -825,9 +825,10 @@ pub(super) use rust_macros::{
     rust_tuple_variants,
 };
 pub(super) use ts_js::{
-    has_enclosing_ts_fn, is_ts_direct_rebind, ts_array_binding, ts_callable_and_generic,
-    ts_const_defs, ts_decorated_span, ts_getter_return_expr, ts_guard_instanceof,
-    ts_infer_new_return, ts_pos_instanceof, ts_resolve_type_param, ts_super_name,
+    has_enclosing_ts_fn, is_dom_event_handler_assign, is_ts_direct_rebind, ts_array_binding,
+    ts_callable_and_generic, ts_const_defs, ts_decorated_span, ts_getter_return_expr,
+    ts_guard_instanceof, ts_infer_new_return, ts_pos_instanceof, ts_resolve_type_param,
+    ts_super_name,
 };
 #[cfg(test)]
 pub(super) use type_env::generic_arg;
@@ -897,5 +898,130 @@ mod tests {
         let rb = rust_fields_query().unwrap();
         assert!(std::ptr::eq(ra, rb));
         assert!(compiled_lang(Lang::Cobol).is_none());
+    }
+
+    fn extract_lang(l: Lang, src: &str) -> FileFacts {
+        let mut compiled = Compiled::default();
+        if let Some(c) = compile(l) {
+            compiled.insert(l, c);
+        }
+        let mut worker = Worker::new();
+        extract(
+            &l,
+            src.as_bytes(),
+            &mut worker,
+            &compiled,
+            None,
+            &FxHashMap::default(),
+        )
+    }
+
+    #[test]
+    fn python_script_vars_are_not_emitted_as_types() {
+        let src = r#"from pathlib import Path
+import subprocess
+
+root = Path(__file__).resolve().parent
+cmd = ["node", "build.js"]
+r = subprocess.run(cmd)
+p = root / "index.html"
+html = p.read_text()
+css = "body {}"
+install = True
+"#;
+        let facts = extract_lang(Lang::Python, src);
+        let type_defs: Vec<&str> = facts
+            .defs
+            .iter()
+            .filter(|d| d.kind == "type")
+            .map(|d| d.name.as_str())
+            .collect();
+        assert!(
+            type_defs.is_empty(),
+            "script variables must not be kind=type: {type_defs:?}"
+        );
+        assert!(
+            facts.defs.iter().all(|d| !d.name.trim().is_empty()),
+            "blank-name def emitted"
+        );
+    }
+
+    #[test]
+    fn python_class_emits_no_blank_names_or_self_attrs() {
+        let src = r#"from pathlib import Path
+
+class InvestmentTracker:
+    FLAT_TAX_RATE = 0.314
+
+    def __init__(self, data_path: Path, book_path: Path):
+        self.data_path = data_path
+        self.book_path = book_path
+
+class :
+    pass
+
+def ():
+    pass
+"#;
+        let facts = extract_lang(Lang::Python, src);
+        let names: Vec<(&str, &str)> = facts
+            .defs
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind))
+            .collect();
+        assert!(
+            names.iter().all(|(n, _)| !n.trim().is_empty()),
+            "unexpected blank-name defs: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|(n, _)| matches!(*n, "data_path" | "book_path" | "FLAT_TAX_RATE")),
+            "class constant or self.<attr> must not be emitted as defs: {names:?}"
+        );
+        assert!(names.contains(&("InvestmentTracker", "type")), "{names:?}");
+        assert!(names.contains(&("__init__", "function")), "{names:?}");
+    }
+
+    #[test]
+    fn js_dom_event_handler_assignments_are_skipped() {
+        let src = r#"const script = document.createElement("script");
+script.onload = () => initApp();
+script.onerror = function() { reportErr(); };
+window.onmessage = () => {};
+el.onclick = () => {};
+obj.once = () => {};
+Deno.upgradeWebSocket = () => {};
+
+function foo() { return 1; }
+const bar = () => 2;
+"#;
+        let facts = extract_lang(Lang::Js, src);
+        let fns: Vec<&str> = facts
+            .defs
+            .iter()
+            .filter(|d| d.kind == "function")
+            .map(|d| d.name.as_str())
+            .collect();
+        for skipped in ["onload", "onerror", "onmessage", "onclick"] {
+            assert!(
+                !fns.contains(&skipped),
+                "DOM event handler {skipped} must not be a standalone function def: {fns:?}"
+            );
+        }
+        for kept in ["foo", "bar", "once", "upgradeWebSocket"] {
+            assert!(
+                fns.contains(&kept),
+                "expected function def {kept} to be kept: {fns:?}"
+            );
+        }
+        assert!(
+            facts.calls.iter().any(|c| c.name == "initApp"),
+            "calls inside DOM handler body should still be extracted"
+        );
+        assert!(
+            facts.calls.iter().any(|c| c.name == "reportErr"),
+            "calls inside DOM handler body should still be extracted"
+        );
     }
 }
