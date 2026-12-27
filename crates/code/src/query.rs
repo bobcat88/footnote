@@ -822,18 +822,98 @@ pub fn impact_in(
     annotated(db, impact_conn(c, name, depth, limit))
 }
 
+const MAX_IMPACT_SEEDS: usize = 10;
+
+type ImpactSeed = (i64, String, String);
+
+fn resolve_impact_seeds(
+    c: &Connection,
+    sym_name: &str,
+    qualifier: Option<&str>,
+    file_filter: Option<&str>,
+) -> Result<(Vec<ImpactSeed>, usize)> {
+    if let Some(fpath) = file_filter {
+        let total: usize = c.query_row(
+            "SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'",
+            params![sym_name, fpath],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        let start = c
+            .prepare(
+                "SELECT s.id, s.kind, f.path FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'
+                 ORDER BY f.path, s.line LIMIT ?3",
+            )?
+            .query_map(params![sym_name, fpath, MAX_IMPACT_SEEDS as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok((start, total));
+    }
+    if let Some(qual) = qualifier {
+        let mut stmt = c.prepare(
+            "SELECT s.id, s.kind, f.path, s.signature, s.scip FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 AND s.kind != 'module'
+             ORDER BY f.path, s.line",
+        )?;
+        let rows = stmt.query_map([sym_name], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            ))
+        })?;
+        let mut start = Vec::new();
+        let mut total = 0usize;
+        for row in rows {
+            let (id, kind, path, signature, scip) = row?;
+            if read::qualifier_matches(qual, &path, &signature, &scip) {
+                total += 1;
+                if start.len() < MAX_IMPACT_SEEDS {
+                    start.push((id, kind, path));
+                }
+            }
+        }
+        return Ok((start, total));
+    }
+    let total: usize = c.query_row(
+        "SELECT COUNT(*) FROM symbols s
+         WHERE s.name = ?1 AND s.kind != 'module'",
+        [sym_name],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
+    let start = c
+        .prepare(
+            "SELECT s.id, s.kind, f.path FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 AND s.kind != 'module'
+             ORDER BY f.path, s.line LIMIT ?2",
+        )?
+        .query_map(params![sym_name, MAX_IMPACT_SEEDS as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((start, total))
+}
+
 /// The impact radius of changing `name`: everything that calls it, then what calls those, up to `depth` levels, with the
 /// call's line and how the link was made (`compiler` or `resolved`). Tests on the way (a caller in a test file, named
 /// `test_*`, or marked as a test definition) are listed apart, and the affected files and blocks are counted, so an agent
-/// sees what to re-check first.
+/// sees what to re-check first. Accepts qualified targets (`path::name`, `path:name`, `Owner::name`, `Owner.name`).
 pub(crate) fn impact_conn(c: &Connection, name: &str, depth: usize, limit: usize) -> Result<Value> {
-    let start: Vec<(i64, String, String)> = c
-        .prepare(
-            "SELECT s.id, s.kind, f.path FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 AND s.kind != 'module' ORDER BY f.path, s.line LIMIT 10",
-        )?
-        .query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let (sym_name, qualifier, file_filter) = match read::parse_symbol_query(name) {
+        read::ReadTarget::Symbol {
+            name: parsed,
+            qualifier,
+            file_filter,
+        } => (parsed, qualifier, file_filter),
+        _ => (name.trim().to_string(), None, None),
+    };
+    let (start, found_total) =
+        resolve_impact_seeds(c, &sym_name, qualifier.as_deref(), file_filter.as_deref())?;
+    let truncated = found_total > start.len();
     let seeds: Vec<i64> = start.iter().map(|s| s.0).collect();
     let (callers, graded) = walk_impact_callers(c, &seeds, depth, limit)?;
     let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
@@ -844,6 +924,8 @@ pub(crate) fn impact_conn(c: &Connection, name: &str, depth: usize, limit: usize
     Ok(json!({
         "symbol": name,
         "found": start.iter().map(|s| json!({"kind": s.1, "path": s.2.replace('\\', "/")})).collect::<Vec<_>>(),
+        "found_total": found_total,
+        "truncated": truncated,
         "depth": depth.max(1),
         "callers": callers.iter().filter(|c| !c.is_test).take(limit).map(ImpactCaller::to_json).collect::<Vec<_>>(),
         "tests": callers.iter().filter(|c| c.is_test).take(limit).map(ImpactCaller::to_json).collect::<Vec<_>>(),
@@ -888,6 +970,76 @@ mod tests {
             "expected top.seed_ids to contain both 1 and 2, got {:?}",
             top.seed_ids
         );
+    }
+
+    #[test]
+    fn impact_reports_found_total_and_truncated_past_ten_defs() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        for i in 0..12 {
+            let id = i + 1;
+            let path = format!("src/m{i:02}.rs");
+            let scip = format!("scip/dup_{i}");
+            let hash = format!("h{i}");
+            c.execute(
+                "INSERT INTO files(id, path, sha256) VALUES (?1, ?2, ?3)",
+                params![id, path, hash],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+                 VALUES (?1, ?2, 'dup', 'function', 'fn dup()', ?1, 1, 3)",
+                params![id, scip],
+            )
+            .unwrap();
+        }
+
+        let v = impact_conn(&c, "dup", 2, 20).unwrap();
+        assert_eq!(v["found"].as_array().unwrap().len(), 10);
+        assert_eq!(v["found_total"], 12);
+        assert_eq!(v["truncated"], true);
+    }
+
+    #[test]
+    fn impact_accepts_owner_qualified_target_to_narrow_seeds() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/alpha.rs', 'h1'),
+                (2, 'src/beta.rs', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 'rust-analyzer crate alpha Alpha#new().', 'new', 'function', 'impl Alpha { pub fn new() -> Self }', 1, 1, 3),
+                (2, 'rust-analyzer crate beta Beta#new().', 'new', 'function', 'impl Beta { pub fn new() -> Self }', 2, 1, 3),
+                (3, 'rust-analyzer crate alpha alpha_caller().', 'alpha_caller', 'function', 'fn alpha_caller()', 1, 5, 8),
+                (4, 'rust-analyzer crate beta beta_caller().', 'beta_caller', 'function', 'fn beta_caller()', 2, 5, 8);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (1, 1, 6, 3, 'compiler'),
+                (2, 2, 6, 4, 'compiler');
+            ",
+        )
+        .unwrap();
+
+        for target in [
+            "Alpha::new",
+            "Alpha.new",
+            "src/alpha.rs::new",
+            "src/alpha.rs:new",
+        ] {
+            let v = impact_conn(&c, target, 2, 20).unwrap();
+            assert_eq!(v["found"].as_array().unwrap().len(), 1, "target={target}");
+            assert_eq!(v["found"][0]["path"], "src/alpha.rs", "target={target}");
+            assert_eq!(v["found_total"], 1, "target={target}");
+            assert_eq!(v["truncated"], false, "target={target}");
+            let names: Vec<&str> = v["callers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["alpha_caller"], "target={target}");
+        }
     }
 
     #[test]
