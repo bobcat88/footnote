@@ -5,29 +5,11 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
-## Unreleased
-
-### Added
-
-- **code:** Detect duplicate functions and repeated blocks
-- **code:** Complexity, import cycles and diff-scoped audit
-- **library:** Add footnote fetch for one-off web reads
-- **code:** Find dead symbols and add trace --cut
-- **code:** Hint at pass-through wrappers and tiny helpers
-
-### Fixed
-
-- **search:** Bound rebuild memory to one batch of text
-
-### Tests and benchmarks
-
-- **memory:** Pin superseded isolation for spread recall
-
 ## [Unreleased]
 
 ## 0.45.0 - 2026-12-27
 
-[Visual gains report](docs/releases/v0.45.0.html): tools to clean up a messy codebase (!849-!856).
+[Visual gains report](docs/releases/v0.45.0.html): tools to clean up a messy codebase (!850-!856).
 
 ### Added
 

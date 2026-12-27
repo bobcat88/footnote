@@ -935,9 +935,9 @@ pub(crate) enum Action {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Report COBOL dead-code candidates and unreferenced programs.
+    /// Report unused and test-only symbols plus COBOL dead-code candidates.
     ///
-    /// Footnote Code: intra-program reachability analysis for indexed COBOL programs, reporting unreachable paragraphs/sections and programs with zero callers in the indexed workspace.
+    /// Footnote Code: reports unreferenced, unreachable and test-only symbols across indexed languages (tagged `likely` or `perhaps` from the code graph), alongside intra-program reachability for indexed COBOL programs and unreferenced COBOL programs.
     #[cfg(feature = "code")]
     #[command(display_order = 79)]
     CodeDead {
