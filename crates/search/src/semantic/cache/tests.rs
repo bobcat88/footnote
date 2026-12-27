@@ -2069,3 +2069,223 @@ fn dense_and_rabitq_rankings_are_bit_identical_across_thread_counts() {
         );
     }
 }
+
+#[test]
+fn append_only_clean_state_skips_full_verify_and_matches_exact() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    unload();
+    let t = tempfile::tempdir().unwrap();
+    let model = make_synthetic_model(t.path(), "m-append", DIM);
+    let (id, _) = identity(&model).unwrap();
+    let cache = EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+    let mut fake = make_fake_encoder(Arc::new(AtomicUsize::new(0)));
+
+    let mut c = seed_doc_chunks(
+        &t.path().join("append_verify.db"),
+        &[
+            ("H0", "First chunk body text."),
+            ("H1", "Second chunk body text."),
+        ],
+    );
+    let mut rebuild = |c: &mut Connection| {
+        rebuild_batches_with_encoder(
+            c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+    };
+    rebuild(&mut c);
+
+    // Warm the verified cache once on the clean state.
+    let (m, fp) = matrix_with_fp(&c, &id).unwrap();
+    let _ = verified_with_fp(&c, &id, &m, Some(fp)).unwrap();
+
+    // Append one new public source + chunk (simulates a single `footnote_remember` before async embed).
+    c.execute(
+        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','memory:10','s10',1,'indexed','memory')",
+        [],
+    )
+    .unwrap();
+    let pub_src = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO chunks(source_id,heading,page,line,text) VALUES(?1,'H2',NULL,1,'new public memory')",
+        [pub_src],
+    )
+    .unwrap();
+    let pub_chunk = c.last_insert_rowid();
+
+    assert!(
+        verified_from_clean_state(&c, &id, &m).unwrap().is_none(),
+        "exact clean-state contract must still return None after append"
+    );
+    let before = FULL_VERIFY_CALLS.with(std::cell::Cell::get);
+    let v = verified_with_fp(&c, &id, &m, Some(fp)).unwrap();
+    let after = FULL_VERIFY_CALLS.with(std::cell::Cell::get);
+    assert_eq!(
+        after - before,
+        0,
+        "append-only clean write must not trigger full-text verify()"
+    );
+    let full = verify(&c, &m).unwrap();
+    assert_eq!(v.current, full.current);
+    assert_eq!(v.chunks, full.chunks);
+    assert_eq!(v.records, full.records);
+    assert!(v.chunks.contains(&pub_chunk));
+
+    // Append a personal memory and flip an existing chunk's memory to personal: both stay excluded.
+    c.execute(
+        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','memory:11','s11',1,'indexed','memory')",
+        [],
+    )
+    .unwrap();
+    let priv_src = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO chunks(source_id,heading,page,line,text) VALUES(?1,'',NULL,1,'private note')",
+        [priv_src],
+    )
+    .unwrap();
+    let priv_chunk = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(?1,'fact','personal','2026-12-27')",
+        [priv_src],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(1,'fact','personal','2026-12-27')",
+        [],
+    )
+    .unwrap();
+
+    let before = FULL_VERIFY_CALLS.with(std::cell::Cell::get);
+    let v = verified_with_fp(&c, &id, &m, Some(fp)).unwrap();
+    let after = FULL_VERIFY_CALLS.with(std::cell::Cell::get);
+    assert_eq!(after - before, 0);
+    let full = verify(&c, &m).unwrap();
+    assert_eq!(v.current, full.current);
+    assert_eq!(v.chunks, full.chunks);
+    assert_eq!(v.records, full.records);
+    assert!(!v.chunks.contains(&priv_chunk));
+    assert!(!v.chunks.contains(&1));
+    assert!(!v.current[0]);
+}
+
+#[test]
+fn append_only_clean_state_fails_closed() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    unload();
+    let t = tempfile::tempdir().unwrap();
+    let model = make_synthetic_model(t.path(), "m-append-closed", DIM);
+    let (id, _) = identity(&model).unwrap();
+    let cache = EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+    let mut fake = make_fake_encoder(Arc::new(AtomicUsize::new(0)));
+
+    let mut c = seed_doc_chunks(
+        &t.path().join("append_closed.db"),
+        &[("H0", "First body."), ("H1", "Second body.")],
+    );
+    let mut rebuild = |c: &mut Connection| {
+        rebuild_batches_with_encoder(
+            c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+    };
+    let append_chunk = |c: &Connection, text: &str| {
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,page,line,text) VALUES(1,'H',NULL,1,?1)",
+            [text],
+        )
+        .unwrap();
+    };
+
+    // 1. Update invalidates append-only fast path (dirty > 0).
+    rebuild(&mut c);
+    let m = matrix(&c, &id).unwrap();
+    append_chunk(&c, "appended");
+    assert!(
+        verified_from_append_only_clean_state(&c, &id, &m)
+            .unwrap()
+            .is_some()
+    );
+    c.execute("UPDATE chunks SET text='mutated' WHERE id=1", [])
+        .unwrap();
+    assert!(
+        verified_from_append_only_clean_state(&c, &id, &m)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Inserting a record invalidates append-only fast path.
+    rebuild(&mut c);
+    let m = matrix(&c, &id).unwrap();
+    append_chunk(&c, "appended2");
+    assert!(
+        verified_from_append_only_clean_state(&c, &id, &m)
+            .unwrap()
+            .is_some()
+    );
+    c.execute(
+        "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES('fp1','{}','sha','validated',1)",
+        [],
+    )
+    .unwrap();
+    assert!(
+        verified_from_append_only_clean_state(&c, &id, &m)
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Dropped dirty trigger invalidates append-only fast path.
+    rebuild(&mut c);
+    let m = matrix(&c, &id).unwrap();
+    append_chunk(&c, "appended3");
+    let trig_sql: String = c
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name='embedding_state_dirty_chunks_u'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.execute_batch("DROP TRIGGER embedding_state_dirty_chunks_u")
+        .unwrap();
+    assert!(
+        verified_from_append_only_clean_state(&c, &id, &m)
+            .unwrap()
+            .is_none()
+    );
+    c.execute_batch(&trig_sql).unwrap();
+    assert!(
+        verified_from_append_only_clean_state(&c, &id, &m)
+            .unwrap()
+            .is_some()
+    );
+
+    // 4. Manual insert at or below stored max_chunk_id (gap-fill) invalidates append-only fast path.
+    c.execute("DELETE FROM chunks WHERE id=1", []).unwrap();
+    rebuild(&mut c);
+    let m = matrix(&c, &id).unwrap();
+    append_chunk(&c, "tail");
+    assert!(
+        verified_from_append_only_clean_state(&c, &id, &m)
+            .unwrap()
+            .is_some()
+    );
+    c.execute(
+        "INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'H',NULL,1,'gap-fill')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        verified_from_append_only_clean_state(&c, &id, &m)
+            .unwrap()
+            .is_none()
+    );
+}
