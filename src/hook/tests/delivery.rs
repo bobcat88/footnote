@@ -2760,7 +2760,8 @@ fn stalled_daemon_probe_coalesces_consecutive_probes_without_waiting() {
     // simulate a stalled probe directly by setting backoff via a failing/timed-out probe or verifying
     // that once `skip_until_ms` is armed, `recall_with_skip` skips the daemon probe completely.
     let _ = first;
-    skip_until_ms.store(10_000, Ordering::Relaxed);
+    // This local backoff must remain armed even in a long-lived libtest process.
+    skip_until_ms.store(u64::MAX, Ordering::Relaxed);
     let started = std::time::Instant::now();
     let res = crate::hook::daemon::recall_with_skip(
         &s,
