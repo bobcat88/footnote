@@ -544,6 +544,7 @@ pub(crate) fn preview_index_with_limits(
 
     let started = std::time::Instant::now();
     let mut builder = ignore::WalkBuilder::new(&canon);
+    let walk_root = canon.clone();
     builder
         .hidden(false)
         .follow_links(false)
@@ -551,7 +552,7 @@ pub(crate) fn preview_index_with_limits(
         .git_global(false)
         .git_exclude(true)
         .require_git(false)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
             if entry.depth() == 0 {
                 return true;
             }
@@ -561,6 +562,10 @@ pub(crate) fn preview_index_with_limits(
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
             if !is_dir {
                 return true;
+            }
+            // A linked worktree of a repo under the root duplicates it (#1147).
+            if footnote_code::is_sibling_linked_worktree(entry.path(), &walk_root) {
+                return false;
             }
             let name = entry.file_name().to_string_lossy();
             !(name.starts_with('.') || PREVIEW_SKIP_DIRS.contains(&name.as_ref()))

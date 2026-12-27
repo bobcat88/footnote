@@ -57,7 +57,7 @@ pub use ts::cpp_plugin::load_cpp_language_from;
 pub use ts::cpp_plugin::{
     LANG_CPP_ABI_VERSION, LANG_CPP_ASSET, LANG_CPP_PLUGIN_ID, detect_cpp_sources, plugin_path_in,
 };
-pub use ts::{import_counts, imports, imports_in_source, pypi_name};
+pub use ts::{import_counts, imports, imports_in_source, is_sibling_linked_worktree, pypi_name};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};

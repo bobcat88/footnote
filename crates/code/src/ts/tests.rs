@@ -5112,3 +5112,102 @@ fn resolve_and_rewrite_js_alias_supports_extends_baseurl_and_fails_closed() {
     );
     assert!(err_exact.is_err(), "exact alias rewrite must fail closed");
 }
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #1147: `<umbrella>/app` (real repo) and its linked worktree `<umbrella>/app-wip`.
+fn umbrella_with_linked_worktree() -> tempfile::TempDir {
+    let t = tempfile::tempdir().unwrap();
+    let app = t.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("main.py"), "def run():\n    pass\n").unwrap();
+    git_in(&app, &["init", "-q"]);
+    git_in(&app, &["add", "main.py"]);
+    git_in(&app, &["commit", "-q", "-m", "init"]);
+    git_in(
+        &app,
+        &["worktree", "add", "-q", "--detach", "../app-wip", "HEAD"],
+    );
+    assert!(t.path().join("app-wip/.git").is_file());
+    t
+}
+
+#[test]
+fn sibling_linked_worktree_is_not_indexed_as_a_duplicate_project() {
+    let t = umbrella_with_linked_worktree();
+    let walked = walk_candidates(t.path());
+    assert!(walked.iter().any(|p| p == "app/main.py"), "{walked:?}");
+    assert!(
+        !walked.iter().any(|p| p.starts_with("app-wip/")),
+        "linked worktree must be skipped: {walked:?}"
+    );
+    let (docs, _) = index(t.path(), "demo").unwrap();
+    let paths: Vec<&str> = docs.iter().map(|d| d.path.as_str()).collect();
+    assert_eq!(paths, ["app/main.py"], "no duplicate files or symbols");
+}
+
+#[test]
+fn linked_worktree_as_root_nested_repos_and_submodules_still_index() {
+    let t = umbrella_with_linked_worktree();
+    // Indexing the linked worktree directly (depth 0) keeps working.
+    let direct = walk_candidates(&t.path().join("app-wip"));
+    assert!(direct.iter().any(|p| p == "main.py"), "{direct:?}");
+    // An independent nested repo with a `.git` directory is indexed.
+    let nested = t.path().join("svc");
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+    std::fs::write(nested.join("lib.py"), "def f():\n    pass\n").unwrap();
+    // A submodule's `.git` file points into `.git/modules/`, never `.git/worktrees/`.
+    let sub = t.path().join("app/subrepo");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("v.py"), "def v():\n    pass\n").unwrap();
+    std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/subrepo\n").unwrap();
+    std::fs::create_dir_all(t.path().join("app/.git/modules/subrepo")).unwrap();
+    let walked = walk_candidates(t.path());
+    assert!(walked.iter().any(|p| p == "svc/lib.py"), "{walked:?}");
+    assert!(walked.iter().any(|p| p == "app/subrepo/v.py"), "{walked:?}");
+    assert!(
+        !walked.iter().any(|p| p.starts_with("app-wip/")),
+        "{walked:?}"
+    );
+}
+
+#[test]
+fn sibling_worktree_predicate_checks_gitdir_shape_and_containment() {
+    let t = umbrella_with_linked_worktree();
+    let canon = std::fs::canonicalize(t.path()).unwrap();
+    let wip = canon.join("app-wip");
+    assert!(is_sibling_linked_worktree(&wip, &canon));
+    assert!(!is_sibling_linked_worktree(&wip, &wip), "root itself");
+    assert!(
+        !is_sibling_linked_worktree(&canon.join("app"), &canon),
+        ".git is a dir"
+    );
+    // The main repo lives outside the root: not a sibling.
+    assert!(!is_sibling_linked_worktree(&wip, &canon.join("app-wip")));
+    assert!(!is_sibling_linked_worktree(&wip, &canon.join("other")));
+    // `.git/modules/` is a submodule, a relative `gitdir` resolves against the folder, `\` is accepted.
+    let fake = canon.join("fake");
+    std::fs::create_dir_all(&fake).unwrap();
+    for (line, want) in [
+        ("gitdir: ../app/.git/worktrees/app-wip", true),
+        ("gitdir: ..\\app\\.git\\worktrees\\app-wip", true),
+        ("gitdir: ../app/.git/modules/app-wip", false),
+        ("gitdir: ../app/.git/worktrees", false),
+        ("not a gitdir line", false),
+    ] {
+        std::fs::write(fake.join(".git"), format!("{line}\n")).unwrap();
+        assert_eq!(is_sibling_linked_worktree(&fake, &canon), want, "{line}");
+    }
+}
