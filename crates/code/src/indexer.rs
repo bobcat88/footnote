@@ -1253,21 +1253,9 @@ pub(crate) fn write(
     )
 }
 
-/// Depth-2 block prefix matching `src/hook/workspace.rs::code_block_depth2`.
+/// Module block prefix matching `src/hook/workspace.rs::code_block_depth2`.
 pub(crate) fn code_block_depth2(path: &str) -> std::borrow::Cow<'_, str> {
-    let mut seps = path.match_indices(['/', '\\']);
-    let Some((first, _)) = seps.next() else {
-        return std::borrow::Cow::Borrowed(".");
-    };
-    let end = seps.next().map_or(first, |(second, _)| second);
-    let prefix = &path[..end];
-    if prefix.is_empty() {
-        std::borrow::Cow::Borrowed(".")
-    } else if prefix.contains('\\') {
-        std::borrow::Cow::Owned(prefix.replace('\\', "/"))
-    } else {
-        std::borrow::Cow::Borrowed(prefix)
-    }
+    std::borrow::Cow::Owned(crate::modules::module_block(path, 2))
 }
 
 /// `write`, where `known` maps the files the parser has just read (through the same link and root checks) to their hash, so

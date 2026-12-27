@@ -1750,7 +1750,7 @@ export async function triggerSync() {
             .unwrap_or_else(|| panic!("missing block {name}: {map}"))
     };
     assert_eq!(block("crates/pyext")["language"], "rust");
-    assert_eq!(block("src-tauri/src")["language"], "rust");
+    assert_eq!(block("src-tauri")["language"], "rust");
     assert_eq!(block("frontend")["language"], "typescript");
     let pyapp_langs = block("pyapp")["languages"].as_array().unwrap();
     assert_eq!(pyapp_langs.len(), 2, "{pyapp_langs:?}");
@@ -1778,13 +1778,13 @@ export async function triggerSync() {
         "{pyo3}"
     );
 
-    let tauri = find_bridge("frontend", "src-tauri/src", "tauri_ipc");
+    let tauri = find_bridge("frontend", "src-tauri", "tauri_ipc");
     assert_eq!(tauri["items"], json!(["sync_orders"]));
 
-    let http = find_bridge("frontend", "src-tauri/src", "http_route");
+    let http = find_bridge("frontend", "src-tauri", "http_route");
     assert_eq!(http["items"], json!(["POST /v1/orders"]));
 
-    let sql = find_bridge("src-tauri/src", "pyapp", "sql_table");
+    let sql = find_bridge("src-tauri", "pyapp", "sql_table");
     assert_eq!(sql["items"], json!(["orders"]));
 }
 

@@ -1,6 +1,5 @@
 use super::{
-    GuardReason, ImpactCaller, annotated, block, open_reader, origin, read, stakes,
-    walk_impact_callers,
+    GuardReason, ImpactCaller, annotated, open_reader, origin, read, stakes, walk_impact_callers,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -704,7 +703,10 @@ pub fn impact_from_diff(
     let (callers, graded) = walk_impact_callers(&c, &seeds, depth, limit)?;
 
     let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
-    let blocks: std::collections::BTreeSet<String> = files.iter().map(|f| block(f, 2)).collect();
+    let blocks: std::collections::BTreeSet<String> = files
+        .iter()
+        .map(|f| crate::modules::module_block(f, 2))
+        .collect();
     let ext_callers: Vec<Value> = callers
         .iter()
         .filter(|c| !c.is_test)

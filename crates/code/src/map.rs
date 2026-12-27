@@ -87,14 +87,9 @@ pub(crate) fn class(package: &str) -> Option<&'static str> {
 }
 
 /// The block a file belongs to: the first `depth` folders of its path (`.` for files at the root).
+#[cfg(test)]
 pub(crate) fn block(path: &str, depth: usize) -> String {
-    let parts: Vec<&str> = path.split(['/', '\\']).collect();
-    let dirs = &parts[..parts.len() - 1];
-    if dirs.is_empty() {
-        ".".into()
-    } else {
-        dirs[..depth.min(dirs.len())].join("/")
-    }
+    crate::modules::raw_block(path, depth)
 }
 
 /// What a block says it is, as its author wrote it: the `description` of the manifest in its folder (or, for a `src` or
@@ -235,6 +230,8 @@ pub(crate) fn map_conn(c: &Connection, depth: usize, inside: Option<&str>) -> Re
     let mut blocks: HashMap<i64, String> = HashMap::new();
     let mut file_paths: HashMap<i64, String> = HashMap::new();
     let mut file_to_block: HashMap<String, String> = HashMap::new();
+    let mut display_names: HashMap<String, String> = HashMap::new();
+    let mut raw_files: Vec<(i64, String)> = Vec::new();
     let mut q = c.prepare("SELECT id, path FROM files")?;
     for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
         let (id, p) = r?;
@@ -242,14 +239,26 @@ pub(crate) fn map_conn(c: &Connection, depth: usize, inside: Option<&str>) -> Re
         if ts::is_ignored_rel(&ig, &norm) {
             continue;
         }
-        match &inside {
-            None => {
-                let blk = block(&norm, depth);
+        raw_files.push((id, norm));
+    }
+    match &inside {
+        None => {
+            let norm_paths: Vec<String> = raw_files.iter().map(|(_, p)| p.clone()).collect();
+            let resolver = crate::modules::ModuleResolver::from_root(Path::new(&root), depth);
+            let (resolved, labels) = resolver.resolve_all(&norm_paths);
+            display_names = labels;
+            for (id, norm) in raw_files {
+                let blk = resolved
+                    .get(&norm)
+                    .cloned()
+                    .unwrap_or_else(|| crate::modules::module_block(&norm, depth));
                 file_to_block.insert(norm.clone(), blk.clone());
                 file_paths.insert(id, norm);
                 blocks.insert(id, blk);
             }
-            Some(pre) => {
+        }
+        Some(pre) => {
+            for (id, norm) in raw_files {
                 if norm.starts_with(pre.as_str()) {
                     file_to_block.insert(norm.clone(), norm.clone());
                     file_paths.insert(id, norm.clone());
@@ -362,9 +371,14 @@ pub(crate) fn map_conn(c: &Connection, depth: usize, inside: Option<&str>) -> Re
                 let (doc, lines) = file_doc(&guard, b);
                 v["lines"] = json!(lines);
                 v["description"] = json!(doc);
-            } else if let Some((d, from)) = block_description(&guard, b) {
-                v["description"] = json!(d);
-                v["described_in"] = json!(from);
+            } else {
+                if let Some(label) = display_names.get(*b) {
+                    v["display_name"] = json!(label);
+                }
+                if let Some((d, from)) = block_description(&guard, b) {
+                    v["description"] = json!(d);
+                    v["described_in"] = json!(from);
+                }
             }
             v
         }).collect::<Vec<_>>(),

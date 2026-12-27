@@ -6,6 +6,7 @@ import {
   LANG_LAYOUT_MODES,
   bridgeKindLabel,
   closure,
+  disambiguateLabels,
   engineLevel,
   filesLevel,
   langLabel,
@@ -345,4 +346,29 @@ test("filesLevel drops dangling map.links outside fileIds", () => {
     "src",
   );
   assert.deepEqual(L.edges.map((e) => [e.from, e.to]), [["src/a.js", "src/b.js"]]);
+});
+
+test("engineLevel prefers display_name and disambiguates colliding leaf names", () => {
+  const L = engineLevel({
+    blocks: [
+      { name: "libs/alpha", display_name: "alpha", files: 3, symbols: 10 },
+      { name: "a/core", files: 2, symbols: 8 },
+      { name: "b/core", files: 2, symbols: 7 },
+      { name: "foo/src", files: 2, symbols: 6 },
+      { name: "bar/src", files: 2, symbols: 5 },
+    ],
+    links: [],
+    outside: [],
+  });
+  const byId = Object.fromEntries(L.nodes.map((n) => [n.id, n.title]));
+  assert.equal(byId["libs/alpha"], "alpha");
+  assert.equal(byId["a/core"], "a/core");
+  assert.equal(byId["b/core"], "b/core");
+  assert.equal(byId["foo/src"], "foo/src");
+  assert.equal(byId["bar/src"], "bar/src");
+
+  const labels = disambiguateLabels(["x/y/core", "x/z/core", "other/worker"]);
+  assert.equal(labels.get("x/y/core"), "y/core");
+  assert.equal(labels.get("x/z/core"), "z/core");
+  assert.equal(labels.get("other/worker"), "worker");
 });

@@ -31,19 +31,7 @@ pub(crate) struct CodeGraphSummary {
 #[cfg(feature = "code")]
 #[must_use]
 pub(super) fn code_block_depth2(path: &str) -> std::borrow::Cow<'_, str> {
-    let mut seps = path.match_indices(['/', '\\']);
-    let Some((first, _)) = seps.next() else {
-        return std::borrow::Cow::Borrowed(".");
-    };
-    let end = seps.next().map_or(first, |(second, _)| second);
-    let prefix = &path[..end];
-    if prefix.is_empty() {
-        std::borrow::Cow::Borrowed(".")
-    } else if prefix.contains('\\') {
-        std::borrow::Cow::Owned(prefix.replace('\\', "/"))
-    } else {
-        std::borrow::Cow::Borrowed(prefix)
-    }
+    std::borrow::Cow::Owned(footnote_code::module_block(path, 2))
 }
 
 #[cfg(feature = "code")]
