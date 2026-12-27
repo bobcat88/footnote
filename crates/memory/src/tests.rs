@@ -739,6 +739,54 @@ fn ppr_never_crosses_scope_or_meta_tag() {
 }
 
 #[test]
+fn spreads_never_return_or_bridge_through_superseded_memories() {
+    let (_dir, mut c) = test_db();
+    let old = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Orchard primary gateway listens on port 8080.", "kind": "fact", "scope": "alpha",
+             "observed_at": "2026-11-20", "code": ["src/gateway.rs"], "tags": ["zeta-cluster"]}
+        ]),
+    )[0];
+    let new = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Orchard primary gateway listens on port 9090.", "kind": "fact", "scope": "alpha",
+             "observed_at": "2026-12-01", "code": ["src/gateway.rs"], "supersedes": old}
+        ]),
+    )[0];
+    let siblings = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "TLS certificates rotate every ninety days.", "kind": "fact", "scope": "alpha",
+             "observed_at": "2026-11-20", "code": ["src/gateway.rs"]},
+            {"text": "Certbot renewals run from the ops runner.", "kind": "fact", "scope": "alpha",
+             "observed_at": "2026-11-20", "tags": ["zeta-cluster"]}
+        ]),
+    );
+    for cfg in [
+        super::ActivationConfig::DEFAULT,
+        ppr_config(super::PprParams::DEFAULT),
+    ] {
+        let got = result_ids(
+            &super::recall_with_config(
+                &c,
+                "orchard primary gateway",
+                Some("alpha"),
+                10,
+                &[],
+                &[],
+                cfg,
+            )
+            .unwrap(),
+        );
+        assert!(!got.contains(&old), "{:?}: {got:?}", cfg.spread);
+        assert!(got.contains(&new), "{:?}: {got:?}", cfg.spread);
+        assert!(got.contains(&siblings[0]), "{:?}: {got:?}", cfg.spread);
+    }
+}
+
+#[test]
 fn ppr_seed_gets_no_self_mass() {
     let (_dir, mut c) = test_db();
     let ids = gateway_fixture(&mut c);
