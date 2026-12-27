@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Sign release files with Ed25519 and check the signatures (#560).
 
-Writes `<file>.sig` beside each `--file` in the `footnote-sig-v1` format that `src/signing.rs` verifies:
+Writes `<file>.sig` beside each `--file` in the `footnote-sig-v2` format that `src/signing.rs` verifies (#1131):
 
-    footnote-sig-v1
+    footnote-sig-v2
     key_id=<first 8 bytes of SHA-256 of the raw public key, hex>
     asset=<file name>
     version=<version, no leading v>
+    timestamp=<Unix seconds at signing, decimal, no leading zeros>
     sha256=<file SHA-256, hex>
-    sig=<Ed25519 signature over the five lines above, each with its LF, hex>
+    sig=<Ed25519 signature over the six lines above, each with its LF, hex>
+
+`--legacy-v1` writes the old format without the timestamp line; `--verify` accepts both formats.
+`--timestamp N` overrides the signing time (reproducible output).
 
 Sign:   sign_release.py --key-env RELEASE_SIGNING_KEY --version 1.2.3 --file a.exe [--file b.dll]
 Verify: sign_release.py --verify --pubkey <64 hex> --version 1.2.3 --file a.exe [--file b.dll]
@@ -28,6 +32,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -35,6 +40,7 @@ import _common  # noqa: E402
 from _common import file_sha256  # noqa: E402
 
 FORMAT = "footnote-sig-v1"
+FORMAT_V2 = "footnote-sig-v2"
 V1_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 V2_PREFIX = bytes.fromhex("3053020101300506032b657004220420")
 V2_PUBLIC_TAG = bytes.fromhex("a123032100")
@@ -61,8 +67,12 @@ def check_asset(asset: str) -> str:
     return asset
 
 
-def payload(kid: str, asset: str, version: str, sha256: str) -> bytes:
-    return f"{FORMAT}\nkey_id={kid}\nasset={asset}\nversion={version}\nsha256={sha256}\n".encode("ascii")
+def payload(kid: str, asset: str, version: str, sha256: str, timestamp: int | None = None) -> bytes:
+    """The signed bytes: v1 when `timestamp` is None, else v2 with a `timestamp=` line after `version=`."""
+    if timestamp is None:
+        return f"{FORMAT}\nkey_id={kid}\nasset={asset}\nversion={version}\nsha256={sha256}\n".encode("ascii")
+    head = f"{FORMAT_V2}\nkey_id={kid}\nasset={asset}\nversion={version}\n"
+    return f"{head}timestamp={timestamp}\nsha256={sha256}\n".encode("ascii")
 
 
 def seed_from_pkcs8(text: str) -> tuple[bytes, bytes | None]:
@@ -105,8 +115,16 @@ def openssl(*args: str) -> bytes:
     return done.stdout
 
 
-def sign_files(key_text: str, version: str, files: list[Path]) -> list[Path]:
+def sign_files(
+    key_text: str, version: str, files: list[Path], *, timestamp: int | None = None, legacy_v1: bool = False
+) -> list[Path]:
     version = normalize_version(version)
+    if legacy_v1:
+        timestamp = None
+    elif timestamp is None:
+        timestamp = int(time.time())
+    if timestamp is not None and not 0 < timestamp < 10**12:
+        raise SignError("the timestamp must be Unix seconds")
     seed, carried_public = seed_from_pkcs8(key_text)
     written = []
     with tempfile.TemporaryDirectory(prefix="footnote-sign-") as tmp:
@@ -123,7 +141,7 @@ def sign_files(key_text: str, version: str, files: list[Path]) -> list[Path]:
             kid = key_id(public)
             for path in files:
                 asset = check_asset(path.name)
-                signed = payload(kid, asset, version, file_sha256(path))
+                signed = payload(kid, asset, version, file_sha256(path), timestamp)
                 msg = private_file(work, "payload.bin", signed)
                 sig = openssl("pkeyutl", "-sign", "-inkey", str(key_pem), "-rawin", "-in", str(msg))
                 msg.unlink()
@@ -145,14 +163,19 @@ def parse_sig(text: bytes) -> dict[str, str]:
         lines = text[:-1].decode("ascii").split("\n")
     except UnicodeDecodeError:
         raise SignError("malformed signature file") from None
+    v2 = lines[0] == FORMAT_V2
     names = ["key_id", "asset", "version", "sha256", "sig"]
-    if len(lines) != 6 or lines[0] != FORMAT:
+    if v2:
+        names.insert(3, "timestamp")
+    if lines[0] not in (FORMAT, FORMAT_V2) or len(lines) != len(names) + 1:
         raise SignError("malformed signature file")
     fields = {}
     for name, line in zip(names, lines[1:]):
         if not line.startswith(name + "="):
             raise SignError("malformed signature file")
         fields[name] = line[len(name) + 1 :]
+    if v2 and not re.fullmatch(r"0|[1-9][0-9]{0,11}", fields["timestamp"]):
+        raise SignError("malformed signature file")
     return fields
 
 
@@ -178,7 +201,8 @@ def verify_files(public_hex: str, version: str, files: list[Path]) -> None:
             if not re.fullmatch(r"[0-9a-f]{128}", f["sig"]):
                 raise SignError(f"{sig_path.name}: malformed sig")
             msg = work / "payload.bin"
-            msg.write_bytes(payload(f["key_id"], f["asset"], f["version"], f["sha256"]))
+            ts = int(f["timestamp"]) if "timestamp" in f else None
+            msg.write_bytes(payload(f["key_id"], f["asset"], f["version"], f["sha256"], ts))
             sig = work / "sig.bin"
             sig.write_bytes(bytes.fromhex(f["sig"]))
             try:
@@ -194,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
     key = ap.add_mutually_exclusive_group()
     key.add_argument("--key-env", help="environment variable holding the private key hex")
     key.add_argument("--key-file", type=Path, help="file holding the private key hex")
+    ap.add_argument("--legacy-v1", action="store_true", help="write the old footnote-sig-v1 format (no timestamp)")
+    ap.add_argument("--timestamp", type=int, help="signing time in Unix seconds (default: now)")
     ap.add_argument("--verify", action="store_true", help="check existing .sig files instead of signing")
     ap.add_argument("--pubkey", help="raw Ed25519 public key, 64 hex characters (with --verify)")
     args = ap.parse_args(argv)
@@ -219,7 +245,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise SignError(f"cannot read key file {args.key_file}: {e}") from None
         else:
             raise SignError("signing needs --key-env or --key-file")
-        for out in sign_files(key_text, args.version, args.file):
+        for out in sign_files(
+            key_text, args.version, args.file, timestamp=args.timestamp, legacy_v1=args.legacy_v1
+        ):
             print(f"wrote {out}")
         return 0
     except SignError as e:

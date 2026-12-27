@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -56,8 +57,10 @@ class SignReleaseTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def sign(self, *files: Path, version: str = "v1.2.3") -> int:
+    def sign(self, *files: Path, version: str = "v1.2.3", legacy_v1: bool = False) -> int:
         args = ["--key-file", str(self.keyfile), "--version", version]
+        if legacy_v1:
+            args.append("--legacy-v1")
         for f in files:
             args += ["--file", str(f)]
         return run(*args)[0]
@@ -73,7 +76,7 @@ class SignReleaseTests(unittest.TestCase):
         empty.parent.mkdir()
         empty.write_bytes(b"")
         self.keyfile.write_text(sign_release.V1_PREFIX.hex() + GOLDEN_SEED, encoding="ascii")
-        self.assertEqual(self.sign(empty), 0)
+        self.assertEqual(self.sign(empty, legacy_v1=True), 0)
         self.assertEqual(empty.with_name(empty.name + ".sig").read_bytes(), GOLDEN.read_bytes())
         self.assertEqual(self.verify(empty, public=GOLDEN_PUBLIC)[0], 0)
 
@@ -81,8 +84,31 @@ class SignReleaseTests(unittest.TestCase):
         self.assertEqual(self.sign(self.exe, self.dll), 0)
         sig = (self.dir / (self.exe.name + ".sig")).read_bytes()
         self.assertNotIn(b"\r", sig)
-        self.assertEqual(len(sig.split(b"\n")), 7)
+        self.assertEqual(len(sig.split(b"\n")), 8)
         self.assertEqual(self.verify(self.exe, self.dll)[0], 0)
+
+    def test_signing_emits_v2_with_a_timestamp_and_verifies(self) -> None:
+        before = int(time.time())
+        self.assertEqual(self.sign(self.exe), 0)
+        lines = (self.dir / (self.exe.name + ".sig")).read_text(encoding="ascii").split("\n")
+        self.assertEqual(lines[0], "footnote-sig-v2")
+        self.assertTrue(lines[4].startswith("timestamp="), lines)
+        self.assertGreaterEqual(int(lines[4].split("=", 1)[1]), before)
+        self.assertEqual(self.verify(self.exe)[0], 0)
+
+    def test_timestamp_is_signed_and_legacy_v1_still_verifies(self) -> None:
+        self.assertEqual(self.sign(self.exe), 0)
+        sig_path = self.dir / (self.exe.name + ".sig")
+        text = sig_path.read_text(encoding="ascii")
+        ts = text.split("timestamp=")[1].split("\n")[0]
+        edited = text.replace("timestamp=" + ts, "timestamp=" + str(int(ts) - 1))
+        sig_path.write_text(edited, encoding="ascii", newline="\n")
+        code, err = self.verify(self.exe)
+        self.assertEqual(code, 1)
+        self.assertIn("does not verify", err)
+        self.assertEqual(self.sign(self.exe, legacy_v1=True), 0)
+        self.assertTrue(sig_path.read_text(encoding="ascii").startswith("footnote-sig-v1\n"))
+        self.assertEqual(self.verify(self.exe)[0], 0)
 
     def test_v2_key_with_embedded_public_key_signs(self) -> None:
         v2 = sign_release.V2_PREFIX.hex() + self.key[32:] + sign_release.V2_PUBLIC_TAG.hex() + self.public

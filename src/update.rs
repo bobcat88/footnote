@@ -591,6 +591,7 @@ pub(crate) fn download_with(
         release_api_url,
         fallback.as_deref(),
         current,
+        env!("CARGO_PKG_VERSION"),
         pinned_keys,
         revoked_ids,
     )
@@ -601,13 +602,23 @@ fn download_with_fallback(
     primary_url: &str,
     fallback_url: Option<&str>,
     current: &str,
+    engine: &str,
     pinned_keys: &[&str],
     revoked_ids: &[&str],
 ) -> Result<Value> {
     // The newest signature timestamp verified so far: a mirror may not offer less than the primary already proved exists.
     let mut floor = 0;
-    let mut attempt =
-        |url: &str| download_attempt(state, url, current, pinned_keys, revoked_ids, &mut floor);
+    let mut attempt = |url: &str| {
+        download_attempt(
+            state,
+            url,
+            current,
+            engine,
+            pinned_keys,
+            revoked_ids,
+            &mut floor,
+        )
+    };
     match attempt(primary_url) {
         Ok(out) => Ok(out),
         Err(AttemptError::Fatal(err)) => Err(err),
@@ -663,6 +674,7 @@ fn download_attempt(
     state: &Path,
     release_api_url: &str,
     current: &str,
+    engine: &str,
     pinned_keys: &[&str],
     revoked_ids: &[&str],
     seen_floor: &mut u64,
@@ -677,6 +689,12 @@ fn download_attempt(
     })?;
     if !newer(&version, current) {
         return Ok(json!({"up_to_date": true, "installed": current, "latest": version}));
+    }
+    // current is the lower of engine and launcher (for the prompt); never install below the running engine (#1131).
+    if newer(engine, &version) {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "refusing a downgrade: release {version} is older than the installed engine {engine}"
+        )));
     }
     let asset = asset
         .context("this release has no Windows installer")
@@ -1323,6 +1341,7 @@ mod tests {
             &format!("{}/release", primary_down.base),
             Some(&format!("{}/release", mirror_ok.base)),
             "0.1.0",
+            "0.1.0",
             &[public.as_str()],
             &[],
         )
@@ -1341,6 +1360,7 @@ mod tests {
             &format!("{}/release", tampered_primary.base),
             Some(&format!("{}/release", untouched_mirror.base)),
             "0.1.0",
+            "0.1.0",
             &[public.as_str()],
             &[],
         )
@@ -1354,6 +1374,41 @@ mod tests {
             "mirror must not be called after invalid signature: {:?}",
             untouched_mirror.hits()
         );
+    }
+
+    #[test]
+    fn a_signed_release_older_than_the_engine_is_refused_even_when_current_is_lower() {
+        let (pkcs8, public) = keypair();
+        let server = release(GENUINE, Some(signed(&pkcs8, GENUINE, NAME, "9.9.9")), None);
+        let url = format!("{}/release", server.base);
+        // The launcher is old (current 0.1.0) but the engine is 10.0.0: a validly signed 9.9.9 is a downgrade.
+        let t = tempfile::tempdir().unwrap();
+        let err = super::download_with_fallback(
+            t.path(),
+            &url,
+            None,
+            "0.1.0",
+            "10.0.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("downgrade"), "{err:#}");
+        assert!(updates_is_clean(t.path()));
+        assert!(!server.hits().contains(&"/exe".to_string()));
+        // A signed release newer than the engine is still accepted.
+        let t = tempfile::tempdir().unwrap();
+        let out = super::download_with_fallback(
+            t.path(),
+            &url,
+            None,
+            "0.1.0",
+            "9.9.8",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(out["version"], "9.9.9");
     }
 
     fn signed_v2(pkcs8: &[u8], bytes: &[u8], asset: &str, version: &str, timestamp: u64) -> String {
@@ -1422,6 +1477,7 @@ mod tests {
             &format!("{}/release", v2_old_server.base),
             Some(&format!("{}/release", untouched_mirror.base)),
             "0.1.0",
+            "0.1.0",
             &[public.as_str()],
             &[],
         )
@@ -1441,6 +1497,7 @@ mod tests {
             t.path(),
             &format!("{}/release", v1_downgrade_server.base),
             Some(&format!("{}/release", untouched_mirror.base)),
+            "0.1.0",
             "0.1.0",
             &[public.as_str()],
             &[],
@@ -1492,6 +1549,7 @@ mod tests {
                 &format!("{}/release", primary.base),
                 Some(&format!("{}/release", mirror.base)),
                 "0.1.0",
+                "0.1.0",
                 &[public.as_str()],
                 &[],
             )
@@ -1528,6 +1586,7 @@ mod tests {
                     t.path(),
                     &format!("{}/release", server.base),
                     Some(&format!("{}/release", untouched_mirror.base)),
+                    "0.1.0",
                     "0.1.0",
                     &[public.as_str()],
                     &[],
@@ -1578,6 +1637,7 @@ mod tests {
             t.path(),
             &format!("{}/release", server.base),
             Some(&format!("{}/release", untouched_mirror.base)),
+            "0.1.0",
             "0.1.0",
             &[public.as_str()],
             &[],
@@ -1763,6 +1823,7 @@ mod tests {
             &format!("{}/release", rel1.base),
             Some(&mirror_url),
             "0.1.0",
+            "0.1.0",
             &[public.as_str()],
             &[],
         )
@@ -1819,6 +1880,7 @@ mod tests {
             t2.path(),
             &format!("{}/release", rel2.base),
             Some(&mirror_url),
+            "0.1.0",
             "0.1.0",
             &[public.as_str()],
             &[],
