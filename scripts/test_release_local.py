@@ -1408,12 +1408,13 @@ class TestReleaseLocal(unittest.TestCase):
                 (out / "footnote-lang-cpp-x86_64-unknown-linux-gnu.so").write_bytes(b"elf")
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
-            produced = release_local.build_linux_plugins(
-                root,
-                out,
-                which_fn=lambda name: r"C:\Windows\System32\wsl.exe" if name in ("wsl", "wsl.exe") else None,
-                runner=fake_runner,
-            )
+            with mock.patch.dict("os.environ", {"FOOTNOTE_WSL_DISTRO": ""}, clear=False):
+                produced = release_local.build_linux_plugins(
+                    root,
+                    out,
+                    which_fn=lambda name: r"C:\Windows\System32\wsl.exe" if name in ("wsl", "wsl.exe") else None,
+                    runner=fake_runner,
+                )
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][:4], ["wsl", "-e", "bash", "-lc"])
             self.assertIn("libllama-common", calls[0][4])
@@ -1425,6 +1426,17 @@ class TestReleaseLocal(unittest.TestCase):
                     "libggml-cpu-x64.so",
                 ],
             )
+
+            with mock.patch.dict("os.environ", {"FOOTNOTE_WSL_DISTRO": "Ubuntu-24.04"}, clear=False):
+                release_local.build_linux_plugins(
+                    root,
+                    out,
+                    which_fn=lambda name: r"C:\Windows\System32\wsl.exe" if name in ("wsl", "wsl.exe") else None,
+                    runner=fake_runner,
+                )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][:6], ["wsl", "-d", "Ubuntu-24.04", "-e", "bash", "-lc"])
+            self.assertIn("libllama-common", calls[1][6])
 
             with self.assertRaises(release_local.ReleaseError):
                 release_local.build_linux_plugins(root, out, which_fn=lambda _: None, runner=fake_runner)
