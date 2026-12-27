@@ -2,7 +2,7 @@ use super::discovery::{Guard, inventory, robots, sitemap};
 use super::html::extract_page_text;
 use super::transport::{
     Fetch, FetchedPage, agent_for, allows_redirect, call_validated_hops, fetch, has_enough_text,
-    is_indexable_content_type, is_loopback_host, page, pinned_host_for,
+    is_indexable_content_type, is_loopback_host, page, pinned_host_for, retry_after,
 };
 use super::urls::{in_scope, normalize, page_key};
 use super::{Duration, HashMap, HashSet, Mutex, OnceLock, Url, Validators, VecDeque, thread};
@@ -17,7 +17,9 @@ pub enum Recheck {
     Changed(String, Validators, Vec<Url>),
     /// The site says the page no longer exists (404, 410).
     Gone,
-    /// No answer worth acting on (network error, 429/503, not a page): keep what we have.
+    /// The site asks us to slow down (429, 503); wait at least this long before retrying.
+    SlowDown(Duration),
+    /// No answer worth acting on (network error, not a page): keep what we have.
     Unreachable,
 }
 
@@ -117,6 +119,30 @@ impl Client {
         }
     }
 
+    /// Read `robots.txt` once for `scope` (best-effort) and return its bounded `Crawl-delay`, if any.
+    /// Does not enforce disallow rules and returns `None` when `robots.txt` is absent or unreadable.
+    #[must_use]
+    pub fn crawl_delay_for(&self, scope: &str) -> Option<Duration> {
+        let u = Url::parse(scope).ok()?;
+        let host = pinned_host_for(&u)?;
+        let allow_loopback = is_loopback_host(&u);
+        let pinned = [host];
+        let agent = self.agent(allow_loopback);
+        let site = Arc::clone(
+            self.redirect_rules
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(pinned[0].clone())
+                .or_default(),
+        );
+        let rules = site
+            .get_or_init(|| robots(agent, &u, allow_loopback, Some(&pinned)))
+            .as_ref()
+            .ok()?
+            .as_ref();
+        crawl_delay(rules)
+    }
+
     /// One conditional GET (`If-None-Match`, `If-Modified-Since`); a 200 whose body hashes the same is also `Same`.
     /// Cross-host redirects are refused (`Recheck::Unreachable`) so cached pages cannot be overwritten by another domain.
     /// So are redirects robots.txt disallows, or that cannot be checked because it is unreadable; it is read only once a
@@ -160,6 +186,7 @@ impl Client {
         match r.status().as_u16() {
             304 => Recheck::Same(v.clone()),
             404 | 410 => Recheck::Gone,
+            429 | 503 => Recheck::SlowDown(retry_after(&r)),
             _ => match page(&mut r, &last) {
                 Some(p) if p.validators.hash == v.hash => Recheck::Same(p.validators),
                 Some(p) => match text_of(p.body, &normalize(p.last), &p.kind) {

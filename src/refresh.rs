@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Decides whether a changed page is worth re-indexing and re-embedding.
 pub trait ChangeJudge: Sync {
@@ -439,15 +441,92 @@ fn markdown_links(base: &str, text: &str) -> Vec<url::Url> {
 /// Most conditional requests in flight while a refresh rechecks the known pages of one entry. Entries of one host are refreshed
 /// one after the other (`by_host`), so this is also the most to one host; half of the crawler's `MAX_CONCURRENCY`.
 const RECHECK_WORKERS: usize = 4;
+/// Most retries per page after a 429/503 slowdown response.
+const RECHECK_MAX_RETRIES: usize = 2;
+/// Longest single pause honored from a 429/503 `Retry-After` during refresh.
+const RECHECK_MAX_PAUSE: Duration = Duration::from_secs(60);
 
-/// Recheck every page, at most `RECHECK_WORKERS` at a time. The outcomes come back in the order of `pages`, so applying them
-/// gives what one request at a time gave. A worker that panicked is an error: no outcome is applied.
-fn recheck_all(client: &Client, pages: &[&PageRec]) -> Result<Vec<Recheck>> {
-    let workers = pages.len().min(RECHECK_WORKERS);
+struct Pause {
+    until: Mutex<Option<Instant>>,
+}
+
+impl Pause {
+    fn wait(&self) {
+        loop {
+            let remaining = {
+                let guard = self.until.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.and_then(|t| t.checked_duration_since(Instant::now()))
+            };
+            match remaining {
+                Some(d) if !d.is_zero() => std::thread::sleep(d),
+                _ => return,
+            }
+        }
+    }
+
+    fn extend(&self, wait: Duration) {
+        let target = Instant::now() + wait;
+        let mut guard = self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        match *guard {
+            Some(existing) if existing >= target => {}
+            _ => *guard = Some(target),
+        }
+    }
+}
+
+fn recheck_one(
+    client: &Client,
+    page: &PageRec,
+    pause: &Pause,
+    delay: Option<Duration>,
+    last_req_done: &mut Option<Instant>,
+) -> Recheck {
+    let mut attempts = 0usize;
+    loop {
+        if let (Some(d), Some(prev)) = (delay, *last_req_done) {
+            let rem = d.saturating_sub(prev.elapsed());
+            if !rem.is_zero() {
+                std::thread::sleep(rem);
+            }
+        }
+        pause.wait();
+        let outcome = client.recheck(&page.url, &page.validators);
+        *last_req_done = Some(Instant::now());
+        match outcome {
+            Recheck::SlowDown(wait) if attempts < RECHECK_MAX_RETRIES => {
+                attempts += 1;
+                let bounded = wait
+                    .min(RECHECK_MAX_PAUSE)
+                    .max(delay.unwrap_or(Duration::ZERO));
+                pause.extend(bounded);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Recheck every page, at most `RECHECK_WORKERS` at a time (or 1 when `delay` is positive). The outcomes come back in
+/// the order of `pages`, so applying them gives what one request at a time gave. A worker that panicked is an error: no
+/// outcome is applied.
+fn recheck_all(
+    client: &Client,
+    pages: &[&PageRec],
+    delay: Option<Duration>,
+) -> Result<Vec<Recheck>> {
+    let delay = delay.filter(|d| !d.is_zero());
+    let workers = if delay.is_some() {
+        1
+    } else {
+        pages.len().min(RECHECK_WORKERS)
+    };
+    let pause = Pause {
+        until: Mutex::new(None),
+    };
     if workers <= 1 {
+        let mut last_req_done = None;
         return Ok(pages
             .iter()
-            .map(|p| client.recheck(&p.url, &p.validators))
+            .map(|p| recheck_one(client, p, &pause, delay, &mut last_req_done))
             .collect());
     }
     let next = AtomicUsize::new(0);
@@ -457,12 +536,16 @@ fn recheck_all(client: &Client, pages: &[&PageRec]) -> Result<Vec<Recheck>> {
             .map(|_| {
                 scope.spawn(|| {
                     let mut local = Vec::new();
+                    let mut last_req_done = None;
                     loop {
                         let idx = next.fetch_add(1, Ordering::Relaxed);
                         let Some(page) = pages.get(idx) else {
                             break;
                         };
-                        local.push((idx, client.recheck(&page.url, &page.validators)));
+                        local.push((
+                            idx,
+                            recheck_one(client, page, &pause, delay, &mut last_req_done),
+                        ));
                     }
                     local
                 })
@@ -527,7 +610,12 @@ fn one(
     let mut undo: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     undo.push((dir.join(URLS), read_existing_page(&dir.join(URLS))?));
     let mut gone = Vec::new();
-    let outcomes = recheck_all(client, &side.pages.values().collect::<Vec<_>>())?;
+    let delay = if side.pages.is_empty() {
+        None
+    } else {
+        client.crawl_delay_for(&side.scope)
+    };
+    let outcomes = recheck_all(client, &side.pages.values().collect::<Vec<_>>(), delay)?;
     let files: Vec<String> = side.pages.keys().cloned().collect();
     // What a page file holds now, for the pages already read or written, so the link scan below does not read them again.
     let mut current: HashMap<String, String> = HashMap::new();
@@ -602,7 +690,7 @@ fn one(
                 gone.push(file);
                 removed += 1;
             }
-            Recheck::Unreachable | _ => unreachable += 1,
+            Recheck::SlowDown(_) | Recheck::Unreachable | _ => unreachable += 1,
         }
     }
     // A dropped page must not keep its slot in `urls.json`, or the page that takes the number later would cite it.
@@ -677,7 +765,6 @@ fn one(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     /// How many requests a mock server holds at once, and how many it saw.
     #[derive(Default)]
@@ -987,7 +1074,7 @@ mod tests {
             gauge.max.store(0, Ordering::SeqCst);
             gauge.hits.store(0, Ordering::SeqCst);
             let pages = recs(port, n);
-            let out = recheck_all(&client, &pages.iter().collect::<Vec<_>>()).unwrap();
+            let out = recheck_all(&client, &pages.iter().collect::<Vec<_>>(), None).unwrap();
             assert_eq!(out.len(), n);
             assert!(out.iter().all(|r| matches!(r, Recheck::Same(_))));
             assert_eq!(
@@ -1019,7 +1106,7 @@ mod tests {
         );
         let pages = recs(port, PAGES);
         let started = Instant::now();
-        let out = recheck_all(&client, &pages.iter().collect::<Vec<_>>()).unwrap();
+        let out = recheck_all(&client, &pages.iter().collect::<Vec<_>>(), None).unwrap();
         let took = started.elapsed();
         assert_eq!(out.len(), PAGES);
         // One at a time takes at least PAGES * DELAY (1.2 s); four at a time is two rounds (0.3 s).
@@ -1136,7 +1223,7 @@ mod tests {
                 "same"
             ]
         );
-        let pooled: Vec<String> = recheck_all(&client, &refs)
+        let pooled: Vec<String> = recheck_all(&client, &refs, None)
             .unwrap()
             .iter()
             .map(shape)
@@ -1347,5 +1434,126 @@ mod tests {
             "linked pages dir must fail: {err:#}"
         );
         remove_dir_link(&dir);
+    }
+
+    #[test]
+    fn refresh_honors_robots_crawl_delay_and_serializes_requests() {
+        let gauge = Arc::new(Gauge::default());
+        let times: Arc<std::sync::Mutex<Vec<Instant>>> = Arc::default();
+        let (g, ts) = (Arc::clone(&gauge), Arc::clone(&times));
+        let port = serve(move |path| {
+            if path == "/robots.txt" {
+                let body = "User-agent: *\nCrawl-delay: 1\n";
+                return format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            if path.starts_with("/p/") {
+                ts.lock().unwrap().push(Instant::now());
+                g.hold(Duration::from_millis(80));
+                return status("304 Not Modified");
+            }
+            status("404 Not Found")
+        });
+
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("latest.db");
+        let dir = db.with_extension("pages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pages = BTreeMap::new();
+        for n in 1..=5 {
+            pages.insert(
+                format!("{n}.md"),
+                PageRec {
+                    url: format!("http://127.0.0.1:{port}/p/{n}"),
+                    validators: Validators::default(),
+                },
+            );
+            std::fs::write(dir.join(format!("{n}.md")), format!("page {n}")).unwrap();
+        }
+        let side = Sidecar {
+            scope: format!("http://127.0.0.1:{port}/p/"),
+            max_pages: 5,
+            pages,
+            refreshed_unix: 0,
+            empty: BTreeMap::new(),
+        };
+        std::fs::write(dir.join("refresh.json"), serde_json::to_vec(&side).unwrap()).unwrap();
+
+        let client = Client::default();
+        let row = one(&client, &TokenDiff::default(), &db, None).unwrap();
+        assert_eq!(row["unchanged"], 5, "{row}");
+        assert_eq!(row["unreachable"], 0, "{row}");
+        assert_eq!(
+            gauge.max.load(Ordering::SeqCst),
+            1,
+            "Crawl-delay must run with 1 worker"
+        );
+        let stamps = times.lock().unwrap().clone();
+        assert_eq!(stamps.len(), 5, "each page requested once");
+        for pair in stamps.windows(2) {
+            let gap = pair[1].duration_since(pair[0]);
+            assert!(
+                gap >= Duration::from_millis(900),
+                "expected >= 900ms between requests under Crawl-delay: 1, got {gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_retries_429_with_retry_after() {
+        let p1_times: Arc<std::sync::Mutex<Vec<Instant>>> = Arc::default();
+        let p1_hits = Arc::new(AtomicUsize::new(0));
+        let (ts, hits) = (Arc::clone(&p1_times), Arc::clone(&p1_hits));
+        let port = serve(move |path| match path {
+            "/robots.txt" => status("404 Not Found"),
+            "/p/1" => {
+                ts.lock().unwrap().push(Instant::now());
+                if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    status("304 Not Modified")
+                }
+            }
+            p if p.starts_with("/p/") => status("304 Not Modified"),
+            _ => status("404 Not Found"),
+        });
+
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("latest.db");
+        let dir = db.with_extension("pages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pages = BTreeMap::new();
+        for n in 1..=4 {
+            pages.insert(
+                format!("{n}.md"),
+                PageRec {
+                    url: format!("http://127.0.0.1:{port}/p/{n}"),
+                    validators: Validators::default(),
+                },
+            );
+            std::fs::write(dir.join(format!("{n}.md")), format!("page {n}")).unwrap();
+        }
+        let side = Sidecar {
+            scope: format!("http://127.0.0.1:{port}/p/"),
+            max_pages: 4,
+            pages,
+            refreshed_unix: 0,
+            empty: BTreeMap::new(),
+        };
+        std::fs::write(dir.join("refresh.json"), serde_json::to_vec(&side).unwrap()).unwrap();
+
+        let client = Client::default();
+        let row = one(&client, &TokenDiff::default(), &db, None).unwrap();
+        assert_eq!(row["unreachable"], 0, "429 must be retried: {row}");
+        assert_eq!(row["unchanged"], 4, "{row}");
+        let stamps = p1_times.lock().unwrap().clone();
+        assert_eq!(stamps.len(), 2, "page 1 must be retried once");
+        let gap = stamps[1].duration_since(stamps[0]);
+        assert!(
+            gap >= Duration::from_millis(900),
+            "expected >= 900ms before retrying 429 with Retry-After: 1, got {gap:?}"
+        );
     }
 }
