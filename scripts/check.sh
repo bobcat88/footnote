@@ -395,6 +395,11 @@ run_ffi_checks() {
 USE_NEXTEST=0
 if [[ -z ${FOOTNOTE_USE_CARGO_TEST:-} ]] && cargo nextest --version >/dev/null 2>&1; then
   USE_NEXTEST=1
+  # Windows process startup and file I/O contend at high concurrency. Keep nextest's
+  # default on smaller hosts and respect an explicit thread count (including num-cpus).
+  if [[ $(uname -s) =~ ^(MINGW|MSYS|CYGWIN) && -z ${NEXTEST_TEST_THREADS:-} && ${NUMBER_OF_PROCESSORS:-0} -gt 12 ]]; then
+    export NEXTEST_TEST_THREADS=12
+  fi
 fi
 NEXTEST_CFG=(--config-file .cargo/nextest.toml)
 

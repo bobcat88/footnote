@@ -455,6 +455,23 @@ class TestGateScope(unittest.TestCase):
             self.assertIn(f"cargo clippy --locked --workspace --all-targets --features {feature} -- -D warnings", CHECK_SH)
         self.assertNotIn("--features vulkan", CHECK_SH)
 
+    def test_nextest_limits_only_large_windows_hosts_without_an_override(self) -> None:
+        block = CHECK_SH[CHECK_SH.index("USE_NEXTEST=0"):CHECK_SH.index("NEXTEST_CFG=")]
+        for host, cpus, override, expected in (("MINGW64_NT", 24, "", "12"), ("MSYS_NT", 8, "", ""),
+                                               ("Linux", 24, "", ""), ("MINGW64_NT", 24, "16", "16")):
+            shell = f"""set -eu
+unset FOOTNOTE_USE_CARGO_TEST
+NUMBER_OF_PROCESSORS={cpus}
+NEXTEST_TEST_THREADS={override}
+uname() {{ echo {host}; }}
+cargo() {{ :; }}
+{block}
+echo "$USE_NEXTEST,$NEXTEST_TEST_THREADS"
+"""
+            result = run_bash(shell)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.decode().strip(), f"1,{expected}")
+
     def test_encryption_tests_are_all_selected(self) -> None:
         start = CHECK_SH.index("    step encryption-tests")
         nextest = CHECK_SH[start:CHECK_SH.index("\n  fi\n", start)]
