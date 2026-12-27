@@ -10,6 +10,7 @@ pub mod c_boundary;
 pub mod c_unsafe;
 pub mod cobol_dead;
 pub mod deep;
+pub mod duplicates;
 pub mod io_map;
 pub(crate) mod lookup_shape;
 pub mod modules;
@@ -31,6 +32,10 @@ pub use c_unsafe::{
 pub use cobol_dead::{
     CobolDeadReport, DeadLabel, ProgramDeadReport, ProgramStatus, UNREFERENCED_IN_SOURCES,
     analyze_cobol_source, cobol_dead_candidates,
+};
+pub use duplicates::{
+    AuditOptions, AuditReport, DEFAULT_MIN_BLOCK_LINES, DEFAULT_MIN_BLOCK_TOKENS,
+    DEFAULT_MIN_FUNCTION_TOKENS, code_audit,
 };
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
 pub use modules::{
