@@ -3,6 +3,7 @@ use super::html::extract_page_text;
 use super::transport::{
     Fetch, FetchedPage, agent_for, allows_redirect, call_validated_hops, fetch, has_enough_text,
     is_indexable_content_type, is_loopback_host, page, pinned_host_for, retry_after,
+    validate_target,
 };
 use super::urls::{in_scope, normalize, page_key};
 use super::{Duration, HashMap, HashSet, Mutex, OnceLock, Url, Validators, VecDeque, thread};
@@ -28,6 +29,12 @@ pub struct Found {
     pub url: Url,
     pub text: String,
     pub validators: Validators,
+}
+
+/// One page read for a single request (`footnote fetch`): its text, and whether it was JSON (else Markdown or plain text).
+pub struct PageRead {
+    pub text: String,
+    pub json: bool,
 }
 
 /// Page and sitemap requests in flight per host when robots.txt sets no `Crawl-delay`.
@@ -196,6 +203,53 @@ impl Client {
                 None => Recheck::Unreachable,
             },
         }
+    }
+
+    /// One page for a single request: the crawler's own fetch, so the SSRF, redirect (pinned to the same host), size and
+    /// time limits apply, robots.txt is honoured, and a page that holds instructions for an agent is refused, as a crawl
+    /// quarantines it. Links are not followed and nothing is stored here.
+    pub fn read_page(&self, url: &Url) -> Result<PageRead, String> {
+        let allow_loopback = is_loopback_host(url);
+        if !validate_target(url, allow_loopback) {
+            return Err("URL refused: only http(s) addresses without credentials, and no private or special addresses".into());
+        }
+        let pinned = pinned_host_for(url).map(|h| vec![h]);
+        let agent = self.agent(allow_loopback);
+        let rules = robots(agent, url, allow_loopback, pinned.as_deref())
+            .map_err(|_| "robots.txt could not be read, so the page is not read".to_string())?;
+        if rules.as_ref().is_some_and(|r| !r.allowed_url(url)) {
+            return Err("robots.txt disallows this page".into());
+        }
+        let page = match fetch(
+            agent,
+            url,
+            allow_loopback,
+            pinned.as_deref(),
+            rules.as_ref(),
+        ) {
+            Fetch::Page(page) => page,
+            Fetch::SlowDown(_) => return Err("the site asked to slow down; try again later".into()),
+            Fetch::Failed => {
+                return Err(
+                    "the page could not be read: refused, unreachable, too large, or not a page"
+                        .into(),
+                );
+            }
+        };
+        let json = page.kind.contains("json");
+        if !json && !is_indexable_content_type(&page.kind) {
+            return Err(format!("not a text page (content type {:?})", page.kind));
+        }
+        let (text, _links, quarantine) = extract_page_text(&page.body, &page.last, &page.kind);
+        if let Some(reason) = quarantine {
+            return Err(format!(
+                "quarantined ({reason}): the page holds instructions aimed at an agent, so it is not shown"
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err("no readable text (the page may need JavaScript)".into());
+        }
+        Ok(PageRead { text, json })
     }
 
     /// Pages in scope that `known` (page keys, see `key_of`) lacks: `seeds` (links from changed pages) and the sitemap, then
