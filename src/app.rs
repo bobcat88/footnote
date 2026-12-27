@@ -448,7 +448,10 @@ fn classify(command: &Action, has_db: bool) -> Family {
         | Action::Memory { .. }
         | Action::Activity { .. } => Family::Memory,
         #[cfg(feature = "library")]
-        Action::Crawl { .. } | Action::Docs { .. } | Action::Skills { .. } => Family::Library,
+        Action::Crawl { .. }
+        | Action::Docs { .. }
+        | Action::Skills { .. }
+        | Action::Fetch { .. } => Family::Library,
         #[cfg(all(feature = "encryption", windows))]
         Action::Personal { .. } => Family::Front,
         #[cfg(feature = "library")]
@@ -1046,6 +1049,21 @@ fn run_library(cli: &Cli) -> Result<Value> {
         } => crawl_command(url, out, *max_pages, exclude, *concurrency),
         Action::Docs { action } => docs_command(action),
         Action::Skills { action } => skills_command(action),
+        Action::Fetch {
+            url,
+            query,
+            section,
+            lines,
+            fresh,
+        } => fetch_command(
+            url,
+            footnote_library::crawl::Follow {
+                query: query.clone(),
+                section: section.clone(),
+                lines: lines.clone(),
+            },
+            *fresh,
+        ),
         Action::Index {
             folder,
             root,
@@ -1524,6 +1542,41 @@ fn code_impact_command(
     let name =
         name.ok_or_else(|| anyhow::anyhow!("provide a symbol <name> or pass --diff [BASE]"))?;
     code_impact(root, name, depth, limit)
+}
+
+/// `footnote fetch`: one page, from the 1-hour cache under `<state>/cache/web/` or fetched now (#1004).
+#[cfg(feature = "library")]
+fn fetch_command(url: &str, follow: footnote_library::crawl::Follow, fresh: bool) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    fetch_in_state(&state, url, &follow, fresh, now)
+}
+
+#[cfg(feature = "library")]
+fn fetch_in_state(
+    state: &std::path::Path,
+    url: &str,
+    follow: &footnote_library::crawl::Follow,
+    fresh: bool,
+    now: u64,
+) -> Result<Value> {
+    anyhow::ensure!(
+        crate::docs::crawler_enabled(state),
+        "web crawler is disabled (`library.crawler_enabled = false`); enable it with `footnote config set library.crawler_enabled true`"
+    );
+    let page = footnote_library::crawl::fetch_cached(
+        &footnote_library::crawl::Client::default(),
+        url,
+        &state.join("cache").join("web"),
+        fresh,
+        now,
+    )?;
+    let mut answer = footnote_library::crawl::view(&page, follow)?;
+    answer["url"] = Value::String(url.to_string());
+    Ok(answer)
 }
 
 #[cfg(feature = "library")]
@@ -2883,6 +2936,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::Status { .. } => "status",
         #[cfg(feature = "library")]
         Action::Crawl { .. } => "crawl",
+        #[cfg(feature = "library")]
+        Action::Fetch { .. } => "fetch",
         Action::Jobs { .. } => "jobs",
         #[cfg(feature = "memory")]
         Action::Projects { .. } => "projects",
@@ -4024,6 +4079,29 @@ mod refactor_io_tests {
         write_refactor_plan(&through_parent, "new").unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
+    }
+}
+
+#[cfg(all(test, feature = "library"))]
+mod fetch_tests {
+    use super::*;
+
+    #[test]
+    fn fetch_is_refused_when_the_crawler_is_off_and_caches_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        footnote_core::config::set(&state, "library.crawler_enabled", "false").unwrap();
+        let err = fetch_in_state(
+            &state,
+            "http://127.0.0.1:9/doc",
+            &footnote_library::crawl::Follow::default(),
+            false,
+            1_000,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("crawler is disabled"), "{err}");
+        assert!(!state.join("cache").exists(), "no cache written while off");
     }
 }
 

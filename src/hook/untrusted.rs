@@ -955,6 +955,10 @@ pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<Str
             "git" => after_shell_options(name, rest)?.first().is_some_and(|arg| {
                 matches!(arg.as_str(), "fetch" | "pull" | "clone" | "ls-remote")
             }),
+            // `footnote fetch <url>` prints a web page (#1004).
+            "footnote" => {
+                rest.iter().any(|arg| arg == "fetch") && rest.iter().any(|arg| arg.contains("://"))
+            }
             _ => inline_network_code(name, rest),
         };
         return external.then(|| format!("shell:{bin}"));
@@ -1899,5 +1903,22 @@ mod tail_tests {
             transcript_model_in(raw.as_bytes()).as_deref(),
             Some("claude-sonnet-4-6")
         );
+    }
+}
+
+#[cfg(all(test, feature = "library"))]
+mod fetch_taint_tests {
+    use super::*;
+
+    #[test]
+    fn footnote_fetch_reads_the_web_and_search_does_not() {
+        let src = |cmd| untrusted_tool_source("Bash", Some(cmd));
+        for cmd in [
+            "footnote fetch https://example.com",
+            "footnote.exe fetch --lines 1-9 http://example.com",
+        ] {
+            assert!(src(cmd).is_some(), "{cmd}");
+        }
+        assert!(src("footnote search fetch").is_none());
     }
 }
