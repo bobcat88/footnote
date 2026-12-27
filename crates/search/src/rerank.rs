@@ -44,6 +44,50 @@ pub struct RerankConfig {
     pub weight: Option<f64>,
 }
 
+/// Calibrated raw-logit abstention preset metadata for a known cross-encoder model (#1107).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalibratedAbstentionPreset {
+    /// Model catalog name (e.g. `"mmarco-mminilm-l12"`).
+    pub model: &'static str,
+    /// Calibrated raw `rerank_logit` threshold when measured and blind-transfer validated.
+    /// `None` means abstention AUROC is measured but no calibrated operating-point `tau` exists yet.
+    pub min_rerank_logit: Option<f32>,
+    /// Measured abstention AUROC on `fr_en_memory_eval_v1` (`docs/assets/optin-reranker-1101.json`).
+    pub fr_en_auroc: f64,
+    /// Checked-in artifact/ADR source documenting these figures.
+    pub source: &'static str,
+}
+
+/// Model-specific calibrated abstention presets backed by checked-in benchmark artifacts (#1107).
+///
+/// Only `mmarco-mminilm-l12` has a measured blind-transfer threshold (`tau = -3.60`, ADR 0006).
+/// `bge-reranker-v2-m3` has a measured `fr_en_memory_eval_v1` AUROC (`0.990278`) in
+/// `docs/assets/optin-reranker-1101.json` but no calibrated `tau` operating point yet; callers must
+/// supply an explicit `--min-rerank-logit` until a threshold sweep receipt is recorded.
+pub const CALIBRATED_ABSTENTION_PRESETS: &[CalibratedAbstentionPreset] = &[
+    CalibratedAbstentionPreset {
+        model: "mmarco-mminilm-l12",
+        min_rerank_logit: Some(-3.60),
+        fr_en_auroc: 0.971_667,
+        source: "docs/adr/0006-cross-encoder-reranker.md; docs/assets/optin-reranker-1101.json",
+    },
+    CalibratedAbstentionPreset {
+        model: "bge-reranker-v2-m3",
+        min_rerank_logit: None,
+        fr_en_auroc: 0.990_278,
+        source: "docs/assets/optin-reranker-1101.json",
+    },
+];
+
+/// Look up the checked-in abstention calibration record for a reranker model name.
+#[must_use]
+pub fn calibrated_abstention_preset(model: &str) -> Option<CalibratedAbstentionPreset> {
+    CALIBRATED_ABSTENTION_PRESETS
+        .iter()
+        .copied()
+        .find(|p| p.model == model)
+}
+
 /// Summary metadata attached to a reranked response.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RerankOutcome {
@@ -673,5 +717,20 @@ mod tests {
         };
         let err = score_pairs(&cfg, "q", &["d"]).unwrap_err();
         assert!(format!("{err:#}").contains("embedding"), "{err:#}");
+    }
+
+    #[test]
+    fn calibrated_abstention_presets_match_checked_in_artifacts() {
+        let mmarco = calibrated_abstention_preset("mmarco-mminilm-l12").unwrap();
+        assert_eq!(mmarco.min_rerank_logit, Some(-3.60));
+        assert!((mmarco.fr_en_auroc - 0.971_667).abs() < 1e-9);
+        assert!(mmarco.source.contains("0006-cross-encoder-reranker.md"));
+
+        let bge = calibrated_abstention_preset("bge-reranker-v2-m3").unwrap();
+        assert_eq!(bge.min_rerank_logit, None);
+        assert!((bge.fr_en_auroc - 0.990_278).abs() < 1e-9);
+        assert!(bge.source.contains("optin-reranker-1101.json"));
+
+        assert!(calibrated_abstention_preset("unknown-model").is_none());
     }
 }

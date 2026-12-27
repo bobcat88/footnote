@@ -424,6 +424,14 @@ pub(crate) enum Action {
         /// Top hybrid candidates passed to `--reranker` (2..=20, default 10)
         #[arg(long, value_parser = clap::value_parser!(u8).range(2..=20), requires = "reranker")]
         rerank_pool: Option<u8>,
+        /// Minimum raw `rerank_logit` required to keep a reranked memory hit (requires --reranker; default off)
+        #[arg(
+            long,
+            value_name = "TAU",
+            allow_hyphen_values = true,
+            requires = "reranker"
+        )]
+        min_rerank_logit: Option<f32>,
     },
     /// Serve the knowledge base to an agent (`--mcp` for MCP stdio transport).
     #[command(display_order = 100)]

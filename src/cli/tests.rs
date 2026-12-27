@@ -399,3 +399,44 @@ fn search_batch_flag_parses_and_rejects_conflicts() {
         _ => panic!("expected Action::Search with --batch"),
     }
 }
+
+#[cfg(feature = "memory")]
+#[test]
+fn memory_recall_min_rerank_logit_parses_negative_and_requires_reranker() {
+    let default_cli = parse(&["memory-recall", "wal"]).expect("default memory-recall parses");
+    match default_cli.command {
+        Action::MemoryRecall {
+            min_rerank_logit, ..
+        } => assert_eq!(min_rerank_logit, None),
+        _ => panic!("expected Action::MemoryRecall"),
+    }
+
+    let neg = parse(&[
+        "memory-recall",
+        "wal",
+        "--model",
+        "models/bekko",
+        "--reranker",
+        "mmarco-mminilm-l12",
+        "--min-rerank-logit",
+        "-3.60",
+    ])
+    .expect("--min-rerank-logit -3.60 must parse cleanly");
+    match neg.command {
+        Action::MemoryRecall {
+            reranker,
+            min_rerank_logit,
+            ..
+        } => {
+            assert_eq!(reranker.as_deref(), Some("mmarco-mminilm-l12"));
+            assert_eq!(min_rerank_logit, Some(-3.60_f32));
+        }
+        _ => panic!("expected Action::MemoryRecall"),
+    }
+
+    let err = parse(&["memory-recall", "wal", "--min-rerank-logit", "-3.60"])
+        .err()
+        .expect("--min-rerank-logit without --reranker must fail");
+    let rendered = err.to_string();
+    assert!(rendered.contains("--reranker"), "{rendered}");
+}

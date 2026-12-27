@@ -118,6 +118,11 @@ pub struct RecallOptions {
     /// Optional cross-encoder reranker applied to top hybrid winners after scope, supersession,
     /// PPR, and `per_session` filtering (#1101). Default `None` (zero cost).
     pub reranker: Option<footnote_search::rerank::RerankConfig>,
+    /// Optional minimum raw `rerank_logit` required to keep a reranked memory hit (#1107).
+    /// `None` (default) disables logit-based abstention with zero overhead.
+    /// Setting `Some(tau)` requires an active `reranker`; hits with missing, non-finite, or
+    /// below-threshold logits are dropped.
+    pub min_rerank_logit: Option<f32>,
 }
 
 struct SessionCap {
@@ -1146,6 +1151,14 @@ fn validate_recall_options(limit: usize, tags: &[String], options: &RecallOption
     {
         bail!("min_score must be finite");
     }
+    if let Some(tau) = options.min_rerank_logit {
+        if !tau.is_finite() {
+            bail!("min_rerank_logit must be finite");
+        }
+        if options.reranker.is_none() {
+            bail!("min_rerank_logit requires an active reranker (--reranker)");
+        }
+    }
     if let Some(ref rerank) = options.reranker {
         if !(2..=footnote_search::rerank::MAX_POOL).contains(&rerank.pool) {
             bail!(
@@ -1700,6 +1713,17 @@ fn prune_neighbor_ids(
 }
 
 /// [`with_ranked_recall`], returning the recall JSON for every winner within `limit`.
+/// Retain only hits carrying a finite `rerank_logit >= min_logit`.
+/// Missing or non-finite logits are dropped conservatively (#1107).
+fn filter_hits_by_min_rerank_logit(hits: &mut Vec<Value>, min_logit: f32) {
+    hits.retain(|hit| {
+        hit.get("rerank_logit")
+            .and_then(Value::as_f64)
+            .map(|raw| raw as f32)
+            .is_some_and(|logit| logit.is_finite() && logit >= min_logit)
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rank_recall_candidates(
     c: &Connection,
@@ -1717,6 +1741,7 @@ fn rank_recall_candidates(
     prune_threshold: usize,
 ) -> Result<(Value, Option<PushStats>)> {
     let reranker = options.reranker.clone();
+    let min_rerank_logit = options.min_rerank_logit;
     let allow_rerank = is_hybrid && !found.lexical_fallback;
     let rank_limit = match (&reranker, allow_rerank) {
         (Some(rcfg), true) => limit
@@ -1752,6 +1777,9 @@ fn rank_recall_candidates(
             } else {
                 None
             };
+            if let Some(tau) = min_rerank_logit {
+                filter_hits_by_min_rerank_logit(&mut memories, tau);
+            }
             memories.truncate(limit);
             let mut resp = ranked.response(memories);
             if let Some(outcome) = rerank_outcome {
@@ -3327,6 +3355,7 @@ mod tests {
                             per_session,
                             min_score,
                             reranker: None,
+                            min_rerank_logit: None,
                         };
                         let found = search_recall_candidates(
                             &c,
@@ -3423,6 +3452,7 @@ mod tests {
                             per_session,
                             min_score,
                             reranker: None,
+                            min_rerank_logit: None,
                         };
                         let (unpruned, _) = rank_recall_candidates(
                             &c,
@@ -3686,6 +3716,89 @@ mod tests {
         assert_eq!(skipped["lexical_fallback"], true);
         assert!(skipped.get("reranker").is_none(), "{skipped}");
         assert_eq!(skipped["memories"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn min_rerank_logit_default_off_and_refuses_without_reranker() {
+        assert!(RecallOptions::default().min_rerank_logit.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("meta.db"), true).unwrap();
+        crate::write::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "WAL checkpoint frame locking notes.", "observed_at": "2026-12-01"}
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+
+        // Default OFF (None) returns unchanged lexical recall results.
+        let baseline = recall(&c, "WAL checkpoint", Some("alpha"), 3, &[], &[]).unwrap();
+        let default_opts = recall_with_options(
+            &c,
+            "WAL checkpoint",
+            Some("alpha"),
+            3,
+            &[],
+            &[],
+            RecallOptions {
+                min_rerank_logit: None,
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(baseline["memories"], default_opts["memories"]);
+
+        // Explicit Some(tau) without an active reranker returns a clear error.
+        let err = recall_with_options(
+            &c,
+            "WAL checkpoint",
+            Some("alpha"),
+            3,
+            &[],
+            &[],
+            RecallOptions {
+                min_rerank_logit: Some(-3.60),
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("min_rerank_logit"), "{msg}");
+        assert!(msg.contains("reranker"), "{msg}");
+
+        // Non-finite threshold is refused.
+        let nan_err = recall_with_options(
+            &c,
+            "WAL checkpoint",
+            Some("alpha"),
+            3,
+            &[],
+            &[],
+            RecallOptions {
+                min_rerank_logit: Some(f32::NAN),
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{nan_err:#}").contains("finite"), "{nan_err:#}");
+    }
+
+    #[test]
+    fn filter_hits_by_min_rerank_logit_keeps_ge_tau_and_drops_invalid() {
+        let mut hits = vec![
+            json!({"id": 1, "rerank_logit": 1.25}),
+            json!({"id": 2, "rerank_logit": -3.60}),
+            json!({"id": 3, "rerank_logit": -3.61}),
+            json!({"id": 4}),
+            json!({"id": 5, "rerank_logit": null}),
+            json!({"id": 6, "rerank_logit": "NaN"}),
+        ];
+        filter_hits_by_min_rerank_logit(&mut hits, -3.60);
+        let kept: Vec<i64> = hits.iter().filter_map(|h| h["id"].as_i64()).collect();
+        assert_eq!(kept, vec![1, 2]);
     }
 
     #[test]

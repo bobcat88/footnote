@@ -1266,6 +1266,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             per_session,
             reranker,
             rerank_pool,
+            min_rerank_logit,
         } => memory_recall_command(
             &c,
             db,
@@ -1279,6 +1280,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             per_session.map(|n| n as usize),
             reranker,
             rerank_pool,
+            min_rerank_logit,
         ),
         // `classify` sends every other command to its family handler.
         _ => unreachable!("not a database command: {}", action_name(&cli.command)),
@@ -1360,6 +1362,7 @@ fn memory_recall_command(
     per_session: Option<usize>,
     reranker: Option<String>,
     rerank_pool: Option<u8>,
+    min_rerank_logit: Option<f32>,
 ) -> Result<Value> {
     if resident {
         let models: Vec<String> = model
@@ -1380,6 +1383,9 @@ fn memory_recall_command(
         }
         if let Some(p) = rerank_pool {
             payload["rerank_pool"] = json!(p);
+        }
+        if let Some(tau) = min_rerank_logit {
+            payload["min_rerank_logit"] = json!(tau);
         }
         crate::daemon::call(db, "footnote_memory_recall", &payload)
     } else {
@@ -1408,6 +1414,7 @@ fn memory_recall_command(
             crate::memory::RecallOptions {
                 per_session,
                 reranker: rerank_cfg,
+                min_rerank_logit,
                 ..Default::default()
             },
         )
