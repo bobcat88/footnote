@@ -644,7 +644,10 @@ mod tests {
     use crate::semantic::embed_cache_tests::{
         make_fake_encoder, make_synthetic_model, seed_doc_chunks,
     };
-    use crate::semantic::rebuild::{CacheTarget, rebuild_batches_with_encoder};
+    use crate::semantic::rebuild::{
+        CacheTarget, rebuild_batches_with_encoder, rebuild_batches_with_encoder_retiring,
+        retire_unlisted_models,
+    };
     use crate::semantic::{helper_hash, identity, needs_rebuild, search};
     use crate::store;
     use std::sync::Arc;
@@ -696,6 +699,22 @@ mod tests {
             models,
             CacheTarget::Default,
             keep_going,
+            usize::MAX,
+            &mut fake,
+        )
+    }
+
+    fn run_rebuild_retiring(
+        c: &mut Connection,
+        models: &[std::path::PathBuf],
+        calls: &Arc<AtomicUsize>,
+    ) -> Result<serde_json::Value> {
+        let mut fake = make_fake_encoder(Arc::clone(calls));
+        rebuild_batches_with_encoder_retiring(
+            c,
+            models,
+            CacheTarget::Default,
+            &mut |_, _| true,
             usize::MAX,
             &mut fake,
         )
@@ -1054,6 +1073,120 @@ mod tests {
         run_rebuild(&mut c, std::slice::from_ref(&m2), &calls).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(journal_count(&c), 0, "both models drained -> pruned");
+    }
+
+    #[test]
+    fn retired_model_is_removed_and_journal_stays_bounded() {
+        let t = tempfile::tempdir().unwrap();
+        let m_old = make_synthetic_model(t.path(), "model_a_v1", 8);
+        let m_new = make_synthetic_model(t.path(), "model_a_v2", 12);
+        let (id_old, _) = identity(&m_old).unwrap();
+        let (id_new, _) = identity(&m_new).unwrap();
+        assert_ne!(id_old, id_new);
+        let db = t.path().join("retire.db");
+        let mut c = seed_doc_chunks(&db, &[("A", "alpha"), ("B", "beta")]);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Build initial vectors with model A.
+        run_rebuild(&mut c, std::slice::from_ref(&m_old), &calls).unwrap();
+        assert_eq!(dump_embeddings(&c, &id_old).len(), 2);
+        assert!(read_cursor(&c, &id_old).unwrap().is_some());
+
+        // Upgrade to model A' and explicitly retire A.
+        let rep = run_rebuild_retiring(&mut c, std::slice::from_ref(&m_new), &calls).unwrap();
+        assert_eq!(rep["retired_models"], 1);
+        assert_eq!(rep["deleted_embeddings"], 2);
+
+        // Old identity is gone from every per-model table.
+        assert_eq!(dump_embeddings(&c, &id_old).len(), 0);
+        let old_model_row: i64 = c
+            .query_row(
+                "SELECT count(*) FROM embedding_models WHERE identity=?1",
+                [&id_old],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_model_row, 0);
+        assert!(read_cursor(&c, &id_old).unwrap().is_none());
+        let old_state_row: i64 = c
+            .query_row(
+                "SELECT count(*) FROM embedding_state WHERE model=?1",
+                [&id_old],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_state_row, 0);
+        let old_gen_row: i64 = c
+            .query_row(
+                "SELECT count(*) FROM embedding_generation WHERE model=?1",
+                [&id_old],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_gen_row, 0);
+
+        // New identity remains intact.
+        assert_eq!(dump_embeddings(&c, &id_new).len(), 2);
+        assert!(read_cursor(&c, &id_new).unwrap().is_some());
+
+        // Subsequent mutations prune cleanly with only A' active.
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(3,'r','r/c.md','h3',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        store::add_chunk(&tx, 3, "C", None, 1, "gamma", "").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(journal_count(&c), 1);
+
+        run_rebuild(&mut c, std::slice::from_ref(&m_new), &calls).unwrap();
+        assert_eq!(
+            journal_count(&c),
+            0,
+            "retired model must not block journal pruning"
+        );
+    }
+
+    #[test]
+    fn rebuild_keeps_unretired_models_and_retires_only_unlisted() {
+        let t = tempfile::tempdir().unwrap();
+        let ma = make_synthetic_model(t.path(), "model_a", 8);
+        let mb = make_synthetic_model(t.path(), "model_b", 12);
+        let mc = make_synthetic_model(t.path(), "model_c", 16);
+        let (ida, _) = identity(&ma).unwrap();
+        let (idb, _) = identity(&mb).unwrap();
+        let (idc, _) = identity(&mc).unwrap();
+        let db = t.path().join("keep.db");
+        let mut c = seed_doc_chunks(&db, &[("A", "alpha"), ("B", "beta")]);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Build with [A, B].
+        run_rebuild(&mut c, &[ma.clone(), mb.clone()], &calls).unwrap();
+        assert_eq!(dump_embeddings(&c, &ida).len(), 2);
+        assert_eq!(dump_embeddings(&c, &idb).len(), 2);
+
+        // Single-model non-retiring rebuild of A must NEVER delete B.
+        run_rebuild(&mut c, std::slice::from_ref(&ma), &calls).unwrap();
+        assert_eq!(dump_embeddings(&c, &idb).len(), 2);
+        assert!(read_cursor(&c, &idb).unwrap().is_some());
+
+        // Add C, then retire while keeping [A, B]: only C is removed.
+        run_rebuild(&mut c, std::slice::from_ref(&mc), &calls).unwrap();
+        assert_eq!(dump_embeddings(&c, &idc).len(), 2);
+
+        let rep = run_rebuild_retiring(&mut c, &[ma.clone(), mb.clone()], &calls).unwrap();
+        assert_eq!(rep["retired_models"], 1);
+        assert_eq!(rep["deleted_embeddings"], 2);
+        assert_eq!(dump_embeddings(&c, &ida).len(), 2);
+        assert_eq!(dump_embeddings(&c, &idb).len(), 2);
+        assert_eq!(dump_embeddings(&c, &idc).len(), 0);
+        assert!(read_cursor(&c, &idc).unwrap().is_none());
+
+        // Empty keep list must be refused rather than wiping all models.
+        assert!(retire_unlisted_models(&c, &[]).is_err());
+        assert_eq!(dump_embeddings(&c, &ida).len(), 2);
+        assert_eq!(dump_embeddings(&c, &idb).len(), 2);
     }
 
     #[test]
