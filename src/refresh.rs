@@ -179,6 +179,47 @@ fn read_existing_page(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// The file beside the pages that maps each `N.md` to the URL it came from (written by the crawler).
+pub(crate) const URLS: &str = "urls.json";
+
+/// A page's URL as the crawler records it in `urls.json` (`crawl::urls::page_url`): a fetched `.md` source is cited by its
+/// rendered page.
+fn page_url(u: &url::Url) -> String {
+    let s = u.as_str();
+    match s.strip_suffix(".md") {
+        Some(page) => page
+            .strip_suffix("/index")
+            .map_or(page.to_string(), |dir| format!("{dir}/")),
+        None => s.to_string(),
+    }
+}
+
+/// Drop and set entries of `urls.json` in one atomic write. A missing or unreadable file counts as empty.
+fn update_urls(dir: &Path, drop: &[String], put: &[(String, String)]) -> Result<()> {
+    let path = dir.join(URLS);
+    footnote_core::no_links(&path)?;
+    let mut map: serde_json::Map<String, Value> = read_existing_page(&path)?
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for k in drop {
+        map.remove(k);
+    }
+    for (k, v) in put {
+        map.insert(k.clone(), json!(v));
+    }
+    crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec_pretty(&map)?)
+}
+
+/// Put `urls.json` back as it was (`None`: it did not exist).
+pub(crate) fn restore_urls(dir: &Path, before: Option<Vec<u8>>) {
+    restore_pages(&[(dir.join(URLS), before)]);
+}
+
+/// The bytes of `urls.json`, to hand to `restore_urls`.
+pub(crate) fn snapshot_urls(dir: &Path) -> Result<Option<Vec<u8>>> {
+    read_existing_page(&dir.join(URLS))
+}
+
 impl Sidecar {
     /// Load and validate `refresh.json` without following links or exceeding `MAX_FILE`.
     pub(crate) fn load(sidecar_path: &Path) -> Result<Self> {
@@ -217,7 +258,8 @@ impl Sidecar {
         self.empty.extend(keys.into_iter().map(|k| (k, now)));
     }
 
-    /// Write newly found pages beside the entry's others; returns how many.
+    /// Write newly found pages beside the entry's others and record their URLs in `urls.json`; returns how many.
+    /// On an error nothing new is left behind (the page files are removed, `urls.json` is put back).
     pub fn add(&mut self, dir: &Path, found: Vec<crawl::Found>) -> Result<usize> {
         footnote_core::no_links(dir)?;
         self.validate_page_keys()?;
@@ -228,25 +270,41 @@ impl Sidecar {
             .max()
             .unwrap_or(0);
         let added = found.len();
+        let urls_before = read_existing_page(&dir.join(URLS))?;
         let mut written = Vec::new();
+        let mut puts = Vec::new();
+        let mut recs = Vec::new();
+        let mut failed = None;
         for f in found {
             n += 1;
             let path = dir.join(format!("{n}.md"));
             if let Err(e) = crate::atomic::write_bytes_atomic(&path, f.text.as_bytes()) {
-                for p in written {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(e);
+                failed = Some(e);
+                break;
             }
             written.push(path);
-            self.pages.insert(
+            puts.push((format!("{n}.md"), page_url(&f.url)));
+            recs.push((
                 format!("{n}.md"),
                 PageRec {
                     url: f.url.to_string(),
                     validators: f.validators,
                 },
-            );
+            ));
         }
+        if failed.is_none()
+            && let Err(e) = update_urls(dir, &[], &puts)
+        {
+            failed = Some(e);
+        }
+        if let Some(e) = failed {
+            for p in written {
+                let _ = std::fs::remove_file(p);
+            }
+            restore_urls(dir, urls_before);
+            return Err(e);
+        }
+        self.pages.extend(recs);
         Ok(added)
     }
 }
@@ -428,7 +486,7 @@ fn recheck_all(client: &Client, pages: &[&PageRec]) -> Result<Vec<Recheck>> {
 }
 
 /// Put page files back as they were (newest change undone first); `None` means the file did not exist.
-fn restore_pages(undo: &[(PathBuf, Option<Vec<u8>>)]) {
+pub(crate) fn restore_pages(undo: &[(PathBuf, Option<Vec<u8>>)]) {
     for (path, old) in undo.iter().rev() {
         match old {
             Some(bytes) => {
@@ -467,6 +525,8 @@ fn one(
     let mut seeds = Vec::new();
     // Page files as they were before this run touched them (`None`: the run created it), so a failure puts them back.
     let mut undo: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    undo.push((dir.join(URLS), read_existing_page(&dir.join(URLS))?));
+    let mut gone = Vec::new();
     let outcomes = recheck_all(client, &side.pages.values().collect::<Vec<_>>())?;
     let files: Vec<String> = side.pages.keys().cloned().collect();
     // What a page file holds now, for the pages already read or written, so the link scan below does not read them again.
@@ -539,10 +599,18 @@ fn one(
                     let _ = std::fs::remove_file(&target);
                 }
                 side.pages.remove(&file);
+                gone.push(file);
                 removed += 1;
             }
             Recheck::Unreachable | _ => unreachable += 1,
         }
+    }
+    // A dropped page must not keep its slot in `urls.json`, or the page that takes the number later would cite it.
+    if !gone.is_empty()
+        && let Err(e) = update_urls(&dir, &gone, &[])
+    {
+        restore_pages(&undo);
+        return Err(e);
     }
     let known = side.known();
     let room = side.max_pages.saturating_sub(side.pages.len());
@@ -815,6 +883,90 @@ mod tests {
         let row = &refreshed["refreshed"][0];
         assert_eq!(row["added"], 2);
         assert_eq!(row["pages"], 3);
+    }
+
+    fn html(status_line: &str, title: &str, links: &[&str]) -> String {
+        let text = "Documentation paragraph with enough words to pass extraction. ".repeat(4);
+        let links: String = links
+            .iter()
+            .map(|l| format!("<a href=\"{l}\">{l}</a>"))
+            .collect();
+        let body =
+            format!("<html><body><main><h1>{title}</h1><p>{text}</p>{links}</main></body></html>");
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn refresh_cites_the_new_page_not_the_dead_one_it_replaced() {
+        let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let m = Arc::clone(&moved);
+        let port = serve(move |path| {
+            let moved = m.load(Ordering::SeqCst);
+            match path {
+                "/docs/" if moved => html("200 OK", "Home", &["/docs/b/"]),
+                "/docs/" => html("200 OK", "Home", &["/docs/a/"]),
+                "/docs/a/" if !moved => html("200 OK", "Page A", &[]),
+                "/docs/b/" if moved => html("200 OK", "Page B", &[]),
+                _ => status("404 Not Found"),
+            }
+        });
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let docs_url = format!("http://127.0.0.1:{port}/docs/");
+        let add = |max_pages| Add {
+            url: Some(&docs_url),
+            from: None,
+            site: Some("mockurls"),
+            version: None,
+            max_pages,
+            models: &[],
+            no_embed: true,
+            force: false,
+        };
+        let added = docs::add(state, &add(2)).unwrap();
+        assert_eq!(added["index"]["indexed"], 2);
+        let (_, _, db) = docs::entries(state).into_iter().next().unwrap();
+        let dir = db.with_extension("pages");
+        let urls_of = |dir: &Path| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.join("urls.json")).unwrap()).unwrap()
+        };
+        assert_eq!(urls_of(&dir)["2.md"], format!("{docs_url}a/"));
+
+        moved.store(true, Ordering::SeqCst);
+        let refreshed = run(
+            state,
+            Some("mockurls"),
+            &TokenDiff::default(),
+            &add(2),
+            Some(2),
+        )
+        .unwrap();
+        let row = &refreshed["refreshed"][0];
+        assert_eq!(
+            (row["removed"].as_u64(), row["added"].as_u64()),
+            (Some(1), Some(1)),
+            "{row}"
+        );
+
+        let urls = urls_of(&dir);
+        let expected = format!("{docs_url}b/");
+        let new_page = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n != "1.md" && n.ends_with(".md"))
+            .expect("the new page is on disk");
+        assert_eq!(urls[&new_page], expected, "{urls}");
+        assert!(
+            !urls.to_string().contains("/docs/a/"),
+            "a dead page is still cited: {urls}"
+        );
+        let mut hits = vec![json!({"path": dir.join(&new_page).to_string_lossy()})];
+        hits = footnote_search::store::lean(hits);
+        assert_eq!(hits[0]["url"], expected);
     }
 
     #[test]
