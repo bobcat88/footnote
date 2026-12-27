@@ -937,6 +937,21 @@ pub(crate) fn impact_conn(c: &Connection, name: &str, depth: usize, limit: usize
     }))
 }
 
+/// The bare name and the graph ids of the definitions an impact query targets, resolved as [`impact_conn`] resolves them.
+pub(crate) fn impact_target(c: &Connection, name: &str) -> Result<(String, Vec<i64>)> {
+    let (sym_name, qualifier, file_filter) = match read::parse_symbol_query(name) {
+        read::ReadTarget::Symbol {
+            name: parsed,
+            qualifier,
+            file_filter,
+        } => (parsed, qualifier, file_filter),
+        _ => (name.trim().to_string(), None, None),
+    };
+    let (start, _) =
+        resolve_impact_seeds(c, &sym_name, qualifier.as_deref(), file_filter.as_deref())?;
+    Ok((sym_name, start.into_iter().map(|s| s.0).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

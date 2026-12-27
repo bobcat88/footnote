@@ -9,6 +9,7 @@ pub(crate) mod bridges;
 pub mod c_boundary;
 pub mod c_unsafe;
 pub mod cobol_dead;
+pub mod dead_symbols;
 pub mod deep;
 pub mod duplicates;
 pub mod io_map;
@@ -577,6 +578,7 @@ pub use indexer::{
 use map::block;
 pub use map::{map, map_in};
 
+pub use dead_symbols::{dead_symbols, trace_cut};
 use query::{
     ImpactCaller, annotated, edges_rule, is_test_caller, is_test_mod_segment,
     missing_graph_message, walk_impact_callers,

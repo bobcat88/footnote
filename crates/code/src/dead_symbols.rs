@@ -1,0 +1,605 @@
+//! Dead and test-only definitions from the graph, and what-if deletion (`trace --cut`), both read-only (#1153).
+//!
+//! The references say who calls whom, but not every use of a definition is in the graph: a call the linker could not
+//! resolve, a name-only guess, a method reached through dynamic dispatch, a public definition used by another crate.
+//! So nothing here is certain. A finding is `likely` when the graph shows no use and no name-only evidence, and `perhaps`
+//! when a use is still possible; `why` says which evidence put it there.
+//!
+//! Roots are where a use can start: public or exported definitions, `main`, module-level references (a file calling a
+//! definition outside any function) and test definitions. A definition is live when a root reaches it through the
+//! references. Reached only from tests: `test-only`. Not reached at all: `unreferenced` (no reference), or `unreachable`
+//! (referenced, but only from dead code).
+
+use crate::origin;
+use crate::query::{edges_rule, impact_in, impact_target, is_test_caller};
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+/// One definition, as the analysis needs it.
+struct Def {
+    name: String,
+    kind: String,
+    path: String,
+    line: i64,
+    test: bool,
+    /// A signature that begins `pub`, `export` or `public`: an export, so a root (never listed).
+    public: bool,
+    /// Importable by convention (a Python module-level name without a leading underscore): a use is possible.
+    importable: bool,
+    /// The signature names `self` or `this`: dynamic dispatch can reach it without a call the graph shows.
+    method: bool,
+}
+
+fn is_public(signature: &str) -> bool {
+    matches!(signature.split_whitespace().next(), Some(w) if w == "pub" || w.starts_with("pub(") || w == "export" || w == "public")
+}
+
+/// Python has no export keyword: a module-level name without a leading underscore can be imported (a `perhaps`, not a root).
+fn is_python_export(path: &str, name: &str, signature: &str) -> bool {
+    path.ends_with(".py") && !name.starts_with('_') && !is_method(signature)
+}
+
+fn is_method(signature: &str) -> bool {
+    signature
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .any(|w| w == "self" || w == "this")
+}
+
+fn load_defs(c: &Connection) -> Result<HashMap<i64, Def>> {
+    let mut q = c.prepare(
+        "SELECT s.id, s.name, s.kind, f.path, coalesce(s.line, 0), coalesce(s.signature, ''), s.scip
+         FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.kind != 'module'",
+    )?;
+    let rows = q.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    })?;
+    let mut defs = HashMap::new();
+    for row in rows {
+        let (id, name, kind, path, line, signature, scip) = row?;
+        let path = path.replace('\\', "/");
+        let test = is_test_caller(&path, &name, &kind, Some(&scip));
+        defs.insert(
+            id,
+            Def {
+                public: is_public(&signature),
+                importable: is_python_export(&path, &name, &signature),
+                method: is_method(&signature),
+                test,
+                name,
+                kind,
+                path,
+                line,
+            },
+        );
+    }
+    Ok(defs)
+}
+
+/// Names the graph could not link (unresolved calls) and definitions a name-only guess points at.
+fn name_only_evidence(c: &Connection) -> Result<(HashSet<String>, HashSet<i64>)> {
+    let names = c
+        .prepare("SELECT DISTINCT name FROM unresolved")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let guessed = c
+        .prepare("SELECT DISTINCT symbol_id FROM guesses")
+        .and_then(|mut q| {
+            q.query_map([], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()
+        })
+        .unwrap_or_default();
+    Ok((names, guessed))
+}
+
+/// Why a definition may still have a use the graph does not show; empty when none.
+fn possible_use(d: &Def, name_only: &HashSet<String>, guessed: bool) -> Vec<String> {
+    let mut why = Vec::new();
+    if d.importable {
+        why.push("module-level name, importable by convention".to_string());
+    }
+    if d.method {
+        why.push("method: dynamic dispatch can reach it".to_string());
+    }
+    if name_only.contains(&d.name) {
+        why.push(format!("unresolved call named `{}`", d.name));
+    }
+    if guessed {
+        why.push("name-only guess points at it".to_string());
+    }
+    why
+}
+
+/// The graph's links: `calls` runs from caller to callee; `module_*` are uses from outside any definition.
+#[derive(Default)]
+struct Links {
+    calls: HashMap<i64, Vec<i64>>,
+    referenced: HashSet<i64>,
+    module_prod: HashSet<i64>,
+    module_test: HashSet<i64>,
+}
+
+fn load_links(c: &Connection, defs: &HashMap<i64, Def>) -> Result<Links> {
+    let mut links = Links::default();
+    let mut q = c.prepare("SELECT DISTINCT r.symbol_id, r.caller_id, f.path FROM refs r JOIN files f ON f.id = r.file_id")?;
+    let rows = q.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (target, caller, path) = row?;
+        if !defs.contains_key(&target) {
+            continue;
+        }
+        links.referenced.insert(target);
+        match caller.filter(|id| defs.contains_key(id)) {
+            Some(id) if id == target => {}
+            Some(id) => links.calls.entry(id).or_default().push(target),
+            None => {
+                let path = path.replace('\\', "/");
+                if is_test_caller(&path, "<top-level>", "file", None) {
+                    links.module_test.insert(target);
+                } else {
+                    links.module_prod.insert(target);
+                }
+            }
+        }
+    }
+    Ok(links)
+}
+
+/// Everything reachable from `roots` along the calls.
+fn reach(roots: impl IntoIterator<Item = i64>, calls: &HashMap<i64, Vec<i64>>) -> HashSet<i64> {
+    let mut seen: HashSet<i64> = roots.into_iter().collect();
+    let mut queue: VecDeque<i64> = seen.iter().copied().collect();
+    while let Some(id) = queue.pop_front() {
+        for &next in calls.get(&id).into_iter().flatten() {
+            if seen.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    seen
+}
+
+fn finding(d: &Def, status: &str, why: &[String]) -> Value {
+    json!({
+        "name": d.name,
+        "kind": d.kind,
+        "path": d.path,
+        "line": d.line,
+        "status": status,
+        "confidence": if why.is_empty() { "likely" } else { "perhaps" },
+        "why": why,
+    })
+}
+
+/// Definitions no production root reaches, with the test-only and unreferenced split and a confidence per finding.
+/// `limit` caps the list; the counts cover all of it.
+pub fn dead_symbols(c: &Connection, limit: usize) -> Result<Value> {
+    let defs = load_defs(c)?;
+    let links = load_links(c, &defs)?;
+    let (name_only, guessed) = name_only_evidence(c)?;
+    let prod_roots = defs.iter().filter(|(id, d)| {
+        !d.test && (d.public || d.name == "main" || links.module_prod.contains(*id))
+    });
+    let live = reach(prod_roots.map(|(id, _)| *id), &links.calls);
+    let test_roots = defs
+        .iter()
+        .filter(|(id, d)| d.test || links.module_test.contains(*id))
+        .map(|(id, _)| *id);
+    let test_reach = reach(test_roots, &links.calls);
+
+    let mut ids: Vec<i64> = defs
+        .iter()
+        .filter(|(id, d)| !d.test && !live.contains(id))
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_by(|a, b| {
+        let (da, db) = (&defs[a], &defs[b]);
+        (&da.path, da.line, &da.name).cmp(&(&db.path, db.line, &db.name))
+    });
+    let (mut likely, mut perhaps, mut unreferenced, mut unreachable, mut test_only) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut findings = Vec::new();
+    for id in &ids {
+        let d = &defs[id];
+        let status = if test_reach.contains(id) {
+            test_only += 1;
+            "test-only"
+        } else if links.referenced.contains(id) {
+            unreachable += 1;
+            "unreachable"
+        } else {
+            unreferenced += 1;
+            "unreferenced"
+        };
+        let why = possible_use(d, &name_only, guessed.contains(id));
+        if why.is_empty() {
+            likely += 1;
+        } else {
+            perhaps += 1;
+        }
+        findings.push(finding(d, status, &why));
+    }
+    findings.truncate(limit);
+    Ok(json!({
+        "origin": origin(c)?,
+        "findings": findings,
+        "counts": {
+            "found": ids.len(), "likely": likely, "perhaps": perhaps,
+            "unreferenced": unreferenced, "unreachable": unreachable, "test_only": test_only,
+        },
+        "truncated": ids.len() > limit,
+        "note": "Read-only. `likely`: no use in the graph and no name-only evidence. `perhaps`: a use is still possible; see `why`. Check before deleting.",
+    }))
+}
+
+/// What deleting `name` would change, read-only (`trace --cut`). On top of the impact radius (`callers` and `tests`,
+/// the links the graph shows), `possible_callers` lists name-only evidence, and `orphaned` lists definitions that only
+/// `name` (or other orphans of it) reaches, which would be left with no caller once it is deleted.
+pub fn trace_cut(
+    c: &Connection,
+    db: &Path,
+    name: &str,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    let mut v = impact_in(c, db, name, depth, limit)?;
+    let (sym_name, seeds) = impact_target(c, name)?;
+    let defs = load_defs(c)?;
+    let (name_only, guessed) = name_only_evidence(c)?;
+
+    let mut possible: Vec<Value> = c
+        .prepare(
+            "SELECT f.path, u.line, coalesce(s.name, '<top-level>') FROM unresolved u
+             JOIN files f ON f.id = u.file_id LEFT JOIN symbols s ON s.id = u.caller_id
+             WHERE u.name = ?1 ORDER BY f.path, u.line LIMIT ?2",
+        )?
+        .query_map(params![sym_name, limit as i64], |r| {
+            Ok(json!({
+                "name": r.get::<_, String>(2)?,
+                "path": r.get::<_, String>(0)?.replace('\\', "/"),
+                "line": r.get::<_, i64>(1)?,
+                "confidence": "perhaps",
+                "why": format!("unresolved call named `{sym_name}`"),
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for &id in &seeds {
+        for mut guess in edges_rule(c, id, limit) {
+            guess["confidence"] = json!("likely");
+            guess["why"] = json!("name-only guess in the graph");
+            possible.push(guess);
+        }
+    }
+    possible.truncate(limit);
+
+    // Walk the callees of what goes: a callee with no caller left once the removed set is gone is orphaned too.
+    let mut removed: HashSet<i64> = seeds.iter().copied().collect();
+    let mut queue: VecDeque<i64> = seeds.iter().copied().collect();
+    let mut orphaned = Vec::new();
+    while let Some(id) = queue.pop_front() {
+        let callees: Vec<i64> = c
+            .prepare_cached(
+                "SELECT DISTINCT symbol_id FROM refs WHERE caller_id = ?1 AND symbol_id != ?1",
+            )?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for d_id in callees {
+            let Some(d) = defs.get(&d_id) else { continue };
+            if removed.contains(&d_id) {
+                continue;
+            }
+            let callers: Vec<Option<i64>> = c
+                .prepare_cached("SELECT DISTINCT caller_id FROM refs WHERE symbol_id = ?1")?
+                .query_map([d_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            // A file-level use, or a caller that stays, keeps it.
+            let only_removed = callers
+                .iter()
+                .all(|caller| matches!(caller, Some(x) if *x == d_id || removed.contains(x)));
+            if !only_removed {
+                continue;
+            }
+            let why = possible_use(d, &name_only, guessed.contains(&d_id));
+            let mut item = finding(d, "orphaned", &why);
+            item["via"] = json!(defs[&id].name);
+            orphaned.push((d.path.clone(), d.line, item));
+            removed.insert(d_id);
+            queue.push_back(d_id);
+        }
+    }
+    orphaned.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let orphan_count = orphaned.len();
+    let orphaned: Vec<Value> = orphaned.into_iter().map(|o| o.2).take(limit).collect();
+
+    v["possible_callers"] = json!(possible);
+    v["orphaned"] = json!(orphaned);
+    v["counts"]["possible_callers"] = json!(possible.len());
+    v["counts"]["orphaned"] = json!(orphan_count);
+    v["cut"] = json!(true);
+    v["note"] = json!(
+        "Read-only: nothing was edited. `callers` and `tests` are links the graph shows; deleting breaks them. \
+         `possible_callers` and `orphaned` marked `perhaps` rest on name-only or public evidence: check before deleting."
+    );
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small graph: `main` (prod) calls `live`; `live` calls `helper`; `helper` calls `leaf`; `dead_a` calls `dead_b`;
+    /// `only_test` is called from a test file only; `tests::check` calls `only_test`.
+    fn sample() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/app.rs', 'h1'), (2, 'tests/check.rs', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_main', 'main', 'function', 'fn main()', 1, 1, 3),
+                (2, 's_live', 'live', 'function', 'fn live()', 1, 5, 7),
+                (3, 's_helper', 'helper', 'function', 'fn helper()', 1, 9, 11),
+                (4, 's_leaf', 'leaf', 'function', 'fn leaf()', 1, 13, 15),
+                (5, 's_dead_a', 'dead_a', 'function', 'fn dead_a()', 1, 17, 19),
+                (6, 's_dead_b', 'dead_b', 'function', 'fn dead_b()', 1, 21, 23),
+                (7, 's_only_test', 'only_test', 'function', 'fn only_test()', 1, 25, 27),
+                (8, 's_check', 'check', 'function', 'fn check()', 2, 1, 3),
+                (9, 's_api', 'api', 'function', 'pub fn api()', 1, 29, 31);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 2, 1, 'resolved'),
+                (3, 1, 6, 2, 'resolved'),
+                (4, 1, 10, 3, 'resolved'),
+                (6, 1, 18, 5, 'resolved'),
+                (7, 2, 2, 8, 'resolved'),
+                (7, 1, 26, 7, 'resolved');
+            ",
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn dead_symbols_split_unreferenced_unreachable_and_test_only() {
+        let c = sample();
+        let v = dead_symbols(&c, 50).unwrap();
+        let rows: Vec<(String, String, String)> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap().into(),
+                    f["status"].as_str().unwrap().into(),
+                    f["confidence"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        // `api` is public, so it is live and never listed; `main` is a root; `check` is a test definition.
+        let want = |n: &str, s: &str, conf: &str| (n.to_string(), s.to_string(), conf.to_string());
+        assert_eq!(
+            rows,
+            vec![
+                want("dead_a", "unreferenced", "likely"),
+                want("dead_b", "unreachable", "likely"),
+                want("only_test", "test-only", "likely"),
+            ],
+            "{v}"
+        );
+        assert_eq!(v["counts"]["found"], 3, "{v}");
+        assert_eq!(v["counts"]["likely"], 3, "{v}");
+    }
+
+    #[test]
+    fn name_only_evidence_downgrades_a_finding_to_perhaps() {
+        let c = sample();
+        c.execute_batch(
+            "INSERT INTO candidate_lists(id, text) VALUES (1, 'dead_a');
+             INSERT INTO unresolved_calls(file_id, line, caller_id, name, candidates_id)
+                 VALUES (1, 40, NULL, 'dead_a', 1);",
+        )
+        .unwrap();
+        let v = dead_symbols(&c, 50).unwrap();
+        let dead_a = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "dead_a")
+            .unwrap();
+        assert_eq!(dead_a["confidence"], "perhaps", "{v}");
+        assert!(
+            dead_a["why"][0]
+                .as_str()
+                .unwrap()
+                .contains("unresolved call"),
+            "{v}"
+        );
+        assert_eq!(v["counts"]["perhaps"], 1, "{v}");
+    }
+
+    #[test]
+    fn trace_cut_lists_the_callees_only_the_cut_keeps_alive() {
+        let c = sample();
+        let db = Path::new("unused.db");
+        // Deleting `live` leaves `helper` (its only caller) and `leaf` (only called by `helper`) with no caller.
+        let v = trace_cut(&c, db, "live", 3, 50).unwrap();
+        let orphans: Vec<(String, String, String)> = v["orphaned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| {
+                (
+                    o["name"].as_str().unwrap().into(),
+                    o["confidence"].as_str().unwrap().into(),
+                    o["via"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            orphans,
+            vec![
+                ("helper".into(), "likely".into(), "live".into()),
+                ("leaf".into(), "likely".into(), "helper".into()),
+            ],
+            "{v}"
+        );
+        assert_eq!(v["cut"], true);
+        assert_eq!(v["counts"]["orphaned"], 2, "{v}");
+    }
+
+    #[test]
+    fn trace_cut_keeps_a_callee_that_another_live_caller_still_uses() {
+        let c = sample();
+        // `leaf` is also called by `live` now: deleting `helper` must not orphan it.
+        c.execute("INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (4, 1, 6, 2, 'resolved')", [])
+            .unwrap();
+        let v = trace_cut(&c, Path::new("unused.db"), "helper", 3, 50).unwrap();
+        assert_eq!(v["counts"]["orphaned"], 0, "{v}");
+    }
+
+    #[test]
+    fn trace_cut_tags_unresolved_name_matches_as_possible_callers() {
+        let c = sample();
+        c.execute_batch(
+            "INSERT INTO candidate_lists(id, text) VALUES (1, 'live');
+             INSERT INTO unresolved_calls(file_id, line, caller_id, name, candidates_id)
+                 VALUES (2, 4, NULL, 'live', 1);",
+        )
+        .unwrap();
+        let v = trace_cut(&c, Path::new("unused.db"), "live", 3, 50).unwrap();
+        let possible = &v["possible_callers"][0];
+        assert_eq!(possible["confidence"], "perhaps", "{v}");
+        assert_eq!(possible["path"], "tests/check.rs", "{v}");
+    }
+
+    /// Real tree-sitter indexing of JS and Python fixtures: unused and test-only definitions come out with labels.
+    #[test]
+    fn dead_symbols_on_indexed_js_and_python_fixtures_are_labelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("proj");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/app.js"),
+            "export function main() { return helper(1); }
+function helper(x) { return x + 1; }
+function unused_js() { return 2; }
+function only_in_test() { return 3; }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("app.test.js"),
+            "import { only_in_test } from './src/app.js';
+test('t', () => only_in_test());
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/tool.py"),
+            "def used_py():
+    return 1
+
+def dead_py():
+    return 2
+
+def run():
+    return used_py()
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/util.ts"),
+            "export function tsUsed(): number { return 1; }
+function ts_unused(): number { return 2; }
+console.log(tsUsed());
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn api() -> u8 { inner() }
+fn inner() -> u8 { 1 }
+fn rs_unused() -> u8 { 2 }
+",
+        )
+        .unwrap();
+        crate::indexer::index(&repo, &db).unwrap();
+
+        let c = Connection::open(&db).unwrap();
+        let v = dead_symbols(&c, 100).unwrap();
+        let findings: Vec<(String, String, String)> = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap().into(),
+                    f["status"].as_str().unwrap().into(),
+                    f["confidence"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        let has = |n: &str, s: &str| findings.iter().any(|(a, b, _)| a == n && b == s);
+        assert!(has("unused_js", "unreferenced"), "{v}");
+        assert!(has("ts_unused", "unreferenced"), "{v}");
+        assert!(has("rs_unused", "unreferenced"), "{v}");
+        assert!(
+            !findings
+                .iter()
+                .any(|(n, _, _)| n == "inner" || n == "tsUsed" || n == "api"),
+            "{v}"
+        );
+        assert!(has("only_in_test", "test-only"), "{v}");
+        // `run` has no caller, so `used_py`, which only `run` calls, is dead by reachability.
+        assert!(has("run", "unreferenced"), "{v}");
+        assert!(has("used_py", "unreachable"), "{v}");
+        assert!(
+            !findings
+                .iter()
+                .any(|(n, _, _)| n == "helper" || n == "main"),
+            "{v}"
+        );
+        // Python module-level names are importable, so `dead_py` and `run` are `perhaps`, never certain.
+        let conf = |n: &str| {
+            findings
+                .iter()
+                .find(|(a, _, _)| a == n)
+                .map(|f| f.2.clone())
+        };
+        assert_eq!(conf("run").as_deref(), Some("perhaps"), "{v}");
+        assert_eq!(conf("unused_js").as_deref(), Some("likely"), "{v}");
+
+        let cut = trace_cut(&c, &db, "helper", 3, 50).unwrap();
+        assert_eq!(cut["cut"], true, "{cut}");
+        assert_eq!(cut["counts"]["callers"], 1, "{cut}");
+    }
+
+    #[test]
+    fn is_public_and_is_method_read_the_signature_words() {
+        assert!(is_public("pub fn x()"));
+        assert!(is_public("pub(crate) fn x()"));
+        assert!(is_public("export function x()"));
+        assert!(!is_public("fn x()"));
+        assert!(is_method("fn get(&self) -> u8"));
+        assert!(is_method("def get(self, key)"));
+        assert!(!is_method("fn selfish()"));
+    }
+}
