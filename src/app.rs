@@ -437,6 +437,7 @@ fn classify(command: &Action, has_db: bool) -> Family {
         | Action::Frame { .. }
         | Action::Stack { .. }
         | Action::CodeImpact { .. }
+        | Action::Trace { .. }
         | Action::CodeRefactor { .. } => Family::Code,
         #[cfg(feature = "memory")]
         Action::MemoryReview { .. }
@@ -907,6 +908,13 @@ fn run_code(cli: &Cli) -> Result<Value> {
             limit,
         } => footnote_code::unresolved(&code_db_fresh(root)?, target, *limit),
         Action::CodeDead { root } => code_dead_command(root),
+        Action::Trace {
+            name,
+            cut,
+            root,
+            depth,
+            limit,
+        } => code_trace_command(name, *cut, root, *depth, *limit),
         Action::CodeUnsafe { root } => code_unsafe_command(root.as_deref()),
         Action::CodeAudit {
             root,
@@ -1492,7 +1500,30 @@ fn code_map_command(root: &Path, depth: usize, block: Option<&str>, io: bool) ->
 pub(crate) fn code_dead_command(root: &Path) -> Result<Value> {
     let (abs, db) = (canonical(root)?, code_db_fresh(root)?);
     let report = footnote_code::cobol_dead_candidates(&db, &abs)?;
-    Ok(serde_json::to_value(report)?)
+    let mut v = serde_json::to_value(report)?;
+    // The language-agnostic pass (#1153) beside the COBOL report, which keeps its keys.
+    v["symbols"] =
+        crate::code_pool::global_pool().with_conn(&db, |c| footnote_code::dead_symbols(c, 200))?;
+    Ok(v)
+}
+
+/// `footnote trace <NAME> --cut`: what deleting the symbol would break and orphan, read-only (#1153).
+#[cfg(feature = "code")]
+pub(crate) fn code_trace_command(
+    name: &str,
+    cut: bool,
+    root: &Path,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    anyhow::ensure!(
+        cut,
+        "trace shows what deleting <name> would change: pass --cut (for the callers alone, run `footnote impact <name>`)"
+    );
+    let db = code_db_fresh(root)?;
+    crate::code_pool::global_pool().with_conn(&db, |c| {
+        footnote_code::trace_cut(c, &db, name, depth.max(1), limit)
+    })
 }
 
 #[cfg(feature = "code")]
@@ -2926,6 +2957,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::CodeIo { .. } => "code-io",
         #[cfg(feature = "code")]
         Action::CodeDead { .. } => "code-dead",
+        #[cfg(feature = "code")]
+        Action::Trace { .. } => "trace",
         #[cfg(feature = "code")]
         Action::CodeUnsafe { .. } => "code-unsafe",
         #[cfg(feature = "code")]
