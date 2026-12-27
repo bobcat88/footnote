@@ -245,6 +245,7 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
     use ignore::WalkState;
     use std::sync::Mutex;
 
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -254,7 +255,7 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
         .git_global(false)
         .git_exclude(true)
         .require_git(false)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             if e.depth() == 0 {
                 return true;
             }
@@ -264,6 +265,10 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
             let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
             if !is_dir {
                 return true;
+            }
+            // A linked worktree of a repo under the root is a duplicate of it (#1147).
+            if is_sibling_linked_worktree(e.path(), &canon_root) {
+                return false;
             }
             let name = e.file_name().to_string_lossy();
             // Dot folders too: build copies like `.next-qloop-heavy` held most of a 43 MB copy of a Next.js repo (#246).
@@ -311,6 +316,68 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
     out
 }
 
+/// Whether `dir` is a linked worktree (`git worktree add`) of a repository that itself lies inside `canon_root`: such a
+/// folder is a second copy of that repository, so a multi-repo build leaves it out (#1147). Never true for `canon_root`
+/// itself (indexing a worktree directly works), nor for a submodule (`.git/modules/`), nor when the main repository is
+/// outside `canon_root`. Reads only a regular, non-link `.git` file of at most 4 KiB.
+#[must_use]
+pub fn is_sibling_linked_worktree(dir: &Path, canon_root: &Path) -> bool {
+    use std::io::Read as _;
+    let git = dir.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&git) else {
+        return false;
+    };
+    if !meta.is_file() || footnote_core::is_link_meta(&meta) || meta.len() > 4096 {
+        return false;
+    }
+    if dir == canon_root || std::fs::canonicalize(dir).is_ok_and(|d| d == canon_root) {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let read = std::fs::File::open(&git).and_then(|f| f.take(4097).read_to_end(&mut buf));
+    if read.is_err() || buf.len() > 4096 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let Some(target) = text
+        .lines()
+        .next()
+        .and_then(|l| l.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return false;
+    };
+    let target = std::path::PathBuf::from(target.replace('\\', "/"));
+    let target = if target.is_absolute() {
+        target
+    } else {
+        dir.join(target)
+    };
+    // `canonicalize` yields a `\\?\` prefix on Windows; the caller's root may be the plain form, so compare plain forms.
+    let plain = |p: std::path::PathBuf| match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC\\") => std::path::PathBuf::from(rest),
+        _ => p,
+    };
+    let canon_root = plain(canon_root.to_path_buf());
+    let Ok(gitdir) = std::fs::canonicalize(target).map(plain) else {
+        return false;
+    };
+    let Some(worktrees) = gitdir.parent() else {
+        return false;
+    };
+    let Some(dot_git) = worktrees.parent() else {
+        return false;
+    };
+    if worktrees.file_name().is_none_or(|n| n != "worktrees")
+        || dot_git.file_name().is_none_or(|n| n != ".git")
+    {
+        return false;
+    }
+    dot_git
+        .parent()
+        .is_some_and(|main| main.starts_with(&canon_root))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

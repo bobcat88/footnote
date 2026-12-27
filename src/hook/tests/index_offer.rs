@@ -491,3 +491,40 @@ fn code_db_summary_meta_matches_full_scan_and_handles_edge_cases() {
         CodeGraphStatus::Inaccessible(_)
     ));
 }
+
+#[test]
+fn preview_index_skips_sibling_linked_worktrees_but_not_a_direct_root() {
+    let t = tempfile::tempdir().unwrap();
+    let app = t.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("main.rs"), "fn main() {}\n").unwrap();
+    init_git_repo(&app);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["add", "main.rs"]);
+    git(&["commit", "-q", "-m", "init"]);
+    git(&["worktree", "add", "-q", "--detach", "../app-wip", "HEAD"]);
+
+    let umbrella =
+        preview_index_with_limits(t.path(), PREVIEW_MAX_FILES, PREVIEW_MAX_DURATION).unwrap();
+    // Only `app/main.rs`: the worktree copy (`app-wip/main.rs`, `app-wip/.git`) is left out.
+    assert_eq!(umbrella.files, 1, "{umbrella:?}");
+    let direct = preview_index_with_limits(
+        &t.path().join("app-wip"),
+        PREVIEW_MAX_FILES,
+        PREVIEW_MAX_DURATION,
+    )
+    .unwrap();
+    assert_eq!(direct.files, 2, "main.rs + .git file: {direct:?}");
+}
