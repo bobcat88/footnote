@@ -616,3 +616,234 @@ const RUST_C: &str = r#"pub fn spread(values: &[i64]) -> i64 {
     high - low
 }
 "#;
+
+/// A wrapper (`outer`) and the short helper it forwards to (`inner`), which has no other caller.
+const FORWARDER: &str = r#"fn inner(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+fn outer(a: i32, b: i32) -> i32 {
+    inner(a, b)
+}
+"#;
+
+/// A short private helper with one call, made by a public function.
+const ONE_CALLER: &str = r#"fn helper(x: u32) -> u32 {
+    let doubled = x * 2;
+    doubled + 1
+}
+
+pub fn run(v: u32) -> u32 {
+    let base = v + 3;
+    helper(base)
+}
+"#;
+
+/// Names of the hints of `kind`.
+fn hinted(report: &AuditReport, kind: &str) -> Vec<String> {
+    report
+        .hints
+        .iter()
+        .filter(|h| h.kind == kind)
+        .map(|h| h.name.clone())
+        .collect()
+}
+
+#[test]
+fn pass_through_wrapper_is_a_hint_naming_its_callee() {
+    let report = default_audit(&[("src/w.rs", FORWARDER)]);
+    let wrapper = report
+        .hints
+        .iter()
+        .find(|h| h.kind == "pass_through_wrapper")
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(
+        (
+            wrapper.name.as_str(),
+            wrapper.line,
+            wrapper.end_line,
+            wrapper.callee.as_deref()
+        ),
+        ("outer", 5, 7, Some("inner"))
+    );
+    let helper = report
+        .hints
+        .iter()
+        .find(|h| h.kind == "single_caller_helper")
+        .unwrap_or_else(|| panic!("{report:?}"));
+    let caller = helper.caller.as_ref().unwrap();
+    assert_eq!(
+        (helper.name.as_str(), caller.path.as_str(), caller.line),
+        ("inner", "src/w.rs", 6)
+    );
+    assert_eq!(report.hints.len(), 2, "{report:?}");
+    assert!(
+        report.findings.is_empty() && report.complex_functions.is_empty(),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn wrappers_that_add_logic_or_leave_the_api_are_not_hints() {
+    let not_wrappers = [
+        "fn outer(a: i32, b: i32) -> i32 { inner(b, a) }",
+        "fn outer(a: i32, b: i32) -> i32 { inner(a + 1, b) }",
+        "fn outer(a: i32, b: i32) -> i32 { inner(a, b, 0) }",
+        "fn outer(a: i32, b: i32) -> i32 { inner(a, &b) }",
+        "fn outer(a: i32, b: i32) -> i32 { let c = a; inner(c, b) }",
+        "fn outer(a: i32, b: i32) -> i32 { inner(a, b).max(0) }",
+        "fn outer(a: i32, b: i32) -> i32 { outer(a, b) }",
+        "fn outer(a: i32, b: i32) -> i32 { self.outer(a, b) }",
+        "pub fn outer(a: i32, b: i32) -> i32 { inner(a, b) }",
+        "#[tauri::command]\nfn outer(a: i32, b: i32) -> i32 { inner(a, b) }",
+    ];
+    for body in not_wrappers {
+        let text = format!("fn inner(a: i32, b: i32) -> i32 {{ a * b }}\n{body}\n");
+        let report = default_audit(&[("src/w.rs", text.as_str())]);
+        assert!(
+            hinted(&report, "pass_through_wrapper").is_empty(),
+            "{body}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn trait_impl_methods_get_no_wrapper_hint() {
+    let text = "trait Run {\n    fn go(&self, a: i32) -> i32;\n}\nstruct S;\nimpl Run for S {\n    fn go(&self, a: i32) -> i32 {\n        inner(a)\n    }\n}\nfn inner(a: i32) -> i32 {\n    a\n}\n";
+    let report = default_audit(&[("src/t.rs", text)]);
+    assert!(
+        hinted(&report, "pass_through_wrapper").is_empty(),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn abstraction_directive_with_a_reason_leaves_a_wrapper_out() {
+    let allowed = FORWARDER.replace(
+        "fn outer",
+        "// footnote-allow(abstraction): kept as the named entry point\nfn outer",
+    );
+    let report = default_audit(&[("src/w.rs", allowed.as_str())]);
+    assert!(
+        hinted(&report, "pass_through_wrapper").is_empty(),
+        "{report:?}"
+    );
+    assert!(report.invalid_suppressions.is_empty(), "{report:?}");
+
+    let unexplained = FORWARDER.replace("fn outer", "// footnote-allow(abstraction)\nfn outer");
+    let report = default_audit(&[("src/w.rs", unexplained.as_str())]);
+    assert_eq!(hinted(&report, "pass_through_wrapper"), vec!["outer"]);
+    assert_eq!(
+        report.invalid_suppressions,
+        vec![InvalidSuppression {
+            path: "src/w.rs".to_string(),
+            line: 5
+        }]
+    );
+}
+
+#[test]
+fn a_short_helper_with_one_call_is_a_hint_at_that_call() {
+    let report = default_audit(&[("src/h.rs", ONE_CALLER)]);
+    let helper = report
+        .hints
+        .iter()
+        .find(|h| h.kind == "single_caller_helper")
+        .unwrap_or_else(|| panic!("{report:?}"));
+    assert_eq!(
+        (helper.name.as_str(), helper.line, helper.end_line),
+        ("helper", 1, 4)
+    );
+    let caller = helper.caller.as_ref().unwrap();
+    assert_eq!((caller.path.as_str(), caller.line), ("src/h.rs", 8));
+    assert_eq!(report.hints.len(), 1, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+}
+
+#[test]
+fn a_helper_with_any_other_use_is_not_single_caller() {
+    let cases = [
+        // Called twice.
+        "fn helper(x: u32) -> u32 { x + 1 }\npub fn run(v: u32) -> u32 { helper(v) + helper(2) }\n",
+        // Passed as a value.
+        "fn helper(x: u32) -> u32 { x + 1 }\npub fn run(v: Vec<u32>) -> Vec<u32> { v.into_iter().map(helper).collect() }\n",
+        // Called from a test module in the same file.
+        "fn helper(x: u32) -> u32 { x + 1 }\npub fn run(v: u32) -> u32 { helper(v) }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks() { assert_eq!(helper(1), 2); }\n}\n",
+        // A framework entry point (attributed).
+        "#[tauri::command]\nfn helper(x: u32) -> u32 { x + 1 }\npub fn run(v: u32) -> u32 { helper(v) }\n",
+        // Its only call is its own recursion.
+        "fn helper(x: u32) -> u32 { if x == 0 { 0 } else { helper(x - 1) } }\n",
+    ];
+    for text in cases {
+        let report = default_audit(&[("src/h.rs", text)]);
+        assert!(
+            hinted(&report, "single_caller_helper").is_empty(),
+            "{text}: {report:?}"
+        );
+    }
+    // Called from a test file: that file is read for its names, so the call still counts.
+    let report = default_audit(&[
+        (
+            "src/h.rs",
+            "fn helper(x: u32) -> u32 { x + 1 }\npub fn run(v: u32) -> u32 { helper(v) }\n",
+        ),
+        ("src/tests.rs", "fn check() { let _ = helper(1); }\n"),
+    ]);
+    assert!(
+        hinted(&report, "single_caller_helper").is_empty(),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn abstraction_directive_leaves_a_helper_out() {
+    let allowed = ONE_CALLER.replace(
+        "fn helper",
+        "// footnote-allow(abstraction): reads better as its own step\nfn helper",
+    );
+    let report = default_audit(&[("src/h.rs", allowed.as_str())]);
+    assert!(
+        hinted(&report, "single_caller_helper").is_empty(),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn private_follows_the_python_and_go_rules() {
+    let python = "def _inner(a, b):\n    return a * b\n\ndef _outer(a, b):\n    return _inner(a, b)\n\ndef run(v):\n    return _outer(v, 2)\n";
+    let report = default_audit(&[("src/p.py", python)]);
+    assert_eq!(
+        hinted(&report, "pass_through_wrapper"),
+        vec!["_outer"],
+        "{report:?}"
+    );
+    assert_eq!(
+        hinted(&report, "single_caller_helper"),
+        vec!["_inner", "_outer"],
+        "{report:?}"
+    );
+
+    let public = "def inner(a, b):\n    return a * b\n\ndef outer(a, b):\n    return inner(a, b)\n";
+    let report = default_audit(&[("src/q.py", public)]);
+    assert!(report.hints.is_empty(), "{report:?}");
+
+    let go = "package main\n\nfunc inner(a int, b int) int {\n\treturn a * b\n}\n\nfunc outer(a int, b int) int {\n\treturn inner(a, b)\n}\n\nfunc Outer(a int, b int) int {\n\treturn inner(a, b)\n}\n";
+    let report = default_audit(&[("src/g.go", go)]);
+    assert_eq!(
+        hinted(&report, "pass_through_wrapper"),
+        vec!["outer"],
+        "{report:?}"
+    );
+    assert!(
+        hinted(&report, "single_caller_helper").is_empty(),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn code_audit_since_leaves_out_hints_the_base_already_has() {
+    let dir = repo_with(&[("src/w.rs", FORWARDER)], &[]);
+    let report = code_audit_since(dir.path(), "HEAD", AuditOptions::default()).unwrap();
+    assert!(report.hints.is_empty(), "{report:?}");
+    assert_eq!(report.pre_existing, 2);
+}

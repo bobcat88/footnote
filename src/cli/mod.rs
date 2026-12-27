@@ -976,7 +976,7 @@ pub(crate) enum Action {
     },
     /// Audit duplicated functions, repeated blocks, complex functions and import cycles.
     ///
-    /// Footnote Code: finds functions whose bodies match once their locals and parameters are renamed, token sequences that repeat across the project, functions whose cognitive complexity is above `--max-complexity`, and import cycles between modules. Test code is skipped unless `--include-tests`. A `footnote-allow(duplicate): <reason>` comment on the line above an item leaves it out; a comment without a reason is listed and ignored. With `--base <ref>`, only what is new or worse than at that commit, tag or branch is reported.
+    /// Footnote Code: finds functions whose bodies match once their locals and parameters are renamed, token sequences that repeat across the project, functions whose cognitive complexity is above `--max-complexity`, and import cycles between modules. Test code is skipped unless `--include-tests`. A `footnote-allow(duplicate): <reason>` comment on the line above an item leaves it out; a comment without a reason is listed and ignored. With `--base <ref>`, only what is new or worse than at that commit, tag or branch is reported. Review hints never fail the run: private functions that only forward their parameters to one call, and short private functions with a single caller. A `footnote-allow(abstraction): <reason>` comment above a function leaves it out of them.
     #[cfg(feature = "code")]
     #[command(display_order = 82)]
     CodeAudit {

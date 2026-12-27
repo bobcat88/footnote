@@ -1,6 +1,7 @@
 //! Code audit for `footnote code-audit` (#1151, #1152): duplicate functions, repeated token sequences, functions above a
 //! cognitive complexity threshold, and import cycles between modules. `code_audit_since` keeps only what is new or worse
-//! than at a git revision.
+//! than at a git revision. Review hints (#1154: pass-through wrappers, single-caller helpers) are never failures; see
+//! `hints`.
 //!
 //! Files are listed, read and parsed with what the code graph already uses (`ts::candidates`, `read::safe_read_source`,
 //! `ts::language_for`). Each leaf token of a file becomes an interned id; identifiers bound inside a function (parameters,
@@ -21,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tree_sitter::{Node, Parser};
 
+mod hints;
+
 /// Smallest function body, in tokens, that is compared with the others.
 pub const DEFAULT_MIN_FUNCTION_TOKENS: usize = 25;
 /// Shortest repeated token sequence reported as a block.
@@ -36,6 +39,8 @@ const MAX_DEPTH: usize = 512;
 const MODULE_DEPTH: usize = 2;
 /// The suppression directive: `footnote-allow(duplicate): <reason>`. A reason is required.
 const DIRECTIVE: &str = "footnote-allow(duplicate)";
+/// The hint directive: `footnote-allow(abstraction): <reason>` leaves a function out of the review hints.
+const HINT_DIRECTIVE: &str = "footnote-allow(abstraction)";
 const BASE: u64 = 1_000_003;
 
 /// Thresholds and scope of one audit.
@@ -80,7 +85,7 @@ pub struct Finding {
     pub occurrences: Vec<Site>,
 }
 
-/// A `footnote-allow(duplicate)` comment without a reason. It suppresses nothing.
+/// A `footnote-allow(duplicate)` or `footnote-allow(abstraction)` comment without a reason. It suppresses nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InvalidSuppression {
     pub path: String,
@@ -100,6 +105,22 @@ pub struct ComplexFunction {
     pub score: usize,
 }
 
+/// A review hint, never a failure. `kind` is `pass_through_wrapper` (`callee` is what it forwards to) or
+/// `single_caller_helper` (`caller` is the one call). The id names the function by path and name, as `ComplexFunction` does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Hint {
+    pub id: String,
+    pub kind: &'static str,
+    pub path: String,
+    pub name: String,
+    pub line: usize,
+    pub end_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callee: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Site>,
+}
+
 /// Modules that import each other in a loop. `modules` is a witness path: it starts and ends on the same module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportCycle {
@@ -116,6 +137,8 @@ pub struct AuditReport {
     pub findings: Vec<Finding>,
     pub complex_functions: Vec<ComplexFunction>,
     pub import_cycles: Vec<ImportCycle>,
+    /// Review hints, never failures (`hints`).
+    pub hints: Vec<Hint>,
     pub invalid_suppressions: Vec<InvalidSuppression>,
     /// The base ref this report is compared with (`code_audit_since`); absent for a plain audit.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,7 +149,7 @@ pub struct AuditReport {
 
 impl AuditReport {
     /// Drops what `before` already reports and keeps new findings, findings with more copies than before, functions more
-    /// complex than before, and new cycles. Returns how many were dropped.
+    /// complex than before, new cycles and new hints. Returns how many were dropped.
     fn keep_new_or_worse(&mut self, before: &AuditReport) -> usize {
         let copies: FxHashMap<&str, usize> = before
             .findings
@@ -139,7 +162,11 @@ impl AuditReport {
             .map(|c| (c.id.as_str(), c.score))
             .collect();
         let cycles: FxHashSet<&str> = before.import_cycles.iter().map(|c| c.id.as_str()).collect();
-        let total = self.findings.len() + self.complex_functions.len() + self.import_cycles.len();
+        let hint_ids: FxHashSet<&str> = before.hints.iter().map(|h| h.id.as_str()).collect();
+        let count = |r: &AuditReport| {
+            r.findings.len() + r.complex_functions.len() + r.import_cycles.len() + r.hints.len()
+        };
+        let total = count(self);
         self.findings.retain(|f| {
             copies
                 .get(f.id.as_str())
@@ -149,7 +176,8 @@ impl AuditReport {
             .retain(|c| scores.get(c.id.as_str()).is_none_or(|&s| c.score > s));
         self.import_cycles
             .retain(|c| !cycles.contains(c.id.as_str()));
-        total - (self.findings.len() + self.complex_functions.len() + self.import_cycles.len())
+        self.hints.retain(|h| !hint_ids.contains(h.id.as_str()));
+        total - count(self)
     }
 }
 
@@ -162,16 +190,16 @@ pub fn code_audit(root: &Path, opts: AuditOptions) -> Result<AuditReport> {
     files.dedup();
     let mut scanned = Vec::new();
     for rel in &files {
-        if !opts.include_tests && is_test_file(rel) {
-            continue;
-        }
         if crate::ts::language_for(rel).is_none() {
             continue;
         }
         let Ok(guarded) = safe_read_source(root, rel) else {
             continue;
         };
-        if lower_file(&mut corpus, rel, &guarded.text, opts) {
+        // Test files are read only for the names they use, so a helper that a test calls is not single-caller.
+        let names_only = !opts.include_tests && is_test_file(rel);
+        let parsed = lower_file(&mut corpus, rel, &guarded.text, opts, names_only);
+        if parsed && !names_only {
             scanned.push(rel.clone());
         }
     }
@@ -185,6 +213,7 @@ pub fn code_audit(root: &Path, opts: AuditOptions) -> Result<AuditReport> {
         findings,
         complex_functions: complex_functions(&corpus, opts.max_complexity),
         import_cycles: import_cycles(root, &scanned),
+        hints: hints::review_hints(&corpus),
         invalid_suppressions: corpus.invalid,
         base: None,
         pre_existing: 0,
@@ -288,6 +317,10 @@ struct Corpus {
     files: Vec<u32>,
     fns: Vec<FnCand>,
     invalid: Vec<InvalidSuppression>,
+    /// Identifier occurrences by interned name, in every parsed file, test code included.
+    uses: FxHashMap<u32, usize>,
+    /// Call sites by interned callee name: `(file, line)`.
+    calls: FxHashMap<u32, Vec<(u32, usize)>>,
 }
 
 /// An outermost function with a body. `start..end` is its body's token range in `Corpus::toks`; `span` is the whole
@@ -302,6 +335,10 @@ struct FnCand {
     span: (usize, usize),
     /// Cognitive complexity of the body (`cognitive`).
     score: usize,
+    /// Private, with no attribute, decorator or `footnote-allow(abstraction)`: a function the hints may name.
+    private: bool,
+    /// The callee, when the body only forwards its parameters to it (`hints::forwarded_call`).
+    callee: Option<String>,
 }
 
 impl Corpus {
@@ -316,8 +353,15 @@ impl Corpus {
     }
 }
 
-/// Parses one file and appends its tokens and functions to `corpus`. Returns false when the file was skipped.
-fn lower_file(corpus: &mut Corpus, rel: &str, text: &str, opts: AuditOptions) -> bool {
+/// Parses one file and appends its tokens and functions to `corpus`. With `names_only`, it adds only the names it uses and
+/// calls. Returns false when the file could not be parsed.
+fn lower_file(
+    corpus: &mut Corpus,
+    rel: &str,
+    text: &str,
+    opts: AuditOptions,
+    names_only: bool,
+) -> bool {
     let Some(lang) = crate::ts::language_for(rel) else {
         return false;
     };
@@ -346,7 +390,11 @@ fn lower_file(corpus: &mut Corpus, rel: &str, text: &str, opts: AuditOptions) ->
         in_fn: false,
         after_access: false,
     };
-    lower.emit(tree.root_node());
+    if names_only {
+        lower.note_names(tree.root_node());
+    } else {
+        lower.emit(tree.root_node());
+    }
     true
 }
 
@@ -380,6 +428,7 @@ struct Lower<'a> {
 impl Lower<'_> {
     fn emit(&mut self, node: Node) {
         if self.skipped(node) {
+            self.note_names(node);
             return;
         }
         let start = self.corpus.toks.len();
@@ -411,6 +460,7 @@ impl Lower<'_> {
         };
         // An enum-to-string table is left out of the token stream, so neither its function nor any block inside it is compared.
         if is_literal_table(body) {
+            self.note_names(node);
             return;
         }
         let mut bindings = FxHashSet::default();
@@ -436,6 +486,10 @@ impl Lower<'_> {
                 .to_string();
             let mut score = 0;
             cognitive(body, 0, self.src, &mut score);
+            let private = !name.is_empty() && self.is_hint_candidate(node, &name);
+            let callee = private
+                .then(|| hints::forwarded_call(node, body, self.src, &name))
+                .flatten();
             self.corpus.fns.push(FnCand {
                 file: self.file,
                 name,
@@ -445,11 +499,14 @@ impl Lower<'_> {
                 end,
                 span,
                 score,
+                private,
+                callee,
             });
         }
     }
 
     fn leaf(&mut self, node: Node) {
+        self.note_name(node);
         if node.start_byte() == node.end_byte() {
             return;
         }
@@ -474,33 +531,23 @@ impl Lower<'_> {
         if !is_item(node.kind()) {
             return false;
         }
-        let mut anchor = node;
-        let mut prev = node.prev_sibling();
         let (mut test, mut allowed) = (false, false);
-        while let Some(p) = prev {
-            if p.end_position().row + 1 < anchor.start_position().row {
-                break;
-            }
-            let kind = p.kind();
-            if kind.contains("comment") {
+        for p in hints::leading(node) {
+            if p.kind().contains("comment") {
                 let text = p.utf8_text(self.src).unwrap_or("");
                 match directive(text) {
-                    Some(Directive::Allowed) => allowed = true,
-                    Some(Directive::MissingReason) => {
+                    Some((DIRECTIVE, Directive::Allowed)) => allowed = true,
+                    Some((_, Directive::MissingReason)) => {
                         self.corpus.invalid.push(InvalidSuppression {
                             path: self.rel.to_string(),
                             line: p.start_position().row + 1,
                         })
                     }
-                    None => {}
+                    _ => {}
                 }
-            } else if matches!(kind, "attribute_item" | "decorator") {
-                test |= attribute_is_test(p, self.src);
             } else {
-                break;
+                test |= attribute_is_test(p, self.src);
             }
-            anchor = p;
-            prev = p.prev_sibling();
         }
         allowed || (!self.opts.include_tests && (test || is_test_item(node, self.src)))
     }
@@ -511,18 +558,23 @@ enum Directive {
     MissingReason,
 }
 
-/// `Some` when `comment` is a `footnote-allow(duplicate)` directive, whether or not it gives a reason.
-fn directive(comment: &str) -> Option<Directive> {
+/// `Some` when `comment` is a `footnote-allow(duplicate)` or `footnote-allow(abstraction)` directive: its name, and whether
+/// it gives a reason.
+fn directive(comment: &str) -> Option<(&'static str, Directive)> {
     let text = comment
         .trim_start_matches(['/', '*', '!', '#', '-', ';', ' ', '\t'])
-        .trim_end_matches(['*', '/', ' ', '\t', '\r', '\n']);
-    let rest = text.trim().strip_prefix(DIRECTIVE)?;
+        .trim_end_matches(['*', '/', ' ', '\t', '\r', '\n'])
+        .trim();
+    let (name, rest) = [DIRECTIVE, HINT_DIRECTIVE]
+        .into_iter()
+        .find_map(|name| text.strip_prefix(name).map(|rest| (name, rest)))?;
     let reason = rest.trim().trim_start_matches(':').trim();
-    Some(if reason.is_empty() {
+    let state = if reason.is_empty() {
         Directive::MissingReason
     } else {
         Directive::Allowed
-    })
+    };
+    Some((name, state))
 }
 
 /// Attributes that mark test code: `#[test]`, `#[cfg(test)]`, `#[tokio::test]`.
