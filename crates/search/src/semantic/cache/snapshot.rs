@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 
 /// Default total byte budget for [`SnapshotCache`] (64 MiB).
 pub(in crate::semantic) const DEFAULT_SNAPSHOT_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Default entry count cap for the opt-in [`SnapshotCache`].
+const DEFAULT_SNAPSHOT_MAX_ENTRIES: usize = 8;
 
 /// Copy of the corpus/embedding rebuild fingerprint stored on [`ResidentSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +56,7 @@ impl Default for SnapshotConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            max_entries: super::MAX_MATRICES,
+            max_entries: DEFAULT_SNAPSHOT_MAX_ENTRIES,
             max_bytes: DEFAULT_SNAPSHOT_MAX_BYTES,
         }
     }
@@ -161,6 +163,60 @@ pub(in crate::semantic) struct ResidentSnapshot {
     pub(in crate::semantic) estimated_bytes: usize,
 }
 
+/// Conservative estimate of heap memory retained by a dense [`Matrix`].
+pub(in crate::semantic) fn estimate_matrix_bytes(matrix: &Matrix) -> usize {
+    std::mem::size_of::<Matrix>()
+        .saturating_add(
+            matrix
+                .keys
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(u8, i64)>()),
+        )
+        .saturating_add(matrix.sigs.text.capacity())
+        .saturating_add(
+            matrix
+                .sigs
+                .ends
+                .capacity()
+                .saturating_mul(std::mem::size_of::<usize>()),
+        )
+        .saturating_add(
+            matrix
+                .scale
+                .capacity()
+                .saturating_mul(std::mem::size_of::<f32>()),
+        )
+        .saturating_add(
+            matrix
+                .q
+                .capacity()
+                .saturating_mul(std::mem::size_of::<i8>()),
+        )
+}
+
+/// Conservative estimate of heap memory retained by a [`Verified`] row-check set.
+pub(in crate::semantic) fn estimate_verified_bytes(verified: &Verified) -> usize {
+    std::mem::size_of::<Verified>()
+        .saturating_add(
+            verified
+                .current
+                .capacity()
+                .saturating_mul(std::mem::size_of::<bool>()),
+        )
+        .saturating_add(
+            verified
+                .chunks
+                .capacity()
+                .saturating_mul(std::mem::size_of::<i64>().saturating_add(1)),
+        )
+        .saturating_add(
+            verified
+                .records
+                .capacity()
+                .saturating_mul(std::mem::size_of::<i64>().saturating_add(1)),
+        )
+}
+
 impl ResidentSnapshot {
     /// Conservative estimate of heap memory retained by this snapshot.
     pub(in crate::semantic) fn estimate_bytes(
@@ -181,57 +237,11 @@ impl ResidentSnapshot {
         let eligible_bytes = eligible_chunk_ids
             .capacity()
             .saturating_mul(std::mem::size_of::<i64>().saturating_add(1));
-        let matrix_bytes = std::mem::size_of::<Matrix>()
-            .saturating_add(
-                matrix
-                    .keys
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u8, i64)>()),
-            )
-            .saturating_add(matrix.sigs.text.capacity())
-            .saturating_add(
-                matrix
-                    .sigs
-                    .ends
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<usize>()),
-            )
-            .saturating_add(
-                matrix
-                    .scale
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<f32>()),
-            )
-            .saturating_add(
-                matrix
-                    .q
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<i8>()),
-            );
-        let verified_bytes = std::mem::size_of::<Verified>()
-            .saturating_add(
-                verified
-                    .current
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<bool>()),
-            )
-            .saturating_add(
-                verified
-                    .chunks
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<i64>().saturating_add(1)),
-            )
-            .saturating_add(
-                verified
-                    .records
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<i64>().saturating_add(1)),
-            );
         std::mem::size_of::<Self>()
             .saturating_add(key_bytes)
             .saturating_add(eligible_bytes)
-            .saturating_add(matrix_bytes)
-            .saturating_add(verified_bytes)
+            .saturating_add(estimate_matrix_bytes(matrix))
+            .saturating_add(estimate_verified_bytes(verified))
     }
 }
 

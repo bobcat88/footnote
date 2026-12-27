@@ -60,6 +60,79 @@ const SCAN_LIMIT: usize = 50_000;
 /// parallelize while small/default corpora pay zero thread-spawn overhead.
 const PARALLEL_SCAN_THRESHOLD: usize = 16_384;
 const PARALLEL_SCAN_MAX_THREADS: usize = 16;
+
+/// Active extra helper OS threads currently borrowed by parallel dense/RaBitQ scans process-wide.
+static ACTIVE_SCAN_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static SCAN_THREAD_BUDGET_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Process-wide cap on extra helper threads spawned across concurrent dense and RaBitQ scans.
+/// Callers always run one chunk inline, so slots are borrowed only for additional worker threads.
+/// Override with `FOOTNOTE_SCAN_MAX_THREADS` (clamped to `1..=PARALLEL_SCAN_MAX_THREADS`).
+fn scan_thread_budget() -> usize {
+    #[cfg(test)]
+    {
+        let over = SCAN_THREAD_BUDGET_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+        if over > 0 {
+            return over.min(PARALLEL_SCAN_MAX_THREADS);
+        }
+    }
+    let avail = std::thread::available_parallelism().map_or(1, |p| p.get());
+    std::env::var("FOOTNOTE_SCAN_MAX_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or_else(
+            || avail.min(PARALLEL_SCAN_MAX_THREADS),
+            |n: usize| n.clamp(1, PARALLEL_SCAN_MAX_THREADS),
+        )
+}
+
+/// Non-blocking RAII lease for process-wide scan helper threads.
+/// Returns fewer slots (down to 0) when the budget is saturated so callers run inline instead of blocking.
+pub(super) struct HelperSlots {
+    count: usize,
+}
+
+impl HelperSlots {
+    pub(super) fn acquire(wanted: usize) -> Self {
+        Self::acquire_with_cap(wanted, scan_thread_budget())
+    }
+
+    pub(super) fn acquire_with_cap(wanted: usize, cap: usize) -> Self {
+        if wanted == 0 || cap == 0 {
+            return Self { count: 0 };
+        }
+        let mut cur = ACTIVE_SCAN_HELPERS.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let take = wanted.min(cap.saturating_sub(cur));
+            if take == 0 {
+                return Self { count: 0 };
+            }
+            match ACTIVE_SCAN_HELPERS.compare_exchange_weak(
+                cur,
+                cur + take,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return Self { count: take },
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for HelperSlots {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            ACTIVE_SCAN_HELPERS.fetch_sub(self.count, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 /// Entries up to which every stored vector is scored. `FOOTNOTE_SCAN_LIMIT` lowers it (tests, very small machines).
 fn scan_limit() -> usize {
     std::env::var("FOOTNOTE_SCAN_LIMIT")

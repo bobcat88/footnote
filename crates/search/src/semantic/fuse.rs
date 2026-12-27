@@ -1298,7 +1298,7 @@ impl Dense {
             .enumerate()
             .map(|(i, (kind, id))| verified.is_none_or(|v| v.current[i]) && keep(*kind, *id))
             .collect();
-        let threads = if n >= parallel_threshold && max_threads > 1 {
+        let requested_threads = if n >= parallel_threshold && max_threads > 1 {
             std::thread::available_parallelism()
                 .map_or(1, |p| p.get())
                 .min(max_threads)
@@ -1395,6 +1395,8 @@ impl Dense {
                     }
                 }
             };
+            let helpers = super::HelperSlots::acquire(requested_threads.saturating_sub(1));
+            let threads = 1 + helpers.count();
             if threads > 1 {
                 let chunk_size = n.div_ceil(threads);
                 std::thread::scope(|s| {
@@ -1415,6 +1417,7 @@ impl Dense {
             } else {
                 score_range(0, &mut v, &mut valid);
             }
+            drop(helpers);
             cos.push(v);
         }
         let meta = DenseMeta::Matrix(Arc::clone(m0));

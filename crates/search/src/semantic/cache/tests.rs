@@ -118,26 +118,53 @@ fn a_scan_search_checks_signatures_once_per_corpus_state_not_per_search() {
 }
 
 #[test]
-fn resident_matrices_are_capped_and_evict_the_least_recently_used() {
+fn resident_matrices_use_shared_byte_budget_and_evict_lru() {
     let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
     unload();
     let t = tempfile::tempdir().unwrap();
     let c = cache_db(t.path());
     let held = || -> HashSet<String> { MATRICES.keys().into_iter().map(|k| k.2).collect() };
-    for i in 0..MAX_MATRICES {
+
+    // Small entries fit well past the old 8-slot cap with no eviction under the default budget.
+    for i in 0..24 {
+        matrix(&c, &format!("small_{i}")).unwrap();
+    }
+    assert_eq!(held().len(), 24, "24 small entries must fit past 8 slots");
+
+    // Now test byte-budget LRU eviction with an exact budget sized for 3 entries.
+    unload();
+    let first = matrix(&c, "m0").unwrap();
+    let per_entry = total_budget_bytes();
+    assert!(per_entry > 0);
+    unload();
+    let _budget = CacheBudgetGuard::set(per_entry * 3);
+    for i in 0..3 {
         matrix(&c, &format!("m{i}")).unwrap();
     }
-    assert_eq!(held().len(), MAX_MATRICES);
-    matrix(&c, "m0").unwrap(); // m0 is now the most recently used, m1 the least
-    matrix(&c, "extra").unwrap();
+    assert_eq!(held().len(), 3);
+    // Re-touch m0 so m1 becomes least recently used.
+    let m0_hit = matrix(&c, "m0").unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &m0_hit) || held().contains("m0"),
+        "m0 must remain warm"
+    );
+    matrix(&c, "m3").unwrap();
     let after = held();
-    assert_eq!(after.len(), MAX_MATRICES, "{after:?}");
-    assert!(after.contains("m0") && after.contains("extra"));
+    assert_eq!(after.len(), 3, "{after:?}");
+    assert!(after.contains("m0") && after.contains("m3"));
     assert!(!after.contains("m1"), "the least recently used goes first");
-    for i in 0..3 * MAX_MATRICES {
-        matrix(&c, &format!("more{i}")).unwrap();
-    }
-    assert_eq!(held().len(), MAX_MATRICES);
+
+    // Oversized entry: budget smaller than one entry still serves from SQLite without caching or wedging.
+    unload();
+    let _tiny = CacheBudgetGuard::set(1);
+    let oversized = matrix(&c, "oversized").unwrap();
+    assert_eq!(oversized.keys.len(), 0);
+    assert_eq!(held().len(), 0, "oversized entry must not be cached");
+    assert_eq!(total_budget_bytes(), 0);
+    drop(_tiny);
+    // After the budget grows again, the cache works normally.
+    matrix(&c, "after_oversized").unwrap();
+    assert_eq!(held().len(), 1);
 }
 
 #[test]
@@ -353,14 +380,16 @@ fn verified_cache_holds_a_library_fan_out() {
         for i in 0..CORPORA {
             let key = (format!("corpus_{i}"), 0, "m".to_string());
             VERIFIED
-                .get_or_build(
+                .get_or_build_budgeted(
                     &c,
                     key,
+                    BudgetPool::Verified,
                     || Ok(state),
                     |_| {
                         builds += 1;
                         Ok(value.clone())
                     },
+                    |v| estimate_verified_bytes(v),
                 )
                 .unwrap();
         }
@@ -377,12 +406,26 @@ fn verified_cache_stays_bounded_by_lru() {
     let (c, state, value) = one_row_check(dir.path());
     unload();
     let key = |i: usize| (format!("db_{i}"), 0, "m".to_string());
+    let est = |v: &Arc<Verified>| estimate_verified_bytes(v);
     let touch = |i: usize| {
         VERIFIED
-            .get_or_build(&c, key(i), || Ok(state), |_| Ok(value.clone()))
+            .get_or_build_budgeted(
+                &c,
+                key(i),
+                BudgetPool::Verified,
+                || Ok(state),
+                |_| Ok(value.clone()),
+                est,
+            )
             .unwrap();
     };
-    (0..MAX_VERIFIED).for_each(touch);
+    // Measure one entry's accounted byte size and cap the shared budget to 4 entries.
+    touch(0);
+    let per_entry = total_budget_bytes();
+    assert!(per_entry > 0);
+    unload();
+    let _budget = CacheBudgetGuard::set(per_entry * 4);
+    (0..4).for_each(touch);
     assert!(
         VERIFIED.keys().contains(&key(0)),
         "oldest key must still be present before re-touching"
@@ -390,14 +433,15 @@ fn verified_cache_stays_bounded_by_lru() {
     // Re-touch the first key on hit so it becomes most-recently-used.
     touch(0);
     // Trigger one more insertion to evict the least-recently-used entry (key 1).
-    touch(MAX_VERIFIED);
+    touch(4);
 
     let guard = VERIFIED.keys();
+    let used = total_budget_bytes();
     unload();
     assert!(
-        guard.len() <= MAX_VERIFIED,
-        "VERIFIED len {} exceeded {MAX_VERIFIED}",
-        guard.len()
+        used <= per_entry * 4,
+        "shared budget bytes {used} exceeded {}",
+        per_entry * 4
     );
     assert!(guard.contains(&key(0)), "re-touched key should remain");
     assert!(!guard.contains(&key(1)), "LRU key should be evicted");
@@ -1854,4 +1898,174 @@ fn bench_resident_snapshot() {
     println!("BENCH_JSON_BEGIN");
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     println!("BENCH_JSON_END");
+}
+
+#[test]
+fn warm_multi_corpus_over_eight_keeps_all_matrices_resident() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    unload();
+    let t = tempfile::tempdir().unwrap();
+    let corpora = 12usize;
+    let model_id = "multi-corpus-model";
+    let mut dbs = Vec::with_capacity(corpora);
+    let mut first_arcs = Vec::with_capacity(corpora);
+
+    for i in 0..corpora {
+        let db_path = t.path().join(format!("corpus_{i}.db"));
+        let c = seed_doc_chunks(
+            &db_path,
+            &[("H0", "Alpha content."), ("H1", "Beta content.")],
+        );
+        c.execute(
+            "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES (?1,'{}','h',4)",
+            [model_id],
+        )
+        .unwrap();
+        let v = quantize(&[1.0, 0.0, 0.0, 0.0]);
+        c.execute(
+            "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',1,'s1',?2)",
+            rusqlite::params![model_id, v],
+        )
+        .unwrap();
+        let m = matrix(&c, model_id).unwrap();
+        assert_eq!(m.keys.len(), 1);
+        first_arcs.push(m);
+        dbs.push(c);
+    }
+
+    assert_eq!(
+        MATRICES.len(),
+        corpora,
+        "all {corpora} corpora must stay warm"
+    );
+    // Second pass: zero reloads (exact same Arc pointer and warm_vector_count is Some).
+    for (i, c) in dbs.iter().enumerate() {
+        assert_eq!(warm_vector_count(c, model_id).unwrap(), Some(1));
+        let again = matrix(c, model_id).unwrap();
+        assert!(
+            Arc::ptr_eq(&first_arcs[i], &again),
+            "corpus {i} matrix reloaded while warm"
+        );
+    }
+    unload();
+}
+
+#[test]
+fn concurrent_helper_slots_never_exceed_process_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cap = 3usize;
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            s.spawn(move || {
+                for _ in 0..50 {
+                    let lease = crate::semantic::HelperSlots::acquire_with_cap(4, cap);
+                    let taken = lease.count();
+                    if taken > 0 {
+                        let now = active.fetch_add(taken, Ordering::SeqCst) + taken;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        active.fetch_sub(taken, Ordering::SeqCst);
+                    }
+                    drop(lease);
+                }
+            });
+        }
+    });
+
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        crate::semantic::ACTIVE_SCAN_HELPERS.load(Ordering::SeqCst),
+        0,
+        "all helper slots must be released after threads exit"
+    );
+    assert!(
+        peak.load(Ordering::SeqCst) <= cap,
+        "peak concurrent helpers {} exceeded cap {cap}",
+        peak.load(Ordering::SeqCst)
+    );
+}
+
+#[test]
+fn dense_and_rabitq_rankings_are_bit_identical_across_thread_counts() {
+    use crate::semantic::fuse::Dense;
+    use crate::semantic::rabitq::RabitqIndex;
+
+    let n = 512usize;
+    let dim = 64usize;
+    let mut keys = Vec::with_capacity(n);
+    let mut sigs = SigStore::with_capacity(n);
+    let mut scale = Vec::with_capacity(n);
+    let mut q = Vec::with_capacity(n * dim);
+    let mut rabitq_rows = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let v_f64 = synthetic_unit_vec(10_000 + i as u64, dim);
+        let blob = quantize(&v_f64);
+        let s = crate::semantic::quant::check_blob(&blob).unwrap();
+        keys.push((0u8, i as i64 + 1));
+        sigs.push(&format!("sig_{i}"));
+        scale.push(s);
+        let raw = crate::semantic::quant::blob_i8(&blob);
+        q.extend_from_slice(raw);
+        let v_f32: Vec<f32> = v_f64.into_iter().map(|x| x as f32).collect();
+        rabitq_rows.push(((0u8, i as i64 + 1), v_f32));
+    }
+
+    let mat = Arc::new(Matrix {
+        dim,
+        keys,
+        sigs,
+        scale,
+        q,
+    });
+    let qvec: Vec<f32> = synthetic_unit_vec(99_999, dim)
+        .into_iter()
+        .map(|x| x as f32)
+        .collect();
+
+    // Dense scan: 1 thread vs 2, 4, 8 threads must produce bit-identical cosines and z-scores.
+    let dot = crate::semantic::quant::dot_kernel();
+    let base =
+        Dense::scan_with_options(&[Arc::clone(&mat)], &[&qvec], None, |_, _| true, dot, 1, 1);
+    for threads in [2usize, 4, 8] {
+        let par = Dense::scan_with_options(
+            &[Arc::clone(&mat)],
+            &[&qvec],
+            None,
+            |_, _| true,
+            dot,
+            1,
+            threads,
+        );
+        assert_eq!(base.cos.len(), par.cos.len());
+        for (a, b) in base.cos.iter().zip(&par.cos) {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "cos mismatch at {threads} threads"
+            );
+        }
+        for (a, b) in base.z.iter().zip(&par.z) {
+            assert_eq!(a.to_bits(), b.to_bits(), "z mismatch at {threads} threads");
+        }
+    }
+
+    // RaBitQ top-m: 1 thread vs 2, 4, 8 threads must return identical ordered keys.
+    let idx = RabitqIndex::build_from_vectors(dim, &rabitq_rows).unwrap();
+    let mask = vec![true; n];
+    let base_top = idx.top_m_with_options_test(&qvec, 50, &mask, 1, 1).unwrap();
+    for threads in [2usize, 4, 8] {
+        let par_top = idx
+            .top_m_with_options_test(&qvec, 50, &mask, 1, threads)
+            .unwrap();
+        assert_eq!(
+            base_top, par_top,
+            "rabitq top-m mismatch at {threads} threads"
+        );
+    }
 }
