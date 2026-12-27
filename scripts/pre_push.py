@@ -49,9 +49,20 @@ def required_mode(base: str, commit: str, changed: list[str], is_tag: bool) -> s
     return str(gate_scope.classify(changed, manifest_diffs=diffs)["mode"])
 
 
-def decide(sha, *, changed, behind_main, tree, passed, head, dirty, skip_requested, is_tag=False):
-    """Return (code, message) for one pushed commit. `passed` holds the trees stamped for the mode this ref needs."""
+def check_hygiene() -> bool:
+    """Run the repo hygiene check (relative doc links, banned dated logs). Fast, no network."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_repo_hygiene.py")
+    return subprocess.run([sys.executable, script, "--strict"], cwd=ROOT).returncode == 0
+
+
+def decide(sha, *, changed, behind_main, tree, passed, head, dirty, skip_requested, is_tag=False, hygiene_ok=None):
+    """Return (code, message) for one pushed commit. `passed` holds the trees stamped for the mode this ref needs.
+
+    `hygiene_ok` is the result of check_repo_hygiene.py for a docs-only push (None: not run)."""
     if is_docs_only(changed) and not is_tag:
+        if hygiene_ok is False:
+            return 1, (f"{sha[:10]} is docs-only but python scripts/check_repo_hygiene.py --strict fails "
+                       "(broken doc link or banned file). Fix it, then push.")
         return 0, None
     if behind_main:
         return 1, f"{sha[:10]} does not contain origin/main. Merge or rebase onto origin/main, then push."
@@ -85,8 +96,10 @@ def main(gate_modes: set[str] | None = None):
         changed = [p for p in git("diff", "--name-only", "--no-renames", "-z", base, commit).split("\0") if p]
         behind = subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", commit]).returncode != 0
         required = required_mode(base, commit, changed, is_tag)
+        hygiene = check_hygiene() if is_docs_only(changed) and not is_tag else None
         code, msg = decide(commit, changed=changed, behind_main=behind, tree=git("rev-parse", f"{commit}^{{tree}}"),
-                           passed=passed_trees(required), head=head, dirty=dirty, skip_requested=skip, is_tag=is_tag)
+                           passed=passed_trees(required), head=head, dirty=dirty, skip_requested=skip, is_tag=is_tag,
+                           hygiene_ok=hygiene)
         if msg:
             print(f"pre-push: {msg}", file=sys.stderr)
         if code == 1:

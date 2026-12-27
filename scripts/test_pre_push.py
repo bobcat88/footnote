@@ -24,6 +24,15 @@ class Decide(unittest.TestCase):
     def test_docs_only_needs_no_run(self):
         self.assertEqual(decide(changed=["CHANGELOG.md", "docs/adr/0002-x.md"], behind_main=True, dirty=True), 0)
 
+    def test_docs_only_with_failing_hygiene_is_refused(self):
+        code, msg = pp.decide(SHA, changed=["docs/a.md"], behind_main=False, tree="t1", passed=set(), head=SHA,
+                              dirty=False, skip_requested=False, hygiene_ok=False)
+        self.assertEqual(code, 1)
+        self.assertIn("check_repo_hygiene", msg)
+
+    def test_docs_only_with_passing_hygiene_is_allowed(self):
+        self.assertEqual(decide(changed=["docs/a.md"], hygiene_ok=True), 0)
+
     def test_compiled_markdown_is_code(self):
         self.assertFalse(pp.is_docs_only(["rules/lean/LEAN-B.md"]))
         self.assertFalse(pp.is_docs_only(["skills/x/SKILL.md"]))
