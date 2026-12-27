@@ -698,6 +698,7 @@ pub(super) fn after_shell_options<'a>(bin: &str, mut args: &'a [String]) -> Opti
             | ("git", "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace")
             | ("gh", "-R" | "--repo" | "-H" | "--hostname")
             | ("glab", "-R" | "--repo")
+            | ("footnote", "--db")
                 if flag == arg =>
             {
                 rest.get(1..)?
@@ -956,9 +957,9 @@ pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<Str
                 matches!(arg.as_str(), "fetch" | "pull" | "clone" | "ls-remote")
             }),
             // `footnote fetch <url>` prints a web page (#1004).
-            "footnote" => {
-                rest.iter().any(|arg| arg == "fetch") && rest.iter().any(|arg| arg.contains("://"))
-            }
+            "footnote" => after_shell_options(name, rest)?
+                .first()
+                .is_some_and(|arg| arg == "fetch"),
             _ => inline_network_code(name, rest),
         };
         return external.then(|| format!("shell:{bin}"));
@@ -1916,9 +1917,17 @@ mod fetch_taint_tests {
         for cmd in [
             "footnote fetch https://example.com",
             "footnote.exe fetch --lines 1-9 http://example.com",
+            "footnote fetch \"$URL\"",
+            "URL=https://example.com; footnote fetch \"$URL\"",
+            "footnote fetch $u",
+            "footnote fetch %URL%",
+            "footnote fetch $(cat url.txt)",
+            "footnote --db /tmp/x.db fetch \"$URL\"",
+            "footnote --db=/tmp/x.db fetch \"$URL\"",
         ] {
             assert!(src(cmd).is_some(), "{cmd}");
         }
         assert!(src("footnote search fetch").is_none());
+        assert!(src("footnote --db /tmp/x.db search fetch").is_none());
     }
 }
