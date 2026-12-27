@@ -334,3 +334,53 @@ fn memory_works_end_to_end_on_an_encrypted_store() {
     );
     assert!(db.exists(), "the encrypted store stays");
 }
+
+/// #1135: when the store's markers vanish, a write refuses instead of creating a plaintext `memory.db`; a plain database and an
+/// intact encrypted store keep opening.
+#[test]
+fn vanished_store_markers_refuse_a_plaintext_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let store = temp.path().join("store");
+    let db = store.join("memory.db");
+    let footnote = || common::cli_cmd(&state);
+    let note = serde_json::json!([{"text": "Synthetic heron nests by the old mill", "kind": "fact", "scope": "global", "observed_at": "2026-11-17"}]);
+    let remember = |db: &Path| {
+        footnote()
+            .arg("--db")
+            .arg(db)
+            .arg("remember")
+            .write_stdin(note.to_string())
+            .output()
+            .unwrap()
+    };
+    footnote()
+        .args(["personal", "init", "--store"])
+        .arg(&store)
+        .assert()
+        .success();
+    let _cleanup = Cleanup::for_store(&store);
+    footnote()
+        .args(["personal", "use", "--store"])
+        .arg(&store)
+        .assert()
+        .success();
+    assert!(remember(&db).status.success(), "intact store opens");
+
+    for name in ["ready", "key.id", "memory.db"] {
+        std::fs::remove_file(store.join(name)).unwrap();
+    }
+    let refused = remember(&db);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("footnote personal restore"),
+        "{refused:?}"
+    );
+    assert!(!db.exists(), "no plaintext memory.db was created");
+
+    // A plain database elsewhere is unchanged.
+    let plain = temp.path().join("plain").join("memory.db");
+    std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    assert!(remember(&plain).status.success());
+    assert!(plain.exists());
+}

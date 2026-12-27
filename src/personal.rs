@@ -109,6 +109,13 @@ pub fn run(action: &PersonalAction) -> Result<()> {
             let db = std::path::absolute(store.join("memory.db"))?;
             let state = crate::state::state_dir()?;
             footnote_core::config::set_value(&state, "memory", "db", serde_json::json!(db))?;
+            // Marks the path as an encrypted store, so `app::open` refuses a plain open if its markers vanish (#1135).
+            footnote_core::config::set_value(
+                &state,
+                "memory",
+                "encrypted_store",
+                serde_json::json!(db),
+            )?;
             println!(
                 "{}",
                 serde_json::json!({"memory_db": db, "encrypted": true, "next": "run `footnote install --memory` so agents use it"})
@@ -117,6 +124,12 @@ pub fn run(action: &PersonalAction) -> Result<()> {
         PersonalAction::StopUsing => {
             let state = crate::state::state_dir()?;
             footnote_core::config::set_value(&state, "memory", "db", serde_json::Value::Null)?;
+            footnote_core::config::set_value(
+                &state,
+                "memory",
+                "encrypted_store",
+                serde_json::Value::Null,
+            )?;
             println!(
                 "{}",
                 serde_json::json!({"memory_db": state.join("memory.db"), "encrypted": false, "next": "run `footnote install --memory` so agents use it"})

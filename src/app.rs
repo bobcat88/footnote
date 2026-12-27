@@ -128,7 +128,35 @@ pub fn open(path: &Path, write: bool) -> Result<rusqlite::Connection> {
             dir.display()
         );
     }
+    refuse_plain_open_of_marked_store(path)?;
     footnote_search::store::open(path, write)
+}
+
+/// `footnote personal use` records the store's database in `memory.encrypted_store`. If that path no longer reads as a personal
+/// store (its `ready` marker, key id or database vanished), opening it as a plain database would create a new plaintext
+/// `memory.db`, so refuse and point to the restore (#1135). Unmarked paths are untouched.
+fn refuse_plain_open_of_marked_store(path: &Path) -> Result<()> {
+    let marked = crate::state::state_dir()
+        .and_then(|state| footnote_core::config::product_settings_arc(&state, "memory"))
+        .ok()
+        .and_then(|s| s["encrypted_store"].as_str().map(PathBuf::from));
+    let Some(marked) = marked else {
+        return Ok(());
+    };
+    let here = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let (a, b) = (here.to_string_lossy(), marked.to_string_lossy());
+    let same = if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    };
+    if same {
+        bail!(
+            "{} is configured as an encrypted personal store but its store files are missing; refusing to create a plaintext database there. Restore it from a backup with `footnote personal restore`, or run `footnote personal stop-using` to go back to the plain database",
+            here.display()
+        );
+    }
+    Ok(())
 }
 
 /// Scan bounds per `index` run: a mistake such as pointing at a whole disk aborts and rolls back instead of filling the database.
