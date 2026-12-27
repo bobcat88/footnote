@@ -424,6 +424,7 @@ fn diff_command(root: &Path, base: Option<&str>) -> Result<std::process::Command
         "--no-textconv",
         "--relative",
         "--ignore-submodules=all",
+        "--no-renames",
     ]);
     if let Some(b) = base {
         cmd.args([b, "--"]);
@@ -831,6 +832,113 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn diff_command_disables_rename_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        for base in [None, Some("main")] {
+            let cmd = diff_command(dir.path(), base).unwrap();
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(args.iter().any(|a| a == "--no-renames"), "{args:?}");
+        }
+    }
+
+    fn git_ok(root: &Path, args: &[&str]) {
+        let out = footnote_core::git_command(root)
+            .unwrap()
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Repo with a committed migration, plus an empty index db for `impact_diff`.
+    fn rename_repo(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_ok(root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("migrations")).unwrap();
+        std::fs::write(root.join("migrations/0042_add.sql"), body).unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "init"]);
+        let db = root.join("index.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES ('root', 'repo'), ('origin', 'compiler')",
+            [],
+        )
+        .unwrap();
+        (dir, db)
+    }
+
+    fn status_of<'a>(out: &'a Value, path: &str) -> Option<&'a str> {
+        out["changed_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == path)
+            .and_then(|f| f["status"].as_str())
+    }
+
+    #[test]
+    fn pure_rename_keeps_both_paths_and_flags_high_stakes() {
+        let (dir, db) = rename_repo("ALTER TABLE t ADD COLUMN a INT;\n");
+        let root = dir.path();
+        git_ok(
+            root,
+            &["mv", "migrations/0042_add.sql", "migrations/0043_add.sql"],
+        );
+        let out = impact_diff(&db, root, None, 3, 50).unwrap();
+        assert!(
+            status_of(&out, "migrations/0042_add.sql").is_some(),
+            "{out}"
+        );
+        assert!(
+            status_of(&out, "migrations/0043_add.sql").is_some(),
+            "{out}"
+        );
+        assert_eq!(out["needs_plan_review"], json!(true), "{out}");
+    }
+
+    #[test]
+    fn partial_rename_reports_old_deleted_and_new_added() {
+        let body = "ALTER TABLE t ADD COLUMN a INT;\nALTER TABLE t ADD COLUMN b INT;\n";
+        let (dir, db) = rename_repo(body);
+        let root = dir.path();
+        git_ok(
+            root,
+            &["mv", "migrations/0042_add.sql", "migrations/0043_add.sql"],
+        );
+        std::fs::write(
+            root.join("migrations/0043_add.sql"),
+            format!("{body}ALTER TABLE t ADD COLUMN c INT;\n"),
+        )
+        .unwrap();
+        git_ok(root, &["add", "."]);
+        let out = impact_diff(&db, root, None, 3, 50).unwrap();
+        assert_eq!(
+            status_of(&out, "migrations/0042_add.sql"),
+            Some("deleted"),
+            "{out}"
+        );
+        assert!(
+            matches!(
+                status_of(&out, "migrations/0043_add.sql"),
+                Some("added" | "modified")
+            ),
+            "{out}"
+        );
+        assert_eq!(out["needs_plan_review"], json!(true), "{out}");
     }
 
     fn brute_hunk_symbol_indexes(spans: &[(i64, i64)], start: i64, count: i64) -> Vec<usize> {
