@@ -5,7 +5,42 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## Unreleased
+
+### Added
+
+- **code:** Detect duplicate functions and repeated blocks
+- **code:** Complexity, import cycles and diff-scoped audit
+- **library:** Add footnote fetch for one-off web reads
+- **code:** Find dead symbols and add trace --cut
+- **code:** Hint at pass-through wrappers and tiny helpers
+
+### Fixed
+
+- **search:** Bound rebuild memory to one batch of text
+
+### Tests and benchmarks
+
+- **memory:** Pin superseded isolation for spread recall
+
 ## [Unreleased]
+
+## 0.45.0 - 2026-12-27
+
+[Visual gains report](docs/releases/v0.45.0.html): tools to clean up a messy codebase (!849-!856).
+
+### Added
+
+- **`footnote code-audit`:** find copy-pasted functions and blocks, even with renamed variables, in supported languages (#1151).
+- **Complexity and import cycles:** `code-audit` reports hard-to-read functions and modules that import each other (#1152).
+- **Audit only your change:** `code-audit --base <ref>` reports just what is new or worse than that revision (#1152).
+- **Cleanup hints:** spot pass-through wrappers and tiny single-use helpers; hints only, never failures (#1154).
+- **Dead code and safe deletion:** `code-dead` lists unused symbols, and `trace <name> --cut` shows what deleting breaks (#1153).
+- **`footnote fetch <url>`:** read one web page as an outline, then search or slice it from a one-hour cache (#1004).
+
+### Performance
+
+- **Lighter rebuilds:** rebuilding with two models now holds one batch of text in memory, 21 MB down to 1.3 MB in tests (#1118).
 
 ## 0.44.0 - 2026-12-27
 
