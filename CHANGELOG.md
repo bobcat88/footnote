@@ -7,21 +7,39 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
-### Fixed
+## 0.44.0 - 2026-12-27
 
-- Code graph syncs and rebuilds preserve IDs for compiler symbols in the same file and uniquely identifiable parser symbols whose line numbers shift. IDs of deleted symbols are retired for the lifetime of the graph (#1109).
+[Visual gains report](docs/releases/v0.44.0.html) (10-round audit sweep + feature merges, MRs !813–!848; 0 open bug issues remaining).
 
 ### Added
 
-- **Opt-in Windows ROCm backend for bulk document embeddings:** Added an opt-in Windows ROCm path (`FOOTNOTE_EMBED_DEVICE=rocm` with build-time `FOOTNOTE_ROCM_MANIFEST_SHA256` manifest pinning, `crates/gguf-runtime` `rocm` feature and `footnote_gguf_register_rocm` extension) that verifies the isolated DLL and `rocblas/library` bundle (`.dat`, `.hsaco`, `.co`) before loading, refuses preloaded DLL names, and falls back automatically to Vulkan or CPU on missing/invalid bundles or load errors. Default Vulkan behavior is unchanged (#1111).
-- **Opt-in local cross-encoder reranking:** Added two commercial-safe (`Apache-2.0`) reranker recipes — `bge-reranker-v2-m3` (`Q8_0` GGUF via GGUF runtime ABI v3 with discrete Vulkan/Metal GPU and CPU fallback, recommended) and `mmarco-mminilm-l12` (`INT8` ONNX CPU, best on short chunks) — using fixed z-score blending (`z_hyb + w * z_ce`), off by default (`0` latency, RAM, or GPU init when unset). Available via `--reranker` / `--rerank-pool` on `footnote search` and `footnote memory-recall`, `reranker` / `rerank_pool` on `search --batch -`, `library.reranker`, and installed-name-only `reranker` on MCP `footnote_recall`. On sealed held-out suites (`LIB-51`, `5,898` queries), `bge-reranker-v2-m3` lifted `LoCoMo` Hit@1 by +6.23 pp (default pair) and +4.98 pp (`jina-v5-nano`), `Alloprof` FR `nDCG@10` by +0.0298, `SciFact` test by +0.0147, and `fr_en_memory_eval_v1` `nDCG@10` by +0.0307 (abstention AUROC `0.9903`, `0/150` leaks); `mmarco-mminilm-l12` gained on `LoCoMo`, `Alloprof`, and `fr_en_memory_eval_v1` while dropping `LongMemEval-S` Hit@1 by -1.15 pp under 90.4% truncation at `max_length = 384` (#1101).
-- **Fan-out balanced CodeMap flat WASM layout and exact KKT compaction:** Updated the bundled zero-import flat Sugiyama WASM build (`42.3 KiB` gzip-9, `116,130 B` raw, SHA-256 pinned) with exact KKT 1D isotonic compaction, reusable scratch buffers, and aspect-gated wide fan-in/fan-out layer balancing (`apps/launcher` height `-38.3%` and area `-47.9%` on `236×130` cards, `W/H 0.49 → 0.68`, `0` overlaps; the more compact layout increased bends from `382` to `654` and crossings from `888` to `1,476`; other five blocks within `-0.2%` to `+2.0%` height), verified live under `http://tauri.localhost` WebView2, and closed the `#1105` test and changelog polish notes (#1106).
-- **Compacted CodeMap flat WASM layout for tall file cards:** Updated the bundled zero-import flat Sugiyama WASM build (`40.1 KiB` gzip-9, `109,953 B` raw, SHA-256 pinned) with aspect-gated 1D isotonic compaction, greedy flat-run chain snapping, and sparse singleton strip stacking (`src` height `-60.8%` and area `-77.1%` on `236×130` cards, `3.0×` shorter than `elkjs`; `crates/code` `-54.8%` height / `-67.7%` area; `apps/launcher` `-24.2%` height / `-34.0%` area; `crates/memory` `-34.6%` height; `crates/search` `-27.6%` height; `0` overlaps across all six blocks), and closed the `#1104` test polish notes (#1105).
-- **CodeMap `Fast flat` enabled by default with WCC-packed WASM engine:** Updated the bundled zero-import flat Sugiyama WASM build (`37.6 KiB` gzip-9, `102,736 B` raw, SHA-256 pinned) to pack disconnected components and isolated singletons cleanly (`apps/launcher` aspect ratio `0.22 → 0.45`, `-23.6%` height; `scripts` `0.48 → 0.96`, `-25.5%` height; `src` `-7.5%` height), verified the packaged Tauri app live under `http://tauri.localhost` WebView2 (`200 OK` `application/wasm`, `0` card overlaps, `0` console/page/CSP errors), and enabled `Fast flat` by default. Explicit `"off"`/`"0"`/`"false"` in `footnote.codemap.fastFlatLayout` (or clicking the toggle) opts out with zero `.wasm` fetches, and compound engine views stay on `elkjs` (#1104).
-- **Upgraded CodeMap WASM flat layout engine and real-repo verification:** Updated the bundled zero-import WASM engine (`32.8 KiB` gzip-9, `90,188 B` raw, SHA-256 pinned) with tighter layering, symmetric Brandes-Koepf compaction, and per-layer orthogonal channel routing; closed the remaining `#1102` controlled-prop cache/worker reset and test polish items; and verified the packaged Tauri desktop build plus live production-CSP rendering across Footnote's root map and six real flat blocks (`Fast flat` remains opt-in pending a live `tauri.localhost` WebView2 session) (#1103).
-- **CodeMap `Fast flat` toggle and upgraded WASM flat layout:** Added an opt-in **Fast flat** button (default off, persisted in `footnote.codemap.fastFlatLayout`) with a subtle `WASM` engine indicator when active, updated the bundled zero-import WASM engine (`32.5 KiB` gzip-9, SHA-256 pinned) with Brandes-Koepf dummy spacing, Type-1 inner-segment alignment, and channel-aligned orthogonal routing, and closed the remaining `#1100` worker teardown/init hardening notes (#1102).
-- **Opt-in WebAssembly flat layout engine for CodeMap:** Added a zero-dependency, zero-import Rust-to-WASM flat Sugiyama engine (`apps/launcher/src/codeMap/sugiyama_wasm.wasm`, SHA-256 pinned, `31.6 KiB` gzip-9) with a browser-only Web Worker wrapper and hybrid `elkjs` fallback behind `localStorage` flag `footnote.codemap.fastFlatLayout` (default off). Compound views stay on `elkjs`; Tauri CSP adds `script-src 'self' 'wasm-unsafe-eval'` and `'self'` to `connect-src` alongside existing `ipc: http://ipc.localhost` (#1100).
-- **Turn-aligned chunking for multi-speaker dialogues:** Short-turn human-to-human transcripts detected by a conservative zero-false-positive check are now packed into 1,000-character whole-turn chunks with session dates preserved in headings, lifting held-out multi-speaker chat Hit@1 by +2.42 pp lexical, +4.32 pp with the default model pair, and +4.98 pp with `jina-v5-nano` without changing ordinary documents, AI dialogues, or the index schema (#1099).
+- **Opt-in local cross-encoder reranking:** Rerank search and recall hits with `bge-reranker-v2-m3` or `mmarco-mminilm-l12`; off by default (#1101).
+- **Opt-in rerank logit abstention gate:** Filter low-logit false positives with `--min-rerank-logit` when a reranker is active; off by default (#1107, !844).
+- **Module-aware Code Map:** Detect real modules from manifests with source-root peeling and disambiguated names instead of colliding `src` cards (#1146, !843).
+- **Fast flat WASM Code Map by default:** Bundled zero-import WASM layout with fan-out balancing and exact compaction; opt out via toggle (#1100–#1106).
+- **Opt-in Windows ROCm backend:** Support AMD ROCm for bulk document embeddings behind `FOOTNOTE_EMBED_DEVICE=rocm` with manifest pinning (#1111).
+- **Turn-aligned chunking for dialogues:** Keep multi-speaker transcript turns intact for higher recall Hit@1 without changing schema (#1099).
+
+### Performance
+
+- **Byte-budgeted vector cache and thread cap:** Replace the 8-slot cache with a 256 MiB LRU budget and add a non-blocking scan-thread cap (#1148, !842).
+- **Skip full verify on append-only writes:** Avoid full-text SHA-256 rescans when a new note awaits async embedding (#1078, !848).
+- **Retire unused embedding models:** Remove old model vectors, cursors, and rows so `embedding_journal` stays bounded on rebuild (#1117, !847).
+
+### Security & Hardening
+
+- **Encrypted store leak fixes and scrubbing:** Stop plaintext clean/seen-log leaks, refuse plain open without markers, and scrub legacy files (#1134, #1135, #1143).
+- **Safe git execution in code tools:** Disable git signature programs, lazy fetch, and submodule filters; keep pushes unsigned (#1112, #1113, #1142).
+- **Downgrade protection and v2 signatures:** Refuse releases older than the installed engine and emit signed timestamped `footnote-sig-v2` files (#1131, !831).
+
+### Fixed
+
+- **Installer restore, UTC stamps, and cleanup:** Restore binaries on failed upgrade, stamp copies in UTC, and remove logon tasks on uninstall (#1130, #1132, #1133).
+- **Launcher polish and honesty:** Fix Windows cmd/terminal editors, keep Palette drafts, stack sticky toasts, and confirm reset/cancel (#1126–#1129).
+- **Search and recall correctness:** Fix candidate cache race, cap reranked records, preserve west-of-UTC handoff TTL, and clamp `clean_days` (#1114–#1116, #1136).
+- **Code graph and docs reliability:** Refresh graphs before refactor, report `impact` truncation, update `urls.json`, and honor `Crawl-delay`/429 (#1119–#1125, #1147).
+- **Hook budget and CI hygiene:** Route prose lint through the turn budget, keep recall out of code-tool backoff, and check doc links in CI (#1137–#1140).
+- **Stable code graph symbol IDs:** Preserve IDs across line shifts and retire deleted symbol IDs for the lifetime of the graph (#1109).
 
 ## 0.43.0 - 2026-12-26
 

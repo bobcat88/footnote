@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.44.0 release gains</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label { font-size: 11px; font-weight: 600; color: var(--foreground); }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    line-height: 1.25;
+  }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 7px;
+  }
+  .legend-item { display: block; line-height: 1.38; }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-height: 174px;
+    justify-content: center;
+  }
+  .speed-row { display: flex; flex-direction: column; gap: 3px; }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.5px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.7px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.3px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .bar-track {
+    position: relative;
+    height: 8px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .trend {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+    align-items: end;
+    height: 174px;
+    padding: 10px 2px 4px;
+  }
+  .trend-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    height: 100%;
+  }
+  .trend-num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    font-weight: 700;
+    color: var(--foreground);
+  }
+  .trend-bar {
+    width: 100%;
+    max-width: 44px;
+    border-radius: 5px 5px 2px 2px;
+    background: color-mix(in srgb, var(--chart-1) 48%, transparent);
+    border: 1px solid color-mix(in srgb, var(--chart-1) 55%, transparent);
+  }
+  .trend-bar.current {
+    background: var(--success);
+    border-color: var(--success);
+  }
+  .trend-label {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.2px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .pipes { display: flex; flex-direction: column; gap: 7px; }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 126px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.6px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label { font-weight: 700; font-size: 10.5px; color: var(--foreground); }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.5px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.1px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow { text-align: center; color: var(--success); font-weight: 700; font-size: 13px; }
+  .table-wrap { overflow-x: auto; margin: 0 -2px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.2px;
+    table-layout: fixed;
+  }
+  th, td {
+    text-align: left;
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.6px;
+    white-space: nowrap;
+  }
+  td.mr {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.4px;
+    line-height: 1.35;
+    text-align: right;
+    white-space: normal;
+  }
+  td.issues {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.3px;
+    line-height: 1.35;
+    white-space: normal;
+    word-break: break-word;
+    color: var(--muted-foreground);
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.1px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.5px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">0</div>
+      <div class="kpi-label">Open bugs left</div>
+      <div class="kpi-sub">36 merges · MRs !813–!848</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">0.9903</div>
+      <div class="kpi-label">Recall precision</div>
+      <div class="kpi-sub">vs 0.9306 without reranker</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">-60.8%</div>
+      <div class="kpi-label">Shorter Code Maps</div>
+      <div class="kpi-sub">No more colliding src cards</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">3,527</div>
+      <div class="kpi-label">Automated checks</div>
+      <div class="kpi-sub">+85 vs v0.43.0 · 500 py</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">v0.44.0 measured gains</h2>
+        <span class="section-meta">Search, chat &amp; maps</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Code Map height for large folders</span>
+            <span class="speed-nums">100% → <strong>39.2%</strong> <span class="pill">-60.8%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:39.2%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Launcher Code Map height</span>
+            <span class="speed-nums">100% → <strong>61.7%</strong> <span class="pill">-38.3%</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:100%"></div><div class="bar-after" style="width:61.7%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Chat memory accuracy (top result)</span>
+            <span class="speed-nums">baseline → <strong>+6.23 pp</strong> <span class="pill">opt-in</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:74%"></div><div class="bar-after" style="width:94%; background:var(--success)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Multi-speaker transcript recall</span>
+            <span class="speed-nums">baseline → <strong>+4.98 pp</strong> <span class="pill">default</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:76%"></div><div class="bar-after" style="width:91%; background:var(--info)"></div></div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Skipping off-topic memories (AUROC)</span>
+            <span class="speed-nums">0.9306 → <strong>0.9903</strong> <span class="pill">+0.06</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-before" style="width:93.1%"></div><div class="bar-after" style="width:99%; background:var(--success)"></div></div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">Opt-in reranking stays off by default (zero extra wait or memory). Dialogue chunking turns on automatically for multi-speaker chats. Code Map <strong>Fast flat</strong> runs locally in WebAssembly.</span></div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Default Rust gate trend</h2>
+        <span class="section-meta">3,527 passed · 1 skipped</span>
+      </div>
+      <div class="trend" role="img" aria-label="Rust gate test counts: v0.39.0 3293, v0.40.0 3348, v0.41.0 3371, v0.42.0 3390, v0.43.0 3442, v0.44.0 3527">
+        <div class="trend-col">
+          <div class="trend-num">3,293</div>
+          <div class="trend-bar" style="height:35%"></div>
+          <div class="trend-label">v0.39.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,348</div>
+          <div class="trend-bar" style="height:50%"></div>
+          <div class="trend-label">v0.40.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,371</div>
+          <div class="trend-bar" style="height:57%"></div>
+          <div class="trend-label">v0.41.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,390</div>
+          <div class="trend-bar" style="height:62%"></div>
+          <div class="trend-label">v0.42.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,442</div>
+          <div class="trend-bar" style="height:77%"></div>
+          <div class="trend-label">v0.43.0</div>
+        </div>
+        <div class="trend-col">
+          <div class="trend-num">3,527</div>
+          <div class="trend-bar current" style="height:100%"></div>
+          <div class="trend-label">v0.44.0</div>
+        </div>
+      </div>
+      <div class="legend"><span class="legend-item">Encryption tests: 452 → <strong>457</strong> passed. Python tests: 481 → <strong>500</strong> passed. Added strict link checks on every docs-only push and merge request.</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">What changed for you</h2>
+      <span class="section-meta">before → after</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Better answers<span>#1099 #1101 #1107</span></div>
+        <div class="pipe-box before">Off-topic notes sometimes slipped into recall, and chat transcripts got split mid-turn</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Conversation turns stay intact, and opt-in reranking filters out weak matches cleanly</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Faster lookups<span>#1078 #1117 #1148</span></div>
+        <div class="pipe-box before">Small projects kicked each other out of memory, and saving a note triggered a full recheck</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Memory scales by size (256 MiB), new notes skip full rechecks, and old models clean up</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Clearer Code Maps<span>#1100–#1106 #1122 #1146</span></div>
+        <div class="pipe-box before">Java &amp; multi-project repos showed identical “src” cards, and impact stopped quietly at 10 hits</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Cards show real project names, compact maps open instantly, and truncated hits tell you</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Stronger privacy<span>#1112 #1134 #1135 #1143</span></div>
+        <div class="pipe-box before">Encrypted notes could leak into cleanup logs, and repos could trigger local git helpers</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Old plaintext leftovers are scrubbed automatically, and git helpers never run unexpectedly</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Smoother app<span>#1126–#1133</span></div>
+        <div class="pipe-box before">Closing the palette lost drafts, upgrades didn’t roll back, and uninstall left tasks behind</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Drafts stay saved, failed upgrades restore your app, and uninstall leaves things tidy</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="padding:12px 16px">
+    <div class="section-head"><h2 class="section-title">v0.44.0 changes</h2><span class="section-meta">MRs !813–!848 · 0 open bugs</span></div>
+    <div class="table-wrap">
+      <table>
+        <colgroup>
+          <col style="width:17%">
+          <col style="width:20%">
+          <col style="width:45%">
+          <col style="width:18%">
+        </colgroup>
+        <thead>
+          <tr><th>Area</th><th>Issues</th><th>Benefit for you</th><th style="text-align:right">MR</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">Recall &amp; Search</td><td class="issues">#1078 #1099 #1101 #1107 #1114–17 #1148</td><td>Sharper opt-in reranking, whole-turn chat search, faster saves, and fairer memory caching</td><td class="mr">!813 !814 !842<br>!844 !847 !848</td></tr>
+          <tr><td class="mono">Code Map</td><td class="issues">#1100–06 #1109 #1119–22 #1146–47</td><td>Real module names instead of “src”, faster compact maps, fresher refactors, clearer impact results</td><td class="mr">!821 !825 !828<br>!829 !843 !845</td></tr>
+          <tr><td class="mono">Privacy &amp; Safety</td><td class="issues">#1112–13 #1134–35 #1142–43</td><td>Private notes stay encrypted end to end, legacy leftovers get cleaned, untrusted repos stay sandboxed</td><td class="mr">!815 !816 !820<br>!822 !833 !841</td></tr>
+          <tr><td class="mono">Launcher</td><td class="issues">#1126–29</td><td>Drafts survive closing Palette, alerts stay readable, Windows editors open, resets confirm honestly</td><td class="mr">!817 !827<br>!830 !834</td></tr>
+          <tr><td class="mono">Docs &amp; Updates</td><td class="issues">#1123–25 #1130–33 #1136–40</td><td>Polite doc refreshes with working links, safer downgrades, rollback on error, tidy uninstalls</td><td class="mr">!818–19 !824 !826<br>!831–32 !835–40 !846</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card footer-card">
+    <span><strong>Verified:</strong> 3,527 Rust tests, 457 encrypted, 500 Python, docs links &amp; hygiene clean.</span>
+    <span><strong>Status:</strong> Release <code>v0.44.0</code> · Windows + Linux (Ubuntu 24.04) · signed locally.</span>
+  </div>
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--destructive':'#f85149','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--destructive':'#cf22e2','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
