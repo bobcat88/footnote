@@ -175,10 +175,15 @@ export default function Plugins({
     }
   };
 
-  const cancelDownload = (id) => {
+  const cancelDownload = async (id) => {
+    // Report a cancel only once the engine confirms it; otherwise keep the download's token and refresh.
+    const ok = await cancel().catch(() => false);
+    if (!ok) {
+      reload();
+      return;
+    }
     downloadTokenRef.current += 1;
     setCancelled((s) => new Set(s).add(id));
-    cancel().catch(() => {});
     say("Download cancelled. Nothing was kept.");
     setDownload(null);
   };

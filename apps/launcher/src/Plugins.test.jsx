@@ -242,6 +242,22 @@ describe("Plugins screen (#388)", () => {
     expect(screen.getByRole("status").textContent).toMatch(/Download cancelled/);
   });
 
+  it("reports no cancel and reloads when the engine did not confirm it (#1129)", async () => {
+    const user = userEvent.setup();
+    engine("plugin_downloading");
+    cancelMock.mockResolvedValueOnce(false);
+    renderPlugins();
+    const li = await card("Vulkan GPU acceleration");
+    expect(await within(li).findByText("18 MB / 44 MB")).toBeTruthy();
+    const listCalls = () => calls().filter((c) => c.startsWith("plugins list")).length;
+    const before = listCalls();
+    await user.click(within(li).getByRole("button", { name: "Cancel" }));
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(listCalls()).toBeGreaterThan(before));
+    expect(screen.queryByText(/Download cancelled/)).toBeNull();
+    expect(within(li).getByText("18 MB / 44 MB")).toBeTruthy();
+  });
+
   it("shows the download of a plugin under the job kind the engine names", async () => {
     const list = structuredClone(fixtures.policy["plugins list"]);
     list.plugins[1] = { ...list.plugins[1], job_kind: "ocr.download" };

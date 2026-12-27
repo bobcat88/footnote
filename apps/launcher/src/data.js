@@ -113,7 +113,7 @@ export function classifyCommand(rawArgs) {
   }
   if (cmd === "memory-list" || cmd === "memory-review") return { kind: "read", domain: "memory" };
   if (cmd === "config" && sub === "get") return { kind: "read", domain: "options" };
-  if (cmd === "config" && sub === "set") return { kind: "mutation", domains: ["options", "status", "docs"] };
+  if (cmd === "config" && sub === "set") return { kind: "mutation", domains: ["options", "status", "docs", "corpora"] };
   if (cmd === "forget" || cmd === "memory-restore" || cmd === "remember") {
     return { kind: "mutation", domains: ["memory", "status", "activity", "projects"] };
   }
