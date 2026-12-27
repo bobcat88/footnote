@@ -5,8 +5,14 @@
 //! with exact `line:col` spans and revision verbs, and never blocks edits.
 
 use super::{
-    Event, Settings, SpanStart, context,
-    git::{Repo, git_run_raw, git_timeout_from},
+    Event, Session, Settings, SpanStart,
+    budget::{TurnAllocator, TurnSection},
+    context,
+    delivery::{
+        SharedDeliverySync, TurnIntent, load_session, merge_impact_shown, resolve_turn_state,
+        session_path,
+    },
+    git::{Repo, git_run_raw, git_timeout_from, project_of_repo},
     post_tool::is_failed_command,
     pre_tool::{EditChunk, edit_chunk, hook_tool_input, hook_tool_name, input_str, is_edit_tool},
     timed,
@@ -31,6 +37,9 @@ const MAX_DOC_BYTES: u64 = 512 * 1024;
 
 /// Default UTF-8 byte ceiling when `Settings::turn_budget_chars` is unset (0).
 const DEFAULT_OUTPUT_BUDGET_BYTES: usize = 900;
+
+/// Notice-level score for the prose-lint block inside the shared turn allocator.
+const PROSE_LINT_SCORE: f64 = 0.55;
 
 /// Tight timeout for the optional `git cat-file blob HEAD:<path>` fallback.
 const GIT_HEAD_TIMEOUT_MS: u64 = 300;
@@ -90,6 +99,7 @@ struct EditedTarget {
 /// Entry point for `PostToolUse` edit tool calls. Returns `Ok(None)` (0 bytes / 0 tokens) when
 /// disabled, on non-doc edits, on failed edits, or when the edited Markdown doc is clean.
 pub(super) fn handle_post_tool_edit(
+    state: &Path,
     s: &Settings,
     e: &Event,
     event: &Value,
@@ -144,6 +154,28 @@ pub(super) fn handle_post_tool_edit(
         return Ok(None);
     }
 
+    // Prose-lint findings are one notice-level block in the shared per-turn budget (#1140): they
+    // share the turn ceiling with every other hook injection and never exceed it.
+    let dir = state.join("memory-hook");
+    let path = session_path(&dir, &e.session);
+    let ceiling = s.host_turn_budget();
+    let event_cap = if s.turn_budget_chars > 0 {
+        s.turn_budget_chars
+    } else {
+        DEFAULT_OUTPUT_BUDGET_BYTES
+    }
+    .min(ceiling);
+    let mut st = if e.has_session_id {
+        load_session(&path)
+    } else {
+        Session::default()
+    };
+    let intent = TurnIntent::from_tool_event(e, &st);
+    let budget = resolve_turn_state(Some(&st), &intent, ceiling, event_cap).effective_budget;
+    if budget == 0 {
+        return Ok(None);
+    }
+
     let output = timed("hook.prose_lint", SpanStart::Skip, || {
         let mut all_findings: Vec<HookFinding> = Vec::new();
         for (full_path, rel_path, chunks) in &eligible {
@@ -160,11 +192,6 @@ pub(super) fn handle_post_tool_edit(
         if all_findings.is_empty() {
             return Ok(None);
         }
-        let budget = if s.turn_budget_chars > 0 {
-            s.turn_budget_chars
-        } else {
-            DEFAULT_OUTPUT_BUDGET_BYTES
-        };
         let single_file = (eligible.len() == 1).then(|| eligible[0].1.as_str());
         Ok(format_findings(
             &mut all_findings,
@@ -174,7 +201,53 @@ pub(super) fn handle_post_tool_edit(
         ))
     })?;
 
-    Ok(output.and_then(|text| context(e, text)))
+    let Some(text) = output else {
+        return Ok(None);
+    };
+    // Identical findings on a re-edit in the same turn are not repeated: the digest is scoped to
+    // the host turn key, so the next turn reports a still-unfixed finding again.
+    let key = footnote_core::hash(
+        format!(
+            "prose-lint\0{}\0{text}",
+            e.turn_key.as_deref().unwrap_or_default()
+        )
+        .as_bytes(),
+    )[..16]
+        .to_string();
+    if st.impact_shown.contains(&key) {
+        return Ok(None);
+    }
+    let mut alloc = TurnAllocator::new(event_cap);
+    alloc.push_block(TurnSection::ProseLint, PROSE_LINT_SCORE, 0, text.clone());
+    let allocated = if e.has_session_id {
+        crate::state::ensure_private_dir(&dir)?;
+        let project = project_of_repo(&e.cwd, e.repo());
+        let db = s.db(state);
+        let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+        sync.allocate_and_commit(
+            &dir,
+            &path,
+            &mut st,
+            &db,
+            &intent,
+            ceiling,
+            event_cap,
+            alloc,
+            &[],
+            false,
+            |st, allocated| {
+                if allocated.text.contains(text.as_str()) {
+                    merge_impact_shown(&mut st.impact_shown, std::slice::from_ref(&key));
+                }
+            },
+        )?
+    } else {
+        alloc.allocate_with_budget_excluding(budget, &[], false, false)
+    };
+    if allocated.text.is_empty() {
+        return Ok(None);
+    }
+    Ok(context(e, allocated.text))
 }
 
 fn ends_with_md(raw: &str) -> bool {
