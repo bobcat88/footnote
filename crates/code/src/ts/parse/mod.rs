@@ -814,6 +814,7 @@ pub(super) use java::{enclosing_classes, in_anonymous, java_fields, java_supers,
 pub(super) use python::{
     py_callable_fields, py_named_expr, py_super_name, py_value_defs, py_with_binding,
 };
+pub(crate) use rust::rust_node_is_test_scope;
 #[cfg(test)]
 pub(super) use rust::{MAX_CFG_DEPTH, cfg_expr_requires_test};
 pub(super) use rust::{
