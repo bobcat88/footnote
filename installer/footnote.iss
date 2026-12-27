@@ -101,10 +101,14 @@ Filename: "{app}\footnote.exe"; Parameters: "uninstall --memory --lean"; Flags: 
 ; and wait briefly for Windows to release DLL section handles before Inno deletes {app}\footnote.exe and *.dll.
 ; CurUninstallStepChanged(usUninstall) exports {app} into FOOTNOTE_UNINSTALL_DIR so paths with apostrophes, $, or spaces never break PowerShell quoting.
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -Command ""if ($env:FOOTNOTE_UNINSTALL_DIR) {{ $t = Join-Path $env:FOOTNOTE_UNINSTALL_DIR 'footnote.exe'; for ($i = 0; $i -lt 50; $i++) {{ $p = @(Get-Process -Name footnote -ErrorAction SilentlyContinue | Where-Object Path -EQ $t); if (-not $p.Count) {{ break }; $p | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 100 }; Start-Sleep -Milliseconds 300 }"""; Flags: runhidden waituntilterminated; RunOnceId: "StopAppEngine"
+; `footnote install` registers a footnote-<endpoint> logon task per corpus. Remove the ones whose command runs from {app}; tasks of another install and unrelated tasks stay.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -Command ""if ($env:FOOTNOTE_UNINSTALL_DIR) {{ $d = $env:FOOTNOTE_UNINSTALL_DIR.TrimEnd([char]92) + [char]92; Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {{ $_.TaskName -like 'footnote-*' -and @($_.Actions | Where-Object {{ $_.Execute -and $_.Execute.Trim([char]34).StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }).Count } | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue }"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveLogonTasks"
 
 [UninstallDelete]
 ; Copies set aside by an upgrade or by `footnote update`.
 Type: files; Name: "{app}\*.replaced-*"
+Type: files; Name: "{app}\*.rolled-back-*"
+Type: files; Name: "{app}\*.staged-*"
 
 [Code]
 const
