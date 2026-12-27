@@ -268,6 +268,68 @@ mod tests {
         );
     }
 
+    /// #1124: two docs URLs on one host default to one site key; the second must not reuse the first's corpus.
+    #[test]
+    fn add_refuses_reuse_when_the_cached_scope_does_not_cover_the_url() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let text =
+                    "Documentation paragraph with enough words to pass extraction. ".repeat(4);
+                let reply = if path == "/serde/latest/" || path == "/tokio/latest/" {
+                    let body = format!(
+                        "<html><body><main><h1>{path}</h1><p>{text}</p></main></body></html>"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let serde_url = format!("http://127.0.0.1:{port}/serde/latest/");
+        let tokio_url = format!("http://127.0.0.1:{port}/tokio/latest/");
+        let mk = |url: &str, site: Option<&'static str>| {
+            let url = url.to_string();
+            let state = state.to_path_buf();
+            move || {
+                add(
+                    &state,
+                    &Add {
+                        url: Some(&url),
+                        from: None,
+                        site,
+                        version: None,
+                        max_pages: 1,
+                        models: &[],
+                        no_embed: true,
+                        force: false,
+                    },
+                )
+            }
+        };
+        assert_eq!(mk(&serde_url, None)().unwrap()["reused"], false);
+        assert_eq!(mk(&serde_url, None)().unwrap()["reused"], true);
+        let err = mk(&tokio_url, None)().unwrap_err().to_string();
+        assert!(err.contains("--site"), "unexpected error: {err}");
+        assert_eq!(
+            mk(&tokio_url, Some("tokio-docs"))().unwrap()["reused"],
+            false
+        );
+    }
     #[test]
     fn add_force_recrawls_with_larger_cap_and_js_page_warns() {
         use std::io::{Read, Write};

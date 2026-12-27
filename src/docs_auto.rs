@@ -264,6 +264,14 @@ fn cache_key(l: &Lib) -> (String, String) {
     let site = match l.eco.as_str() {
         "cargo" => format!("docsrs-{name}"),
         "npm" if name.starts_with('@') => name,
+        // `github.com/foo/bar-baz` and `github.com/foo-bar/baz` flatten to one `safe()` name: hash the raw path (#1124).
+        "go" if l.name.contains('/') => {
+            let short: String = name.chars().take(64).collect();
+            format!(
+                "{short}-{}-go",
+                &footnote_core::hash(l.name.as_bytes())[..16]
+            )
+        }
         eco => format!("{name}-{eco}"),
     };
     (site, cache_version(l))
@@ -289,7 +297,7 @@ fn cached_key(state: &Path, l: &Lib, libs: &[Lib]) -> Result<Option<(String, Str
     }
     // Flattened scoped sites are still addressable by their stored site names. Their directories
     // cannot identify the original package, even when this project only declares one candidate.
-    if l.eco == "npm" && l.name.starts_with('@') {
+    if (l.eco == "npm" && l.name.starts_with('@')) || (l.eco == "go" && l.name.contains('/')) {
         return Ok(None);
     }
     let twin = libs.iter().any(|o| o.name == l.name && o.eco != l.eco);
@@ -877,6 +885,18 @@ mod tests {
         assert_ne!(cargo, npm);
         assert_eq!(cargo.0, "docsrs-uuid");
         assert_eq!(npm.0, "uuid-npm");
+    }
+
+    #[test]
+    fn go_modules_that_flatten_alike_get_distinct_cache_keys() {
+        let a = cache_key(&mk_lib("go", "github.com/foo/bar-baz", None, false));
+        let b = cache_key(&mk_lib("go", "github.com/foo-bar/baz", None, false));
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            cache_key(&mk_lib("go", "github.com/foo/bar-baz", None, false))
+        );
+        assert!(docs::safe("site", &a.0).is_ok());
     }
 
     fn put_corpus(state: &Path, site: &str, version: &str) {
