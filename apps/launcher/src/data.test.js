@@ -256,6 +256,27 @@ describe("createFootnoteClient SWR cache, dedup, and invalidation", () => {
     assert.equal(calls.filter((c) => c[0] === "projects").length, 1);
   });
 
+  it("re-reads corpora after config set library.corpora_dir so the folder is the engine's (#1129)", async () => {
+    let dir = "/old";
+    const client = createFootnoteClient({
+      now: () => 0,
+      freshMs: 5000,
+      staleMs: 30_000,
+      exec: async (args) => {
+        if (args[0] === "corpora" && args.length === 1) return { corpora_dir: dir };
+        if (args[0] === "config" && args[1] === "set") {
+          dir = "/new";
+          return { ok: true };
+        }
+        return {};
+      },
+    });
+    assert.equal((await client.run(["corpora"])).corpora_dir, "/old");
+    await client.run(["config", "set", "library.corpora_dir", "/new"]);
+    assert.equal((await client.run(["corpora"])).corpora_dir, "/new");
+    assert.ok(classifyCommand(["config", "set", "library.corpora_dir", "/new"]).domains.includes("corpora"));
+  });
+
   it("always fetches live when force is true and never caches uncached commands", async () => {
     let time = 0;
     let seq = 0;
