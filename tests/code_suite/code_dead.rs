@@ -111,3 +111,91 @@ fn cli_and_mcp_code_dead_reports_jcl_callers_and_dead_paragraphs() {
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(refused.to_string().contains("not a project Footnote knows"));
 }
+
+#[test]
+fn cli_and_mcp_trace_cut_reports_callers_orphans_and_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    let stranger = dir.path().join("stranger");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(&stranger).unwrap();
+
+    fs::write(
+        repo.join("src/main.rs"),
+        "fn main() { live(); }\nfn live() { helper(); }\nfn helper() { leaf(); }\nfn leaf() {}\n",
+    )
+    .unwrap();
+
+    let root = repo.to_str().unwrap();
+    let (idx_ok, idx) = run_footnote(&state, &["code-index", root]);
+    assert!(idx_ok, "{idx}");
+
+    let (cli_ok, via_cli) = run_footnote(&state, &["trace", "live", "--cut", "--root", root]);
+    assert!(cli_ok, "{via_cli}");
+    assert_eq!(via_cli["cut"], true, "{via_cli}");
+    assert_eq!(via_cli["counts"]["callers"], 1, "{via_cli}");
+    assert_eq!(via_cli["counts"]["orphaned"], 2, "{via_cli}");
+
+    let kb = state.join("kb.db");
+    let replies = crate::common::mcp_batch(
+        &state,
+        Some(&kb),
+        None,
+        &[
+            (
+                1,
+                "footnote_code",
+                json!({"op": "trace", "target": "live", "cut": true, "root": root}),
+            ),
+            (
+                2,
+                "footnote_code",
+                json!({"op": "trace", "target": "live", "root": root}),
+            ),
+            (
+                3,
+                "footnote_code",
+                json!({"op": "impact", "target": "live", "cut": true, "root": root}),
+            ),
+            (
+                4,
+                "footnote_code",
+                json!({"op": "trace", "target": "live", "cut": true, "root": stranger.to_str().unwrap()}),
+            ),
+        ],
+    );
+
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    let via_mcp: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(via_mcp, via_cli);
+
+    assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
+    assert!(
+        replies[1]
+            .to_string()
+            .contains("op=trace requires `cut: true` (for callers only, use op=impact)"),
+        "{}",
+        replies[1]
+    );
+
+    assert_eq!(replies[2]["result"]["isError"], true, "{}", replies[2]);
+    assert!(
+        replies[2]
+            .to_string()
+            .contains("only supported for op=trace"),
+        "{}",
+        replies[2]
+    );
+
+    assert_eq!(replies[3]["result"]["isError"], true, "{}", replies[3]);
+    assert!(
+        replies[3]
+            .to_string()
+            .contains("not a project Footnote knows"),
+        "{}",
+        replies[3]
+    );
+}

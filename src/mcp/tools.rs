@@ -44,7 +44,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "footnote_info",
-            "description": "Index health, stats, or metadata export.",
+            "description": "Health, stats, or export.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -90,7 +90,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "footnote_forget",
-            "description": "Hide memory from recall by id.",
+            "description": "Hide memory by id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"id": {"type": "integer"}},
@@ -112,7 +112,7 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "footnote_route",
-            "description": "Advisory task-tier model router.",
+            "description": "Task-tier model router.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -151,17 +151,18 @@ pub(super) fn tool_definitions() -> Value {
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({
             "name": "footnote_code",
-            "description": "Code graph & batch search.",
+            "description": "Code graph & search.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "dead", "stack", "frame", "refactor", "search", "orientation"], "default": "symbol"},
+                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "trace", "outline", "unresolved", "map", "io", "dead", "stack", "frame", "refactor", "search", "orientation"], "default": "symbol"},
                     "target": {"type": ["string", "array"], "items": {"type": "string"}},
                     "to": {"type": "string"},
                     "kind": {"type": "string", "enum": ["rename", "move", "dissolve"]},
                     "base": {"type": "string"},
                     "body": {"type": "boolean"},
                     "callers": {"type": "boolean"},
+                    "cut": {"type": "boolean"},
                     "targeted": {"type": "boolean"},
                     "depth": {"type": "integer"},
                     "root": {"type": "string"},

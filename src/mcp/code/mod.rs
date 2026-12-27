@@ -97,6 +97,7 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
             "symbol",
             "read",
             "impact",
+            "trace",
             "outline",
             "unresolved",
             "map",
@@ -119,8 +120,12 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
     let to = optional_text(args, "to", 300)?;
     let kind_arg = optional_text(args, "kind", 32)?;
     let base = base_ref_arg(args)?;
+    let cut = optional_bool_opt(args, "cut")?;
     if op != "impact" && base.is_some() {
         bail!("`base` is only supported for op=impact");
+    }
+    if op != "trace" && cut.is_some() {
+        bail!("`cut` is only supported for op=trace");
     }
     if op != "refactor" && (to.is_some() || kind_arg.is_some()) {
         bail!("`to` and `kind` are only supported for op=refactor");
@@ -188,6 +193,18 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
         }
         // Opt-in COBOL dead-code reachability analysis (#294).
         "dead" => app::code_dead_command(&root),
+        // Read-only what-if deletion analysis (#1153): breaking callers, possible callers, and newly orphaned definitions.
+        "trace" => {
+            let sym = need("a symbol name")?;
+            let cut = cut.unwrap_or(false);
+            ensure!(
+                cut,
+                "op=trace requires `cut: true` (for callers only, use op=impact)"
+            );
+            let depth = number("depth", 6, 3)?;
+            let limit = number("limit", 100, 50)?;
+            app::code_trace_command(sym, cut, &root, depth, limit)
+        }
         // The libraries the project uses, from manifests, else imports; reports the difference from the recorded
         // stack but records nothing (recording is `footnote stack` on the command line).
         "stack" => crate::stack::run(&root, &[], false),
