@@ -169,18 +169,25 @@ fn near_duplicates(
 
 const SKILLS_HOW: &str = "A pending skill change shows its line diff in `diff`, its hold cause in `review_reason`, and its files in `files`. Inspect the diff, then `footnote skills approve <name> [--project P]` serves it or `footnote skills reject <name> [--project P]` refuses it.";
 
-pub fn review(limit: usize) -> Result<Value> {
+pub fn review(db: Option<&std::path::Path>, limit: usize) -> Result<Value> {
     let state = crate::state::state_dir()?;
-    review_in(&state, limit)
+    review_in(&state, db, limit)
 }
 
-fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
+fn review_in(
+    state: &std::path::Path,
+    db_override: Option<&std::path::Path>,
+    limit: usize,
+) -> Result<Value> {
     // Agents' pending skill changes (scripts, large rewrites, or edits after untrusted content), held back until the user reviews them (#58, #445).
     #[cfg(feature = "library")]
     let skills_pending = crate::agent_skills::pending(state);
     #[cfg(not(feature = "library"))]
     let skills_pending: Vec<Value> = vec![];
-    let db = crate::status::memory_db(state)?;
+    let db = match db_override {
+        Some(p) => p.to_path_buf(),
+        None => crate::status::memory_db(state)?,
+    };
     if !db.exists() {
         return Ok(
             json!({"pending": [], "skills_pending": skills_pending, "duplicates": [], "old_sessions": [], "unused": [], "counts": {"skills_pending": skills_pending.len()}, "note": "no memories yet", "how": SKILLS_HOW}),
@@ -554,7 +561,7 @@ mod tests {
         let log = [&b"\xff\xfe\n"[..], used.as_bytes(), b"\n"].concat();
         std::fs::write(hook_dir.join("activity.jsonl"), log).unwrap();
 
-        let out = review_in(s, 20).unwrap();
+        let out = review_in(s, None, 20).unwrap();
         assert_eq!(out["counts"]["unused"], 1, "{out}");
         assert_eq!(out["unused"][0]["id"], ids[0], "{out}");
         assert_eq!(out["unused_since"], "1970-01-01", "{out}");
@@ -586,7 +593,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = review_in(s, 1).unwrap();
+        let out = review_in(s, None, 1).unwrap();
         assert_eq!(out["counts"]["duplicates"], 3, "{out}");
         assert_eq!(out["duplicates"].as_array().unwrap().len(), 1, "{out}");
         assert_eq!(out["counts"]["old_sessions"], 3, "{out}");
@@ -627,7 +634,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = review_in(s, 20).unwrap();
+        let out = review_in(s, None, 20).unwrap();
         assert_eq!(out["counts"]["skills_pending"], 1, "{out}");
         let pending = out["skills_pending"].as_array().unwrap();
         assert_eq!(pending.len(), 1);
@@ -643,5 +650,24 @@ mod tests {
             "{}",
             pending[0]["diff"]
         );
+    }
+
+    #[test]
+    fn review_uses_explicit_db_override() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let other = s.join("other.db");
+        let mut c = crate::app::open(&other, true).unwrap();
+        let items = json!([
+            {"text": "Explicit override database fact.", "kind": "fact", "scope": "demo", "observed_at": "2020-01-01"}
+        ]);
+        crate::memory::remember(&mut c, &items, &[], "cli").unwrap();
+        drop(c);
+
+        let default_out = review_in(s, None, 20).unwrap();
+        assert_eq!(default_out["note"], "no memories yet", "{default_out}");
+
+        let override_out = review_in(s, Some(&other), 20).unwrap();
+        assert_eq!(override_out["counts"]["memories"], 1, "{override_out}");
     }
 }

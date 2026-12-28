@@ -62,24 +62,28 @@ struct LocalDay {
     hours: [(u64, u64); 24],
 }
 
-pub fn activity(days: u16) -> Result<Value> {
+pub fn activity(db: Option<&Path>, days: u16) -> Result<Value> {
     let state = crate::state::state_dir()?;
     let now_utc = time::OffsetDateTime::now_utc();
     let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-    activity_in(&state, days, now_utc, offset)
+    activity_in(&state, db, days, now_utc, offset)
 }
 
 pub(super) fn activity_in(
     state: &Path,
+    db_override: Option<&Path>,
     days: u16,
     now_utc: time::OffsetDateTime,
     _offset: time::UtcOffset,
 ) -> Result<Value> {
     let settings = footnote_core::config::product_settings(state, "memory")?;
-    let db = settings["db"]
-        .as_str()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| state.join("memory.db"));
+    let db = match db_override {
+        Some(p) => p.to_path_buf(),
+        None => settings["db"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| state.join("memory.db")),
+    };
     let today = now_utc.date();
     let first = today - time::Duration::days(i64::from(days) - 1);
     let week_first = today - time::Duration::days(6);
@@ -370,7 +374,7 @@ mod w4b_activity_tests {
         )
         .unwrap();
 
-        let out = activity_in(state, 7, now_utc, offset).unwrap();
+        let out = activity_in(state, None, 7, now_utc, offset).unwrap();
         let days = out["days"].as_array().unwrap();
         let utc_today_row = days.iter().find(|d| d["date"] == "2026-12-17").unwrap();
         assert!(
@@ -380,5 +384,42 @@ mod w4b_activity_tests {
         let hours = out["hours"].as_array().unwrap();
         let utc_hour_row = hours.iter().find(|h| h["date"] == "2026-12-17").unwrap();
         assert_eq!(utc_hour_row["hours"][23]["saved"], 3);
+    }
+
+    #[test]
+    fn activity_uses_explicit_db_override_for_saved_counts() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let other = state.join("other.db");
+        let mut c = crate::app::open(&other, true).unwrap();
+        let items = json!([
+            {"text": "Saved in override db.", "kind": "fact", "scope": "demo", "observed_at": "2026-12-17"}
+        ]);
+        crate::memory::remember(&mut c, &items, &[], "cli").unwrap();
+        drop(c);
+
+        let now_utc = time::OffsetDateTime::parse(
+            "2026-12-17T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let default_out = activity_in(state, None, 7, now_utc, time::UtcOffset::UTC).unwrap();
+        let default_today = default_out["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["date"] == "2026-12-17")
+            .unwrap();
+        assert_eq!(default_today["saved"], 0, "{default_out}");
+
+        let override_out =
+            activity_in(state, Some(&other), 7, now_utc, time::UtcOffset::UTC).unwrap();
+        let override_today = override_out["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["date"] == "2026-12-17")
+            .unwrap();
+        assert_eq!(override_today["saved"], 1, "{override_out}");
     }
 }

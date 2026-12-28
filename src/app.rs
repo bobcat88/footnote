@@ -1047,9 +1047,11 @@ fn run_memory(cli: &Cli) -> Result<Value> {
         Action::AgentAsk { project, cancel } => {
             crate::projects::ask(&crate::state::state_dir()?, project, *cancel)
         }
-        Action::Activity { days } => crate::activity::activity(*days),
+        Action::Activity { days } => crate::activity::activity(cli.db.as_deref(), *days),
         Action::Gc { apply, json } => crate::clean::gc::run(*apply, *json),
-        Action::MemoryReview { limit } => crate::review::review(usize::from(*limit)),
+        Action::MemoryReview { limit } => {
+            crate::review::review(cli.db.as_deref(), usize::from(*limit))
+        }
         Action::Memory {
             action:
                 MemoryAction::Health {
@@ -1148,26 +1150,39 @@ fn run_library(cli: &Cli) -> Result<Value> {
     }
 }
 
+#[cfg(feature = "memory")]
+fn uses_default_memory_db(command: &Action) -> bool {
+    matches!(
+        command,
+        Action::MemoryList { .. }
+            | Action::Experiment { .. }
+            | Action::MemoryRecall { .. }
+            | Action::MemoryPack { .. }
+            | Action::Forget { .. }
+            | Action::MemoryRescope { .. }
+            | Action::MemoryRestore { .. }
+            | Action::Remember { .. }
+            | Action::MemoryTag { .. }
+    )
+}
+
 /// The commands `needs_db` marks as database users: pick the database, open it, run the handler.
 fn run_with_db(cli: Cli) -> Result<Value> {
     #[cfg(feature = "memory")]
     let default_mem_db;
     let db = match &cli.db {
         Some(p) => p.as_path(),
-        None => match &cli.command {
+        None => {
             #[cfg(feature = "memory")]
-            Action::MemoryList { .. }
-            | Action::Experiment { .. }
-            | Action::MemoryRecall { .. }
-            | Action::MemoryPack { .. }
-            | Action::Forget { .. }
-            | Action::MemoryRescope { .. }
-            | Action::MemoryRestore { .. } => {
+            if uses_default_memory_db(&cli.command) {
                 default_mem_db = crate::status::memory_db(&crate::state::state_dir()?)?;
                 default_mem_db.as_path()
+            } else {
+                require_db(&cli.db)?
             }
-            _ => require_db(&cli.db)?,
-        },
+            #[cfg(not(feature = "memory"))]
+            require_db(&cli.db)?
+        }
     };
     #[cfg(feature = "library")]
     if let Action::Index { .. } = &cli.command {
@@ -3518,6 +3533,43 @@ fn prose_lint_command(action: &ProseLintAction) -> i32 {
     }
 }
 
+fn is_text_output(command: &Action) -> bool {
+    #[cfg(feature = "memory")]
+    let gc_text = matches!(command, Action::Gc { json: false, .. });
+    #[cfg(not(feature = "memory"))]
+    let gc_text = false;
+    gc_text
+        || matches!(command, Action::Grep { json: false, .. })
+        || matches!(command, Action::Readiness { json: false, .. })
+        || matches!(command, Action::Pack { format, .. } if format == "markdown")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorStream {
+    Stdout,
+    Stderr,
+}
+
+fn format_cli_error(
+    serving: bool,
+    text_output: bool,
+    error: &anyhow::Error,
+) -> (ErrorStream, String) {
+    if serving {
+        (
+            ErrorStream::Stderr,
+            json!({"error": error.to_string()}).to_string(),
+        )
+    } else if text_output {
+        (ErrorStream::Stderr, error.to_string())
+    } else {
+        (
+            ErrorStream::Stdout,
+            json!({"error": error.to_string()}).to_string(),
+        )
+    }
+}
+
 fn run_cli(cli: Cli) {
     #[cfg(all(feature = "encryption", windows))]
     if let Action::Personal { action } = &cli.command {
@@ -3613,15 +3665,8 @@ fn run_cli(cli: Cli) {
     // In MCP mode stdout belongs to the JSON-RPC transport: a serve-level
     // failure is reported on stderr instead of the CLI's JSON envelope.
     let serving = matches!(cli.command, Action::Serve { .. } | Action::Mcp);
-    #[cfg(feature = "memory")]
-    let gc_text = matches!(cli.command, Action::Gc { json: false, .. });
-    #[cfg(not(feature = "memory"))]
-    let gc_text = false;
-    let raw_stdout = serving
-        || gc_text
-        || matches!(cli.command, Action::Grep { json: false, .. })
-        || matches!(cli.command, Action::Readiness { json: false, .. })
-        || matches!(&cli.command, Action::Pack { format, .. } if format == "markdown");
+    let text_output = is_text_output(&cli.command);
+    let raw_stdout = serving || text_output;
     // No response cap for bulk output by design (`embed`), nor for the inventories the launcher shows whole: a Library
     // with thousands of stale corpora must still list them, so they can be cleared (#122). `corpora prune` cuts its own
     // list of paths.
@@ -3646,11 +3691,11 @@ fn run_cli(cli: Cli) {
             println!("{encoded}");
         }
         Err(e) => {
-            if serving {
-                eprintln!("{}", json!({"error":e.to_string()}));
-                std::process::exit(1);
+            let (stream, line) = format_cli_error(serving, text_output, &e);
+            match stream {
+                ErrorStream::Stderr => eprintln!("{line}"),
+                ErrorStream::Stdout => println!("{line}"),
             }
-            println!("{}", json!({"error":e.to_string()}));
             std::process::exit(1);
         }
     }
@@ -4216,6 +4261,89 @@ mod fetch_tests {
         .to_string();
         assert!(err.contains("crawler is disabled"), "{err}");
         assert!(!state.join("cache").exists(), "no cache written while off");
+    }
+}
+
+#[cfg(test)]
+mod cli_db_and_stderr_tests {
+    use super::*;
+
+    fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn remember_and_memory_tag_use_default_memory_db() {
+        on_big_stack(|| {
+            let remember = Cli::try_parse_from(["footnote", "remember"]).unwrap();
+            assert!(uses_default_memory_db(&remember.command));
+
+            let tag = Cli::try_parse_from(["footnote", "memory-tag", "1", "--add", "t"]).unwrap();
+            assert!(uses_default_memory_db(&tag.command));
+
+            let stats = Cli::try_parse_from(["footnote", "stats"]).unwrap();
+            assert!(!uses_default_memory_db(&stats.command));
+        });
+    }
+
+    #[test]
+    fn text_and_markdown_commands_write_plain_errors_to_stderr() {
+        on_big_stack(|| {
+            let err = anyhow::anyhow!("boom");
+
+            let text_cmds: Vec<Vec<&str>> = vec![
+                vec!["footnote", "grep", "pat", "."],
+                vec!["footnote", "readiness", "."],
+                vec!["footnote", "pack", "--task", "task", "--format", "markdown"],
+                #[cfg(feature = "memory")]
+                vec!["footnote", "gc"],
+            ];
+            for args in text_cmds {
+                let cli = Cli::try_parse_from(&args).unwrap();
+                let serving = matches!(cli.command, Action::Serve { .. } | Action::Mcp);
+                let text_output = is_text_output(&cli.command);
+                let (stream, line) = format_cli_error(serving, text_output, &err);
+                assert_eq!(stream, ErrorStream::Stderr, "args={args:?}");
+                assert_eq!(line, "boom", "args={args:?}");
+            }
+
+            let json_cmds: Vec<Vec<&str>> = vec![
+                vec!["footnote", "grep", "pat", ".", "--json"],
+                vec!["footnote", "readiness", ".", "--json"],
+                vec!["footnote", "pack", "--task", "task", "--format", "json"],
+                #[cfg(feature = "memory")]
+                vec!["footnote", "gc", "--json"],
+                vec!["footnote", "stats"],
+            ];
+            for args in json_cmds {
+                let cli = Cli::try_parse_from(&args).unwrap();
+                let serving = matches!(cli.command, Action::Serve { .. } | Action::Mcp);
+                let text_output = is_text_output(&cli.command);
+                let (stream, line) = format_cli_error(serving, text_output, &err);
+                assert_eq!(stream, ErrorStream::Stdout, "args={args:?}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap(),
+                    json!({"error": "boom"}),
+                    "args={args:?}"
+                );
+            }
+
+            let mcp = Cli::try_parse_from(["footnote", "mcp"]).unwrap();
+            let serving = matches!(mcp.command, Action::Serve { .. } | Action::Mcp);
+            let text_output = is_text_output(&mcp.command);
+            let (stream, line) = format_cli_error(serving, text_output, &err);
+            assert_eq!(stream, ErrorStream::Stderr);
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"error": "boom"})
+            );
+        });
     }
 }
 
