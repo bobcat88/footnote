@@ -129,8 +129,12 @@ class TestCheckRepoHygiene(unittest.TestCase):
     def test_misplaced_tests_are_flagged_with_the_convention(self) -> None:
         files = CLEAN_SAMPLE + [
             "scripts/sub/test_nested.py",
+            "scripts/foo_test.py",
+            "scripts/other.test.mjs",
             "tools/embed_test.py",
             "site/build.test.mjs",
+            "apps/launcher/src/foo.spec.js",
+            "apps/launcher/src/foo.test.ts",
             "apps/launcher/src-tauri/ui.test.js",
             "tests/notes.txt",
             "crates/core/tests/data.json",
@@ -140,18 +144,23 @@ class TestCheckRepoHygiene(unittest.TestCase):
             [f.split(":", 1)[0] for f in found],
             [
                 "apps/launcher/src-tauri/ui.test.js",
+                "apps/launcher/src/foo.spec.js",
+                "apps/launcher/src/foo.test.ts",
                 "crates/core/tests/data.json",
+                "scripts/foo_test.py",
+                "scripts/other.test.mjs",
                 "scripts/sub/test_nested.py",
                 "site/build.test.mjs",
                 "tests/notes.txt",
                 "tools/embed_test.py",
             ],
         )
-        self.assertIn("directly in scripts/", found[2])
-        self.assertIn("tests/fixtures/", found[1])
+        self.assertIn("directly in scripts/", found[4])
+        self.assertIn("scripts/lint_launcher.test.mjs", found[5])
+        self.assertIn("tests/fixtures/", found[3])
         report = hygiene.analyze_files(files)
         self.assertTrue(report.has_violations)
-        self.assertEqual(len(report.misplaced_tests), 6)
+        self.assertEqual(len(report.misplaced_tests), 10)
 
     def test_rust_tests_outside_src_and_tests_are_flagged_by_content(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -264,6 +273,15 @@ class TestCheckRepoHygiene(unittest.TestCase):
                     rc = hygiene.main(["--strict"])
                 self.assertEqual(rc, 0)
                 self.assertIn("Status: CLEAN", buf.getvalue())
+
+    def test_broken_doc_links_in_top_level_markdown_are_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "README.md").write_text("See [missing](docs/NOPE.md).\n", encoding="utf-8")
+            (tmp / "CHANGELOG.md").write_text("See [self](README.md).\n", encoding="utf-8")
+            broken = hygiene.find_broken_doc_links(["README.md", "CHANGELOG.md"], root=tmp)
+            self.assertEqual(len(broken), 1)
+            self.assertTrue(broken[0].startswith("README.md:1 -> docs/NOPE.md"))
 
     def test_broken_doc_links_fail_strict_and_report_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

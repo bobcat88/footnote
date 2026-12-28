@@ -25,5 +25,16 @@ class RunCmdTests(unittest.TestCase):
         self.assertEqual(self._fail(include_stdout_on_error=True), "command failed (2): tool x: from stdout")
 
 
+class GateMetadataTests(unittest.TestCase):
+    def test_docs_stamp_does_not_satisfy_python_only(self) -> None:
+        self.assertNotIn("docs", _common.STAMP_SATISFIES["python-only"])
+        self.assertIn("python-only", _common.STAMP_SATISFIES["python-only"])
+
+    def test_rust_input_package_specific_rules(self) -> None:
+        self.assertEqual(_common.rust_input_package("docs/benchmarks/memory-scale-baseline.json"), "footnote-memory")
+        self.assertEqual(_common.rust_input_package("docs/benchmarks/search-745-lang-verification.json"), "footnote-search")
+        self.assertEqual(_common.rust_input_package("scripts/testdata/golden.sig"), "footnote")
+
+
 if __name__ == "__main__":
     unittest.main()

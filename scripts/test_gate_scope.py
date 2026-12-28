@@ -397,12 +397,13 @@ class TestGateScope(unittest.TestCase):
             ("README.md", "footnote-core"),
             ("SECURITY.md", "footnote-core"),
             ("docs/benchmarks/search-745-lang-verification.json", "footnote-search"),
-            ("docs/benchmarks/memory-scale-baseline.json", "footnote-search"),
+            ("docs/benchmarks/memory-scale-baseline.json", "footnote-memory"),
             ("bench/datasets/fr_en_memory_eval_v1.json", "footnote-memory"),
             ("bench/datasets/fr_en_memory_eval_v1.sha256.json", "footnote-memory"),
             # Path rules only: neither file has to exist (search-740-cascade.json was deleted in wave 8).
             ("docs/benchmarks/search-740-cascade.json", "footnote-search"),
             ("bench/datasets/memory-hook-prompts/dataset.json", "footnote"),
+            ("scripts/testdata/golden.sig", "footnote"),
         ):
             with self.subTest(path=path):
                 plan = gate_scope.classify([path])

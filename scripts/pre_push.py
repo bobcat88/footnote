@@ -60,6 +60,10 @@ def decide(sha, *, changed, behind_main, tree, passed, head, dirty, skip_request
 
     `hygiene_ok` is the result of check_repo_hygiene.py for a docs-only push (None: not run)."""
     if is_docs_only(changed) and not is_tag:
+        if sha != head:
+            return 1, f"{sha[:10]} is not the checked-out commit, so the hygiene check cannot test it. Check it out and push from there."
+        if dirty:
+            return 1, "The worktree has uncommitted or untracked files, so the hygiene check would test something else. Commit or stash them."
         if hygiene_ok is False:
             return 1, (f"{sha[:10]} is docs-only but python scripts/check_repo_hygiene.py --strict fails "
                        "(broken doc link or banned file). Fix it, then push.")
