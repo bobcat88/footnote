@@ -970,3 +970,22 @@ fn matching_defs_finds_qualified_symbol_past_first_hundred_matches() {
     assert_eq!(exact[0].path, "src/a.rs");
     assert_eq!(exact[0].line, 5);
 }
+
+#[test]
+fn matching_defs_owner_filter_not_defeated_by_filename_or_module_case() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(crate::SCHEMA).unwrap();
+    c.execute_batch(
+        "INSERT INTO files(id, path, sha256) VALUES (1, 'src/parser.rs', 'hp');
+         INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+             (10, 'scip:parser/Lexer#new().', 'new', 'method', 'pub fn new() -> Lexer', 1, 1, 3),
+             (11, 'scip:parser/Parser#new().', 'new', 'method', 'pub fn new() -> Parser', 1, 5, 7);",
+    )
+    .unwrap();
+
+    let found = matching_defs(&c, "src/parser.rs::Parser::new").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "src/parser.rs");
+    assert_eq!(found[0].line, 5);
+    assert_eq!(found[0].signature, "pub fn new() -> Parser");
+}

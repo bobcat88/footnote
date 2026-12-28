@@ -852,7 +852,7 @@ fn resolve_impact_seeds(
             let mut total = 0usize;
             for row in rows {
                 let (id, kind, path, signature, scip) = row?;
-                if read::qualifier_matches(qual, &path, &signature, &scip) {
+                if read::owner_matches(qual, &signature, &scip) {
                     total += 1;
                     if start.len() < MAX_IMPACT_SEEDS {
                         start.push((id, kind, path));
@@ -1284,5 +1284,29 @@ mod tests {
         let resp = impact_conn(&c, "src/a.rs::Foo::bar", 2, 10).unwrap();
         assert_eq!(resp["found_total"], 1);
         assert_eq!(resp["found"][0]["path"], "src/a.rs");
+    }
+
+    #[test]
+    fn impact_target_owner_filter_not_defeated_by_filename_or_module_case() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/parser.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (10, 'scip:parser/Lexer#new().', 'new', 'method', 'pub fn new() -> Lexer', 1, 1, 3),
+                (11, 'scip:parser/Parser#new().', 'new', 'method', 'pub fn new() -> Parser', 1, 5, 7);
+            ",
+        )
+        .unwrap();
+
+        let (name, ids) = impact_target(&c, "src/parser.rs::Parser::new").unwrap();
+        assert_eq!(name, "new");
+        assert_eq!(ids, vec![11]);
+
+        let resp = impact_conn(&c, "src/parser.rs::Parser::new", 2, 10).unwrap();
+        assert_eq!(resp["found_total"], 1);
+        assert_eq!(resp["found"][0]["path"], "src/parser.rs");
+        assert_eq!(resp["found"][0]["kind"], "method");
     }
 }

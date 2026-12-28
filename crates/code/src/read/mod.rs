@@ -374,10 +374,21 @@ pub(crate) fn qualifier_matches(qualifier: &str, path: &str, signature: &str, sc
     )
     .to_ascii_lowercase();
     let ql = qualifier.to_ascii_lowercase();
-    if hay.contains(&ql) {
+    qualifier_in_hay(&ql, &hay)
+}
+
+/// Match a qualifier against a symbol's owner/signature/scip only (case-sensitive, excluding path),
+/// used when a file filter already narrows the lookup to a specific file.
+pub(crate) fn owner_matches(qualifier: &str, signature: &str, scip: &str) -> bool {
+    let hay = format!("{signature} {}", scip.replace('\\', "/"));
+    qualifier_in_hay(qualifier, &hay)
+}
+
+fn qualifier_in_hay(qualifier: &str, hay: &str) -> bool {
+    if hay.contains(qualifier) {
         return true;
     }
-    let parts: Vec<&str> = ql
+    let parts: Vec<&str> = qualifier
         .split("::")
         .flat_map(|p| p.split('.'))
         .filter(|p| !p.is_empty())
@@ -990,10 +1001,14 @@ fn matching_defs(c: &Connection, target: &str) -> Result<Vec<crate::lookup_shape
     let mut matched = Vec::new();
     let mut push_if_match = |row: rusqlite::Result<Def>| -> Result<bool> {
         let d = row?;
-        if qualifier
-            .as_deref()
-            .is_none_or(|q| qualifier_matches(q, &d.path, &d.signature, &d.scip))
-        {
+        let matches = qualifier.as_deref().is_none_or(|q| {
+            if file_filter.is_some() {
+                owner_matches(q, &d.signature, &d.scip)
+            } else {
+                qualifier_matches(q, &d.path, &d.signature, &d.scip)
+            }
+        });
+        if matches {
             matched.push(d);
         }
         Ok(matched.len() >= MAX_DEFS)
@@ -1005,8 +1020,8 @@ fn matching_defs(c: &Connection, target: &str) -> Result<Vec<crate::lookup_shape
              WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'
              ORDER BY s.line"
         ))?;
-        let mut rows = defs.query_map(params![&name, fpath], Def::from_row)?;
-        while let Some(row) = rows.next() {
+        let rows = defs.query_map(params![&name, fpath], Def::from_row)?;
+        for row in rows {
             if push_if_match(row)? {
                 break;
             }
@@ -1018,8 +1033,8 @@ fn matching_defs(c: &Connection, target: &str) -> Result<Vec<crate::lookup_shape
              WHERE s.name = ?1 AND s.kind != 'module'
              ORDER BY f.path, s.line"
         ))?;
-        let mut rows = defs.query_map(params![&name], Def::from_row)?;
-        while let Some(row) = rows.next() {
+        let rows = defs.query_map(params![&name], Def::from_row)?;
+        for row in rows {
             if push_if_match(row)? {
                 break;
             }
