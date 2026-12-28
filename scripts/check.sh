@@ -137,6 +137,29 @@ GATE_SKIPPED=0
 GATE_OPTIONAL=0
 GATE_TREE=""
 GATE_CLEAN=0
+FAILED_STEPS=()
+FAILED_CODES=()
+record_failure() {
+  FAILED_STEPS+=("$1")
+  FAILED_CODES+=("$2")
+}
+run_step() {
+  local name=$1 status=0
+  shift
+  "$@" || status=$?
+  if [[ $status -ne 0 ]]; then
+    record_failure "$name" "$status"
+  fi
+  return 0
+}
+print_failures() {
+  local i
+  [[ ${#FAILED_STEPS[@]} -gt 0 ]] || return 0
+  printf 'check.sh: failed steps (%s):\n' "${#FAILED_STEPS[@]}" >&2
+  for ((i = 0; i < ${#FAILED_STEPS[@]}; i++)); do
+    printf '  - %s (exit %s)\n' "${FAILED_STEPS[i]}" "${FAILED_CODES[i]}" >&2
+  done
+}
 skip_mandatory() {
   GATE_SKIPPED=1
   printf 'check.sh: skipped (mandatory): %s\n' "$1" >&2
@@ -172,7 +195,7 @@ gate_snapshot() {
   fi
 }
 stamp_passed() {
-  [[ $GATE_SKIPPED -eq 0 && $GATE_OPTIONAL -eq 0 && $GATE_CLEAN -eq 1 && -n $GATE_TREE ]] || return 0
+  [[ ${#FAILED_STEPS[@]} -eq 0 && $GATE_SKIPPED -eq 0 && $GATE_OPTIONAL -eq 0 && $GATE_CLEAN -eq 1 && -n $GATE_TREE ]] || return 0
   if [[ -z $(git status --porcelain) && $(git rev-parse 'HEAD^{tree}') == "$GATE_TREE" ]]; then
     printf '%s %s\n' "$GATE_TREE" "$MODE" >>"$(git rev-parse --git-common-dir)/footnote-gate-passed"
   fi
@@ -180,6 +203,10 @@ stamp_passed() {
 finish_gate() {
   if [[ -n $GATE_TREE && $(git rev-parse 'HEAD^{tree}' 2>/dev/null || true) != "$GATE_TREE" ]]; then
     skip_mandatory "HEAD changed during the run, so the tree it started on was not what every step tested"
+  fi
+  if [[ ${#FAILED_STEPS[@]} -gt 0 ]]; then
+    print_failures
+    return "${FAILED_CODES[0]}"
   fi
   stamp_passed
   if [[ $STRICT -eq 1 && $GATE_SKIPPED -ne 0 ]]; then
@@ -428,11 +455,12 @@ run_python_checks() {
 
 run_commits_and_diff() {
   step commits
-  local pyx="${PY:-$PY_SYS}"
+  local pyx="${PY:-$PY_SYS}" status=0
   if git rev-parse --verify --quiet origin/main >/dev/null && [[ -n $pyx ]]; then
-    "$pyx" scripts/check-commits.py origin/main
+    "$pyx" scripts/check-commits.py origin/main || status=$?
   fi
-  git diff --check
+  git diff --check || status=$?
+  return "$status"
 }
 
 # footnote-code scans every .py/.js/.rs source of the repository, so a Python or Launcher change needs it too.
@@ -656,31 +684,31 @@ fi
 step tests
 if [[ $USE_NEXTEST -eq 1 ]]; then
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
-    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all
+    run_step tests cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all
   else
     skip_optional 'artifacts/models/gte-small missing: background_embeddings_and_opt_in_resident_recall'
-    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all -E 'not test(=background_embeddings_and_opt_in_resident_recall)'
+    run_step tests cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all -E 'not test(=background_embeddings_and_opt_in_resident_recall)'
   fi
   if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
     step encryption-tests
     # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption binaries.
-    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote-memory -p footnote --features encryption --lib --test search_crate_suite --test memory_crate_suite --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (test(/^encrypted_store::/) | test(sqlcipher) | test(encrypt) | test(keyed_connection_waits_for_busy_timeout_under_lock))) | package(footnote-memory) | package(footnote)'
+    run_step encryption-tests cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote-memory -p footnote --features encryption --lib --test search_crate_suite --test memory_crate_suite --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (test(/^encrypted_store::/) | test(sqlcipher) | test(encrypt) | test(keyed_connection_waits_for_busy_timeout_under_lock))) | package(footnote-memory) | package(footnote)'
   fi
 else
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
-    cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored
+    run_step tests cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored
   else
     skip_optional 'artifacts/models/gte-small missing: background_embeddings_and_opt_in_resident_recall'
-    cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
+    run_step tests cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
   fi
   if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
     step encryption-tests
     # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption tests.
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test search_crate_suite -- encrypted_store::
+    run_step encryption-tests cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test search_crate_suite -- encrypted_store::
     # libtest runs a test that matches any filter.
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::tests::chunk_tests:: store::tests::existing_encrypted_ sqlcipher encrypt keyed_connection_waits_for_busy_timeout_under_lock
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-memory --features encryption --lib --test memory_crate_suite
-    cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --lib --test sqlcipher_rust --test personal_cli
+    run_step encryption-tests cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::tests::chunk_tests:: store::tests::existing_encrypted_ sqlcipher encrypt keyed_connection_waits_for_busy_timeout_under_lock
+    run_step encryption-tests cargo_retry timed cargo test --locked --no-fail-fast -p footnote-memory --features encryption --lib --test memory_crate_suite
+    run_step encryption-tests cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --lib --test sqlcipher_rust --test personal_cli
   fi
 fi
 
@@ -719,7 +747,7 @@ py_start=$SECONDS
 ) >"$py_log" 2>&1 &
 py_pid=$!
 
-# Wait for one job, print its output and take over its skips. A failed job ends the gate; the EXIT trap stops the rest.
+# Wait for one job, print its output and take over its skips. Record any failure and keep collecting the remaining jobs.
 finish_job() {
   local name=$1 prefix=$2 status=0
   local pid_var=${prefix}_pid log_var=${prefix}_log start_var=${prefix}_start
@@ -732,7 +760,7 @@ finish_job() {
   rm -f "${!log_var}"
   printf -v "$log_var" '%s' ""
   if [[ $status -ne 0 ]]; then
-    exit "$status"
+    record_failure "$name" "$status"
   fi
 }
 finish_job launcher-js js
@@ -740,5 +768,5 @@ finish_job launcher aux
 finish_job release-check rel
 finish_job python py
 
-run_commits_and_diff
+run_step commits run_commits_and_diff
 finish_gate

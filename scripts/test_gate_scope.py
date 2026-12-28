@@ -569,6 +569,57 @@ class TestGateStamp(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^\s*finish_gate$", CHECK_SH)), 6)
         self.assertIn("unset FOOTNOTE_GATE_STRICT", CHECK_SH)
 
+    def test_failed_steps_continue_print_summary_and_never_stamp(self) -> None:
+        body = (
+            "run_step tests bash -c 'exit 7'\n"
+            "run_step encryption-tests bash -c 'echo enc-ran'\n"
+            "run_step python bash -c 'exit 3'\n"
+            "echo after-all\n"
+        )
+        code, lines, err = self.gate(body, strict=1)
+        self.assertEqual((code, lines), (7, []))
+        self.assertIn("check.sh: failed steps (2):", err)
+        self.assertIn("  - tests (exit 7)", err)
+        self.assertIn("  - python (exit 3)", err)
+
+    def test_finish_job_collects_all_jobs_and_records_failures(self) -> None:
+        timings = CHECK_SH[CHECK_SH.index("# >>> step timings"):CHECK_SH.index("trap on_exit EXIT\n") + len("trap on_exit EXIT\n")]
+        finish_fn = CHECK_SH[CHECK_SH.index("finish_job() {"):CHECK_SH.index("\nfinish_job launcher-js js")]
+        body = f"""{timings}
+{finish_fn}
+js_log="$(mktemp)"; js_start=$SECONDS
+( time_job "$js_log"; echo js-output; exit 4 ) >"$js_log" 2>&1 &
+js_pid=$!
+aux_log="$(mktemp)"; aux_start=$SECONDS
+( time_job "$aux_log"; echo aux-output; exit 0 ) >"$aux_log" 2>&1 &
+aux_pid=$!
+rel_log="$(mktemp)"; rel_start=$SECONDS
+( time_job "$rel_log"; echo rel-output; exit 9 ) >"$rel_log" 2>&1 &
+rel_pid=$!
+finish_job launcher-js js
+finish_job launcher aux
+finish_job release-check rel
+echo collected-all
+"""
+        code, lines, err = self.gate(body, strict=1)
+        self.assertEqual((code, lines), (4, []))
+        self.assertIn("check.sh: failed steps (2):", err)
+        self.assertIn("  - launcher-js (exit 4)", err)
+        self.assertIn("  - release-check (exit 9)", err)
+
+    def test_check_sh_continues_past_test_and_job_failures(self) -> None:
+        self.assertIn("run_step tests cargo_retry timed cargo nextest run", CHECK_SH)
+        self.assertIn("run_step encryption-tests cargo_retry timed cargo nextest run", CHECK_SH)
+        self.assertIn("run_step tests cargo_retry timed cargo test", CHECK_SH)
+        self.assertIn("run_step encryption-tests cargo_retry timed cargo test", CHECK_SH)
+        self.assertIn("run_step commits run_commits_and_diff", CHECK_SH)
+        finish_fn = CHECK_SH[CHECK_SH.index("finish_job() {"):CHECK_SH.index("\nfinish_job launcher-js js")]
+        self.assertIn('record_failure "$name" "$status"', finish_fn)
+        self.assertNotIn('exit "$status"', finish_fn)
+        commits_fn = CHECK_SH[CHECK_SH.index("run_commits_and_diff() {"):CHECK_SH.index("\n# footnote-code scans")]
+        self.assertIn("|| status=$?", commits_fn)
+        self.assertIn('return "$status"', commits_fn)
+
 
 class TestCrossWorkspaceInputs(unittest.TestCase):
     """Rows of issue #1137: a change that one workspace's test reads from another must turn that step on."""
