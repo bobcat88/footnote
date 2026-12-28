@@ -541,6 +541,103 @@ Written 2026-12-26, prior to running any `#1101` held-out evaluation. Starts fro
 - **`bge-reranker-v2-m3` gate verdict: ALL PASS** (`4 / 5` target wins `>= 3`, AUROC `0.990278 >= 0.96`, `10 / 10` non-regression checks `>= -0.005`, zero negative metrics across all 8 suites).
 - **Dated gate amendment (2026-12-26) for `mmarco-mminilm-l12`:** Cleared its win gate on all 3 families (`LoCoMo` MIT `+0.024902*`, `LoCoMo` `jina-v5-nano` `+0.020970*`, `Alloprof` `+0.012920*`, `fr_en_memory` `+0.018032*`, AUROC `0.971667`), `SciFact` (`+0.004691`), `NFCorpus` (`-0.000141`), and `Syntec` (`+0.009192`), but missed one literal non-regression check on `LongMemEval-S` held-out `jina-v5-nano` Hit@1 (`0.934097 -> 0.922636`, `-0.011461`, `0W/4L`, below `>= -0.008` by `0.35 pp`, with `3,154 / 3,490 = 90.4%` of pairs truncated at `ml = 384`, while All@5 rose `+0.008596` and Ev@5 rose `+0.005826`). Rather than tuning post-hoc on sealed held-out data, `mmarco-mminilm-l12` is retained opt-in as the smaller CPU-only option (no Vulkan / GGUF runtime required) documented for short chunks, while `bge-reranker-v2-m3` is the recommended general and long-session reranker.
 
+## Bounded second hop for multi-session evidence (pre-registered 2026-12-27, #1108)
+
+Written 2026-12-27, before any `#1108` query ran on a held-out split. Held-out databases were indexed and embedded beforehand; none was
+searched. Tests whether one extra local keyword query, built from the names in the best hits, completes multi-session evidence.
+
+1. **Harness and splits:** `scripts/session_bench.py` through `footnote search --batch -` (`limit = 20`, `per_source = 1`), one database per
+   LoCoMo conversation or LongMemEval-S question. Splits are the frozen ones of `#1065` (LongMemEval-S dev-ID SHA-256 `2107de46...`, checked
+   on every run). Counts match the earlier receipts: LoCoMo dev `456` q / `280` chunks, held-out `1,526` q / `684` chunks; LongMemEval-S dev
+   `151` q, held-out `349` q / `99,211` chunks. LoCoMo is now pinned in `bench/datasets.lock.json` (`79fa87e9...`).
+2. **Failure anatomy on dev (`All@5` misses).** A *ranking* miss has every gold session in the top 20; a *pool* miss does not. *Bridged*
+   means a pool miss with a gold session in the top 5, the only case a second hop can complete.
+
+   | Suite (dev) | `All@5` misses | ranking | pool | bridged | `All@5` | if ranking were perfect | if pool were too |
+   |---|---:|---:|---:|---:|---:|---:|---:|
+   | LoCoMo lexical (`456`) | `87` | `61` | `26` | `12` | `0.8092` | `0.9430` | `0.9978` |
+   | LoCoMo MIT pair (`456`) | `78` | `64` | `14` | `6` | `0.8289` | `0.9693` | `0.9978` |
+   | LoCoMo `jina-v5-nano` (`456`) | `72` | `54` | `18` | `9` | `0.8421` | `0.9605` | `0.9978` |
+   | LongMemEval-S lexical (`151`) | `25` | `20` | `5` | `3` | `0.8344` | `0.9669` | `0.9934` |
+   | LongMemEval-S `jina-v5-nano` (`151`) | `13` | `11` | `2` | `2` | `0.9139` | `0.9868` | `0.9934` |
+
+   So `70%` to `85%` of the misses are ordering, not missing sessions, and added sessions could win at most `6 / 456` (`+1.32 pp`) on LoCoMo MIT.
+   LoCoMo multi-hop questions with the MIT pair: `50 / 72` miss (`42` ranking, `8` pool, `6` bridged). One question per dataset has more
+   than five gold sessions and can never reach `All@5 = 1`.
+
+3. **Frozen candidate (`Filters::second_hop`, `--second-hop`, default off, hybrid only).** Names are the capitalized words inside a
+   sentence in the best `3` hits, without the query's own words, function words and speaker labels: at most `8`, most frequent first. One
+   keyword query over them returns at most `64` chunks, under the same include-list and private-chunk exclusion as the first query. At most
+   `10` new sessions join the top `20`, scored as the weakest first-hop hit. Order: `z(fusion) + 0.2 * z(link)`; the first hit never moves.
+   No model call, no network, no schema change, one hop. Candidate binary SHA-256 `5f2ea14f...`, baseline (`a05ae690`) `56f48326...`.
+4. **Dev ablation (selection only, `seed = 1108`):**
+
+   | Arm (dev, delta in pp, wins/losses) | LoCoMo MIT `All@5` | LoCoMo jina `All@5` | LongMemEval-S jina `All@5` |
+   |---|---|---|---|
+   | Prototype, `w = 0.05` | `+0.22 (1/0)` | `+0.44 (2/0)` | `+0.00 (0/0)` |
+   | Prototype, `w = 0.1` | `+0.66 (3/0)` | `+0.22 (2/1)` | `+0.66 (1/0)` |
+   | Prototype, `w = 0.2` (frozen) | `+1.32 (6/0)` | `+0.66 (3/0)` | `+0.66 (1/0)` |
+   | Prototype, `w = 0.3` | `+1.32 (6/0)` | `+0.66 (4/1)` | `+1.32 (2/0)` |
+   | Earlier rule, `w = 0.1`, 4 names: full hop | `+1.75 (8/0)` | `+0.44 (2/0)` | not run |
+   | Same, top 20 reordered, no session added | `+1.75 (8/0)` | `+0.44 (2/0)` | not run |
+   | **Compiled candidate** (`--second-hop`) `All@5` | `+0.88 [+0.22, +1.75] (4/0)` | `+0.44 [-0.44, +1.32] (3/1)` | `+1.32 [+0.00, +3.31] (2/0)` |
+   | **Compiled candidate** `Ev@5` | `+0.58 [+0.00, +1.35] (4/1)` | `+0.39 [-0.11, +1.02] (5/1)` | `+0.28 [-0.50, +1.16] (2/1)` |
+
+   The compiled candidate keeps `Hit@1` at `0W/0L`, and with the option off its rankings are bit-identical to `a05ae690` on all three
+   suites. None of its `9` `All@5` wins comes from a session the hop added; all of them are reorderings of sessions the first query had
+   found. Links read from a rare-word rule, or a second query from the unmatched question words, were weaker. Links read from the hits at
+   ranks 8-10 or 15-17 instead of the top 3 did as well as the real ones on jina and lexical rankings, and worse with the MIT pair.
+   Dev therefore predicts a small gain at best, and none of it from the hop itself.
+
+5. **Sealed suites, run once each per arm:** LoCoMo held-out with the MIT pair (`bekko-a8m + gte-small`) and with `jina-v5-nano`;
+   LongMemEval-S held-out with `jina-v5-nano`. Paired bootstrap over queries, 10,000 resamples, `seed = 1108`, 95% intervals.
+6. **Gates for turning it on by default (all required):**
+   1. `All@5` and `Ev@5` deltas each have a 95% interval above `0` on all three suites.
+   2. `Hit@1` has `0` wins and `0` losses on all three suites, and `All@5` on one-gold questions loses at most `0.005`.
+   3. Cost on an idle machine, arms alternated: warm p50 at most `+2.0 ms`, p95 at most `+5.0 ms`. A timing taken under load is void and
+      does not pass.
+   4. With the option off, rankings are bit-identical to `a05ae690` on every suite; two passes agree in both arms; no lexical fallback.
+   5. `0 / 150` scope and superseded leaks on `fr_en_memory_eval_v1`. `memory-recall` has no second-hop option, so this runs twice: as
+      shipped, and with a scratch build that forces the hop on inside recall. Unit tests also show that a hop cannot reach a chunk
+      outside the include-list, a private chunk, or a deleted or superseded source.
+7. **Otherwise** the option stays off by default, undocumented in MCP and settings, and the result is recorded whatever it is. No parameter
+   is edited after the held-out run.
+8. **Reported with the result, not a gate:** how many `All@5` wins come from a session the hop added (`hop = 2`) and how many from
+   reordering sessions the first query had already found.
+
+### Outcome (recorded 2026-12-28, `LIB-52`): not adopted; prototype dropped
+
+One run per arm through the compiled CLI (`3,401` queries, `seed = 1108`, 10,000 paired resamples). See the
+[sanitized receipt](../docs/assets/second-hop-1108.json).
+
+| Held-out suite (`n`) | `All@5` | `Ev@5` | `Hit@1` | `All@5`, one-gold | `All@5` wins from an added session |
+|---|---|---|---|---:|---:|
+| LoCoMo MIT pair (`1,526`) | `0.8683 -> 0.8663` (`-0.20 pp [-0.72, +0.33]`, `7W/10L`) | `0.9120 -> 0.9093` (`-0.27 pp [-0.76, +0.20]`, `11W/15L`) | `0.7667`, `0W/0L` | `-0.31 pp` | `0 / 7` |
+| LoCoMo `jina-v5-nano` (`1,526`) | `0.8748 -> 0.8807` (`+0.59 pp [+0.13, +1.11]`, `12W/3L`) | `0.9145 -> 0.9190` (`+0.45 pp [+0.05, +0.88]`, `20W/7L`) | `0.7837`, `0W/0L` | `+0.23 pp` | `0 / 12` |
+| LongMemEval-S `jina-v5-nano` (`349`) | `0.9198 -> 0.9312` (`+1.15 pp [+0.29, +2.29]`, `4W/0L`) | `0.9619 -> 0.9669` (`+0.50 pp [+0.11, +1.03]`, `5W/0L`) | `0.9341`, `0W/0L` | `+0.00 pp` | `0 / 4` |
+
+- **Gate 1 fails.** Both `jina-v5-nano` suites clear it. The MIT pair, which is the default model set, does not: `All@5` and `Ev@5` both move
+  down, and neither interval excludes `0`. The dev gain on the same pair (`+0.88 pp`, `4W/0L`) did not carry over.
+- **Gates 2, 4 and 5 pass.** `Hit@1` is untouched and the largest one-gold loss is `0.31 pp`. With the option off, rankings are bit-identical
+  to `a05ae690` on all three suites, and two passes agree in every arm. Leaks are `0 / 150` as shipped (rankings SHA-256 `e3395539...`
+  lexical and `44cabc2e...` hybrid, both unchanged) and `0 / 150` with the hop forced on inside recall, where it changed the
+  rankings (`nDCG@10` `0.9146 -> 0.9136`). Recall checks the scope again after the search, so the direct evidence for the hop is its unit
+  tests: nothing outside the include-list, private, deleted, superseded or pending can join.
+- **Gate 3 passes on small databases.** LoCoMo dev, arms alternated, median of three runs, no compiler running and total CPU at most `19%`
+  before and `8%` after: MIT pair p50 `17.0 -> 18.3 ms`, p95 `27.3 -> 28.0 ms`; `jina-v5-nano` p50 `23.0 -> 23.8 ms`, p95
+  `37.1 -> 38.4 ms`. The p50 of the runs with the option off varies by at most `7%`. Timings taken during the held-out runs were under
+  background system load and are void. Cost on a large corpus was not measured.
+- **The hop itself completes nothing.** `0` of the `23` held-out `All@5` wins come from a session the hop added, as on dev (`0` of `9`). Every
+  win is a reordering of sessions the first query had already found. Pool misses are rare here (`3%` to `4%` of LoCoMo dev questions on the
+  hybrid arms), so evidence completeness in these suites is an ordering problem, which the opt-in reranker (`LIB-51`) targets directly.
+- **MRR@10:** point estimates fall on all three suites (significant on LoCoMo `jina-v5-nano`): LoCoMo MIT `-0.0009 [-0.0025, +0.0006]`, LoCoMo `jina-v5-nano`
+  `-0.0018 [-0.0032, -0.0004]`, LongMemEval-S `-0.0005 [-0.0023, +0.0011]`.
+- **Absolute LoCoMo values differ slightly from `LIB-50`** (MIT `Hit@1` `0.7667` here, `0.7621` there): the earlier session files are not in
+  the repository, so their names and headings may differ. Every comparison here is paired on the same databases.
+- **Decision:** because Gate 1 failed on the default MIT pair, `0 / 23` held-out `All@5` wins came from an added session, and `MRR@10` declined on all three suites, the runtime `--second-hop` prototype was dropped rather than shipped; only the session-level harness and recorded receipt are merged. This departs from rule 7, which would have kept the option off by default; removal is stricter and changes no measured result.
+- **Clarifications & provenance:** the more-than-five-gold count in item 2 is for dev; LoCoMo held-out has 12 such questions (13 of 1,982 overall). The candidate arm (`exe_sha256` `5f2ea14f...`) and the `0 / 23` added-session count came from an unmerged prototype and cannot be rebuilt from this repository.
+- **Not covered:** LongMemEval-S with the MIT pair, and the hop combined with a reranker.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -570,3 +667,5 @@ Written 2026-12-26, prior to running any `#1101` held-out evaluation. Starts fro
 - 2026-12-26: #1099 outcome recorded (LIB-50): adopted `is_named_dialogue` + 1,000-char whole-turn packing; all ordinary-doc (`0 / 11,516`), determinism, disk (`+16.26%`), memory-guard, and `LoCoMo` held-out gates passed (`docs/assets/dialogue-chunking-1099.json`), with `8 / 16,650` genuine multi-speaker dialogue scripts inside `LongMemEval-S` held-out disclosed.
 - 2026-12-26: pre-registered opt-in local cross-encoder reranking gates with fixed z-score blending (#1101).
 - 2026-12-26: #1101 outcome recorded (LIB-51): shipped both opt-in `Apache-2.0` rerankers (`bge-reranker-v2-m3` passed 100% of gates with zero negative metrics across all 8 sealed suites; `mmarco-mminilm-l12` retained opt-in with dated amendment disclosing `lme_held_jina` Hit@1 `-0.011461` under 90.4% truncation at `ml = 384`; default remains OFF; `docs/assets/optin-reranker-1101.json`).
+- 2026-12-27: pre-registered bounded second-hop retrieval gates after the dev failure anatomy and ablation (#1108).
+- 2026-12-28: #1108 outcome recorded (LIB-52): the second hop fails gate 1 on LoCoMo held-out with the MIT pair and no win comes from an added session; the prototype was dropped and only the harness and receipt are recorded (`docs/assets/second-hop-1108.json`).

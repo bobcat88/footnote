@@ -19,6 +19,7 @@ CACHE = HERE / ".cache"          # downloads; ignored by git
 LOCK = HERE / "datasets.lock.json"  # committed
 BEIR = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{name}.zip"
 HF = "https://huggingface.co/datasets/{repo}/resolve/{rev}/{file}"
+LOCOMO = "https://raw.githubusercontent.com/snap-research/locomo/cbfbc1dba6bc53d00625212a0f22d55ffee7c1fc/data/locomo10.json"
 DATASETS = {
     "scifact": {"kind": "beir", "url": BEIR.format(name="scifact"), "split": "test", "dev_file": "train"},
     "nfcorpus": {"kind": "beir", "url": BEIR.format(name="nfcorpus"), "split": "test", "dev_file": "dev"},
@@ -32,6 +33,8 @@ DATASETS = {
     "longmemeval_s": {"kind": "longmemeval", "repo": "xiaowu0162/longmemeval-cleaned",
                       "rev": "98d7416c24c778c2fee6e6f3006e7a073259d48f", "files": ["longmemeval_s_cleaned.json"],
                       "split": "all"},
+    # Multi-session dialogues, retrieval at the session level (`scripts/session_bench.py`). CC BY-NC 4.0: downloaded, never redistributed.
+    "locomo10": {"kind": "locomo", "url": LOCOMO, "split": "all"},
     "alloprof": {"kind": "mteb_parquet", "repo": "mteb/AlloprofRetrieval",
                  "rev": "96a52a1744e2d1981a66d93ff3b5a595f9a150d5",
                  "files": ["corpus/test-00000-of-00001.parquet", "queries/test-00000-of-00001.parquet",
@@ -68,7 +71,7 @@ def download(url: str, dest: Path) -> None:
 def fetch(name: str) -> Path:
     """Return the verified local archive for `name`, downloading and locking it if needed."""
     spec = DATASETS[name]
-    archive = CACHE / f"{name}.zip"
+    archive = CACHE / f"{name}{Path(spec['url']).suffix}"
     lock = read_lock()
     if not archive.exists():
         print(f"downloading {name} ...", flush=True)
@@ -187,6 +190,10 @@ def load_longmemeval(name: str = "longmemeval_s") -> list[dict]:
     return json.loads((folder / DATASETS[name]["files"][0]).read_text(encoding="utf-8"))
 
 
+def load_locomo(name: str = "locomo10") -> list[dict]:
+    return json.loads(fetch(name).read_text(encoding="utf-8"))
+
+
 def is_dev(qid: str) -> bool:
     """Fixed 30 percent tuning split for datasets without an official dev set (stable across runs and machines)."""
     return int(hashlib.sha1(qid.encode()).hexdigest()[:8], 16) % 10 < 3
@@ -236,6 +243,9 @@ if __name__ == "__main__":
         if DATASETS[dataset]["kind"] == "longmemeval":
             questions = load_longmemeval(dataset)
             print(f"{dataset}: {len(questions)} questions")
+            continue
+        if DATASETS[dataset]["kind"] == "locomo":
+            print(f"{dataset}: {len(load_locomo(dataset))} conversations")
             continue
         corpus, queries, qrels = load(dataset)
         print(f"{dataset}: {len(corpus)} documents, {len(queries)} queries, {sum(len(v) for v in qrels.values())} judgments")

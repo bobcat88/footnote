@@ -26,6 +26,12 @@
     "repo": "mteb/AlloprofRetrieval",
     "rev": "96a52a1744e2d1981a66d93ff3b5a595f9a150d5"
   },
+  "locomo10": {
+    "bytes": 2805274,
+    "kind": "locomo",
+    "sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+    "url": "https://raw.githubusercontent.com/snap-research/locomo/cbfbc1dba6bc53d00625212a0f22d55ffee7c1fc/data/locomo10.json"
+  },
   "longmemeval_s": {
     "files": {
       "longmemeval_s_cleaned.json": {

@@ -99,7 +99,7 @@ def pct(values: list[float], p: float) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("dataset", choices=sorted(n for n, s in fetch.DATASETS.items() if s["kind"] != "longmemeval"))
+    ap.add_argument("dataset", choices=sorted(n for n, s in fetch.DATASETS.items() if s["kind"] not in ("longmemeval", "locomo")))
     ap.add_argument("engine", help="product engine: " + ", ".join(sorted(engines.ENGINES)) + " | lab:<name>")
     ap.add_argument("--split", choices=["test", "dev", "heldout"], default="test",
                     help="dev = tuning set, heldout = test minus tuning queries, test = official evaluation set")
