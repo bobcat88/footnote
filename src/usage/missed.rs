@@ -1383,9 +1383,11 @@ mod bound_tests {
         assert_eq!(v2["covered_calls"], 1);
         assert_eq!(v2["uncovered_calls"], 0);
 
-        let cache =
-            read_missed_index(&state.path().join("usage/missed.json"), MISSED_INDEX_MAX_BYTES)
-                .unwrap();
+        let cache = read_missed_index(
+            &state.path().join("usage/missed.json"),
+            MISSED_INDEX_MAX_BYTES,
+        )
+        .unwrap();
         assert_eq!(cache.format, MISSED_FORMAT);
         assert_eq!(cache.rules_version, "rules-v2");
     }

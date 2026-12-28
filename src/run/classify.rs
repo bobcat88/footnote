@@ -154,7 +154,10 @@ mod subcommand_tests {
         assert_eq!(subcommand_of(&argv("gh -R org/repo pr list")), Some("pr"));
         assert_eq!(subcommand_of(&argv("python -c secret_val")), None);
         assert_eq!(subcommand_of(&argv("python3 -csecret_val")), None);
-        assert_eq!(subcommand_of(&argv("python3 -W ignore -c secret_val")), None);
+        assert_eq!(
+            subcommand_of(&argv("python3 -W ignore -c secret_val")),
+            None
+        );
         assert_eq!(subcommand_of(&argv("python -uc \"print(1)\"")), None);
         assert_eq!(subcommand_of(&argv("python -m pytest")), Some("pytest"));
         assert_eq!(subcommand_of(&argv("pnpm -w test")), Some("test"));
@@ -306,13 +309,7 @@ pub fn subcommand_of(cmd: &[String]) -> Option<&str> {
             "--config",
         ],
         "pnpm" | "yarn" | "bun" => &[
-            "-C",
-            "--dir",
-            "--prefix",
-            "--cwd",
-            "--filter",
-            "-F",
-            "--config",
+            "-C", "--dir", "--prefix", "--cwd", "--filter", "-F", "--config",
         ],
         "wrangler" => &["-c", "--config", "-e", "--env"],
         _ => &[],

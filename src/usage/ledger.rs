@@ -140,7 +140,8 @@ pub(crate) fn lean_ledger(state: &Path, first: &str) -> Value {
 }
 
 fn net_saved(before: u64, after: u64) -> i64 {
-    (i128::from(before) - i128::from(after)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    (i128::from(before) - i128::from(after)).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+        as i64
 }
 
 pub(super) fn lean_ledger_from_lines<'a>(

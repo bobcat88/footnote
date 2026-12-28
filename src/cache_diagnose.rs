@@ -1046,6 +1046,9 @@ mod tests {
         let cost = out["compaction_rebuild"]["observed_rebuild_cost_usd"]
             .as_f64()
             .unwrap();
-        assert!((cost - 0.1).abs() < 1e-4, "expected ~$0.10 rebuild cost, got {cost}");
+        assert!(
+            (cost - 0.1).abs() < 1e-4,
+            "expected ~$0.10 rebuild cost, got {cost}"
+        );
     }
 }

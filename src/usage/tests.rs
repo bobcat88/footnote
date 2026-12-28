@@ -285,7 +285,10 @@ fn lean_ledger_buckets_sum_to_total_with_expanding_call_and_retrieved_output() {
         .sum();
     assert_eq!(day_sum, total_shell);
     assert_eq!(fam_sum, total_shell);
-    assert_eq!(r["shell"]["by_day"][1]["saved_bytes"].as_i64().unwrap(), -200);
+    assert_eq!(
+        r["shell"]["by_day"][1]["saved_bytes"].as_i64().unwrap(),
+        -200
+    );
     let search_fam = r["shell"]["by_family"]
         .as_array()
         .unwrap()
@@ -314,7 +317,10 @@ fn claude_reply_typed_parses_line_without_optional_metadata() {
     .to_string();
     let mut st = FileState::default();
     let (reply, parsed) = super::parsers::claude_reply_typed(line.as_bytes(), &mut st);
-    assert!(parsed, "expected real Claude JSONL line without agentType/subagent to take typed fast path");
+    assert!(
+        parsed,
+        "expected real Claude JSONL line without agentType/subagent to take typed fast path"
+    );
     let reply = reply.expect("expected reply");
     assert_eq!(reply.model, "claude-sonnet-4-6");
     assert_eq!(reply.tokens.input, 120);
@@ -2241,7 +2247,10 @@ fn gain_missed_never_persists_raw_command_text_and_drops_format_2_cache() {
     ] {
         assert!(!cache.contains(leaked), "{leaked} leaked into {cache}");
     }
-    assert!(cache.contains(&format!("\"format\":{MISSED_FORMAT}")), "{cache}");
+    assert!(
+        cache.contains(&format!("\"format\":{MISSED_FORMAT}")),
+        "{cache}"
+    );
     assert!(cache.contains("\"prefix\":\"git status\""), "{cache}");
     assert!(cache.contains("\"prefix\":\"curl\""), "{cache}");
     assert!(cache.contains("\"covered\":true"), "{cache}");
