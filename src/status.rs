@@ -553,9 +553,6 @@ fn recall_description(
     if models.is_empty() {
         return "keyword only: no model configured".to_string();
     }
-    if !resident {
-        return "keyword only: memory.resident is false".to_string();
-    }
     if let Some(missing) = models.iter().find(|m| !m.is_dir()) {
         return format!(
             "keyword only: model folder {} is missing",
@@ -577,6 +574,9 @@ fn recall_description(
             "keyword only: model {} needs the ONNX runtime (`footnote plugins install onnxruntime --yes`)",
             onnx.display()
         );
+    }
+    if !resident {
+        return "keyword only: memory.resident is false".to_string();
     }
     "by meaning".to_string()
 }
@@ -1344,13 +1344,15 @@ exit 1
     fn status_memory_reports_resident_off_and_missing_model_folder() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
+        let present = dir.path().join("present-model");
+        std::fs::create_dir_all(&present).unwrap();
         let model = dir.path().join("missing-model");
         std::fs::write(
             state.join("memory.json"),
             json!({
                 "enabled": true,
                 "resident": false,
-                "models": [model],
+                "models": [present],
             })
             .to_string(),
         )
