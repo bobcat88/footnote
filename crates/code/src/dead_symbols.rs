@@ -159,6 +159,12 @@ fn possible_use(d: &Def, name_only: &HashSet<String>, guessed: bool) -> Vec<Stri
                 .to_string(),
         );
     }
+    if d.kind == "function"
+        && (d.path.ends_with(".jsx") || d.path.ends_with(".tsx"))
+        && d.name.starts_with(|c: char| c.is_ascii_uppercase())
+    {
+        why.push("JSX component tags are not tracked as call edges".to_string());
+    }
     if d.importable {
         why.push("module-level name, importable by convention".to_string());
     }
@@ -948,5 +954,52 @@ fn main() {
         assert_eq!(v["counts"]["unreferenced"], 1, "{v}");
         assert_eq!(v["counts"]["likely"], 1, "{v}");
         assert_eq!(v["counts"]["perhaps"], 0, "{v}");
+    }
+
+    #[test]
+    fn jsx_and_tsx_pascal_case_components_are_perhaps_while_helpers_stay_likely() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'apps/launcher/src/DayCalendar.jsx', 'h1'),
+                (2, 'apps/launcher/src/Panel.tsx', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_jsx_comp', 'DayCalendar', 'function', 'function DayCalendar()', 1, 1, 10),
+                (2, 's_jsx_help', 'formatDay', 'function', 'function formatDay()', 1, 12, 16),
+                (3, 's_tsx_comp', 'ActivityWeek', 'function', 'function ActivityWeek()', 2, 1, 10),
+                (4, 's_tsx_help', 'rowKey', 'function', 'function rowKey()', 2, 12, 16);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        let findings = v["findings"].as_array().unwrap();
+        let by_name = |name: &str| {
+            findings
+                .iter()
+                .find(|f| f["name"] == name)
+                .unwrap_or_else(|| panic!("missing finding for {name}: {v}"))
+        };
+
+        for comp in ["DayCalendar", "ActivityWeek"] {
+            let f = by_name(comp);
+            assert_eq!(f["confidence"], "perhaps", "{v}");
+            assert!(
+                f["why"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.as_str() == Some("JSX component tags are not tracked as call edges")),
+                "{v}"
+            );
+        }
+        for helper in ["formatDay", "rowKey"] {
+            let f = by_name(helper);
+            assert_eq!(f["confidence"], "likely", "{v}");
+            assert!(f["why"].as_array().unwrap().is_empty(), "{v}");
+        }
     }
 }

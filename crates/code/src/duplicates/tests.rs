@@ -1146,3 +1146,21 @@ int entry(int v) {
         "non-static C function must not emit private hint: {report:?}"
     );
 }
+
+#[test]
+fn bindgen_generated_files_are_skipped_by_code_audit() {
+    let report = default_audit(&[
+        ("vendor/sqlcipher/bindgen_bundled_version.rs", RUST_A),
+        ("vendor/sqlite3/BINDGEN_BUNDLED_VERSION.RS", RUST_A),
+        ("src/hand_written_a.rs", RUST_A),
+        ("src/hand_written_b.rs", RUST_B),
+    ]);
+    assert_eq!(report.files_scanned, 2, "{report:?}");
+    let groups = of_kind(&report, "duplicate_function");
+    assert_eq!(groups.len(), 1, "{report:?}");
+    assert_eq!(
+        paths(groups[0]),
+        ["src/hand_written_a.rs", "src/hand_written_b.rs"]
+    );
+    assert!(of_kind(&report, "repeated_block").is_empty(), "{report:?}");
+}
