@@ -3,7 +3,7 @@
 
 import unittest
 
-from agent_metrics import analyze, normalize_item
+from agent_metrics import analyze, normalize_item, parse_signature
 
 
 class AgentMetricsTests(unittest.TestCase):
@@ -22,6 +22,22 @@ class AgentMetricsTests(unittest.TestCase):
         self.assertEqual(by_family["claude"]["missing_parent"], 0)
         self.assertEqual(by_family["unattributed"]["issues_not_planned"], 1)
         self.assertEqual(by_family["unattributed"]["prs_closed_or_merged"], 1)
+
+    def test_parse_signature_requires_known_agents(self) -> None:
+        self.assertIsNone(parse_signature("**Phase 1 - Setup**\n\nSome notes."))
+        self.assertIsNone(parse_signature("**Quick-win**\n"))
+        self.assertIsNone(parse_signature("**Note - see above**"))
+        self.assertIsNone(parse_signature("**Antigravity · <Model>**"))
+        self.assertEqual(parse_signature("**Claude Code · Opus**"), ("Claude Code", "Opus"))
+        self.assertEqual(
+            parse_signature("Body\n\n**Antigravity · Gemini 4 Neon (High)**\n"),
+            ("Antigravity", "Gemini 4 Neon (High)"),
+        )
+        self.assertEqual(
+            parse_signature('<img src="gpt.svg" alt="GPT" /> **Codex · GPT-6.2 Sol**'),
+            ("Codex", "GPT-6.2 Sol"),
+        )
+        self.assertEqual(parse_signature("**Codex - GPT-6.2 Sol**"), ("Codex", "GPT-6.2 Sol"))
 
 
 if __name__ == "__main__":

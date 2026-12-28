@@ -23,6 +23,9 @@ AREA_ORDER = (
     "engineering",
     "personal-corpus",
     "bench",
+    "skills",
+    "security",
+    "docs",
 )
 DEP_CLAUSE_RE = re.compile(
     r"(?im)(?:depends(?:\s+on)?|blocked\s+by)\s*(?::\s*([^\n]+)|((?:\s*#\d+(?:\s*[,/&]\s*|\s+and\s+)?)+))"

@@ -21,6 +21,10 @@ import _common  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 CRATES = {"footnote", "footnote-code", "footnote-core", "footnote-fellowship", "footnote-library", "footnote-memory", "footnote-prose-lint",
           "footnote-search", "footnote-sqlcipher-rust", "footnote-launcher"}
+LOCK_CRATES = {
+    "Cargo.lock": CRATES - {"footnote-launcher"},
+    "apps/launcher/src-tauri/Cargo.lock": {"footnote-launcher"},
+}
 SUBJECT = re.compile(r"^(?P<type>[a-z]+)(\([^)]*\))?(?P<bang>!)?: ")
 VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
 
@@ -62,6 +66,10 @@ def manifests() -> dict[str, str]:
         found[path] = json.loads((ROOT / path).read_text(encoding="utf-8"))["version"]
     lock = json.loads((ROOT / "apps/launcher/package-lock.json").read_text(encoding="utf-8"))
     found["apps/launcher/package-lock.json"] = lock["version"]
+    root_pkg = lock.get("packages", {}).get("")
+    found['apps/launcher/package-lock.json (packages[""])'] = (
+        root_pkg["version"] if isinstance(root_pkg, dict) and "version" in root_pkg else "<missing>"
+    )
     for path in ("Cargo.lock", "apps/launcher/src-tauri/Cargo.lock"):
         text = (ROOT / path).read_text(encoding="utf-8")
         for name, version in re.findall(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"', text):
@@ -74,20 +82,48 @@ def set_version(new: str) -> None:
     if not re.fullmatch(r"\d+\.\d+\.\d+", new):
         sys.exit(f"{new}: a version is X.Y.Z, with no suffix (docs/VERSIONING.md)")
 
-    def edit(path: str, change) -> None:
+    pending: list[tuple[Path, str]] = []
+
+    def stage(path: str, pattern: str, repl: str, expected: int, *, flags: int = 0) -> None:
         p = ROOT / path
         text = p.read_text(encoding="utf-8")
-        p.write_text(change(text), encoding="utf-8", newline="")
+        updated, count = re.subn(pattern, repl, text, flags=flags)
+        if count != expected:
+            sys.exit(f"{path}: expected {expected} version replacement(s), got {count}; no files modified")
+        pending.append((p, updated))
 
-    edit("Cargo.toml", lambda t: re.sub(r'(\[workspace\.package\]\s*\nversion = ")[^"]+', rf"\g<1>{new}", t, count=1))
-    edit("apps/launcher/src-tauri/Cargo.toml", lambda t: re.sub(r'(?m)^(version = ")[^"]+', rf"\g<1>{new}", t, count=1))
+    stage("Cargo.toml", r'(\[workspace\.package\]\s*\nversion = ")[^"]+', rf"\g<1>{new}", expected=1)
+    stage("apps/launcher/src-tauri/Cargo.toml", r'(?m)^(version = ")[^"]+', rf"\g<1>{new}", expected=1)
     for path in ("apps/launcher/src-tauri/tauri.conf.json", "apps/launcher/package.json"):
-        edit(path, lambda t: re.sub(r'(?m)^(  "version": ")[^"]+', rf"\g<1>{new}", t, count=1))
-    # package-lock.json: the root and its `packages[""]` entry, the first two "version" keys.
-    edit("apps/launcher/package-lock.json", lambda t: re.sub(r'("version": ")[^"]+', rf"\g<1>{new}", t, count=2))
-    for path in ("Cargo.lock", "apps/launcher/src-tauri/Cargo.lock"):
-        names = "|".join(re.escape(n) for n in CRATES)
-        edit(path, lambda t: re.sub(rf'(\[\[package\]\]\r?\nname = "(?:{names})"\r?\nversion = ")[^"]+', rf"\g<1>{new}", t))
+        stage(path, r'(?m)^(  "version": ")[^"]+', rf"\g<1>{new}", expected=1)
+    # package-lock.json: update both top-level "version" and `packages[""].version`.
+    lock_path = ROOT / "apps/launcher/package-lock.json"
+    lock_text = lock_path.read_text(encoding="utf-8")
+    lock_text, n_root = re.subn(r'(?m)^(  "version": ")[^"]+', rf"\g<1>{new}", lock_text)
+    if n_root != 1:
+        sys.exit(f"apps/launcher/package-lock.json: expected 1 root version replacement, got {n_root}; no files modified")
+    lock_text, n_pkg = re.subn(
+        r'("packages"\s*:\s*\{\s*""\s*:\s*\{[^{}]*?"version"\s*:\s*")[^"]+',
+        rf"\g<1>{new}",
+        lock_text,
+        flags=re.S,
+    )
+    if n_pkg != 1:
+        sys.exit(
+            f'apps/launcher/package-lock.json: expected 1 packages[""] version replacement, got {n_pkg}; no files modified'
+        )
+    pending.append((lock_path, lock_text))
+    for path, lock_crates in LOCK_CRATES.items():
+        names = "|".join(re.escape(n) for n in sorted(lock_crates))
+        stage(
+            path,
+            rf'(\[\[package\]\]\r?\nname = "(?:{names})"\r?\nversion = ")[^"]+',
+            rf"\g<1>{new}",
+            expected=len(lock_crates),
+        )
+
+    for p, updated in pending:
+        p.write_text(updated, encoding="utf-8", newline="")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -150,6 +150,20 @@ class BacklogRankTests(unittest.TestCase):
         wave_pure = pick_wave(list(reversed(scored)), 4, "pure")
         self.assertEqual([e["issue"].number for e in wave_pure], [41, 42, 44, 40])
 
+    def test_non_product_area_labels_get_own_buckets(self) -> None:
+        issues = [
+            make_issue(50, "Skills issue", ["story", "skills", "val:3", "spd:4", "conf:high"]),
+            make_issue(51, "Security issue", ["story", "security", "val:4", "spd:4", "conf:high"]),
+            make_issue(52, "Docs issue", ["story", "docs", "val:2", "spd:5", "conf:high"]),
+            make_issue(53, "Product + security", ["story", "memory", "security", "val:4", "spd:4", "conf:high"]),
+        ]
+        scored, _ = compute_scores(issues)
+        by_num = {it.number: it for it in scored}
+        self.assertEqual(by_num[50].area, "skills")
+        self.assertEqual(by_num[51].area, "security")
+        self.assertEqual(by_num[52].area, "docs")
+        self.assertEqual(by_num[53].area, "memory")
+
     def test_html_report_is_self_contained(self) -> None:
         issues = [
             make_issue(30, "Ship matrix", ["story", "engineering", "val:5", "spd:4", "conf:high"]),

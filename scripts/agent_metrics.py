@@ -16,9 +16,11 @@ from gitlab_api import GitLab, detect_project, project_ref
 
 NOT_PLANNED_LABELS = {"wontfix", "not planned", "not-planned", "duplicate", "invalid"}
 
+KNOWN_AGENTS = ("Antigravity", "Claude Code", "Codex")
+_AGENT_ALT = "|".join(re.escape(agent) for agent in KNOWN_AGENTS)
 SIGNATURE_RE = re.compile(
-    r"\*\*([A-Za-z0-9 ._-]+?)\s*(?:·|-)\s*([^*]+?)\*\*\s*$",
-    re.MULTILINE,
+    rf"\*\*({_AGENT_ALT})\s*(?:·|-)\s*([^*]+?)\*\*\s*$",
+    re.MULTILINE | re.IGNORECASE,
 )
 PARENT_RE = re.compile(r"(?:Parent|Epic)\s*:\s*#\d+", re.IGNORECASE)
 AGENT_PREFIX = "agent:"
