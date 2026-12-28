@@ -19,6 +19,10 @@ fn is_c_primary_error(trimmed: &str) -> bool {
         || lower.starts_with("ninja: fatal:")
         || lower.starts_with("make: ***")
         || (lower.starts_with("make[") && lower.contains("]: ***"))
+        || lower.starts_with("gmake: ***")
+        || (lower.starts_with("gmake[") && lower.contains("]: ***"))
+        || lower.starts_with("mingw32-make: ***")
+        || lower.contains("nmake : fatal error u")
         || lower.contains("msbuild : error msb")
         || lower.contains("): error msb")
         || (lower.contains("): error c") || lower.contains("): fatal error"))
@@ -87,6 +91,7 @@ pub(super) fn filter_c_build(raw: &str, exit_code: Option<i32>) -> String {
     let mut cascade_folded = 0usize;
     let mut in_primary_diag = false;
     let mut in_traceback = false;
+    let mut saw_error = false;
 
     let flush_cascade = |kept: &mut Vec<String>, folded: &mut usize| {
         if *folded >= 2 {
@@ -114,6 +119,7 @@ pub(super) fn filter_c_build(raw: &str, exit_code: Option<i32>) -> String {
             }
             in_primary_diag = false;
             in_traceback = true;
+            saw_error = true;
             kept.push(line.to_string());
             continue;
         }
@@ -139,6 +145,7 @@ pub(super) fn filter_c_build(raw: &str, exit_code: Option<i32>) -> String {
                 in_cascade = false;
             }
             in_primary_diag = true;
+            saw_error = true;
             kept.push(line.to_string());
             continue;
         }
@@ -193,11 +200,13 @@ pub(super) fn filter_c_build(raw: &str, exit_code: Option<i32>) -> String {
             in_primary_diag = false;
         }
 
-        if trimmed.contains("error generated.")
+        let is_err = trimmed.contains("error generated.")
             || trimmed.contains("errors generated.")
-            || trimmed.contains("Build FAILED.")
-            || trimmed.contains("Build succeeded.")
-        {
+            || trimmed.contains("Build FAILED.");
+        if is_err || trimmed.contains("Build succeeded.") {
+            if is_err {
+                saw_error = true;
+            }
             kept.push(line.to_string());
         }
     }
@@ -216,6 +225,9 @@ pub(super) fn filter_c_build(raw: &str, exit_code: Option<i32>) -> String {
         }
         return raw.to_string();
     }
+    if failed && !saw_error {
+        kept.push(cap_failed_tail(raw));
+    }
     kept.join("\n")
 }
 
@@ -226,6 +238,7 @@ pub(super) fn filter_c_test(raw: &str, exit_code: Option<i32>) -> String {
     let mut kept: Vec<String> = Vec::new();
     let mut passed_count = 0usize;
     let mut in_failed_list = false;
+    let mut saw_error = false;
 
     for line in clean.lines() {
         let trimmed = line.trim();
@@ -245,6 +258,7 @@ pub(super) fn filter_c_test(raw: &str, exit_code: Option<i32>) -> String {
 
         if trimmed == "The following tests FAILED:" {
             in_failed_list = true;
+            saw_error = true;
             kept.push(line.to_string());
             continue;
         }
@@ -254,18 +268,19 @@ pub(super) fn filter_c_test(raw: &str, exit_code: Option<i32>) -> String {
             continue;
         }
 
-        if trimmed.contains("***Failed")
+        let is_err = trimmed.contains("***Failed")
             || trimmed.contains("***Timeout")
             || trimmed.contains("***Exception")
             || trimmed.contains("***Not Run")
-            || trimmed.contains("tests passed,")
-            || trimmed.starts_with("Total Test time")
             || trimmed.starts_with("Errors while running CTest")
             || trimmed.starts_with("No tests were found")
             || trimmed.contains("FAILED")
             || trimmed.contains("Assertion")
-            || trimmed.contains("error:")
-        {
+            || trimmed.contains("error:");
+        if is_err || trimmed.contains("tests passed,") || trimmed.starts_with("Total Test time") {
+            if is_err {
+                saw_error = true;
+            }
             kept.push(line.to_string());
         }
     }
@@ -279,6 +294,9 @@ pub(super) fn filter_c_test(raw: &str, exit_code: Option<i32>) -> String {
             return format!("ctest: ok ({passed_count} passed)");
         }
         return raw.to_string();
+    }
+    if failed && !saw_error {
+        kept.push(cap_failed_tail(raw));
     }
     kept.join("\n")
 }
@@ -387,6 +405,12 @@ make: *** [all] Error 2
     fn c_primary_error_matches_make_ninja_and_msbuild() {
         assert!(is_c_primary_error("make: *** [Makefile:12: all] Error 2"));
         assert!(is_c_primary_error("make[2]: *** [gen] Error 1"));
+        assert!(is_c_primary_error("gmake: *** [all] Error 127"));
+        assert!(is_c_primary_error("gmake[2]: *** [gen] Error 1"));
+        assert!(is_c_primary_error("mingw32-make: *** [all] Error 2"));
+        assert!(is_c_primary_error(
+            "NMAKE : fatal error U1077: 'cl.exe' : return code '0x2'"
+        ));
         assert!(is_c_primary_error(
             "ninja: fatal: chdir to 'build' - No such file or directory"
         ));
@@ -396,6 +420,30 @@ make: *** [all] Error 2
         assert!(is_c_primary_error(
             "src\\app.vcxproj(12,5): error MSB4019: The imported project was not found."
         ));
+    }
+
+    #[test]
+    fn c_build_warning_plus_unrecognized_failure_appends_tail() {
+        let raw = "\
+foo.c:3:1: warning: unused variable 'x'
+/bin/sh: gen: not found
+";
+        let out = filter_c_build(raw, Some(127));
+        assert!(out.contains("warning: unused variable 'x'"), "{out}");
+        assert!(out.contains("/bin/sh: gen: not found"), "{out}");
+    }
+
+    #[test]
+    fn ctest_nonzero_exit_with_passing_summary_appends_tail() {
+        let raw = "\
+Test project /tmp/build
+1/1 Test #1: alpha ...   Passed    0.01 sec
+100% tests passed, 0 tests failed out of 1
+segfault in teardown hook
+";
+        let out = filter_c_test(raw, Some(139));
+        assert!(out.contains("100% tests passed, 0 tests failed"), "{out}");
+        assert!(out.contains("segfault in teardown hook"), "{out}");
     }
 
     #[test]

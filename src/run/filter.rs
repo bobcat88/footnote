@@ -305,10 +305,12 @@ pub(super) fn filter_cargo_build(raw: &str, exit_code: Option<i32>) -> String {
     let mut compiled = 0usize;
     let mut in_diag = false;
     let mut in_caused_by = false;
+    let mut saw_error = false;
 
     for line in clean.lines() {
         let trimmed = line.trim();
         if in_caused_by_chain(line, trimmed, &mut in_caused_by) {
+            saw_error = true;
             kept.push(line.to_string());
             in_diag = false;
             continue;
@@ -328,6 +330,9 @@ pub(super) fn filter_cargo_build(raw: &str, exit_code: Option<i32>) -> String {
             continue;
         }
         if is_rustc_diag_start(trimmed) {
+            if trimmed.starts_with("error[") || trimmed.starts_with("error:") {
+                saw_error = true;
+            }
             in_diag = true;
             kept.push(line.to_string());
             continue;
@@ -337,14 +342,18 @@ pub(super) fn filter_cargo_build(raw: &str, exit_code: Option<i32>) -> String {
             continue;
         }
         in_diag = false;
-        if trimmed.starts_with("Finished ")
-            || trimmed.starts_with("error")
+        let is_err = trimmed.starts_with("error")
             || trimmed.contains("could not compile")
             || trimmed.contains("aborting due to")
+            || trimmed.starts_with("Caused by:");
+        if is_err
+            || trimmed.starts_with("Finished ")
             || trimmed.contains("generated ")
-            || trimmed.starts_with("Caused by:")
             || trimmed.starts_with("note:")
         {
+            if is_err {
+                saw_error = true;
+            }
             kept.push(line.to_string());
         }
     }
@@ -361,6 +370,9 @@ pub(super) fn filter_cargo_build(raw: &str, exit_code: Option<i32>) -> String {
     }
     if compiled > 0 && !kept.iter().any(|l| l.starts_with("Finished ")) {
         kept.insert(0, format!("cargo: {compiled} crates compiled/checked"));
+    }
+    if failed && !saw_error {
+        kept.push(cap_failed_tail(raw));
     }
     kept.join("\n")
 }
