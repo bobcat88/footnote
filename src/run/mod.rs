@@ -57,6 +57,10 @@ const HANDLE_TTL_SECS: u64 = 24 * 3600;
 const MAX_HANDLES: usize = 200;
 /// Cap the raw output stored per handle (8 MiB) to bound disk usage.
 pub(crate) const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
+/// Cap a single spooled output file (64 MiB) to bound disk usage on runaway commands.
+pub(crate) const MAX_SPOOL_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Cap the total size of stored `.txt` handles in the outputs folder (512 MiB).
+const MAX_STORE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 mod cbuild;
 mod classify;

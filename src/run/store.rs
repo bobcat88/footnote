@@ -318,6 +318,12 @@ pub(crate) fn store_raw_output(raw: &str) -> Result<String> {
     Ok(id)
 }
 
+/// Truncation notice appended to a spooled output file once it hits `max_bytes`.
+pub(super) const SPOOL_TRUNCATION_MARKER: &[u8] = b"\n[... spool truncated at 64 MiB limit ...]\n";
+
+/// Keep JSON-encoded `output_cli_in` responses safely below the CLI's 256,000-byte limit.
+const MAX_OUTPUT_CONTENT_WIRE_BYTES: usize = 240_000;
+
 /// Streaming spool file in `outputs_dir` that persists to an `h-xxxx` handle on `finish()`,
 /// or cleans up its temporary file if dropped/aborted.
 pub(super) struct SpoolFile {
@@ -325,11 +331,18 @@ pub(super) struct SpoolFile {
     tmp_path: PathBuf,
     writer: Option<std::io::BufWriter<fs::File>>,
     total_bytes: usize,
+    written_bytes: usize,
+    max_bytes: usize,
+    truncated: bool,
     head_sample: Vec<u8>,
 }
 
 impl SpoolFile {
     pub(super) fn create(dir: PathBuf) -> Result<Self> {
+        Self::create_with_cap(dir, MAX_SPOOL_FILE_BYTES)
+    }
+
+    pub(super) fn create_with_cap(dir: PathBuf, max_bytes: usize) -> Result<Self> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -342,6 +355,9 @@ impl SpoolFile {
             tmp_path,
             writer: Some(std::io::BufWriter::new(file)),
             total_bytes: 0,
+            written_bytes: 0,
+            max_bytes,
+            truncated: false,
             head_sample: Vec::new(),
         })
     }
@@ -352,8 +368,25 @@ impl SpoolFile {
             self.head_sample.extend_from_slice(&bytes[..take]);
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        if self.truncated {
+            return Ok(());
+        }
         if let Some(writer) = self.writer.as_mut() {
-            writer.write_all(bytes)?;
+            let remaining = self.max_bytes.saturating_sub(self.written_bytes);
+            if bytes.len() <= remaining {
+                writer.write_all(bytes)?;
+                self.written_bytes = self.written_bytes.saturating_add(bytes.len());
+            } else {
+                if remaining > 0 {
+                    writer.write_all(&bytes[..remaining])?;
+                    self.written_bytes = self.written_bytes.saturating_add(remaining);
+                }
+                writer.write_all(SPOOL_TRUNCATION_MARKER)?;
+                self.written_bytes = self
+                    .written_bytes
+                    .saturating_add(SPOOL_TRUNCATION_MARKER.len());
+                self.truncated = true;
+            }
         }
         Ok(())
     }
@@ -390,6 +423,41 @@ pub(super) fn remove_handle(id: &str) {
 
 pub(super) fn prune_handles(dir: &Path) {
     prune_dir_ttl_and_count(dir, &["txt", "tmp"], "txt", HANDLE_TTL_SECS, MAX_HANDLES);
+    prune_dir_total_bytes(dir, "txt", MAX_STORE_TOTAL_BYTES);
+}
+
+/// Delete the oldest files in `dir` with extension `count_ext` until their total size is at most `max_bytes`.
+pub(super) fn prune_dir_total_bytes(dir: &Path, count_ext: &str, max_bytes: u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some(count_ext) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        total = total.saturating_add(len);
+        entries.push((mtime, len, path));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    entries.sort_by_key(|(t, _, _)| *t);
+    for (_, len, path) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 /// Modification time of a directory entry, or the epoch when it cannot be read.
@@ -686,6 +754,25 @@ pub fn output_cli(q: &OutputQuery) -> Result<Value> {
     output_cli_in(&dir, q)
 }
 
+fn truncate_to_wire_budget(text: &str, max_wire: usize) -> &str {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let w = wire_len_of(ch);
+        if used.saturating_add(w) > max_wire {
+            break;
+        }
+        used = used.saturating_add(w);
+        end = idx + ch.len_utf8();
+    }
+    &text[..end]
+}
+
+fn read_lossy_file(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub(super) fn output_cli_in(dir: &Path, q: &OutputQuery) -> Result<Value> {
     use std::collections::VecDeque;
     use std::io::{BufRead, BufReader};
@@ -707,20 +794,30 @@ pub(super) fn output_cli_in(dir: &Path, q: &OutputQuery) -> Result<Value> {
         if fs::metadata(&path2).is_ok_and(|m| m.len() > MAX_STORE_BYTES as u64) {
             bail!("output handle `{id2}` is over the 8 MiB diff cap; use --grep or --tail instead");
         }
-        let text1 =
-            fs::read_to_string(&path1).with_context(|| format!("read {}", path1.display()))?;
-        let text2 =
-            fs::read_to_string(&path2).with_context(|| format!("read {}", path2.display()))?;
-        let (diff_text, added, removed) = unified_diff(&id1, &text1, &id2, &text2);
+        let text1 = read_lossy_file(&path1)?;
+        let text2 = read_lossy_file(&path2)?;
+        let (mut diff_text, added, removed) = unified_diff(&id1, &text1, &id2, &text2);
+        let mut truncated = false;
+        if json_wire_len(&diff_text) > MAX_OUTPUT_CONTENT_WIRE_BYTES {
+            let notice = "\n[... diff truncated to fit 256k response limit ...]";
+            let budget = MAX_OUTPUT_CONTENT_WIRE_BYTES.saturating_sub(json_wire_len(notice));
+            let cut = truncate_to_wire_budget(&diff_text, budget);
+            diff_text = format!("{cut}{notice}");
+            truncated = true;
+        }
         log_lean_retrieve(&id2, diff_text.len());
-        return Ok(json!({
+        let mut out = json!({
             "first": id1,
             "second": id2,
             "identical": added == 0 && removed == 0,
             "added": added,
             "removed": removed,
             "diff": diff_text,
-        }));
+        });
+        if truncated {
+            out["truncated"] = json!(true);
+        }
+        return Ok(out);
     }
 
     let raw_id = q.id.as_deref().context("missing output handle id")?;
@@ -734,7 +831,7 @@ pub(super) fn output_cli_in(dir: &Path, q: &OutputQuery) -> Result<Value> {
         if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_STORE_BYTES as u64) {
             bail!("output handle `{id}` is over the 8 MiB store cap; use --grep with --tail");
         }
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let text = read_lossy_file(&path)?;
         let out = crate::run_search::search(&id, &text, &matcher, q.skip)?;
         log_lean_retrieve(&id, out["content"].as_str().map_or(0, str::len));
         return Ok(out);
@@ -761,26 +858,35 @@ pub(super) fn output_cli_in(dir: &Path, q: &OutputQuery) -> Result<Value> {
 
     let file = fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
     let mut reader = BufReader::new(file);
-    let mut buf = String::new();
+    let mut raw_buf: Vec<u8> = Vec::new();
     let mut total_lines = 0usize;
     let mut selected_vec: Vec<(usize, String)> = Vec::new();
-    let mut selected_tail: VecDeque<(usize, String)> = VecDeque::new();
+    let mut selected_wire = 0usize;
+    let mut selected_tail: VecDeque<(usize, String, usize)> = VecDeque::new();
+    let mut tail_wire = 0usize;
+    let mut truncated = false;
+    let mut stopped_early = false;
+    let mut next_start: Option<usize> = None;
 
     loop {
-        buf.clear();
+        raw_buf.clear();
         let n = reader
-            .read_line(&mut buf)
+            .read_until(b'\n', &mut raw_buf)
             .with_context(|| format!("read {}", path.display()))?;
         if n == 0 {
             break;
         }
         total_lines += 1;
+        if stopped_early {
+            continue;
+        }
         if let Some((a, b)) = line_range
             && (total_lines < a || total_lines > b)
         {
             continue;
         }
-        let line = buf.trim_end_matches('\n').trim_end_matches('\r');
+        let lossy = String::from_utf8_lossy(&raw_buf);
+        let line = lossy.trim_end_matches('\n').trim_end_matches('\r');
         if let Some(re) = &grep_re {
             if !re.is_match(line) {
                 continue;
@@ -792,23 +898,89 @@ pub(super) fn output_cli_in(dir: &Path, q: &OutputQuery) -> Result<Value> {
         }
 
         if let Some(h) = q.head {
-            if selected_vec.len() < h {
+            if selected_vec.len() >= h {
+                continue;
+            }
+            let prefix_len = format!("{total_lines}: ").len();
+            let sep = if selected_vec.is_empty() { 0 } else { 2 };
+            let entry_wire = sep + prefix_len + json_wire_len(line);
+            if selected_wire.saturating_add(entry_wire) > MAX_OUTPUT_CONTENT_WIRE_BYTES {
+                truncated = true;
+                stopped_early = true;
+                if selected_vec.is_empty() {
+                    let suffix = " ... [line truncated]";
+                    let budget = MAX_OUTPUT_CONTENT_WIRE_BYTES
+                        .saturating_sub(prefix_len + json_wire_len(suffix));
+                    let cut = truncate_to_wire_budget(line, budget);
+                    selected_vec.push((total_lines, format!("{cut}{suffix}")));
+                    next_start = Some(total_lines + 1);
+                } else {
+                    next_start = Some(total_lines);
+                }
+            } else {
                 selected_vec.push((total_lines, line.to_string()));
+                selected_wire = selected_wire.saturating_add(entry_wire);
             }
         } else if let Some(t) = q.tail {
             if t > 0 {
-                if selected_tail.len() == t {
-                    selected_tail.pop_front();
+                if selected_tail.len() == t
+                    && let Some((_, _, dropped_wire)) = selected_tail.pop_front()
+                {
+                    tail_wire = tail_wire.saturating_sub(dropped_wire);
                 }
-                selected_tail.push_back((total_lines, line.to_string()));
+                let prefix_len = format!("{total_lines}: ").len();
+                let mut stored_line = line.to_string();
+                let mut entry_wire = prefix_len + json_wire_len(&stored_line);
+                if entry_wire > MAX_OUTPUT_CONTENT_WIRE_BYTES {
+                    let suffix = " ... [line truncated]";
+                    let budget = MAX_OUTPUT_CONTENT_WIRE_BYTES
+                        .saturating_sub(prefix_len + json_wire_len(suffix));
+                    let cut = truncate_to_wire_budget(line, budget);
+                    stored_line = format!("{cut}{suffix}");
+                    entry_wire = prefix_len + json_wire_len(&stored_line);
+                    truncated = true;
+                }
+                selected_tail.push_back((total_lines, stored_line, entry_wire));
+                tail_wire = tail_wire.saturating_add(entry_wire);
+                while selected_tail.len() > 1
+                    && tail_wire.saturating_add((selected_tail.len() - 1) * 2)
+                        > MAX_OUTPUT_CONTENT_WIRE_BYTES
+                {
+                    if let Some((_, _, dropped_wire)) = selected_tail.pop_front() {
+                        tail_wire = tail_wire.saturating_sub(dropped_wire);
+                        truncated = true;
+                    }
+                }
             }
         } else {
-            selected_vec.push((total_lines, line.to_string()));
+            let prefix_len = format!("{total_lines}: ").len();
+            let sep = if selected_vec.is_empty() { 0 } else { 2 };
+            let entry_wire = sep + prefix_len + json_wire_len(line);
+            if selected_wire.saturating_add(entry_wire) > MAX_OUTPUT_CONTENT_WIRE_BYTES {
+                truncated = true;
+                stopped_early = true;
+                if selected_vec.is_empty() {
+                    let suffix = " ... [line truncated]";
+                    let budget = MAX_OUTPUT_CONTENT_WIRE_BYTES
+                        .saturating_sub(prefix_len + json_wire_len(suffix));
+                    let cut = truncate_to_wire_budget(line, budget);
+                    selected_vec.push((total_lines, format!("{cut}{suffix}")));
+                    next_start = Some(total_lines + 1);
+                } else {
+                    next_start = Some(total_lines);
+                }
+            } else {
+                selected_vec.push((total_lines, line.to_string()));
+                selected_wire = selected_wire.saturating_add(entry_wire);
+            }
         }
     }
 
     let selected: Vec<(usize, String)> = if q.head.is_none() && q.tail.is_some() {
-        selected_tail.into_iter().collect()
+        selected_tail
+            .into_iter()
+            .map(|(ln, l, _)| (ln, l))
+            .collect()
     } else {
         selected_vec
     };
@@ -821,12 +993,22 @@ pub(super) fn output_cli_in(dir: &Path, q: &OutputQuery) -> Result<Value> {
 
     log_lean_retrieve(&id, rendered.len());
 
-    Ok(json!({
+    let mut out = json!({
         "id": id,
         "total_lines": total_lines,
         "returned_lines": selected.len(),
         "content": rendered,
-    }))
+    });
+    if truncated {
+        out["truncated"] = json!(true);
+        if let Some(start) = next_start {
+            let end = line_range.map_or(total_lines, |(_, b)| b.min(total_lines));
+            if start <= end {
+                out["next_lines"] = json!(format!("{start}:{end}"));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn parse_line_range(spec: &str) -> Result<(usize, usize)> {
@@ -962,5 +1144,282 @@ mod w4a_store_tests {
             diff_err.is_err(),
             "--diff on >8 MiB handle must be rejected"
         );
+    }
+
+    #[test]
+    fn spool_file_caps_size_and_appends_truncation_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spool = SpoolFile::create_with_cap(dir.path().to_path_buf(), 16).unwrap();
+        spool.write_all(b"0123456789").unwrap();
+        spool.write_all(b"abcdefghij").unwrap(); // straddles 16-byte cap
+        spool.write_all(b"ignored trailing bytes").unwrap(); // after truncation
+        assert_eq!(spool.total_bytes, 42);
+        let id = spool.finish().unwrap();
+        let content = fs::read(dir.path().join(format!("{id}.txt"))).unwrap();
+        let expected_marker = SPOOL_TRUNCATION_MARKER;
+        assert_eq!(
+            content,
+            [b"0123456789abcdef".as_slice(), expected_marker].concat()
+        );
+        assert_eq!(
+            content.len(),
+            16 + expected_marker.len(),
+            "marker must be written once"
+        );
+    }
+
+    #[test]
+    fn prune_dir_total_bytes_evicts_oldest_until_under_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_aged = |name: &str, bytes: &[u8], secs: u64| {
+            let p = dir.path().join(name);
+            let mut f = fs::File::create(&p).unwrap();
+            f.write_all(bytes).unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        write_aged("h-old.txt", &[b'a'; 100], 100);
+        write_aged("h-mid.txt", &[b'b'; 100], 200);
+        write_aged("h-new.txt", &[b'c'; 100], 300);
+        write_aged("keep.log", &[b'x'; 500], 50);
+
+        prune_dir_total_bytes(dir.path(), "txt", 150);
+        assert!(!dir.path().join("h-old.txt").exists());
+        assert!(!dir.path().join("h-mid.txt").exists());
+        assert!(dir.path().join("h-new.txt").exists());
+        assert!(dir.path().join("keep.log").exists());
+    }
+
+    #[test]
+    fn output_cli_reads_non_utf8_bytes_lossily_across_all_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "h-latin1000001";
+        let id2 = "h-latin1000002";
+        fs::write(
+            dir.path().join(format!("{id}.txt")),
+            b"caf\xe9 line one\nsecond needle line\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(format!("{id2}.txt")),
+            b"caf\xe9 line one\nsecond changed line\n",
+        )
+        .unwrap();
+
+        let base = |id: &str| OutputQuery {
+            id: Some(id.to_string()),
+            grep: None,
+            head: None,
+            tail: None,
+            lines: None,
+            search: None,
+            regex: false,
+            skip: 0,
+            diff: None,
+        };
+
+        let full = output_cli_in(dir.path(), &base(id)).unwrap();
+        assert!(full["content"].as_str().unwrap().contains("caf\u{FFFD}"));
+        assert!(full.get("truncated").is_none());
+
+        let mut q = base(id);
+        q.lines = Some("1:1".to_string());
+        let lines = output_cli_in(dir.path(), &q).unwrap();
+        assert!(lines["content"].as_str().unwrap().contains("caf\u{FFFD}"));
+
+        let mut q = base(id);
+        q.grep = Some("caf".to_string());
+        let grep = output_cli_in(dir.path(), &q).unwrap();
+        assert_eq!(grep["returned_lines"], 1);
+        assert!(grep["content"].as_str().unwrap().contains("caf\u{FFFD}"));
+
+        let mut q = base(id);
+        q.head = Some(1);
+        let head = output_cli_in(dir.path(), &q).unwrap();
+        assert!(head["content"].as_str().unwrap().contains("caf\u{FFFD}"));
+
+        let mut q = base(id);
+        q.tail = Some(2);
+        let tail = output_cli_in(dir.path(), &q).unwrap();
+        assert!(tail["content"].as_str().unwrap().contains("caf\u{FFFD}"));
+
+        let mut q = base(id);
+        q.search = Some("caf".to_string());
+        let search = output_cli_in(dir.path(), &q).unwrap();
+        assert!(search["content"].as_str().unwrap().contains("caf\u{FFFD}"));
+
+        let diff = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: None,
+                grep: None,
+                head: None,
+                tail: None,
+                lines: None,
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: Some((id.to_string(), id2.to_string())),
+            },
+        )
+        .unwrap();
+        assert!(diff["diff"].as_str().unwrap().contains("caf\u{FFFD}"));
+    }
+
+    #[test]
+    fn output_cli_bounds_1mib_handle_under_256k_and_pages_with_next_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "h-1mib00000001";
+        {
+            use std::io::Write;
+            let mut f = std::io::BufWriter::new(
+                fs::File::create(dir.path().join(format!("{id}.txt"))).unwrap(),
+            );
+            let pad = "a\"b\\c".repeat(40); // includes JSON-escaped quotes and backslashes
+            for i in 1..=5_000 {
+                writeln!(f, "row {i}: {pad}").unwrap();
+            }
+            f.flush().unwrap();
+        }
+        assert!(
+            fs::metadata(dir.path().join(format!("{id}.txt")))
+                .unwrap()
+                .len()
+                >= 1_000_000
+        );
+
+        let full = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: Some(id.to_string()),
+                grep: None,
+                head: None,
+                tail: None,
+                lines: None,
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: None,
+            },
+        )
+        .unwrap();
+        assert!(full.to_string().len() <= 256_000);
+        assert_eq!(full["truncated"], true);
+        assert_eq!(full["total_lines"], 5_000);
+        let next_lines = full["next_lines"].as_str().unwrap().to_string();
+        assert!(next_lines.ends_with(":5000"));
+
+        // Follow-up page using `next_lines` must also stay under 256k and advance.
+        let page2 = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: Some(id.to_string()),
+                grep: None,
+                head: None,
+                tail: None,
+                lines: Some(next_lines.clone()),
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: None,
+            },
+        )
+        .unwrap();
+        assert!(page2.to_string().len() <= 256_000);
+        assert_eq!(page2["truncated"], true);
+        assert_ne!(page2["next_lines"].as_str().unwrap(), next_lines);
+
+        // --grep on 1 MiB handle stays under 256k and sets next_lines.
+        let grep = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: Some(id.to_string()),
+                grep: Some("row".to_string()),
+                head: None,
+                tail: None,
+                lines: None,
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: None,
+            },
+        )
+        .unwrap();
+        assert!(grep.to_string().len() <= 256_000);
+        assert_eq!(grep["truncated"], true);
+        assert!(grep["next_lines"].as_str().is_some());
+
+        // --tail on 1 MiB handle stays under 256k and keeps the final line.
+        let tail = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: Some(id.to_string()),
+                grep: None,
+                head: None,
+                tail: Some(5_000),
+                lines: None,
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: None,
+            },
+        )
+        .unwrap();
+        assert!(tail.to_string().len() <= 256_000);
+        assert_eq!(tail["truncated"], true);
+        assert!(
+            tail["content"]
+                .as_str()
+                .unwrap()
+                .contains("5000: row 5000:")
+        );
+    }
+
+    #[test]
+    fn output_cli_handles_empty_and_single_huge_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_id = "h-empty0000001";
+        fs::write(dir.path().join(format!("{empty_id}.txt")), b"").unwrap();
+        let empty = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: Some(empty_id.to_string()),
+                grep: None,
+                head: None,
+                tail: None,
+                lines: None,
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(empty["total_lines"], 0);
+        assert_eq!(empty["returned_lines"], 0);
+        assert!(empty.get("truncated").is_none());
+
+        let huge_id = "h-hugeline0001";
+        let huge = format!("{}\nsecond\n", "x".repeat(300_000));
+        fs::write(dir.path().join(format!("{huge_id}.txt")), huge.as_bytes()).unwrap();
+        let out = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: Some(huge_id.to_string()),
+                grep: None,
+                head: None,
+                tail: None,
+                lines: None,
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: None,
+            },
+        )
+        .unwrap();
+        assert!(out.to_string().len() <= 256_000);
+        assert_eq!(out["truncated"], true);
+        assert_eq!(out["returned_lines"], 1);
+        assert_eq!(out["next_lines"], "2:2");
     }
 }

@@ -246,7 +246,7 @@ footnote install --lean --remove-rtk --dry-run
 footnote install --lean --remove-rtk
 ```
 
-**Reading a stored handle.** A shortened run ends with `full: footnote output h-<id>`. The full text is kept for 24 hours (at most 200 handles, at most 8 MiB each, never when a credential is detected in it). `footnote output <id>` prints it all; `--grep <regex>` keeps the matching lines; `--head N`, `--tail N` and `--lines a:b` take a slice. The most useful part of a failed build or test log is usually at the end, in blocks that repeat, so there is also a search by block:
+**Reading a stored handle.** A shortened run ends with `full: footnote output h-<id>`. The full text is kept for 24 hours (at most 200 handles, at most 512 MiB total; 8 MiB kept in memory per handle, spooled streams capped at 64 MiB each, never when a credential is detected in it). `footnote output <id>` prints it all; `--grep <regex>` keeps the matching lines; `--head N`, `--tail N` and `--lines a:b` take a slice. The most useful part of a failed build or test log is usually at the end, in blocks that repeat, so there is also a search by block:
 
 ```bash
 footnote output h-a1b2c3d4e5f6 --search "panicked at"          # plain substring, case-sensitive

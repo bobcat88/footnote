@@ -50,7 +50,7 @@ impl OutputCap {
     }
 }
 
-fn wire_len_of(c: char) -> usize {
+pub(super) fn wire_len_of(c: char) -> usize {
     match c {
         '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
         '\0'..='\u{1f}' => 6,
@@ -402,7 +402,7 @@ pub(super) fn read_input(opts: &RunOptions, cwd: &Path) -> Result<Input> {
             output.flush()?;
             return Ok(Input::Done(0));
         }
-        let raw_output = String::from_utf8(bytes).context("read stdin")?;
+        let raw_output = String::from_utf8_lossy(&bytes).into_owned();
         return Ok(Input::Captured {
             raw_output,
             exit_code: 0,

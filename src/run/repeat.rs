@@ -203,17 +203,33 @@ pub(super) fn check_partial_delta(
     sig: &str,
     curr_failed: &[String],
 ) -> Option<PartialFailureDelta> {
+    let path = repeat_state_path().ok()?;
+    let handles_dir = outputs_dir().ok()?;
+    check_partial_delta_in(&path, &handles_dir, cwd, cmd, sig, curr_failed)
+}
+
+pub(super) fn check_partial_delta_in(
+    state_path: &Path,
+    handles_dir: &Path,
+    cwd: &Path,
+    cmd: &[String],
+    sig: &str,
+    curr_failed: &[String],
+) -> Option<PartialFailureDelta> {
     if curr_failed.is_empty() {
         return None;
     }
-    let path = repeat_state_path().ok()?;
-    let map: BTreeMap<String, RepeatEntry> = load_json_or_default(&path);
+    let map: BTreeMap<String, RepeatEntry> = load_json_or_default(state_path);
     let entry = map.get(&repeat_key(cwd, cmd))?;
     let now = footnote_core::now_secs();
     if now.saturating_sub(entry.updated_at_secs) > REPEAT_WINDOW_SECS
         || entry.sig == sig
         || entry.failed_tests.is_empty()
     {
+        return None;
+    }
+    let handle_file = handles_dir.join(format!("{}.txt", entry.handle));
+    if !handle_file.is_file() {
         return None;
     }
     let fixed: Vec<String> = entry
@@ -382,5 +398,60 @@ mod w4a_repeat_tests {
         });
         let final_map: BTreeMap<String, RepeatEntry> = load_json_or_default(&path);
         assert_eq!(final_map.len(), 8);
+    }
+
+    #[test]
+    fn check_partial_delta_requires_prior_handle_on_disk() {
+        let t = tempfile::tempdir().unwrap();
+        let state_path = t.path().join("repeat.json");
+        let handles_dir = t.path().join("outputs");
+        fs::create_dir_all(&handles_dir).unwrap();
+        let cwd = Path::new("/repo");
+        let cmd = vec!["cargo".to_string(), "test".to_string()];
+
+        let mut map = BTreeMap::new();
+        map.insert(
+            repeat_key(cwd, &cmd),
+            RepeatEntry {
+                sig: "old-sig".to_string(),
+                handle: "h-prior0000001".to_string(),
+                exit_code: 101,
+                raw_bytes: 500,
+                count: 1,
+                updated_at_secs: footnote_core::now_secs(),
+                failed_tests: vec!["t_a".to_string(), "t_b".to_string()],
+            },
+        );
+        save_repeat_state(&state_path, map);
+
+        let curr_failed = vec!["t_b".to_string(), "t_c".to_string()];
+        // Pruned/missing handle must not produce a delta referencing it.
+        assert!(
+            check_partial_delta_in(
+                &state_path,
+                &handles_dir,
+                cwd,
+                &cmd,
+                "new-sig",
+                &curr_failed
+            )
+            .is_none()
+        );
+
+        // Once the prior handle exists on disk, the delta is emitted normally.
+        fs::write(handles_dir.join("h-prior0000001.txt"), b"prior output").unwrap();
+        let delta = check_partial_delta_in(
+            &state_path,
+            &handles_dir,
+            cwd,
+            &cmd,
+            "new-sig",
+            &curr_failed,
+        )
+        .expect("expected partial delta when prior handle exists");
+        assert_eq!(delta.prior_handle, "h-prior0000001");
+        assert_eq!(delta.fixed, vec!["t_a"]);
+        assert_eq!(delta.unchanged, vec!["t_b"]);
+        assert_eq!(delta.new, vec!["t_c"]);
     }
 }
