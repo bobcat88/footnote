@@ -124,8 +124,44 @@ pub fn classify_command(cmd: &[String]) -> CommandFamily {
     }
 }
 
+#[cfg(test)]
+mod subcommand_tests {
+    use super::*;
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn subcommand_of_skips_value_flags_and_python_inline_code() {
+        assert_eq!(
+            subcommand_of(&argv("kubectl -n billing_prod get pods")),
+            Some("get")
+        );
+        assert_eq!(
+            subcommand_of(&argv("kubectl --namespace billing --context prod logs api")),
+            Some("logs")
+        );
+        assert_eq!(subcommand_of(&argv("git -C x status")), Some("status"));
+        assert_eq!(
+            subcommand_of(&argv("aws --profile prod --region us-east-1 s3 ls")),
+            Some("s3")
+        );
+        assert_eq!(
+            subcommand_of(&argv("docker -H tcp://host:2375 --context remote ps")),
+            Some("ps")
+        );
+        assert_eq!(subcommand_of(&argv("gh -R org/repo pr list")), Some("pr"));
+        assert_eq!(subcommand_of(&argv("python -c secret_val")), None);
+        assert_eq!(subcommand_of(&argv("python3 -csecret_val")), None);
+        assert_eq!(subcommand_of(&argv("python3 -W ignore -c secret_val")), None);
+        assert_eq!(subcommand_of(&argv("python -m pytest")), Some("pytest"));
+    }
+}
+
 /// The subcommand of `cmd`: its first argument that is not an option, skipping the values of the global options that
-/// take one, so `git -C <dir> status` is `status` and `cargo +nightly test` is `test`.
+/// take one, so `git -C <dir> status` is `status`, `kubectl -n <ns> get` is `get`, and `cargo +nightly test` is `test`.
+/// Returns `None` for inline Python (`python -c ...`) so code is never treated as a subcommand.
 #[must_use]
 pub fn subcommand_of(cmd: &[String]) -> Option<&str> {
     let bin = Path::new(cmd.first()?)
@@ -133,6 +169,7 @@ pub fn subcommand_of(cmd: &[String]) -> Option<&str> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let is_python = matches!(bin.as_str(), "python" | "python3" | "py");
     let takes_value: &[&str] = match bin.as_str() {
         "git" => &[
             "-C",
@@ -141,12 +178,136 @@ pub fn subcommand_of(cmd: &[String]) -> Option<&str> {
             "--work-tree",
             "--namespace",
             "--config-env",
+            "--exec-path",
+            "--super-prefix",
         ],
-        "cargo" => &["-C", "--config", "-Z"],
+        "cargo" => &["-C", "--config", "-Z", "--color"],
+        "kubectl" => &[
+            "-n",
+            "--namespace",
+            "--context",
+            "--cluster",
+            "--user",
+            "--kubeconfig",
+            "--server",
+            "-s",
+            "--as",
+            "--as-group",
+            "--as-uid",
+            "--token",
+            "--certificate-authority",
+            "--client-certificate",
+            "--client-key",
+            "--cache-dir",
+            "--tls-server-name",
+            "--request-timeout",
+            "-l",
+            "--selector",
+            "-o",
+            "--output",
+            "-v",
+            "--v",
+        ],
+        "docker" => &[
+            "-H",
+            "--host",
+            "-c",
+            "--context",
+            "--config",
+            "-l",
+            "--log-level",
+            "--tlscacert",
+            "--tlscert",
+            "--tlskey",
+        ],
+        "aws" => &[
+            "--profile",
+            "--region",
+            "--output",
+            "--endpoint-url",
+            "--cli-read-timeout",
+            "--cli-connect-timeout",
+            "--query",
+            "--color",
+            "--ca-bundle",
+        ],
+        "gh" => &["-R", "--repo", "--hostname"],
+        "helm" => &[
+            "-n",
+            "--namespace",
+            "--kube-context",
+            "--kubeconfig",
+            "--kube-apiserver",
+            "--kube-as-user",
+            "--kube-as-group",
+            "--kube-ca-file",
+            "--kube-token",
+            "--registry-config",
+            "--repository-cache",
+            "--repository-config",
+        ],
+        "gcloud" => &[
+            "--project",
+            "--configuration",
+            "--account",
+            "--format",
+            "--impersonate-service-account",
+            "--verbosity",
+        ],
+        "az" => &["--subscription", "-o", "--output", "--query"],
+        "terraform" => &["-chdir"],
+        "uv" => &[
+            "-p",
+            "--python",
+            "--directory",
+            "--project",
+            "-C",
+            "--cache-dir",
+            "--config-file",
+            "--color",
+        ],
+        "python" | "python3" | "py" => &["-W", "-X", "--check-hash-based-pycs"],
+        "make" => &[
+            "-C",
+            "-f",
+            "--file",
+            "--makefile",
+            "-j",
+            "--jobs",
+            "-I",
+            "--include-dir",
+            "-o",
+            "-W",
+        ],
+        "just" => &[
+            "-f",
+            "--justfile",
+            "-d",
+            "--working-directory",
+            "--dotenv-path",
+            "--dotenv-filename",
+            "--set",
+            "--color",
+        ],
+        "npm" | "pnpm" | "yarn" | "bun" => &[
+            "-C",
+            "--dir",
+            "--prefix",
+            "--cwd",
+            "--filter",
+            "-F",
+            "--workspace",
+            "-w",
+            "--config",
+        ],
+        "wrangler" => &["-c", "--config", "-e", "--env"],
         _ => &[],
     };
     let mut args = cmd.iter().skip(1);
     while let Some(a) = args.next() {
+        if is_python && (a == "-c" || a.starts_with("-c")) {
+            return None;
+        }
         if takes_value.contains(&a.as_str()) {
             args.next();
             continue;

@@ -9,6 +9,7 @@ use crate::usage::gain::{
     MISSED_INDEX_MAX_BYTES, MissedCall, MissedEvent, MissedFileState, lean_ledger_from_lines,
     missed_line_typed, missed_line_value, missed_with_sources, read_missed_index, scan_missed_line,
 };
+use crate::usage::missed::MISSED_FORMAT;
 use crate::usage::parsers::{
     Parse, antigravity_line, claude_line, claude_reply_value, codex_line, dsh_line,
 };
@@ -2172,7 +2173,7 @@ fn gain_missed_never_persists_raw_command_text_and_drops_format_2_cache() {
     ] {
         assert!(!cache.contains(leaked), "{leaked} leaked into {cache}");
     }
-    assert!(cache.contains("\"format\":3"), "{cache}");
+    assert!(cache.contains(&format!("\"format\":{MISSED_FORMAT}")), "{cache}");
     assert!(cache.contains("\"prefix\":\"git status\""), "{cache}");
     assert!(cache.contains("\"prefix\":\"curl\""), "{cache}");
     assert!(cache.contains("\"covered\":true"), "{cache}");
