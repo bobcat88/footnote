@@ -907,7 +907,23 @@ fn run_code(cli: &Cli) -> Result<Value> {
             root,
             limit,
         } => footnote_code::unresolved(&code_db_fresh(root)?, target, *limit),
-        Action::CodeDead { root } => code_dead_command(root),
+        Action::CodeDead {
+            root,
+            path,
+            confidence,
+            status,
+            limit,
+            offset,
+        } => code_dead_command(
+            root,
+            &footnote_code::DeadSymbolsOptions {
+                path: path.clone(),
+                confidence: confidence.clone(),
+                status: status.clone(),
+                limit: *limit,
+                offset: *offset,
+            },
+        ),
         Action::Trace {
             name,
             cut,
@@ -1497,14 +1513,17 @@ fn code_map_command(root: &Path, depth: usize, block: Option<&str>, io: bool) ->
 }
 
 #[cfg(feature = "code")]
-pub(crate) fn code_dead_command(root: &Path) -> Result<Value> {
+pub(crate) fn code_dead_command(
+    root: &Path,
+    opts: &footnote_code::DeadSymbolsOptions,
+) -> Result<Value> {
     let (abs, db) = (canonical(root)?, code_db_fresh(root)?);
     let report = footnote_code::cobol_dead_candidates(&db, &abs)?;
     let mut v = serde_json::to_value(report)?;
     // The language-agnostic pass (#1153) beside the COBOL report, which keeps its keys.
     let (syms, variant_inputs) = crate::code_pool::global_pool().with_conn(&db, |c| {
         Ok((
-            footnote_code::dead_symbols(c, 200)?,
+            footnote_code::dead_symbols_with(c, opts)?,
             footnote_code::query_variant_inputs(c)?,
         ))
     })?;

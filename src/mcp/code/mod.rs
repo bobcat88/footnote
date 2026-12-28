@@ -121,6 +121,10 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
     let kind_arg = optional_text(args, "kind", 32)?;
     let base = base_ref_arg(args)?;
     let cut = optional_bool_opt(args, "cut")?;
+    let path_arg = optional_text(args, "path", 300)?;
+    let confidence_arg = optional_text(args, "confidence", 32)?;
+    let status_arg = optional_text(args, "status", 32)?;
+    let offset_raw = args.get("offset").filter(|v| !v.is_null());
     if op != "impact" && base.is_some() {
         bail!("`base` is only supported for op=impact");
     }
@@ -129,6 +133,14 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
     }
     if op != "refactor" && (to.is_some() || kind_arg.is_some()) {
         bail!("`to` and `kind` are only supported for op=refactor");
+    }
+    if op != "dead"
+        && (path_arg.is_some()
+            || confidence_arg.is_some()
+            || status_arg.is_some()
+            || offset_raw.is_some())
+    {
+        bail!("`path`, `confidence`, `status`, and `offset` are only supported for op=dead");
     }
     let need = |what: &str| {
         let example = match op.as_str() {
@@ -191,8 +203,28 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
                 },
             )
         }
-        // Opt-in COBOL dead-code reachability analysis (#294).
-        "dead" => app::code_dead_command(&root),
+        // Dead-code reachability analysis (#294, #1153, #1165).
+        "dead" => {
+            let limit = number("limit", 200, 200)?;
+            let offset = match offset_raw {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| n <= 100_000)
+                    .context("`offset` must be an integer from 0 to 100000 for op=dead")?
+                    as usize,
+            };
+            app::code_dead_command(
+                &root,
+                &footnote_code::DeadSymbolsOptions {
+                    path: path_arg,
+                    confidence: confidence_arg,
+                    status: status_arg,
+                    limit,
+                    offset,
+                },
+            )
+        }
         // Read-only what-if deletion analysis (#1153): breaking callers, possible callers, and newly orphaned definitions.
         "trace" => {
             let sym = need("a symbol name")?;

@@ -1380,12 +1380,47 @@ fn tool_is_error_does_not_fail_outer_tools_call_span() {
 fn classify_tool_error_separates_client_and_internal_errors() {
     assert_eq!(classify_tool_error("memory 999 not found"), "not_found");
     assert_eq!(
+        classify_tool_error("no code graph at /tmp/sub/code.db; run `footnote code-index` first"),
+        "not_found"
+    );
+    assert_eq!(
         classify_tool_error("missing required field: body"),
         "invalid_input"
     );
     assert_eq!(classify_tool_error("unknown tool: foo"), "invalid_input");
-    assert_eq!(classify_tool_error("database is locked"), "internal");
-    assert_eq!(classify_tool_error("I/O error writing index"), "internal");
+    for msg in [
+        "`base` is only supported for op=impact",
+        "`cut` is only supported for op=trace",
+        "`to` and `kind` are only supported for op=refactor",
+        "array `target` is only supported for op=outline, read, symbol, impact, or search",
+        "`base` applies only to diff impact (omit `target` or set `target=\"diff\"`)",
+        r#"op=symbol needs `target`, a symbol name; e.g. {"op":"symbol","target":"my_function"}"#,
+        "op=refactor needs `to` (new symbol name or destination path)",
+        "op=trace requires `cut: true` (for callers only, use op=impact)",
+        "`target` array must not be empty",
+        "`target` array items must not be empty",
+        "`target` array exceeds max 20 items",
+        "`target` item exceeds 300 bytes",
+        "`base` exceeds 500 characters",
+        "error: response exceeds the 256k byte limit; narrow the request",
+        "`limit` must be 1 to 200 for op=outline; e.g. {\"op\":\"outline\",\"limit\":150}",
+        "`limit` must be 1..50 (got 500)",
+        "use only one of `body` and `targeted`",
+        "`kind=move` disagrees with prefix in target `rename:foo`",
+        "git:show disallowed raw blob target: abc123",
+        "git:log disallowed flag --exec",
+        "/tmp/other is not a project Footnote knows: run `footnote code-index` or start an agent session there and try again",
+    ] {
+        assert_eq!(classify_tool_error(msg), "invalid_input", "{msg}");
+    }
+    for msg in [
+        "database is locked",
+        "I/O error writing index",
+        "code graph corrupt: malformed b-tree",
+        "worker thread panicked",
+    ] {
+        assert_eq!(classify_tool_error(msg), "internal", "{msg}");
+    }
 }
 
 #[test]

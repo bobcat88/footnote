@@ -10,9 +10,10 @@
 //! references. Reached only from tests: `test-only`. Not reached at all: `unreferenced` (no reference), or `unreachable`
 //! (referenced, but only from dead code).
 
+use crate::dead_heuristics::{self, SourceCache};
 use crate::origin;
 use crate::query::{edges_rule, impact_in, impact_target, is_test_caller};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -267,69 +268,370 @@ fn status_rank(status: &str) -> u8 {
     }
 }
 
+/// Whether source-level framework/attribute/export heuristics promote a definition to a production root.
+fn promote_source_root(d: &Def, cache: &mut SourceCache<'_>) -> bool {
+    if d.path.ends_with(".rs") && d.kind == "function" {
+        let Some(file) = cache.get(&d.path) else {
+            return false;
+        };
+        return dead_heuristics::has_pyo3_fn_attr(file, d.line)
+            || dead_heuristics::is_in_pymethods_impl(file, d.line)
+            || file.wrap_pyfunction_names().contains(&d.name)
+            || file.serde_clap_callbacks().contains(&d.name);
+    }
+    if dead_heuristics::is_js_ts_path(&d.path) {
+        let Some(file) = cache.get(&d.path) else {
+            return false;
+        };
+        if dead_heuristics::source_line_has_export(file, d.line) {
+            return true;
+        }
+        if !dead_heuristics::is_nextjs_app_router_file(&d.path) {
+            return false;
+        }
+        return dead_heuristics::file_default_exports(file, &d.name)
+            || (dead_heuristics::APP_ROUTER_CONVENTIONS.contains(&d.name.as_str())
+                && dead_heuristics::file_exports_convention(file, &d.name));
+    }
+    if d.path.ends_with(".py") && d.kind == "function" {
+        let Some(file) = cache.get(&d.path) else {
+            return false;
+        };
+        return dead_heuristics::has_pydantic_decorator(file, d.line);
+    }
+    false
+}
+
+/// Extra source- and graph-based `perhaps` reasons beyond [`possible_use`] (#1164).
+fn heuristic_reasons(
+    d: &Def,
+    live_siblings: &HashSet<(&str, &str, &str, bool)>,
+    mock_patched: &HashSet<String>,
+    cache: &mut SourceCache<'_>,
+) -> Vec<String> {
+    let mut extra = Vec::new();
+    if live_siblings.contains(&(d.path.as_str(), d.name.as_str(), d.kind.as_str(), d.method)) {
+        extra.push("active sibling definition with same name is live".to_string());
+    }
+    if d.path.ends_with(".py") && mock_patched.contains(&d.name) {
+        extra.push("referenced as a string in unittest.mock.patch".to_string());
+    }
+    if d.path.ends_with(".rs")
+        && let Some(file) = cache.get(&d.path)
+    {
+        if dead_heuristics::has_cfg_attr(file, d.line) {
+            extra.push("gated by #[cfg(...)]".to_string());
+        }
+        if d.kind == "function" && dead_heuristics::is_in_trait_impl(file, d.line) {
+            extra.push("implements a Rust trait".to_string());
+        }
+        if d.kind == "value"
+            && d.scip.contains('#')
+            && let Some(derived) = dead_heuristics::enclosing_derived_field_trait(file, d.line)
+        {
+            extra.push(format!("field or variant of #[derive({derived})] type"));
+        }
+    }
+    extra
+}
+
+/// Filters and pagination for [`dead_symbols_with`].
+#[derive(Debug, Clone)]
+pub struct DeadSymbolsOptions {
+    /// Repo-relative path prefix filter (`\` normalized to `/`, leading `./` stripped).
+    pub path: Option<String>,
+    /// Confidence filter: `"likely"` or `"perhaps"`.
+    pub confidence: Option<String>,
+    /// Status filter: `"unreferenced"`, `"unreachable"`, or `"test-only"`.
+    pub status: Option<String>,
+    /// Maximum number of findings returned.
+    pub limit: usize,
+    /// Number of ranked findings skipped before taking `limit`.
+    pub offset: usize,
+}
+
+impl Default for DeadSymbolsOptions {
+    fn default() -> Self {
+        Self {
+            path: None,
+            confidence: None,
+            status: None,
+            limit: 200,
+            offset: 0,
+        }
+    }
+}
+
+/// Normalize a repo-relative path prefix for dead-symbol filtering: converts `\` to `/`,
+/// strips leading `./` segments, and records whether a trailing `/` requires a directory match.
+fn normalize_path_prefix(raw: &str) -> Option<(String, bool)> {
+    let norm = raw.trim().replace('\\', "/");
+    let mut s = norm.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    if s.is_empty() || s == "." {
+        return None;
+    }
+    let dir_only = s.ends_with('/');
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((trimmed.to_string(), dir_only))
+}
+
+fn path_matches_prefix(file_path: &str, prefix: &str, dir_only: bool) -> bool {
+    if dir_only {
+        file_path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        file_path == prefix
+            || file_path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
 /// Definitions no production root reaches, with the test-only and unreferenced split and a confidence per finding.
 /// `limit` caps the list; the counts cover all of it.
 pub fn dead_symbols(c: &Connection, limit: usize) -> Result<Value> {
+    dead_symbols_with(
+        c,
+        &DeadSymbolsOptions {
+            limit,
+            ..DeadSymbolsOptions::default()
+        },
+    )
+}
+
+/// Filtered and paginated variant of [`dead_symbols`]. Filters are applied before `offset`/`limit`,
+/// and `counts` covers every finding that matches the filters.
+pub fn dead_symbols_with(c: &Connection, opts: &DeadSymbolsOptions) -> Result<Value> {
+    let conf_filter = match opts
+        .confidence
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some("likely") => Some("likely"),
+        Some("perhaps") => Some("perhaps"),
+        Some(other) => {
+            bail!("invalid `confidence` filter {other:?}: expected \"likely\" or \"perhaps\"")
+        }
+    };
+    let status_filter = match opts
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some("unreferenced") => Some("unreferenced"),
+        Some("unreachable") => Some("unreachable"),
+        Some("test-only") => Some("test-only"),
+        Some(other) => bail!(
+            "invalid `status` filter {other:?}: expected \"unreferenced\", \"unreachable\", or \"test-only\""
+        ),
+    };
+    let path_filter = opts.path.as_deref().and_then(normalize_path_prefix);
+
     let defs = load_defs(c)?;
     let links = load_links(c, &defs)?;
     let (name_only, guessed) = name_only_evidence(c)?;
-    let prod_roots = defs.iter().filter(|(id, d)| {
-        !d.test && (is_entry_point(d) || is_implicit_hook(d) || links.module_prod.contains(*id))
-    });
-    let live = reach(prod_roots.map(|(id, _)| *id), &links.calls);
+    let root_buf = dead_heuristics::load_root(c);
+    let mut cache = SourceCache::new(root_buf.as_deref());
+    let mut prod_roots: HashSet<i64> = defs
+        .iter()
+        .filter(|(id, d)| {
+            !d.test && (is_entry_point(d) || is_implicit_hook(d) || links.module_prod.contains(*id))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let mut live = reach(prod_roots.iter().copied(), &links.calls);
+
+    if cache.has_root() {
+        let mut promoted = false;
+        let mut maybe_roots: Vec<i64> = defs
+            .iter()
+            .filter(|(id, d)| !d.test && !live.contains(id) && !is_scip_noise(d))
+            .map(|(id, _)| *id)
+            .collect();
+        maybe_roots
+            .sort_unstable_by(|a, b| (defs[a].path.as_str(), a).cmp(&(defs[b].path.as_str(), b)));
+        for id in maybe_roots {
+            if promote_source_root(&defs[&id], &mut cache) {
+                prod_roots.insert(id);
+                promoted = true;
+            }
+        }
+        if promoted {
+            live = reach(prod_roots.iter().copied(), &links.calls);
+        }
+    }
+
     let test_roots = defs
         .iter()
         .filter(|(id, d)| d.test || links.module_test.contains(*id))
         .map(|(id, _)| *id);
     let test_reach = reach(test_roots, &links.calls);
 
-    let ids: Vec<i64> = defs
+    let mut ids: Vec<i64> = defs
         .iter()
         .filter(|(id, d)| !d.test && !live.contains(id) && !is_scip_noise(d))
         .map(|(id, _)| *id)
         .collect();
+    ids.sort_unstable_by(|a, b| (defs[a].path.as_str(), a).cmp(&(defs[b].path.as_str(), b)));
+
+    let live_siblings: HashSet<(&str, &str, &str, bool)> = live
+        .iter()
+        .filter_map(|id| defs.get(id))
+        .filter(|d| !d.test)
+        .map(|d| (d.path.as_str(), d.name.as_str(), d.kind.as_str(), d.method))
+        .collect();
+    let mock_patched = if cache.has_root() && ids.iter().any(|id| defs[id].path.ends_with(".py")) {
+        dead_heuristics::scan_python_mock_patches(c, &cache)
+    } else {
+        HashSet::new()
+    };
+
+    let mut why_map: HashMap<i64, Vec<String>> = HashMap::with_capacity(ids.len());
+    for &id in &ids {
+        let d = &defs[&id];
+        let mut why = possible_use(d, &name_only, guessed.contains(&id));
+        why.extend(heuristic_reasons(
+            d,
+            &live_siblings,
+            &mock_patched,
+            &mut cache,
+        ));
+        why_map.insert(id, why);
+    }
+
+    // Propagate `perhaps` from callers to `unreachable` callees so private helpers/constants
+    // used only by possibly-live code (trait methods, #[cfg] items, mocked functions) are not
+    // reported as `likely` dead.
+    let mut perhaps_queue: VecDeque<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| !why_map[id].is_empty())
+        .collect();
+    let mut perhaps_seen: HashSet<i64> = perhaps_queue.iter().copied().collect();
+    while let Some(caller) = perhaps_queue.pop_front() {
+        for &callee in links.calls.get(&caller).into_iter().flatten() {
+            if !why_map.contains_key(&callee)
+                || test_reach.contains(&callee)
+                || !links.referenced.contains(&callee)
+            {
+                continue;
+            }
+            if let Some(why) = why_map.get_mut(&callee)
+                && perhaps_seen.insert(callee)
+            {
+                why.push("called only from possibly-live code".to_string());
+                perhaps_queue.push_back(callee);
+            }
+        }
+    }
+
     let (mut likely, mut perhaps, mut unreferenced, mut unreachable, mut test_only) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
-    let mut ranked = Vec::with_capacity(ids.len());
+    let mut dedup: HashMap<(&str, i64, &str, &str, &str), Vec<String>> = HashMap::new();
     for id in &ids {
         let d = &defs[id];
+        if let Some((ref prefix, dir_only)) = path_filter
+            && !path_matches_prefix(&d.path, prefix, dir_only)
+        {
+            continue;
+        }
         let status = if test_reach.contains(id) {
-            test_only += 1;
             "test-only"
         } else if links.referenced.contains(id) {
-            unreachable += 1;
             "unreachable"
         } else {
-            unreferenced += 1;
             "unreferenced"
         };
-        let why = possible_use(d, &name_only, guessed.contains(id));
+        if let Some(want) = status_filter
+            && status != want
+        {
+            continue;
+        }
+        let why = why_map.remove(id).unwrap_or_default();
+        let entry = dedup
+            .entry((
+                d.path.as_str(),
+                d.line,
+                d.name.as_str(),
+                d.kind.as_str(),
+                status,
+            ))
+            .or_default();
+        for w in why {
+            if !entry.contains(&w) {
+                entry.push(w);
+            }
+        }
+    }
+    let mut ranked = Vec::with_capacity(dedup.len());
+    for ((path, line, name, kind, status), why) in dedup {
         let is_likely = why.is_empty();
+        let conf = if is_likely { "likely" } else { "perhaps" };
+        if let Some(want) = conf_filter
+            && conf != want
+        {
+            continue;
+        }
         if is_likely {
             likely += 1;
         } else {
             perhaps += 1;
         }
+        match status {
+            "test-only" => test_only += 1,
+            "unreachable" => unreachable += 1,
+            _ => unreferenced += 1,
+        }
         let key = (
             u8::from(!is_likely),
             status_rank(status),
-            u8::from(d.kind != "function"),
-            d.path.as_str(),
-            d.line,
-            d.name.as_str(),
+            u8::from(kind != "function"),
+            kind,
+            path,
+            line,
+            name,
         );
-        ranked.push((key, finding(d, status, &why)));
+        let f = json!({
+            "name": name,
+            "kind": kind,
+            "path": path,
+            "line": line,
+            "status": status,
+            "confidence": if is_likely { "likely" } else { "perhaps" },
+            "why": why,
+        });
+        ranked.push((key, f));
     }
+    let filtered_total = ranked.len();
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
-    let findings: Vec<Value> = ranked.into_iter().take(limit).map(|(_, f)| f).collect();
+    let findings: Vec<Value> = ranked
+        .into_iter()
+        .skip(opts.offset)
+        .take(opts.limit)
+        .map(|(_, f)| f)
+        .collect();
+    let truncated = opts.offset.saturating_add(findings.len()) < filtered_total;
     Ok(json!({
         "origin": origin(c)?,
         "findings": findings,
         "counts": {
-            "found": ids.len(), "likely": likely, "perhaps": perhaps,
+            "found": filtered_total, "likely": likely, "perhaps": perhaps,
             "unreferenced": unreferenced, "unreachable": unreachable, "test_only": test_only,
         },
-        "truncated": ids.len() > limit,
+        "offset": opts.offset,
+        "limit": opts.limit,
+        "truncated": truncated,
         "note": "Read-only. `likely`: no use in the graph and no name-only evidence. `perhaps`: a use is still possible; see `why`. Check before deleting.",
     }))
 }
@@ -377,6 +679,7 @@ pub fn trace_cut(
     // Walk the callees of what goes: a callee with no caller left once the removed set is gone is orphaned too.
     let mut removed: HashSet<i64> = seeds.iter().copied().collect();
     let mut queue: VecDeque<i64> = seeds.iter().copied().collect();
+    let mut seen_orphans: HashSet<(&str, i64, &str, &str)> = HashSet::new();
     let mut orphaned = Vec::new();
     while let Some(id) = queue.pop_front() {
         let callees: Vec<i64> = c
@@ -387,9 +690,14 @@ pub fn trace_cut(
             .collect::<rusqlite::Result<_>>()?;
         for d_id in callees {
             let Some(d) = defs.get(&d_id) else { continue };
-            // Skip already-removed symbols, roots (public/exported, `main`, test definitions), and implicit lifecycle
-            // hooks so they are neither reported as orphaned nor cascaded into their callees.
-            if removed.contains(&d_id) || d.test || is_entry_point(d) || is_implicit_hook(d) {
+            // Skip already-removed symbols, SCIP metadata noise, roots (public/exported, `main`, test definitions),
+            // and implicit lifecycle hooks so they are neither reported as orphaned nor cascaded into their callees.
+            if removed.contains(&d_id)
+                || is_scip_noise(d)
+                || d.test
+                || is_entry_point(d)
+                || is_implicit_hook(d)
+            {
                 continue;
             }
             let callers: Vec<Option<i64>> = c
@@ -403,10 +711,12 @@ pub fn trace_cut(
             if !only_removed {
                 continue;
             }
-            let why = possible_use(d, &name_only, guessed.contains(&d_id));
-            let mut item = finding(d, "orphaned", &why);
-            item["via"] = json!(defs[&id].name);
-            orphaned.push((d.path.clone(), d.line, item));
+            if seen_orphans.insert((d.path.as_str(), d.line, d.name.as_str(), d.kind.as_str())) {
+                let why = possible_use(d, &name_only, guessed.contains(&d_id));
+                let mut item = finding(d, "orphaned", &why);
+                item["via"] = json!(defs[&id].name);
+                orphaned.push((d.path.clone(), d.line, item));
+            }
             removed.insert(d_id);
             queue.push_back(d_id);
         }
@@ -528,7 +838,19 @@ mod tests {
                 .contains("unresolved call"),
             "{v}"
         );
-        assert_eq!(v["counts"]["perhaps"], 1, "{v}");
+        // `dead_b` is unreachable and called only by `dead_a`, so `perhaps` propagates to it too (#1164).
+        let dead_b = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "dead_b")
+            .unwrap();
+        assert_eq!(dead_b["confidence"], "perhaps", "{v}");
+        assert!(
+            has_why(dead_b, "called only from possibly-live code"),
+            "{v}"
+        );
+        assert_eq!(v["counts"]["perhaps"], 2, "{v}");
     }
 
     #[test]
@@ -1001,5 +1323,902 @@ fn main() {
             assert_eq!(f["confidence"], "likely", "{v}");
             assert!(f["why"].as_array().unwrap().is_empty(), "{v}");
         }
+    }
+
+    #[test]
+    fn trace_cut_skips_scip_noise_and_does_not_cascade_through_it() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES (1, 'pkg/__init__.py', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 'scip-python python pkg 0.1 pkg/mod.entry().', 'entry', 'function', 'def entry():', 1, 10, 12),
+                (2, 'scip-python python pkg 0.1 pkg/mod.entry().(self)', '', 'other', '', 1, 10, 10),
+                (3, 'scip-python python pkg 0.1 pkg/__init__:', '', 'other', '', 1, 1, 1),
+                (4, 'scip-python python pkg 0.1 pkg/mod.behind_noise().', '_behind_noise', 'function', 'def _behind_noise():', 1, 20, 22),
+                (5, 'scip-python python pkg 0.1 pkg/mod._real_orphan().', '_real_orphan', 'function', 'def _real_orphan():', 1, 30, 32);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 11, 1, 'resolved'),
+                (3, 1, 11, 1, 'resolved'),
+                (4, 1, 1, 3, 'resolved'),
+                (5, 1, 12, 1, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = trace_cut(&c, Path::new("unused.db"), "entry", 3, 50).unwrap();
+        let names: Vec<&str> = v["orphaned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["_real_orphan"], "{v}");
+        assert_eq!(v["counts"]["orphaned"], 1, "{v}");
+    }
+
+    #[test]
+    fn duplicate_symbol_rows_are_deduped_in_dead_symbols_and_trace_cut() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/app.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_live', 'live', 'function', 'pub fn live()', 1, 1, 5),
+                (2, 's_dead_1', 'dup_dead', 'function', 'fn dup_dead()', 1, 10, 12),
+                (3, 's_dead_2', 'dup_dead', 'function', 'fn dup_dead()', 1, 10, 12),
+                (4, 's_orph_1', 'dup_orphan', 'function', 'fn dup_orphan()', 1, 20, 22),
+                (5, 's_orph_2', 'dup_orphan', 'function', 'fn dup_orphan()', 1, 20, 22);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (4, 1, 2, 1, 'resolved'),
+                (5, 1, 2, 1, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let dead = dead_symbols(&c, 50).unwrap();
+        let dead_names: Vec<&str> = dead["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(dead_names, vec!["dup_dead"], "{dead}");
+        assert_eq!(dead["counts"]["found"], 1, "{dead}");
+        assert_eq!(dead["counts"]["likely"], 1, "{dead}");
+        assert_eq!(dead["counts"]["unreferenced"], 1, "{dead}");
+
+        let cut = trace_cut(&c, Path::new("unused.db"), "live", 3, 50).unwrap();
+        let orphan_names: Vec<&str> = cut["orphaned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(orphan_names, vec!["dup_orphan"], "{cut}");
+        assert_eq!(cut["counts"]["orphaned"], 1, "{cut}");
+    }
+
+    fn db_with_root(root: &Path) -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute("INSERT INTO meta VALUES ('origin', 'resolved')", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO meta VALUES ('root', ?1)",
+            [root.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        c
+    }
+
+    fn finding_by<'a>(v: &'a Value, name: &str, line: i64) -> Option<&'a Value> {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name && f["line"] == line)
+    }
+
+    fn has_why(f: &Value, needle: &str) -> bool {
+        f["why"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains(needle)))
+    }
+
+    #[test]
+    fn perhaps_propagates_transitively_to_unreachable_callees() {
+        // No `meta root`: pure graph propagation.
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/bot.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_hook', 'default', 'function', 'fn default() -> Self', 1, 1, 3),
+                (2, 's_helper', 'sub_args_for_job', 'function', 'fn sub_args_for_job()', 1, 5, 7),
+                (3, 's_const', 'TELEGRAM_MAX_MESSAGE_CHARS', 'value', 'const TELEGRAM_MAX_MESSAGE_CHARS: usize', 1, 9, 9),
+                (4, 's_dead_root', 'truly_dead', 'function', 'fn truly_dead()', 1, 11, 13),
+                (5, 's_dead_leaf', 'truly_dead_leaf', 'function', 'fn truly_dead_leaf()', 1, 15, 17);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 2, 1, 'resolved'),
+                (3, 1, 6, 2, 'resolved'),
+                (5, 1, 12, 4, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        for (name, line) in [("sub_args_for_job", 5), ("TELEGRAM_MAX_MESSAGE_CHARS", 9)] {
+            let f = finding_by(&v, name, line).unwrap_or_else(|| panic!("missing {name}: {v}"));
+            assert_eq!(f["status"], "unreachable", "{v}");
+            assert_eq!(f["confidence"], "perhaps", "{v}");
+            assert!(has_why(f, "called only from possibly-live code"), "{v}");
+        }
+        // Negative: callees of a `likely` dead caller stay `likely`.
+        let leaf = finding_by(&v, "truly_dead_leaf", 15).unwrap();
+        assert_eq!(leaf["status"], "unreachable", "{v}");
+        assert_eq!(leaf["confidence"], "likely", "{v}");
+    }
+
+    #[test]
+    fn cfg_sibling_live_and_cfg_attr_downgrade_to_perhaps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/plat.rs"),
+            "fn main() { os_call(); }
+#[cfg(unix)]
+fn os_call() {}
+#[cfg(windows)]
+fn os_call() {}
+#[cfg(feature = \"extra\")]
+fn gated_only() {}
+fn plain_dead() {}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/plat.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_main', 'main', 'function', 'fn main()', 1, 1, 1),
+                (2, 's_os_u', 'os_call', 'function', 'fn os_call()', 1, 3, 3),
+                (3, 's_os_w', 'os_call', 'function', 'fn os_call()', 1, 5, 5),
+                (4, 's_gated', 'gated_only', 'function', 'fn gated_only()', 1, 7, 7),
+                (5, 's_plain', 'plain_dead', 'function', 'fn plain_dead()', 1, 8, 8);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 1, 1, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        let win_os = finding_by(&v, "os_call", 5).expect("inactive cfg sibling");
+        assert_eq!(win_os["confidence"], "perhaps", "{v}");
+        assert!(has_why(win_os, "active sibling definition"), "{v}");
+        assert!(has_why(win_os, "gated by #[cfg(...)]"), "{v}");
+
+        let gated = finding_by(&v, "gated_only", 7).expect("gated_only");
+        assert_eq!(gated["confidence"], "perhaps", "{v}");
+        assert!(has_why(gated, "gated by #[cfg(...)]"), "{v}");
+
+        let plain = finding_by(&v, "plain_dead", 8).expect("plain_dead");
+        assert_eq!(plain["confidence"], "likely", "{v}");
+    }
+
+    #[test]
+    fn rust_trait_impl_methods_and_callees_are_perhaps_while_inherent_impl_stays_likely() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/traits.rs"),
+            "struct S;
+trait MyTrait { fn run(); }
+impl MyTrait for S {
+    fn run() {
+        trait_helper();
+    }
+}
+fn trait_helper() {}
+impl<T: for<'a> Fn(&'a u8)> Generic<T> {
+    fn inherent_hrtb() {}
+}
+fn free_after_trait() {}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/traits.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_run', 'run', 'function', 'fn run()', 1, 4, 6),
+                (2, 's_th', 'trait_helper', 'function', 'fn trait_helper()', 1, 8, 8),
+                (3, 's_hrtb', 'inherent_hrtb', 'function', 'fn inherent_hrtb()', 1, 10, 10),
+                (4, 's_free', 'free_after_trait', 'function', 'fn free_after_trait()', 1, 12, 12);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 5, 1, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        let run = finding_by(&v, "run", 4).unwrap();
+        assert_eq!(run["confidence"], "perhaps", "{v}");
+        assert!(has_why(run, "implements a Rust trait"), "{v}");
+
+        let helper = finding_by(&v, "trait_helper", 8).unwrap();
+        assert_eq!(helper["confidence"], "perhaps", "{v}");
+        assert!(
+            has_why(helper, "called only from possibly-live code"),
+            "{v}"
+        );
+
+        // Negative: HRTB `for<'a>` inside generic params is an inherent impl, not a trait impl.
+        assert_eq!(
+            finding_by(&v, "inherent_hrtb", 10).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+        assert_eq!(
+            finding_by(&v, "free_after_trait", 12).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn rust_serde_clap_derives_and_callbacks_are_handled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/cfg.rs"),
+            "#[derive(
+    Debug,
+    Deserialize,
+)]
+struct Config {
+    #[serde(default = \"default_port\")]
+    port: u16,
+}
+#[derive(Debug, Clone)]
+struct Plain {
+    unused_field: u8,
+}
+fn default_port() -> u16 {
+    port_helper()
+}
+fn port_helper() -> u16 { 8080 }
+#[derive(Parser)]
+struct Cli {
+    #[arg(long, value_parser = parse_mode)]
+    mode: String,
+}
+fn parse_mode(s: &str) -> Result<String, String> { Ok(s.into()) }
+// #[serde(default = \"commented_cb\")]
+fn commented_cb() {}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/cfg.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 'rust-analyzer cargo p 0.1 cfg/Config#port.', 'port', 'value', 'port: u16', 1, 7, 7),
+                (2, 'rust-analyzer cargo p 0.1 cfg/Plain#unused_field.', 'unused_field', 'value', 'unused_field: u8', 1, 11, 11),
+                (3, 's_dp', 'default_port', 'function', 'fn default_port() -> u16', 1, 13, 15),
+                (4, 's_ph', 'port_helper', 'function', 'fn port_helper() -> u16', 1, 16, 16),
+                (5, 'rust-analyzer cargo p 0.1 cfg/Cli#mode.', 'mode', 'value', 'mode: String', 1, 20, 20),
+                (6, 's_pm', 'parse_mode', 'function', 'fn parse_mode(s: &str)', 1, 22, 22),
+                (7, 's_cc', 'commented_cb', 'function', 'fn commented_cb()', 1, 24, 24);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (4, 1, 14, 3, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        let port = finding_by(&v, "port", 7).unwrap();
+        assert_eq!(port["confidence"], "perhaps", "{v}");
+        assert!(has_why(port, "Deserialize"), "{v}");
+
+        let mode = finding_by(&v, "mode", 20).unwrap();
+        assert_eq!(mode["confidence"], "perhaps", "{v}");
+        assert!(has_why(mode, "Parser"), "{v}");
+
+        // Negative: `#[derive(Debug, Clone)]` does not downgrade struct fields.
+        assert_eq!(
+            finding_by(&v, "unused_field", 11).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+
+        // Promoted to prod_roots: `default_port`, its callee `port_helper`, and `parse_mode` are live.
+        assert!(finding_by(&v, "default_port", 13).is_none(), "{v}");
+        assert!(finding_by(&v, "port_helper", 16).is_none(), "{v}");
+        assert!(finding_by(&v, "parse_mode", 22).is_none(), "{v}");
+
+        // Negative: callback mentioned only inside a `//` comment is NOT promoted.
+        assert_eq!(
+            finding_by(&v, "commented_cb", 24).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn pyo3_roots_keep_functions_methods_and_helpers_live() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/py.rs"),
+            "#[pymodule]
+fn my_mod() {
+    m.add_function(wrap_pyfunction!(wrapped_fn, m));
+}
+#[pyfunction]
+fn py_fn() { py_helper(); }
+fn py_helper() {}
+fn wrapped_fn() {}
+#[pymethods]
+impl PyObj {
+    fn exposed(&self) {}
+}
+fn not_pyo3() {}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/py.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_mod', 'my_mod', 'function', 'fn my_mod()', 1, 2, 4),
+                (2, 's_fn', 'py_fn', 'function', 'fn py_fn()', 1, 6, 6),
+                (3, 's_help', 'py_helper', 'function', 'fn py_helper()', 1, 7, 7),
+                (4, 's_wrap', 'wrapped_fn', 'function', 'fn wrapped_fn()', 1, 8, 8),
+                (5, 's_exp', 'exposed', 'function', 'fn exposed(&self)', 1, 11, 11),
+                (6, 's_dead', 'not_pyo3', 'function', 'fn not_pyo3()', 1, 13, 13);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (3, 1, 6, 2, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        for (name, line) in [
+            ("my_mod", 2),
+            ("py_fn", 6),
+            ("py_helper", 7),
+            ("wrapped_fn", 8),
+            ("exposed", 11),
+        ] {
+            assert!(
+                finding_by(&v, name, line).is_none(),
+                "{name} should be live: {v}"
+            );
+        }
+        assert_eq!(
+            finding_by(&v, "not_pyo3", 13).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn nextjs_app_router_exports_and_missing_export_signature_are_promoted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("app/api/items")).unwrap();
+        std::fs::write(
+            dir.path().join("app/api/items/route.ts"),
+            "export async function GET() { return formatResp(); }
+function formatResp() { return 1; }
+function POST() { return 2; }
+async function DELETE() { return 3; }
+export { DELETE };
+function unusedRouteHelper() { return 4; }
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'app/api/items/route.ts', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_get', 'GET', 'function', 'function GET()', 1, 1, 1),
+                (2, 's_fmt', 'formatResp', 'function', 'function formatResp()', 1, 2, 2),
+                (3, 's_post', 'POST', 'function', 'function POST()', 1, 3, 3),
+                (4, 's_del', 'DELETE', 'function', 'function DELETE()', 1, 4, 4),
+                (5, 's_dead', 'unusedRouteHelper', 'function', 'function unusedRouteHelper()', 1, 6, 6);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 1, 1, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        assert!(finding_by(&v, "GET", 1).is_none(), "{v}");
+        assert!(finding_by(&v, "formatResp", 2).is_none(), "{v}");
+        assert!(finding_by(&v, "DELETE", 4).is_none(), "{v}");
+        // Negative: unexported `POST` and uncalled helper remain `likely` dead.
+        assert_eq!(
+            finding_by(&v, "POST", 3).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+        assert_eq!(
+            finding_by(&v, "unusedRouteHelper", 6).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn pydantic_validators_are_roots_and_plain_methods_stay_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/models.py"),
+            "class User:
+    @field_validator(
+        'email',
+    )
+    @classmethod
+    def _check_email(cls, v):
+        return _norm(v)
+    def _norm(v):
+        return v
+    @computed_field
+    @property
+    def _full(self):
+        return ''
+    @property
+    def _plain(self):
+        return ''
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/models.py', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_chk', '_check_email', 'function', 'def _check_email(cls, v):', 1, 6, 7),
+                (2, 's_norm', '_norm', 'function', 'def _norm(v):', 1, 8, 9),
+                (3, 's_full', '_full', 'function', 'def _full(self):', 1, 12, 13),
+                (4, 's_plain', '_plain', 'function', 'def _plain(self):', 1, 16, 17);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 7, 1, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        assert!(finding_by(&v, "_check_email", 6).is_none(), "{v}");
+        assert!(finding_by(&v, "_norm", 8).is_none(), "{v}");
+        assert!(finding_by(&v, "_full", 12).is_none(), "{v}");
+        // Negative: plain `@property` without `@computed_field` is not promoted.
+        assert!(finding_by(&v, "_plain", 16).is_some(), "{v}");
+    }
+
+    #[test]
+    fn unittest_mock_patch_targets_downgrade_python_candidates_and_propagate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(
+            dir.path().join("src/svc.py"),
+            "def _patched_fn():
+    return _patched_helper()
+def _patched_helper():
+    return 1
+def _obj_patched():
+    return 2
+def _unpatched():
+    return 3
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tests/test_svc.py"),
+            "from unittest.mock import patch
+# patch('src.svc._unpatched')
+with patch('src.svc._patched_fn'), patch.object(svc, '_obj_patched'):
+    pass
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/svc.py', 'h1'),
+                (2, 'tests/test_svc.py', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_p', '_patched_fn', 'function', 'def _patched_fn():', 1, 1, 2),
+                (2, 's_ph', '_patched_helper', 'function', 'def _patched_helper():', 1, 3, 4),
+                (3, 's_obj', '_obj_patched', 'function', 'def _obj_patched():', 1, 5, 6),
+                (4, 's_u', '_unpatched', 'function', 'def _unpatched():', 1, 7, 8);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 2, 1, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        for (name, line) in [("_patched_fn", 1), ("_obj_patched", 5)] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "perhaps", "{v}");
+            assert!(has_why(f, "unittest.mock.patch"), "{v}");
+        }
+        let ph = finding_by(&v, "_patched_helper", 3).unwrap();
+        assert_eq!(ph["confidence"], "perhaps", "{v}");
+        assert!(has_why(ph, "called only from possibly-live code"), "{v}");
+        // Negative: only mentioned in a comment -> stays `likely`.
+        assert_eq!(
+            finding_by(&v, "_unpatched", 7).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn dead_symbols_with_filters_and_paginates_before_slicing() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/mcp/a.rs', 'h1'),
+                (2, 'src/mcp_shared.rs', 'h2'),
+                (3, 'tests/t.rs', 'h3'),
+                (4, 'src/mcp/sub/b.py', 'h4');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's1', 'dead_mcp_1', 'function', 'fn dead_mcp_1()', 1, 1, 3),
+                (2, 's2', 'dead_mcp_2', 'function', 'fn dead_mcp_2()', 1, 5, 7),
+                (3, 's3', 'unreach_mcp', 'function', 'fn unreach_mcp()', 1, 9, 11),
+                (4, 's4', 'only_test_mcp', 'function', 'fn only_test_mcp()', 1, 13, 15),
+                (5, 's5', 'shared_dead', 'function', 'fn shared_dead()', 2, 1, 3),
+                (6, 's6', 't_fn', 'function', 'fn t_fn()', 3, 1, 3),
+                (7, 's7', 'py_helper', 'function', 'def py_helper():', 4, 1, 3);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (3, 1, 2, 1, 'resolved'),
+                (4, 3, 2, 6, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        fn names(v: &Value) -> Vec<&str> {
+            v["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["name"].as_str().unwrap())
+                .collect()
+        }
+
+        // Boundary-aware path prefix: `./src\mcp` matches `src/mcp/...` and NOT `src/mcp_shared.rs`.
+        let by_path = dead_symbols_with(
+            &c,
+            &DeadSymbolsOptions {
+                path: Some(r"./src\mcp".into()),
+                ..DeadSymbolsOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            names(&by_path),
+            vec![
+                "dead_mcp_1",
+                "dead_mcp_2",
+                "unreach_mcp",
+                "only_test_mcp",
+                "py_helper"
+            ],
+            "{by_path}"
+        );
+        assert_eq!(by_path["counts"]["found"], 5);
+        assert_eq!(by_path["counts"]["likely"], 4);
+        assert_eq!(by_path["counts"]["perhaps"], 1);
+        assert_eq!(by_path["counts"]["unreferenced"], 3);
+        assert_eq!(by_path["counts"]["unreachable"], 1);
+        assert_eq!(by_path["counts"]["test_only"], 1);
+        assert_eq!(by_path["offset"], 0);
+        assert_eq!(by_path["limit"], 200);
+        assert_eq!(by_path["truncated"], false);
+
+        // Trailing slash normalizes cleanly to directory prefix.
+        let by_dir = dead_symbols_with(
+            &c,
+            &DeadSymbolsOptions {
+                path: Some("src/mcp/".into()),
+                confidence: Some("likely".into()),
+                status: Some("unreferenced".into()),
+                limit: 1,
+                offset: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&by_dir), vec!["dead_mcp_2"], "{by_dir}");
+        assert_eq!(by_dir["counts"]["found"], 2);
+        assert_eq!(by_dir["counts"]["likely"], 2);
+        assert_eq!(by_dir["counts"]["perhaps"], 0);
+        assert_eq!(by_dir["offset"], 1);
+        assert_eq!(by_dir["limit"], 1);
+        assert_eq!(by_dir["truncated"], false);
+
+        let page1 = dead_symbols_with(
+            &c,
+            &DeadSymbolsOptions {
+                path: Some("src/mcp".into()),
+                limit: 2,
+                offset: 0,
+                ..DeadSymbolsOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&page1), vec!["dead_mcp_1", "dead_mcp_2"]);
+        assert_eq!(page1["counts"]["found"], 5);
+        assert_eq!(page1["truncated"], true);
+
+        let page2 = dead_symbols_with(
+            &c,
+            &DeadSymbolsOptions {
+                path: Some("src/mcp".into()),
+                limit: 2,
+                offset: 2,
+                ..DeadSymbolsOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&page2), vec!["unreach_mcp", "only_test_mcp"]);
+        assert_eq!(page2["truncated"], true);
+
+        let page3 = dead_symbols_with(
+            &c,
+            &DeadSymbolsOptions {
+                path: Some("src/mcp".into()),
+                limit: 2,
+                offset: 4,
+                ..DeadSymbolsOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&page3), vec!["py_helper"]);
+        assert_eq!(page3["truncated"], false);
+
+        let past_end = dead_symbols_with(
+            &c,
+            &DeadSymbolsOptions {
+                path: Some("src/mcp".into()),
+                limit: 2,
+                offset: 10,
+                ..DeadSymbolsOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(past_end["findings"].as_array().unwrap().is_empty());
+        assert_eq!(past_end["counts"]["found"], 5);
+        assert_eq!(past_end["truncated"], false);
+
+        // Exact file path matches only that file.
+        let by_file = dead_symbols_with(
+            &c,
+            &DeadSymbolsOptions {
+                path: Some("src/mcp_shared.rs".into()),
+                ..DeadSymbolsOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&by_file), vec!["shared_dead"]);
+
+        // Invalid confidence or status values return clear errors.
+        assert!(
+            dead_symbols_with(
+                &c,
+                &DeadSymbolsOptions {
+                    confidence: Some("maybe".into()),
+                    ..DeadSymbolsOptions::default()
+                },
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("confidence")
+        );
+        assert!(
+            dead_symbols_with(
+                &c,
+                &DeadSymbolsOptions {
+                    status: Some("dead".into()),
+                    ..DeadSymbolsOptions::default()
+                },
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("status")
+        );
+    }
+
+    #[test]
+    fn quote_char_literal_does_not_desync_serde_attr_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/cfg.rs"),
+            "fn quote_char() -> char {
+    let q = '\"';
+    let _b = b'\"';
+    q
+}
+struct Opts {
+    #[arg(value_delimiter = '\"')]
+    #[serde(default = \"my_fn\")]
+    items: String,
+}
+fn my_fn() -> String {
+    String::new()
+}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/cfg.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_my', 'my_fn', 'function', 'fn my_fn() -> String', 1, 11, 13);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        assert!(finding_by(&v, "my_fn", 11).is_none(), "{v}");
+    }
+
+    #[test]
+    fn trait_impl_header_handles_where_hrtb_and_arrow_in_generics() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/impls.rs"),
+            "struct Foo<A, B = ()>(A, B);
+trait MyTrait { fn live(&self); }
+impl<F> Foo<F> where F: for<'a> Fn(&'a str) {
+    fn dead_where(&self) {}
+}
+impl<A: Fn() -> i32, B: for<'a> Fn(&'a str)> Foo<A, B> {
+    fn dead_arrow(&self) {}
+}
+impl<T: Fn() -> i32> MyTrait for Foo<T> {
+    fn live(&self) {}
+}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/impls.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_w', 'dead_where', 'function', 'fn dead_where()', 1, 4, 4),
+                (2, 's_a', 'dead_arrow', 'function', 'fn dead_arrow()', 1, 7, 7),
+                (3, 's_l', 'live', 'function', 'fn live()', 1, 10, 10);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        for (name, line) in [("dead_where", 4), ("dead_arrow", 7)] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "likely", "{name} should be likely: {v}");
+        }
+        let live = finding_by(&v, "live", 10).unwrap();
+        assert_eq!(live["confidence"], "perhaps", "{v}");
+        assert!(has_why(live, "implements a Rust trait"), "{v}");
+    }
+
+    #[test]
+    fn nextjs_app_router_default_export_and_multiline_named_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("app/api/x")).unwrap();
+        std::fs::write(
+            dir.path().join("app/page.tsx"),
+            "function HomePage() { return null; }
+export default HomePage;
+function UnusedPageHelper() { return null; }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("app/api/x/route.ts"),
+            "function GET() { return 1; }
+function POST() { return 2; }
+function DELETE() { return 3; }
+export {
+  GET,
+  POST,
+};
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'app/page.tsx', 'h1'),
+                (2, 'app/api/x/route.ts', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_home', 'HomePage', 'function', 'function HomePage()', 1, 1, 1),
+                (2, 's_helper', 'UnusedPageHelper', 'function', 'function UnusedPageHelper()', 1, 3, 3),
+                (3, 's_get', 'GET', 'function', 'function GET()', 2, 1, 1),
+                (4, 's_post', 'POST', 'function', 'function POST()', 2, 2, 2),
+                (5, 's_del', 'DELETE', 'function', 'function DELETE()', 2, 3, 3);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        assert!(finding_by(&v, "HomePage", 1).is_none(), "{v}");
+        assert!(finding_by(&v, "UnusedPageHelper", 3).is_some(), "{v}");
+        assert!(finding_by(&v, "GET", 1).is_none(), "{v}");
+        assert!(finding_by(&v, "POST", 2).is_none(), "{v}");
+        assert_eq!(
+            finding_by(&v, "DELETE", 3).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn wrap_pyfunction_inside_string_literal_does_not_promote() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/py.rs"),
+            "fn demo() -> &'static str {
+    \"wrap_pyfunction!(fake)\"
+}
+fn fake() {}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/py.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_fake', 'fake', 'function', 'fn fake()', 1, 4, 4);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        assert_eq!(
+            finding_by(&v, "fake", 4).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
     }
 }

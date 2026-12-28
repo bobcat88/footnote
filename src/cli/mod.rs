@@ -944,6 +944,21 @@ pub(crate) enum Action {
         /// Project folder indexed with `code-index`.
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Only include symbol findings under this repo-relative path prefix.
+        #[arg(long)]
+        path: Option<String>,
+        /// Only include symbol findings with this confidence (`likely` or `perhaps`).
+        #[arg(long)]
+        confidence: Option<String>,
+        /// Only include symbol findings with this status (`unreferenced`, `unreachable`, or `test-only`).
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum number of symbol findings returned.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// Number of ranked symbol findings skipped before returning `limit`.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Show what deleting a symbol would break and orphan (read-only).
     ///
