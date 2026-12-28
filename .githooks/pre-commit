@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Lightweight pre-commit hook: check formatting of staged Rust files only.
+# Enable once per clone: git config core.hooksPath .githooks.
+# Checks staged index blobs (git show ":$file") so unstaged edits do not cause
+# false failures and non-Rust commits return immediately.
+set -euo pipefail
+
+staged_list="$(mktemp)"
+tmpfile=""
+out=""
+trap 'rm -f "$staged_list" ${tmpfile:+"$tmpfile"} ${out:+"$out"}' EXIT
+
+if ! git diff --cached --name-only -z --diff-filter=ACMR -- '*.rs' >"$staged_list"; then
+  echo "pre-commit: failed to list staged Rust files." >&2
+  exit 1
+fi
+
+staged=()
+while IFS= read -r -d '' file; do
+  staged+=("$file")
+done <"$staged_list"
+
+if [[ ${#staged[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+if ! command -v rustfmt >/dev/null 2>&1; then
+  echo "pre-commit: rustfmt not found in PATH; install with 'rustup component add rustfmt'." >&2
+  exit 1
+fi
+
+# Format through stdin instead of passing a temp file path: rustfmt follows
+# out-of-line `mod foo;` declarations next to a file path, which fails in a
+# temp directory. Piping stdin to stdout avoids module resolution while still
+# detecting formatting diffs reliably via cmp.
+tmpfile="$(mktemp)"
+out="$(mktemp)"
+
+drift=()
+errors=()
+for file in "${staged[@]}"; do
+  git show ":$file" >"$tmpfile"
+  if ! rustfmt --edition 2024 <"$tmpfile" >"$out"; then
+    echo "pre-commit: rustfmt failed on $file" >&2
+    errors+=("$file")
+  elif ! cmp -s "$tmpfile" "$out"; then
+    echo "pre-commit: formatting drift in $file" >&2
+    drift+=("$file")
+  fi
+done
+
+if [[ ${#errors[@]} -gt 0 ]]; then
+  echo "pre-commit: rustfmt failed on ${#errors[@]} staged Rust file(s); fix the reported error(s) and re-stage." >&2
+fi
+
+if [[ ${#drift[@]} -gt 0 ]]; then
+  echo "pre-commit: ${#drift[@]} staged Rust file(s) have formatting drift." >&2
+  echo "pre-commit: run 'cargo fmt' (or 'rustfmt --edition 2024 <file>') and re-stage." >&2
+fi
+
+if [[ ${#errors[@]} -gt 0 || ${#drift[@]} -gt 0 ]]; then
+  exit 1
+fi

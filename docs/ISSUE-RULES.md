@@ -92,3 +92,4 @@ python scripts/agent_metrics.py --limit 100 --format json
 - **Validate MR title length before opening:** check the MR title with `python scripts/check-commits.py --mr-title "<title>"` (`<= 60` characters, Conventional Commits) before creating the MR.
 - **UTF-8 description + signature:** pass MR descriptions from a UTF-8 file (`--description "$(cat <file>)"`) rather than inline shell strings so backticks are never stripped, and end every MR and comment with the `docs/AGENT-SIGNATURES.md` block.
 - **Single-line user gain on merge:** every merged MR and closed issue must include one plain-language `**User gain:** ...` line stating the concrete value delivered over the previous baseline without technical jargon.
+- **Confidential issues:** do not describe remaining gaps or vulnerability narratives in comments, commits, changelog entries, or MR text. Squash multi-commit confidential fixes to a single commit before merging to public `main`.
