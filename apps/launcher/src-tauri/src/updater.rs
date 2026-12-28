@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
 
-use crate::engine::{INSTALL, run_footnote, stop_install};
+use crate::engine::{INSTALL, run_footnote, stop_install_in};
 use crate::external::{WindowsSystemTool, paths_match};
 use crate::hotkey::{HOTKEY_OPERATION_LOCK, disable_global_hotkey};
 use crate::memory_capture::{ensure_no_symlinks, launcher_state_dir, read_json_object_bounded};
@@ -23,6 +23,11 @@ pub(crate) fn installer_in_updates(installer: &Path, state: &Path) -> bool {
         .is_some_and(|parent| paths_match(parent, &state.join("updates")))
 }
 
+/// What `install_update` checks before running the installer: a running download is not cancelled unless confirmed.
+fn update_preflight(confirmed: bool, download_active: bool) -> Option<Value> {
+    (download_active && !confirmed).then(|| json!({"download_active": true}))
+}
+
 /// Restart to update (22 Nov 2026): the page has already had the engine download and verify the installer
 /// (`update --download`), so asking again returns the same verified file at once. This runs it with no window at all,
 /// closes Footnote so its files can be replaced (the installer also stops the launcher and sets aside a `footnote.exe` an
@@ -32,6 +37,7 @@ pub(crate) fn installer_in_updates(installer: &Path, state: &Path) -> bool {
 pub(crate) async fn install_update(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
+    confirmed: Option<bool>,
 ) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -40,6 +46,10 @@ pub(crate) async fn install_update(
         let guard = UPDATE_LOCK
             .try_lock()
             .map_err(|_| "an update is already in progress")?;
+        let confirmed = confirmed == Some(true);
+        if let Some(reply) = update_preflight(confirmed, lock_unpoison(&INSTALL).is_some()) {
+            return Ok(reply);
+        }
         if !cfg!(windows) {
             return Err(
                 "in-app updates install the Windows installer; elsewhere run footnote-installer.sh"
@@ -66,6 +76,10 @@ pub(crate) async fn install_update(
             && name.ends_with("-x64.exe"))
         {
             return Err(format!("not a Footnote installer: {}", installer.display()));
+        }
+        // Re-check after `update --download` in case a download started while the engine replied.
+        if let Some(reply) = update_preflight(confirmed, lock_unpoison(&INSTALL).is_some()) {
+            return Ok(reply);
         }
         run_installer(&installer, got["version"].as_str().unwrap_or("unknown"))?;
         std::mem::forget(guard);
@@ -264,17 +278,30 @@ pub(crate) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsStrin
 
 /// What `restart_app` does before it quits: the answer for the window, and whether the app may restart. A running
 /// download is not cancelled unless the person confirmed, and a worker that could not be stopped blocks the restart.
+/// `download_active` is checked again after `gpu_restart` so a download started in the meantime is kept.
 fn restart_preflight(
     confirmed: bool,
-    download_active: bool,
+    mut download_active: impl FnMut() -> bool,
     gpu_restart: impl FnOnce() -> Result<Value, String>,
 ) -> Result<(bool, Value), String> {
-    if download_active && !confirmed {
+    if !confirmed && download_active() {
         return Ok((false, json!({"download_active": true})));
     }
     let got = gpu_restart()?;
-    let blocked = got["live_worker_blocks_restart"] == true;
-    Ok((!blocked, got))
+    if got["live_worker_blocks_restart"] == true {
+        return Ok((false, got));
+    }
+    if !confirmed && download_active() {
+        return Ok((false, json!({"download_active": true})));
+    }
+    Ok((true, got))
+}
+
+/// Refuse `restart_app` while `update_lock` is held (e.g. an update is installing).
+fn try_lock_for_restart(update_lock: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    update_lock
+        .try_lock()
+        .map_err(|_| "an update is already in progress".to_string())
 }
 
 /// Cleanly stop any running Footnote daemon/embedding worker, finish any pending GPU add-on removal, and restart the
@@ -287,21 +314,30 @@ pub(crate) async fn restart_app(
 ) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let update_guard = try_lock_for_restart(&UPDATE_LOCK)?;
+        let confirmed = confirmed == Some(true);
         let (proceed, got) = restart_preflight(
-            confirmed == Some(true),
-            lock_unpoison(&INSTALL).is_some(),
+            confirmed,
+            || lock_unpoison(&INSTALL).is_some(),
             || run_footnote(vec!["gpu".into(), "restart".into()]),
         )?;
         if !proceed {
             return Ok(got);
         }
-        stop_install();
+        {
+            let mut slot = lock_unpoison(&INSTALL);
+            if !confirmed && slot.is_some() {
+                return Ok(json!({"download_active": true}));
+            }
+            stop_install_in(&mut slot);
+        }
         {
             let _guard = lock_unpoison(&HOTKEY_OPERATION_LOCK);
             disable_global_hotkey();
         }
         RESTART_REQUESTED.store(true, Ordering::Release);
         QUIT_REQUESTED.store(true, Ordering::Release);
+        std::mem::forget(update_guard);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             app.exit(0);
@@ -373,18 +409,53 @@ mod restart_tests {
     #[test]
     fn a_running_download_is_kept_until_the_restart_is_confirmed() {
         let asked =
-            restart_preflight(false, true, || panic!("nothing may be stopped yet")).unwrap();
+            restart_preflight(false, || true, || panic!("nothing may be stopped yet")).unwrap();
         assert_eq!(asked, (false, json!({"download_active": true})));
-        let confirmed = restart_preflight(true, true, || Ok(json!({"stopped": 0}))).unwrap();
+        let confirmed = restart_preflight(true, || true, || Ok(json!({"stopped": 0}))).unwrap();
         assert!(confirmed.0);
+    }
+
+    #[test]
+    fn a_download_started_during_gpu_restart_is_not_stopped_without_confirmation() {
+        let active = std::sync::atomic::AtomicBool::new(false);
+        let got = restart_preflight(
+            false,
+            || active.load(Ordering::Acquire),
+            || {
+                active.store(true, Ordering::Release);
+                Ok(json!({"stopped": 0}))
+            },
+        )
+        .unwrap();
+        assert_eq!(got, (false, json!({"download_active": true})));
     }
 
     #[test]
     fn a_blocked_worker_stops_the_restart() {
         let blocked = json!({"live_worker_blocks_restart": true});
-        let got = restart_preflight(false, false, || Ok(blocked.clone())).unwrap();
+        let got = restart_preflight(false, || false, || Ok(blocked.clone())).unwrap();
         assert_eq!(got, (false, blocked));
         let free = json!({"live_worker_blocks_restart": false});
-        assert!(restart_preflight(false, false, || Ok(free)).unwrap().0);
+        assert!(restart_preflight(false, || false, || Ok(free)).unwrap().0);
+    }
+
+    #[test]
+    fn restart_is_refused_while_update_lock_is_held() {
+        let lock = Mutex::new(());
+        let held = lock.lock().unwrap();
+        let err = try_lock_for_restart(&lock).unwrap_err();
+        assert_eq!(err, "an update is already in progress");
+        drop(held);
+        assert!(try_lock_for_restart(&lock).is_ok());
+    }
+
+    #[test]
+    fn install_update_asks_before_cancelling_a_running_download() {
+        assert_eq!(
+            update_preflight(false, true),
+            Some(json!({"download_active": true}))
+        );
+        assert_eq!(update_preflight(true, true), None);
+        assert_eq!(update_preflight(false, false), None);
     }
 }

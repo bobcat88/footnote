@@ -754,10 +754,37 @@ export function openLicense(id) {
   return inApp ? invokeTauri("open_support", { to: `license:${id}` }) : Promise.resolve();
 }
 
+const mockInstallUpdate = async () => ({ up_to_date: true });
+
+async function invokeWithDownloadConfirm(command, {
+  invoke,
+  ask = (message) => globalThis.confirm(message),
+  prompt,
+  declined,
+}) {
+  let res = await invoke(command);
+  if (res?.download_active) {
+    if (!(await ask(prompt))) {
+      throw declined;
+    }
+    res = await invoke(command, { confirmed: true });
+  }
+  return res;
+}
+
 /** Download the latest release's installer (checked against its SHA-256), run it, and close: the app does the work and
- * the page never names a file. Resolves `{ up_to_date: true }` when there is nothing newer. */
-export function installUpdate() {
-  return inApp ? invokeTauri("install_update") : Promise.resolve({ up_to_date: true });
+ * the page never names a file. Resolves `{ up_to_date: true }` when there is nothing newer. Asks before an update
+ * cancels a running download, and rejects when the user declines. */
+export async function installUpdate({
+  invoke = inApp ? invokeTauri : mockInstallUpdate,
+  ask = (message) => globalThis.confirm(message),
+} = {}) {
+  return invokeWithDownloadConfirm("install_update", {
+    invoke,
+    ask,
+    prompt: "A download is still running. Updating Footnote cancels it. Update anyway?",
+    declined: "Footnote did not update: the download is still running.",
+  });
 }
 
 export function getUpdateError() {
@@ -776,13 +803,12 @@ export async function restartApp({
   invoke = inApp ? invokeTauri : mockRestart,
   ask = (message) => globalThis.confirm(message),
 } = {}) {
-  let res = await invoke("restart_app");
-  if (res?.download_active) {
-    if (!(await ask("A download is still running. Restarting Footnote cancels it. Restart anyway?"))) {
-      throw "Footnote did not restart: the download is still running.";
-    }
-    res = await invoke("restart_app", { confirmed: true });
-  }
+  const res = await invokeWithDownloadConfirm("restart_app", {
+    invoke,
+    ask,
+    prompt: "A download is still running. Restarting Footnote cancels it. Restart anyway?",
+    declined: "Footnote did not restart: the download is still running.",
+  });
   if (res?.live_worker_blocks_restart) {
     throw "A Footnote worker is still running, so Footnote did not restart. Close the agents using it, then try again.";
   }

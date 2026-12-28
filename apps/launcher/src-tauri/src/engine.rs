@@ -267,11 +267,89 @@ pub(crate) async fn cancel_install(window: tauri::WebviewWindow) -> bool {
 /// Stop the download in `INSTALL`, if any. Returns whether one was running.
 pub(crate) fn stop_install() -> bool {
     let mut slot = crate::windows::lock_unpoison(&INSTALL);
-    if let Some(mut c) = slot.take() {
-        let _ = c.kill();
-        let _ = c.wait();
-        true
-    } else {
-        false
+    stop_install_in(&mut slot)
+}
+
+/// Stop the download in `slot` only if it is still running. An already-exited child stays in the slot so `install`
+/// can collect and report its real result.
+pub(crate) fn stop_install_in(slot: &mut Option<Child>) -> bool {
+    match slot.as_mut().map(Child::try_wait) {
+        Some(Ok(None)) => {
+            if let Some(mut c) = slot.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            true
+        }
+        Some(Ok(Some(_))) | Some(Err(_)) | None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_exit_command(code: i32) -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", &format!("exit {code}")])
+                .spawn()
+                .expect("spawn cmd exit")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .expect("spawn sh exit")
+        }
+    }
+
+    fn spawn_sleep_command() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                .spawn()
+                .expect("spawn sleep")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep")
+        }
+    }
+
+    #[test]
+    fn stop_install_keeps_exited_child_and_returns_false() {
+        let mut child = spawn_exit_command(7);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "child should have exited"
+        );
+        let mut slot = Some(child);
+        assert!(!stop_install_in(&mut slot));
+        assert!(slot.is_some(), "exited child must remain in slot");
+        assert_eq!(slot.take().unwrap().wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn stop_install_kills_running_child_and_returns_true() {
+        let mut slot = Some(spawn_sleep_command());
+        assert!(stop_install_in(&mut slot));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn stop_install_on_empty_slot_returns_false() {
+        let mut slot = None;
+        assert!(!stop_install_in(&mut slot));
     }
 }

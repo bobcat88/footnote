@@ -53,6 +53,7 @@ export function Models({ refresh, memories, exec = footnote, cancelDownload = ca
   const [switching, setSwitching] = useState(null);
   const [switchNote, setSwitchNote] = useState(null);
   const installTokenRef = useRef(0);
+  const cancellingRef = useRef(false);
 
   useEffect(() => {
     if (!busy?.name || !data?.models) return;
@@ -86,6 +87,7 @@ export function Models({ refresh, memories, exec = footnote, cancelDownload = ca
   // downloads nothing; `--yes` is sent only after the user accepts it here.
   const install = (name, yes = false) => {
     const token = ++installTokenRef.current;
+    cancellingRef.current = false;
     setBusy({ name });
     setSwitchNote(null);
     exec("models", "install", name, ...(yes ? ["--yes"] : [])).then(
@@ -101,7 +103,7 @@ export function Models({ refresh, memories, exec = footnote, cancelDownload = ca
       },
       (e) => {
         if (installTokenRef.current !== token) return;
-        setBusy((b) => (b?.cancelled ? b : { name, error: String(e) }));
+        setBusy((b) => (b?.cancelled || (cancellingRef.current && String(e).toLowerCase().includes("cancel")) ? b : { name, error: String(e) }));
       },
     );
   };
@@ -121,10 +123,26 @@ export function Models({ refresh, memories, exec = footnote, cancelDownload = ca
       },
     );
   };
-  const cancel = () => {
+  const cancel = async () => {
+    // Suppress "cancelled" rejections synchronously while awaiting the engine,
+    // and report a cancel only once the engine confirms it.
+    const token = installTokenRef.current;
+    cancellingRef.current = true;
+    let rejected = false;
+    const ok = await cancelDownload().catch(() => {
+      rejected = true;
+      return false;
+    });
+    if (installTokenRef.current !== token) return;
+    cancellingRef.current = false;
+    if (!ok) {
+      if (!rejected) {
+        setRound((r) => r + 1);
+      }
+      return;
+    }
     installTokenRef.current += 1;
-    setBusy((b) => b && { ...b, cancelled: true });
-    cancelDownload();
+    setBusy((b) => (b ? { ...b, cancelled: true } : b));
   };
   const imported = () => { setSwitchNote(null); setRound((n) => n + 1); refresh?.(["status"]); };
   if (error) return <div className="body"><Failed error={error} /></div>;

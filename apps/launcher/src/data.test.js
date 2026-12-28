@@ -4,6 +4,7 @@ import {
   clampDiffImpactDepth,
   classifyCommand,
   createFootnoteClient,
+  installUpdate,
   pollVisible,
   readDeadCode,
   readDiffImpact,
@@ -613,6 +614,18 @@ it("restartApp asks before it cancels a running download, and only then confirms
   assert.equal(sent.length, 1, "declined: nothing more is sent");
   await restartApp({ invoke, ask: () => true });
   assert.deepEqual(sent.at(-1), ["restart_app", { confirmed: true }]);
+});
+
+it("installUpdate asks before it cancels a running download, and only then confirms (#1223)", async () => {
+  const sent = [];
+  const invoke = async (command, args) => {
+    sent.push([command, args]);
+    return args?.confirmed ? { up_to_date: false } : { download_active: true };
+  };
+  await assert.rejects(installUpdate({ invoke, ask: () => false }), /download is still running/);
+  assert.equal(sent.length, 1, "declined: nothing more is sent");
+  await installUpdate({ invoke, ask: () => true });
+  assert.deepEqual(sent.at(-1), ["install_update", { confirmed: true }]);
 });
 
 it("restartApp reports a restart a live worker blocked, never success (#1085)", async () => {

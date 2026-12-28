@@ -5,12 +5,14 @@ import { Switch, toast } from "./ui.jsx";
 
 export function GpuEmbedding({
   status, options, jobs, onChanged, poll = pollVisible,
-  run = footnote, runFresh = footnoteFresh, restart = restartApp,
+  run = footnote, runFresh = footnoteFresh, restart = restartApp, cancel = cancelInstall,
 }) {
   const view = gpuView(status, options, jobs);
   const [pendingToggle, setPendingToggle] = useState(null);
   const busy = pendingToggle !== null;
   const cancelling = useRef(false);
+  const skipAutoRestart = useRef(false);
+  const toggleToken = useRef(0);
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState(null);
   const [restartAsk, setRestartAsk] = useState(null); // { next: boolean, reason: string } | null
@@ -71,13 +73,20 @@ export function GpuEmbedding({
 
   const onToggle = async (next) => {
     if (!view.canToggle || busy || restarting) return;
+    const token = ++toggleToken.current;
     setError(null);
     cancelling.current = false;
+    skipAutoRestart.current = false;
     setProgress(null);
     setRestartAsk(null);
     setPendingToggle(next);
     try {
       await run("gpu", next ? "enable" : "disable");
+      if (skipAutoRestart.current) {
+        setRestartAsk({ next, reason: "The download finished before it could be cancelled." });
+        onChanged?.();
+        return;
+      }
       await finishRestart(next);
     } catch (e) {
       if (!cancelling.current) {
@@ -88,14 +97,26 @@ export function GpuEmbedding({
       }
       onChanged?.();
     } finally {
-      setPendingToggle(null);
-      setProgress(null);
+      if (toggleToken.current === token) {
+        setPendingToggle(null);
+        setProgress(null);
+      }
     }
   };
 
-  const cancelDownload = () => {
+  const cancelDownload = async () => {
+    const token = toggleToken.current;
     cancelling.current = true;
-    cancelInstall().catch((e) => setError(String(e)));
+    skipAutoRestart.current = true;
+    const ok = await cancel().catch((e) => {
+      if (toggleToken.current === token) setError(String(e));
+      return false;
+    });
+    if (toggleToken.current !== token) return;
+    if (!ok) {
+      cancelling.current = false;
+      onChanged?.();
+    }
   };
 
   const dismissRestart = () => {

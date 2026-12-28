@@ -214,4 +214,43 @@ describe("Models install request isolation (#860)", () => {
     expect(h.poll).toHaveBeenCalledTimes(1);
     expect(h.poll.mock.calls[0][2]).toEqual(expect.objectContaining({ nativeVisible: true }));
   });
+
+  it("reloads and never shows Cancelled when cancelDownload returns false (#1223)", async () => {
+    const user = userEvent.setup();
+    const installA = deferred();
+    const h = makeHarness({ "bekko-a8m": () => installA.promise });
+    h.cancelDownload.mockResolvedValueOnce(false);
+
+    render(<Models exec={h.exec} cancelDownload={h.cancelDownload} poll={h.poll} refresh={h.refresh} />);
+    const cardA = await card("bekko-a8m");
+    await user.click(within(cardA).getByRole("button", { name: /Install bekko-a8m/ }));
+    await user.click(within(cardA).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => expect(h.listCalls).toHaveLength(2));
+    expect(within(cardA).queryByText(/Cancelled/)).toBeNull();
+    expect(within(cardA).getByRole("progressbar", { name: "Downloading bekko-a8m" })).toBeTruthy();
+
+    await act(async () => {
+      installA.resolve({ installed: true });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(within(cardA).queryByRole("progressbar", { name: "Downloading bekko-a8m" })).toBeNull());
+    expect(h.refresh).toHaveBeenCalledWith(["status", "plugins"]);
+  });
+
+  it("never shows Cancelled or rejects unhandled when cancelDownload rejects (#1223)", async () => {
+    const user = userEvent.setup();
+    const installA = deferred();
+    const h = makeHarness({ "bekko-a8m": () => installA.promise });
+    h.cancelDownload.mockRejectedValueOnce(new Error("ipc failed"));
+
+    render(<Models exec={h.exec} cancelDownload={h.cancelDownload} poll={h.poll} refresh={h.refresh} />);
+    const cardA = await card("bekko-a8m");
+    await user.click(within(cardA).getByRole("button", { name: /Install bekko-a8m/ }));
+    await user.click(within(cardA).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => expect(h.cancelDownload).toHaveBeenCalledTimes(1));
+    expect(within(cardA).queryByText(/Cancelled/)).toBeNull();
+    expect(within(cardA).getByRole("progressbar", { name: "Downloading bekko-a8m" })).toBeTruthy();
+  });
 });

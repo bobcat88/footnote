@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import App from "./App.jsx";
+import App, { Updater } from "./App.jsx";
 
 const footnoteRecentMock = vi.fn();
 
@@ -272,5 +272,31 @@ describe("App inbox badge refresh (#1222)", () => {
     await waitFor(() => {
       expect(inboxNav.textContent).toContain("3");
     });
+  });
+});
+
+describe("Updater active-download confirmation (#1223)", () => {
+  afterEach(() => cleanup());
+
+  it("returns to ready state when the user declines updating during a download", async () => {
+    const exec = vi.fn(async (...args) => {
+      if (args[0] === "config") return { value: false };
+      if (args[0] === "update" && args[1] === "--check") return { newer: true, latest: "0.48.0", notes: "" };
+      if (args[0] === "update" && args[1] === "--download") return { up_to_date: false };
+      return { jobs: [] };
+    });
+    const install = vi.fn(async () => {
+      throw "Footnote did not update: the download is still running.";
+    });
+
+    render(<Updater version="0.47.1" exec={exec} install={install} />);
+    fireEvent.click(screen.getByRole("button", { name: /check/i }));
+    const dlBtn = await screen.findByRole("button", { name: /Download 0\.48\.0/i });
+    fireEvent.click(dlBtn);
+    const restartBtn = await screen.findByRole("button", { name: /Restart to update to 0\.48\.0/i });
+    fireEvent.click(restartBtn);
+
+    await waitFor(() => expect(install).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole("button", { name: /Restart to update to 0\.48\.0/i })).toBeTruthy();
   });
 });

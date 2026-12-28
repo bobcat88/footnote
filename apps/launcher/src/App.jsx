@@ -535,19 +535,19 @@ const bold = (t) => t.split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? <b key={
  * on hover when one is newer, a ring while it downloads and verifies, then "restart to update", which installs without
  * any window and reopens Footnote. It checks at start and every six hours (unless `launcher.update_check` is off): one request
  * to GitLab's releases, nothing sent. Clicking the button always checks. */
-export function Updater({ version }) {
+export function Updater({ version, exec = footnote, install = installUpdate }) {
   const [u, setU] = useState({ state: "idle" }); // idle | checking | current | available | downloading | ready | installing | error
   const check = useCallback(() => {
     setU((x) => (holdsUpdate(x.state) ? x : { ...x, state: "checking" }));
-    return footnote("update", "--check").then(
+    return exec("update", "--check").then(
       (r) => setU((x) => (holdsUpdate(x.state) ? x : { ...r, state: r.newer ? "available" : "current" })),
       (e) => setU((x) => checkFailed(x, e)),
     );
-  }, []);
+  }, [exec]);
   const [auto, setAuto] = useState(null); // null until `launcher.update_check` is read
   useEffect(() => {
     let live = true;
-    footnote("config", "get", UPDATE_CHECK_KEY).then((o) => live && setAuto(autoCheckOn(o)), () => live && setAuto(true));
+    exec("config", "get", UPDATE_CHECK_KEY).then((o) => live && setAuto(autoCheckOn(o)), () => live && setAuto(true));
     const onChange = (e) => setAuto(Boolean(e.detail?.value));
     window.addEventListener(UPDATE_CHECK_EVENT, onChange);
     return () => { live = false; window.removeEventListener(UPDATE_CHECK_EVENT, onChange); };
@@ -578,16 +578,22 @@ export function Updater({ version }) {
   }, [u.state]);
   const download = () => {
     setU((x) => ({ ...x, state: "downloading", pct: 0 }));
-    footnote("update", "--download").then(
+    exec("update", "--download").then(
       (r) => setU((x) => (r.up_to_date ? { ...x, state: "current" } : { ...x, state: "ready", pct: 100 })),
       (e) => setU((x) => ({ ...x, state: "error", error: String(e), retry: "download" })),
     );
   };
   const restart = () => {
     setU((x) => ({ ...x, state: "installing" }));
-    installUpdate().then(
+    install().then(
       (r) => r?.up_to_date && setU((x) => ({ ...x, state: "current" })),
-      (e) => setU((x) => ({ ...x, state: "error", error: String(e), retry: "download" })),
+      (e) => {
+        if (String(e).includes("download is still running")) {
+          setU((x) => ({ ...x, state: "ready" }));
+          return;
+        }
+        setU((x) => ({ ...x, state: "error", error: String(e), retry: "download" }));
+      },
     );
   };
   const notes = whatsNew(u.notes);

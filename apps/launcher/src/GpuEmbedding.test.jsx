@@ -63,4 +63,115 @@ describe("GpuEmbedding failed restart", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
     expect(calls.gpu).toEqual(["enable"]);
   });
+
+  it("skips auto-restart when cancel returns false and the download finishes (#1223)", async () => {
+    let resolveGpu;
+    const calls = { restart: 0, changed: 0 };
+    render(
+      <GpuEmbedding
+        status={status}
+        options={[]}
+        jobs={[]}
+        poll={() => () => {}}
+        run={(...args) => {
+          if (args[0] === "gpu") return new Promise((res) => { resolveGpu = res; });
+          return Promise.resolve({ jobs: [] });
+        }}
+        runFresh={async () => ({ ...status, products: { memory: { daemon_running: false } } })}
+        restart={async () => { calls.restart += 1; }}
+        cancel={async () => false}
+        onChanged={() => { calls.changed += 1; }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "Embed documents on the GPU" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(calls.changed).toBe(1));
+    resolveGpu({});
+    await restartNow();
+    expect(calls.restart).toBe(0);
+  });
+
+  it("catches cancel rejection and skips auto-restart (#1223)", async () => {
+    let resolveGpu;
+    const calls = { restart: 0, changed: 0 };
+    render(
+      <GpuEmbedding
+        status={status}
+        options={[]}
+        jobs={[]}
+        poll={() => () => {}}
+        run={(...args) => {
+          if (args[0] === "gpu") return new Promise((res) => { resolveGpu = res; });
+          return Promise.resolve({ jobs: [] });
+        }}
+        runFresh={async () => ({ ...status, products: { memory: { daemon_running: false } } })}
+        restart={async () => { calls.restart += 1; }}
+        cancel={async () => { throw new Error("cancel ipc failed"); }}
+        onChanged={() => { calls.changed += 1; }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "Embed documents on the GPU" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    resolveGpu({});
+    await restartNow();
+    expect(calls.restart).toBe(0);
+  });
+
+  it("shows no error when install rejects with cancelled while cancel is pending (#1223)", async () => {
+    let rejectGpu;
+    let resolveCancel;
+    const calls = { changed: 0 };
+    render(
+      <GpuEmbedding
+        status={status}
+        options={[]}
+        jobs={[]}
+        poll={() => () => {}}
+        run={(...args) => {
+          if (args[0] === "gpu") return new Promise((_res, rej) => { rejectGpu = rej; });
+          return Promise.resolve({ jobs: [] });
+        }}
+        runFresh={async () => ({ ...status, products: { memory: { daemon_running: false } } })}
+        restart={async () => {}}
+        cancel={() => new Promise((res) => { resolveCancel = res; })}
+        onChanged={() => { calls.changed += 1; }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "Embed documents on the GPU" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    rejectGpu(new Error("cancelled"));
+    await waitFor(() => expect(calls.changed).toBe(1));
+    expect(screen.queryByRole("alert")).toBeNull();
+    resolveCancel(true);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("resets cancelling flag cleanly when cancel returns false (#1223)", async () => {
+    let rejectGpu;
+    const calls = { changed: 0 };
+    render(
+      <GpuEmbedding
+        status={status}
+        options={[]}
+        jobs={[]}
+        poll={() => () => {}}
+        run={(...args) => {
+          if (args[0] === "gpu") return new Promise((_res, rej) => { rejectGpu = rej; });
+          return Promise.resolve({ jobs: [] });
+        }}
+        runFresh={async () => ({ ...status, products: { memory: { daemon_running: false } } })}
+        restart={async () => {}}
+        cancel={async () => false}
+        onChanged={() => { calls.changed += 1; }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "Embed documents on the GPU" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(calls.changed).toBe(1));
+    rejectGpu(new Error("network failed"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("network failed");
+  });
 });
