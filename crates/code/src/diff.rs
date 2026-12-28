@@ -383,19 +383,19 @@ pub(crate) fn hunk_display_range(h: DiffHunk, status: DiffStatus) -> [i64; 2] {
     }
 }
 
-/// `filter.<driver>.clean|smudge|process=` overrides for every driver the repository or user config
-/// defines (#506). `git diff` against the working tree runs `clean` on each changed file, and the command
-/// is chosen by the scanned repository's `.git/config`. An empty command makes git skip the filter.
-/// shortcut: a failed config listing yields no overrides; the diff then runs as before, which only
-/// matters for a repository that already defines a filter.
-pub(crate) fn filter_driver_overrides(root: &Path) -> Vec<String> {
-    let Ok(out) = footnote_core::git_command(root)
-        .and_then(|mut cmd| cmd.args(["config", "--list", "--name-only", "-z"]).output())
-    else {
-        return Vec::new();
-    };
+/// Parse `git config --list --name-only -z` output into `filter.<driver>.clean|smudge|process=`
+/// overrides. Exit `1` with empty stderr means no matching keys; every other non-zero exit or
+/// stderr fails closed.
+fn parse_filter_driver_overrides(out: &std::process::Output) -> Result<Vec<String>> {
+    if out.status.code() == Some(1) && out.stderr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("git config --list failed: {err}");
+    }
     let mut seen = std::collections::BTreeSet::new();
-    String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out.stdout)
         .split('\0')
         .filter_map(|name| {
             let (driver, var) = name.strip_prefix("filter.")?.rsplit_once('.')?;
@@ -403,14 +403,63 @@ pub(crate) fn filter_driver_overrides(root: &Path) -> Vec<String> {
                 .then(|| format!("filter.{driver}.{var}="))
         })
         .filter(|ov| seen.insert(ov.clone()))
-        .collect()
+        .collect())
+}
+
+/// `filter.<driver>.clean|smudge|process=` overrides for every driver the repository or user config
+/// defines (#506). `git diff` against the working tree runs `clean` on each changed file, and the command
+/// is chosen by the scanned repository's `.git/config`. An empty command makes git skip the filter.
+pub(crate) fn filter_driver_overrides(root: &Path) -> Result<Vec<String>> {
+    let mut cmd = footnote_core::git_command(root)
+        .context("failed to locate git; ensure git is installed and on PATH")?;
+    cmd.args(["config", "--list", "--name-only", "-z"]);
+    let out = crate::deep::run_limited(&mut cmd, GIT_DIFF_TIMEOUT, Some(MAX_GIT_DIFF_STDOUT))
+        .context("failed to run git config --list")?;
+    parse_filter_driver_overrides(&out)
+}
+
+/// Classify `git rev-parse --verify --quiet HEAD` output: `Ok(true)` when HEAD exists, `Ok(false)` only for a clean
+/// unborn-branch exit (`code == 1`, empty stderr), and `Err` for every other failure.
+fn check_head_output(out: &std::process::Output) -> Result<bool> {
+    if out.status.success() {
+        Ok(true)
+    } else if out.status.code() == Some(1) && out.stderr.is_empty() {
+        Ok(false)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("git rev-parse HEAD failed: {err}");
+    }
+}
+
+/// Parse `git ls-files --others --exclude-standard` output, failing closed on any non-zero exit status.
+fn untracked_from_ls_files(out: &std::process::Output) -> Result<Vec<String>> {
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("git ls-files failed: {err}");
+    }
+    let mut untracked = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let p = unquote_git_path(line).replace('\\', "/");
+        let p = p.trim_start_matches("./");
+        if !p.is_empty() {
+            untracked.push(p.to_string());
+        }
+    }
+    untracked.sort();
+    untracked.dedup();
+    Ok(untracked)
 }
 
 /// The read-only `git diff` command for `git_diff`. Submodules are ignored so a submodule's own clean
 /// filter never runs (#1113).
-fn diff_command(root: &Path, base: Option<&str>) -> Result<std::process::Command> {
+fn diff_command(
+    root: &Path,
+    base: Option<&str>,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<std::process::Command> {
     let mut cmd = footnote_core::git_command(root)?;
-    for ov in filter_driver_overrides(root) {
+    for ov in filter_driver_overrides(root)? {
         cmd.args(["-c", &ov]);
     }
     cmd.args([
@@ -432,13 +481,12 @@ fn diff_command(root: &Path, base: Option<&str>) -> Result<std::process::Command
     if let Some(b) = base {
         cmd.args([b, "--"]);
     } else {
-        let has_head = footnote_core::git_command(root)
-            .and_then(|mut cmd| {
-                cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
-                crate::deep::run_limited(&mut cmd, GIT_DIFF_TIMEOUT, Some(MAX_GIT_DIFF_STDOUT))
-            })
-            .is_ok_and(|o| o.status.success());
-        if has_head {
+        let mut head_cmd = footnote_core::git_command(root)
+            .context("failed to locate git; ensure git is installed and on PATH")?;
+        head_cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+        let head = crate::deep::run_limited(&mut head_cmd, timeout, Some(max_stdout))
+            .context("failed to run git rev-parse HEAD")?;
+        if check_head_output(&head)? {
             cmd.args(["HEAD", "--"]);
         } else {
             cmd.args(["--cached", "--"]);
@@ -477,7 +525,7 @@ fn git_diff_with_limits(
     if let Some(b) = base {
         check_base_ref(b)?;
     }
-    let mut cmd = diff_command(root, base)?;
+    let mut cmd = diff_command(root, base, timeout, max_stdout)?;
     let out = crate::deep::run_limited(&mut cmd, timeout, Some(max_stdout))
         .context("failed to run git diff")?;
     if !out.status.success() {
@@ -485,8 +533,7 @@ fn git_diff_with_limits(
         let target = base.unwrap_or("HEAD");
         bail!("git diff failed for {target:?}: {err}");
     }
-    let mut untracked = Vec::new();
-    if base.is_none() {
+    let untracked = if base.is_none() {
         let mut u_cmd = footnote_core::git_command(root)
             .context("failed to locate git; ensure git is installed and on PATH")?;
         u_cmd.args([
@@ -498,18 +545,10 @@ fn git_diff_with_limits(
         ]);
         let u = crate::deep::run_limited(&mut u_cmd, timeout, Some(max_stdout))
             .context("failed to run git ls-files")?;
-        if u.status.success() {
-            for line in String::from_utf8_lossy(&u.stdout).lines() {
-                let p = unquote_git_path(line).replace('\\', "/");
-                let p = p.trim_start_matches("./");
-                if !p.is_empty() {
-                    untracked.push(p.to_string());
-                }
-            }
-            untracked.sort();
-            untracked.dedup();
-        }
-    }
+        untracked_from_ls_files(&u)?
+    } else {
+        Vec::new()
+    };
     Ok((String::from_utf8_lossy(&out.stdout).into_owned(), untracked))
 }
 
@@ -557,7 +596,7 @@ pub(crate) fn checkout_revision(root: &Path, rev: &str) -> Result<RevisionChecko
         audit_root: tree.clone(),
     };
     let index = dir.join("index");
-    let overrides = filter_driver_overrides(root);
+    let overrides = filter_driver_overrides(root)?;
     let run = |args: &[&str]| -> Result<String> {
         let mut cmd = footnote_core::git_command(root)
             .context("failed to locate git; ensure git is installed and on PATH")?;
@@ -805,6 +844,8 @@ pub fn impact_from_diff(
         .collect();
     let caller_count = callers.iter().filter(|c| !c.is_test).count();
     let test_count = callers.iter().filter(|c| c.is_test).count();
+    let max_walk = crate::query::impact_walk_cap(limit);
+    let truncated = callers.len() >= max_walk || caller_count > limit || test_count > limit;
 
     let sym_pkg_by_id: HashMap<i64, String> = changed_syms
         .iter()
@@ -854,6 +895,7 @@ pub fn impact_from_diff(
         "mode": "diff",
         "base": base,
         "depth": depth.max(1),
+        "truncated": truncated,
         "origin": origin(&c)?,
         "changed_files": changed_files_json,
         "changed_symbols": changed_syms.iter().map(|s| json!({
@@ -936,8 +978,10 @@ mod tests {
     #[test]
     fn diff_command_ignores_submodules() {
         let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q"]);
         for base in [None, Some("main")] {
-            let cmd = diff_command(dir.path(), base).unwrap();
+            let cmd =
+                diff_command(dir.path(), base, GIT_DIFF_TIMEOUT, MAX_GIT_DIFF_STDOUT).unwrap();
             let args: Vec<_> = cmd
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
@@ -952,8 +996,10 @@ mod tests {
     #[test]
     fn diff_command_disables_rename_detection() {
         let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q"]);
         for base in [None, Some("main")] {
-            let cmd = diff_command(dir.path(), base).unwrap();
+            let cmd =
+                diff_command(dir.path(), base, GIT_DIFF_TIMEOUT, MAX_GIT_DIFF_STDOUT).unwrap();
             let args: Vec<_> = cmd
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
@@ -1269,5 +1315,173 @@ diff --git a/x.rs b/x.rs
             msg.contains("definitely-no-such-ref"),
             "expected unknown base in error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn impact_diff_reports_truncated_when_capped_and_false_when_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_ok(root, &["init", "-q"]);
+        std::fs::write(root.join("hub.rs"), "pub fn hub() {}\n").unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("hub.rs"), "pub fn hub() { /* edit */ }\n").unwrap();
+
+        let db = root.join("index.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES ('root', 'repo'), ('origin', 'compiler')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'hub.rs', 'h1'), (2, 'callers.rs', 'h2')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+             VALUES (1, 's_hub', 'hub', 'function', 'fn hub()', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        for i in 0..10 {
+            let id = i + 2;
+            let line = i + 1;
+            c.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+                 VALUES (?1, ?2, ?3, 'function', 'fn c()', 2, ?4, ?4)",
+                rusqlite::params![id, format!("s_c{i}"), format!("caller_{i}"), line],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin)
+                 VALUES (1, 2, ?1, ?2, 'compiler')",
+                rusqlite::params![line, id],
+            )
+            .unwrap();
+        }
+
+        let capped = impact_diff(&db, root, None, 2, 2).unwrap();
+        assert_eq!(capped["truncated"], json!(true), "{capped}");
+
+        let complete = impact_diff(&db, root, None, 2, 20).unwrap();
+        assert_eq!(complete["truncated"], json!(false), "{complete}");
+    }
+
+    #[test]
+    fn head_check_and_ls_files_fail_closed_on_unexpected_errors() {
+        let exit_status = |code: i32| {
+            let mut cmd = if cfg!(windows) {
+                let mut c = std::process::Command::new("cmd");
+                c.args(["/C", &format!("exit {code}")]);
+                c
+            } else {
+                let mut c = std::process::Command::new("sh");
+                c.args(["-c", &format!("exit {code}")]);
+                c
+            };
+            cmd.status().unwrap()
+        };
+
+        let ok = std::process::Output {
+            status: exit_status(0),
+            stdout: b"abc123\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert!(check_head_output(&ok).unwrap());
+
+        let unborn = std::process::Output {
+            status: exit_status(1),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert!(!check_head_output(&unborn).unwrap());
+
+        let head_err = std::process::Output {
+            status: exit_status(128),
+            stdout: Vec::new(),
+            stderr: b"fatal: corrupt HEAD".to_vec(),
+        };
+        let msg = format!("{:#}", check_head_output(&head_err).unwrap_err());
+        assert!(msg.contains("corrupt HEAD"), "{msg}");
+
+        let head_one_with_stderr = std::process::Output {
+            status: exit_status(1),
+            stdout: Vec::new(),
+            stderr: b"error: bad config".to_vec(),
+        };
+        assert!(check_head_output(&head_one_with_stderr).is_err());
+
+        let ls_err = std::process::Output {
+            status: exit_status(128),
+            stdout: Vec::new(),
+            stderr: b"fatal: index locked".to_vec(),
+        };
+        let msg = format!("{:#}", untracked_from_ls_files(&ls_err).unwrap_err());
+        assert!(msg.contains("index locked"), "{msg}");
+
+        // Real corrupt repo config must fail instead of falling back to --cached.
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join(".git/config"), "[broken\n").unwrap();
+        let err =
+            diff_command(dir.path(), None, GIT_DIFF_TIMEOUT, MAX_GIT_DIFF_STDOUT).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("git config --list failed"), "{msg}");
+    }
+
+    #[test]
+    fn filter_driver_overrides_fails_closed_on_errors() {
+        let exit_status = |code: i32| {
+            let mut cmd = if cfg!(windows) {
+                let mut c = std::process::Command::new("cmd");
+                c.args(["/C", &format!("exit {code}")]);
+                c
+            } else {
+                let mut c = std::process::Command::new("sh");
+                c.args(["-c", &format!("exit {code}")]);
+                c
+            };
+            cmd.status().unwrap()
+        };
+
+        let ok = std::process::Output {
+            status: exit_status(0),
+            stdout: b"filter.lfs.clean\0filter.lfs.smudge\0filter.lfs.clean\0core.autocrlf\0"
+                .to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            parse_filter_driver_overrides(&ok).unwrap(),
+            vec!["filter.lfs.clean=", "filter.lfs.smudge="]
+        );
+
+        let no_keys = std::process::Output {
+            status: exit_status(1),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert!(parse_filter_driver_overrides(&no_keys).unwrap().is_empty());
+
+        let err_128 = std::process::Output {
+            status: exit_status(128),
+            stdout: Vec::new(),
+            stderr: b"fatal: bad config line".to_vec(),
+        };
+        let msg = format!("{:#}", parse_filter_driver_overrides(&err_128).unwrap_err());
+        assert!(msg.contains("bad config line"), "{msg}");
+
+        let err_1_stderr = std::process::Output {
+            status: exit_status(1),
+            stdout: Vec::new(),
+            stderr: b"error: unable to read config".to_vec(),
+        };
+        let msg = format!(
+            "{:#}",
+            parse_filter_driver_overrides(&err_1_stderr).unwrap_err()
+        );
+        assert!(msg.contains("unable to read config"), "{msg}");
     }
 }

@@ -367,14 +367,18 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
     }
 }
 
-/// Add a concise narrowing hint when `impact` capped matching definitions before walking callers (#1122).
+/// Add a concise hint when `impact` truncated matching definitions, callers, or tests (#1122, #1205).
 fn annotate_impact_truncation(v: &mut Value) {
     if v["truncated"] == true {
         let walked = v["found"].as_array().map_or(0, Vec::len);
         let total = v["found_total"].as_u64().unwrap_or(walked as u64);
-        v["note"] = json!(format!(
-            "Walked {walked} of {total} matching definitions; narrow with `path::name` or `Owner::name`."
-        ));
+        v["note"] = if total > walked as u64 {
+            json!(format!(
+                "Walked {walked} of {total} matching definitions; narrow with `path::name` or `Owner::name`."
+            ))
+        } else {
+            json!("Callers or tests were truncated; increase `limit` to see more.")
+        };
     }
 }
 

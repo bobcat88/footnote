@@ -2032,6 +2032,19 @@ fn impact_truncation_note_emits_narrowing_hint_only_when_truncated() {
     });
     annotate_impact_truncation(&mut exact);
     assert!(exact.get("note").is_none(), "unexpected note: {exact}");
+
+    let mut callers_capped = json!({
+        "found": [{"kind": "function", "path": "a.rs"}],
+        "found_total": 1,
+        "truncated": true,
+    });
+    annotate_impact_truncation(&mut callers_capped);
+    let note = callers_capped["note"]
+        .as_str()
+        .expect("callers-capped impact has note");
+    assert!(!note.contains("matching definitions"), "note={note}");
+    assert!(!note.contains("path::name"), "note={note}");
+    assert!(note.contains("limit"), "note={note}");
 }
 
 /// #1112: `log.showSignature` and `gpg.program` in a repository's own config must not start a program.

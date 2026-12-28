@@ -9,6 +9,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use wait_timeout::ChildExt;
 
 /// A compiler indexer: its upstream, its licence (checked 20 Nov 2026 with `npm view`) and the one command that installs it.
 pub struct Tool {
@@ -300,9 +301,6 @@ pub fn run_limited(
     let err = drain(stderr);
     let started = Instant::now();
     let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s;
-        }
         if overflowed.load(Ordering::Acquire) {
             footnote_core::kill_process_tree(&mut child);
             let _ = out.join();
@@ -312,7 +310,8 @@ pub fn run_limited(
                 format!("stdout exceeded {} bytes", max_stdout.unwrap_or(MAX_OUTPUT)),
             ));
         }
-        if started.elapsed() > limit {
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
             // The npm launcher is a .cmd that starts node: kill the whole tree, not only the launcher.
             footnote_core::kill_process_tree(&mut child);
             return Err(io::Error::new(
@@ -320,7 +319,10 @@ pub fn run_limited(
                 format!("timed out after {} s", limit.as_secs()),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        match child.wait_timeout(left.min(Duration::from_millis(10)))? {
+            Some(s) => break s,
+            None => continue,
+        }
     };
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();

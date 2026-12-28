@@ -691,6 +691,11 @@ impl ImpactWalk<'_> {
 /// The largest frontier chunk the walk asks for in one `IN (...)` query.
 pub(crate) const BATCH_CHUNK_MAX: usize = 64;
 
+/// Maximum callers collected by [`walk_impact_callers`] before stopping.
+pub(crate) fn impact_walk_cap(limit: usize) -> usize {
+    limit.max(1).saturating_mul(4)
+}
+
 /// [`walk_impact_callers_from`], also counting the caller rows read from SQLite (tests check the walk stays bounded).
 ///
 /// The walk stops at `4 * limit` callers, mid-level if need be. A wide level is asked for in chunks of frontier symbols
@@ -721,7 +726,7 @@ pub(crate) fn walk_impact_callers_counted(
             frontier.push((id, id));
         }
     }
-    let max_walk = limit.max(1).saturating_mul(4);
+    let max_walk = impact_walk_cap(limit);
     let mut rows_read = 0;
     for level in 1..=depth.max(1) {
         let mut next = Vec::new();
@@ -774,10 +779,12 @@ pub(crate) fn walk_impact_callers_counted(
                 rows_read += chunk_rows;
                 if chunk_rows < wide_limit {
                     for &(id, root_seed) in chunk {
-                        for row in by_symbol.remove(&id).unwrap_or_default() {
-                            walk.take(level, root_seed, row, &mut next)?;
-                            if walk.callers.len() >= max_walk {
-                                break 'chunks;
+                        if let Some(rows) = by_symbol.get(&id) {
+                            for row in rows {
+                                walk.take(level, root_seed, row.clone(), &mut next)?;
+                                if walk.callers.len() >= max_walk {
+                                    break 'chunks;
+                                }
                             }
                         }
                     }
@@ -941,9 +948,15 @@ pub(crate) fn impact_conn(c: &Connection, name: &str, depth: usize, limit: usize
     };
     let (start, found_total) =
         resolve_impact_seeds(c, &sym_name, qualifier.as_deref(), file_filter.as_deref())?;
-    let truncated = found_total > start.len();
     let seeds: Vec<i64> = start.iter().map(|s| s.0).collect();
     let (callers, graded) = walk_impact_callers(c, &seeds, depth, limit)?;
+    let max_walk = impact_walk_cap(limit);
+    let caller_count = callers.iter().filter(|c| !c.is_test).count();
+    let test_count = callers.iter().filter(|c| c.is_test).count();
+    let truncated = found_total > start.len()
+        || callers.len() >= max_walk
+        || caller_count > limit
+        || test_count > limit;
     let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
     let blocks: std::collections::BTreeSet<String> = files
         .iter()
@@ -957,7 +970,7 @@ pub(crate) fn impact_conn(c: &Connection, name: &str, depth: usize, limit: usize
         "depth": depth.max(1),
         "callers": callers.iter().filter(|c| !c.is_test).take(limit).map(ImpactCaller::to_json).collect::<Vec<_>>(),
         "tests": callers.iter().filter(|c| c.is_test).take(limit).map(ImpactCaller::to_json).collect::<Vec<_>>(),
-        "counts": {"callers": callers.iter().filter(|c| !c.is_test).count(), "tests": callers.iter().filter(|c| c.is_test).count(),
+        "counts": {"callers": caller_count, "tests": test_count,
                    "files": files.len(), "compiler_links": graded.0, "resolved_links": graded.1},
         "files": files,
         "blocks": blocks,
@@ -1013,6 +1026,112 @@ mod tests {
             "expected top.seed_ids to contain both 1 and 2, got {:?}",
             top.seed_ids
         );
+    }
+
+    #[test]
+    fn walk_impact_callers_propagates_both_seeds_in_batched_frontier() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'src/lib.rs', 'h1')",
+            [],
+        )
+        .unwrap();
+        // Seeds 1 and 2 both call into a frontier of 10 mids (3..=12), which all call top (13).
+        c.execute_batch(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_a', 'seed_a', 'function', 'fn seed_a()', 1, 1, 1),
+                (2, 's_b', 'seed_b', 'function', 'fn seed_b()', 1, 2, 2),
+                (13, 's_top', 'top', 'function', 'fn top()', 1, 30, 30);",
+        )
+        .unwrap();
+        for i in 0..10 {
+            let mid = 3 + i;
+            let line = 10 + i;
+            c.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+                 VALUES (?1, ?2, ?3, 'function', 'fn m()', 1, ?4, ?4)",
+                params![mid, format!("s_m{i}"), format!("mid_{i}"), line],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (1, 1, ?1, ?2, 'compiler')",
+                params![line, mid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (2, 1, ?1, ?2, 'compiler')",
+                params![line, mid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (?1, 1, 30, 13, 'compiler')",
+                params![mid],
+            )
+            .unwrap();
+        }
+
+        let (batched, _) = walk_impact_callers_from(&c, &[1, 2], 3, 50, BATCH_FRONTIER).unwrap();
+        let (single, _) = walk_impact_callers_from(&c, &[1, 2], 3, 50, usize::MAX).unwrap();
+
+        assert_eq!(batched.len(), single.len());
+        for (b, s) in batched.iter().zip(single.iter()) {
+            assert_eq!(b.name, s.name);
+            assert_eq!(
+                b.seed_ids, s.seed_ids,
+                "seed_ids mismatch for {}: batched={:?} single={:?}",
+                b.name, b.seed_ids, s.seed_ids
+            );
+        }
+        let top = batched.iter().find(|c| c.name == "top").unwrap();
+        assert!(
+            top.seed_ids.contains(&1) && top.seed_ids.contains(&2),
+            "expected top.seed_ids to contain both 1 and 2, got {:?}",
+            top.seed_ids
+        );
+    }
+
+    #[test]
+    fn impact_marks_truncated_when_walk_hits_cap_and_false_when_complete() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'src/hub.rs', 'h1')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+             VALUES (1, 's_hub', 'hub', 'function', 'fn hub()', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        for i in 0..10 {
+            let id = 2 + i;
+            let line = 2 + i;
+            c.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+                 VALUES (?1, ?2, ?3, 'function', 'fn c()', 1, ?4, ?4)",
+                params![id, format!("s_c{i}"), format!("caller_{i}"), line],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin)
+                 VALUES (1, 1, ?1, ?2, 'compiler')",
+                params![line, id],
+            )
+            .unwrap();
+        }
+
+        // Hub exceeds 4 * limit (4 * 2 = 8 < 10 callers).
+        let capped = impact_conn(&c, "hub", 2, 2).unwrap();
+        assert_eq!(capped["truncated"], true, "{capped}");
+        assert_eq!(capped["callers"].as_array().unwrap().len(), 2);
+
+        // Complete result stays truncated: false.
+        let complete = impact_conn(&c, "hub", 2, 20).unwrap();
+        assert_eq!(complete["truncated"], false, "{complete}");
+        assert_eq!(complete["callers"].as_array().unwrap().len(), 10);
     }
 
     #[test]
