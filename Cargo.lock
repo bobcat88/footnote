@@ -904,6 +904,7 @@ dependencies = [
  "footnote-core",
  "footnote-search",
  "html5ever",
+ "libc",
  "markup5ever",
  "pdfium-render",
  "quick-xml",
@@ -919,6 +920,7 @@ dependencies = [
  "url",
  "wait-timeout",
  "walkdir",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

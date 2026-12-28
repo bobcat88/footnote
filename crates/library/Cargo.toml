@@ -36,5 +36,11 @@ calamine.workspace = true
 cfb.workspace = true
 pdfium-render.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

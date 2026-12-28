@@ -5,7 +5,7 @@ use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode,
 use markup5ever::{Attribute, QualName};
 use std::{
     cell::{Cell, Ref, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     rc::Rc,
 };
 
@@ -258,8 +258,12 @@ fn for_each_child_rev(nodes: &[HtmlNode], parent: usize, mut f: impl FnMut(usize
 
 /// Maximum DOM nesting depth accepted during HTML parsing.
 const MAX_DOM_DEPTH: usize = 1_024;
+/// Maximum DOM node count accepted during a single HTML page parse.
+const MAX_DOM_NODES: usize = 200_000;
 /// Maximum node visits allowed across `update_subtree_depths` calls during one parse.
 const MAX_DEPTH_VISITS: usize = 500_000;
+/// Maximum distinct element names retained for overflow handles during one parse.
+const MAX_OVERFLOW_ELEMENTS: usize = 256;
 /// Input chunk size fed to `html5ever` between depth checks.
 const HTML_PARSE_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -267,6 +271,9 @@ struct SinkState {
     nodes: Vec<HtmlNode>,
     depths: Vec<usize>,
     depth_visits: usize,
+    overflow_elements: HashMap<QualName, usize>,
+    overflow_fallback: Option<usize>,
+    overflow_doc: Option<usize>,
 }
 
 struct HtmlSink {
@@ -287,6 +294,9 @@ impl HtmlSink {
                 nodes: vec![HtmlNode::new(HtmlNodeData::Document)],
                 depths: vec![0],
                 depth_visits: 0,
+                overflow_elements: HashMap::new(),
+                overflow_fallback: None,
+                overflow_doc: None,
             }),
             too_deep,
         }
@@ -294,9 +304,68 @@ impl HtmlSink {
 
     fn alloc(&self, data: HtmlNodeData) -> usize {
         let mut state = self.state.borrow_mut();
+        if self.too_deep.get() || state.nodes.len() >= MAX_DOM_NODES {
+            self.too_deep.set(true);
+            return 0;
+        }
         let id = state.nodes.len();
         state.nodes.push(HtmlNode::new(data));
         state.depths.push(0);
+        id
+    }
+
+    fn overflow_element(&self, name: QualName, wants_template: bool) -> usize {
+        let mut state = self.state.borrow_mut();
+        self.too_deep.set(true);
+        let template_contents = wants_template.then(|| {
+            if let Some(id) = state.overflow_doc {
+                id
+            } else {
+                let id = state.nodes.len();
+                state.nodes.push(HtmlNode::new(HtmlNodeData::Document));
+                state.depths.push(0);
+                state.overflow_doc = Some(id);
+                id
+            }
+        });
+        let id = if let Some(&existing) = state.overflow_elements.get(&name) {
+            existing
+        } else if state.overflow_elements.len() < MAX_OVERFLOW_ELEMENTS {
+            let id = state.nodes.len();
+            state.nodes.push(HtmlNode::new(HtmlNodeData::Element {
+                name: name.clone(),
+                attrs: Vec::new(),
+                template_contents,
+            }));
+            state.depths.push(0);
+            state.overflow_elements.insert(name, id);
+            return id;
+        } else if let Some(fallback) = state.overflow_fallback {
+            fallback
+        } else {
+            let id = state.nodes.len();
+            state.nodes.push(HtmlNode::new(HtmlNodeData::Element {
+                name: QualName::new(
+                    None,
+                    markup5ever::ns!(html),
+                    markup5ever::local_name!("span"),
+                ),
+                attrs: Vec::new(),
+                template_contents,
+            }));
+            state.depths.push(0);
+            state.overflow_fallback = Some(id);
+            return id;
+        };
+        if template_contents.is_some()
+            && let HtmlNodeData::Element {
+                template_contents: tc,
+                ..
+            } = &mut state.nodes[id].data
+            && tc.is_none()
+        {
+            *tc = template_contents;
+        }
         id
     }
 
@@ -459,15 +528,33 @@ impl TreeSink for HtmlSink {
         attrs: Vec<Attribute>,
         flags: ElementFlags,
     ) -> Self::Handle {
-        let template_contents = flags.template.then(|| self.alloc(HtmlNodeData::Document));
-        self.alloc(HtmlNodeData::Element {
+        let needed = 1 + usize::from(flags.template);
+        let mut state = self.state.borrow_mut();
+        if self.too_deep.get() || state.nodes.len().saturating_add(needed) > MAX_DOM_NODES {
+            drop(state);
+            return self.overflow_element(name, flags.template);
+        }
+        let template_contents = flags.template.then(|| {
+            let id = state.nodes.len();
+            state.nodes.push(HtmlNode::new(HtmlNodeData::Document));
+            state.depths.push(0);
+            id
+        });
+        let id = state.nodes.len();
+        state.nodes.push(HtmlNode::new(HtmlNodeData::Element {
             name,
             attrs,
             template_contents,
-        })
+        }));
+        state.depths.push(0);
+        id
     }
 
     fn create_comment(&self, text: html5ever::tendril::StrTendril) -> Self::Handle {
+        if self.too_deep.get() || self.state.borrow().nodes.len() >= MAX_DOM_NODES {
+            self.too_deep.set(true);
+            return 0;
+        }
         self.alloc(HtmlNodeData::Comment(text.to_string()))
     }
 
@@ -476,10 +563,17 @@ impl TreeSink for HtmlSink {
         _target: html5ever::tendril::StrTendril,
         _data: html5ever::tendril::StrTendril,
     ) -> Self::Handle {
+        if self.too_deep.get() || self.state.borrow().nodes.len() >= MAX_DOM_NODES {
+            self.too_deep.set(true);
+            return 0;
+        }
         self.alloc(HtmlNodeData::Other)
     }
 
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        if self.too_deep.get() {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         match child {
             NodeOrText::AppendText(text) => {
@@ -487,6 +581,10 @@ impl TreeSink for HtmlSink {
                     && let HtmlNodeData::Text(existing) = &mut state.nodes[last].data
                 {
                     existing.push_str(&text);
+                    return;
+                }
+                if state.nodes.len() >= MAX_DOM_NODES {
+                    self.too_deep.set(true);
                     return;
                 }
                 let id = state.nodes.len();
@@ -542,6 +640,9 @@ impl TreeSink for HtmlSink {
     fn set_quirks_mode(&self, _mode: QuirksMode) {}
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
+        if self.too_deep.get() {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         let Some(parent) = state.nodes[*sibling].parent else {
             return;
@@ -552,6 +653,10 @@ impl TreeSink for HtmlSink {
                     && let HtmlNodeData::Text(existing) = &mut state.nodes[prev].data
                 {
                     existing.push_str(&text);
+                    return;
+                }
+                if state.nodes.len() >= MAX_DOM_NODES {
+                    self.too_deep.set(true);
                     return;
                 }
                 let id = state.nodes.len();
@@ -575,6 +680,9 @@ impl TreeSink for HtmlSink {
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+        if self.too_deep.get() {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         if let HtmlNodeData::Element {
             attrs: existing, ..
@@ -589,12 +697,15 @@ impl TreeSink for HtmlSink {
     }
 
     fn remove_from_parent(&self, target: &Self::Handle) {
+        if self.too_deep.get() {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         Self::detach_from_parent(&mut state.nodes, *target);
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
-        if node == new_parent {
+        if self.too_deep.get() || node == new_parent {
             return;
         }
         let mut state = self.state.borrow_mut();
@@ -824,6 +935,12 @@ struct Page {
 
 /// Parse a page and, in one DOM walk, collect its hidden text and its links and find its main landmark.
 fn parse_page(html: &str) -> Page {
+    let empty_page = || Page {
+        nodes: vec![HtmlNode::new(HtmlNodeData::Document)],
+        root: 0,
+        hidden: Vec::new(),
+        hrefs: Vec::new(),
+    };
     let too_deep = Rc::new(Cell::new(false));
     let mut parser = html5ever::parse_document(
         HtmlSink::with_depth_flag(Rc::clone(&too_deep)),
@@ -838,20 +955,27 @@ fn parse_page(html: &str) -> Page {
         if end == offset {
             break;
         }
-        parser.process(html5ever::tendril::StrTendril::from_slice(
-            &html[offset..end],
-        ));
+        let fed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parser.process(html5ever::tendril::StrTendril::from_slice(
+                &html[offset..end],
+            ));
+        }));
         if too_deep.get() {
-            return Page {
-                nodes: vec![HtmlNode::new(HtmlNodeData::Document)],
-                root: 0,
-                hidden: Vec::new(),
-                hrefs: Vec::new(),
-            };
+            return empty_page();
+        }
+        if let Err(panic) = fed {
+            std::panic::resume_unwind(panic);
         }
         offset = end;
     }
-    let nodes = parser.finish();
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.finish()));
+    if too_deep.get() {
+        return empty_page();
+    }
+    let nodes = match finished {
+        Ok(nodes) => nodes,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
     let (mut hidden, mut hrefs) = (Vec::new(), Vec::new());
     let mut text_buf = String::new();
     // The first visible main landmark.
@@ -1593,5 +1717,94 @@ mod tests {
             first_pos < last_pos && last_pos < table_pos,
             "foster-parented DOM order broken: first={first_pos}, last={last_pos}, table={table_pos}"
         );
+    }
+
+    #[test]
+    fn parse_page_stops_when_dom_node_limit_is_exceeded() {
+        let mut html = String::with_capacity(MAX_DOM_NODES * 4 + 64);
+        html.push_str("<html><body>");
+        for _ in 0..=MAX_DOM_NODES {
+            html.push_str("<i></i>");
+        }
+        html.push_str("<template><p>t</p></template></body></html>");
+        let page = parse_page(&html);
+        assert_eq!(page.root, 0);
+        assert_eq!(page.nodes.len(), 1);
+        assert!(page.hidden.is_empty());
+        assert!(page.hrefs.is_empty());
+    }
+
+    #[test]
+    fn parse_page_node_limit_with_paragraph_and_bold() {
+        let mut html = String::with_capacity(MAX_DOM_NODES * 7 + 64);
+        html.push_str("<html><body>");
+        for _ in 0..MAX_DOM_NODES.saturating_sub(4) {
+            html.push_str("<i></i>");
+        }
+        html.push_str("<p>x</p><b>y</b></body></html>");
+        let page = parse_page(&html);
+        assert_eq!(page.root, 0);
+        assert_eq!(page.nodes.len(), 1);
+        assert!(page.hidden.is_empty());
+        assert!(page.hrefs.is_empty());
+    }
+
+    #[test]
+    fn parse_page_node_limit_with_template_at_boundary() {
+        let mut html = String::with_capacity(MAX_DOM_NODES * 7 + 64);
+        html.push_str("<html><body>");
+        // Document (0), html (1), head (2), body (3), plus MAX_DOM_NODES - 5 elements leaves one slot.
+        for _ in 0..MAX_DOM_NODES.saturating_sub(5) {
+            html.push_str("<i></i>");
+        }
+        html.push_str("<template><p>t</p></template></body></html>");
+        let page = parse_page(&html);
+        assert_eq!(page.root, 0);
+        assert_eq!(page.nodes.len(), 1);
+        assert!(page.hidden.is_empty());
+        assert!(page.hrefs.is_empty());
+    }
+
+    #[test]
+    fn parse_page_depth_limit_with_paragraph_and_bold() {
+        let depth = MAX_DOM_DEPTH + 10;
+        let html = format!(
+            "{}<p>x</p><b>y</b>{}",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        );
+        let page = parse_page(&html);
+        assert_eq!(page.root, 0);
+        assert_eq!(page.nodes.len(), 1);
+        assert!(page.hidden.is_empty());
+        assert!(page.hrefs.is_empty());
+    }
+
+    #[test]
+    fn parse_page_depth_limit_with_repeated_inline_elements() {
+        let depth = MAX_DOM_DEPTH + 10;
+        let html = format!("{}<b>{}<div></b>", "<div>".repeat(depth), "<i>".repeat(8));
+        assert!(html.len() < HTML_PARSE_CHUNK_BYTES);
+        let page = parse_page(&html);
+        assert_eq!(page.root, 0);
+        assert_eq!(page.nodes.len(), 1);
+        assert!(page.hidden.is_empty());
+        assert!(page.hrefs.is_empty());
+    }
+
+    #[test]
+    fn parse_page_depth_limit_with_many_tag_names() {
+        let depth = MAX_DOM_DEPTH + 10;
+        let mut html = "<div>".repeat(depth);
+        for i in 0..260 {
+            html.push_str(&format!("<t{i}>"));
+        }
+        html.push_str("</p><b>");
+        assert!(html.len() < HTML_PARSE_CHUNK_BYTES);
+        let page = parse_page(&html);
+        assert_eq!(page.root, 0);
+        assert_eq!(page.nodes.len(), 1);
+        assert!(page.hidden.is_empty());
+        assert!(page.hrefs.is_empty());
     }
 }

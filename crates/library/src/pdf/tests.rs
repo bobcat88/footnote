@@ -2423,3 +2423,37 @@ fn bench_pdf_extraction() {
         println!("{name:<30} | p50={p50:8.3} ms | {last_tag}");
     }
 }
+
+#[test]
+fn precheck_missing_endobj_returns_undecided() {
+    let cases: &[&[u8]] = &[
+        b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\n",
+        b"%PDF-1.4\n1 0 obj\n<< /Title (endobj) >>\n",
+        b"%PDF-1.4\n1 0 obj\n<< /Length 4 >>\nstream\nabcd\nendstream\n",
+    ];
+    for bytes in cases {
+        assert_eq!(
+            precheck::check_form_xobject_expansion_budget(bytes).unwrap(),
+            precheck::PrecheckOutcome::Undecided
+        );
+    }
+}
+
+#[test]
+fn precheck_stream_keyword_followed_by_space_returns_undecided() {
+    for sep in [&b" \n"[..], &b" \r\n"[..]] {
+        let mut obj = b"<< /Length 4 >>\nstream".to_vec();
+        obj.extend_from_slice(sep);
+        obj.extend_from_slice(b"q\nQ\nendstream");
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+            obj,
+        ]);
+        assert_eq!(
+            precheck::check_form_xobject_expansion_budget(&pdf).unwrap(),
+            precheck::PrecheckOutcome::Undecided
+        );
+    }
+}

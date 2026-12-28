@@ -119,10 +119,130 @@ pub fn extract_text(bytes: &[u8], ext: &str) -> Extraction {
 
 const HELPER: &str = include_str!("../../../tools/extract.py");
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
+// Windows limits committed bytes (Job Object); Unix limits virtual address space (RLIMIT_AS).
+#[cfg(windows)]
+const PDF_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+#[cfg(not(windows))]
+const PDF_MEMORY_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+#[cfg(windows)]
+const HELPER_MEMORY_LIMIT_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+#[cfg(not(windows))]
+const HELPER_MEMORY_LIMIT_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 // UTF-8 JSON for MAX_CHARS (1M) is at most 4 MB for astral Unicode or 6 MB for control escapes,
 // plus small JSON envelope overhead; 8 MB bounds replies without rejecting valid Unicode docs.
 const MAX_OUTPUT_BYTES: usize = 8_000_000;
 const WARM_MAX_DOCS: usize = 32;
+
+#[cfg(windows)]
+struct ChildMemoryLimit(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for ChildMemoryLimit {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned job object handle returned by `CreateJobObjectW`.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+type ChildMemoryLimit = ();
+
+#[cfg(windows)]
+fn assign_child_memory_limit(child: &Child, limit_bytes: u64) -> Option<ChildMemoryLimit> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    let limit = usize::try_from(limit_bytes).ok()?;
+    // SAFETY: null security attributes and null name create a private anonymous job object.
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return None;
+    }
+    // SAFETY: zeroed POD struct; only valid limit fields are written below.
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    info.JobMemoryLimit = limit;
+
+    let size = u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok();
+    let ok_info = size.is_some_and(|len| {
+        // SAFETY: `info` stays alive and properly aligned for the duration of this call.
+        unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                len,
+            ) != 0
+        }
+    });
+    if !ok_info {
+        // SAFETY: `job` is a valid owned handle and is not used after close.
+        unsafe { CloseHandle(job) };
+        return None;
+    }
+
+    // SAFETY: `job` is valid and `child.as_raw_handle()` is owned by `child` for this call.
+    let ok_assign = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) != 0 };
+    if !ok_assign {
+        // SAFETY: `job` is a valid owned handle and is not used after close.
+        unsafe { CloseHandle(job) };
+        return None;
+    }
+    Some(ChildMemoryLimit(job))
+}
+
+#[cfg(not(windows))]
+fn assign_child_memory_limit(_child: &Child, _limit_bytes: u64) -> Option<ChildMemoryLimit> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn apply_child_memory_limit(cmd: &mut Command, limit_bytes: u64) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: `getrlimit` and `setrlimit` are async-signal-safe and operate on
+    // stack values only; all captured values are `Copy`.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut current = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_AS, &mut current) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let max_limit = current.rlim_max;
+            #[allow(clippy::unnecessary_cast)]
+            let requested = if limit_bytes > max_limit as u64 {
+                max_limit
+            } else {
+                limit_bytes as libc::rlim_t
+            };
+            if current.rlim_cur <= requested {
+                return Ok(());
+            }
+            let rlim = libc::rlimit {
+                rlim_cur: requested,
+                rlim_max: requested,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &rlim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_child_memory_limit(_cmd: &mut Command, _limit_bytes: u64) {}
 
 const WARM_DRIVER: &str = r#"
 import json, sys
@@ -186,17 +306,20 @@ impl Drop for WarmScope {
 /// A child that answers each request line with one reply line, under a deadline per request.
 struct LineWorker {
     child: Child,
+    _memory_limit: Option<ChildMemoryLimit>,
     request_tx: mpsc::Sender<String>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     docs_processed: usize,
 }
 
 impl LineWorker {
-    fn spawn(mut cmd: Command) -> Result<Self> {
+    fn spawn(mut cmd: Command, memory_limit_bytes: u64) -> Result<Self> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        apply_child_memory_limit(&mut cmd, memory_limit_bytes);
         let mut child = cmd.spawn().context("spawning warm extractor worker")?;
+        let memory_limit = assign_child_memory_limit(&child, memory_limit_bytes);
         let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -239,6 +362,7 @@ impl LineWorker {
 
         Ok(Self {
             child,
+            _memory_limit: memory_limit,
             request_tx,
             stdout_rx,
             docs_processed: 0,
@@ -286,7 +410,7 @@ impl WarmWorker {
         let mut cmd = Command::new(python);
         cmd.args(["-I", "-c", WARM_DRIVER, helper]);
         footnote_core::helper_env(&mut cmd);
-        LineWorker::spawn(cmd).map(Self)
+        LineWorker::spawn(cmd, HELPER_MEMORY_LIMIT_BYTES).map(Self)
     }
 
     fn extract_path(&mut self, source: &Path, timeout: Duration) -> Result<Extraction> {
@@ -349,7 +473,7 @@ fn try_extract_pdf_warm(
 ) -> Option<Result<crate::pdf::PdfOutcome>> {
     try_warm(
         &WARM_PDF,
-        || LineWorker::spawn(command()).map(WarmPdfWorker),
+        || LineWorker::spawn(command(), PDF_MEMORY_LIMIT_BYTES).map(WarmPdfWorker),
         |w| &w.0,
         |w| match w.request(source, timeout)? {
             PdfEnvelope::Error { error } if w.0.docs_processed > 1 => {
@@ -476,15 +600,18 @@ fn run_bounded_child(
     output: &Path,
     timeout: Duration,
     max_output: u64,
+    memory_limit_bytes: u64,
     label: &str,
 ) -> Result<Vec<u8>> {
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(fs::File::create(output).context(TransientExtraction)?);
+    apply_child_memory_limit(&mut cmd, memory_limit_bytes);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning {label}"))
         .context(TransientExtraction)?;
+    let _memory_limit = assign_child_memory_limit(&child, memory_limit_bytes);
     let Some(status) = child.wait_timeout(timeout)? else {
         child.kill()?;
         child.wait()?;
@@ -518,6 +645,7 @@ fn extract_one_shot(python: &Path, dir: &Path, source: &Path) -> Result<Extracti
         &dir.join("output.json"),
         EXTRACT_TIMEOUT,
         MAX_OUTPUT_BYTES as u64,
+        HELPER_MEMORY_LIMIT_BYTES,
         "extractor",
     )?;
     let result: Extraction = serde_json::from_slice(&raw)?;
@@ -636,7 +764,14 @@ fn run_pdf_child(
     timeout: Duration,
     max_output: u64,
 ) -> Result<PdfEnvelope> {
-    let raw = run_bounded_child(cmd, output, timeout, max_output, "PDF extractor")?;
+    let raw = run_bounded_child(
+        cmd,
+        output,
+        timeout,
+        max_output,
+        PDF_MEMORY_LIMIT_BYTES,
+        "PDF extractor",
+    )?;
     serde_json::from_slice(&raw).context("malformed PDF extractor output")
 }
 
@@ -1340,5 +1475,32 @@ assert ns['MAX_OUTPUT_BYTES'] == {MAX_OUTPUT_BYTES}
             "stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn helper_memory_limits_exceed_pdf_limits() {
+        const {
+            assert!(PDF_MEMORY_LIMIT_BYTES > 0);
+            assert!(HELPER_MEMORY_LIMIT_BYTES > PDF_MEMORY_LIMIT_BYTES);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_memory_limit_attaches_to_spawned_process() {
+        let Ok(cmd_exe) = footnote_core::windows_system_executable("cmd.exe") else {
+            return;
+        };
+        let mut child = Command::new(cmd_exe)
+            .args(["/c", "echo", "ok"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let limit = assign_child_memory_limit(&child, PDF_MEMORY_LIMIT_BYTES);
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert!(limit.is_some());
     }
 }

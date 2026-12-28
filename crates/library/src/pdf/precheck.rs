@@ -430,7 +430,13 @@ fn parse_contents_refs(header: &[u8]) -> Vec<u32> {
     out
 }
 
-fn find_stream_keyword(body: &[u8], start: usize) -> Option<(usize, usize)> {
+enum StreamKeywordMatch {
+    Found(usize, usize),
+    Ambiguous,
+    None,
+}
+
+fn find_stream_keyword(body: &[u8], start: usize) -> StreamKeywordMatch {
     let key = b"stream";
     let mut idx = start;
     while let Some(pos) = find_subslice(body, key, idx) {
@@ -441,18 +447,21 @@ fn find_stream_keyword(body: &[u8], start: usize) -> Option<(usize, usize)> {
         if prev_ok {
             let next_two = after.checked_add(2);
             if next_two.and_then(|end| body.get(after..end)) == Some(b"\r\n") {
-                return Some((pos, after.saturating_add(2)));
+                return StreamKeywordMatch::Found(pos, after.saturating_add(2));
             }
-            if body.get(after).copied() == Some(b'\n') {
-                return Some((pos, after.saturating_add(1)));
-            }
-            if body.get(after).copied() == Some(b'\r') {
-                return Some((pos, after.saturating_add(1)));
+            match body.get(after).copied() {
+                Some(b'\n' | b'\r') => {
+                    return StreamKeywordMatch::Found(pos, after.saturating_add(1));
+                }
+                Some(b' ' | b'\t' | b'\x0c' | b'\0') => {
+                    return StreamKeywordMatch::Ambiguous;
+                }
+                _ => {}
             }
         }
         idx = after;
     }
-    None
+    StreamKeywordMatch::None
 }
 
 fn find_top_level_dict_end(bytes: &[u8], start: usize) -> Option<usize> {
@@ -497,16 +506,30 @@ fn find_top_level_dict_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn extract_stream_payload(obj_body: &[u8]) -> Option<(&[u8], &[u8])> {
+enum StreamExtract<'a> {
+    Found(&'a [u8], &'a [u8]),
+    Ambiguous,
+    None,
+}
+
+fn extract_stream_payload(obj_body: &[u8]) -> StreamExtract<'_> {
     let start = skip_pdf_ws(obj_body, 0);
     let search_from = if obj_body.get(start..start.saturating_add(2)) == Some(b"<<") {
-        let dict_end = find_top_level_dict_end(obj_body, start)?;
+        let Some(dict_end) = find_top_level_dict_end(obj_body, start) else {
+            return StreamExtract::None;
+        };
         skip_pdf_ws(obj_body, dict_end)
     } else {
         0
     };
-    let (kw_pos, payload_start) = find_stream_keyword(obj_body, search_from)?;
-    let end_pos = find_subslice(obj_body, b"endstream", payload_start)?;
+    let (kw_pos, payload_start) = match find_stream_keyword(obj_body, search_from) {
+        StreamKeywordMatch::Found(pos, p_start) => (pos, p_start),
+        StreamKeywordMatch::Ambiguous => return StreamExtract::Ambiguous,
+        StreamKeywordMatch::None => return StreamExtract::None,
+    };
+    let Some(end_pos) = find_subslice(obj_body, b"endstream", payload_start) else {
+        return StreamExtract::None;
+    };
     let mut payload_end = end_pos;
     if payload_end > payload_start
         && let Some(prev) = payload_end.checked_sub(1)
@@ -520,9 +543,13 @@ fn extract_stream_payload(obj_body: &[u8]) -> Option<(&[u8], &[u8])> {
     {
         payload_end = prev;
     }
-    let header = obj_body.get(..kw_pos)?;
-    let payload = obj_body.get(payload_start..payload_end)?;
-    Some((header, payload))
+    let (Some(header), Some(payload)) = (
+        obj_body.get(..kw_pos),
+        obj_body.get(payload_start..payload_end),
+    ) else {
+        return StreamExtract::None;
+    };
+    StreamExtract::Found(header, payload)
 }
 
 fn build_pdf_dict_match_table(bytes: &[u8], start: usize) -> HashMap<usize, usize> {
@@ -648,12 +675,14 @@ fn scan_indirect_objects_checked(bytes: &[u8]) -> (Vec<(u32, &[u8])>, bool) {
         };
         let search_from = dict_end.unwrap_or(after_kw);
         let Some(raw_endobj) = find_subslice(bytes, b"endobj", after_kw) else {
+            ambiguous = true;
             break;
         };
         let next_endobj = if let Some(de) = dict_end {
             if raw_endobj < de {
                 ambiguous = true;
                 let Some(after_dict_endobj) = find_subslice(bytes, b"endobj", de) else {
+                    ambiguous = true;
                     break;
                 };
                 after_dict_endobj
@@ -663,20 +692,30 @@ fn scan_indirect_objects_checked(bytes: &[u8]) -> (Vec<(u32, &[u8])>, bool) {
         } else {
             raw_endobj
         };
-        let end_obj = if let Some(prefix) = bytes.get(..next_endobj)
-            && let Some((_, s_start)) = find_stream_keyword(prefix, search_from)
-            && no_endstream_from.is_none_or(|wm| s_start < wm)
-        {
-            if let Some(endstream_pos) = find_subslice(bytes, b"endstream", s_start) {
-                let Some(after_stream_endobj) =
-                    find_subslice(bytes, b"endobj", endstream_pos.saturating_add(9))
-                else {
-                    break;
-                };
-                after_stream_endobj
-            } else {
-                no_endstream_from = Some(no_endstream_from.map_or(s_start, |wm| wm.min(s_start)));
-                next_endobj
+        let end_obj = if let Some(prefix) = bytes.get(..next_endobj) {
+            match find_stream_keyword(prefix, search_from) {
+                StreamKeywordMatch::Found(_, s_start)
+                    if no_endstream_from.is_none_or(|wm| s_start < wm) =>
+                {
+                    if let Some(endstream_pos) = find_subslice(bytes, b"endstream", s_start) {
+                        let Some(after_stream_endobj) =
+                            find_subslice(bytes, b"endobj", endstream_pos.saturating_add(9))
+                        else {
+                            ambiguous = true;
+                            break;
+                        };
+                        after_stream_endobj
+                    } else {
+                        no_endstream_from =
+                            Some(no_endstream_from.map_or(s_start, |wm| wm.min(s_start)));
+                        next_endobj
+                    }
+                }
+                StreamKeywordMatch::Ambiguous => {
+                    ambiguous = true;
+                    next_endobj
+                }
+                _ => next_endobj,
             }
         } else {
             next_endobj
@@ -1527,8 +1566,12 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
 
     for (obj_num, body) in objects {
         let (header, stream_payload) = match extract_stream_payload(body) {
-            Some((h, p)) => (h, Some(p)),
-            None => (body, None),
+            StreamExtract::Found(h, p) => (h, Some(p)),
+            StreamExtract::Ambiguous => {
+                undecided = true;
+                (body, None)
+            }
+            StreamExtract::None => (body, None),
         };
         ingest_object_header(
             obj_num,
