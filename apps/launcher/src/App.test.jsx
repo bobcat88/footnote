@@ -1,5 +1,28 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const { footnoteRecentMock } = vi.hoisted(() => ({
+  footnoteRecentMock: vi.fn(),
+}));
+
+vi.mock("./data.js", async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    footnoteRecent: (...args) => footnoteRecentMock(...args),
+  };
+});
+
+vi.mock("./Skills.jsx", () => ({
+  default: function MockSkills({ onChange }) {
+    return (
+      <button type="button" onClick={onChange}>
+        Trigger status refresh
+      </button>
+    );
+  },
+}));
+
 import App from "./App.jsx";
 
 const SAMPLE_STATUS = {
@@ -56,6 +79,8 @@ describe("App per-scope error handling (#860)", () => {
   beforeEach(() => {
     localStorage.clear();
     location.hash = "";
+    footnoteRecentMock.mockReset();
+    footnoteRecentMock.mockResolvedValue({});
   });
 
   afterEach(() => {
@@ -174,5 +199,91 @@ describe("App per-scope error handling (#860)", () => {
 
     await waitFor(() => expect(loadScopes).toHaveBeenCalled());
     expect(screen.queryByRole("heading", { name: "The Footnote engine was not found" })).toBeNull();
+  });
+});
+
+describe("App inbox badge refresh (#1222)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    location.hash = "#/skills";
+    footnoteRecentMock.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    location.hash = "";
+  });
+
+  it("waits for status, projects, and activity before reading the inbox on initial load", async () => {
+    let resolveInitial;
+    const loadScopes = vi.fn(() => new Promise((resolve) => {
+      resolveInitial = resolve;
+    }));
+    footnoteRecentMock.mockImplementation(async (_maxAgeMs, cmd) => {
+      if (cmd === "memory-review") return { pending: [{ id: 1 }], skills_pending: [] };
+      return {};
+    });
+
+    render(<App loadScopes={loadScopes} />);
+
+    await waitFor(() => {
+      expect(loadScopes).toHaveBeenCalledWith(
+        [["status"], ["projects"], ["activity"]],
+        { force: false },
+      );
+    });
+    // Initial 3-scope read is still in flight; inbox must not have been queried yet.
+    expect(footnoteRecentMock).not.toHaveBeenCalled();
+
+    resolveInitial({ data: [SAMPLE_STATUS, SAMPLE_PROJECTS, SAMPLE_ACTIVITY] });
+
+    await waitFor(() => {
+      expect(footnoteRecentMock).toHaveBeenCalled();
+    });
+    const inboxNav = await screen.findByRole("button", { name: /Review Inbox/i });
+    await waitFor(() => {
+      expect(inboxNav.textContent).toContain("1");
+    });
+  });
+
+  it("refreshes inbox badge after a status-only refresh following initial load", async () => {
+    let pendingCount = 1;
+    footnoteRecentMock.mockImplementation(async (_maxAgeMs, cmd) => {
+      if (cmd === "memory-review") {
+        const pending = Array.from({ length: pendingCount }, (_, i) => ({ id: i + 1 }));
+        return { pending, skills_pending: [] };
+      }
+      return {};
+    });
+    const loadScopes = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { data: SAMPLE_PROJECTS },
+      activity: { data: SAMPLE_ACTIVITY },
+    });
+
+    render(<App loadScopes={loadScopes} />);
+
+    const inboxNav = await screen.findByRole("button", { name: /Review Inbox/i });
+    await waitFor(() => {
+      expect(inboxNav.textContent).toContain("1");
+    });
+    const callsAfterInit = footnoteRecentMock.mock.calls.length;
+    expect(callsAfterInit).toBeGreaterThan(0);
+
+    // Simulate a status-only refresh (e.g. Skills onChange) after pending count changes.
+    pendingCount = 3;
+    const trigger = await screen.findByRole("button", { name: "Trigger status refresh" });
+    fireEvent.click(trigger);
+
+    await waitFor(() => {
+      expect(loadScopes).toHaveBeenCalledWith([["status"]], { force: true });
+    });
+    await waitFor(() => {
+      expect(footnoteRecentMock.mock.calls.length).toBeGreaterThan(callsAfterInit);
+    });
+    await waitFor(() => {
+      expect(inboxNav.textContent).toContain("3");
+    });
   });
 });
