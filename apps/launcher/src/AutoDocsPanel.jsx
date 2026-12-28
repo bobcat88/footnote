@@ -4,7 +4,7 @@ import { autoDocsConsentLabel, autoDocsOffReason, canApprovePending, formatLibLi
 import { Switch, Tip, clip, toast } from "./ui.jsx";
 
 export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnabled = true, activeJobs, onChanged }) {
-  const [busyProject, setBusyProject] = useState(null);
+  const [busyProjects, setBusyProjects] = useState(() => new Set());
   const [togglingGlobal, setTogglingGlobal] = useState(false);
   const pending = pendingAutoDocs(autoDocs, crawlerEnabled);
   const projects = autoDocs?.projects ?? [];
@@ -13,7 +13,7 @@ export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnable
   const offReason = autoDocsOffReason(autoEnabled, autoLocked);
 
   const answer = async (projectRoot, yes) => {
-    setBusyProject(projectRoot);
+    setBusyProjects((s) => new Set(s).add(projectRoot));
     try {
       if (yes && !autoEnabled) {
         await footnote("config", "set", "library.auto_docs", "true");
@@ -24,7 +24,11 @@ export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnable
     } catch (e) {
       toast(String(e), "warn");
     } finally {
-      setBusyProject(null);
+      setBusyProjects((s) => {
+        const next = new Set(s);
+        next.delete(projectRoot);
+        return next;
+      });
     }
   };
 
@@ -102,15 +106,15 @@ export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnable
             <button
               type="button"
               className="btn primary"
-              disabled={busyProject === p.root || !approveAllowed}
+              disabled={busyProjects.has(p.root) || !approveAllowed}
               onClick={() => answer(p.root, true)}
             >
-              {busyProject === p.root ? "Fetching…" : autoEnabled ? "Yes, fetch docs" : "Enable & fetch docs"}
+              {busyProjects.has(p.root) ? "Fetching…" : autoEnabled ? "Yes, fetch docs" : "Enable & fetch docs"}
             </button>
             <button
               type="button"
               className="btn"
-              disabled={busyProject === p.root}
+              disabled={busyProjects.has(p.root)}
               onClick={() => answer(p.root, false)}
             >
               No, skip
@@ -151,7 +155,7 @@ export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnable
                   <button
                     type="button"
                     className="btn"
-                    disabled={busyProject === p.root || !autoEnabled || (!crawlerEnabled && p.consent !== "yes")}
+                    disabled={busyProjects.has(p.root) || !autoEnabled || (!crawlerEnabled && p.consent !== "yes")}
                     onClick={() => answer(p.root, p.consent !== "yes")}
                   >
                     {p.consent === "yes" ? "Turn off" : "Fetch now"}

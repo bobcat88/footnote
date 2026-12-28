@@ -303,4 +303,65 @@ describe("Code symbol identity, navigation history, and source opening (#659)", 
       expect(screen.getByRole("heading", { name: "Calls · 1 in project" })).toBeTruthy();
     });
   });
+
+  it("clears previous project symbolTarget and pushes history when opening from All graphs (#1226)", async () => {
+    const user = userEvent.setup();
+    const twoProjects = {
+      projects: [
+        { name: "proj-a", path: "D:/work/proj-a", code_graph: true, exists: true },
+        { name: "proj-b", path: "D:/work/proj-b", code_graph: true, exists: true },
+      ],
+    };
+    const multiExec = async (...args) => {
+      if (args[0] === "code" && args[1] === "alpha_fn") {
+        return {
+          root: "D:/work/proj-a",
+          origin: "compiler",
+          stale: [],
+          symbols: [
+            {
+              name: "alpha_fn",
+              kind: "function",
+              path: "src/alpha.rs",
+              lines: [10, 20],
+              signature: "pub fn alpha_fn()",
+              callers: [],
+              callees: [],
+            },
+          ],
+        };
+      }
+      if (args[0] === "code-map") {
+        return { root: args[2] ?? "", blocks: [], links: [], outside: [], bridges: [] };
+      }
+      return {};
+    };
+
+    render(<Code projects={twoProjects} view="symbol" go={() => {}} exec={multiExec} />);
+
+    // Open Project A from All graphs and inspect a symbol.
+    await user.click(await screen.findByRole("button", { name: "Open the code map of proj-a" }));
+    await user.type(screen.getByLabelText("Symbol name"), "alpha_fn");
+    await user.click(screen.getByRole("button", { name: "Find" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("symbol-identity").textContent).toContain("src/alpha.rs:10");
+    });
+
+    // Return to All graphs and open Project B.
+    await user.click(screen.getByRole("button", { name: /All graphs/i }));
+    await user.click(await screen.findByRole("button", { name: "Open the code map of proj-b" }));
+
+    // Project B must not show Project A's symbol.
+    await waitFor(() => {
+      expect(screen.queryByTestId("symbol-identity")).toBeNull();
+    });
+
+    // Back returns to Project A with its symbol restored.
+    const backBtn = screen.getByRole("button", { name: "Back in code navigation" });
+    expect(backBtn.disabled).toBe(false);
+    await user.click(backBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("symbol-identity").textContent).toContain("src/alpha.rs:10");
+    });
+  });
 });

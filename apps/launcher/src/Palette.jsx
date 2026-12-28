@@ -114,6 +114,8 @@ export default function Palette({ run = footnote, remember = rememberMemory } = 
   const listRef = useRef(null);
   const seqRef = useRef(0);
   const noticeTimer = useRef(null);
+  const captureTextRef = useRef(captureText);
+  captureTextRef.current = captureText;
   const listboxId = useId();
   const statusId = useId();
 
@@ -243,6 +245,7 @@ export default function Palette({ run = footnote, remember = rememberMemory } = 
     setCaptureError(null);
     setSaved(null);
     if (next === "capture" && typeof seed === "string" && seed) {
+      captureTextRef.current = seed;
       setCaptureText(seed);
     }
     focusInput();
@@ -288,6 +291,7 @@ export default function Palette({ run = footnote, remember = rememberMemory } = 
       focusInput();
       return;
     }
+    const submittedText = captureText;
     setSaving(true);
     setCaptureError(null);
     setSaved(null);
@@ -307,8 +311,11 @@ export default function Palette({ run = footnote, remember = rememberMemory } = 
         text: first?.text ?? parsedCapture.text,
         duplicate: !first && dupes > 0,
       });
-      setCaptureText("");
-      writeCaptureDraft("");
+      if (captureTextRef.current === submittedText) {
+        captureTextRef.current = "";
+        setCaptureText((cur) => (cur === submittedText ? "" : cur));
+        writeCaptureDraft("");
+      }
       flash(first?.id ? `Saved memory #${first.id} (${first.scope ?? parsedCapture.scope})` : "Memory already saved", "ok");
     } catch (err) {
       setCaptureError(String(err) === "ENGINE_MISSING" ? "The Footnote engine was not found." : String(err));
@@ -316,7 +323,7 @@ export default function Palette({ run = footnote, remember = rememberMemory } = 
       setSaving(false);
       focusInput();
     }
-  }, [saving, parsedCapture, focusInput, flash, remember]);
+  }, [saving, captureText, parsedCapture, focusInput, flash, remember]);
 
   const onInputChange = (e) => {
     const val = e.target.value;
@@ -328,6 +335,7 @@ export default function Palette({ run = footnote, remember = rememberMemory } = 
       }
       setQuery(val);
     } else {
+      captureTextRef.current = val;
       setCaptureText(val);
       if (captureError) setCaptureError(null);
     }

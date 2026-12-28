@@ -173,8 +173,16 @@ export default function Code({ projects, status = null, view, go, exec = footnot
     [currentEntry?.symbolSide, pushHistory],
   );
 
+  const selectProject = useCallback(
+    (nextRoot) => {
+      setRoot(nextRoot);
+      pushHistory({ root: nextRoot, trail: ["engine"], selectedNodeId: null, mapView: null, symbolTarget: null });
+    },
+    [pushHistory],
+  );
+
   if (!projects) return <div className="body"><span className="skel" /></div>;
-  if (graphs.length > 1 && !project) return <Graphs graphs={graphs} open={setRoot} />;
+  if (graphs.length > 1 && !project) return <Graphs graphs={graphs} open={selectProject} />;
   if (!project)
     return (
       <div className="body">
@@ -257,10 +265,7 @@ export default function Code({ projects, status = null, view, go, exec = footnot
           </button>
         </div>
         {graphs.length > 1 ? (
-          <Select value={project.path} options={graphs.map((p) => ({ value: p.path, label: p.name }))} onChange={(nextRoot) => {
-            setRoot(nextRoot);
-            pushHistory({ root: nextRoot, trail: ["engine"], selectedNodeId: null, mapView: null, symbolTarget: null });
-          }}
+          <Select value={project.path} options={graphs.map((p) => ({ value: p.path, label: p.name }))} onChange={selectProject}
             label="Project" icon={FolderGit2} />
         ) : (
           <b>{project.name}</b>
