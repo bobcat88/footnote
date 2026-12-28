@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Check the commit message before git saves it (Conventional Commits).
+# Enable once per clone: git config core.hooksPath .githooks.
+root="$(git rev-parse --show-toplevel)" || exit 1
+py=python3
+command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1 || py=python
+exec "$py" "$root/scripts/check-commits.py" --message "$1"

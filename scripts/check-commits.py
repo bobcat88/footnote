@@ -64,7 +64,14 @@ def main() -> int:
             print(bad)
         return 1 if bad else 0
     if sys.argv[1:2] == ["--message"]:
-        subject = open(sys.argv[2], encoding="utf-8").read().splitlines()[0]
+        with open(sys.argv[2], encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        subject = lines[0] if lines else ""
+        if not subject.strip():
+            print("commit message: empty message")
+            return 1
+        if subject.startswith(("Merge ", "fixup!", "squash!", "amend!")):
+            return 0
         bad = problem(subject)
         if bad:
             print(f"commit message: {bad}\n  {subject}")

@@ -46,6 +46,38 @@ class StepTimings(unittest.TestCase):
         self.assertEqual(list(rows), ["lints", "tests (failed)"])
         self.assertIn("(exit 7, ", header)
 
+    def test_recorded_failed_step_marks_actual_failure_not_current_step(self) -> None:
+        code, rows, header = run(
+            "step lints\n"
+            "step tests\n"
+            "FAILED_STEPS=(tests)\n"
+            "step commits\n"
+            "exit 1\n"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(list(rows), ["lints", "tests (failed)", "commits"])
+        self.assertIn("(exit 1, ", header)
+
+    def test_finish_job_failure_marks_parallel_label_only(self) -> None:
+        helpers = (
+            SCRIPT[SCRIPT.index("record_failure() {"):SCRIPT.index("run_step() {")]
+            + SCRIPT[SCRIPT.index("collect_skips() {"):SCRIPT.index("# A Launcher step that cannot run here")]
+            + SCRIPT[SCRIPT.index("finish_job() {"):SCRIPT.index("finish_job launcher-js js")]
+        )
+        code, rows, header = run(
+            helpers
+            + "FAILED_CODES=()\n"
+            "step launcher\n"
+            "step_end\n"
+            'aux_log="$(mktemp)"; aux_start=$SECONDS\n'
+            '( exit 4 ) >"$aux_log" 2>&1 & aux_pid=$!\n'
+            "finish_job launcher aux\n"
+            "exit 4\n"
+        )
+        self.assertEqual(code, 4)
+        self.assertEqual(list(rows), ["launcher", "launcher (parallel) (failed)"])
+        self.assertIn("(exit 4, ", header)
+
     def test_parallel_job_reports_its_own_time(self) -> None:
         code, rows, _ = run(
             'rel_log="$(mktemp)"; rel_start=$SECONDS\n'

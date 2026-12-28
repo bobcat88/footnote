@@ -604,8 +604,8 @@ echo collected-all
         code, lines, err = self.gate(body, strict=1)
         self.assertEqual((code, lines), (4, []))
         self.assertIn("check.sh: failed steps (2):", err)
-        self.assertIn("  - launcher-js (exit 4)", err)
-        self.assertIn("  - release-check (exit 9)", err)
+        self.assertIn("  - launcher-js (parallel) (exit 4)", err)
+        self.assertIn("  - release-check (parallel) (exit 9)", err)
 
     def test_check_sh_continues_past_test_and_job_failures(self) -> None:
         self.assertIn("run_step tests cargo_retry timed cargo nextest run", CHECK_SH)
@@ -614,7 +614,7 @@ echo collected-all
         self.assertIn("run_step encryption-tests cargo_retry timed cargo test", CHECK_SH)
         self.assertIn("run_step commits run_commits_and_diff", CHECK_SH)
         finish_fn = CHECK_SH[CHECK_SH.index("finish_job() {"):CHECK_SH.index("\nfinish_job launcher-js js")]
-        self.assertIn('record_failure "$name" "$status"', finish_fn)
+        self.assertIn('record_failure "$name (parallel)" "$status"', finish_fn)
         self.assertNotIn('exit "$status"', finish_fn)
         commits_fn = CHECK_SH[CHECK_SH.index("run_commits_and_diff() {"):CHECK_SH.index("\n# footnote-code scans")]
         self.assertIn("|| status=$?", commits_fn)

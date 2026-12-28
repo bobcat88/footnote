@@ -8,6 +8,9 @@ Thanks for looking. Footnote is small on purpose, and every claim in it has a re
 
 ```bash
 cargo fmt --check
+cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
+cargo fmt --manifest-path crates/gguf-runtime/Cargo.toml --check
+cargo fmt --manifest-path crates/lang-cpp/Cargo.toml --check
 cargo clippy --all-targets
 cargo test                        # passes on a fresh checkout; tests needing models, .venv or indexers skip and say why
 python scripts/setup_tests.py     # prepares all of it: .venv, the test models, and reports the code indexers on PATH

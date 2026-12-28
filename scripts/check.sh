@@ -36,6 +36,7 @@ STEP_NAMES=()
 STEP_SECS=()
 STEP_NAME=""
 STEP_START=0
+FAILED_STEPS=()
 add_time() {
   local i
   for ((i = 0; i < ${#STEP_NAMES[@]}; i++)); do
@@ -71,14 +72,21 @@ add_job() {
   add_time "$name (parallel)" "${secs:-$((SECONDS - started))}"
 }
 print_timings() {
-  local status=$1 i
-  if [[ $status -ne 0 && -n $STEP_NAME ]]; then
+  local status=$1 i j name
+  if [[ $status -ne 0 && -n $STEP_NAME && ${#FAILED_STEPS[@]} -eq 0 ]]; then
     STEP_NAME="$STEP_NAME (failed)"
   fi
   step_end
   printf 'check.sh: step timings in seconds (exit %s, total %s)\n' "$status" "$SECONDS"
   for ((i = 0; i < ${#STEP_NAMES[@]}; i++)); do
-    printf '  %-28s %6s\n' "${STEP_NAMES[i]}" "${STEP_SECS[i]}"
+    name="${STEP_NAMES[i]}"
+    for ((j = 0; j < ${#FAILED_STEPS[@]}; j++)); do
+      if [[ ${FAILED_STEPS[j]} == "$name" ]]; then
+        name="$name (failed)"
+        break
+      fi
+    done
+    printf '  %-28s %6s\n' "$name" "${STEP_SECS[i]}"
   done
 }
 # <<< step timings
@@ -248,6 +256,9 @@ if [[ -n $PYL ]]; then
   "$PYL" scripts/check_dep_duplicates.py
   "$PYL" scripts/lint_rust_rules.py
   "$PYL" scripts/lint_python_rules.py
+  if git rev-parse --verify --quiet origin/main >/dev/null; then
+    "$PYL" scripts/check-commits.py origin/main
+  fi
 else
   skip_mandatory 'python not found: the agent lint rules (network boundary, crate layering, duplicate versions, Rust and Python rules)'
 fi
@@ -456,8 +467,11 @@ run_python_checks() {
 run_commits_and_diff() {
   step commits
   local pyx="${PY:-$PY_SYS}" status=0
-  if git rev-parse --verify --quiet origin/main >/dev/null && [[ -n $pyx ]]; then
-    "$pyx" scripts/check-commits.py origin/main || status=$?
+  if git rev-parse --verify --quiet origin/main >/dev/null; then
+    if [[ -n $pyx ]]; then
+      "$pyx" scripts/check-commits.py origin/main || status=$?
+    fi
+    git diff --check origin/main...HEAD || status=$?
   fi
   git diff --check || status=$?
   return "$status"
@@ -760,7 +774,7 @@ finish_job() {
   rm -f "${!log_var}"
   printf -v "$log_var" '%s' ""
   if [[ $status -ne 0 ]]; then
-    record_failure "$name" "$status"
+    record_failure "$name (parallel)" "$status"
   fi
 }
 finish_job launcher-js js
