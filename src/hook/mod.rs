@@ -128,12 +128,12 @@ fn keyword_only_notice(state: &Path, model: &Path) -> String {
 /// The first configured model this installation cannot load (#515): a GGUF model needs the `llama` feature and the optional
 /// GGUF runtime, installed and verified (#458). Without them recall silently ranks by keyword and new memories get no vectors,
 /// so the hook and `footnote status` say so.
-pub(crate) fn unloadable_model(models: &[PathBuf]) -> Option<&Path> {
+pub(crate) fn unloadable_model<'a>(state: &Path, models: &'a [PathBuf]) -> Option<&'a Path> {
     let gguf = models
         .iter()
         .find(|m| m.join("model.gguf").exists())
         .map(PathBuf::as_path)?;
-    (!footnote_search::gguf_runtime_ready()).then_some(gguf)
+    (!footnote_search::gguf_runtime_ready_in(state)).then_some(gguf)
 }
 const VISIBLE: &str = "Footnote memory: when one of these memories, or one recalled later in this session, shapes your answer, say so in a few words (for example \"from memory: ...\"). Do not mention memories that played no part.";
 const HANDOFF: &str = r#"Footnote: this session's context is {tokens} tokens, and every call re-reads all of it. Before you stop, save one concise handoff memory (<= 450 characters) with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], stating only unfinished state not readable from code or git history (active goal, open decisions/blockers, exact next step, and key files/issues — skip git-log recaps or committed-change lists). Then tell the user in one short line that you saved the handoff (its id); the next compaction or /clear picks it up, as Footnote brings it back first. Then stop."#;

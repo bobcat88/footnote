@@ -25,7 +25,10 @@ pub(crate) fn status_in(state: &Path) -> Result<Value> {
             "memory": memory(state)?,
             "code": code(state),
         },
-        "models": crate::models::list(state)?,
+        "models": crate::models::list(state).unwrap_or_else(|err| json!({
+            "error": format!("{err:#}"),
+            "models": [],
+        })),
         "embedding_device": embedding_device(state),
         // Optional engine plugins that are installed (#388); `footnote plugins list` shows the available ones too.
         "plugins": crate::plugins::status_summary(state),
@@ -535,10 +538,55 @@ fn code(state: &Path) -> Value {
     })
 }
 
-/// A product's on/off switch as the user or company policy set it (on by default).
+/// A product's on/off switch as the user or company policy set it (on by default; fails closed on error).
 fn enabled(state: &Path, product: &str) -> bool {
-    footnote_core::config::product_settings(state, product)
-        .map_or(true, |v| v["enabled"].as_bool().unwrap_or(true))
+    footnote_core::config::policy_bool_switch(state, &format!("{product}.enabled"), true)
+}
+
+#[cfg(feature = "memory")]
+fn recall_description(
+    models: &[PathBuf],
+    resident: bool,
+    gguf_ready: bool,
+    onnx_ready: bool,
+) -> String {
+    if models.is_empty() {
+        return "keyword only: no model configured".to_string();
+    }
+    if !resident {
+        return "keyword only: memory.resident is false".to_string();
+    }
+    if let Some(missing) = models.iter().find(|m| !m.is_dir()) {
+        return format!(
+            "keyword only: model folder {} is missing",
+            missing.display()
+        );
+    }
+    if let Some(gguf) = models.iter().find(|m| m.join("model.gguf").exists())
+        && !gguf_ready
+    {
+        return format!(
+            "keyword only: model {} needs the GGUF runtime (`footnote plugins install gguf-runtime --yes`)",
+            gguf.display()
+        );
+    }
+    if let Some(onnx) = models.iter().find(|m| m.join("model.onnx").exists())
+        && !onnx_ready
+    {
+        return format!(
+            "keyword only: model {} needs the ONNX runtime (`footnote plugins install onnxruntime --yes`)",
+            onnx.display()
+        );
+    }
+    "by meaning".to_string()
+}
+
+#[cfg(feature = "memory")]
+fn recall_state(state: &Path, models: &[PathBuf]) -> Value {
+    let resident = footnote_core::config::policy_bool_switch(state, "memory.resident", true);
+    let gguf_ready = crate::hook::unloadable_model(state, models).is_none();
+    let onnx_ready = footnote_search::onnx_runtime_ready_in(state);
+    json!(recall_description(models, resident, gguf_ready, onnx_ready))
 }
 
 #[cfg(not(feature = "memory"))]
@@ -558,14 +606,27 @@ pub(crate) fn memory_db(state: &Path) -> Result<std::path::PathBuf> {
 
 #[cfg(feature = "memory")]
 fn memory(state: &Path) -> Result<Value> {
-    let settings = footnote_core::config::product_settings(state, "memory")?;
+    let enabled = enabled(state, "memory");
+    let settings = match footnote_core::config::product_settings(state, "memory") {
+        Ok(settings) => settings,
+        Err(err) => {
+            return Ok(json!({
+                "built": true,
+                "enabled": enabled,
+                "config_error": format!("{err:#}"),
+                "agents": crate::install::memory_registrations().unwrap_or_default(),
+                "recalls_last_7_days": recalls_last_week(state),
+                "clean": crate::clean::status(state),
+            }));
+        }
+    };
     let db = settings["db"]
         .as_str()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| state.join("memory.db"));
     let mut out = json!({
         "built": true,
-        "enabled": settings["enabled"].as_bool().unwrap_or(true),
+        "enabled": enabled,
         "db": db,
         "encrypted": crate::app::personal_dir(&db).is_some(),
         "agents": crate::install::memory_registrations()?,
@@ -573,14 +634,7 @@ fn memory(state: &Path) -> Result<Value> {
     });
     let models: Vec<std::path::PathBuf> =
         serde_json::from_value(settings["models"].clone()).unwrap_or_default();
-    out["recall"] = match crate::hook::unloadable_model(&models) {
-        Some(m) => json!(format!(
-            "keyword only: model {} needs the GGUF runtime (`footnote plugins install gguf-runtime --yes`)",
-            m.display()
-        )),
-        None if models.is_empty() => json!("keyword only: no model configured"),
-        None => json!("by meaning"),
-    };
+    out["recall"] = recall_state(state, &models);
     if db.exists() {
         let c = crate::app::open(&db, false)?;
         let live = "FROM memories m JOIN sources s ON s.id=m.source_id WHERE s.status='indexed'";
@@ -1130,5 +1184,197 @@ exit 1
         }
         assert!(read_embed_device(&real).is_none());
         assert!(read_cache_file(&real).is_none());
+    }
+
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    #[test]
+    fn enabled_fails_closed_for_all_products() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+
+        for product in ["memory", "library", "code"] {
+            assert!(enabled(state, product), "{product} default should be true");
+            let file = state.join(format!("{product}.json"));
+
+            std::fs::write(&file, r#"{"enabled": true}"#).unwrap();
+            assert!(enabled(state, product), "{product} explicit true");
+
+            std::fs::write(&file, r#"{"enabled": false}"#).unwrap();
+            assert!(!enabled(state, product), "{product} explicit false");
+
+            std::fs::write(&file, r#"{"enabled": "false"}"#).unwrap();
+            assert!(
+                !enabled(state, product),
+                "{product} non-bool enabled must fail closed"
+            );
+
+            std::fs::write(&file, r#"{"enabled": 1}"#).unwrap();
+            assert!(
+                !enabled(state, product),
+                "{product} numeric enabled must fail closed"
+            );
+
+            std::fs::write(&file, "{not-json").unwrap();
+            assert!(
+                !enabled(state, product),
+                "{product} malformed json must fail closed"
+            );
+        }
+
+        // Symlinked/junctioned state directory must fail closed for all three products.
+        let real = dir.path().join("real-state");
+        std::fs::create_dir_all(&real).unwrap();
+        for product in ["memory", "library", "code"] {
+            std::fs::write(real.join(format!("{product}.json")), r#"{"enabled": true}"#).unwrap();
+        }
+        let linked = dir.path().join("linked-state");
+        link_dir(&real, &linked);
+        for product in ["memory", "library", "code"] {
+            assert!(
+                !enabled(&linked, product),
+                "{product} linked config must fail closed"
+            );
+        }
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn status_reports_broken_memory_config_in_memory_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let malformed = dir.path().join("malformed");
+        std::fs::create_dir_all(&malformed).unwrap();
+        std::fs::write(malformed.join("memory.json"), "{bad json").unwrap();
+
+        let full = status_in(&malformed).unwrap();
+        let narrow = status_memory_in(&malformed).unwrap();
+        for view in [&full, &narrow] {
+            let mem = &view["products"]["memory"];
+            assert_eq!(mem["built"], true);
+            assert_eq!(mem["enabled"], false);
+            assert!(
+                mem["config_error"].as_str().is_some_and(|s| !s.is_empty()),
+                "expected config_error in {mem}"
+            );
+        }
+
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("memory.json"), r#"{"enabled": true}"#).unwrap();
+        let linked = dir.path().join("linked");
+        link_dir(&real, &linked);
+        let linked_full = status_in(&linked).unwrap();
+        assert_eq!(linked_full["products"]["memory"]["built"], true);
+        assert_eq!(linked_full["products"]["memory"]["enabled"], false);
+        assert!(
+            linked_full["products"]["memory"]["config_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn recall_description_covers_every_keyword_only_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let gguf = dir.path().join("gguf-model");
+        let onnx = dir.path().join("onnx-model");
+        std::fs::create_dir_all(&gguf).unwrap();
+        std::fs::create_dir_all(&onnx).unwrap();
+        std::fs::write(gguf.join("model.gguf"), b"stub").unwrap();
+        std::fs::write(onnx.join("model.onnx"), b"stub").unwrap();
+
+        assert_eq!(
+            recall_description(&[], true, true, true),
+            "keyword only: no model configured"
+        );
+        assert_eq!(
+            recall_description(std::slice::from_ref(&onnx), false, true, true),
+            "keyword only: memory.resident is false"
+        );
+        assert_eq!(
+            recall_description(std::slice::from_ref(&missing), true, true, true),
+            format!(
+                "keyword only: model folder {} is missing",
+                missing.display()
+            )
+        );
+        assert_eq!(
+            recall_description(std::slice::from_ref(&gguf), true, false, true),
+            format!(
+                "keyword only: model {} needs the GGUF runtime (`footnote plugins install gguf-runtime --yes`)",
+                gguf.display()
+            )
+        );
+        assert_eq!(
+            recall_description(std::slice::from_ref(&onnx), true, true, false),
+            format!(
+                "keyword only: model {} needs the ONNX runtime (`footnote plugins install onnxruntime --yes`)",
+                onnx.display()
+            )
+        );
+        assert_eq!(
+            recall_description(std::slice::from_ref(&gguf), true, true, false),
+            "by meaning"
+        );
+        assert_eq!(
+            recall_description(std::slice::from_ref(&onnx), true, false, true),
+            "by meaning"
+        );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn status_memory_reports_resident_off_and_missing_model_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let model = dir.path().join("missing-model");
+        std::fs::write(
+            state.join("memory.json"),
+            json!({
+                "enabled": true,
+                "resident": false,
+                "models": [model],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let res = status_memory_in(state).unwrap();
+        assert_eq!(
+            res["products"]["memory"]["recall"],
+            "keyword only: memory.resident is false"
+        );
+
+        std::fs::write(
+            state.join("memory.json"),
+            json!({
+                "enabled": true,
+                "resident": true,
+                "models": [model],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let res = status_memory_in(state).unwrap();
+        assert_eq!(
+            res["products"]["memory"]["recall"],
+            format!("keyword only: model folder {} is missing", model.display())
+        );
     }
 }

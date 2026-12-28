@@ -366,7 +366,7 @@ pub(crate) fn check_ort_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
 /// `ORT_DYLIB_PATH` override (restricted to debug/test builds, still checking policy and `no_links`)
 /// or verified `<state>/plugins/onnxruntime/<asset>` (#649, #685).
 #[cfg(any(feature = "ort-dynamic", test))]
-fn resolve_ort_dylib_at(
+pub(crate) fn resolve_ort_dylib_at(
     state: &Path,
     policy_file: Option<PathBuf>,
     env_override: Option<&std::ffi::OsStr>,

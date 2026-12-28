@@ -10,8 +10,7 @@ use std::path::PathBuf;
 
 #[cfg(any(feature = "memory", feature = "library", feature = "code"))]
 pub(super) fn on(state: &Path, product: &str) -> bool {
-    footnote_core::config::product_settings_arc(state, product)
-        .map_or(true, |v| v["enabled"].as_bool().unwrap_or(true))
+    footnote_core::config::policy_bool_switch(state, &format!("{product}.enabled"), true)
 }
 
 #[cfg(any(feature = "memory", feature = "library", feature = "code"))]
@@ -1106,4 +1105,52 @@ pub(super) fn code(state: &Path, query: &str, limit: usize, timing: &FindTiming)
 #[cfg(not(feature = "code"))]
 pub(super) fn code(_: &Path, _: &str, _: usize, _: &FindTiming) -> Value {
     not_built("code")
+}
+
+#[cfg(all(test, any(feature = "memory", feature = "library", feature = "code")))]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn on_uses_policy_bool_switch_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+
+        for product in ["memory", "library", "code"] {
+            assert!(on(state, product), "{product} default should be true");
+            let file = state.join(format!("{product}.json"));
+
+            std::fs::write(&file, r#"{"enabled": true}"#).unwrap();
+            assert!(on(state, product));
+
+            std::fs::write(&file, r#"{"enabled": false}"#).unwrap();
+            assert!(!on(state, product));
+
+            std::fs::write(&file, r#"{"enabled": "false"}"#).unwrap();
+            assert!(!on(state, product), "non-bool enabled must fail closed");
+
+            std::fs::write(&file, "{bad").unwrap();
+            assert!(!on(state, product), "malformed config must fail closed");
+        }
+
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("memory.json"), r#"{"enabled": true}"#).unwrap();
+        let linked = dir.path().join("linked");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+        }
+        assert!(!on(&linked, "memory"), "linked config must fail closed");
+    }
 }

@@ -29,6 +29,25 @@ pub fn gguf_runtime_ready_in(state: &std::path::Path) -> bool {
         false
     }
 }
+
+/// Whether ONNX models can run now: statically linked builds are always ready; `ort-dynamic` builds need the optional
+/// ONNX Runtime plugin installed and verified (or a valid `ORT_DYLIB_PATH` in debug/test builds) (#649, #1219). Loads nothing.
+pub fn onnx_runtime_ready_in(state: &std::path::Path) -> bool {
+    #[cfg(feature = "ort-dynamic")]
+    {
+        encoder::resolve_ort_dylib_at(
+            state,
+            footnote_core::config::policy_path(),
+            std::env::var_os("ORT_DYLIB_PATH").as_deref(),
+        )
+        .is_ok()
+    }
+    #[cfg(not(feature = "ort-dynamic"))]
+    {
+        let _ = state;
+        true
+    }
+}
 pub mod manifest;
 pub mod records;
 pub mod rerank;
