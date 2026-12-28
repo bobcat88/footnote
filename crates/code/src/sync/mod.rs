@@ -147,7 +147,7 @@ fn verified_unchanged_stamps(
     out
 }
 
-use crate::ts::{self, Seen};
+use crate::ts::{self, Seen, SkippedFile};
 use crate::{normalize_rel_path, scip};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -415,6 +415,14 @@ fn snapshot_from_stamps(root: &Path, old: &Old, before: &Freshness) -> Option<Sn
             all.push(path);
         }
     }
+    if has_table(c, "skipped_files") {
+        let mut q = c.prepare("SELECT path FROM skipped_files").ok()?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0)).ok()?;
+        for row in rows {
+            all.push(row.ok()?);
+        }
+        all.sort();
+    }
     let dirs: Vec<(String, i64)> = {
         let mut q = c
             .prepare("SELECT path, mtime FROM stamp_dirs ORDER BY path")
@@ -523,6 +531,7 @@ pub(crate) struct DocRow {
 pub(crate) struct OwnedRecord {
     pub snapshot: Snapshot,
     pub seen: Vec<Seen>,
+    pub skipped: Vec<SkippedFile>,
     pub docs: Vec<DocRow>,
     pub precise_at: Option<i64>,
     pub truncated: Option<&'static str>,
@@ -575,6 +584,7 @@ pub(crate) fn record_pending_on_conn(building: &Path, c: &mut Connection) -> Res
             &Record {
                 snapshot: &rec.snapshot,
                 seen: &rec.seen,
+                skipped: &rec.skipped,
                 docs: &rec.docs,
                 precise_at: rec.precise_at,
                 truncated: rec.truncated,
@@ -591,6 +601,7 @@ pub(crate) fn record_pending_on_conn(building: &Path, c: &mut Connection) -> Res
 pub(crate) struct Record<'a> {
     pub snapshot: &'a Snapshot,
     pub seen: &'a [Seen],
+    pub skipped: &'a [SkippedFile],
     pub docs: &'a [DocRow],
     pub precise_at: Option<i64>,
     /// Why the parser stopped before the end of the file list (`Parsed::truncated`), kept for the `graph` block (#585).
@@ -602,10 +613,11 @@ pub(crate) fn record_on_conn(c: &mut Connection, r: &Record) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE stamps(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sha256 TEXT NOT NULL);
          CREATE TABLE stamp_dirs(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL);
+         CREATE TABLE skipped_files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
          CREATE TABLE docs(path TEXT PRIMARY KEY, ord INTEGER NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL,
            digest TEXT NOT NULL);",
     )?;
-    write_stamps_fresh(&tx, r.snapshot, r.seen)?;
+    write_stamps_fresh(&tx, r.snapshot, r.seen, r.skipped)?;
     {
         let mut add = tx.prepare("INSERT OR IGNORE INTO docs VALUES(?1, ?2, ?3, ?4, ?5)")?;
         for (i, d) in r.docs.iter().enumerate() {
@@ -652,7 +664,12 @@ fn cpp_state_paths(paths: &[String]) -> Option<bool> {
 }
 
 /// Bulk insert stamps into freshly created empty tables on `<building>`.
-fn write_stamps_fresh(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
+fn write_stamps_fresh(
+    tx: &rusqlite::Transaction,
+    snap: &Snapshot,
+    seen: &[Seen],
+    skipped: &[SkippedFile],
+) -> Result<()> {
     if let Some(enabled) = cpp_state(snap) {
         tx.execute(
             "INSERT OR REPLACE INTO meta VALUES('lang_cpp', ?1)",
@@ -676,11 +693,24 @@ fn write_stamps_fresh(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]
     for (d, m) in &snap.dirs {
         add.execute(params![d, m])?;
     }
+    let mut add = tx.prepare("INSERT OR REPLACE INTO skipped_files VALUES(?1, ?2, ?3)")?;
+    for s in skipped {
+        add.execute(params![
+            s.path,
+            i64::try_from(s.size).unwrap_or(i64::MAX),
+            s.mtime,
+        ])?;
+    }
     Ok(())
 }
 
 /// Incrementally update stamps on an existing graph, deleting only removed paths and rewriting only changed rows.
-fn write_stamps(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
+fn write_stamps(
+    tx: &rusqlite::Transaction,
+    snap: &Snapshot,
+    seen: &[Seen],
+    skipped: &[SkippedFile],
+) -> Result<()> {
     if let Some(enabled) = cpp_state(snap) {
         tx.execute(
             "INSERT OR REPLACE INTO meta VALUES('lang_cpp', ?1)",
@@ -738,6 +768,33 @@ fn write_stamps(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> R
         for d in existing_dirs.keys() {
             if !keep_dirs.contains(d.as_str()) {
                 del.execute([d.as_str()])?;
+            }
+        }
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS skipped_files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL);",
+    )?;
+    let existing_skipped: HashMap<String, (i64, i64)> = {
+        let mut q = tx.prepare("SELECT path, size, mtime FROM skipped_files")?;
+        q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut keep_skipped: HashSet<&str> = HashSet::with_capacity(skipped.len());
+    {
+        let mut add = tx.prepare("INSERT OR REPLACE INTO skipped_files VALUES(?1, ?2, ?3)")?;
+        for s in skipped {
+            keep_skipped.insert(s.path.as_str());
+            let size = i64::try_from(s.size).unwrap_or(i64::MAX);
+            if existing_skipped.get(s.path.as_str()) != Some(&(size, s.mtime)) {
+                add.execute(params![s.path, size, s.mtime])?;
+            }
+        }
+    }
+    {
+        let mut del = tx.prepare("DELETE FROM skipped_files WHERE path = ?1")?;
+        for p in existing_skipped.keys() {
+            if !keep_skipped.contains(p.as_str()) {
+                del.execute([p.as_str()])?;
             }
         }
     }
@@ -1269,7 +1326,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
     };
     if changed.is_empty() && !inputs_moved {
         // The content the graph shows is still on disk: only the stamps move.
-        restamp(db, &snap, &parsed.seen)?;
+        restamp(db, &snap, &parsed.seen, &parsed.skipped)?;
         store.commit(&parsed.seen)?;
         return Ok(
             json!({"root": root, "db": db, "sync": "stamps refreshed", "total_ms": started.elapsed().as_millis()}),
@@ -1342,6 +1399,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
             OwnedRecord {
                 snapshot: snap,
                 seen: parsed.seen,
+                skipped: parsed.skipped,
                 docs: rows,
                 precise_at: old.precise_at,
                 truncated: parsed.truncated,
@@ -1384,12 +1442,12 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
 }
 
 /// Write new stamps into the graph in place, its content unchanged.
-fn restamp(db: &Path, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
+fn restamp(db: &Path, snap: &Snapshot, seen: &[Seen], skipped: &[SkippedFile]) -> Result<()> {
     let mut c = Connection::open(db)?;
     c.busy_timeout(Duration::from_secs(2))?;
     c.execute_batch("PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;")?;
     let tx = c.transaction()?;
-    write_stamps(&tx, snap, seen)?;
+    write_stamps(&tx, snap, seen, skipped)?;
     tx.commit()?;
     Ok(())
 }
@@ -1404,12 +1462,33 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    let has_skipped = has_table(&c, "skipped_files");
+    let skipped: HashMap<String, (i64, i64)> = if has_skipped {
+        let mut q = c.prepare("SELECT path, size, mtime FROM skipped_files")?;
+        q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        HashMap::new()
+    };
     let dirs: Vec<(String, i64)> = {
         let mut q = c.prepare("SELECT path, mtime FROM stamp_dirs")?;
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    let mut deleted_skipped: Vec<&str> = Vec::new();
+    for (p, &(s0, m0)) in &skipped {
+        match std::fs::metadata(root.join(p)) {
+            Ok(m) => {
+                let now = (i64::try_from(m.len()).unwrap_or(i64::MAX), ts::mtime_ns(&m));
+                if now != (s0, m0) {
+                    return Ok(false);
+                }
+            }
+            Err(_) => deleted_skipped.push(p.as_str()),
+        }
+    }
     let files: Vec<String> = stamps.iter().map(|s| s.0.clone()).collect();
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let tx = c.transaction()?;
     tx.execute(
         "INSERT OR REPLACE INTO meta VALUES('stamped_at', ?1)",
@@ -1519,11 +1598,13 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
                 if !known_dirs.contains(rel.as_str())
                     && !name.starts_with('.')
                     && !ts::is_skipped_dir(&name)
+                    && !ts::is_sibling_linked_worktree(&root.join(&rel), &canon_root)
                     && !ts::is_ignored_rel(&ig, &format!("{rel}/x"))
                 {
                     return Ok(false); // a new folder: the caller syncs
                 }
             } else if !stamped.contains(rel.as_str())
+                && !skipped.contains_key(rel.as_str())
                 && is_tracked_name(&rel)
                 && !ts::is_ignored_rel(&ig, &rel)
             {
@@ -1537,6 +1618,12 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
     }
     if !ts::keep_listed(root, new_files).is_empty() {
         return Ok(false);
+    }
+    if has_skipped && !deleted_skipped.is_empty() {
+        let mut del = tx.prepare("DELETE FROM skipped_files WHERE path = ?1")?;
+        for p in deleted_skipped {
+            del.execute([p])?;
+        }
     }
     tx.commit()?;
     Ok(true)
@@ -1603,11 +1690,18 @@ pub fn reconcile(
             if v["sync"] == NEEDS_FULL {
                 return Ok(Reconciled::Background);
             }
-            return Ok(if changed == 0 {
-                Reconciled::Fresh
-            } else {
-                Reconciled::Synced(v)
-            });
+            return Ok(
+                if changed == 0
+                    && matches!(
+                        v["sync"].as_str(),
+                        Some("nothing changed" | "stamps refreshed")
+                    )
+                {
+                    Reconciled::Fresh
+                } else {
+                    Reconciled::Synced(v)
+                },
+            );
         }
         // Wait on the graph lock itself instead of re-running a full-repo `check_now` every 40 ms.
         loop {

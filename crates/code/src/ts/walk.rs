@@ -167,6 +167,11 @@ pub(super) fn safe_read_repo_bytes(
     safe_read_repo_file(root, canon_root, rel, max_bytes, clean_dirs, bad_dirs).map(|(b, _)| b)
 }
 
+pub(super) enum ReadOutcome {
+    Read(Vec<u8>, std::fs::Metadata),
+    TooLarge(std::fs::Metadata),
+}
+
 /// `safe_read_repo_bytes` with the file's metadata, taken before the read (a later change shows as a newer stamp).
 pub(super) fn safe_read_repo_file(
     root: &Path,
@@ -176,10 +181,25 @@ pub(super) fn safe_read_repo_file(
     clean_dirs: &mut FxHashSet<String>,
     bad_dirs: &mut FxHashSet<String>,
 ) -> Option<(Vec<u8>, std::fs::Metadata)> {
+    match safe_read_repo_file_outcome(root, canon_root, rel, max_bytes, clean_dirs, bad_dirs)? {
+        ReadOutcome::Read(b, m) => Some((b, m)),
+        ReadOutcome::TooLarge(_) => None,
+    }
+}
+
+/// Like `safe_read_repo_file`, but distinguishes a regular file exceeding `max_bytes` from an unreadable or unsafe path.
+pub(super) fn safe_read_repo_file_outcome(
+    root: &Path,
+    canon_root: Option<&Path>,
+    rel: &str,
+    max_bytes: u64,
+    clean_dirs: &mut FxHashSet<String>,
+    bad_dirs: &mut FxHashSet<String>,
+) -> Option<ReadOutcome> {
     use std::io::Read as _;
     let (norm, meta) = safe_repo_file_meta(root, rel, clean_dirs, bad_dirs)?;
     if meta.len() > max_bytes {
-        return None;
+        return Some(ReadOutcome::TooLarge(meta));
     }
     let canon_root = canon_root?;
     let path = root.join(&norm);
@@ -193,7 +213,11 @@ pub(super) fn safe_read_repo_file(
         .take(max_bytes + 1)
         .read_to_end(&mut buf)
         .ok()?;
-    (buf.len() as u64 <= max_bytes).then_some((buf, meta))
+    if buf.len() as u64 <= max_bytes {
+        Some(ReadOutcome::Read(buf, meta))
+    } else {
+        Some(ReadOutcome::TooLarge(meta))
+    }
 }
 
 pub(super) fn listed(root: &Path) -> Vec<String> {

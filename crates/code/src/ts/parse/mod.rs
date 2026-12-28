@@ -1,8 +1,9 @@
 use super::{
     Base, Call, Def, Document, FactsCache, FileFacts, JS_CONSTRUCTOR, JS_REEXPORTS, Lang, MAX_FILE,
-    PyAll, PyImport, RUST_FIELDS, RUST_PATH_CALLS, ReExport, Seen, TsConfigMap, c, cobol, cpp,
-    cpp_plugin, grammar, hlasm, jcl, lang_of, link, load_tsconfigs, mtime_ns, py_module_name,
-    qualifier, resolve, safe_read_repo_bytes, safe_read_repo_file, strip_js_ext,
+    PyAll, PyImport, RUST_FIELDS, RUST_PATH_CALLS, ReExport, ReadOutcome, Seen, SkippedFile,
+    TsConfigMap, c, cobol, cpp, cpp_plugin, grammar, hlasm, jcl, lang_of, link, load_tsconfigs,
+    mtime_ns, py_module_name, qualifier, resolve, safe_read_repo_bytes, safe_read_repo_file,
+    safe_read_repo_file_outcome, strip_js_ext,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
@@ -74,6 +75,7 @@ pub(super) struct Loaded {
 
 struct LoadState {
     loaded: Loaded,
+    skipped: Vec<SkippedFile>,
     root: std::path::PathBuf,
     canon_root: Option<std::path::PathBuf>,
     /// True when `loaded.files[i].2` was intentionally left empty because its stamp was pre-verified unchanged.
@@ -112,6 +114,7 @@ pub(super) struct Built {
     pub(super) resolved: usize,
     pub(super) rules: Vec<String>,
     pub(super) seen: Vec<Seen>,
+    pub(super) skipped: Vec<SkippedFile>,
     pub(super) truncated: Option<&'static str>,
 }
 
@@ -148,17 +151,22 @@ pub(super) fn parse(
         resolved: linked.resolved,
         rules: linked.rules,
         seen: state.loaded.seen,
+        skipped: state.skipped,
         truncated: state.loaded.truncated,
     })
 }
 
-type FileReadResult = (usize, Vec<u8>, std::fs::Metadata, String);
+enum FileReadResult {
+    Read(usize, Vec<u8>, std::fs::Metadata, String),
+    TooLarge(usize, std::fs::Metadata),
+}
 
 /// Read the source files among `all`, in order, until a cap ends the walk, and the project-wide facts beside them.
 fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> LoadState {
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let mut lazy: Vec<bool> = Vec::new();
     let mut seen: Vec<Seen> = Vec::new();
+    let mut skipped: Vec<SkippedFile> = Vec::new();
     let tsconfigs = load_tsconfigs(root, &all);
     let canon_root = std::fs::canonicalize(root).ok();
     let mut clean_dirs = FxHashSet::default();
@@ -228,8 +236,11 @@ fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -
             candidates.push(Candidate::NeedRead(rel, l));
         }
     }
-    let mut read_slots: Vec<Option<(Vec<u8>, std::fs::Metadata, String)>> =
-        vec![None; candidates.len()];
+    enum ReadSlot {
+        Read(Vec<u8>, std::fs::Metadata, String),
+        TooLarge(std::fs::Metadata),
+    }
+    let mut read_slots: Vec<Option<ReadSlot>> = (0..candidates.len()).map(|_| None).collect();
     let need_read_indices: Vec<usize> = candidates
         .iter()
         .enumerate()
@@ -250,18 +261,24 @@ fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -
             let batch = &need_read_indices[read_cursor..batch_end];
             if threads <= 1 || batch.len() < 4 {
                 for &idx in batch {
-                    if let Candidate::NeedRead(rel, _) = &candidates[idx]
-                        && let Some((b, meta)) = safe_read_repo_file(
+                    if let Candidate::NeedRead(rel, _) = &candidates[idx] {
+                        match safe_read_repo_file_outcome(
                             root,
                             canon_root.as_deref(),
                             rel,
                             MAX_FILE,
                             &mut clean_dirs,
                             &mut bad_dirs,
-                        )
-                    {
-                        let sha = footnote_core::hash(&b);
-                        read_slots[idx] = Some((b, meta, sha));
+                        ) {
+                            Some(ReadOutcome::Read(b, meta)) => {
+                                let sha = footnote_core::hash(&b);
+                                read_slots[idx] = Some(ReadSlot::Read(b, meta, sha));
+                            }
+                            Some(ReadOutcome::TooLarge(meta)) => {
+                                read_slots[idx] = Some(ReadSlot::TooLarge(meta));
+                            }
+                            None => {}
+                        }
                     }
                 }
             } else {
@@ -277,18 +294,24 @@ fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -
                         loop {
                             let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(&idx) = batch.get(at) else { break };
-                            if let Candidate::NeedRead(rel, _) = &cands_ref[idx]
-                                && let Some((b, meta)) = safe_read_repo_file(
+                            if let Candidate::NeedRead(rel, _) = &cands_ref[idx] {
+                                match safe_read_repo_file_outcome(
                                     root,
                                     canon,
                                     rel,
                                     MAX_FILE,
                                     &mut local_clean,
                                     &mut local_bad,
-                                )
-                            {
-                                let sha = footnote_core::hash(&b);
-                                done.push((idx, b, meta, sha));
+                                ) {
+                                    Some(ReadOutcome::Read(b, meta)) => {
+                                        let sha = footnote_core::hash(&b);
+                                        done.push(FileReadResult::Read(idx, b, meta, sha));
+                                    }
+                                    Some(ReadOutcome::TooLarge(meta)) => {
+                                        done.push(FileReadResult::TooLarge(idx, meta));
+                                    }
+                                    None => {}
+                                }
                             }
                         }
                         done
@@ -303,8 +326,15 @@ fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -
                     }
                     all_res
                 });
-                for (idx, b, meta, sha) in results.into_iter().flatten() {
-                    read_slots[idx] = Some((b, meta, sha));
+                for res in results.into_iter().flatten() {
+                    match res {
+                        FileReadResult::Read(idx, b, meta, sha) => {
+                            read_slots[idx] = Some(ReadSlot::Read(b, meta, sha));
+                        }
+                        FileReadResult::TooLarge(idx, meta) => {
+                            read_slots[idx] = Some(ReadSlot::TooLarge(meta));
+                        }
+                    }
                 }
             }
             read_cursor = batch_end;
@@ -342,18 +372,37 @@ fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -
                         truncated = Some("file count cap");
                         break 'outer;
                     }
-                    let Some((b, meta, sha)) = read_slots[idx].take() else {
-                        continue;
+                    let (b, meta, sha) = match read_slots[idx].take() {
+                        Some(ReadSlot::Read(b, meta, sha)) => (b, meta, sha),
+                        Some(ReadSlot::TooLarge(meta)) => {
+                            skipped.push(SkippedFile {
+                                path: rel.clone(),
+                                size: meta.len(),
+                                mtime: mtime_ns(&meta),
+                            });
+                            continue;
+                        }
+                        None => continue,
                     };
                     // `.asm`/`.s` files are HLASM only when they contain mainframe HLASM markers (never x86/ARM).
                     if *l == Lang::Hlasm
                         && hlasm::needs_marker_sniff(rel)
                         && !hlasm::looks_like_hlasm(&b)
                     {
+                        skipped.push(SkippedFile {
+                            path: rel.clone(),
+                            size: meta.len(),
+                            mtime: mtime_ns(&meta),
+                        });
                         continue;
                     }
                     // Skip minified JS/TS/CSS bundles (#1158).
                     if crate::ts::walk::is_minified_or_bundle(rel, Some(&b)) {
+                        skipped.push(SkippedFile {
+                            path: rel.clone(),
+                            size: meta.len(),
+                            mtime: mtime_ns(&meta),
+                        });
                         continue;
                     }
                     // Deterministic: the first file that would pass the budget ends the walk, so a later small file is not
@@ -388,6 +437,7 @@ fn load_state(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -
             js_stems,
             truncated,
         },
+        skipped,
         root: root.to_path_buf(),
         canon_root,
         lazy,

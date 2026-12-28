@@ -830,6 +830,7 @@ pub(crate) fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
             &sync::Record {
                 snapshot: b.snap,
                 seen: &p.seen,
+                skipped: &p.skipped,
                 docs: &rows,
                 precise_at: (b.origin == "compiler").then(footnote_core::now_secs_i64),
                 truncated,

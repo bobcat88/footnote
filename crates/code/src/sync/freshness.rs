@@ -466,6 +466,20 @@ pub(super) fn check_now(db: &Path, mtime: Option<std::time::SystemTime>) -> Resu
                 stamps.insert(p, (u64::try_from(size).unwrap_or(0), mtime, sha));
             }
         }
+        let mut skipped: HashMap<String, (u64, i64)> = HashMap::new();
+        if has_table(&c, "skipped_files") {
+            let mut q = c.prepare("SELECT path, size, mtime FROM skipped_files")?;
+            for row in q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                let (p, size, mtime) = row?;
+                skipped.insert(p, (u64::try_from(size).unwrap_or(0), mtime));
+            }
+        }
         let dirs: HashMap<String, i64> = {
             let mut q = c.prepare("SELECT path, mtime FROM stamp_dirs")?;
             q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -473,10 +487,19 @@ pub(super) fn check_now(db: &Path, mtime: Option<std::time::SystemTime>) -> Resu
         };
         let racy_from = racy_from_stamp(stamped_at.as_deref());
         drop(c);
+        let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let mut by_dir: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
         for p in stamps.keys() {
             let (dir, name) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
             by_dir.entry(dir).or_default().push((name, p.as_str()));
+        }
+        let mut skipped_by_dir: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+        for p in skipped.keys() {
+            let (dir, name) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
+            skipped_by_dir
+                .entry(dir)
+                .or_default()
+                .push((name, p.as_str()));
         }
         // Folders are read in parallel: on Windows each costs a handle open and a listing, about 30 microseconds.
         let dir_list: Vec<(&String, &i64)> = dirs.iter().collect();
@@ -486,11 +509,12 @@ pub(super) fn check_now(db: &Path, mtime: Option<std::time::SystemTime>) -> Resu
             let handles: Vec<_> = dir_list
                 .chunks(chunk)
                 .map(|part| {
-                    let (root, by_dir) = (&root, &by_dir);
+                    let (root, by_dir, skipped_by_dir) = (&root, &by_dir, &skipped_by_dir);
                     s.spawn(move || {
                         part.iter()
                             .filter_map(|(dir, stored)| {
-                                let has_files = by_dir.contains_key(dir.as_str());
+                                let has_files = by_dir.contains_key(dir.as_str())
+                                    || skipped_by_dir.contains_key(dir.as_str());
                                 scan_dir(root, dir, **stored, racy_from, has_files)
                                     .map(|scan| (dir.as_str(), scan))
                             })
@@ -529,6 +553,20 @@ pub(super) fn check_now(db: &Path, mtime: Option<std::time::SystemTime>) -> Resu
                     _ => f.missing.push((*rel).to_string()),
                 }
             }
+            for (name, rel) in skipped_by_dir.get(dir).into_iter().flatten() {
+                match listed.get(*name) {
+                    Some((size, mtime, false)) => {
+                        let (s0, m0) = skipped[*rel];
+                        let stat_moved = (*size != s0 || *mtime != m0)
+                            && std::fs::metadata(root.join(rel))
+                                .map_or(true, |m| m.len() != s0 || ts::mtime_ns(&m) != m0);
+                        if stat_moved {
+                            f.touched += 1;
+                        }
+                    }
+                    _ => f.touched += 1,
+                }
+            }
             if !moved && !racy {
                 continue;
             }
@@ -544,10 +582,12 @@ pub(super) fn check_now(db: &Path, mtime: Option<std::time::SystemTime>) -> Resu
                     if !dirs.contains_key(&rel)
                         && !name.starts_with('.')
                         && !ts::is_skipped_dir(name)
+                        && !ts::is_sibling_linked_worktree(&root.join(&rel), &canon_root)
                     {
-                        f.added.extend(new_files(&root, &rel, ig));
+                        f.added.extend(new_files(&root, &canon_root, &rel, ig));
                     }
                 } else if !stamps.contains_key(&rel)
+                    && !skipped.contains_key(&rel)
                     && is_tracked_name(&rel)
                     && !ts::is_ignored_rel(ig, &rel)
                 {
@@ -616,19 +656,26 @@ fn scan_dir(
 }
 
 /// Tracked files under a folder the graph has never seen, honouring `.gitignore` and `.footnoteignore`; bounded.
-fn new_files(root: &Path, rel: &str, ig: &ignore::gitignore::Gitignore) -> Vec<String> {
+fn new_files(
+    root: &Path,
+    canon_root: &Path,
+    rel: &str,
+    ig: &ignore::gitignore::Gitignore,
+) -> Vec<String> {
     const MAX: usize = 500;
     let mut out = Vec::new();
+    let canon_root = canon_root.to_path_buf();
     let mut walk = ignore::WalkBuilder::new(root.join(rel));
     walk.hidden(false)
         .follow_links(false)
         .require_git(false)
         .git_global(false)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             e.depth() == 0
                 || !e.file_type().is_some_and(|t| t.is_dir())
                 || !(e.file_name().to_string_lossy().starts_with('.')
-                    || ts::is_skipped_dir(&e.file_name().to_string_lossy()))
+                    || ts::is_skipped_dir(&e.file_name().to_string_lossy())
+                    || ts::is_sibling_linked_worktree(e.path(), &canon_root))
         });
     for e in walk.build().flatten() {
         if out.len() >= MAX {

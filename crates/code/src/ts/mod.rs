@@ -522,6 +522,7 @@ pub(crate) fn index_with(
         docs: built.docs,
         resolved: built.resolved,
         seen: built.seen,
+        skipped: built.skipped,
         truncated: built.truncated,
     })
 }
@@ -531,9 +532,20 @@ pub(crate) struct Parsed {
     pub docs: Vec<Document>,
     pub resolved: usize,
     pub seen: Vec<Seen>,
+    /// Candidate source files skipped by size or content filters, stored outside `stamps`.
+    pub skipped: Vec<SkippedFile>,
     /// Why the build stopped reading source files before the end of the list, when it did: the files past the cut have no
     /// documents and no facts.
     pub truncated: Option<&'static str>,
+}
+
+/// A candidate source file skipped by content/size filters (`> MAX_FILE`, minified/bundle, non-HLASM `.asm`/`.s`):
+/// tracked outside `stamps` so freshness checks neither report it as added nor miss an in-place edit that makes it eligible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SkippedFile {
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 /// A source file the parser read: size and modification time (taken before the read) and its content hash.
@@ -627,9 +639,9 @@ pub(crate) use walk::{
     IGNORE_FILE, candidates, is_ignored_rel, is_minified_or_bundle, is_skipped_dir, keep_listed,
     load_footnote_ignore,
 };
+use walk::{ReadOutcome, safe_read_repo_bytes, safe_read_repo_file, safe_read_repo_file_outcome};
 #[cfg(test)]
 use walk::{listed, walk_candidates};
-use walk::{safe_read_repo_bytes, safe_read_repo_file};
 
 #[cfg(test)]
 use js_imports::{JS_EXTENSIONS, resolve_relative_js_import, rust_use, strip_jsonc};

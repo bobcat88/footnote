@@ -1374,4 +1374,211 @@ mod carry_overflow_tests {
         assert_eq!(v["sync"], "incremental", "{v}");
         assert_summary(&db);
     }
+
+    fn stamp_paths(db: &Path) -> Vec<String> {
+        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        c.prepare("SELECT path FROM stamps ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn skipped_paths(db: &Path) -> Vec<String> {
+        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        c.prepare("SELECT path FROM skipped_files ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn adding_file_beside_minified_bundle_reports_only_new_file() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/a.js"),
+            "export function alpha() { return 1; }\n",
+        )
+        .unwrap();
+        // Content-minified JS without a `.min.js` suffix so only content filtering skips it.
+        let minified = format!(
+            "var a=1;{}\n",
+            (0..400)
+                .map(|i| format!("function f{i}(x){{return x+{i};}}"))
+                .collect::<String>()
+        );
+        assert!(
+            ts::is_minified_or_bundle("src/vendor.js", Some(minified.as_bytes())),
+            "test fixture must trigger content-based minification filter"
+        );
+        std::fs::write(root.join("src/vendor.js"), &minified).unwrap();
+
+        let db = t.path().join("graph.db");
+        crate::index_parser(&root, &db).unwrap();
+
+        assert_eq!(skipped_paths(&db), vec!["src/vendor.js"]);
+        assert!(!stamp_paths(&db).iter().any(|p| p == "src/vendor.js"));
+
+        forget_check(&db);
+        let f = check(&db).unwrap();
+        assert!(f.added.is_empty(), "unexpected added: {:?}", f.added);
+        assert!(f.clean(), "expected clean graph: {f:?}");
+
+        // Adding a file beside the minified bundle moves `src`'s mtime; only the new file is `added`.
+        std::fs::write(
+            root.join("src/b.js"),
+            "export function beta() { return 2; }\n",
+        )
+        .unwrap();
+        forget_check(&db);
+        let f = check(&db).unwrap();
+        assert_eq!(f.added, vec!["src/b.js"], "freshness: {f:?}");
+
+        let v = sync(&root, &db).unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+        assert_eq!(skipped_paths(&db), vec!["src/vendor.js"]);
+        assert!(stamp_paths(&db).iter().any(|p| p == "src/b.js"));
+        assert!(!stamp_paths(&db).iter().any(|p| p == "src/vendor.js"));
+    }
+
+    #[test]
+    fn editing_skipped_file_to_become_eligible_triggers_reindexing_and_delete_prunes() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.py"), "def alpha():\n    return 1\n").unwrap();
+        let big = vec![b'#'; usize::try_from(ts::MAX_FILE).unwrap() + 100];
+        std::fs::write(root.join("src/big.py"), &big).unwrap();
+        let minified = format!(
+            "var a=1;{}\n",
+            (0..400)
+                .map(|i| format!("function f{i}(x){{return x+{i};}}"))
+                .collect::<String>()
+        );
+        std::fs::write(root.join("src/drop_me.js"), &minified).unwrap();
+
+        let db = t.path().join("graph.db");
+        crate::index_parser(&root, &db).unwrap();
+
+        assert_eq!(skipped_paths(&db), vec!["src/big.py", "src/drop_me.js"]);
+        assert!(!stamp_paths(&db).iter().any(|p| p == "src/big.py"));
+
+        // Edit in place to shrink below MAX_FILE (does not move parent folder mtime).
+        std::fs::write(
+            root.join("src/big.py"),
+            "def newly_eligible():\n    return 42\n",
+        )
+        .unwrap();
+        forget_check(&db);
+        let r = reconcile(&root, &db, 32, Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(r, Reconciled::Synced(_)),
+            "expected Synced after skipped file became eligible, got {r:?}"
+        );
+        assert!(stamp_paths(&db).iter().any(|p| p == "src/big.py"));
+        assert_eq!(skipped_paths(&db), vec!["src/drop_me.js"]);
+
+        // Deleting a skipped file prunes it from `skipped_files`.
+        std::fs::remove_file(root.join("src/drop_me.js")).unwrap();
+        forget_check(&db);
+        let r = reconcile(&root, &db, 32, Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(r, Reconciled::Fresh),
+            "expected Fresh (stamp refresh/prune) after deleting skipped file, got {r:?}"
+        );
+        assert!(
+            skipped_paths(&db).is_empty(),
+            "expected deleted skipped file to be pruned, got {:?}",
+            skipped_paths(&db)
+        );
+    }
+
+    #[test]
+    fn sibling_linked_worktree_under_non_git_umbrella_never_added() {
+        let t = tempfile::tempdir().unwrap();
+        let umbrella = t.path().join("umbrella");
+        let app = umbrella.join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&app)
+                .args(args)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let db = t.path().join("graph.db");
+        crate::index_parser(&umbrella, &db).unwrap();
+
+        let wip = umbrella.join("app-wip");
+        git(&["worktree", "add", "-b", "wip", wip.to_str().unwrap()]);
+        assert!(wip.join("src/main.rs").is_file());
+
+        forget_check(&db);
+        let f = check(&db).unwrap();
+        assert!(
+            f.added.is_empty(),
+            "sibling linked worktree should never be reported as added: {:?}",
+            f.added
+        );
+        let r = reconcile(&umbrella, &db, 32, Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(r, Reconciled::Fresh),
+            "expected Fresh (stamps refreshed) for sibling linked worktree, got {r:?}"
+        );
+        forget_check(&db);
+        assert!(check(&db).unwrap().clean());
+    }
+
+    #[test]
+    fn existing_graph_without_skipped_files_table_opens_cleanly() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+
+        let db = t.path().join("graph.db");
+        crate::index_parser(&root, &db).unwrap();
+
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute("DROP TABLE skipped_files", []).unwrap();
+            assert!(!has_table(&c, "skipped_files"));
+        }
+
+        forget_check(&db);
+        let f = check(&db).unwrap();
+        assert!(
+            f.tracked,
+            "graph should remain tracked without skipped_files"
+        );
+        assert!(f.clean(), "expected clean graph: {f:?}");
+
+        std::fs::write(
+            root.join("src/a.rs"),
+            "pub fn alpha() {}\npub fn beta() { alpha(); }\n",
+        )
+        .unwrap();
+        forget_check(&db);
+        let v = sync(&root, &db).unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+    }
 }
