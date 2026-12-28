@@ -818,6 +818,7 @@ fn warm_multi_corpus_over_eight_keeps_all_matrices_resident() {
 #[test]
 fn concurrent_helper_slots_never_exceed_process_cap() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    static TEST_SCAN_HELPERS: AtomicUsize = AtomicUsize::new(0);
     let cap = 3usize;
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -828,7 +829,8 @@ fn concurrent_helper_slots_never_exceed_process_cap() {
             let peak = Arc::clone(&peak);
             s.spawn(move || {
                 for _ in 0..50 {
-                    let lease = crate::semantic::HelperSlots::acquire_with_cap(4, cap);
+                    let lease =
+                        crate::semantic::HelperSlots::acquire_with_cap(&TEST_SCAN_HELPERS, 4, cap);
                     let taken = lease.count();
                     if taken > 0 {
                         let now = active.fetch_add(taken, Ordering::SeqCst) + taken;
@@ -844,7 +846,7 @@ fn concurrent_helper_slots_never_exceed_process_cap() {
 
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(
-        crate::semantic::ACTIVE_SCAN_HELPERS.load(Ordering::SeqCst),
+        TEST_SCAN_HELPERS.load(Ordering::SeqCst),
         0,
         "all helper slots must be released after threads exit"
     );

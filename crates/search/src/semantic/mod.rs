@@ -63,21 +63,11 @@ const PARALLEL_SCAN_MAX_THREADS: usize = 16;
 
 /// Active extra helper OS threads currently borrowed by parallel dense/RaBitQ scans process-wide.
 static ACTIVE_SCAN_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static SCAN_THREAD_BUDGET_OVERRIDE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 /// Process-wide cap on extra helper threads spawned across concurrent dense and RaBitQ scans.
 /// Callers always run one chunk inline, so slots are borrowed only for additional worker threads.
 /// Override with `FOOTNOTE_SCAN_MAX_THREADS` (clamped to `1..=PARALLEL_SCAN_MAX_THREADS`).
 fn scan_thread_budget() -> usize {
-    #[cfg(test)]
-    {
-        let over = SCAN_THREAD_BUDGET_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-        if over > 0 {
-            return over.min(PARALLEL_SCAN_MAX_THREADS);
-        }
-    }
     let avail = std::thread::available_parallelism().map_or(1, |p| p.get());
     std::env::var("FOOTNOTE_SCAN_MAX_THREADS")
         .ok()
@@ -91,31 +81,41 @@ fn scan_thread_budget() -> usize {
 /// Non-blocking RAII lease for process-wide scan helper threads.
 /// Returns fewer slots (down to 0) when the budget is saturated so callers run inline instead of blocking.
 pub(super) struct HelperSlots {
+    counter: &'static std::sync::atomic::AtomicUsize,
     count: usize,
 }
 
 impl HelperSlots {
     pub(super) fn acquire(wanted: usize) -> Self {
-        Self::acquire_with_cap(wanted, scan_thread_budget())
+        Self::acquire_with_cap(&ACTIVE_SCAN_HELPERS, wanted, scan_thread_budget())
     }
 
-    pub(super) fn acquire_with_cap(wanted: usize, cap: usize) -> Self {
+    pub(super) fn acquire_with_cap(
+        counter: &'static std::sync::atomic::AtomicUsize,
+        wanted: usize,
+        cap: usize,
+    ) -> Self {
         if wanted == 0 || cap == 0 {
-            return Self { count: 0 };
+            return Self { counter, count: 0 };
         }
-        let mut cur = ACTIVE_SCAN_HELPERS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut cur = counter.load(std::sync::atomic::Ordering::Relaxed);
         loop {
             let take = wanted.min(cap.saturating_sub(cur));
             if take == 0 {
-                return Self { count: 0 };
+                return Self { counter, count: 0 };
             }
-            match ACTIVE_SCAN_HELPERS.compare_exchange_weak(
+            match counter.compare_exchange_weak(
                 cur,
                 cur + take,
                 std::sync::atomic::Ordering::Acquire,
                 std::sync::atomic::Ordering::Relaxed,
             ) {
-                Ok(_) => return Self { count: take },
+                Ok(_) => {
+                    return Self {
+                        counter,
+                        count: take,
+                    };
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -129,7 +129,8 @@ impl HelperSlots {
 impl Drop for HelperSlots {
     fn drop(&mut self) {
         if self.count > 0 {
-            ACTIVE_SCAN_HELPERS.fetch_sub(self.count, std::sync::atomic::Ordering::Release);
+            self.counter
+                .fetch_sub(self.count, std::sync::atomic::Ordering::Release);
         }
     }
 }
