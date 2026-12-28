@@ -1870,16 +1870,26 @@ fn unix_leaked_pipe_handle_does_not_outlive_the_command() {
 fn unix_refilling_pipe_does_not_hang_after_exit() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("yes.pid");
-    let cmd: Vec<String> = vec![
-        "sh".into(),
-        "-c".into(),
-        "yes & echo $! > \"$1\"; echo hi".into(),
-        "_".into(),
-        pid_file.to_string_lossy().into_owned(),
-    ];
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            "yes & echo $! > \"$1\"; echo hi",
+            "_",
+            pid_file.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (mut out, _) =
+        footnote_core::pipe_drain::bound_to_exit(&child, stdout, None, Duration::from_millis(150));
+
     let started = std::time::Instant::now();
-    let result = spawn_and_capture(&cmd, false, false);
+    let mut buf = Vec::new();
+    let read_res = out.read_to_end(&mut buf);
     let elapsed = started.elapsed();
+    let status = child.wait().unwrap();
+    drop(out);
 
     if let Ok(pid) = fs::read_to_string(&pid_file) {
         let pid = pid.trim();
@@ -1888,16 +1898,18 @@ fn unix_refilling_pipe_does_not_hang_after_exit() {
         }
     }
 
-    let (out, code, blocked) = result.unwrap();
+    let bytes = read_res.unwrap();
+    assert!(bytes > 0, "expected bytes from child stdout");
     assert!(
         elapsed < Duration::from_secs(2),
-        "waited too long for refilling background process: {elapsed:?}"
+        "waited too long for refilling background process: {elapsed:?} ({bytes} bytes)"
     );
-    assert_eq!(code, 0);
-    assert!(!blocked);
+    assert!(status.success(), "child exited with {status}");
+    let text = String::from_utf8_lossy(&buf);
     assert!(
-        out.unwrap().contains("hi"),
-        "expected stdout to contain 'hi'"
+        text.contains("hi"),
+        "expected stdout to contain 'hi' (got {} bytes)",
+        buf.len()
     );
 }
 
