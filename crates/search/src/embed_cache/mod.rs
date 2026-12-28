@@ -239,6 +239,43 @@ fn classify_row<'r>(
     }
 }
 
+#[derive(Debug)]
+struct MissingSchemaError(rusqlite::Error);
+
+impl std::fmt::Display for MissingSchemaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "verify embedding cache schema: {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingSchemaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn is_missing_schema_error(err: &rusqlite::Error) -> bool {
+    let (code, msg) = match err {
+        rusqlite::Error::SqliteFailure(code, Some(msg)) => (code, msg.as_str()),
+        rusqlite::Error::SqlInputError { error, msg, .. } => (error, msg.as_str()),
+        _ => return false,
+    };
+    if code.code != ErrorCode::Unknown {
+        return false;
+    }
+    let msg = msg.to_ascii_lowercase();
+    msg.contains("no such table:")
+        || msg.contains("no such column:")
+        || msg.contains("no such index:")
+}
+
+fn is_recoverable_open_error(err: &anyhow::Error) -> bool {
+    is_corruption_error(err)
+        || err
+            .chain()
+            .any(|cause| cause.downcast_ref::<MissingSchemaError>().is_some())
+}
+
 fn is_corruption_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
@@ -251,11 +288,17 @@ fn is_corruption_error(err: &anyhow::Error) -> bool {
 }
 
 fn remove_db_files(path: &Path) {
+    if footnote_core::no_links(path).is_err() {
+        return;
+    }
     let _ = std::fs::remove_file(path);
     for suffix in ["-wal", "-shm"] {
         let mut s = path.as_os_str().to_os_string();
         s.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(s));
+        let sidecar = PathBuf::from(s);
+        if footnote_core::no_links(&sidecar).is_ok() {
+            let _ = std::fs::remove_file(sidecar);
+        }
     }
 }
 
@@ -408,9 +451,12 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
         "SELECT content_key FROM embed_cache WHERE model_sha256='' AND content_key=''",
         "SELECT last_used FROM embed_cache INDEXED BY idx_embed_cache_lru LIMIT 1",
     ] {
-        conn.prepare(probe)?
-            .exists([])
-            .context("verify embedding cache")?;
+        if let Err(err) = conn.prepare(probe).and_then(|mut s| s.exists([])) {
+            if is_missing_schema_error(&err) {
+                return Err(anyhow::Error::new(MissingSchemaError(err)));
+            }
+            return Err(anyhow::Error::new(err).context("verify embedding cache"));
+        }
     }
     // A file that piled up free pages gives them back without waiting for a schema upgrade. Best effort: a busy
     // cache is left for a later open.
@@ -425,12 +471,14 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
 }
 
 impl EmbedCache {
-    /// Open or create the cache at `path`. If the existing file is corrupt SQLite data,
-    /// removes it and recreates a clean cache once (fail-open recovery).
+    /// Open or create the cache at `path`. If the existing file is corrupt SQLite data or is
+    /// missing required schema objects (table/column/index), removes it and recreates a clean
+    /// cache once (fail-open recovery). Never deletes or recreates on busy, locked, permission,
+    /// or I/O errors.
     pub fn open(path: &Path, config: CacheConfig) -> Result<Self> {
         match open_inner(path, config) {
             Ok(cache) => Ok(cache),
-            Err(err) if is_corruption_error(&err) => {
+            Err(err) if is_recoverable_open_error(&err) => {
                 remove_db_files(path);
                 open_inner(path, config)
             }

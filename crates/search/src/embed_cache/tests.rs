@@ -181,14 +181,95 @@ fn batch_lookup_reports_sqlite_prepare_and_step_failures_as_misses() {
 }
 
 #[test]
-fn current_version_alone_does_not_prove_the_cache_schema_exists() {
+fn current_version_missing_tables_recreates_and_works() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(CACHE_FILENAME);
     let c = Connection::open(&path).unwrap();
     c.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)
         .unwrap();
     drop(c);
-    assert!(EmbedCache::open(&path, CacheConfig::default()).is_err());
+
+    let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+    assert_eq!(cache.stats().unwrap().entries, 0);
+    let blob = unit_blob(8, 1);
+    assert_eq!(cache.put_batch("m", "r", 8, &[("k1", &blob)]).unwrap(), 1);
+    assert_eq!(cache.get_batch("m", "r", 8, &["k1"]).hits["k1"], blob);
+}
+
+#[test]
+fn current_version_missing_column_recreates_and_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(CACHE_FILENAME);
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(SCHEMA_SQL).unwrap();
+    write_meta(&c, 0, 0, 0).unwrap();
+    c.execute_batch("ALTER TABLE embed_cache DROP COLUMN recipe;")
+        .unwrap();
+    c.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)
+        .unwrap();
+    drop(c);
+
+    let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+    assert_eq!(cache.stats().unwrap().entries, 0);
+    let blob = unit_blob(8, 1);
+    assert_eq!(cache.put_batch("m", "r", 8, &[("k1", &blob)]).unwrap(), 1);
+    assert_eq!(cache.get_batch("m", "r", 8, &["k1"]).hits["k1"], blob);
+}
+
+#[test]
+fn busy_or_locked_cache_is_not_deleted_or_recreated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(CACHE_FILENAME);
+    let blob = unit_blob(8, 2);
+    {
+        let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+        assert_eq!(cache.put_batch("m", "r", 8, &[("keep", &blob)]).unwrap(), 1);
+    }
+
+    let locker = Connection::open(&path).unwrap();
+    locker.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(
+        EmbedCache::open(&path, CacheConfig::default()).is_err(),
+        "opening an exclusively locked cache must fail"
+    );
+    drop(locker);
+
+    assert!(path.exists(), "locked cache file must not be deleted");
+    let reopened = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+    assert_eq!(reopened.stats().unwrap().entries, 1);
+    assert_eq!(
+        reopened.get_batch("m", "r", 8, &["keep"]).hits["keep"],
+        blob
+    );
+}
+
+#[test]
+fn recoverable_open_error_classification_rejects_non_schema_errors() {
+    let missing_table = anyhow::Error::new(MissingSchemaError(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some("no such table: embed_cache".to_string()),
+    )));
+    assert!(is_recoverable_open_error(&missing_table));
+
+    for (code, msg) in [
+        (rusqlite::ffi::SQLITE_BUSY, "database is locked"),
+        (rusqlite::ffi::SQLITE_LOCKED, "database table is locked"),
+        (rusqlite::ffi::SQLITE_PERM, "access permission denied"),
+        (rusqlite::ffi::SQLITE_IOERR, "disk I/O error"),
+        (rusqlite::ffi::SQLITE_READONLY, "readonly database"),
+        (rusqlite::ffi::SQLITE_BUSY, "no such table: embed_cache"),
+        (rusqlite::ffi::SQLITE_ERROR, "syntax error"),
+    ] {
+        let err = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            Some(msg.to_string()),
+        ));
+        assert!(
+            !is_recoverable_open_error(&err),
+            "must not recreate on code={code} msg={msg}"
+        );
+    }
 }
 
 #[test]

@@ -71,6 +71,15 @@ pub fn retire_unlisted_models(c: &Connection, keep_identities: &[&str]) -> Resul
     for old_id in &to_retire {
         invalidate_needs_rebuild_clean(db_path, old_id);
     }
+    if !to_retire.is_empty() && !db_path.is_empty() {
+        let retired: HashSet<&str> = to_retire.iter().map(String::as_str).collect();
+        let keep = |k: &super::super::cache::MatrixKey| {
+            !(k.0 == db_path && retired.contains(k.2.as_str()))
+        };
+        super::super::cache::MATRICES.retain(keep);
+        super::super::cache::RABITQ_INDICES.retain(keep);
+        super::super::cache::VERIFIED.retain(keep);
+    }
     Ok(RetireReport {
         retired_models: to_retire.len(),
         deleted_embeddings,

@@ -331,10 +331,18 @@ impl<S, V> ConnScopedCache<S, V> {
             return Ok((entry.value.clone(), entry.state.clone()));
         }
         let value = build(&state)?;
-        if conn_check.is_some() {
-            let check = conn_state_key(c)?;
+        if let Some(pre_check) = conn_check
+            && conn_state_key(c)? == pre_check
+        {
             let entry_bytes = estimate_key_bytes(&key).saturating_add(estimate(&value));
-            insert_in_budget(pool, key, check, state.clone(), value.clone(), entry_bytes)?;
+            insert_in_budget(
+                pool,
+                key,
+                pre_check,
+                state.clone(),
+                value.clone(),
+                entry_bytes,
+            )?;
         }
         Ok((value, state))
     }
@@ -758,8 +766,9 @@ pub(super) struct Verified {
     pub(super) records: HashSet<i64>,
 }
 /// Everything `Verified` depends on besides the vectors: chunk count and last id, source count and revisions, record count and
-/// revisions, private memories. Every change to a chunk, a source, a record or a memory's scope moves one of them (sources and
-/// records bump `revision`, chunks are re-created with new ids), so the cached check is dropped exactly when it could be wrong.
+/// revisions, private memory source IDs (deterministic hash), indexed sources, and dirty flag. Every change to a chunk, a source,
+/// a record or a memory's scope moves one of them (sources and records bump `revision`, chunks are re-created with new ids), so
+/// the cached check is dropped exactly when it could be wrong.
 pub(super) type CorpusState = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
 #[cfg(test)]
 thread_local! {
@@ -769,11 +778,8 @@ thread_local! {
 pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
     #[cfg(test)]
     CORPUS_STATE_READS.with(|n| n.set(n.get() + 1));
-    let base: (i64, i64, i64, i64, i64, i64, i64) = c.query_row(
-        &format!(
-            "SELECT (SELECT count(*) FROM chunks),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0),(SELECT count(*) FROM sources),(SELECT COALESCE(sum(revision),0) FROM sources),(SELECT count(*) FROM records),(SELECT COALESCE(sum(revision),0) FROM records),(SELECT count(*) FROM memories m WHERE NOT ({}))",
-            crate::store::PUBLIC_MEMORY
-        ),
+    let base: (i64, i64, i64, i64, i64, i64) = c.query_row(
+        "SELECT (SELECT count(*) FROM chunks),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0),(SELECT count(*) FROM sources),(SELECT COALESCE(sum(revision),0) FROM sources),(SELECT count(*) FROM records),(SELECT COALESCE(sum(revision),0) FROM records)",
         [],
         |r| {
             Ok((
@@ -783,10 +789,22 @@ pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
-                r.get(6)?,
             ))
         },
     )?;
+    let mut private_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT DISTINCT m.source_id FROM memories m WHERE NOT ({}) ORDER BY m.source_id",
+        crate::store::PUBLIC_MEMORY
+    ))?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let source_id: i64 = r.get(0)?;
+        for byte in source_id.to_le_bytes() {
+            private_hash ^= u64::from(byte);
+            private_hash = private_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
     let (indexed_sources, indexed_source_sum): (i64, i64) = c.query_row(
         "SELECT count(*),COALESCE(sum(id),0) FROM sources WHERE status='indexed'",
         [],
@@ -808,7 +826,7 @@ pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
         base.3,
         base.4,
         base.5,
-        base.6,
+        private_hash as i64,
         indexed_sources,
         indexed_source_sum,
         dirty,

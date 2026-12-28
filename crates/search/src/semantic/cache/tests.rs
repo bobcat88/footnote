@@ -1154,3 +1154,166 @@ fn append_only_clean_state_fails_closed() {
             .is_none()
     );
 }
+
+#[test]
+fn get_or_build_budgeted_skips_publish_after_concurrent_commit() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    unload();
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("concurrent_build.sqlite");
+    let c1 = crate::store::open(&db_path, true).unwrap();
+    let c2 = crate::store::open(&db_path, true).unwrap();
+    let id = "test-concurrent-publish";
+    c1.execute(
+        "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES (?1,'{}','h',2)",
+        [id],
+    )
+    .unwrap();
+    let v1 = quantize(&[1.0, 0.0]);
+    let v2 = quantize(&[0.0, 1.0]);
+    c1.execute(
+        "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',1,'sig1',?2)",
+        params![id, v1],
+    )
+    .unwrap();
+
+    let key = matrix_key(&c1, id).unwrap();
+    let first_fp = embedding_fingerprint(&c1, id).unwrap();
+    let (first, _) = MATRICES
+        .get_or_build_budgeted(
+            &c1,
+            key.clone(),
+            BudgetPool::Matrices,
+            || Ok(first_fp),
+            |fp| {
+                // Commit from a second connection during the build, then read on c1 so its
+                // data_version advances before `get_or_build_budgeted` decides whether to cache.
+                c2.execute(
+                    "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',2,'sig2',?2)",
+                    params![id, v2],
+                )
+                .unwrap();
+                let _: i64 = c1
+                    .query_row("SELECT count(*) FROM embeddings WHERE model=?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                load_matrix(&c1, id, fp)
+            },
+            |m| estimate_matrix_bytes(m),
+        )
+        .unwrap();
+    assert_eq!(
+        first.keys.len(),
+        2,
+        "build read saw the committed second vector"
+    );
+    assert!(
+        !MATRICES.keys().contains(&key),
+        "entry built across a concurrent commit must not be published into the cache"
+    );
+
+    // Next read on c1 must miss the cache and observe the updated fingerprint and vectors.
+    let (second, second_fp) = matrix_with_fp(&c1, id).unwrap();
+    assert_eq!(second_fp.total, 2);
+    assert_eq!(second.keys, vec![(0, 1), (0, 2)]);
+}
+
+#[test]
+fn swapping_memory_scopes_invalidates_verified_state() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    unload();
+    let t = tempfile::tempdir().unwrap();
+    let model = make_synthetic_model(t.path(), "scope-swap", 4);
+    let (id, _) = identity(&model).unwrap();
+    let cache = EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+    let mut fake = make_fake_encoder(Arc::new(AtomicUsize::new(0)));
+
+    let mut c = seed_doc_chunks(
+        &t.path().join("scope_swap.db"),
+        &[("First", "first body text"), ("Second", "second body text")],
+    );
+    c.execute(
+        "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(1,'fact','alpha','2026-01-01'),(2,'fact','personal','2026-01-01')",
+        [],
+    )
+    .unwrap();
+    rebuild_batches_with_encoder(
+        &mut c,
+        std::slice::from_ref(&model),
+        CacheTarget::Explicit(&cache),
+        &mut |_, _| true,
+        usize::MAX,
+        &mut fake,
+    )
+    .unwrap();
+
+    let (m, fp) = matrix_with_fp(&c, &id).unwrap();
+    let v1 = verified_with_fp(&c, &id, &m, Some(fp)).unwrap();
+    let s1 = corpus_state(&c).unwrap();
+    assert!(v1.chunks.contains(&1));
+    assert!(!v1.chunks.contains(&2));
+
+    // Swap scopes so private-memory count stays 1, while the private source_id set changes.
+    c.execute_batch(
+        "BEGIN IMMEDIATE;
+         UPDATE memories SET scope='personal' WHERE source_id=1;
+         UPDATE memories SET scope='alpha' WHERE source_id=2;
+         COMMIT;",
+    )
+    .unwrap();
+
+    let s2 = corpus_state(&c).unwrap();
+    assert_ne!(
+        s1, s2,
+        "swapping scopes of two memories must change CorpusState"
+    );
+    let v2 = verified_with_fp(&c, &id, &m, Some(fp)).unwrap();
+    assert!(!Arc::ptr_eq(&v1, &v2));
+    assert!(!v2.chunks.contains(&1));
+    assert!(v2.chunks.contains(&2));
+}
+
+#[test]
+fn retire_unlisted_models_evicts_cached_entries() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    unload();
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("retire_cache.db");
+    let c = seed_doc_chunks(
+        &db_path,
+        &[("First", "first body text"), ("Second", "second body text")],
+    );
+    let v = quantize(&[1.0, 0.0, 0.0, 0.0]);
+    for model_id in ["keep-model", "retire-model"] {
+        c.execute(
+            "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES (?1,'{}','h',4)",
+            [model_id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',1,'s1',?2)",
+            params![model_id, v],
+        )
+        .unwrap();
+        let (m, fp) = matrix_with_fp(&c, model_id).unwrap();
+        verified_with_fp(&c, model_id, &m, Some(fp)).unwrap();
+        rabitq_index(&c, model_id).unwrap();
+    }
+
+    let keep_key = matrix_key(&c, "keep-model").unwrap();
+    let retire_key = matrix_key(&c, "retire-model").unwrap();
+    assert!(MATRICES.keys().contains(&retire_key));
+    assert!(RABITQ_INDICES.keys().contains(&retire_key));
+    assert!(VERIFIED.keys().contains(&retire_key));
+
+    let report = crate::semantic::retire_unlisted_models(&c, &["keep-model"]).unwrap();
+    assert_eq!(report.retired_models, 1);
+
+    assert!(!MATRICES.keys().contains(&retire_key));
+    assert!(!RABITQ_INDICES.keys().contains(&retire_key));
+    assert!(!VERIFIED.keys().contains(&retire_key));
+    assert!(MATRICES.keys().contains(&keep_key));
+    assert!(RABITQ_INDICES.keys().contains(&keep_key));
+    assert!(VERIFIED.keys().contains(&keep_key));
+}
