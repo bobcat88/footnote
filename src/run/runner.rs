@@ -1301,7 +1301,7 @@ fn check_wac_in_tail(tail: &mut Vec<u8>, chunk: &[u8]) -> bool {
 /// Runs `cmd` and returns its output (`None` once it outgrew the store and was spooled or streamed), its exit code,
 /// and whether Windows Application Control blocked a program it started. With `stop_on_wac` (cargo), the first block
 /// ends the run.
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, unix)))]
 pub(super) fn spawn_and_capture(
     cmd: &[String],
     raw_stderr: bool,
@@ -1321,9 +1321,18 @@ pub(super) fn spawn_and_capture(
 }
 
 /// How long after the command exits its output is still read. Its own output is in the pipe by then; only a background
-/// process that inherited stdout or stderr can keep the pipe open longer (#1002).
-#[cfg(windows)]
+/// process that inherited stdout or stderr can keep the pipe open longer (#1002, #1214).
+#[cfg(any(windows, unix))]
 const POST_EXIT_DRAIN: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Writes `bytes` to `out_stream`, treating `BrokenPipe` as a clean end (returns `Ok(true)`) to match `write_stdout`.
+fn write_raw(out_stream: &mut dyn Write, bytes: &[u8]) -> std::io::Result<bool> {
+    match out_stream.write_all(bytes) {
+        Ok(()) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
+        Err(err) => Err(err),
+    }
+}
 
 pub(super) fn spawn_and_capture_with(
     cmd: &[String],
@@ -1347,7 +1356,7 @@ pub(super) fn spawn_and_capture_with(
 
     let out = child.stdout.take().context("child stdout")?;
     let err = child.stderr.take();
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     let (out, err) = footnote_core::pipe_drain::bound_to_exit(&child, out, err, POST_EXIT_DRAIN);
     // Drain both pipes concurrently. Once the combined budget is exceeded, spool
     // to disk and emit a bounded summary instead of holding >8 MiB in RAM.
@@ -1374,6 +1383,7 @@ pub(super) fn spawn_and_capture_with(
     let (mut stdout_bytes, mut stderr_bytes) = (Vec::new(), Vec::new());
     let mut spooler: Option<OutputSpooler> = None;
     let mut streaming_raw = false;
+    let mut stdout_closed = false;
     let mut wac_tail: Vec<u8> = Vec::new();
     let mut blocked = false;
     let drained = (|| -> std::io::Result<()> {
@@ -1388,8 +1398,12 @@ pub(super) fn spawn_and_capture_with(
             {
                 if cfg.raw {
                     streaming_raw = true;
-                    out_stream.write_all(&stderr_bytes)?;
-                    out_stream.write_all(&stdout_bytes)?;
+                    if write_raw(out_stream, &stderr_bytes)?
+                        || write_raw(out_stream, &stdout_bytes)?
+                    {
+                        stdout_closed = true;
+                        break;
+                    }
                     stdout_bytes.clear();
                     stderr_bytes.clear();
                     stdout_bytes.shrink_to_fit();
@@ -1413,7 +1427,10 @@ pub(super) fn spawn_and_capture_with(
                 }
             }
             if streaming_raw {
-                out_stream.write_all(&chunk)?;
+                if write_raw(out_stream, &chunk)? {
+                    stdout_closed = true;
+                    break;
+                }
             } else if let Some(sp) = spooler.as_mut() {
                 sp.push_chunk(&chunk);
                 if cfg.stop_on_wac && !blocked && stderr && check_wac_in_tail(&mut wac_tail, &chunk)
@@ -1458,7 +1475,12 @@ pub(super) fn spawn_and_capture_with(
     }
     drained?;
     if streaming_raw {
-        out_stream.flush()?;
+        if !stdout_closed
+            && let Err(err) = out_stream.flush()
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err.into());
+        }
         return Ok((None, exit_code, blocked));
     }
     if let Some(sp) = spooler {
@@ -1476,9 +1498,13 @@ pub(super) fn spawn_and_capture_with(
     }
 
     if cfg.raw {
-        out_stream.write_all(&stderr_bytes)?;
-        out_stream.write_all(&stdout_bytes)?;
-        out_stream.flush()?;
+        if !write_raw(out_stream, &stderr_bytes)?
+            && !write_raw(out_stream, &stdout_bytes)?
+            && let Err(err) = out_stream.flush()
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err.into());
+        }
         return Ok((None, exit_code, blocked));
     }
 

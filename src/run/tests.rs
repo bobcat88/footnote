@@ -1830,6 +1830,115 @@ fn leaked_pipe_handle_does_not_cut_output_from_a_slow_reader() {
     assert!(out.contains("err line"), "{out}");
 }
 
+/// #1214: on Unix, a background process that inherited stdout or stderr must not keep the run waiting past the grace window.
+#[cfg(unix)]
+#[test]
+fn unix_leaked_pipe_handle_does_not_outlive_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("bg.pid");
+    let cmd: Vec<String> = vec![
+        "sh".into(),
+        "-c".into(),
+        "sleep 30 & echo $! > \"$1\"; echo hi".into(),
+        "_".into(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    let started = std::time::Instant::now();
+    let (out, code, blocked) = spawn_and_capture(&cmd, false, false).unwrap();
+    let elapsed = started.elapsed();
+
+    if let Ok(pid) = fs::read_to_string(&pid_file) {
+        let pid = pid.trim();
+        if !pid.is_empty() {
+            let _ = Command::new("kill").arg(pid).status();
+        }
+    }
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "waited too long for background process: {elapsed:?}"
+    );
+    assert_eq!(code, 0);
+    assert!(!blocked);
+    assert_eq!(out.unwrap().trim(), "hi");
+}
+
+/// #1214: on Unix, a background process that keeps refilling stdout after the command exits must not keep the run
+/// draining forever past the grace window.
+#[cfg(unix)]
+#[test]
+fn unix_refilling_pipe_does_not_hang_after_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("yes.pid");
+    let cmd: Vec<String> = vec![
+        "sh".into(),
+        "-c".into(),
+        "yes & echo $! > \"$1\"; echo hi".into(),
+        "_".into(),
+        pid_file.to_string_lossy().into_owned(),
+    ];
+    let started = std::time::Instant::now();
+    let result = spawn_and_capture(&cmd, false, false);
+    let elapsed = started.elapsed();
+
+    if let Ok(pid) = fs::read_to_string(&pid_file) {
+        let pid = pid.trim();
+        if !pid.is_empty() {
+            let _ = Command::new("kill").arg("-9").arg(pid).status();
+        }
+    }
+
+    let (out, code, blocked) = result.unwrap();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "waited too long for refilling background process: {elapsed:?}"
+    );
+    assert_eq!(code, 0);
+    assert!(!blocked);
+    assert!(
+        out.unwrap().contains("hi"),
+        "expected stdout to contain 'hi'"
+    );
+}
+
+/// #1214: closing stdout during streaming (or buffered) `--raw` output must end cleanly without a BrokenPipe error.
+#[test]
+fn raw_output_treats_broken_pipe_as_clean_end() {
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[cfg(windows)]
+    let cmd: Vec<String> = vec!["cmd".into(), "/C".into(), "echo hi".into()];
+    #[cfg(not(windows))]
+    let cmd: Vec<String> = vec!["sh".into(), "-c".into(), "echo hi".into()];
+
+    for (name, max_store_bytes) in [("streaming", 0), ("buffered", MAX_STORE_BYTES)] {
+        let cfg = CaptureConfig {
+            raw: true,
+            no_store: true,
+            no_footer: true,
+            raw_stderr: false,
+            stop_on_wac: false,
+            family: CommandFamily::Generic,
+            max_store_bytes,
+            outputs_dir: None,
+        };
+        let mut sink = BrokenPipeWriter;
+        let (captured, exit_code, blocked) =
+            spawn_and_capture_with(&cmd, &cfg, &mut sink).expect(name);
+        assert!(captured.is_none(), "{name}");
+        assert_eq!(exit_code, 0, "{name}");
+        assert!(!blocked, "{name}");
+    }
+}
+
 #[test]
 fn classifies_cbuild_ctest_and_cargo_bench() {
     let v = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();

@@ -16,7 +16,7 @@ pub mod jobs;
 pub mod metrics;
 pub mod net;
 pub mod path_map;
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub mod pipe_drain;
 pub mod plugin_verify;
 pub mod redact;
