@@ -2208,6 +2208,28 @@ fn issue_1202_python_move_rewrites_relative_imports() {
 }
 
 #[test]
+fn issue_1202_namespace_package_rename_rewrites_relative_importer() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "ns/a.py", "x = 1\n");
+    write_file(
+        t.path(),
+        "ns/b.py",
+        "from .a import x\n\ndef run():\n    return x\n",
+    );
+
+    let plan = plan_refactor(None, t.path(), RefactorKind::Move, "ns/a.py", "ns/c.py").unwrap();
+    assert!(
+        plan.safe,
+        "expected safe namespace package rename: {:?}",
+        plan.conflicts
+    );
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let importer = fs::read_to_string(t.path().join("ns/b.py")).unwrap();
+    assert!(importer.contains("from .c import x"), "{importer}");
+}
+
+#[test]
 fn issue_1041_typescript_path_alias_move_rename_and_extends() {
     // 1. Direct tsconfig.json `paths: {"@/*": ["src/*"]}`: move, dissolve, and rename.
     let t = tempfile::tempdir().unwrap();

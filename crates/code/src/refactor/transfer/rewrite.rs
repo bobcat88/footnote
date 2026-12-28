@@ -370,7 +370,8 @@ fn collect_python_relative_import_edits(
                     };
                     if let Some(target_py) = resolved {
                         if let Some(ctx) = py_ctx
-                            && (!ctx.relative_stays_in_package(from_dir, to_norm)
+                            && (ctx.top_package_dir(to_dir).is_none()
+                                || !ctx.relative_stays_in_package(from_dir, to_norm)
                                 || !ctx.relative_stays_in_package(to_dir, &target_py))
                         {
                             conflicts.push(RefactorConflict::at(

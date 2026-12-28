@@ -435,7 +435,7 @@ impl PyWorkspaceCtx {
         to_norm: &str,
     ) -> bool {
         let Some(top) = self.top_package_dir(imp_dir) else {
-            return false;
+            return true;
         };
         to_norm.starts_with(&format!("{top}/"))
     }
