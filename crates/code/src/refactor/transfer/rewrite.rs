@@ -226,7 +226,544 @@ pub(super) fn filter_rust_use_node(
     (kept, changed)
 }
 
-pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
+fn js_dissolve_import_conflict_reason(stmt: Node<'_>) -> Option<&'static str> {
+    let mut cur = stmt.walk();
+    match stmt.kind() {
+        "import_statement" => {
+            for ch in stmt.children(&mut cur) {
+                if ch.kind() == "import_clause" {
+                    let mut icur = ch.walk();
+                    for ic in ch.children(&mut icur) {
+                        match ic.kind() {
+                            "identifier" => return Some("default import"),
+                            "namespace_import" => return Some("namespace import"),
+                            "named_imports" => {
+                                let mut ncur = ic.walk();
+                                for spec in ic.children(&mut ncur) {
+                                    if spec.kind() == "import_specifier"
+                                        && spec.child_by_field_name("alias").is_some()
+                                    {
+                                        return Some("aliased import");
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            None
+        }
+        "export_statement" => {
+            for ch in stmt.children(&mut cur) {
+                match ch.kind() {
+                    "namespace_export" => return Some("namespace re-export"),
+                    "export_clause" => {
+                        let mut ecur = ch.walk();
+                        for spec in ch.children(&mut ecur) {
+                            if spec.kind() == "export_specifier"
+                                && spec.child_by_field_name("alias").is_some()
+                            {
+                                return Some("aliased re-export");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn visit_js_local_top_level_decl<'a>(node: Node<'a>, emit: &mut impl FnMut(Node<'a>)) {
+    match node.kind() {
+        "export_statement" | "ambient_declaration" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                visit_js_local_top_level_decl(ch, emit);
+            }
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if ch.kind() == "variable_declarator"
+                    && let Some(n) = ch.child_by_field_name("name")
+                    && n.kind() == "identifier"
+                {
+                    emit(n);
+                }
+            }
+        }
+        "function_declaration"
+        | "generator_function_declaration"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "interface_declaration"
+        | "type_alias_declaration"
+        | "enum_declaration"
+        | "internal_module" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                emit(name);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_js_local_top_level_decl(root: Node<'_>, bytes: &[u8], name: &str) -> bool {
+    let mut found = false;
+    let mut cur = root.walk();
+    for ch in root.children(&mut cur) {
+        visit_js_local_top_level_decl(ch, &mut |id| {
+            if node_text(id, bytes) == name {
+                found = true;
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+fn js_dissolve_named_bindings<'a>(stmt: Node<'a>, bytes: &'a [u8]) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    let mut cur = stmt.walk();
+    match stmt.kind() {
+        "import_statement" => {
+            for ch in stmt.children(&mut cur) {
+                if ch.kind() == "import_clause" {
+                    let mut icur = ch.walk();
+                    for ic in ch.children(&mut icur) {
+                        if ic.kind() == "named_imports" {
+                            let mut ncur = ic.walk();
+                            for spec in ic.children(&mut ncur) {
+                                if spec.kind() == "import_specifier"
+                                    && let Some(name) = spec.child_by_field_name("name")
+                                {
+                                    names.push(node_text(name, bytes));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "export_statement" => {
+            for ch in stmt.children(&mut cur) {
+                if ch.kind() == "export_clause" {
+                    let mut ecur = ch.walk();
+                    for spec in ch.children(&mut ecur) {
+                        if spec.kind() == "export_specifier"
+                            && let Some(name) = spec.child_by_field_name("name")
+                        {
+                            names.push(node_text(name, bytes));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_js_dissolved_refs(
+    file_path: &str,
+    target_path: &str,
+    tree: &Tree,
+    bytes: &[u8],
+    other_tree: &Tree,
+    other_bytes: &[u8],
+    tsconfigs: &super::super::TsConfigMap,
+    js_files: &HashSet<&str>,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Vec<(usize, usize, String)> {
+    let mut replacements = Vec::new();
+    let is_file = |c: &str| c == target_path || js_files.contains(c);
+    for src in js_import_sources(tree.root_node()) {
+        let spec = strip_quotes(node_text(src, bytes));
+        if let JsAliasResolution::Resolved(hit) =
+            resolve_js_import(tsconfigs, file_path, spec, Some(target_path), is_file)
+            && hit.file == target_path
+            && let Some(stmt) = src.parent()
+        {
+            if let Some(reason) = js_dissolve_import_conflict_reason(stmt) {
+                conflicts.push(RefactorConflict::at(
+                    "unrewritable_import",
+                    file_path,
+                    Some(stmt.start_position().row + 1),
+                    format!(
+                        "{reason} of `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
+                    ),
+                ));
+            } else if let Some(missing) =
+                js_dissolve_named_bindings(stmt, bytes)
+                    .into_iter()
+                    .find(|name| {
+                        !has_js_local_top_level_decl(other_tree.root_node(), other_bytes, name)
+                    })
+            {
+                conflicts.push(RefactorConflict::at(
+                    "unrewritable_import",
+                    file_path,
+                    Some(stmt.start_position().row + 1),
+                    format!(
+                        "named binding `{missing}` imported/re-exported from `{target_path}` in `{file_path}` cannot be safely removed during dissolve because `{target_path}` does not declare `{missing}` locally at top level"
+                    ),
+                ));
+            } else {
+                let sp = expand_to_full_line(bytes, stmt.start_byte(), stmt.end_byte());
+                replacements.push((sp.0, sp.1, String::new()));
+            }
+        }
+    }
+    for src in js_dynamic_import_sources(tree.root_node(), bytes) {
+        let raw = strip_quotes(node_text(src, bytes));
+        let line = src.start_position().row + 1;
+        match resolve_js_import(tsconfigs, file_path, raw, Some(target_path), is_file) {
+            JsAliasResolution::Resolved(hit) if hit.file == target_path => {
+                conflicts.push(RefactorConflict::at(
+                    "dynamic_import",
+                    file_path,
+                    Some(line),
+                    format!(
+                        "dynamic import or require of `{raw}` names `{target_path}`, which this dissolve removes; update it by hand"
+                    ),
+                ));
+            }
+            JsAliasResolution::Ambiguous(detail) => {
+                conflicts.push(RefactorConflict::at(
+                    "dynamic_import",
+                    file_path,
+                    Some(line),
+                    detail,
+                ));
+            }
+            JsAliasResolution::Resolved(_) | JsAliasResolution::None => {}
+        }
+    }
+    replacements
+}
+
+fn is_python_compound_line(node: Node<'_>, bytes: &[u8]) -> bool {
+    let start_row = node.start_position().row;
+    let end_row = node.end_position().row;
+    if let Some(prev) = node.prev_sibling()
+        && prev.end_position().row == start_row
+        && prev.kind() != "comment"
+    {
+        return true;
+    }
+    if let Some(next) = node.next_sibling()
+        && next.start_position().row == end_row
+        && next.kind() != "comment"
+    {
+        return true;
+    }
+    let (line_start, line_end) = expand_to_full_line(bytes, node.start_byte(), node.end_byte());
+    bytes[line_start..node.start_byte()].contains(&b';')
+        || bytes[node.end_byte()..line_end].contains(&b';')
+}
+
+fn collect_python_dissolved_refs(
+    file_path: &str,
+    target_path: &str,
+    tree: &Tree,
+    bytes: &[u8],
+    py_ctx: &PyWorkspaceCtx,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Vec<(usize, usize, String)> {
+    let mut replacements = Vec::new();
+    let file_dir = dir_of(file_path);
+    walk_ast(tree.root_node(), |node| {
+        match node.kind() {
+            "import_statement" => {
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    let target_node = if ch.kind() == "dotted_name" {
+                        ch
+                    } else if ch.kind() == "aliased_import"
+                        && let Some(nn) = ch.child_by_field_name("name")
+                    {
+                        nn
+                    } else {
+                        continue;
+                    };
+                    let mtxt = node_text(target_node, bytes);
+                    let line = target_node.start_position().row + 1;
+                    match py_ctx.resolve_module(file_dir, mtxt, Some(target_path)) {
+                        PyModuleResolution::Resolved { ref file, .. } if file == target_path => {
+                            conflicts.push(RefactorConflict::at(
+                                "unrewritable_import",
+                                file_path,
+                                Some(line),
+                                format!(
+                                    "Python import `import {mtxt}` referencing `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
+                                ),
+                            ));
+                        }
+                        PyModuleResolution::Ambiguous(detail) => {
+                            conflicts.push(RefactorConflict::at(
+                                "ambiguous_import",
+                                file_path,
+                                Some(line),
+                                detail,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            "import_from_statement" => {
+                let Some(mnode) = node.child_by_field_name("module_name") else {
+                    return false;
+                };
+                let mtxt = node_text(mnode, bytes);
+                let line = mnode.start_position().row + 1;
+                match py_ctx.resolve_module(file_dir, mtxt, Some(target_path)) {
+                    PyModuleResolution::Resolved { ref file, .. } if file == target_path => {
+                        let mut has_alias = false;
+                        let mut cur = node.walk();
+                        if cur.goto_first_child() {
+                            loop {
+                                if cur.field_name() == Some("name")
+                                    && cur.node().kind() == "aliased_import"
+                                {
+                                    has_alias = true;
+                                    break;
+                                }
+                                if !cur.goto_next_sibling() {
+                                    break;
+                                }
+                            }
+                        }
+                        if has_alias {
+                            conflicts.push(RefactorConflict::at(
+                                "unrewritable_import",
+                                file_path,
+                                Some(line),
+                                format!(
+                                    "aliased Python import from `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
+                                ),
+                            ));
+                        } else if node.parent().is_none_or(|p| p.kind() != "module") {
+                            conflicts.push(RefactorConflict::at(
+                                "unrewritable_import",
+                                file_path,
+                                Some(line),
+                                format!(
+                                    "nested Python import from `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
+                                ),
+                            ));
+                        } else if is_python_compound_line(node, bytes) {
+                            conflicts.push(RefactorConflict::at(
+                                "unrewritable_import",
+                                file_path,
+                                Some(line),
+                                format!(
+                                    "compound-line Python import from `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
+                                ),
+                            ));
+                        } else {
+                            let sp = expand_to_full_line(bytes, node.start_byte(), node.end_byte());
+                            replacements.push((sp.0, sp.1, String::new()));
+                        }
+                        return false;
+                    }
+                    PyModuleResolution::Ambiguous(detail) => {
+                        conflicts.push(RefactorConflict::at(
+                            "ambiguous_import",
+                            file_path,
+                            Some(line),
+                            detail,
+                        ));
+                        return false;
+                    }
+                    _ => {}
+                }
+                // Check `from pkg import target` / `from . import target` (plain or aliased).
+                let mut cur = node.walk();
+                if cur.goto_first_child() {
+                    loop {
+                        if cur.field_name() == Some("name") {
+                            let ch = cur.node();
+                            let name_node = if ch.kind() == "dotted_name" {
+                                Some(ch)
+                            } else if ch.kind() == "aliased_import" {
+                                ch.child_by_field_name("name")
+                            } else {
+                                None
+                            };
+                            if let Some(nn) = name_node {
+                                let orig_name = node_text(nn, bytes);
+                                let combined = if mtxt.ends_with('.') {
+                                    format!("{mtxt}{orig_name}")
+                                } else {
+                                    format!("{mtxt}.{orig_name}")
+                                };
+                                let item_line = nn.start_position().row + 1;
+                                match py_ctx.resolve_module(file_dir, &combined, Some(target_path))
+                                {
+                                    PyModuleResolution::Resolved { ref file, .. }
+                                        if file == target_path =>
+                                    {
+                                        conflicts.push(RefactorConflict::at(
+                                            "unrewritable_import",
+                                            file_path,
+                                            Some(item_line),
+                                            format!(
+                                                "Python module import `from {mtxt} import {orig_name}` referencing `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
+                                            ),
+                                        ));
+                                    }
+                                    PyModuleResolution::Ambiguous(detail) => {
+                                        conflicts.push(RefactorConflict::at(
+                                            "ambiguous_import",
+                                            file_path,
+                                            Some(item_line),
+                                            detail,
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if !cur.goto_next_sibling() {
+                            break;
+                        }
+                    }
+                }
+                false
+            }
+            _ => true,
+        }
+    });
+    replacements
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn remove_self_dissolved_js_refs(
+    to_norm: &str,
+    from_norm: &str,
+    to_tree: &Tree,
+    bytes: &[u8],
+    from_tree: &Tree,
+    from_bytes: &[u8],
+    tsconfigs: &super::super::TsConfigMap,
+    files: &[String],
+    out: &mut Vec<TextEdit>,
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    let js_files: HashSet<&str> = files.iter().map(String::as_str).collect();
+    for (sb, eb, new_text) in collect_js_dissolved_refs(
+        to_norm, from_norm, to_tree, bytes, from_tree, from_bytes, tsconfigs, &js_files, conflicts,
+    ) {
+        let line = bytes[..sb].iter().filter(|&&b| b == b'\n').count() + 1;
+        out.push(TextEdit {
+            start_byte: sb,
+            end_byte: eb,
+            line,
+            old_text: std::str::from_utf8(&bytes[sb..eb])
+                .unwrap_or("")
+                .to_string(),
+            new_text,
+        });
+    }
+}
+
+pub(super) fn remove_self_dissolved_python_refs(
+    to_norm: &str,
+    from_norm: &str,
+    to_tree: &Tree,
+    bytes: &[u8],
+    py_ctx: &PyWorkspaceCtx,
+    out: &mut Vec<TextEdit>,
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    for (sb, eb, new_text) in
+        collect_python_dissolved_refs(to_norm, from_norm, to_tree, bytes, py_ctx, conflicts)
+    {
+        let line = bytes[..sb].iter().filter(|&&b| b == b'\n').count() + 1;
+        out.push(TextEdit {
+            start_byte: sb,
+            end_byte: eb,
+            line,
+            old_text: std::str::from_utf8(&bytes[sb..eb])
+                .unwrap_or("")
+                .to_string(),
+            new_text,
+        });
+    }
+}
+
+fn orig_line_map(orig: &str, replacements: &[(usize, usize, String)]) -> Vec<usize> {
+    let mut line_starts = vec![0usize];
+    for (i, b) in orig.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
+    let line_of = |byte: usize| -> usize { line_starts.partition_point(|&s| s <= byte).max(1) };
+    let mut sorted: Vec<(usize, usize, &str)> = replacements
+        .iter()
+        .map(|(s, e, t)| (*s, *e, t.as_str()))
+        .collect();
+    sorted.sort_by_key(|(s, e, _)| (*s, *e));
+
+    let bytes = orig.as_bytes();
+    let mut map = Vec::new();
+    let mut cursor = 0usize;
+    let mut cur_orig_line = 1usize;
+    for (sb, eb, rep) in sorted {
+        let sb = sb.clamp(cursor, bytes.len());
+        let eb = eb.clamp(sb, bytes.len());
+        let kept = &bytes[cursor..sb];
+        for (i, &b) in kept.iter().enumerate() {
+            if map.is_empty() {
+                map.push(cur_orig_line);
+            }
+            if b == b'\n' {
+                cur_orig_line = line_of(cursor + i + 1);
+                map.push(cur_orig_line);
+            }
+        }
+        let rep_orig_line = line_of(sb);
+        for &b in rep.as_bytes() {
+            if map.is_empty() {
+                map.push(rep_orig_line);
+            }
+            if b == b'\n' {
+                map.push(rep_orig_line);
+            }
+        }
+        cursor = eb;
+        cur_orig_line = line_of(eb);
+    }
+    let tail = &bytes[cursor..];
+    for (i, &b) in tail.iter().enumerate() {
+        if map.is_empty() {
+            map.push(cur_orig_line);
+        }
+        if b == b'\n' {
+            cur_orig_line = line_of(cursor + i + 1);
+            map.push(cur_orig_line);
+        }
+    }
+    if map.is_empty() {
+        map.push(1);
+    }
+    map
+}
+
+pub(super) fn prepare_dissolved_body(
+    ctx: &DissolveBodyCtx<'_>,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Result<String> {
     let lang = ctx.lang;
     let from_tree = ctx.from_tree;
     let from_live = ctx.from_live;
@@ -241,26 +778,33 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
     let crate_ref = rust_crate_for_file(crates, from_norm);
     let js_files: HashSet<&str> = ctx.files.iter().map(String::as_str).collect();
 
-    if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js) {
-        for src in js_import_sources(from_tree.root_node()) {
-            let spec = strip_quotes(node_text(src, from_live.bytes()));
-            if let JsAliasResolution::Resolved(hit) =
-                resolve_js_import(ctx.tsconfigs, from_norm, spec, Some(to_norm), |c| {
-                    c == to_norm || js_files.contains(c)
-                })
-                && hit.file == to_norm
-                && let Some(stmt) = src.parent()
-            {
-                let sp = expand_to_full_line(from_live.bytes(), stmt.start_byte(), stmt.end_byte());
-                replacements.push((sp.0, sp.1, String::new()));
-            }
+    match lang {
+        CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
+            replacements.extend(collect_js_dissolved_refs(
+                from_norm,
+                to_norm,
+                from_tree,
+                from_live.bytes(),
+                ctx.to_tree,
+                ctx.to_bytes,
+                ctx.tsconfigs,
+                &js_files,
+                conflicts,
+            ));
         }
-    }
-
-    let mut cur = from_tree.root_node().walk();
-    for ch in from_tree.root_node().children(&mut cur) {
-        match lang {
-            CodeLang::Rust => {
+        CodeLang::Python => {
+            replacements.extend(collect_python_dissolved_refs(
+                from_norm,
+                to_norm,
+                from_tree,
+                from_live.bytes(),
+                ctx.py_ctx,
+                conflicts,
+            ));
+        }
+        CodeLang::Rust => {
+            let mut cur = from_tree.root_node().walk();
+            for ch in from_tree.root_node().children(&mut cur) {
                 if ch.kind() == "use_declaration"
                     && let Some(arg) = ch.child_by_field_name("argument")
                     && let Some(nm) = new_mod
@@ -287,33 +831,24 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
                     }
                 }
             }
-            CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {}
-            CodeLang::Python => {
-                if ch.kind() == "import_from_statement"
-                    && let Some(mnode) = ch.child_by_field_name("module_name")
-                    && matches!(
-                        ctx.py_ctx.resolve_module(
-                            from_dir,
-                            node_text(mnode, from_live.bytes()),
-                            Some(to_norm),
-                        ),
-                        PyModuleResolution::Resolved { ref file, .. } if file == to_norm
-                    )
-                {
-                    let sp = expand_to_full_line(from_live.bytes(), ch.start_byte(), ch.end_byte());
-                    replacements.push((sp.0, sp.1, String::new()));
-                }
-            }
-            CodeLang::Go | CodeLang::Java => {}
         }
+        CodeLang::Go | CodeLang::Java => {}
     }
 
+    let line_map = orig_line_map(&from_live.guarded.text, &replacements);
     let cleaned = apply_raw_replacements(&from_live.guarded.text, replacements);
-    let trimmed = cleaned
+    let trimmed_str = cleaned
         .trim_start_matches('\u{feff}')
-        .trim_start_matches(['\r', '\n'])
-        .to_string();
-    match lang {
+        .trim_start_matches(['\r', '\n']);
+    let lead_bytes = cleaned.len() - trimmed_str.len();
+    let skipped_lines = cleaned[..lead_bytes]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
+    let trimmed = trimmed_str.to_string();
+
+    let mut body_conflicts = Vec::new();
+    let rewritten = match lang {
         CodeLang::Rust => rewrite_moved_file_contents(
             Some(lang),
             &trimmed,
@@ -322,9 +857,8 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
             old_mod,
             new_mod,
             None,
-            &mut Vec::new(),
-        )
-        .unwrap_or(trimmed),
+            &mut body_conflicts,
+        )?,
         CodeLang::Ts | CodeLang::Tsx | CodeLang::Js if from_dir != to_dir => {
             rewrite_moved_file_contents(
                 Some(lang),
@@ -334,15 +868,32 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
                 None,
                 None,
                 None,
-                &mut Vec::new(),
-            )
-            .unwrap_or(trimmed)
+                &mut body_conflicts,
+            )?
         }
-        CodeLang::Python if from_dir != to_dir => {
-            rewrite_dissolved_python_relative_imports(&trimmed, from_dir, to_dir)
-        }
+        CodeLang::Python if from_dir != to_dir => rewrite_moved_file_contents(
+            Some(lang),
+            &trimmed,
+            from_norm,
+            to_norm,
+            None,
+            None,
+            Some(ctx.py_ctx),
+            &mut body_conflicts,
+        )?,
         _ => trimmed,
+    };
+
+    for mut c in body_conflicts {
+        if let Some(l) = c.line
+            && l >= 1
+        {
+            c.line = line_map.get(skipped_lines + l - 1).copied().or(Some(l));
+        }
+        conflicts.push(c);
     }
+
+    Ok(rewritten)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -402,29 +953,6 @@ fn collect_python_relative_import_edits(
         }
         true
     });
-}
-
-pub(super) fn rewrite_dissolved_python_relative_imports(
-    text: &str,
-    from_dir: &str,
-    to_dir: &str,
-) -> String {
-    let Ok(tree) = parse_tree(CodeLang::Python, "dissolve.py", text) else {
-        return text.to_string();
-    };
-    let mut edits = Vec::new();
-    collect_python_relative_import_edits(
-        tree.root_node(),
-        text.as_bytes(),
-        from_dir,
-        to_dir,
-        "",
-        "",
-        None,
-        &mut edits,
-        &mut Vec::new(),
-    );
-    apply_text_edits(text, edits)
 }
 
 pub(super) fn remove_self_dissolved_rust_refs(

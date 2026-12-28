@@ -6,8 +6,8 @@ mod rust_mods;
 pub(super) use rewrite::{node_text_edit, quoted_js_text_edit};
 
 use self::rewrite::{
-    prepare_dissolved_body, remove_self_dissolved_rust_refs, rewrite_moved_file_contents,
-    rewrite_moved_tree_contents,
+    prepare_dissolved_body, remove_self_dissolved_js_refs, remove_self_dissolved_python_refs,
+    remove_self_dissolved_rust_refs, rewrite_moved_file_contents, rewrite_moved_tree_contents,
 };
 use self::rust_mods::{
     check_rust_cross_boundary_visibility, has_rust_child_modules, plan_rust_mod_updates_on_move,
@@ -145,6 +145,8 @@ pub(super) struct DissolveBodyCtx<'a> {
     pub(super) lang: CodeLang,
     pub(super) from_tree: &'a Tree,
     pub(super) from_live: &'a LiveFile,
+    pub(super) to_tree: &'a Tree,
+    pub(super) to_bytes: &'a [u8],
     pub(super) from_norm: &'a str,
     pub(super) to_norm: &'a str,
     pub(super) old_mod: Option<&'a RustModPath>,
@@ -669,17 +671,45 @@ pub(super) fn plan_dissolve(
         )?;
     }
 
-    if let Some(om) = &ctx.old_mod
-        && lang == CodeLang::Rust
-    {
-        remove_self_dissolved_rust_refs(
-            to_tree,
-            to_live.bytes(),
-            om,
-            ctx.new_mod.as_ref(),
-            rust_crate_for_file(&ctx.crates, &to_norm),
-            edits_by_file.entry(to_norm.clone()).or_default(),
-        );
+    match lang {
+        CodeLang::Rust => {
+            if let Some(om) = &ctx.old_mod {
+                remove_self_dissolved_rust_refs(
+                    to_tree,
+                    to_live.bytes(),
+                    om,
+                    ctx.new_mod.as_ref(),
+                    rust_crate_for_file(&ctx.crates, &to_norm),
+                    edits_by_file.entry(to_norm.clone()).or_default(),
+                );
+            }
+        }
+        CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
+            remove_self_dissolved_js_refs(
+                &to_norm,
+                &from_norm,
+                to_tree,
+                to_live.bytes(),
+                from_tree,
+                from_live.bytes(),
+                &ctx.tsconfigs,
+                &graph.files,
+                edits_by_file.entry(to_norm.clone()).or_default(),
+                &mut conflicts,
+            );
+        }
+        CodeLang::Python => {
+            remove_self_dissolved_python_refs(
+                &to_norm,
+                &from_norm,
+                to_tree,
+                to_live.bytes(),
+                &ctx.py_ctx,
+                edits_by_file.entry(to_norm.clone()).or_default(),
+                &mut conflicts,
+            );
+        }
+        CodeLang::Go | CodeLang::Java => {}
     }
 
     append_dissolved_body_edit(
@@ -687,6 +717,8 @@ pub(super) fn plan_dissolve(
             lang,
             from_tree,
             from_live: &from_live,
+            to_tree,
+            to_bytes: to_live.bytes(),
             from_norm: &from_norm,
             to_norm: &to_norm,
             old_mod: ctx.old_mod.as_ref(),
@@ -698,7 +730,8 @@ pub(super) fn plan_dissolve(
         },
         &to_live,
         edits_by_file.entry(to_norm.clone()).or_default(),
-    );
+        &mut conflicts,
+    )?;
 
     let summary_prefix = format!("dissolve `{from_norm}` into `{to_norm}`");
     finalize_transfer_plan(
@@ -761,13 +794,14 @@ pub(super) fn append_dissolved_body_edit(
     ctx: &DissolveBodyCtx<'_>,
     to_live: &LiveFile,
     out: &mut Vec<TextEdit>,
-) {
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Result<()> {
     let eol = if to_live.guarded.text.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let dissolved_body = prepare_dissolved_body(ctx);
+    let dissolved_body = prepare_dissolved_body(ctx, conflicts)?;
     let normalized_body = dissolved_body.replace("\r\n", "\n");
     let dissolved_body = if eol == "\r\n" {
         normalized_body.replace('\n', "\r\n")
@@ -788,6 +822,7 @@ pub(super) fn append_dissolved_body_edit(
         old_text: String::new(),
         new_text: format!("{prefix}{dissolved_body}"),
     });
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2660,3 +2660,364 @@ fn issue_1041_go_and_java_move_and_dissolve_are_blocked() {
         java_dis.conflicts
     );
 }
+
+#[test]
+fn issue_1203_js_ts_dissolve_removes_plain_imports_and_reexports_in_to() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/a.ts",
+        "export const a = 1;\nexport const a2 = 2;\n",
+    );
+    write_file(
+        t.path(),
+        "src/b.ts",
+        "import { a } from './a';\nexport { a2 } from './a';\nexport function use() { return a + a2; }\n",
+    );
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "src/a.ts",
+        "src/b.ts",
+    )
+    .unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let b = fs::read_to_string(t.path().join("src/b.ts")).unwrap();
+    assert!(
+        !b.contains("from './a'"),
+        "dangling import of dissolved file kept:\n{b}"
+    );
+    assert!(b.contains("export const a = 1;"), "{b}");
+    assert!(
+        b.contains("export function use() { return a + a2; }"),
+        "{b}"
+    );
+}
+
+#[test]
+fn issue_1203_js_ts_dissolve_blocks_aliased_namespace_default_and_dynamic_imports() {
+    let cases = [
+        ("import aAlias from './other';\n", "default import"),
+        ("import * as ns from './other';\n", "namespace import"),
+        ("import { x as y } from './other';\n", "aliased import"),
+        ("export * as ns from './other';\n", "namespace re-export"),
+        ("export { x as y } from './other';\n", "aliased re-export"),
+        (
+            "export const load = () => import('./other');\n",
+            "dynamic_import",
+        ),
+    ];
+    for (stmt, label) in cases {
+        for from_imports_to in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let a_body = if from_imports_to {
+                format!("{}\nexport const a = 1;\n", stmt.replace("./other", "./b"))
+            } else {
+                "export const a = 1;\nexport const x = 2;\nexport default a;\n".to_string()
+            };
+            let b_body = if from_imports_to {
+                "export const b = 1;\nexport const x = 2;\nexport default b;\n".to_string()
+            } else {
+                format!("{}\nexport const b = 1;\n", stmt.replace("./other", "./a"))
+            };
+            write_file(t.path(), "src/a.ts", &a_body);
+            write_file(t.path(), "src/b.ts", &b_body);
+
+            let plan = plan_refactor(
+                None,
+                t.path(),
+                RefactorKind::Dissolve,
+                "src/a.ts",
+                "src/b.ts",
+            )
+            .unwrap();
+            assert!(
+                !plan.safe,
+                "{label} (from_imports_to={from_imports_to}) must block dissolve"
+            );
+            assert!(
+                !plan.conflicts.is_empty(),
+                "{label} (from_imports_to={from_imports_to}) expected conflict"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1203_js_ts_dissolve_blocks_non_literal_dynamic_import_with_orig_line() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/sub/a.ts",
+        "import { b } from '../b';\nexport const a = b;\nexport const load = (p: string) => import(p);\n",
+    );
+    write_file(t.path(), "src/b.ts", "export const b = 1;\n");
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "src/sub/a.ts",
+        "src/b.ts",
+    )
+    .unwrap();
+    assert!(!plan.safe, "non-literal dynamic import must block dissolve");
+    let conflict = plan
+        .conflicts
+        .iter()
+        .find(|c| c.kind == "dynamic_import" && c.path.as_deref() == Some("src/sub/a.ts"))
+        .unwrap_or_else(|| panic!("expected dynamic_import conflict: {:?}", plan.conflicts));
+    assert_eq!(
+        conflict.line,
+        Some(3),
+        "line number must map back to original file line 3: {conflict:?}"
+    );
+}
+
+#[test]
+fn issue_1203_python_dissolve_removes_plain_imports_and_blocks_unsafe_forms() {
+    // Plain named import inside `to` is removed cleanly.
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "pkg/__init__.py", "");
+    write_file(t.path(), "pkg/a.py", "def helper():\n    return 1\n");
+    write_file(
+        t.path(),
+        "pkg/b.py",
+        "from .a import helper\n\ndef main():\n    return helper()\n",
+    );
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "pkg/a.py",
+        "pkg/b.py",
+    )
+    .unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+    let b = fs::read_to_string(t.path().join("pkg/b.py")).unwrap();
+    assert!(
+        !b.contains("from .a import helper"),
+        "dangling python import kept:\n{b}"
+    );
+    assert!(b.contains("def helper():"), "{b}");
+
+    // Aliased, `import pkg.from`, and `from pkg import from` block in both directions.
+    let unsafe_cases = [
+        "from .other import helper as h\n",
+        "import pkg.other\n",
+        "from pkg import other\n",
+        "from . import other\n",
+    ];
+    for stmt in unsafe_cases {
+        for from_imports_to in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            write_file(t.path(), "pkg/__init__.py", "");
+            let a_body = if from_imports_to {
+                format!(
+                    "{}\ndef a_fn():\n    return 1\n",
+                    stmt.replace("other", "b")
+                )
+            } else {
+                "def helper():\n    return 1\n".to_string()
+            };
+            let b_body = if from_imports_to {
+                "def helper():\n    return 1\n".to_string()
+            } else {
+                format!(
+                    "{}\ndef b_fn():\n    return 1\n",
+                    stmt.replace("other", "a")
+                )
+            };
+            write_file(t.path(), "pkg/a.py", &a_body);
+            write_file(t.path(), "pkg/b.py", &b_body);
+
+            let plan = plan_refactor(
+                None,
+                t.path(),
+                RefactorKind::Dissolve,
+                "pkg/a.py",
+                "pkg/b.py",
+            )
+            .unwrap();
+            assert!(
+                !plan.safe,
+                "{stmt:?} (from_imports_to={from_imports_to}) must block python dissolve"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1203_python_dissolve_reuses_package_check() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "pkg/__init__.py", "");
+    write_file(t.path(), "pkg/helper.py", "def h():\n    return 1\n");
+    write_file(
+        t.path(),
+        "pkg/a.py",
+        "from .helper import h\n\ndef a_fn():\n    return h()\n",
+    );
+    write_file(t.path(), "other.py", "def o():\n    return 2\n");
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "pkg/a.py",
+        "other.py",
+    )
+    .unwrap();
+    assert!(
+        !plan.safe,
+        "dissolving relative import out of package must block"
+    );
+    assert!(
+        plan.conflicts
+            .iter()
+            .any(|c| c.kind == "unrewritable_import" && c.path.as_deref() == Some("pkg/a.py")),
+        "expected unrewritable_import conflict: {:?}",
+        plan.conflicts
+    );
+}
+
+#[test]
+fn issue_1203_dissolve_blocks_on_parse_depth_exceeded() {
+    let t = tempfile::tempdir().unwrap();
+    let nested = format!(
+        "export const a = {}1{};\n",
+        "(".repeat(200_000),
+        ")".repeat(200_000)
+    );
+    write_file(t.path(), "src/sub/a.ts", &nested);
+    write_file(t.path(), "src/b.ts", "export const b = 1;\n");
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "src/sub/a.ts",
+        "src/b.ts",
+    )
+    .unwrap();
+    assert!(!plan.safe, "parse depth failure must block dissolve");
+    assert!(
+        plan.conflicts
+            .iter()
+            .any(|c| c.kind == "parse_depth_exceeded" && c.path.as_deref() == Some("src/sub/a.ts")),
+        "expected parse_depth_exceeded conflict: {:?}",
+        plan.conflicts
+    );
+}
+
+#[test]
+fn issue_1203_python_dissolve_blocks_nested_and_compound_line_imports() {
+    let cases = [
+        (
+            "if TYPE_CHECKING:\n    from .other import helper\n",
+            "if TYPE_CHECKING",
+        ),
+        (
+            "try:\n    from .other import helper\nexcept ImportError:\n    pass\n",
+            "try",
+        ),
+        (
+            "def load():\n    from .other import helper\n    return helper()\n",
+            "function",
+        ),
+        ("from .other import helper; y = 1\n", "semicolon trailing"),
+        ("y = 1; from .other import helper\n", "semicolon leading"),
+    ];
+    for (stmt, label) in cases {
+        for from_imports_to in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            write_file(t.path(), "pkg/__init__.py", "");
+            let a_body = if from_imports_to {
+                format!("TYPE_CHECKING = False\n{}", stmt.replace("other", "b"))
+            } else {
+                "def helper():\n    return 1\n".to_string()
+            };
+            let b_body = if from_imports_to {
+                "def helper():\n    return 1\n".to_string()
+            } else {
+                format!("TYPE_CHECKING = False\n{}", stmt.replace("other", "a"))
+            };
+            write_file(t.path(), "pkg/a.py", &a_body);
+            write_file(t.path(), "pkg/b.py", &b_body);
+
+            let plan = plan_refactor(
+                None,
+                t.path(),
+                RefactorKind::Dissolve,
+                "pkg/a.py",
+                "pkg/b.py",
+            )
+            .unwrap();
+            assert!(
+                !plan.safe,
+                "{label} (from_imports_to={from_imports_to}) must block python dissolve"
+            );
+            assert!(
+                plan.conflicts
+                    .iter()
+                    .any(|c| c.kind == "unrewritable_import"),
+                "{label} (from_imports_to={from_imports_to}) expected unrewritable_import: {:?}",
+                plan.conflicts
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_1203_js_ts_dissolve_blocks_reexported_only_bindings() {
+    let cases = [
+        ("export { z } from './c';\n", "export specifier from"),
+        ("export * from './c';\n", "export star from"),
+        (
+            "const impl = 1;\nexport { impl as z };\n",
+            "aliased local export",
+        ),
+    ];
+    for (target_src, label) in cases {
+        for from_imports_to in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            write_file(t.path(), "src/c.ts", "export const z = 42;\n");
+            let importer = if from_imports_to {
+                "import { z } from './b';\nexport function useA() { return z; }\n"
+            } else {
+                "import { z } from './a';\nexport function useB() { return z; }\n"
+            };
+            let (a_body, b_body) = if from_imports_to {
+                (importer, target_src)
+            } else {
+                (target_src, importer)
+            };
+            write_file(t.path(), "src/a.ts", a_body);
+            write_file(t.path(), "src/b.ts", b_body);
+
+            let plan = plan_refactor(
+                None,
+                t.path(),
+                RefactorKind::Dissolve,
+                "src/a.ts",
+                "src/b.ts",
+            )
+            .unwrap();
+            assert!(
+                !plan.safe,
+                "{label} (from_imports_to={from_imports_to}) must block dissolve"
+            );
+            assert!(
+                plan.conflicts
+                    .iter()
+                    .any(|c| c.kind == "unrewritable_import"),
+                "{label} (from_imports_to={from_imports_to}) expected unrewritable_import: {:?}",
+                plan.conflicts
+            );
+        }
+    }
+}
