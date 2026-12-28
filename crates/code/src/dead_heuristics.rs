@@ -1274,19 +1274,28 @@ fn extract_next_font_loaders(text: &str) -> HashSet<String> {
     if !text.contains("next/font/") {
         return out;
     }
+    const MAX_PENDING_IMPORT_LINES: usize = 16;
+    const MAX_PENDING_IMPORT_BYTES: usize = 4096;
     let mut in_block = false;
-    let mut pending: Option<String> = None;
+    let mut pending: Option<(String, usize)> = None;
     for raw in text.lines() {
         let clean = strip_js_comments_line(raw, &mut in_block);
         let t = clean.trim();
         if t.is_empty() {
             continue;
         }
-        if let Some(ref mut buf) = pending {
+        if let Some((ref mut buf, ref mut lines)) = pending {
+            *lines += 1;
+            if *lines > MAX_PENDING_IMPORT_LINES
+                || buf.len() + t.len() + 1 > MAX_PENDING_IMPORT_BYTES
+            {
+                pending = None;
+                continue;
+            }
             buf.push(' ');
             buf.push_str(t);
             if split_import_from(buf).is_some()
-                && let Some(stmt) = pending.take()
+                && let Some((stmt, _)) = pending.take()
             {
                 record_next_font_import(&stmt, &mut out);
             } else if t.contains(';') {
@@ -1301,10 +1310,14 @@ fn extract_next_font_loaders(text: &str) -> HashSet<String> {
         else {
             continue;
         };
+        // Completed side-effect import (`import "./foo"` / `import './foo'`) has no `from` clause.
+        if after_import.starts_with(['"', '\'']) {
+            continue;
+        }
         if split_import_from(after_import).is_some() {
             record_next_font_import(after_import, &mut out);
-        } else if !after_import.contains(';') {
-            pending = Some(after_import.to_string());
+        } else if !after_import.contains(';') && after_import.len() <= MAX_PENDING_IMPORT_BYTES {
+            pending = Some((after_import.to_string(), 1));
         }
     }
     out

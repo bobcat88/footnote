@@ -38,9 +38,19 @@ pub fn open_encrypted_existing(path: &Path, write: bool, key: &[u8; 32]) -> Resu
 
 #[cfg(feature = "encryption")]
 fn keyed_connection(path: &Path, flags: OpenFlags, key: &[u8; 32]) -> Result<Connection> {
+    keyed_connection_with_timeout(path, flags, key, BUSY)
+}
+
+#[cfg(feature = "encryption")]
+pub(super) fn keyed_connection_with_timeout(
+    path: &Path,
+    flags: OpenFlags,
+    key: &[u8; 32],
+    timeout: std::time::Duration,
+) -> Result<Connection> {
     no_links(path)?;
     let c = Connection::open_with_flags(path, flags)?;
-    c.busy_timeout(BUSY)?;
+    c.busy_timeout(timeout)?;
     let cipher: String = c.pragma_query_value(None, "cipher_version", |r| r.get(0))?;
     if cipher.is_empty() {
         bail!("SQLCipher is unavailable");

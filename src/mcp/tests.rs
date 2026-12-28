@@ -1394,6 +1394,15 @@ fn classify_tool_error_separates_client_and_internal_errors() {
         "invalid_input"
     );
     assert_eq!(classify_tool_error("unknown tool: foo"), "invalid_input");
+    assert_eq!(classify_tool_error("unknown tool: sqlite"), "invalid_input");
+    assert_eq!(
+        classify_tool_error("unknown tool: database"),
+        "invalid_input"
+    );
+    assert_eq!(
+        classify_tool_error_chain(&anyhow::anyhow!("unknown tool: sqlite")),
+        "invalid_input"
+    );
     for msg in [
         "`base` is only supported for op=impact",
         "`cut` is only supported for op=trace",

@@ -236,7 +236,9 @@ print_test_skips() {
     return 0
   fi
   [[ -s $FOOTNOTE_SKIP_LOG ]] || return 0
-  GATE_OPTIONAL=1
+  if grep -q '^SKIP: ' "$FOOTNOTE_SKIP_LOG"; then
+    GATE_OPTIONAL=1
+  fi
   if [[ $MODE == "full" && -n ${FOOTNOTE_LANG_CPP_PATH:-} ]] && grep -q 'lang-cpp plugin unavailable' "$FOOTNOTE_SKIP_LOG"; then
     printf 'check.sh: --full built/configured lang-cpp plugin failed to load from %s\n' "$FOOTNOTE_LANG_CPP_PATH" >&2
     record_failure lang-cpp 1

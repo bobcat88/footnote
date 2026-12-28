@@ -1304,12 +1304,24 @@ fn is_internal_error_msg(lower: &str) -> bool {
     .any(|m| lower.contains(m))
 }
 
+fn is_known_validation_msg(lower: &str) -> bool {
+    lower.starts_with("unknown tool:")
+        || lower.starts_with("unknown argument ")
+        || lower.contains("is an internal rpc and is not available to agent mcp sessions")
+}
+
 fn classify_tool_error_chain(err: &anyhow::Error) -> &'static str {
+    let top_lower = err.to_string().to_ascii_lowercase();
     for cause in err.chain() {
-        if cause.is::<std::io::Error>()
-            || cause.is::<rusqlite::Error>()
-            || is_internal_error_msg(&cause.to_string().to_ascii_lowercase())
-        {
+        if cause.is::<std::io::Error>() || cause.is::<rusqlite::Error>() {
+            return "internal";
+        }
+    }
+    if is_known_validation_msg(&top_lower) {
+        return "invalid_input";
+    }
+    for cause in err.chain() {
+        if is_internal_error_msg(&cause.to_string().to_ascii_lowercase()) {
             return "internal";
         }
     }
@@ -1326,6 +1338,9 @@ fn metric_tool_name(name: &str) -> &str {
 
 fn classify_tool_error(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
+    if is_known_validation_msg(&lower) {
+        return "invalid_input";
+    }
     if is_internal_error_msg(&lower) {
         return "internal";
     }

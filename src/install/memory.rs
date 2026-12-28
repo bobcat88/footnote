@@ -1052,9 +1052,11 @@ fn codex_hooks_untrusted_with_budget(
                     best = Some((modified, path));
                 }
             }
+            if !complete {
+                return false;
+            }
             let p = best.map(|(_, p)| p);
-            if complete
-                && day_mtime_ns != 0
+            if day_mtime_ns != 0
                 && let Ok(mut guard) = DAY_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
             {
                 if guard.len() > 64 {

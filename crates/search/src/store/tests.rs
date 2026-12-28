@@ -1715,15 +1715,13 @@ mod apple_sqlite_apfs_tests {
             path: &Path,
             key: &[u8; 32],
             timeout: Duration,
-        ) -> rusqlite::Result<Connection> {
-            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            conn.busy_timeout(timeout)?;
-            let raw_key = encryption::sqlcipher_raw_key(key);
-            conn.key(Some(rusqlite::MAIN_DB), raw_key.as_bytes(), false)?;
-            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
-                r.get::<_, i64>(0)
-            })?;
-            Ok(conn)
+        ) -> anyhow::Result<Connection> {
+            encryption::keyed_connection_with_timeout(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+                key,
+                timeout,
+            )
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -1756,8 +1754,12 @@ mod apple_sqlite_apfs_tests {
         for timeout in [Duration::ZERO, Duration::from_millis(40)] {
             let started = Instant::now();
             let err = open_keyed_with_timeout(&db_path, &key, timeout).unwrap_err();
+            let sql_code = err
+                .chain()
+                .find_map(|c| c.downcast_ref::<rusqlite::Error>())
+                .and_then(|e| e.sqlite_error_code());
             assert_eq!(
-                err.sqlite_error_code(),
+                sql_code,
                 Some(rusqlite::ErrorCode::DatabaseBusy),
                 "expected {timeout:?} timeout to fail with SQLITE_BUSY, got: {err:?}"
             );

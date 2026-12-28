@@ -104,5 +104,9 @@ pub fn skip(reason: &str) {
 
 /// Record a visible skip for a test that only applies when an optional fixture is absent.
 pub fn skip_when_present(reason: &str) {
-    record_skip(&format_skip(reason));
+    let name = std::thread::current()
+        .name()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "<unknown>".to_string());
+    record_skip(&format!("SKIP-NA: {name}: {reason}"));
 }
