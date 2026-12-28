@@ -101,21 +101,22 @@ fn render_qr(output: &mut impl Write, width: usize, modules: &[u8]) -> Result<()
     Ok(())
 }
 
+fn select_store(state: &std::path::Path, store: &std::path::Path) -> Result<PathBuf> {
+    drop(personal_store::open_existing(store, false)?); // unlocks now, or fails before anything changes
+    let db = std::path::absolute(store.join("memory.db"))?;
+    footnote_core::config::set_value(state, "memory", "db", serde_json::json!(db))?;
+    // Marks the path as an encrypted store, so `app::open` refuses a plain open if its markers vanish (#1135).
+    footnote_core::config::set_value(state, "memory", "encrypted_store", serde_json::json!(db))?;
+    crate::clean::scrub_sealed_state(state)?;
+    Ok(db)
+}
+
 pub fn run(action: &PersonalAction) -> Result<()> {
     crate::app::keep_heap_out_of_crash_reports()?;
     match action {
         PersonalAction::Use { store } => {
-            drop(personal_store::open_existing(store, false)?); // unlocks now, or fails before anything changes
-            let db = std::path::absolute(store.join("memory.db"))?;
             let state = crate::state::state_dir()?;
-            footnote_core::config::set_value(&state, "memory", "db", serde_json::json!(db))?;
-            // Marks the path as an encrypted store, so `app::open` refuses a plain open if its markers vanish (#1135).
-            footnote_core::config::set_value(
-                &state,
-                "memory",
-                "encrypted_store",
-                serde_json::json!(db),
-            )?;
+            let db = select_store(&state, store)?;
             println!(
                 "{}",
                 serde_json::json!({"memory_db": db, "encrypted": true, "next": "run `footnote install --memory` so agents use it"})
@@ -224,6 +225,39 @@ pub fn run(action: &PersonalAction) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "encryption", windows))]
+    #[test]
+    fn use_scrubs_clean_state_for_encrypted_store() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let store = crate::session_context::EncryptedStore::create(&state).unwrap();
+        let clean_path = state.join("memory-clean.json");
+        std::fs::write(
+            &clean_path,
+            serde_json::json!({
+                "report": {
+                    "retired": [{"id": 1, "reason": "old reason"}],
+                    "stale_anchors": {
+                        "counts": {"stale_memories": 1},
+                        "stale": [{"id": 2, "text": "secret", "tags": ["t"], "live_anchors": ["a.rs"], "actions": ["fix"]}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let _db = select_store(&state, store.db.parent().unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&clean_path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["report"]["stale_anchors"]["stale"], serde_json::json!([]));
+        assert_eq!(v["report"]["stale_anchors"]["counts"]["stale_memories"], 1);
+        assert_eq!(v["report"]["retired"], serde_json::json!([{"id": 1}]));
+        for gone in ["secret", "old reason", "a.rs", "fix"] {
+            assert!(!raw.contains(gone), "{gone} remained in {raw}");
+        }
+    }
 
     #[test]
     fn terminal_qr_has_a_quiet_zone_and_preserves_modules() {

@@ -75,15 +75,12 @@ mod schedule;
 mod tests;
 
 pub(crate) use footnote_core::resolve_on_path as resolve_agent_on_path;
-pub(crate) use schedule::{start_if_due, status};
+pub(crate) use schedule::{scrub_sealed_state, start_if_due, status};
 
 use anchors::run_stale_anchors;
 use merge::review_merges;
 use retire::clean;
-use schedule::{
-    lock_clean_state, next_state, read_state, scrub_sealed_state, today, try_lock_clean_run,
-    write_state,
-};
+use schedule::{lock_clean_state, next_state, read_state, today, try_lock_clean_run, write_state};
 
 #[cfg(test)]
 use agent::{claude_command, codex_command};

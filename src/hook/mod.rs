@@ -938,6 +938,7 @@ fn handle_event_with_env(
             && claude.as_deref() == Some(e.session.as_str());
         if let Err(err) =
             crate::session_context::note_agent_session(state, process, &e.session, replaces)
+                .context("agent session")
         {
             log_hook_error(state, &err);
         }

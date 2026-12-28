@@ -916,13 +916,10 @@ pub(crate) fn remove_stale_pair(
 }
 
 const PRUNE_STAMP: &str = ".proc-prune.stamp";
-const SCRUB_STAMP: &str = ".proc-scrub.stamp";
+const SCRUB_STAMP: &str = ".proc-scrub-v2.stamp";
 
-/// Whether a delivery record is one an earlier release wrote for an encrypted store: unsealed, or with a real digest.
-fn is_legacy_plaintext_record(bytes: &[u8]) -> bool {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return false;
-    };
+/// Whether a delivery record is unsealed or contains a non-zero digest.
+fn is_legacy_plaintext_delivery(v: &serde_json::Value) -> bool {
     let real_digest = v["shown"].as_object().is_some_and(|m| {
         m.values().any(|d| {
             d.as_array()
@@ -932,10 +929,60 @@ fn is_legacy_plaintext_record(bytes: &[u8]) -> bool {
     v["sealed"] != true || real_digest
 }
 
-/// Once per state directory, with an encrypted store active: remove `proc-*.json` records an earlier release wrote with
-/// real digests (#1143). Best-effort: a locked, vanished or unreadable file is left, and the stamp is not written, so
-/// the next recall tries again.
-fn scrub_legacy_process_files(dir: &Path) {
+fn is_legacy_plaintext_record(bytes: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    is_legacy_plaintext_delivery(&v)
+}
+
+fn has_legacy_session_delivery(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("delivery").cloned())
+        .is_some_and(|d| !d.is_null() && is_legacy_plaintext_delivery(&d))
+}
+
+/// Remove only an unsealed `delivery` field from a session file under its exclusive lock.
+fn scrub_session_delivery(dir: &Path, path: &Path) -> bool {
+    let Ok(_lock) = lock_file_exclusive(&path.with_extension("lock")) else {
+        return false;
+    };
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    let Ok(bytes) = footnote_core::bounded_read(path) else {
+        return false;
+    };
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return true;
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return true;
+    };
+    if !obj
+        .get("delivery")
+        .is_some_and(|d| !d.is_null() && is_legacy_plaintext_delivery(d))
+    {
+        return true;
+    }
+    obj.remove("delivery");
+    let Ok(mut temp) = tempfile::NamedTempFile::new_in(dir) else {
+        return false;
+    };
+    if serde_json::to_writer(&mut temp, &v).is_err() {
+        return false;
+    }
+    persist_temp(temp, path).is_ok()
+}
+
+/// Once per state directory, with an encrypted store active: remove `proc-*.json` records and unsealed `delivery`
+/// fields in session files (#1143, #1177). Best-effort: a locked, vanished or unreadable file is left, and the stamp
+/// is not written, so the next recall tries again.
+pub(crate) fn scrub_legacy_process_files(dir: &Path) {
     let stamp = dir.join(SCRUB_STAMP);
     if fs::symlink_metadata(&stamp).is_ok() {
         return;
@@ -946,18 +993,21 @@ fn scrub_legacy_process_files(dir: &Path) {
     let mut done = true;
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_record = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("proc-") && n.ends_with(".json"));
-        if !is_record || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             continue;
         }
         let Ok(bytes) = footnote_core::bounded_read(&path) else {
             done = false;
             continue;
         };
-        if is_legacy_plaintext_record(&bytes) && fs::remove_file(&path).is_err() {
+        if name.starts_with("proc-") {
+            if is_legacy_plaintext_record(&bytes) && fs::remove_file(&path).is_err() {
+                done = false;
+            }
+        } else if has_legacy_session_delivery(&bytes) && !scrub_session_delivery(dir, &path) {
             done = false;
         }
     }
@@ -2557,6 +2607,40 @@ mod prune_race_tests {
         assert!(dir.join(SCRUB_STAMP).exists());
         // A vanished directory is not an error.
         scrub_legacy_process_files(&dir.join("missing"));
+    }
+
+    #[test]
+    fn scrub_removes_unsealed_session_delivery_even_with_old_stamp() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        // Simulate an install that already has the previous stamp.
+        fs::write(dir.join(".proc-scrub.stamp"), b"").unwrap();
+        let legacy_session = serde_json::json!({
+            "shown": [1, 2],
+            "docs_shown": ["readme"],
+            "turns": 3,
+            "delivery": {"key": vec![1u8; 32], "project": "alpha", "shown": {"1": vec![7u8; 32]}}
+        });
+        let sealed_session = serde_json::json!({
+            "shown": [3],
+            "delivery": {"key": vec![1u8; 32], "project": "alpha", "sealed": true, "shown": {"3": vec![0u8; 32]}}
+        });
+        fs::write(dir.join("sess-legacy.json"), legacy_session.to_string()).unwrap();
+        fs::write(dir.join("sess-sealed.json"), sealed_session.to_string()).unwrap();
+
+        scrub_legacy_process_files(dir);
+
+        let cleaned: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("sess-legacy.json")).unwrap()).unwrap();
+        assert!(cleaned.get("delivery").is_none());
+        assert_eq!(cleaned["shown"], serde_json::json!([1, 2]));
+        assert_eq!(cleaned["docs_shown"], serde_json::json!(["readme"]));
+        assert_eq!(cleaned["turns"], 3);
+
+        let kept: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("sess-sealed.json")).unwrap()).unwrap();
+        assert_eq!(kept, sealed_session);
+        assert!(dir.join(SCRUB_STAMP).exists());
     }
 
     /// #1143: recall on an encrypted store removes a legacy record and never fails for it.

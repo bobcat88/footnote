@@ -64,6 +64,9 @@ pub(super) fn load_shared_delivery_in(
     if binding.is_process() {
         return crate::session_context::load_process_delivery(dir, binding, db);
     }
+    if crate::session_context::encrypted_store(db) {
+        crate::session_context::scrub_legacy_process_files(dir);
+    }
     let session = binding.session()?;
     let path = session_path(dir, session);
     let _lock = crate::session_context::lock_file_shared_if_exists(&session_lock_path(&path));

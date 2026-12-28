@@ -141,9 +141,9 @@ pub(super) fn next_state(
     st
 }
 
-/// With an encrypted store active, remove what an earlier release wrote as plaintext: a merge proposal and the
-/// stale-anchor memory text in the saved report (counts stay) (#1143).
-pub(super) fn scrub_sealed_state(state: &Path) -> Result<()> {
+/// With an encrypted store active, remove merge proposals and plaintext fields from `memory-clean.json` while
+/// keeping IDs and counts (#1143, #1177).
+pub(crate) fn scrub_sealed_state(state: &Path) -> Result<()> {
     let proposal = super::merge::proposal_file(state);
     if !file(state).exists() && !proposal.exists() {
         return Ok(());
@@ -155,11 +155,19 @@ pub(super) fn scrub_sealed_state(state: &Path) -> Result<()> {
     }
     let mut st = read_state(state);
     let mut changed = false;
-    if let Some(stale) = st["report"]["stale_anchors"]["stale"].as_array_mut() {
-        for entry in stale {
-            changed |= entry
-                .as_object_mut()
-                .is_some_and(|o| o.remove("text").is_some());
+    if let Some(sa) = st["report"]["stale_anchors"].as_object_mut()
+        && sa.get("stale").is_some_and(|v| v != &json!([]))
+    {
+        sa.insert("stale".to_string(), json!([]));
+        changed = true;
+    }
+    for key in ["retired", "would_retire"] {
+        if let Some(items) = st["report"][key].as_array_mut() {
+            for entry in items {
+                changed |= entry
+                    .as_object_mut()
+                    .is_some_and(|o| o.remove("reason").is_some());
+            }
         }
     }
     if changed {
@@ -223,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn scrub_sealed_state_removes_the_proposal_and_stale_text_but_keeps_counts() {
+    fn scrub_sealed_state_removes_the_proposal_and_plaintext_fields_but_keeps_counts() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
         std::fs::write(
@@ -233,9 +241,20 @@ mod tests {
         .unwrap();
         write_state(
             state,
-            &json!({"next_due": "2026-12-30", "report": {"stale_anchors": {
-                "counts": {"stale_memories": 2},
-                "stale": [{"id": 1, "text": "secret"}, {"id": 2, "text": "secret too"}]}}}),
+            &json!({
+                "next_due": "2026-12-30",
+                "report": {
+                    "retired": [{"id": 10, "kind": "fact", "scope": "alpha", "reason": "duplicate reason", "by": "rule"}],
+                    "would_retire": [{"id": 11, "kind": "fact", "scope": "alpha", "reason": "stale reason", "by": "model"}],
+                    "stale_anchors": {
+                        "counts": {"stale_memories": 2},
+                        "stale": [
+                            {"id": 1, "tags": ["t1"], "text": "secret", "live_anchors": ["a.rs"], "actions": ["fix"]},
+                            {"id": 2, "tags": ["t2"], "text": "secret too", "live_anchors": ["b.rs"], "actions": ["fix"]}
+                        ]
+                    }
+                }
+            }),
         )
         .unwrap();
         scrub_sealed_state(state).unwrap();
@@ -243,15 +262,26 @@ mod tests {
         let st = read_state(state);
         assert_eq!(st["next_due"], "2026-12-30");
         assert_eq!(st["report"]["stale_anchors"]["counts"]["stale_memories"], 2);
+        assert_eq!(st["report"]["stale_anchors"]["stale"], json!([]));
         assert_eq!(
-            st["report"]["stale_anchors"]["stale"],
-            json!([{"id": 1}, {"id": 2}])
+            st["report"]["retired"],
+            json!([{"id": 10, "kind": "fact", "scope": "alpha", "by": "rule"}])
         );
-        assert!(
-            !std::fs::read_to_string(file(state))
-                .unwrap()
-                .contains("secret")
+        assert_eq!(
+            st["report"]["would_retire"],
+            json!([{"id": 11, "kind": "fact", "scope": "alpha", "by": "model"}])
         );
+        let raw = std::fs::read_to_string(file(state)).unwrap();
+        for gone in [
+            "secret",
+            "t1",
+            "a.rs",
+            "fix",
+            "duplicate reason",
+            "stale reason",
+        ] {
+            assert!(!raw.contains(gone), "{gone} remained in {raw}");
+        }
         // Nothing to scrub is not an error, and creates nothing.
         let empty = dir.path().join("none");
         scrub_sealed_state(&empty).unwrap();
