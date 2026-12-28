@@ -94,6 +94,14 @@ pub(crate) fn diagnose_with_paths(
     home: Option<&Path>,
     days: u16,
 ) -> Result<Value> {
+    #[cfg(test)]
+    let _litellm = crate::usage::LITELLM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::usage::set_litellm_active(
+        crate::usage::load_litellm_cache_with_hash_in(state).map(|(c, _)| c),
+    );
+
     let first = (time::OffsetDateTime::now_utc().date()
         - time::Duration::days(i64::from(days) - 1))
     .to_string();
@@ -962,5 +970,82 @@ mod tests {
             format!(r#"{{"created_at": "{old}T12:00:00Z"}}"#).as_bytes(),
             &today
         ));
+    }
+
+    #[test]
+    fn diagnose_loads_synced_litellm_prices() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let home = t.path().join("home");
+        let root = t.path().join("repo");
+        let usage = state.join("usage");
+        let claude_proj = home.join(".claude/projects/p");
+        fs::create_dir_all(&usage).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&claude_proj).unwrap();
+
+        let catalog = json!({
+            "synced_at": "2026-12-28",
+            "models": {
+                "custom-diagnose-model-xyz": {
+                    "input": 10.0,
+                    "write_5m": 10.0,
+                    "write_1h": 10.0,
+                    "read": 1.0,
+                    "output": 20.0
+                }
+            }
+        });
+        fs::write(usage.join("litellm_prices.json"), catalog.to_string()).unwrap();
+
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let lines = [
+            json!({
+                "type": "assistant",
+                "timestamp": format!("{today}T10:00:00Z"),
+                "requestId": "r1",
+                "message": {
+                    "id": "m1",
+                    "model": "custom-diagnose-model-xyz",
+                    "usage": {
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 10_000
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": format!("{today}T10:01:00Z"),
+                "requestId": "r2",
+                "message": {
+                    "id": "m2",
+                    "model": "custom-diagnose-model-xyz",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "output_tokens": 0,
+                        "cache_creation_input_tokens": 9_000,
+                        "cache_read_input_tokens": 100
+                    }
+                }
+            }),
+        ];
+        let body: String = lines.into_iter().map(|l| format!("{l}\n")).collect();
+        fs::write(claude_proj.join("session.jsonl"), body).unwrap();
+
+        let source_list = vec![(
+            "claude-code",
+            home.join(".claude/projects"),
+            crate::usage::claude_line as Parse,
+        )];
+        let out = diagnose_with_paths(&state, &source_list, &root, Some(&home), 7).unwrap();
+        assert_eq!(out["compaction_rebuild"]["observed_events"], 1);
+        assert_eq!(out["compaction_rebuild"]["observed_rebuild_tokens"], 10_000);
+        // (1_000 input + 9_000 write_5m) @ $10 / 1M = $0.10
+        let cost = out["compaction_rebuild"]["observed_rebuild_cost_usd"]
+            .as_f64()
+            .unwrap();
+        assert!((cost - 0.1).abs() < 1e-4, "expected ~$0.10 rebuild cost, got {cost}");
     }
 }

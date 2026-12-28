@@ -139,6 +139,10 @@ pub(crate) fn lean_ledger(state: &Path, first: &str) -> Value {
     lean_ledger_from_lines(texts.iter().flat_map(|text| text.lines()), first)
 }
 
+fn net_saved(before: u64, after: u64) -> i64 {
+    (i128::from(before) - i128::from(after)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 pub(super) fn lean_ledger_from_lines<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     first: &str,
@@ -175,9 +179,19 @@ pub(super) fn lean_ledger_from_lines<'a>(
                 f.2 += after;
             }
             "output" => {
+                let before = v.before.as_u64().unwrap_or(0);
+                let after = v.after.as_u64().unwrap_or(0);
+                let e = sh_by_day.entry(date).or_default();
+                e.1 += before;
+                e.2 += after;
                 if v.miss.as_bool().unwrap_or(true) {
-                    let e = sh_by_day.entry(date).or_default();
                     e.4 += 1;
+                }
+                if before > 0 || after > 0 {
+                    let fam = v.family.as_str().unwrap_or("output").to_string();
+                    let f = sh_by_family.entry(fam).or_default();
+                    f.1 += before;
+                    f.2 += after;
                 }
             }
             _ => {
@@ -194,7 +208,7 @@ pub(super) fn lean_ledger_from_lines<'a>(
         .fold((0u64, 0u64, 0u64, 0u64, 0u64), |a, d| {
             (a.0 + d.0, a.1 + d.1, a.2 + d.2, a.3 + d.3, a.4 + d.4)
         });
-    let sh_saved = sh_before.saturating_sub(sh_after);
+    let sh_saved = net_saved(sh_before, sh_after);
     let sh_share = if sh_before > 0 {
         ((sh_saved as f64 / sh_before as f64) * 1000.0).round() / 1000.0
     } else {
@@ -209,13 +223,13 @@ pub(super) fn lean_ledger_from_lines<'a>(
     let (mcp_calls, mcp_before, mcp_after) = mcp_by_day
         .values()
         .fold((0u64, 0u64, 0u64), |a, d| (a.0 + d.0, a.1 + d.1, a.2 + d.2));
-    let mcp_saved = mcp_before.saturating_sub(mcp_after);
+    let mcp_saved = net_saved(mcp_before, mcp_after);
     let total_saved = sh_saved + mcp_saved;
 
     let by_family: Vec<Value> = sh_by_family
         .into_iter()
         .map(|(family, (commands, before, after))| {
-            let saved = before.saturating_sub(after);
+            let saved = net_saved(before, after);
             let share = if before > 0 {
                 ((saved as f64 / before as f64) * 1000.0).round() / 1000.0
             } else {
@@ -241,7 +255,7 @@ pub(super) fn lean_ledger_from_lines<'a>(
                 "commands": commands,
                 "before_bytes": before,
                 "after_bytes": after,
-                "saved_bytes": before.saturating_sub(after),
+                "saved_bytes": net_saved(before, after),
                 "handles_stored": stored,
                 "handles_retrieved": retrieved,
             })

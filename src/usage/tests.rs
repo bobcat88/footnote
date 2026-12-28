@@ -244,15 +244,83 @@ fn lean_savings_separate_shell_mcp_and_track_retrieve_misses() {
     let r = lean_ledger_from_lines(lines.iter().map(String::as_str), "2026-11-16");
     assert_eq!(r["shell"]["commands"], 2);
     assert_eq!(r["shell"]["before_bytes"], 5000);
-    assert_eq!(r["shell"]["after_bytes"], 1600);
-    assert_eq!(r["shell"]["saved_bytes"], 3400);
+    assert_eq!(r["shell"]["after_bytes"], 1720);
+    assert_eq!(r["shell"]["saved_bytes"], 3280);
     assert_eq!(r["shell"]["handles_stored"], 2);
     assert_eq!(r["shell"]["handles_retrieved"], 1);
     assert_eq!(r["shell"]["miss_rate"], 0.5);
     assert_eq!(r["footnote"]["calls"], 1);
     assert_eq!(r["footnote"]["saved_bytes"], 800);
-    assert_eq!(r["total_saved_bytes"], 4200);
-    assert_eq!(r["total_saved_tokens_estimate"], 1050);
+    assert_eq!(r["total_saved_bytes"], 4080);
+    assert_eq!(r["total_saved_tokens_estimate"], 1020);
+}
+
+#[test]
+fn lean_ledger_buckets_sum_to_total_with_expanding_call_and_retrieved_output() {
+    let lines = [
+        // Day 1: saved 600
+        json!({"t": 1_794_830_400_000_i64, "tool": "run", "family": "cargo-test", "before": 1000, "after": 400, "stored": true}).to_string(),
+        // Day 1: retrieved handle output subtracts 120 from net savings
+        json!({"t": 1_794_830_410_000_i64, "tool": "output", "handle": "h-abc", "miss": true, "before": 0, "after": 120}).to_string(),
+        // Day 2: expanding call (after > before), net -200
+        json!({"t": 1_794_916_800_000_i64, "tool": "run", "family": "search", "before": 100, "after": 300, "stored": false}).to_string(),
+    ];
+    let r = lean_ledger_from_lines(lines.iter().map(String::as_str), "2026-11-16");
+    let total_shell = r["shell"]["saved_bytes"].as_i64().unwrap();
+    assert_eq!(total_shell, 280); // (1000 - 400) - 120 + (100 - 300) = 280
+    assert_eq!(r["total_saved_bytes"].as_i64().unwrap(), 280);
+
+    let day_sum: i64 = r["shell"]["by_day"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["saved_bytes"].as_i64().unwrap())
+        .sum();
+    let fam_sum: i64 = r["shell"]["by_family"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["saved_bytes"].as_i64().unwrap())
+        .sum();
+    assert_eq!(day_sum, total_shell);
+    assert_eq!(fam_sum, total_shell);
+    assert_eq!(r["shell"]["by_day"][1]["saved_bytes"].as_i64().unwrap(), -200);
+    let search_fam = r["shell"]["by_family"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["family"] == "search")
+        .unwrap();
+    assert_eq!(search_fam["saved_bytes"].as_i64().unwrap(), -200);
+}
+
+#[test]
+fn claude_reply_typed_parses_line_without_optional_metadata() {
+    let line = json!({
+        "type": "assistant",
+        "timestamp": "2026-12-28T10:00:00Z",
+        "requestId": "req-1",
+        "message": {
+            "id": "msg-1",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 45,
+                "cache_read_input_tokens": 5000
+            }
+        }
+    })
+    .to_string();
+    let mut st = FileState::default();
+    let (reply, parsed) = super::parsers::claude_reply_typed(line.as_bytes(), &mut st);
+    assert!(parsed, "expected real Claude JSONL line without agentType/subagent to take typed fast path");
+    let reply = reply.expect("expected reply");
+    assert_eq!(reply.model, "claude-sonnet-4-6");
+    assert_eq!(reply.tokens.input, 120);
+    assert_eq!(reply.tokens.output, 45);
+    assert_eq!(reply.tokens.cache_read, 5000);
+    assert_eq!(reply.tokens.cache_write_5m, 0);
+    assert_eq!(reply.tokens.cache_write_1h, 0);
 }
 
 #[test]
