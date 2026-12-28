@@ -942,12 +942,13 @@ where
         RescueEligibility::MicroQueryExcluded
     } else if baseline_memories.is_empty() {
         RescueEligibility::EmptyCandidates
-    } else if cfg.max_rescue_attempts == 0 {
-        RescueEligibility::CapExhausted
     } else {
         match confidence.band {
             ConfidenceBand::High => RescueEligibility::NotUncertainHigh,
             ConfidenceBand::Low => RescueEligibility::NotUncertainLow,
+            ConfidenceBand::Uncertain if cfg.max_rescue_attempts == 0 => {
+                RescueEligibility::CapExhausted
+            }
             ConfidenceBand::Uncertain => RescueEligibility::Eligible,
         }
     };

@@ -391,6 +391,20 @@ fn path_parent(p: &str) -> &str {
     p.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
+fn trim_trailing_sep(path: &str) -> &str {
+    if path == "/" || path == "\\" {
+        return path;
+    }
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        return path;
+    }
+    trimmed
+}
+
 fn scip_matches_qualifier(scip: &str, qualifier: &str) -> bool {
     // True when `qualifier` occurs in `scip` with a separator byte on each side. Both sets are ASCII,
     // so checking single bytes next to each occurrence equals the old `format!` needle search.
@@ -612,7 +626,8 @@ impl RepoAnchorContext {
     }
 
     fn check_path(&self, rel: &str) -> AnchorCheck {
-        if self.path_exists(rel) {
+        let trimmed = trim_trailing_sep(rel);
+        if self.path_exists(trimmed) {
             AnchorCheck::Live {
                 resolved_paths: vec![rel.to_string()],
             }

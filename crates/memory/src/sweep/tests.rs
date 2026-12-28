@@ -1555,3 +1555,53 @@ fn supersede_memory_refuses_keyed_and_legacy_handoffs() {
         assert_eq!(ctx, expected);
     }
 }
+
+#[test]
+fn check_path_handles_trailing_separators_without_breaking_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("crates/memory")).unwrap();
+    let ctx = RepoAnchorContext::load(dir.path(), None).unwrap();
+
+    assert!(matches!(
+        ctx.check_path("crates/memory/"),
+        AnchorCheck::Live { .. }
+    ));
+    assert!(matches!(
+        ctx.check_path("crates/memory"),
+        AnchorCheck::Live { .. }
+    ));
+    assert!(matches!(
+        ctx.check_path("crates/memory\\"),
+        AnchorCheck::Live { .. }
+    ));
+    assert!(matches!(
+        ctx.check_path("crates/missing/"),
+        AnchorCheck::Stale {
+            reason: "missing_path"
+        }
+    ));
+    assert!(matches!(
+        ctx.check_path("/"),
+        AnchorCheck::Stale {
+            reason: "missing_path"
+        }
+    ));
+    assert!(matches!(
+        ctx.check_path("C:\\"),
+        AnchorCheck::Stale {
+            reason: "missing_path"
+        }
+    ));
+    assert!(matches!(
+        ctx.check_path("C:/"),
+        AnchorCheck::Stale {
+            reason: "missing_path"
+        }
+    ));
+    assert_eq!(trim_trailing_sep("/"), "/");
+    assert_eq!(trim_trailing_sep("\\"), "\\");
+    assert_eq!(trim_trailing_sep("C:\\"), "C:\\");
+    assert_eq!(trim_trailing_sep("C:/"), "C:/");
+    assert_eq!(trim_trailing_sep("crates/memory/"), "crates/memory");
+    assert_eq!(trim_trailing_sep("crates/memory\\"), "crates/memory");
+}

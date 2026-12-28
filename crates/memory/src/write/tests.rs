@@ -86,6 +86,8 @@ mod near_duplicate_tests {
             "ÉCOLE Straße naïve café stores data.",
             "école strasse naïve café storing data.",
             "École Straße naïve café storing data.",
+            "re\u{301}sume build",
+            "resume build",
             "Prompt recall skips duplicate IDs already delivered in the pack.",
             "Prompt recall skip duplicate IDs already delivered in the pack.",
             "Never enable the cache.",
@@ -4222,4 +4224,103 @@ fn approving_pending_does_not_supersede_deleted_memory() {
     restore(&mut c, pending).unwrap();
     assert_eq!(source_status(&c, source(&c, old)).unwrap(), "deleted");
     assert_eq!(source_status(&c, source(&c, pending)).unwrap(), "indexed");
+}
+
+#[test]
+fn near_duplicate_matches_nfd_and_nfc_both_orderings() {
+    use super::*;
+    let check = |incoming: &str, existing: &str| {
+        let tokens = norm_tokens(incoming);
+        let mut probe = DedupProbe::new(incoming, &tokens);
+        let mut cand = DedupCandidate {
+            source_id: 1,
+            chunk_id: 1,
+            text: existing.to_owned(),
+            tokens: None,
+            anchors: None,
+        };
+        is_near_duplicate(&mut probe, &mut cand)
+    };
+    assert!(check("resume build", "re\u{301}sume build"));
+    assert!(check("re\u{301}sume build", "resume build"));
+}
+
+#[test]
+fn session_is_trimmed_on_save_and_whitespace_only_rejected() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+    let saved = remember(
+        &mut c,
+        &json!([
+            {
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "First fact from padded session.",
+                "observed_at": "2026-12-01",
+                "session": " s1 "
+            },
+            {
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "Second fact from canonical session.",
+                "observed_at": "2026-12-01",
+                "session": "s1"
+            }
+        ]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    let id1 = saved["stored"][0]["id"].as_i64().unwrap();
+    let id2 = saved["stored"][1]["id"].as_i64().unwrap();
+
+    let sess = |id: i64| -> Option<String> {
+        c.query_row(
+            "SELECT m.session FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE ch.id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(sess(id1).as_deref(), Some("s1"));
+    assert_eq!(sess(id2).as_deref(), Some("s1"));
+
+    let blank_err = remember(
+        &mut c,
+        &json!([{
+            "kind": "fact",
+            "scope": "alpha",
+            "text": "Third fact with blank session.",
+            "observed_at": "2026-12-01",
+            "session": "   "
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap_err();
+    assert!(
+        format!("{blank_err:#}").contains("session"),
+        "unexpected error for blank session: {blank_err:#}"
+    );
+
+    let only: HashSet<i64> = [id1, id2].into_iter().collect();
+    let meta = crate::metadata_for_ids(&c, &[id1, id2]).unwrap();
+    let assoc = crate::recall::associative_neighbors(
+        &c,
+        "alpha",
+        &only,
+        2,
+        &[crate::recall::SeedInfo {
+            id: id1,
+            score: 1.0,
+        }],
+        &HashMap::new(),
+        &meta,
+    )
+    .unwrap();
+    assert!(
+        assoc.get(&id2).copied().unwrap_or(0.0) > 0.0,
+        "expected padded session ' s1 ' to link with 's1', got {assoc:?}"
+    );
 }

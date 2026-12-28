@@ -461,6 +461,28 @@ fn deterministic_cap_enforcement_and_no_second_rescue() {
     assert_eq!(res_zero.rescue_attempts, 0);
     assert_eq!(calls_zero.load(Ordering::SeqCst), 0);
 
+    // Zero attempts still returns High-confidence baseline hits without abstaining.
+    let high_base = baseline_json("hybrid", vec![mem_dense(1, "strong hit", 0.85, 1.1)]);
+    let res_zero_high = evaluate_with_rescue(
+        "atlas strong query",
+        &high_base,
+        AbstentionMode::CalibratedWithBoundedRescue,
+        &zero_attempts,
+        |_q, _cap| {
+            calls_zero.fetch_add(1, Ordering::SeqCst);
+            RescueAttemptResult::Empty
+        },
+    )
+    .unwrap();
+    assert!(!res_zero_high.abstained);
+    assert_eq!(
+        res_zero_high.eligibility,
+        RescueEligibility::NotUncertainHigh
+    );
+    assert_eq!(res_zero_high.rescue_attempts, 0);
+    assert_eq!(res_zero_high.memories.len(), 1);
+    assert_eq!(calls_zero.load(Ordering::SeqCst), 0);
+
     // Enforce candidate cap truncation AND single rescue attempt even when more are returned.
     let capped = CalibrationConfig {
         max_rescue_candidates: 2,

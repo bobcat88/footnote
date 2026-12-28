@@ -300,7 +300,7 @@ impl<'t> DedupProbe<'t> {
     /// long) counts as a hit, so the test never rejects a real duplicate.
     fn may_match(&self, existing: &str) -> bool {
         let need = self.content.len().min(2);
-        if need == 0 {
+        if need == 0 || (!existing.is_ascii() && existing.chars().any(is_combining_diacritic)) {
             return true;
         }
         let mut buf = [0u8; 64];
@@ -880,7 +880,9 @@ fn parse_remember_item_with_flags<'a>(
     );
     let observed = field(m, "observed_at", 10)?.context("`observed_at` is required")?;
     date(observed)?;
-    let session = field(m, "session", 200)?;
+    let session = field(m, "session", 200)?
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let tags = tag_list(&m["tags"])?;
     if tags.contains(&"handoff") {
         anyhow::ensure!(kind == "session", "handoff requires kind session");
