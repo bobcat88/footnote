@@ -7,6 +7,21 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- **Unused search prototypes removed:** deleted the unshipped `shadow` and `SnapshotCache` prototypes while keeping the live cache byte-estimate helpers (#1193).
+
+### Fixed
+
+- **MCP paths:** `root` and `model` accept local folders only (#1170).
+- **Personal store safety:** a personal store missing its `ready` marker is kept instead of removed when `memory.db` is non-empty (#1175).
+- **Build filter accuracy:** failed Cargo, C, and ctest builds are no longer reported as `ok`, unrecognized Cargo output is preserved, and Unix signal exits return `128 + signal` (#1211).
+- **Python file moves:** moving a Python file updates its relative imports or blocks the move when it leaves its package, while preserving namespace-package renames (#1202).
+- **Updater fallback:** a lagging mirror no longer reports "up to date" when the primary source proved a newer release exists (#1230).
+- **Uninstall cleanup:** uninstall removes logon tasks registered with forward slashes (#1228).
+- **Release safety:** GitLab releases go public only after every file is verified, valid v2 signatures are reused on `--resume`, and overwrites of differing public binaries are refused (#1229).
+- **Backlog & gate tooling:** backlog reports respect issue visibility (#1234), and `check.sh` creates `apps/launcher/dist` before clippy in fresh worktrees plus tightens stamp, hygiene, and opt-in feature checks (#1233).
+
 ## 0.47.1 - 2026-12-28
 
 [Visual gains report](docs/releases/v0.47.1.html): quieter `code-dead` and `trace --cut` output, filters and pagination, safer Windows Git Bash lookup, and the `#1108` benchmark study (!865, !873, !879).
