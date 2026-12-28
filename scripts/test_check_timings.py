@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_local  # noqa: E402
 
 SCRIPT = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
 # The helpers, the cleanup functions and the EXIT trap.
@@ -15,7 +20,7 @@ PRELUDE = SCRIPT[SCRIPT.index("# >>> step timings"):SCRIPT.index("trap on_exit E
 def run(body: str) -> tuple[int, dict[str, int], str]:
     """Run `body` under the check.sh prelude; return the exit status, the summary rows and the header."""
     shell = "set -euo pipefail\n" + PRELUDE + body
-    result = subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False, timeout=60)
+    result = subprocess.run([release_local.find_git_bash(), "-s"], input=shell.encode(), capture_output=True, check=False, timeout=60)
     out = result.stdout.decode().replace("\r", "")
     header = next((line for line in out.splitlines() if line.startswith("check.sh: step timings")), "")
     rows = {m[1]: int(m[2]) for m in re.finditer(r"^  (\S.*?) +(\d+)$", out, flags=re.M)}
@@ -108,13 +113,19 @@ class GgufDllPath(unittest.TestCase):
     HELPERS = SCRIPT[SCRIPT.index("posix_path() {"):SCRIPT.index("# Runs in side_cargo's subshell")]
 
     def _run_helper(self, body: str) -> str:
-        import os
-
-        bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"
+        bash = release_local.find_git_bash()
         shell = "set -euo pipefail\n" + self.HELPERS + body
         result = subprocess.run([bash, "-s"], input=shell.encode(), capture_output=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         return result.stdout.decode().replace("\r", "").strip()
+
+    def test_run_helper_uses_find_git_bash(self) -> None:
+        fake_bash = str(Path("custom-git") / "bin" / "bash.exe")
+        fake_ok = subprocess.CompletedProcess(args=[fake_bash, "-s"], returncode=0, stdout=b"ok\n", stderr=b"")
+        with mock.patch.object(release_local, "find_git_bash", return_value=fake_bash), \
+                mock.patch.object(subprocess, "run", return_value=fake_ok) as mocked_run:
+            self.assertEqual(self._run_helper("echo ok\n"), "ok")
+        self.assertEqual(mocked_run.call_args.args[0], [fake_bash, "-s"])
 
     def test_posix_path_converts_windows_drive_paths(self) -> None:
         out = self._run_helper(

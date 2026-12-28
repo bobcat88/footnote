@@ -123,15 +123,67 @@ def extract_changelog_notes(changelog_path: Path, version: str) -> str:
     return body + "\n"
 
 
-def find_git_bash(which_fn: Callable[[str], str | None] = shutil.which) -> str:
+def _git_install_roots(git_path: Path) -> list[Path]:
+    """Return Git-for-Windows install roots only for recognized bin/cmd layouts."""
+    parent = git_path.parent
+    parent_name = parent.name.lower()
+    if parent_name == "cmd":
+        return [parent.parent]
+    if parent_name == "bin":
+        grand = parent.parent
+        if grand.name.lower() in {"mingw64", "mingw32", "clangarm64"}:
+            return [grand.parent]
+        return [grand]
+    return []
+
+
+def _is_wsl_system_bash(path_str: str) -> bool:
+    p = Path(path_str)
+    return p.name.lower() == "bash.exe" and p.parent.name.lower() in {"system32", "syswow64", "windowsapps"}
+
+
+def find_git_bash(
+    which_fn: Callable[[str], str | None] = shutil.which,
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
     """Prefer Git Bash over WSL bash.exe on Windows so env vars like WIKI_REMOTE propagate."""
-    if os.name == "nt":
-        for candidate in (
-            Path(r"C:\Program Files\Git\bin\bash.exe"),
-            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
-        ):
+    if (platform_name or os.name) == "nt":
+        candidates: list[Path] = []
+        git_exe = which_fn("git")
+        if git_exe:
+            git_raw = Path(git_exe)
+            try:
+                resolved = git_raw.resolve()
+            except OSError:
+                resolved = git_raw
+            git_paths = [resolved, git_raw] if resolved != git_raw else [git_raw]
+            for git_path in git_paths:
+                for git_root in _git_install_roots(git_path):
+                    candidates.extend((git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"))
+        env_map = os.environ if env is None else env
+        local_app_data = env_map.get("LOCALAPPDATA")
+        if local_app_data:
+            per_user = Path(local_app_data) / "Programs" / "Git"
+            candidates.extend((per_user / "bin" / "bash.exe", per_user / "usr" / "bin" / "bash.exe"))
+        candidates.extend(
+            (
+                Path(r"C:\Program Files\Git\bin\bash.exe"),
+                Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            )
+        )
+        seen: set[Path] = set()
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
             if candidate.is_file():
                 return str(candidate)
+        fallback = which_fn("bash")
+        if fallback and not _is_wsl_system_bash(fallback):
+            return fallback
+        raise ReleaseError("Git Bash not found; install Git for Windows or add its bin directory to PATH")
     return which_fn("bash") or "bash"
 
 
