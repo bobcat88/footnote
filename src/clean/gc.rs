@@ -9,7 +9,7 @@ use crate::session_context::{
     PROCESS_FILE_TTL, remove_stale_pair, try_lock_existing, valid_session,
 };
 use anyhow::Result;
-use footnote_core::state::{FileUnlockGuard, open_lock_file};
+use footnote_core::state::FileUnlockGuard;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -293,12 +293,12 @@ fn session_files(dir: &Path, apply: bool, now: SystemTime) -> Category {
                 out.skip(&files[0], "busy");
                 continue;
             }
-            drop(guards);
             for lock in locks {
                 if let Err(e) = fs::remove_file(lock) {
                     out.skip(lock, e);
                 }
             }
+            drop(guards);
         }
         out.take(1, bytes);
     }
@@ -343,9 +343,13 @@ fn graph_locks(db: &Path, apply: bool) -> Option<Vec<FileUnlockGuard>> {
         if !apply && !exists(&path) {
             continue;
         }
-        let file = open_lock_file(&path).ok()?;
+        let file = crate::atomic::open_lock_file_retrying(&path).ok()?;
         file.try_lock().ok()?;
-        guards.push(FileUnlockGuard(file));
+        let guard = FileUnlockGuard(file);
+        if !crate::atomic::matches_lock_path(&guard.0, &path).ok()? {
+            return None;
+        }
+        guards.push(guard);
     }
     Some(guards)
 }
@@ -444,12 +448,12 @@ fn orphan_graphs(dir: &Path, apply: bool, now: SystemTime) -> (Category, BTreeSe
                 Err(e) => out.skip(&path, e),
             }
         }
-        drop(guards);
         for (path, _) in locks {
             if let Err(e) = fs::remove_file(&path) {
                 out.skip(&path, e);
             }
         }
+        drop(guards);
         out.take(1, bytes);
     }
     (out, orphans)
@@ -683,7 +687,8 @@ mod tests {
         let orphan = state.join("code").join("orphan.db");
         graph(&orphan, &state.join("deleted"));
         let held = try_lock_existing(&lock).unwrap();
-        let building = open_lock_file(&orphan.with_extension("lock")).unwrap();
+        let building =
+            footnote_core::state::open_lock_file(&orphan.with_extension("lock")).unwrap();
         building.lock().unwrap();
 
         let report = sweep(state, true, SystemTime::now()).unwrap();

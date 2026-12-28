@@ -62,42 +62,118 @@ pub(crate) fn persist_temp(temp: tempfile::NamedTempFile, path: &Path) -> Result
 /// A held advisory lock, unlocked explicitly on drop.
 pub(crate) type FileLock = FileUnlockGuard;
 
+const LOCK_OPEN_RETRY_BUDGET: Duration = Duration::from_secs(1);
+
+fn is_retryable_lock_open_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(is_windows_sharing_or_lock_error)
+}
+
+/// Open a lock file, retrying transient Windows sharing, lock, and `DELETE_PENDING` access denials.
+pub(crate) fn open_lock_file_retrying(lock_path: &Path) -> Result<std::fs::File> {
+    retry_windows_sharing(
+        LOCK_OPEN_RETRY_BUDGET,
+        || open_lock_file(lock_path),
+        is_retryable_lock_open_error,
+    )
+}
+
+#[cfg(windows)]
+fn lock_file_id(file: &std::fs::File) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 struct of integers/timestamps
+    // and `GetFileInformationByHandle` initializes it when it returns non-zero.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is an open `File` handle and `info` is a valid, aligned out-pointer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then_some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+/// Whether the locked handle `file` still matches the regular non-link file currently at `lock_path`.
+/// Returns `Ok(false)` when the file was removed, replaced, or is pending deletion.
+pub(crate) fn matches_lock_path(file: &std::fs::File, lock_path: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        footnote_core::no_links(lock_path)?;
+        let Ok(path_meta) = std::fs::symlink_metadata(lock_path) else {
+            return Ok(false);
+        };
+        if !path_meta.is_file() {
+            anyhow::bail!("lock path must be a regular file");
+        }
+        let fd_meta = file.metadata()?;
+        Ok(path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        footnote_core::no_links(lock_path)?;
+        let Some(fd_id) = lock_file_id(file) else {
+            return Ok(false);
+        };
+        let path_file = match std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(lock_path)
+        {
+            Ok(f) => f,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || is_windows_sharing_or_lock_error(&e) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let path_meta = path_file.metadata()?;
+        if footnote_core::is_link_meta(&path_meta) {
+            anyhow::bail!(
+                "symlinks/reparse points are not allowed: {}",
+                lock_path.display()
+            );
+        }
+        if !path_meta.is_file() {
+            anyhow::bail!("lock path must be a regular file");
+        }
+        Ok(lock_file_id(&path_file) == Some(fd_id))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        if !std::fs::symlink_metadata(lock_path)?.is_file() {
+            anyhow::bail!("lock path must be a regular file");
+        }
+        Ok(true)
+    }
+}
+
 fn open_locked(lock_path: &Path) -> Result<FileLock> {
-    let file = open_lock_file(lock_path)?;
+    let file = open_lock_file_retrying(lock_path)?;
     file.lock()?;
     Ok(FileUnlockGuard(file))
 }
 
 /// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
-#[cfg(unix)]
 pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
-    use std::os::unix::fs::MetadataExt;
     loop {
         let guard = open_locked(lock_path)?;
-        footnote_core::no_links(lock_path)?;
-        let Ok(path_meta) = std::fs::symlink_metadata(lock_path) else {
-            continue;
-        };
-        if !path_meta.is_file() {
-            anyhow::bail!("lock path must be a regular file");
-        }
-        let fd_meta = guard.0.metadata()?;
-        if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() {
+        if matches_lock_path(&guard.0, lock_path)? {
             let _ = guard.0.set_modified(SystemTime::now());
             return Ok(guard);
         }
     }
-}
-
-/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
-#[cfg(not(unix))]
-pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
-    let guard = open_locked(lock_path)?;
-    if !std::fs::symlink_metadata(lock_path)?.is_file() {
-        anyhow::bail!("lock path must be a regular file");
-    }
-    let _ = guard.0.set_modified(SystemTime::now());
-    Ok(guard)
 }
 
 /// Acquire a shared blocking lock on `lock_path` when the lock file already exists.
@@ -244,5 +320,25 @@ mod tests {
             assert!(status.success(), "mklink /J failed");
         }
         assert!(lock_file_shared_if_exists(&link_dir.join("state.lock")).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_lock_file_retrying_waits_out_a_pending_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("pending-delete.lock");
+        let held = open_lock_file(&lock_path).unwrap();
+        std::fs::remove_file(&lock_path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        rx.recv().unwrap();
+        let reopened = open_lock_file_retrying(&lock_path).unwrap();
+        assert!(reopened.metadata().unwrap().is_file());
+        drop(reopened);
+        closer.join().unwrap();
     }
 }

@@ -871,13 +871,22 @@ pub(crate) fn try_lock_existing(lock_path: &Path) -> Option<FileLock> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(lock_path).ok()?;
+    let file = footnote_core::state::retry_windows_sharing(
+        Duration::from_secs(1),
+        || opts.open(lock_path),
+        footnote_core::state::is_windows_sharing_or_lock_error,
+    )
+    .ok()?;
     let meta = file.metadata().ok()?;
     if footnote_core::is_link_meta(&meta) || !meta.is_file() {
         return None;
     }
     file.try_lock().ok()?;
-    Some(footnote_core::state::FileUnlockGuard(file))
+    let guard = footnote_core::state::FileUnlockGuard(file);
+    if !crate::atomic::matches_lock_path(&guard.0, lock_path).ok()? {
+        return None;
+    }
+    Some(guard)
 }
 
 pub(crate) fn remove_stale_pair(
@@ -900,16 +909,8 @@ pub(crate) fn remove_stale_pair(
         if remove_json {
             let _ = fs::remove_file(json_path);
         }
-        #[cfg(unix)]
-        {
-            let _ = fs::remove_file(lock_path);
-            drop(guard);
-        }
-        #[cfg(not(unix))]
-        {
-            drop(guard);
-            let _ = fs::remove_file(lock_path);
-        }
+        let _ = fs::remove_file(lock_path);
+        drop(guard);
     } else if remove_json && is_stale_regular_file(json_path, now) {
         let _ = fs::remove_file(json_path);
     }
@@ -1019,8 +1020,9 @@ pub(crate) fn scrub_legacy_process_files(dir: &Path) {
 /// Prune now and remember when, whatever the stamp says: `SessionStart`, once after all its bindings are reset.
 pub(crate) fn prune_process_files(dir: &Path) {
     // Every file just reset is fresh, so no stem needs keeping.
-    prune_stale_process_files(dir, "");
-    stamp_prune(&dir.join(PRUNE_STAMP));
+    if !prune_stale_process_files(dir, "") {
+        stamp_prune(&dir.join(PRUNE_STAMP));
+    }
 }
 
 fn stamp_prune(stamp: &Path) {
@@ -1038,21 +1040,21 @@ fn prune_process_files_if_due(dir: &Path, keep_stem: &str) {
         .and_then(|m| m.modified().ok())
         .and_then(|at| SystemTime::now().duration_since(at).ok())
         .is_some_and(|age| age < PROCESS_FILE_TTL);
-    if !recent {
-        prune_stale_process_files(dir, keep_stem);
+    if !recent && !prune_stale_process_files(dir, keep_stem) {
         stamp_prune(&stamp);
     }
 }
 
-fn prune_stale_process_files(dir: &Path, keep_stem: &str) {
+/// Remove up to `MAX_PRUNE_REMOVALS` stale process files. Returns `true` when capped before finishing the directory.
+fn prune_stale_process_files(dir: &Path, keep_stem: &str) -> bool {
     let now = SystemTime::now();
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return false;
     };
     let mut removed = 0usize;
     for entry in entries.flatten() {
         if removed >= MAX_PRUNE_REMOVALS {
-            break;
+            return true;
         }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -1096,6 +1098,7 @@ fn prune_stale_process_files(dir: &Path, keep_stem: &str) {
             removed += 1;
         }
     }
+    false
 }
 
 fn is_transient_shell_name(name: &str) -> bool {
@@ -2671,5 +2674,93 @@ mod prune_race_tests {
         assert!(load_process_delivery(&hook, &bind, &store.db).is_none());
         assert!(!hook.join(&filename).exists());
         assert!(!hook.join("proc-other.json").exists());
+    }
+
+    #[test]
+    fn concurrent_acquire_and_prune_never_overlap_lock_holders() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let json = root.path().join("proc-race.json");
+        let lock = root.path().join("proc-race.lock");
+        let future = SystemTime::now() + PROCESS_FILE_TTL + Duration::from_secs(60);
+        let holders = AtomicUsize::new(0);
+        let overlap = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let pruner = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    remove_stale_pair(&json, &lock, false, future);
+                    std::thread::yield_now();
+                }
+            });
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                workers.push(s.spawn(|| {
+                    for _ in 0..40 {
+                        let _guard = lock_file_exclusive(&lock).unwrap();
+                        if holders.fetch_add(1, Ordering::SeqCst) != 0 {
+                            overlap.store(true, Ordering::SeqCst);
+                        }
+                        std::thread::yield_now();
+                        holders.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            pruner.join().unwrap();
+        });
+
+        assert!(
+            !overlap.load(Ordering::SeqCst),
+            "two threads held the lock simultaneously"
+        );
+    }
+
+    #[test]
+    fn capped_prune_skips_stamp_until_all_stale_files_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("memory-hook");
+        crate::state::ensure_private_dir(&state_dir).unwrap();
+        let stale_time = SystemTime::now() - PROCESS_FILE_TTL - Duration::from_secs(60);
+        let count_stale = || {
+            fs::read_dir(&state_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("proc-stale-") && n.ends_with(".json"))
+                })
+                .count()
+        };
+
+        for i in 0..100 {
+            let path = state_dir.join(format!("proc-stale-{i:03}.json"));
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(stale_time).unwrap();
+        }
+        let stamp = state_dir.join(PRUNE_STAMP);
+
+        // First due pass is capped at MAX_PRUNE_REMOVALS (32), so the stamp must NOT be written.
+        prune_process_files_if_due(&state_dir, "proc-keep");
+        assert_eq!(count_stale(), 100 - MAX_PRUNE_REMOVALS);
+        assert!(
+            !stamp.exists(),
+            "cooldown stamp must not be written when prune was capped"
+        );
+
+        // Successive due writes finish all 100 stale files without waiting 24h, then write the stamp.
+        for _ in 0..4 {
+            prune_process_files_if_due(&state_dir, "proc-keep");
+        }
+        assert_eq!(count_stale(), 0, "all 100 stale files should be removed");
+        assert!(
+            stamp.exists(),
+            "cooldown stamp should be written once prune finishes uncapped"
+        );
     }
 }
