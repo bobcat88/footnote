@@ -26,8 +26,6 @@ use std::{
 use crate::app;
 
 mod args;
-#[cfg(feature = "memory")]
-pub(crate) mod async_embed;
 #[cfg(feature = "code")]
 mod code;
 mod joined;
@@ -61,8 +59,13 @@ use tools::{tool_definitions, tool_spec};
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const PROTOCOL_VERSION: &str = "2025-11-25";
-/// Largest single request line accepted (bytes); larger lines are refused.
-pub(crate) const MAX_LINE: usize = 1_000_000;
+#[cfg(feature = "code")]
+use crate::mcp_shared::EditChange;
+pub(crate) use crate::mcp_shared::MAX_LINE;
+#[cfg(feature = "memory")]
+use crate::mcp_shared::recall_around_anchors_resolved;
+#[cfg(all(feature = "code", feature = "memory"))]
+use crate::mcp_shared::{anchored_edit_memories, is_non_personal_in_scope};
 /// Requests being handled right now, so a daemon whose binary was replaced exits between requests, not during one.
 pub static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// When the last request finished (Unix seconds), so the daemon can drop its models after `idle_seconds` without use.
@@ -126,7 +129,7 @@ pub struct Shared {
     audit_dir: Option<PathBuf>,
     pub token: Option<String>,
     #[cfg(feature = "memory")]
-    async_embed: async_embed::AsyncEmbedDrainer,
+    async_embed: crate::async_embed::AsyncEmbedDrainer,
 }
 
 impl Shared {
@@ -143,7 +146,7 @@ impl Shared {
             audit_dir,
             token,
             #[cfg(feature = "memory")]
-            async_embed: async_embed::AsyncEmbedDrainer::new(),
+            async_embed: crate::async_embed::AsyncEmbedDrainer::new(),
         }
     }
 
@@ -2377,44 +2380,6 @@ fn code_sync_queue_rpc(args: &Value) -> Result<Value> {
     Ok(to_json(Queued { queued }))
 }
 
-#[cfg(any(feature = "code", feature = "memory"))]
-pub(crate) type EditChunk = (String, Option<String>, bool);
-
-#[cfg(any(feature = "code", feature = "memory"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "code", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) enum EditChange {
-    /// Replace old text with new text, optionally at every matching occurrence.
-    Replace(Vec<EditChunk>),
-    /// Replace the entire file.
-    Rewrite(String),
-}
-
-#[cfg(feature = "code")]
-impl EditChange {
-    pub(crate) fn ranges(&self, current: &str) -> Vec<footnote_code::LineRange> {
-        match self {
-            Self::Replace(chunks) => {
-                let pick = |all| {
-                    chunks
-                        .iter()
-                        .filter(|c| c.2 == all)
-                        .map(|(old, new, _)| (old.as_str(), new.as_deref()))
-                        .collect::<Vec<_>>()
-                };
-                let mut ranges = footnote_code::replacement_ranges(current, &pick(false), false);
-                ranges.extend(footnote_code::replacement_ranges(
-                    current,
-                    &pick(true),
-                    true,
-                ));
-                ranges
-            }
-            Self::Rewrite(new) => footnote_code::changed_ranges(current, new),
-        }
-    }
-}
-
 #[cfg(feature = "code")]
 #[derive(serde::Deserialize)]
 struct PlannedImpact {
@@ -2594,35 +2559,6 @@ fn graph_edit_impact(
             direct_callers,
         }))
     })
-}
-
-#[cfg(feature = "memory")]
-pub(crate) fn is_non_personal_in_scope(m: &Value, project: &str) -> bool {
-    let project = crate::memory::normalize_scope(project);
-    if project.is_empty() || project == "personal" {
-        return false;
-    }
-    let scope = m["scope"]
-        .as_str()
-        .map(crate::memory::normalize_scope)
-        .unwrap_or_default();
-    scope != "personal" && (scope == "global" || scope == project)
-}
-
-#[cfg(feature = "memory")]
-pub(crate) fn anchored_edit_memories(
-    conn: &Connection,
-    anchor: &str,
-    project: &str,
-    shown: &[i64],
-) -> Result<(usize, Vec<Value>)> {
-    let mut list =
-        crate::memory::anchored_in_scope(conn, &[anchor.to_string()], Some(project), 10)?;
-    list.retain(|m| is_non_personal_in_scope(m, project));
-    let raw_count = list.len();
-    list.retain(|m| m["id"].as_i64().is_some_and(|id| !shown.contains(&id)));
-    list.truncate(3);
-    Ok((raw_count, list))
 }
 
 #[cfg(all(feature = "code", feature = "memory"))]
@@ -3282,102 +3218,6 @@ fn parse_reranker_arg(
         pool,
         weight: None,
     }))
-}
-
-#[cfg(feature = "memory")]
-pub(crate) fn merge_anchored(
-    c: &rusqlite::Connection,
-    v: &mut Value,
-    anchored: Vec<Value>,
-    tags: &[String],
-    per_session: Option<usize>,
-    limit: usize,
-) -> Result<()> {
-    crate::memory::merge_anchored_memories(c, v, anchored, tags, per_session, limit)
-}
-
-/// Recall with the memories anchored at `anchors` ahead. When those alone fill `limit`, nothing ranked could be
-/// shown, so the search is skipped.
-#[cfg(feature = "memory")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn recall_around_anchors(
-    c: &Connection,
-    query: &str,
-    project: &str,
-    limit: usize,
-    models: &[PathBuf],
-    tags: &[String],
-    anchors: &[String],
-    per_session: Option<usize>,
-) -> Result<Value> {
-    let resolved = models
-        .iter()
-        .map(|path| crate::semantic::resolve(path))
-        .collect::<Result<Vec<_>>>()?;
-    recall_around_anchors_resolved(
-        c,
-        query,
-        project,
-        limit,
-        &resolved,
-        tags,
-        anchors,
-        per_session,
-        None,
-        None,
-    )
-}
-
-#[cfg(feature = "memory")]
-#[allow(clippy::too_many_arguments)]
-fn recall_around_anchors_resolved(
-    c: &Connection,
-    query: &str,
-    project: &str,
-    limit: usize,
-    models: &[crate::semantic::ResolvedModel],
-    tags: &[String],
-    anchors: &[String],
-    per_session: Option<usize>,
-    reranker: Option<footnote_search::rerank::RerankConfig>,
-    min_rerank_logit: Option<f32>,
-) -> Result<Value> {
-    let anchored = if anchors.is_empty() {
-        Vec::new()
-    } else {
-        crate::memory::anchored_in_scope(c, anchors, Some(project), limit)?
-    };
-    let full = if anchored.len() >= limit && limit > 0 {
-        #[derive(Serialize)]
-        struct Probe {
-            memories: [Value; 0],
-        }
-        let mut probe = to_json(Probe { memories: [] });
-        merge_anchored(c, &mut probe, anchored.clone(), tags, per_session, limit)?;
-        probe["memories"].as_array().map_or(0, Vec::len) >= limit
-    } else {
-        false
-    };
-    let mut v = crate::memory::recall_with_options_resolved(
-        c,
-        query,
-        Some(project),
-        if full { 0 } else { limit },
-        models,
-        tags,
-        crate::memory::RecallOptions {
-            per_session,
-            reranker,
-            min_rerank_logit,
-            ..Default::default()
-        },
-    )?;
-    if full && models.is_empty() {
-        // The mode a keyword ranking reports, so a skipped one reads the same.
-        v["mode"] = "lexical_fts5".into();
-    }
-    merge_anchored(c, &mut v, anchored, tags, per_session, limit)?;
-    Ok(v)
 }
 
 #[cfg(feature = "memory")]

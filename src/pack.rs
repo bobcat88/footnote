@@ -229,9 +229,7 @@ fn push_unique(list: &mut Vec<String>, item: String) {
     }
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+use footnote_core::collapse_ws;
 
 fn tokenize_words(text: &str) -> BTreeSet<String> {
     const STOP: &[&str] = &[

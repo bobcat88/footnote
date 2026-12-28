@@ -8,6 +8,8 @@
 #[cfg(feature = "memory")]
 mod activity;
 mod app;
+#[cfg(feature = "memory")]
+mod async_embed;
 mod atomic;
 mod audit_prefix;
 #[cfg(feature = "library")]
@@ -42,6 +44,7 @@ mod home;
 mod hook;
 mod install;
 mod mcp;
+mod mcp_shared;
 #[cfg(feature = "memory")]
 mod memory_health;
 #[cfg(feature = "library")]

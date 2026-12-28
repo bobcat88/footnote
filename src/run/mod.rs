@@ -43,6 +43,14 @@ const JSON_ENVELOPE_MAX_ARRAYS: usize = 4;
 const REPEAT_WINDOW_SECS: u64 = 30 * 60;
 /// Maximum number of `(cwd, command)` repeat-run entries retained on disk (#381).
 const MAX_REPEAT_ENTRIES: usize = 64;
+
+/// Read a JSON file into `T`, returning `T::default()` if it is missing, unreadable, or invalid JSON.
+pub(super) fn load_json_or_default<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
 /// Expire stored raw output handles older than 24 hours.
 const HANDLE_TTL_SECS: u64 = 24 * 3600;
 /// Cap the local handle store to at most this many files (oldest evicted first).

@@ -634,10 +634,6 @@ fn balance_label(out: &mut String, start: usize) {
     out.push_str(&label[copied..]);
 }
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// `(target "title")` of a link or image.
 fn destination(href: &str, title: Option<&str>) -> String {
     let mut href = Cow::Borrowed(href.trim());
@@ -658,7 +654,10 @@ fn destination(href: &str, title: Option<&str>) -> String {
     } else {
         out.push_str(&href);
     }
-    if let Some(title) = title.map(one_line).filter(|t| !t.is_empty()) {
+    if let Some(title) = title
+        .map(footnote_core::collapse_ws)
+        .filter(|t| !t.is_empty())
+    {
         out.push_str(" \"");
         out.push_str(&title.replace('"', "\\\""));
         out.push('"');
@@ -1016,7 +1015,8 @@ impl<'a> Emitter<'a> {
                     && let Some(cite) = cite.filter(|c| !c.is_empty())
                 {
                     self.w.begin();
-                    self.w.raw(&format!("— <{}>", one_line(cite)));
+                    self.w
+                        .raw(&format!("— <{}>", footnote_core::collapse_ws(cite)));
                     self.w.block(2);
                 }
             }
@@ -1233,7 +1233,7 @@ impl<'a> Emitter<'a> {
 
     fn image(&mut self, attrs: &[Attribute]) {
         self.w.cut_code();
-        let alt = one_line(attr(attrs, "alt").unwrap_or_default());
+        let alt = footnote_core::collapse_ws(attr(attrs, "alt").unwrap_or_default());
         if self.in_heading {
             self.w.text(&alt);
             return;

@@ -39,7 +39,8 @@ use crate::ts::rust_node_is_test_scope;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
 
@@ -141,6 +142,14 @@ struct ReExport {
     mod_path: Vec<String>,
     prefix_segs: Vec<String>,
     enum_name: String,
+}
+
+struct FileScanMeta {
+    path: String,
+    enums: Range<usize>,
+    uses: Range<usize>,
+    mentions: Range<usize>,
+    re_exports: Range<usize>,
 }
 
 struct ScopeNode {
@@ -262,6 +271,9 @@ fn scan_unbuilt_variants_with_budget(
     let mut mentions: Vec<Mention> = Vec::new();
     let mut re_exports: Vec<ReExport> = Vec::new();
     let mut scopes: Vec<ScopeNode> = Vec::new();
+    let mut file_metas: Vec<FileScanMeta> = Vec::new();
+    let mut test_mod_files: HashSet<String> = HashSet::new();
+    let mut mod_edges: HashMap<String, Vec<String>> = HashMap::new();
 
     let mut scanned_files = 0usize;
     let mut scanned_bytes = 0usize;
@@ -293,6 +305,10 @@ fn scan_unbuilt_variants_with_budget(
         let file_allowed = has_inner_allow_dead_code(root_node, src);
         let root_scope = scopes.len();
         scopes.push(ScopeNode { parent: None });
+        let enum_start = enums.len();
+        let use_start = uses.len();
+        let mention_start = mentions.len();
+        let re_export_start = re_exports.len();
 
         let mut ctx = WalkCtx {
             rel_path,
@@ -309,8 +325,57 @@ fn scan_unbuilt_variants_with_budget(
             uses: &mut uses,
             mentions: &mut mentions,
             re_exports: &mut re_exports,
+            test_mod_files: &mut test_mod_files,
+            mod_edges: &mut mod_edges,
         };
         ctx.walk(root_node);
+        file_metas.push(FileScanMeta {
+            path: rel_path.clone(),
+            enums: enum_start..enums.len(),
+            uses: use_start..uses.len(),
+            mentions: mention_start..mentions.len(),
+            re_exports: re_export_start..re_exports.len(),
+        });
+    }
+
+    // Propagate out-of-line `#[cfg(test)] mod <name>;` declarations regardless of file scan order.
+    let test_mod_files = propagate_test_mod_files(test_mod_files, mod_edges);
+    if !test_mod_files.is_empty() {
+        let mut drop_enum = vec![false; enums.len()];
+        let mut drop_re_export = vec![false; re_exports.len()];
+        for meta in &file_metas {
+            if !test_mod_files.contains(&meta.path) {
+                continue;
+            }
+            for flag in &mut drop_enum[meta.enums.clone()] {
+                *flag = true;
+            }
+            for flag in &mut drop_re_export[meta.re_exports.clone()] {
+                *flag = true;
+            }
+            for u in &mut uses[meta.uses.clone()] {
+                match u {
+                    UseEntry::Variant { in_test, .. }
+                    | UseEntry::EnumGlob { in_test, .. }
+                    | UseEntry::EnumAlias { in_test, .. } => *in_test = true,
+                }
+            }
+            for m in &mut mentions[meta.mentions.clone()] {
+                m.in_test = true;
+            }
+        }
+        let mut ei = 0usize;
+        enums.retain(|_| {
+            let keep = !drop_enum[ei];
+            ei += 1;
+            keep
+        });
+        let mut ri = 0usize;
+        re_exports.retain(|_| {
+            let keep = !drop_re_export[ri];
+            ri += 1;
+            keep
+        });
     }
 
     // Index enums by name and variants by name for fast matching and ambiguity detection.
@@ -767,6 +832,56 @@ fn push_clean_segment<'a>(raw: &'a str, out: &mut Vec<&'a str>) {
     }
 }
 
+fn resolve_out_of_line_mod_paths(declaring_file: &str, mod_path: &[String]) -> [String; 2] {
+    let base_dir = match declaring_file.rsplit_once('/') {
+        Some((dir, file)) => {
+            if matches!(file, "lib.rs" | "main.rs" | "mod.rs") {
+                dir.to_string()
+            } else {
+                let stem = file.strip_suffix(".rs").unwrap_or(file);
+                format!("{dir}/{stem}")
+            }
+        }
+        None => {
+            if matches!(declaring_file, "lib.rs" | "main.rs" | "mod.rs") {
+                String::new()
+            } else {
+                declaring_file
+                    .strip_suffix(".rs")
+                    .unwrap_or(declaring_file)
+                    .to_string()
+            }
+        }
+    };
+    let mut prefix = base_dir;
+    for seg in mod_path {
+        if prefix.is_empty() {
+            prefix.push_str(seg);
+        } else {
+            prefix.push('/');
+            prefix.push_str(seg);
+        }
+    }
+    [format!("{prefix}.rs"), format!("{prefix}/mod.rs")]
+}
+
+fn propagate_test_mod_files(
+    mut test_files: HashSet<String>,
+    mod_edges: HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let mut queue: VecDeque<String> = test_files.iter().cloned().collect();
+    while let Some(file) = queue.pop_front() {
+        if let Some(children) = mod_edges.get(&file) {
+            for child in children {
+                if test_files.insert(child.clone()) {
+                    queue.push_back(child.clone());
+                }
+            }
+        }
+    }
+    test_files
+}
+
 struct WalkCtx<'a> {
     rel_path: &'a str,
     src: &'a [u8],
@@ -782,6 +897,8 @@ struct WalkCtx<'a> {
     uses: &'a mut Vec<UseEntry>,
     mentions: &'a mut Vec<Mention>,
     re_exports: &'a mut Vec<ReExport>,
+    test_mod_files: &'a mut HashSet<String>,
+    mod_edges: &'a mut HashMap<String, Vec<String>>,
 }
 
 impl<'a> WalkCtx<'a> {
@@ -875,6 +992,19 @@ impl<'a> WalkCtx<'a> {
                         || has_preceding_allow_dead_code(node, self.src)
                         || has_inner_allow_dead_code(body, self.src);
                     self.walk(body);
+                } else if pushed_mod {
+                    let candidates = resolve_out_of_line_mod_paths(self.rel_path, &self.mod_path);
+                    let is_test_mod = prev_test || rust_node_is_test_scope(node, self.src);
+                    if is_test_mod {
+                        for path in candidates {
+                            self.test_mod_files.insert(path);
+                        }
+                    } else {
+                        self.mod_edges
+                            .entry(self.rel_path.to_string())
+                            .or_default()
+                            .extend(candidates);
+                    }
                 }
                 if pushed_mod {
                     self.mod_path.pop();
@@ -928,6 +1058,12 @@ impl<'a> WalkCtx<'a> {
                     let prev = self.in_pattern;
                     self.in_pattern = false;
                     self.walk(val);
+                    self.in_pattern = prev;
+                }
+                if let Some(alt) = node.child_by_field_name("alternative") {
+                    let prev = self.in_pattern;
+                    self.in_pattern = false;
+                    self.walk(alt);
                     self.in_pattern = prev;
                 }
                 return;
@@ -1224,6 +1360,7 @@ impl<'a> WalkCtx<'a> {
                 };
                 let mut v_allowed = false;
                 let mut v_default = false;
+                let mut v_cfg_test = false;
                 for attr_text in preceding_attrs(var, self.src) {
                     let attr = parse_attr(&attr_text);
                     match attr.name.as_str() {
@@ -1231,8 +1368,14 @@ impl<'a> WalkCtx<'a> {
                             v_allowed = true;
                         }
                         "default" => v_default = true,
+                        "cfg" if cfg_args_require_test(&attr.args) => {
+                            v_cfg_test = true;
+                        }
                         _ => {}
                     }
+                }
+                if v_cfg_test {
+                    continue;
                 }
                 variants.push(VariantDef {
                     name: vname.to_string(),
@@ -1635,6 +1778,69 @@ fn attr_mentions_dead_code(args: &str) -> bool {
         let last = item.rsplit("::").next().unwrap_or(item).trim();
         matches!(last, "dead_code" | "unused")
     })
+}
+
+/// Mirror `ts::parse::rust::cfg_expr_requires_test` (crate-private to `ts`) for `enum_variant`
+/// attributes, which `rust_node_is_test_scope` does not handle.
+fn cfg_args_require_test(args: &str) -> bool {
+    cfg_args_require_test_at(args, 0)
+}
+
+fn cfg_args_require_test_at(args: &str, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let s = args.trim();
+    if s == "test" {
+        return true;
+    }
+    let Some(inner) = s
+        .strip_prefix("all")
+        .map(str::trim_start)
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let mut paren_depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let mut items = Vec::new();
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' | '[' | '{' => paren_depth += 1,
+            ')' | ']' | '}' => {
+                let Some(d) = paren_depth.checked_sub(1) else {
+                    return false;
+                };
+                paren_depth = d;
+            }
+            ',' if paren_depth == 0 => {
+                items.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_str || paren_depth != 0 {
+        return false;
+    }
+    items.push(&inner[start..]);
+    items
+        .into_iter()
+        .any(|item| cfg_args_require_test_at(item, depth + 1))
 }
 
 fn split_top_level(s: &str) -> Vec<&str> {
@@ -2554,6 +2760,171 @@ fn read(f: Foo) {
             v["note"].as_str().unwrap().contains("budget exceeded"),
             "{v}"
         );
+    }
+
+    #[test]
+    fn skips_cfg_test_enum_variant_but_reports_non_test_sibling() {
+        let (_dir, v) = index_and_analyze(&[(
+            "src/cache.rs",
+            r#"
+enum CacheTarget<'a> {
+    Default,
+    Dead,
+    #[cfg(not(test))]
+    ProdOnlyDead,
+    #[cfg(test)]
+    Explicit(&'a str),
+    #[cfg(all(test, not(windows)))]
+    TestAll,
+}
+
+fn run() -> CacheTarget<'static> {
+    CacheTarget::Default
+}
+
+fn read(t: CacheTarget<'_>) -> &'static str {
+    match t {
+        CacheTarget::Default => "default",
+        CacheTarget::Dead => "dead",
+        #[cfg(not(test))]
+        CacheTarget::ProdOnlyDead => "prod",
+        #[cfg(test)]
+        CacheTarget::Explicit(_) => "explicit",
+        #[cfg(all(test, not(windows)))]
+        CacheTarget::TestAll => "test_all",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_explicit() {
+        assert_eq!(read(CacheTarget::Explicit("x")), "explicit");
+        assert_eq!(read(CacheTarget::TestAll), "test_all");
+    }
+}
+"#,
+        )]);
+
+        assert!(finding_by_name(&v, "CacheTarget::Default").is_none(), "{v}");
+        assert!(
+            finding_by_name(&v, "CacheTarget::Explicit").is_none(),
+            "{v}"
+        );
+        assert!(finding_by_name(&v, "CacheTarget::TestAll").is_none(), "{v}");
+        assert!(finding_by_name(&v, "CacheTarget::Dead").is_some(), "{v}");
+        assert!(
+            finding_by_name(&v, "CacheTarget::ProdOnlyDead").is_some(),
+            "{v}"
+        );
+        assert_eq!(v["counts"]["found"], 2, "{v}");
+        assert_eq!(v["counts"]["test_only_constructed"], 0, "{v}");
+        assert_eq!(v["skipped"]["allowed"], 0, "{v}");
+    }
+
+    #[test]
+    fn let_else_alternative_counts_as_construction() {
+        let (_dir, v) = index_and_analyze(&[(
+            "src/mode.rs",
+            r#"
+enum Mode {
+    Primary,
+    Fallback,
+    Dead,
+}
+
+fn pick(opt: Option<()>) -> Mode {
+    let Some(()) = opt else {
+        return Mode::Fallback;
+    };
+    Mode::Primary
+}
+
+fn read(m: Mode) -> &'static str {
+    match m {
+        Mode::Primary => "primary",
+        Mode::Fallback => "fallback",
+        Mode::Dead => "dead",
+    }
+}
+"#,
+        )]);
+
+        assert!(finding_by_name(&v, "Mode::Primary").is_none(), "{v}");
+        assert!(finding_by_name(&v, "Mode::Fallback").is_none(), "{v}");
+        assert!(finding_by_name(&v, "Mode::Dead").is_some(), "{v}");
+    }
+
+    #[test]
+    fn out_of_line_cfg_test_mod_is_skipped() {
+        let (_dir, v) = index_and_analyze(&[
+            (
+                "src/helper.rs",
+                r#"
+mod sub;
+
+enum HelperMode {
+    OnlyMatched,
+}
+
+fn read_helper(m: HelperMode) {
+    match m {
+        HelperMode::OnlyMatched => {}
+    }
+}
+
+fn make_prod() -> crate::ProdMode {
+    crate::ProdMode::OnlyTestBuilt
+}
+"#,
+            ),
+            (
+                "src/helper/sub.rs",
+                r#"
+enum NestedHelper {
+    OnlyMatched,
+}
+
+fn read_nested(m: NestedHelper) {
+    match m {
+        NestedHelper::OnlyMatched => {}
+    }
+}
+"#,
+            ),
+            (
+                "src/lib.rs",
+                r#"
+#[cfg(test)]
+mod helper;
+
+enum ProdMode {
+    OnlyTestBuilt,
+}
+
+fn read_prod(m: ProdMode) {
+    match m {
+        ProdMode::OnlyTestBuilt => {}
+    }
+}
+"#,
+            ),
+        ]);
+
+        assert!(
+            finding_by_name(&v, "HelperMode::OnlyMatched").is_none(),
+            "{v}"
+        );
+        assert!(
+            finding_by_name(&v, "NestedHelper::OnlyMatched").is_none(),
+            "{v}"
+        );
+        let prod = finding_by_name(&v, "ProdMode::OnlyTestBuilt").expect("prod finding");
+        assert_eq!(prod["test_only_constructed"], true, "{v}");
+        assert_eq!(prod["test_constructions"], 1, "{v}");
+        assert_eq!(v["counts"]["found"], 1, "{v}");
     }
 
     #[test]

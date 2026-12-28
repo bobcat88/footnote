@@ -42,11 +42,7 @@ pub const SUPERSESSION_COSINE_THRESHOLD: f64 = 0.80;
 const MAX_SUPERSESSION_HINTS: usize = 3;
 const MAX_HINT_EXCERPT_CHARS: usize = 160;
 
-#[must_use]
-pub fn normalize_scope(scope: &str) -> String {
-    let s = scope.trim().to_lowercase();
-    if s == "user" { "global".into() } else { s }
-}
+pub use footnote_core::normalize_scope;
 
 #[must_use]
 pub fn project_scope(name: &str) -> String {

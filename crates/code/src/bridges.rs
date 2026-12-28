@@ -679,14 +679,14 @@ fn extract_tauri_invokes(text: &str, path: &str, block: &str, out: &mut Vec<Taur
         }
 
         let mut cur = idx + needle.len();
-        cur = skip_ws(bytes, cur);
+        cur = footnote_core::redact::skip_ascii_ws(bytes, cur);
 
         // Skip optional TypeScript generic type arguments `invoke<Resp>(...)`.
         if cur < bytes.len() && bytes[cur] == b'<' {
             let Some(after_gen) = skip_balanced_generics(bytes, cur) else {
                 continue;
             };
-            cur = skip_ws(bytes, after_gen);
+            cur = footnote_core::redact::skip_ascii_ws(bytes, after_gen);
         }
 
         if cur >= bytes.len() || bytes[cur] != b'(' {
@@ -705,13 +705,6 @@ fn extract_tauri_invokes(text: &str, path: &str, block: &str, out: &mut Vec<Taur
             cite: format!("{path}:{line_no}"),
         });
     }
-}
-
-fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
-    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-        idx += 1;
-    }
-    idx
 }
 
 fn skip_balanced_generics(bytes: &[u8], start: usize) -> Option<usize> {

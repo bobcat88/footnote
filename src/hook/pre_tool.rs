@@ -146,7 +146,8 @@ fn anchored_memories_for_edit(
     shown: &[i64],
 ) -> Result<(rusqlite::Connection, usize, Vec<Value>)> {
     let conn = crate::app::open(db, false)?;
-    let (raw_count, list) = crate::mcp::anchored_edit_memories(&conn, anchor, project, shown)?;
+    let (raw_count, list) =
+        crate::mcp_shared::anchored_edit_memories(&conn, anchor, project, shown)?;
     Ok((conn, raw_count, list))
 }
 
@@ -239,7 +240,7 @@ pub(super) fn is_create_issue_tool(tool: &str) -> bool {
     low == "create_issue" || low.ends_with("__create_issue") || low.ends_with(".create_issue")
 }
 
-pub(super) use crate::mcp::is_non_personal_in_scope;
+pub(super) use crate::mcp_shared::is_non_personal_in_scope;
 
 pub(super) fn merge_tool_context(
     e: &Event,
@@ -316,7 +317,7 @@ pub(super) fn edit_anchor_with(
     })
 }
 
-pub(super) use crate::mcp::{EditChange, EditChunk};
+pub(super) use crate::mcp_shared::{EditChange, EditChunk};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "code", derive(serde::Serialize))]
@@ -604,7 +605,7 @@ fn daemon_edit_impact(
         "memory_anchor": anchor,
         "shown": memories_shown,
     });
-    if serde_json::to_vec(&args).ok()?.len() > crate::mcp::MAX_LINE / 4 {
+    if serde_json::to_vec(&args).ok()?.len() > crate::mcp_shared::MAX_LINE / 4 {
         return None;
     }
     let reply = super::daemon::call_running_daemon(

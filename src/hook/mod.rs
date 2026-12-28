@@ -2358,7 +2358,7 @@ fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
     if !s.enabled || s.models.is_empty() {
         return Ok(());
     }
-    let loadable = crate::mcp::async_embed::loadable_models(state, &s.models);
+    let loadable = crate::async_embed::loadable_models(state, &s.models);
     if loadable.is_empty() {
         return Ok(());
     }
@@ -2388,7 +2388,7 @@ fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
     let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
     crate::memory::requeue_failed_for_models(&mut c, &loadable, now)?;
     if crate::memory::has_pending_async_embeds_for_models(&c, &model_ids)? {
-        crate::mcp::async_embed::drain_conn_bounded(&mut c, &loadable)?;
+        crate::async_embed::drain_conn_bounded(&mut c, &loadable)?;
     }
     if !crate::semantic::needs_rebuild(&c, &loadable)? {
         return Ok(());

@@ -833,7 +833,7 @@ fn check_startup_backfill(shared: &Shared, state: &Path) {
             .into_iter()
             .map(std::path::PathBuf::from)
             .collect();
-        let loadable = crate::mcp::async_embed::loadable_models(state, &models);
+        let loadable = crate::async_embed::loadable_models(state, &models);
         let resolved = crate::memory::resolve_drain_models(&loadable);
         let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
         if !model_ids.is_empty()

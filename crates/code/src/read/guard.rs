@@ -178,13 +178,7 @@ fn is_windows_reserved_device_name(seg: &str) -> bool {
     )
 }
 
-/// Whether a path segment names git metadata, including Windows spellings that resolve to it
-/// (case, trailing dots/spaces, `::$DATA`-style stream suffixes, and the `GIT~1` short name).
-pub fn is_git_segment(seg: &str) -> bool {
-    let name = seg.split(':').next().unwrap_or(seg);
-    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    name == ".git" || name == "git~1"
-}
+pub use footnote_core::is_git_segment;
 
 /// A repo-relative path that passed [`GuardCtx::check`], with the metadata the check took (no link was followed).
 pub(crate) struct CheckedPath {

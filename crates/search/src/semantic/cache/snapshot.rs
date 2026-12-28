@@ -724,14 +724,6 @@ fn has_required_tables(c: &Connection) -> Result<bool> {
     Ok(true)
 }
 
-fn lexical_sequence(c: &Connection) -> Result<i64> {
-    Ok(c.query_row(
-        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0)",
-        [],
-        |r| r.get(0),
-    )?)
-}
-
 fn load_eligible_chunks_and_verify(
     c: &Connection,
     identity: &str,
@@ -925,7 +917,7 @@ fn build_snapshot_in_read_tx(
         max_emb_record_id: rfp.max_emb_record_id,
     };
     let lexical_seq =
-        lexical_sequence(&tx).map_err(|e| FallbackReason::BusyOrError(e.to_string()))?;
+        crate::lexical::sequence(&tx).map_err(|e| FallbackReason::BusyOrError(e.to_string()))?;
 
     let (eligible_chunk_ids, matrix, verified) = load_eligible_chunks_and_verify(
         &tx,
