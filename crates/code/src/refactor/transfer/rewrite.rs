@@ -313,22 +313,284 @@ fn visit_js_local_top_level_decl<'a>(node: Node<'a>, emit: &mut impl FnMut(Node<
 }
 
 fn has_js_local_top_level_decl(root: Node<'_>, bytes: &[u8], name: &str) -> bool {
-    let mut found = false;
+    let mut has_local_decl = false;
+    let mut has_exported_decl = false;
+    let mut has_local_export_spec = false;
+    let mut aliased_shadow = false;
     let mut cur = root.walk();
     for ch in root.children(&mut cur) {
-        visit_js_local_top_level_decl(ch, &mut |id| {
-            if node_text(id, bytes) == name {
-                found = true;
+        if ch.kind() == "export_statement" {
+            // Re-exports (`export { ... } from './c'` or `export * from './c'`)
+            // are not local definitions.
+            if ch.child_by_field_name("source").is_some() {
+                continue;
             }
-        });
-        if found {
-            return true;
+            let mut ecur = ch.walk();
+            for ech in ch.children(&mut ecur) {
+                match ech.kind() {
+                    "export_clause" => {
+                        let mut scur = ech.walk();
+                        for spec in ech.children(&mut scur) {
+                            if spec.kind() == "export_specifier"
+                                && let Some(orig) = spec.child_by_field_name("name")
+                            {
+                                let alias = spec.child_by_field_name("alias");
+                                let exported = alias.unwrap_or(orig);
+                                if node_text(exported, bytes) == name {
+                                    if alias.is_some() && node_text(orig, bytes) != name {
+                                        aliased_shadow = true;
+                                    } else {
+                                        has_local_export_spec = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "namespace_export" => {}
+                    _ => {
+                        visit_js_local_top_level_decl(ech, &mut |id| {
+                            if node_text(id, bytes) == name {
+                                has_exported_decl = true;
+                                has_local_decl = true;
+                            }
+                        });
+                    }
+                }
+            }
+        } else {
+            visit_js_local_top_level_decl(ch, &mut |id| {
+                if node_text(id, bytes) == name {
+                    has_local_decl = true;
+                }
+            });
         }
     }
-    false
+    !aliased_shadow && (has_exported_decl || (has_local_export_spec && has_local_decl))
 }
 
-fn js_dissolve_named_bindings<'a>(stmt: Node<'a>, bytes: &'a [u8]) -> Vec<&'a str> {
+fn find_js_eager_top_level_use<'a>(
+    root: Node<'a>,
+    bytes: &'a [u8],
+    bindings: &HashSet<&str>,
+) -> Option<(&'a str, usize)> {
+    if bindings.is_empty() {
+        return None;
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier" => {
+                let text = node_text(node, bytes);
+                if bindings.contains(text) {
+                    return Some((text, node.start_position().row + 1));
+                }
+            }
+            "function_declaration"
+            | "generator_function_declaration"
+            | "function_expression"
+            | "generator_function"
+            | "arrow_function"
+            | "type_annotation"
+            | "type_arguments"
+            | "type_parameters"
+            | "type_alias_declaration"
+            | "interface_declaration"
+            | "implements_clause"
+            | "ambient_declaration"
+            | "import_statement"
+            | "export_clause"
+            | "export_specifier"
+            | "namespace_export"
+            | "comment"
+            | "string"
+            | "number"
+            | "regex"
+            | "true"
+            | "false"
+            | "null"
+            | "undefined"
+            | "this"
+            | "super"
+            | "shorthand_property_identifier_pattern"
+            | "property_identifier"
+            | "type_identifier" => {}
+            "method_definition" => {
+                let mut cur = node.walk();
+                let mut next = Vec::new();
+                for ch in node.children(&mut cur) {
+                    if matches!(ch.kind(), "decorator" | "computed_property_name") {
+                        next.push(ch);
+                    } else if ch.kind() == "formal_parameters" {
+                        let mut pcur = ch.walk();
+                        for param in ch.children(&mut pcur) {
+                            if param.kind() == "decorator" {
+                                next.push(param);
+                            } else {
+                                let mut dcur = param.walk();
+                                for pch in param.children(&mut dcur) {
+                                    if pch.kind() == "decorator" {
+                                        next.push(pch);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                stack.extend(next.into_iter().rev());
+            }
+            "class_declaration" | "abstract_class_declaration" | "class" => {
+                let name_id = node.child_by_field_name("name").map(|n| n.id());
+                let mut cur = node.walk();
+                let mut next = Vec::new();
+                for ch in node.children(&mut cur) {
+                    if Some(ch.id()) != name_id && ch.kind() != "type_parameters" {
+                        next.push(ch);
+                    }
+                }
+                stack.extend(next.into_iter().rev());
+            }
+            "field_definition" | "public_field_definition" => {
+                let mut is_static = false;
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    if ch.kind() == "static" {
+                        is_static = true;
+                        break;
+                    }
+                }
+                let val_id = node.child_by_field_name("value").map(|n| n.id());
+                let mut cur = node.walk();
+                let mut next = Vec::new();
+                for ch in node.children(&mut cur) {
+                    if matches!(ch.kind(), "decorator" | "computed_property_name")
+                        || (is_static && Some(ch.id()) == val_id)
+                    {
+                        next.push(ch);
+                    }
+                }
+                stack.extend(next.into_iter().rev());
+            }
+            "member_expression" => {
+                if let Some(obj) = node.child_by_field_name("object") {
+                    stack.push(obj);
+                }
+            }
+            "pair" => {
+                if let Some(val) = node.child_by_field_name("value") {
+                    stack.push(val);
+                }
+                if let Some(key) = node.child_by_field_name("key")
+                    && key.kind() == "computed_property_name"
+                {
+                    stack.push(key);
+                }
+            }
+            "call_expression" => {
+                if let Some(args) = node.child_by_field_name("arguments") {
+                    stack.push(args);
+                }
+                if let Some(func) = node.child_by_field_name("function") {
+                    if func.kind() == "parenthesized_expression"
+                        && let Some(inner) = func.named_child(0)
+                        && matches!(
+                            inner.kind(),
+                            "arrow_function" | "function_expression" | "generator_function"
+                        )
+                    {
+                        if let Some(body) = inner.child_by_field_name("body") {
+                            stack.push(body);
+                        }
+                    } else {
+                        stack.push(func);
+                    }
+                }
+            }
+            "variable_declarator" => {
+                if let Some(val) = node.child_by_field_name("value") {
+                    stack.push(val);
+                }
+                if let Some(name) = node.child_by_field_name("name")
+                    && matches!(name.kind(), "object_pattern" | "array_pattern")
+                {
+                    let mut pstack = vec![name];
+                    while let Some(pn) = pstack.pop() {
+                        match pn.kind() {
+                            "assignment_pattern" | "object_assignment_pattern" => {
+                                if let Some(right) = pn.child_by_field_name("right") {
+                                    stack.push(right);
+                                }
+                                if let Some(left) = pn.child_by_field_name("left")
+                                    && matches!(left.kind(), "object_pattern" | "array_pattern")
+                                {
+                                    pstack.push(left);
+                                }
+                            }
+                            "computed_property_name" => {
+                                stack.push(pn);
+                            }
+                            _ => {
+                                let mut pcur = pn.walk();
+                                let children: Vec<_> = pn.children(&mut pcur).collect();
+                                pstack.extend(children.into_iter().rev());
+                            }
+                        }
+                    }
+                }
+            }
+            "assignment_expression" => {
+                if let Some(right) = node.child_by_field_name("right") {
+                    stack.push(right);
+                }
+                if let Some(left) = node.child_by_field_name("left")
+                    && left.kind() != "identifier"
+                {
+                    stack.push(left);
+                }
+            }
+            "as_expression" | "satisfies_expression" => {
+                if let Some(expr) = node
+                    .child_by_field_name("expression")
+                    .or_else(|| node.named_child(0))
+                {
+                    stack.push(expr);
+                }
+            }
+            "type_assertion" => {
+                if let Some(expr) = node
+                    .child_by_field_name("expression")
+                    .or_else(|| node.named_child(1))
+                {
+                    stack.push(expr);
+                }
+            }
+            "labeled_statement" | "catch_clause" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    stack.push(body);
+                }
+            }
+            "export_statement" => {
+                if node.child_by_field_name("source").is_none() {
+                    let mut cur = node.walk();
+                    let mut next = Vec::new();
+                    for ch in node.children(&mut cur) {
+                        if ch.kind() != "export_clause" {
+                            next.push(ch);
+                        }
+                    }
+                    stack.extend(next.into_iter().rev());
+                }
+            }
+            _ => {
+                let mut cur = node.walk();
+                let children: Vec<_> = node.children(&mut cur).collect();
+                stack.extend(children.into_iter().rev());
+            }
+        }
+    }
+    None
+}
+
+fn js_dissolve_named_bindings<'a>(stmt: Node<'_>, bytes: &'a [u8]) -> Vec<&'a str> {
     let mut names = Vec::new();
     let mut cur = stmt.walk();
     match stmt.kind() {
@@ -371,18 +633,19 @@ fn js_dissolve_named_bindings<'a>(stmt: Node<'a>, bytes: &'a [u8]) -> Vec<&'a st
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_js_dissolved_refs(
+fn collect_js_dissolved_refs<'a>(
     file_path: &str,
     target_path: &str,
     tree: &Tree,
-    bytes: &[u8],
+    bytes: &'a [u8],
     other_tree: &Tree,
     other_bytes: &[u8],
     tsconfigs: &super::super::TsConfigMap,
     js_files: &HashSet<&str>,
     conflicts: &mut Vec<RefactorConflict>,
-) -> Vec<(usize, usize, String)> {
+) -> (Vec<(usize, usize, String)>, HashSet<&'a str>) {
     let mut replacements = Vec::new();
+    let mut removed_bindings = HashSet::new();
     let is_file = |c: &str| c == target_path || js_files.contains(c);
     for src in js_import_sources(tree.root_node()) {
         let spec = strip_quotes(node_text(src, bytes));
@@ -400,24 +663,26 @@ fn collect_js_dissolved_refs(
                         "{reason} of `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
                     ),
                 ));
-            } else if let Some(missing) =
-                js_dissolve_named_bindings(stmt, bytes)
-                    .into_iter()
-                    .find(|name| {
-                        !has_js_local_top_level_decl(other_tree.root_node(), other_bytes, name)
-                    })
-            {
-                conflicts.push(RefactorConflict::at(
-                    "unrewritable_import",
-                    file_path,
-                    Some(stmt.start_position().row + 1),
-                    format!(
-                        "named binding `{missing}` imported/re-exported from `{target_path}` in `{file_path}` cannot be safely removed during dissolve because `{target_path}` does not declare `{missing}` locally at top level"
-                    ),
-                ));
             } else {
-                let sp = expand_to_full_line(bytes, stmt.start_byte(), stmt.end_byte());
-                replacements.push((sp.0, sp.1, String::new()));
+                let bindings = js_dissolve_named_bindings(stmt, bytes);
+                if let Some(missing) = bindings.iter().copied().find(|name| {
+                    !has_js_local_top_level_decl(other_tree.root_node(), other_bytes, name)
+                }) {
+                    conflicts.push(RefactorConflict::at(
+                        "unrewritable_import",
+                        file_path,
+                        Some(stmt.start_position().row + 1),
+                        format!(
+                            "named binding `{missing}` imported/re-exported from `{target_path}` in `{file_path}` cannot be safely removed during dissolve because `{target_path}` does not directly export local binding `{missing}` at top level"
+                        ),
+                    ));
+                } else {
+                    if stmt.kind() == "import_statement" {
+                        removed_bindings.extend(bindings);
+                    }
+                    let sp = expand_to_full_line(bytes, stmt.start_byte(), stmt.end_byte());
+                    replacements.push((sp.0, sp.1, String::new()));
+                }
             }
         }
     }
@@ -446,10 +711,10 @@ fn collect_js_dissolved_refs(
             JsAliasResolution::Resolved(_) | JsAliasResolution::None => {}
         }
     }
-    replacements
+    (replacements, removed_bindings)
 }
 
-fn is_python_compound_line(node: Node<'_>, bytes: &[u8]) -> bool {
+fn is_python_compound_line(node: Node<'_>) -> bool {
     let start_row = node.start_position().row;
     let end_row = node.end_position().row;
     if let Some(prev) = node.prev_sibling()
@@ -464,20 +729,148 @@ fn is_python_compound_line(node: Node<'_>, bytes: &[u8]) -> bool {
     {
         return true;
     }
-    let (line_start, line_end) = expand_to_full_line(bytes, node.start_byte(), node.end_byte());
-    bytes[line_start..node.start_byte()].contains(&b';')
-        || bytes[node.end_byte()..line_end].contains(&b';')
+    false
 }
 
-fn collect_python_dissolved_refs(
+fn find_python_eager_top_level_use<'a>(
+    root: Node<'a>,
+    bytes: &'a [u8],
+    bindings: &HashSet<&str>,
+) -> Option<(&'a str, usize)> {
+    if bindings.is_empty() {
+        return None;
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" => {
+                let text = node_text(node, bytes);
+                if bindings.contains(text) {
+                    return Some((text, node.start_position().row + 1));
+                }
+            }
+            "import_statement"
+            | "import_from_statement"
+            | "global_statement"
+            | "nonlocal_statement"
+            | "type_alias_statement"
+            | "parameter"
+            | "comment"
+            | "integer"
+            | "float"
+            | "true"
+            | "false"
+            | "none" => {}
+            "function_definition" => {
+                if let Some(ret) = node.child_by_field_name("return_type") {
+                    stack.push(ret);
+                }
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    stack.push(params);
+                }
+            }
+            "lambda" => {
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    stack.push(params);
+                }
+            }
+            "class_definition" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    stack.push(body);
+                }
+                if let Some(supers) = node.child_by_field_name("superclasses") {
+                    stack.push(supers);
+                }
+            }
+            "attribute" => {
+                if let Some(obj) = node.child_by_field_name("object") {
+                    stack.push(obj);
+                }
+            }
+            "keyword_argument" => {
+                if let Some(val) = node.child_by_field_name("value") {
+                    stack.push(val);
+                }
+            }
+            "assignment" => {
+                if let Some(right) = node.child_by_field_name("right") {
+                    stack.push(right);
+                }
+                if let Some(ty) = node.child_by_field_name("type") {
+                    stack.push(ty);
+                }
+                if let Some(left) = node.child_by_field_name("left")
+                    && left.kind() != "identifier"
+                {
+                    stack.push(left);
+                }
+            }
+            "named_expression" => {
+                if let Some(val) = node.child_by_field_name("value") {
+                    stack.push(val);
+                }
+                if let Some(name) = node.child_by_field_name("name")
+                    && name.kind() != "identifier"
+                {
+                    stack.push(name);
+                }
+            }
+            "for_statement" => {
+                if let Some(alt) = node.child_by_field_name("alternative") {
+                    stack.push(alt);
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    stack.push(body);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    stack.push(right);
+                }
+                if let Some(left) = node.child_by_field_name("left")
+                    && left.kind() != "identifier"
+                {
+                    stack.push(left);
+                }
+            }
+            "default_parameter" | "typed_default_parameter" => {
+                if let Some(val) = node.child_by_field_name("value") {
+                    stack.push(val);
+                }
+                if let Some(ty) = node.child_by_field_name("type") {
+                    stack.push(ty);
+                }
+            }
+            "typed_parameter" => {
+                if let Some(ty) = node.child_by_field_name("type") {
+                    stack.push(ty);
+                }
+            }
+            "as_pattern_target" => {
+                if let Some(ch) = node.named_child(0)
+                    && ch.kind() != "identifier"
+                {
+                    stack.push(ch);
+                }
+            }
+            _ => {
+                let mut cur = node.walk();
+                let children: Vec<_> = node.children(&mut cur).collect();
+                stack.extend(children.into_iter().rev());
+            }
+        }
+    }
+    None
+}
+
+fn collect_python_dissolved_refs<'a>(
     file_path: &str,
     target_path: &str,
     tree: &Tree,
-    bytes: &[u8],
+    bytes: &'a [u8],
     py_ctx: &PyWorkspaceCtx,
     conflicts: &mut Vec<RefactorConflict>,
-) -> Vec<(usize, usize, String)> {
+) -> (Vec<(usize, usize, String)>, HashSet<&'a str>) {
     let mut replacements = Vec::new();
+    let mut removed_bindings = HashSet::new();
     let file_dir = dir_of(file_path);
     walk_ast(tree.root_node(), |node| {
         match node.kind() {
@@ -528,21 +921,39 @@ fn collect_python_dissolved_refs(
                 match py_ctx.resolve_module(file_dir, mtxt, Some(target_path)) {
                     PyModuleResolution::Resolved { ref file, .. } if file == target_path => {
                         let mut has_alias = false;
+                        let mut has_wildcard = false;
+                        let mut names = Vec::new();
                         let mut cur = node.walk();
                         if cur.goto_first_child() {
                             loop {
-                                if cur.field_name() == Some("name")
-                                    && cur.node().kind() == "aliased_import"
-                                {
-                                    has_alias = true;
+                                let ch = cur.node();
+                                if ch.kind() == "wildcard_import" {
+                                    has_wildcard = true;
                                     break;
+                                }
+                                if cur.field_name() == Some("name") {
+                                    if ch.kind() == "aliased_import" {
+                                        has_alias = true;
+                                        break;
+                                    } else if ch.kind() == "dotted_name" {
+                                        names.push(node_text(ch, bytes));
+                                    }
                                 }
                                 if !cur.goto_next_sibling() {
                                     break;
                                 }
                             }
                         }
-                        if has_alias {
+                        if has_wildcard {
+                            conflicts.push(RefactorConflict::at(
+                                "unrewritable_import",
+                                file_path,
+                                Some(line),
+                                format!(
+                                    "wildcard Python import from `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
+                                ),
+                            ));
+                        } else if has_alias {
                             conflicts.push(RefactorConflict::at(
                                 "unrewritable_import",
                                 file_path,
@@ -560,7 +971,7 @@ fn collect_python_dissolved_refs(
                                     "nested Python import from `{target_path}` in `{file_path}` cannot be safely removed during dissolve"
                                 ),
                             ));
-                        } else if is_python_compound_line(node, bytes) {
+                        } else if is_python_compound_line(node) {
                             conflicts.push(RefactorConflict::at(
                                 "unrewritable_import",
                                 file_path,
@@ -570,6 +981,7 @@ fn collect_python_dissolved_refs(
                                 ),
                             ));
                         } else {
+                            removed_bindings.extend(names);
                             let sp = expand_to_full_line(bytes, node.start_byte(), node.end_byte());
                             replacements.push((sp.0, sp.1, String::new()));
                         }
@@ -643,7 +1055,7 @@ fn collect_python_dissolved_refs(
             _ => true,
         }
     });
-    replacements
+    (replacements, removed_bindings)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -660,9 +1072,22 @@ pub(super) fn remove_self_dissolved_js_refs(
     conflicts: &mut Vec<RefactorConflict>,
 ) {
     let js_files: HashSet<&str> = files.iter().map(String::as_str).collect();
-    for (sb, eb, new_text) in collect_js_dissolved_refs(
+    let (replacements, removed_bindings) = collect_js_dissolved_refs(
         to_norm, from_norm, to_tree, bytes, from_tree, from_bytes, tsconfigs, &js_files, conflicts,
-    ) {
+    );
+    if let Some((name, line)) =
+        find_js_eager_top_level_use(to_tree.root_node(), bytes, &removed_bindings)
+    {
+        conflicts.push(RefactorConflict::at(
+            "unrewritable_import",
+            to_norm,
+            Some(line),
+            format!(
+                "eager top-level use of `{name}` imported from `{from_norm}` in `{to_norm}` cannot be safely dissolved because `{from_norm}` is appended at the end of `{to_norm}`"
+            ),
+        ));
+    }
+    for (sb, eb, new_text) in replacements {
         let line = bytes[..sb].iter().filter(|&&b| b == b'\n').count() + 1;
         out.push(TextEdit {
             start_byte: sb,
@@ -685,9 +1110,21 @@ pub(super) fn remove_self_dissolved_python_refs(
     out: &mut Vec<TextEdit>,
     conflicts: &mut Vec<RefactorConflict>,
 ) {
-    for (sb, eb, new_text) in
-        collect_python_dissolved_refs(to_norm, from_norm, to_tree, bytes, py_ctx, conflicts)
+    let (replacements, removed_bindings) =
+        collect_python_dissolved_refs(to_norm, from_norm, to_tree, bytes, py_ctx, conflicts);
+    if let Some((name, line)) =
+        find_python_eager_top_level_use(to_tree.root_node(), bytes, &removed_bindings)
     {
+        conflicts.push(RefactorConflict::at(
+            "unrewritable_import",
+            to_norm,
+            Some(line),
+            format!(
+                "eager top-level use of `{name}` imported from `{from_norm}` in `{to_norm}` cannot be safely dissolved because `{from_norm}` is appended at the end of `{to_norm}`"
+            ),
+        ));
+    }
+    for (sb, eb, new_text) in replacements {
         let line = bytes[..sb].iter().filter(|&&b| b == b'\n').count() + 1;
         out.push(TextEdit {
             start_byte: sb,
@@ -780,27 +1217,33 @@ pub(super) fn prepare_dissolved_body(
 
     match lang {
         CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-            replacements.extend(collect_js_dissolved_refs(
-                from_norm,
-                to_norm,
-                from_tree,
-                from_live.bytes(),
-                ctx.to_tree,
-                ctx.to_bytes,
-                ctx.tsconfigs,
-                &js_files,
-                conflicts,
-            ));
+            replacements.extend(
+                collect_js_dissolved_refs(
+                    from_norm,
+                    to_norm,
+                    from_tree,
+                    from_live.bytes(),
+                    ctx.to_tree,
+                    ctx.to_bytes,
+                    ctx.tsconfigs,
+                    &js_files,
+                    conflicts,
+                )
+                .0,
+            );
         }
         CodeLang::Python => {
-            replacements.extend(collect_python_dissolved_refs(
-                from_norm,
-                to_norm,
-                from_tree,
-                from_live.bytes(),
-                ctx.py_ctx,
-                conflicts,
-            ));
+            replacements.extend(
+                collect_python_dissolved_refs(
+                    from_norm,
+                    to_norm,
+                    from_tree,
+                    from_live.bytes(),
+                    ctx.py_ctx,
+                    conflicts,
+                )
+                .0,
+            );
         }
         CodeLang::Rust => {
             let mut cur = from_tree.root_node().walk();

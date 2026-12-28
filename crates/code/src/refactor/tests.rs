@@ -3021,3 +3021,282 @@ fn issue_1203_js_ts_dissolve_blocks_reexported_only_bindings() {
         }
     }
 }
+
+#[test]
+fn issue_1247_python_dissolve_blocks_eager_top_level_uses() {
+    let cases = [
+        (
+            "class Base:\n    pass\n",
+            "from .a import Base\n\nclass Child(Base):\n    pass\n",
+            "class base",
+        ),
+        (
+            "def fn():\n    return 1\n",
+            "from .a import fn\n\nX = fn()\n",
+            "top-level initializer call",
+        ),
+        (
+            "def dec(f):\n    return f\n",
+            "from .a import dec\n\n@dec\ndef target():\n    return 1\n",
+            "decorator expression",
+        ),
+        (
+            "DEFAULT = 42\n",
+            "from .a import DEFAULT\n\ndef f(x=DEFAULT):\n    return x\n",
+            "default parameter value",
+        ),
+        (
+            "def helper():\n    return 1\n",
+            "from .a import helper\n\nclass C:\n    val = helper()\n",
+            "class body initializer",
+        ),
+        (
+            "DEFAULT = 42\n",
+            "from .a import DEFAULT\n\nX = f\"{DEFAULT}\"\n",
+            "f-string interpolation",
+        ),
+        (
+            "class Base:\n    pass\n",
+            "from .a import *\n\nclass Child(Base):\n    pass\n",
+            "wildcard import",
+        ),
+    ];
+    for (a_body, b_body, label) in cases {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "pkg/__init__.py", "");
+        write_file(t.path(), "pkg/a.py", a_body);
+        write_file(t.path(), "pkg/b.py", b_body);
+
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "pkg/a.py",
+            "pkg/b.py",
+        )
+        .unwrap();
+        assert!(
+            !plan.safe,
+            "{label}: expected eager Python top-level use to block dissolve"
+        );
+        assert!(
+            plan.conflicts
+                .iter()
+                .any(|c| c.kind == "unrewritable_import" && c.path.as_deref() == Some("pkg/b.py")),
+            "{label}: expected unrewritable_import conflict in pkg/b.py: {:?}",
+            plan.conflicts
+        );
+    }
+}
+
+#[test]
+fn issue_1247_python_dissolve_allows_lazy_function_body_use() {
+    let cases = [
+        (
+            "def a():\n    return 1\n",
+            "from .a import a\n\ndef f():\n    return a()\n",
+            "function body",
+        ),
+        (
+            "def a():\n    return 1\n",
+            "from .a import a\n\nclass C:\n    def m(self):\n        return a()\n",
+            "method body",
+        ),
+        (
+            "def a():\n    return 1\n",
+            "from .a import a\n\nFN = lambda: a()\n",
+            "lambda body",
+        ),
+        (
+            "DEFAULT = 42\n",
+            "from .a import DEFAULT\n\nX = \"DEFAULT\"\n",
+            "plain string literal",
+        ),
+    ];
+    for (a_body, b_body, label) in cases {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "pkg/__init__.py", "");
+        write_file(t.path(), "pkg/a.py", a_body);
+        write_file(t.path(), "pkg/b.py", b_body);
+
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "pkg/a.py",
+            "pkg/b.py",
+        )
+        .unwrap();
+        assert!(
+            plan.safe,
+            "{label}: lazy Python use should stay safe, got: {:?}",
+            plan.conflicts
+        );
+    }
+}
+
+#[test]
+fn issue_1247_js_ts_dissolve_blocks_eager_top_level_uses() {
+    let cases = [
+        (
+            "export const a = 1;\nexport const a2 = 2;\n",
+            "import { a, a2 } from './a';\nexport const use = a + a2;\n",
+            "export const initializer",
+        ),
+        (
+            "export class Base {}\n",
+            "import { Base } from './a';\nexport class C extends Base {}\n",
+            "class extends",
+        ),
+        (
+            "export const a = 1;\nexport function init(x: number) { return x; }\n",
+            "import { a, init } from './a';\ninit(a);\n",
+            "top-level call",
+        ),
+        (
+            "export const k = 'key';\n",
+            "import { k } from './a';\nexport const obj = { [k]: 1 };\n",
+            "computed object key",
+        ),
+        (
+            "export function dec(_target: unknown) {}\n",
+            "import { dec } from './a';\n@dec\nexport class C {}\n",
+            "class decorator",
+        ),
+        (
+            "export const a = 1;\n",
+            "import { a } from './a';\nexport const s = `v=${a}`;\n",
+            "template substitution",
+        ),
+        (
+            "export const TOKEN = Symbol('t');\nexport function Inject(_t: symbol): ParameterDecorator { return () => {}; }\n",
+            "import { Inject, TOKEN } from './a';\nexport class C { constructor(@Inject(TOKEN) x: number) { void x; } }\n",
+            "parameter decorator",
+        ),
+        (
+            "export const a = 1;\n",
+            "import { a } from './a';\nexport const x = (() => a)();\n",
+            "immediately invoked arrow function",
+        ),
+        (
+            "export const a = 1;\n",
+            "import { a } from './a';\nconst obj: { y?: number } = {};\nexport const { y = a } = obj;\n",
+            "object destructuring default",
+        ),
+        (
+            "export const a = 1;\n",
+            "import { a } from './a';\nconst arr: number[] = [];\nexport const [y = a] = arr;\n",
+            "array destructuring default",
+        ),
+    ];
+    for (a_body, b_body, label) in cases {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "src/a.ts", a_body);
+        write_file(t.path(), "src/b.ts", b_body);
+
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "src/a.ts",
+            "src/b.ts",
+        )
+        .unwrap();
+        assert!(
+            !plan.safe,
+            "{label}: expected eager JS/TS top-level use to block dissolve"
+        );
+        assert!(
+            plan.conflicts
+                .iter()
+                .any(|c| c.kind == "unrewritable_import" && c.path.as_deref() == Some("src/b.ts")),
+            "{label}: expected unrewritable_import conflict in src/b.ts: {:?}",
+            plan.conflicts
+        );
+    }
+}
+
+#[test]
+fn issue_1247_js_ts_dissolve_allows_lazy_and_type_only_uses() {
+    let cases = [
+        (
+            "export const a = 1;\n",
+            "import { a } from './a';\nexport function f() { return a; }\n",
+            "function body",
+        ),
+        (
+            "export const a = 1;\n",
+            "import { a } from './a';\nexport const f = () => a;\n",
+            "arrow body",
+        ),
+        (
+            "export const a = 1;\n",
+            "import { a } from './a';\nexport class C { m() { return a; } }\n",
+            "method body",
+        ),
+        (
+            "export type Foo = { x: number };\n",
+            "import { Foo } from './a';\nexport type Bar = Foo;\nexport interface Baz { f: Foo }\nexport const id = (x: Foo): Foo => x;\n",
+            "type-only annotations",
+        ),
+    ];
+    for (a_body, b_body, label) in cases {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "src/a.ts", a_body);
+        write_file(t.path(), "src/b.ts", b_body);
+
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "src/a.ts",
+            "src/b.ts",
+        )
+        .unwrap();
+        assert!(
+            plan.safe,
+            "{label}: lazy or type-only JS/TS use should stay safe, got: {:?}",
+            plan.conflicts
+        );
+    }
+}
+
+#[test]
+fn issue_1247_js_ts_dissolve_blocks_aliased_export_shadow() {
+    for from_imports_to in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let target_src = "const z = 1;\nconst impl = 2;\nexport { impl as z };\n";
+        let importer = if from_imports_to {
+            "import { z } from './b';\nexport function useA() { return z; }\n"
+        } else {
+            "import { z } from './a';\nexport function useB() { return z; }\n"
+        };
+        let (a_body, b_body) = if from_imports_to {
+            (importer, target_src)
+        } else {
+            (target_src, importer)
+        };
+        write_file(t.path(), "src/a.ts", a_body);
+        write_file(t.path(), "src/b.ts", b_body);
+
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "src/a.ts",
+            "src/b.ts",
+        )
+        .unwrap();
+        assert!(
+            !plan.safe,
+            "aliased export shadow (from_imports_to={from_imports_to}) must block dissolve"
+        );
+        assert!(
+            plan.conflicts
+                .iter()
+                .any(|c| c.kind == "unrewritable_import"),
+            "aliased export shadow (from_imports_to={from_imports_to}) expected unrewritable_import: {:?}",
+            plan.conflicts
+        );
+    }
+}
