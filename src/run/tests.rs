@@ -2468,3 +2468,97 @@ fn argv_is_read_only_accepts_max_bytes_digits_only() {
         "status",
     ]));
 }
+
+/// #1244: valued or boolean non-watch `-w` and non-follow `-f` flags must not prevent wrapping.
+#[test]
+fn keeps_running_distinguishes_valued_w_and_f_flags() {
+    let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let not_running = [
+        "pnpm -w add x",
+        "pnpm add -w x",
+        "pnpm -w install",
+        "pnpm -w run build",
+        "pnpm -F web build",
+        "npm -w pkg ci",
+        "npm ci -w pkg",
+        "npm -w pkg install",
+        "npm install -f",
+        "npm run build -w",
+        "yarn -w build",
+        "bun -w add x",
+        "docker build -f Dockerfile .",
+        "docker compose -f compose.yml ps",
+        "docker compose -f compose.yml logs",
+        "docker ps -f status=running",
+        "kubectl get -f manifest.yaml",
+        "kubectl apply -f manifest.yaml",
+        "kubectl describe -f manifest.yaml",
+        "make -f Makefile",
+        "make -f Makefile -w",
+        "make -W target",
+        "just -f Justfile",
+        "git log -f",
+        "gh api -f key=val",
+        "docker build -- -f",
+    ];
+    for cmd in not_running {
+        assert!(
+            !rewrite::keeps_running(&v(cmd)),
+            "expected false for {cmd:?}"
+        );
+    }
+
+    let running = [
+        "docker logs -f api",
+        "docker logs -ft api",
+        "docker compose logs -f",
+        "docker compose -f compose.yml logs -f",
+        "docker compose -f compose.yml logs -f api",
+        "podman logs -f api",
+        "kubectl logs -f pod-1",
+        "kubectl -n default logs -f pod-1",
+        "kubectl get pods -w",
+        "kubectl -n x get pods -w",
+        "tail -f app.log",
+        "tail -F app.log",
+        "tail -fn 50 app.log",
+        "journalctl -f",
+        "jest -w",
+        "vitest -w",
+        "tsc -w",
+        "npx tsc -w",
+        "cargo watch -x test",
+        "npm run dev",
+        "npm run build -- --watch",
+        "npm run build -- -w",
+        "pnpm run build -w",
+        "yarn build -w",
+        "bun run build -w",
+        "pnpm -w run build -- -w",
+        "vite --watch",
+        "docker logs --follow api",
+    ];
+    for cmd in running {
+        assert!(rewrite::keeps_running(&v(cmd)), "expected true for {cmd:?}");
+    }
+
+    let rewritten = [
+        ("pnpm -w add x", Some("footnote run -- pnpm -w add x")),
+        ("npm -w pkg ci", Some("footnote run -- npm -w pkg ci")),
+        (
+            "docker build -f Dockerfile .",
+            Some("footnote run -- docker build -f Dockerfile ."),
+        ),
+        (
+            "kubectl get -f manifest.yaml",
+            Some("footnote run -- kubectl get -f manifest.yaml"),
+        ),
+        ("make -f Makefile", Some("footnote run -- make -f Makefile")),
+        ("docker logs -f api", None),
+        ("kubectl logs -f pod-1", None),
+        ("docker compose -f compose.yml logs -f", None),
+    ];
+    for (cmd, want) in rewritten {
+        assert_eq!(rewrite_command(cmd).as_deref(), want, "{cmd:?}");
+    }
+}

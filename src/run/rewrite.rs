@@ -1211,8 +1211,15 @@ pub(super) fn git_waits_on_user(argv: &[String]) -> bool {
 }
 
 /// Whether a command keeps running or follows something: a dev server, a watcher, a followed log.
+/// Short `-w` and `-f` flags are checked per command so valued or non-watch flags (such as `npm -w pkg ci`,
+/// `pnpm -w add x`, `docker build -f Dockerfile .`, `kubectl get -f manifest.yaml`, or `make -f Makefile`)
+/// are not mistaken for watchers or log followers.
 pub(super) fn keeps_running(argv: &[String]) -> bool {
-    argv[1..].iter().any(|a| {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let rest = &argv[1..];
+    if rest.iter().any(|a| {
         matches!(
             a.to_ascii_lowercase().as_str(),
             "dev"
@@ -1221,13 +1228,154 @@ pub(super) fn keeps_running(argv: &[String]) -> bool {
                 | "preview"
                 | "watch"
                 | "--watch"
-                | "-w"
-                | "-f"
                 | "--follow"
                 | "--web"
                 | "-it"
         )
+    }) {
+        return true;
+    }
+
+    let bin = Path::new(first)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bin = bin.as_str();
+    let sub = subcommand_of(argv).map(str::to_ascii_lowercase);
+    let sub = sub.as_deref();
+
+    if has_watch_short_flag(bin, sub, rest) {
+        return true;
+    }
+
+    match (bin, sub) {
+        ("tail", _) => has_follow_flag(rest, true),
+        ("journalctl", _) => has_follow_flag(rest, false),
+        ("docker" | "podman" | "nerdctl" | "kubectl", Some("logs")) => rest
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case("logs"))
+            .is_some_and(|i| has_follow_flag(&rest[i + 1..], false)),
+        ("docker" | "podman" | "nerdctl", Some("compose")) => docker_compose_subcommand(rest)
+            .is_some_and(|(compose_sub, after)| {
+                compose_sub.eq_ignore_ascii_case("logs") && has_follow_flag(&rest[after..], false)
+            }),
+        _ => false,
+    }
+}
+
+fn has_watch_short_flag(bin: &str, sub: Option<&str>, args: &[String]) -> bool {
+    // Package managers use `-w` for workspaces (valued in npm, boolean `--workspace-root` in pnpm).
+    // npm only forwards `-w` after `--`; pnpm, yarn, and bun also forward flags placed after a script name.
+    if matches!(bin, "npm" | "pnpm" | "yarn" | "bun") {
+        if args
+            .iter()
+            .position(|a| a == "--")
+            .is_some_and(|dash_dash| args[dash_dash + 1..].iter().any(|a| a == "-w"))
+        {
+            return true;
+        }
+        if bin == "npm" {
+            return false;
+        }
+        let Some(sub) = sub else {
+            return false;
+        };
+        let Some(sub_idx) = args.iter().position(|a| a.eq_ignore_ascii_case(sub)) else {
+            return false;
+        };
+        let after_sub = &args[sub_idx + 1..];
+        return match sub {
+            "run" | "run-script" | "exec" | "dlx" | "x" => after_sub
+                .iter()
+                .skip_while(|a| a.starts_with('-'))
+                .skip(1)
+                .any(|a| a == "-w"),
+            "build" | "lint" => after_sub.iter().any(|a| a == "-w"),
+            _ => false,
+        };
+    }
+    if matches!(
+        bin,
+        "make"
+            | "just"
+            | "python"
+            | "python3"
+            | "py"
+            | "docker"
+            | "podman"
+            | "nerdctl"
+            | "go"
+            | "cargo"
+            | "git"
+            | "gh"
+            | "find"
+            | "fd"
+            | "tree"
+            | "du"
+            | "uv"
+            | "pip"
+            | "pip3"
+            | "dotnet"
+            | "mvn"
+            | "mvnw"
+            | "gradle"
+            | "gradlew"
+    ) {
+        return false;
+    }
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "-w")
+}
+
+fn has_follow_flag(args: &[String], accept_upper_f: bool) -> bool {
+    args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+        if a == "-f" || (accept_upper_f && a == "-F") {
+            return true;
+        }
+        a.starts_with('-')
+            && !a.starts_with("--")
+            && a.len() > 2
+            && a[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && (a[1..].contains('f') || (accept_upper_f && a[1..].contains('F')))
     })
+}
+
+/// Returns the `docker compose` subcommand and the index immediately after it in `args`.
+fn docker_compose_subcommand(args: &[String]) -> Option<(&str, usize)> {
+    const COMPOSE_VALUED_FLAGS: &[&str] = &[
+        "-f",
+        "--file",
+        "-p",
+        "--project-name",
+        "--profile",
+        "--project-directory",
+        "--env-file",
+        "--ansi",
+        "--progress",
+        "--parallel",
+    ];
+    let mut i = args
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case("compose"))?
+        + 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return None;
+        }
+        if COMPOSE_VALUED_FLAGS.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((a, i + 1));
+    }
+    None
 }
 
 /// Binaries whose every run is worth the generic filter.
