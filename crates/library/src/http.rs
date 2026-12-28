@@ -221,7 +221,7 @@ fn call_validated_inner(
     last_modified: Option<&str>,
     allow_redirect: &mut dyn FnMut(&Url) -> bool,
 ) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
-    let https_only = policy.https_only || url.scheme() == "https";
+    let mut https_only = policy.https_only || url.scheme() == "https";
     let mut cur = url.clone();
     for hop in 0..=MAX_REDIRECTS {
         validate_hop_url(
@@ -230,6 +230,7 @@ fn call_validated_inner(
             policy.allowed_hosts,
             https_only,
         )?;
+        https_only |= cur.scheme() == "https";
         if hop > 0 && !allow_redirect(&cur) {
             return Err(ureq::Error::StatusCode(403));
         }
@@ -371,5 +372,105 @@ mod tests {
             .charset("iso-8859-1")
             .data(vec![0xe9; 64]);
         assert!(super::read_text(&mut body, 32).is_err());
+    }
+
+    // Test-only transport: plain TCP presented as TLS so http->https->http redirect chains can be
+    // exercised locally without certificates or external network access.
+    #[derive(Debug)]
+    struct PretendTls<T>(T);
+
+    impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
+        for PretendTls<T>
+    {
+        fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+            self.0.buffers()
+        }
+        fn transmit_output(
+            &mut self,
+            amount: usize,
+            timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> Result<(), ureq::Error> {
+            self.0.transmit_output(amount, timeout)
+        }
+        fn await_input(
+            &mut self,
+            timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> Result<bool, ureq::Error> {
+            self.0.await_input(timeout)
+        }
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
+        fn is_tls(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestConnector;
+
+    impl ureq::unversioned::transport::Connector for TestConnector {
+        type Out = PretendTls<
+            <ureq::unversioned::transport::TcpConnector as ureq::unversioned::transport::Connector>::Out,
+        >;
+        fn connect(
+            &self,
+            details: &ureq::unversioned::transport::ConnectionDetails,
+            _: Option<()>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            ureq::unversioned::transport::TcpConnector::default()
+                .connect(details, None)
+                .map(|t| t.map(PretendTls))
+        }
+    }
+
+    #[test]
+    fn http_to_https_to_http_redirect_is_refused_before_third_request() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let location = match path.as_str() {
+                    "/step1" => format!("https://127.0.0.1:{port}/step2"),
+                    "/step2" => format!("http://127.0.0.1:{port}/step3"),
+                    other => panic!("unexpected third request to {other}"),
+                };
+                seen_srv.lock().unwrap().push(path);
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(std::time::Duration::from_secs(2)))
+            .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            TestConnector,
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
+        let start = url::Url::parse(&format!("http://127.0.0.1:{port}/step1")).unwrap();
+        let result = super::call_validated(&agent, &start, true, None, None, None);
+        server.join().unwrap();
+        assert!(
+            matches!(result, Err(ureq::Error::StatusCode(403))),
+            "got {result:?}"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["/step1", "/step2"]);
     }
 }

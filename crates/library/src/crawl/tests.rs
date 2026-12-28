@@ -3443,3 +3443,82 @@ fn sitemap_index_follows_gzip_sub_sitemaps_and_stops_a_bomb_at_the_cap() {
     let paths: Vec<&str> = urls.iter().map(Url::path).collect();
     assert_eq!(paths, ["/docs/a", "/docs/b", "/docs/early"]);
 }
+
+#[test]
+fn crawl_pins_settled_host_for_pages_sitemaps_and_llms_txt() {
+    let (other_port, other_seen) = recording_site(|_, _| {
+        raw(
+            "200 OK",
+            "",
+            "text/html",
+            "<html><body><main><p>Should never be fetched from another port or host.</p></main></body></html>",
+        )
+        .into_bytes()
+    });
+    let text = "A documentation page with enough words to count as content. ".repeat(5);
+    let (site_port, site_seen) = recording_site(move |path, _port| {
+        match path {
+            "/robots.txt" => raw("200 OK", "", "text/plain", "User-agent: *\nAllow: /\n"),
+            "/docs/" => {
+                let body = format!(
+                    "<html><body><main><p>{text}</p><a href=\"/docs/escape/\">escape</a></main></body></html>"
+                );
+                raw("200 OK", "", "text/html", &body)
+            }
+            "/docs/escape/" => raw(
+                "302 Found",
+                &format!("Location: http://127.0.0.1:{other_port}/page-escape\r\n"),
+                "text/html",
+                "",
+            ),
+            "/sitemap.xml" => raw(
+                "302 Found",
+                &format!("Location: http://127.0.0.1:{other_port}/sitemap-escape.xml\r\n"),
+                "application/xml",
+                "",
+            ),
+            "/docs/llms.txt" | "/llms.txt" => raw(
+                "302 Found",
+                &format!("Location: http://127.0.0.1:{other_port}/llms-escape.txt\r\n"),
+                "text/plain",
+                "",
+            ),
+            _ => raw("404 Not Found", "", "text/plain", ""),
+        }
+        .into_bytes()
+    });
+    let out = tempfile::tempdir().unwrap();
+    let start = format!("http://127.0.0.1:{site_port}/docs/");
+    let o = Options {
+        start: &start,
+        max_pages: 10,
+        exclude: None,
+        concurrency: 1,
+        pin_host: false,
+        allowed_hosts: None,
+    };
+    let r = crawl(out.path(), &o, &mut |_, _| {}).unwrap();
+    assert_eq!(r["pages"], 1, "{r}");
+    let site_paths = site_seen.lock().unwrap().clone();
+    assert!(
+        site_paths.iter().any(|p| p == "/docs/escape/"),
+        "{site_paths:?}"
+    );
+    assert!(
+        site_paths.iter().any(|p| p == "/sitemap.xml"),
+        "{site_paths:?}"
+    );
+    assert!(
+        site_paths.iter().any(|p| p == "/docs/llms.txt"),
+        "{site_paths:?}"
+    );
+    assert!(
+        site_paths.iter().any(|p| p == "/llms.txt"),
+        "{site_paths:?}"
+    );
+    assert!(
+        other_seen.lock().unwrap().is_empty(),
+        "off-host/other-port target must receive 0 requests, got {:?}",
+        *other_seen.lock().unwrap()
+    );
+}

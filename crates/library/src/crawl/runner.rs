@@ -272,6 +272,8 @@ fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
     } else {
         initial_start
     };
+    // Once `start` settles (including any initial "site moved" redirect), pin discovery and page fetches to it.
+    let pinned = pinned.or_else(|| pinned_host_for(&start).map(|h| vec![h]));
     // robots.txt Crawl-delay means one request at a time with that pause between them.
     let delay = crawl_delay(robots.as_ref());
     let level = if delay.is_some() {
