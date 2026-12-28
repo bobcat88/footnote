@@ -302,7 +302,7 @@ fn llms_txt_relative_links_resolve_against_post_redirect_url() {
                         vec![],
                     ),
                     "/v2/llms.txt" => {
-                        let txt = b"# Docs\n<a href=\"guide.md\">Guide</a>\n".to_vec();
+                        let txt = b"# Docs\n[Guide](guide.md)\n".to_vec();
                         (
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
