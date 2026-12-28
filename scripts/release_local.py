@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -1594,8 +1595,23 @@ def _publish_gitlab_release(
     in one request (matching `.gitlab-ci.yml`). On an already-existing release, refuse to overwrite non-signature
     assets with a different SHA-256 and repair any missing links."""
     version = tag.removeprefix("v")
-    view = _run(["glab", "release", "view", tag], cwd=root, capture=True, check=False, runner=runner)
-    release_exists = view.returncode == 0
+    encoded_tag = urllib.parse.quote(tag, safe="")
+    view = _run(
+        ["glab", "api", f"projects/{GITLAB_PROJECT_ID}/releases/{encoded_tag}"],
+        cwd=root,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+    if view.returncode == 0:
+        release_exists = True
+    elif "404" in f"{view.stdout}{view.stderr}":
+        release_exists = False
+    else:
+        raise ReleaseError(
+            f"cannot check whether GitLab release {tag} already exists: "
+            f"{(view.stderr or view.stdout).strip()}"
+        )
 
     def names_of(links: list[dict[str, object]]) -> set[str]:
         return {str(link.get("name")) for link in links if isinstance(link, dict)}

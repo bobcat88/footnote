@@ -1576,7 +1576,7 @@ class FakeGitLab:
 
     def _call(self, cmd):
         if cmd[:3] == ["glab", "release", "view"]:
-            return _ok(cmd, code=0 if self.exists else 1)
+            return _ok(cmd, code=0 if self.exists else 1, stderr="" if self.exists else "404 Not Found")
         if cmd[:3] == ["glab", "release", "create"]:
             self.exists = True
             return _ok(cmd)
@@ -1628,6 +1628,8 @@ class FakeGitLab:
             }
             return _ok(cmd, "{}")
         if endpoint.endswith(f"/releases/{self.tag}"):
+            if not self.exists:
+                return _ok(cmd, code=1, stderr="404 Not Found")
             return _ok(cmd, json.dumps({"assets": {"links": list(self.links.values())}}))
         raise AssertionError(f"unexpected cmd: {cmd}")
 
@@ -1903,6 +1905,24 @@ class TestReleaseProvenance(unittest.TestCase):
         release_local._publish_gitlab_release(self.tmp, tag, [same_exe, sig], notes, runner=gl, sleep_fn=lambda _: None)
         self.assertEqual(gl.uploads, ["app.exe.sig"])
         self.assertEqual(gl.files["app.exe.sig"], b"new-sig")
+
+    def test_gitlab_release_lookup_error_fails_closed_before_upload(self) -> None:
+        tag = "v0.43.0"
+        gl = FakeGitLab(tag)
+        gl.exists = True
+        gl.files = {"app.exe": b"original-binary"}
+        exe = self.put("app.exe", b"tampered-binary")
+        notes = self.put("notes.md", b"notes\n")
+
+        def runner(cmd, **kwargs):
+            if cmd[:2] == ["glab", "api"] and any(a.endswith(f"/releases/{tag}") for a in cmd):
+                return _ok(cmd, code=1, stderr="502 Bad Gateway")
+            return gl(cmd)
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "502 Bad Gateway"):
+            release_local._publish_gitlab_release(self.tmp, tag, [exe], notes, runner=runner, sleep_fn=lambda _: None)
+        self.assertEqual(gl.uploads, [])
+        self.assertEqual(gl.files["app.exe"], b"original-binary")
 
     def test_github_publish_refuses_a_digest_mismatch_after_upload(self) -> None:
         asset = self.put("a.bin", b"content")
