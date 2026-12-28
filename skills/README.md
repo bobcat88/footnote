@@ -17,6 +17,7 @@ Full OS-specific install commands and security review checklist: [`docs/SKILLS-C
 |---|---|---|
 | `analyze-data` | answering a question from data, reviewing an analysis or backtest | |
 | `apple-style-ui` | Apple-inspired interface design or review, from the public HIG | |
+| `audit-agent-context` | auditing always-injected vs on-demand agent instructions, duplicate lines, and redundant rules | context-audit |
 | `automate-and-scrape` | scraping, crawling, browser automation, scheduled sync jobs | robots-check |
 | `build-ai-features` | RAG, semantic search, LLM extraction or agents; choosing a model | ir-score |
 | `chain-footnote-calls` | three or more dependent Footnote CLI lookups chained in one read-only script | impact_with_tests, callers_with_memories |

@@ -6,10 +6,10 @@
   "repository": "https://gitlab.com/johanproust/footnote",
   "curation_policy": "docs/SKILLS-CURATION.md",
   "corpus_cap": 100,
-  "skill_count": 26,
+  "skill_count": 27,
   "themes": {
     "ai-and-data": 4,
-    "docs-and-process": 5,
+    "docs-and-process": 6,
     "engineering": 7,
     "ops-and-web": 5,
     "ui-design": 5
@@ -66,6 +66,33 @@
       "file_count": 1,
       "has_scripts": false,
       "scripts": [],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "audit-agent-context",
+      "theme": "docs-and-process",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Audit always-injected and on-demand agent instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor/Copilot rules, rules/, skills/) for byte bloat, duplicate lines, and redundant rules that existing checks can enforce. Use when shrinking context overhead, pruning stale instructions, or reviewing agent docs without losing safety guardrails. Runs context-audit.mjs.",
+      "path": "skills/audit-agent-context",
+      "skill_md": "skills/audit-agent-context/SKILL.md",
+      "content_sha256": "6eae3972e59ee661f4818eea84f80fc64c3895efdeeca5895c8a411c2672093a",
+      "skill_hash": "6eae3972e59ee661",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-12-28",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 41,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/context-audit/context-audit.mjs"
+      ],
       "has_references": false,
       "references": [],
       "has_assets": false,
