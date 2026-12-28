@@ -13,6 +13,7 @@ section is also its GitHub release notes.
 - **Benchmark comparisons:** session and performance comparisons refuse runs with different data, profiles, or models; `perf_bench.py compare --allow-mismatch` overrides the performance check (#1236).
 - **Curated skills:** skills no longer depend on Footnote-only paths or tools (#1237).
 - **Pre-commit formatting:** added `.githooks/pre-commit` to check staged Rust files with `rustfmt` via stdin across worktrees and documented confidential-issue commit hygiene (#1245).
+- **Commit hooks & gate timings:** added `.githooks/commit-msg`, marked `.githooks/pre-push` executable with LF line endings via `.gitattributes`, checked commit messages early and whitespace across `origin/main...HEAD`, documented nested-workspace `cargo fmt` commands, and marked the actual failed step (including parallel jobs) in `check.sh` timings (#1248, #1249).
 
 ### Fixed
 
@@ -49,6 +50,15 @@ section is also its GitHub release notes.
 - **Search cache & embed cache:** skips caching a `ConnScopedCache` entry built across a concurrent write, hashes sorted private memory IDs, evicts retired models from RAM caches, and recreates `embed-cache.db` once on missing table, column, or index (#1188).
 - **Launcher downloads & updates:** download cancel, restart, and update confirm before stopping active downloads and agree on already-exited or racing cancels (#1223).
 - **Encrypted-store state:** scrubs legacy session delivery and clean-report fields and runs clean-state scrubbing on `personal use` (#1177).
+- **Launcher contrast & keyboard:** badge text uses `--acc-ink` on solid `--ok`/`--bad` fills (5.12:1–11.10:1 across all five palettes), palette radios use roving arrow-key navigation with one tab stop, and CodeMap ignores global `Escape` when handled or when a popover or dialog is open (#1225).
+- **Memory supersedes scope:** MCP `supersedes` checks project scope before reporting lifecycle status (#1180).
+- **Local release preflight:** `release_local.py` checks workspace version, local and remote tags when publishing, required tools, and `llvm-objdump`, keeps `--features llama` on `--allow-missing-plugins`, enforces the 24-hour future-timestamp skew check in `sign_release.py`, and flags missing digests in `github_bridge_release.py --check` (#1231).
+- **Encrypted-store plain-open guard:** compares store paths via `normalize_path_key`, refuses plain opens of `memory.db` beside `key.id` or exact `ready` marker bytes, and writes `memory.encrypted_store` before `memory.db` (#1176).
+- **Status accuracy:** `footnote status` and `find/search` reuse `policy_bool_switch`, broken `memory.json` is reported inside the `memory` block, and recall reports specific `"keyword only: ..."` reasons (#1219).
+- **PDF extraction & precheck:** raised stream/total caps to 16 MiB / 64 MiB, added bounded ASCII85/ASCIIHex/chained-filter decoding, added `Undecided` fallback to `tools/extract.py`, and expanded `/Type /ObjStm` within budget (#1196).
+- **Command output limits & encoding:** caps spool files at 64 MiB and total stored output at 512 MiB, reads handles and `--stdin` with lossy UTF-8, pages large handles under the 256,000-byte response limit with `truncated`/`next_lines`, verifies `prior_handle` exists on disk, and updates `HOW-TO.md` (#1213).
+- **Search test isolation:** `concurrent_helper_slots_never_exceed_process_cap` uses a local counter instead of the process-global one, and unused `SCAN_THREAD_BUDGET_OVERRIDE` was removed (#1250).
+- **HTML nesting limits:** `Emitter::table()` formats only the outermost `<pre>`, and chunked `html5ever` parsing bounds DOM nesting depth and depth-update visits (#1198).
 
 ### Documentation
 
