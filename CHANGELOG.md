@@ -12,6 +12,7 @@ section is also its GitHub release notes.
 - **Unused search prototypes removed:** deleted the unshipped `shadow` and `SnapshotCache` prototypes while keeping the live cache byte-estimate helpers (#1193).
 - **Benchmark comparisons:** session and performance comparisons refuse runs with different data, profiles, or models; `perf_bench.py compare --allow-mismatch` overrides the performance check (#1236).
 - **Curated skills:** skills no longer depend on Footnote-only paths or tools (#1237).
+- **Pre-commit formatting:** added `.githooks/pre-commit` to check staged Rust files with `rustfmt` via stdin across worktrees and documented confidential-issue commit hygiene (#1245).
 
 ### Fixed
 
@@ -39,6 +40,15 @@ section is also its GitHub release notes.
 - **Sensitive-content checks:** recognize Unicode separators, double spaces, and quoted labels (#1178).
 - **Untrusted-source tracking:** recognizes more shell and PowerShell command forms (#1171).
 - **Cached docs matching:** cached sites match by port and version path, and live fetch matches library names by whole word (#1195).
+- **Gate failure reporting:** `check.sh` runs remaining test steps and parallel jobs after a failure and prints every failed step without stamping (#1242).
+- **Test stability:** removed or relaxed load-sensitive wall-clock limits across six test files (#1243).
+- **Command-wrapping flags:** `keeps_running` distinguishes valued `-w` and `-f` flags per command while keeping `kubectl -w` and `pnpm`/`yarn`/`bun` script `-w` as watchers (#1244).
+- **Dissolve safety:** dissolve plans remove plain JS/TS and Python self-imports when locally declared, block unsafe nested, compound-line, and re-exported cases, and propagate parse-depth errors (#1203).
+- **Worktree paths:** `canonical` and `worktree_main_root` resolve `..` lexically without following symlinks (#1212).
+- **Hook decision log:** reuses `append_line_capped` for rotation and link checks (#1215).
+- **Search cache & embed cache:** skips caching a `ConnScopedCache` entry built across a concurrent write, hashes sorted private memory IDs, evicts retired models from RAM caches, and recreates `embed-cache.db` once on missing table, column, or index (#1188).
+- **Launcher downloads & updates:** download cancel, restart, and update confirm before stopping active downloads and agree on already-exited or racing cancels (#1223).
+- **Encrypted-store state:** scrubs legacy session delivery and clean-report fields and runs clean-state scrubbing on `personal use` (#1177).
 
 ### Documentation
 
