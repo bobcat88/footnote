@@ -87,14 +87,37 @@ pub(crate) fn trim_rust_allocator() {
     }
 }
 
+fn idle_state(
+    mcp_in_flight: usize,
+    bg_active: usize,
+    mcp_last: u64,
+    bg_last: u64,
+    started_at: u64,
+) -> (u64, usize) {
+    (
+        mcp_last.max(bg_last).max(started_at),
+        mcp_in_flight.saturating_add(bg_active),
+    )
+}
+
 fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Option<u64>) {
     if footnote_search::semantic::unload_idle_bulk(BULK_IDLE_DURATION) > 0 {
         trim_rust_allocator();
     }
-    let in_flight = crate::mcp::IN_FLIGHT.load(Ordering::SeqCst);
-    let last = crate::mcp::LAST_REQUEST
-        .load(Ordering::SeqCst)
-        .max(started_at);
+    #[cfg(feature = "memory")]
+    let (bg_active, bg_last) = (
+        crate::async_embed::ACTIVE_DRAINS.load(Ordering::SeqCst),
+        crate::async_embed::LAST_ACTIVITY.load(Ordering::SeqCst),
+    );
+    #[cfg(not(feature = "memory"))]
+    let (bg_active, bg_last) = (0, 0);
+    let (last, in_flight) = idle_state(
+        crate::mcp::IN_FLIGHT.load(Ordering::SeqCst),
+        bg_active,
+        crate::mcp::LAST_REQUEST.load(Ordering::SeqCst),
+        bg_last,
+        started_at,
+    );
     if unload_due(idle, footnote_core::now_secs(), last, in_flight, unloaded) {
         footnote_search::lexical::flush_idle_tails();
         footnote_search::semantic::unload();
@@ -2175,6 +2198,32 @@ mod tests {
         let idle = Some(Duration::from_secs(5));
         assert!(unload_due(idle, 10, 5, 0, &mut unloaded));
         assert!(!unload_due(idle, 15, 5, 0, &mut unloaded));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn background_drain_blocks_unload_and_rearms_without_affecting_exit() {
+        let stopping = AtomicBool::new(false);
+        let active = AtomicUsize::new(0);
+        let mcp_in_flight = AtomicUsize::new(0);
+
+        // First idle unload happens at t=1900 with started_at=100.
+        let mut unloaded = None;
+        let (last, in_flight) = idle_state(0, 0, 0, 0, 100);
+        assert!(unload_due(None, 1900, last, in_flight, &mut unloaded));
+        assert_eq!(unloaded, Some(100));
+
+        // While a background drain is active, unload_due refuses to unload,
+        // while begin_exit still sees only mcp_in_flight == 0.
+        let (last, in_flight) = idle_state(mcp_in_flight.load(Ordering::SeqCst), 1, 0, 0, 100);
+        assert!(!unload_due(None, 1905, last, in_flight, &mut unloaded));
+        assert!(begin_exit(&stopping, &active, &mcp_in_flight));
+
+        // Drain ends at t=1910: refreshes bg_last with no MCP request.
+        let (last, in_flight) = idle_state(0, 0, 0, 1910, 100);
+        assert!(!unload_due(None, 3709, last, in_flight, &mut unloaded));
+        assert!(unload_due(None, 3710, last, in_flight, &mut unloaded));
+        assert_eq!(unloaded, Some(1910));
     }
 
     #[test]

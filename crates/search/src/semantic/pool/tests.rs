@@ -314,3 +314,216 @@ fn a_failed_prewarm_starts_no_cooldown() {
     .unwrap_err();
     assert_eq!(err.to_string(), "the real reason");
 }
+
+#[test]
+fn prewarm_respects_load_failure_cooldown_and_clears_on_success() {
+    let pool: Mutex<HashMap<PathBuf, (String, u8)>> = Mutex::default();
+    let gates = LoadGates::default();
+    let m = Path::new("a");
+    let cooldown = Duration::from_secs(30);
+    let start = Instant::now();
+    let loads = AtomicUsize::new(0);
+
+    // First real load fails and starts the 30s cooldown.
+    let err = get_or_load_at(
+        &pool,
+        &gates,
+        m,
+        "sha-a",
+        cooldown,
+        || start,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("boom")
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+    // Inside cooldown with the same hash: prewarm skips loading.
+    let recipes_same = [(m, "sha-a".to_string())];
+    prewarm_with_at(
+        &pool,
+        &gates,
+        &recipes_same,
+        cooldown,
+        || start + Duration::from_secs(29),
+        |_| {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+    // Changed hash bypasses the cooldown and clears the recorded failure on success.
+    let recipes_new = [(m, "sha-b".to_string())];
+    prewarm_with_at(
+        &pool,
+        &gates,
+        &recipes_new,
+        cooldown,
+        || start + Duration::from_secs(5),
+        |_| {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(2)
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert!(gates.lock().unwrap()[m].lock().unwrap().is_none());
+
+    // After a new failure, once 30s pass, prewarm retries and clears the record on success.
+    pool.lock().unwrap().clear();
+    let _ = get_or_load_at(
+        &pool,
+        &gates,
+        m,
+        "sha-a",
+        cooldown,
+        || start,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("boom again")
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 3);
+    prewarm_with_at(
+        &pool,
+        &gates,
+        &recipes_same,
+        cooldown,
+        || start + Duration::from_secs(30),
+        |_| {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(3)
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 4);
+    assert!(gates.lock().unwrap()[m].lock().unwrap().is_none());
+    assert_eq!(pool.lock().unwrap()[m].1, 3);
+}
+
+/// #1190: when two or more models fail during prewarm, rebuild stops at the first error so later
+/// models never get a `get_or_load` failure record. Prewarm records `from_prewarm: true` so the
+/// next save cools down all broken models, while `get_or_load` still retries once to report the
+/// real error and upgrades the record to `from_prewarm: false`.
+#[test]
+fn prewarm_cools_down_multiple_broken_models_while_get_or_load_ignores_prewarm_flag() {
+    let pool: Mutex<HashMap<PathBuf, (String, u8)>> = Mutex::default();
+    let gates = LoadGates::default();
+    let (a, b) = (Path::new("a"), Path::new("b"));
+    let recipes = [(a, "sha-a".to_string()), (b, "sha-b".to_string())];
+    let cooldown = Duration::from_secs(30);
+    let start = Instant::now();
+    let loads_a = AtomicUsize::new(0);
+    let loads_b = AtomicUsize::new(0);
+    let count = |m: &Path| {
+        if m == a {
+            loads_a.fetch_add(1, Ordering::SeqCst);
+        } else {
+            loads_b.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+
+    // Save 1: prewarm attempts both broken models and records `from_prewarm: true` on each.
+    prewarm_with_at(
+        &pool,
+        &gates,
+        &recipes,
+        cooldown,
+        || start,
+        |m| {
+            count(m);
+            anyhow::bail!("prewarm boom")
+        },
+    );
+    assert_eq!(loads_a.load(Ordering::SeqCst), 1);
+    assert_eq!(loads_b.load(Ordering::SeqCst), 1);
+    assert!(
+        gates.lock().unwrap()[a]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .from_prewarm
+    );
+    assert!(
+        gates.lock().unwrap()[b]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .from_prewarm
+    );
+
+    // Save 2 within 30s: 0 prewarm load attempts for BOTH models.
+    prewarm_with_at(
+        &pool,
+        &gates,
+        &recipes,
+        cooldown,
+        || start + Duration::from_secs(10),
+        |m| {
+            count(m);
+            anyhow::bail!("should not retry")
+        },
+    );
+    assert_eq!(loads_a.load(Ordering::SeqCst), 1);
+    assert_eq!(loads_b.load(Ordering::SeqCst), 1);
+
+    // `get_or_load` ignores `from_prewarm: true`, reports the real error, and upgrades to `false`.
+    let err = get_or_load_at(
+        &pool,
+        &gates,
+        a,
+        "sha-a",
+        cooldown,
+        || start + Duration::from_secs(11),
+        || {
+            count(a);
+            anyhow::bail!("the real error")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "the real error");
+    assert_eq!(loads_a.load(Ordering::SeqCst), 2);
+    assert!(
+        !gates.lock().unwrap()[a]
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .from_prewarm
+    );
+
+    // A second `get_or_load` within cooldown now honors the upgraded record and does not reload.
+    let cached_err = get_or_load_at(
+        &pool,
+        &gates,
+        a,
+        "sha-a",
+        cooldown,
+        || start + Duration::from_secs(12),
+        || {
+            count(a);
+            anyhow::bail!("should not reload")
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{cached_err:#}").contains("the real error"));
+    assert_eq!(loads_a.load(Ordering::SeqCst), 2);
+
+    // Model B is still cooling down for prewarm even though `get_or_load` never touched it.
+    prewarm_with_at(
+        &pool,
+        &gates,
+        &recipes,
+        cooldown,
+        || start + Duration::from_secs(29),
+        |m| {
+            count(m);
+            anyhow::bail!("should still cool down")
+        },
+    );
+    assert_eq!(loads_a.load(Ordering::SeqCst), 2);
+    assert_eq!(loads_b.load(Ordering::SeqCst), 1);
+}

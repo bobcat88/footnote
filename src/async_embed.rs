@@ -8,9 +8,43 @@
 //! (and before `daemon::run` exits) so no process leaks or locks temporary directories.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+/// Background embedding drains currently running, separate from `mcp::IN_FLIGHT` so daemon exit
+/// timing is unaffected while idle cache unloading waits for active drains (#1190).
+pub(crate) static ACTIVE_DRAINS: AtomicUsize = AtomicUsize::new(0);
+/// When the last background embedding drain that claimed work ended (Unix seconds, #1190).
+pub(crate) static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
+/// Panic-safe guard counting an active drain pass for `daemon::trim_idle_caches` (#1190).
+/// Refreshes `LAST_ACTIVITY` before decrementing `ACTIVE_DRAINS` so a watcher that observes
+/// `ACTIVE_DRAINS == 0` always sees the updated timestamp.
+struct DrainActivityGuard {
+    claimed: bool,
+}
+
+impl DrainActivityGuard {
+    fn enter() -> Self {
+        ACTIVE_DRAINS.fetch_add(1, Ordering::SeqCst);
+        Self { claimed: false }
+    }
+
+    fn mark_claimed(&mut self) {
+        self.claimed = true;
+    }
+}
+
+impl Drop for DrainActivityGuard {
+    fn drop(&mut self) {
+        if self.claimed || std::thread::panicking() {
+            LAST_ACTIVITY.store(footnote_core::now_secs(), Ordering::SeqCst);
+        }
+        ACTIVE_DRAINS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 const MAX_DRAIN_BATCHES: usize = 16;
 const MAX_WAKE_WAIT_SECS: u64 = 86_400;
@@ -362,9 +396,12 @@ fn drain_db_once_with_config(
             Ok(false)
         )
         && matches!(crate::semantic::needs_rebuild(&conn, models), Ok(true))
-        && let Err(err) = crate::semantic::rebuild(&mut conn, models)
     {
-        eprintln!("footnote: startup vector backfill failed: {err}");
+        let mut activity = DrainActivityGuard::enter();
+        activity.mark_claimed();
+        if let Err(err) = crate::semantic::rebuild(&mut conn, models) {
+            eprintln!("footnote: startup vector backfill failed: {err}");
+        }
     }
     pass
 }
@@ -426,6 +463,7 @@ where
     {
         return Ok(DrainOutcome::default());
     }
+    let mut activity = DrainActivityGuard::enter();
     let mut total_completed = 0usize;
     let mut total_claimed = 0usize;
     let mut last_now: Option<i64> = None;
@@ -435,9 +473,18 @@ where
             crate::memory::reclaim_stale_inflight(conn, now, config.stale_inflight_secs)?;
             last_now = Some(now);
         }
-        let report = drain_batch(conn, models, config, now)?;
+        let report = match drain_batch(conn, models, config, now) {
+            Ok(report) => report,
+            Err(err) => {
+                activity.mark_claimed();
+                return Err(err);
+            }
+        };
         total_completed = total_completed.saturating_add(report.completed);
         total_claimed = total_claimed.saturating_add(report.claimed);
+        if total_claimed > 0 {
+            activity.mark_claimed();
+        }
         if report.claimed == 0 {
             break;
         }
@@ -1097,5 +1144,119 @@ mod tests {
             err.unwrap_or_default()
                 .contains("unsupported embedding runtime: unsupported-test-runtime")
         );
+    }
+
+    #[test]
+    fn drain_activity_guard_tracks_active_and_refreshes_on_claim_or_panic() {
+        let before_active = ACTIVE_DRAINS.load(Ordering::SeqCst);
+        let before_last = LAST_ACTIVITY.load(Ordering::SeqCst);
+        let before_in_flight = crate::mcp::IN_FLIGHT.load(Ordering::SeqCst);
+
+        // No claimed work: increments while held, decrements on drop, leaves LAST_ACTIVITY alone.
+        LAST_ACTIVITY.store(0, Ordering::SeqCst);
+        {
+            let _guard = DrainActivityGuard::enter();
+            assert_eq!(ACTIVE_DRAINS.load(Ordering::SeqCst), before_active + 1);
+            assert_eq!(
+                crate::mcp::IN_FLIGHT.load(Ordering::SeqCst),
+                before_in_flight
+            );
+        }
+        assert_eq!(ACTIVE_DRAINS.load(Ordering::SeqCst), before_active);
+        assert_eq!(LAST_ACTIVITY.load(Ordering::SeqCst), 0);
+
+        // Claimed work: refreshes LAST_ACTIVITY before decrementing ACTIVE_DRAINS.
+        {
+            let mut guard = DrainActivityGuard::enter();
+            assert_eq!(ACTIVE_DRAINS.load(Ordering::SeqCst), before_active + 1);
+            guard.mark_claimed();
+        }
+        assert_eq!(ACTIVE_DRAINS.load(Ordering::SeqCst), before_active);
+        assert_ne!(LAST_ACTIVITY.load(Ordering::SeqCst), 0);
+
+        // Panic during drain: decrements ACTIVE_DRAINS and refreshes LAST_ACTIVITY.
+        LAST_ACTIVITY.store(0, Ordering::SeqCst);
+        let res = std::panic::catch_unwind(|| {
+            let _guard = DrainActivityGuard::enter();
+            assert_eq!(ACTIVE_DRAINS.load(Ordering::SeqCst), before_active + 1);
+            panic!("simulated drain panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(ACTIVE_DRAINS.load(Ordering::SeqCst), before_active);
+        assert_ne!(LAST_ACTIVITY.load(Ordering::SeqCst), 0);
+
+        LAST_ACTIVITY.store(before_last, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn drain_conn_bounded_tracks_claimed_activity_without_touching_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("drain-activity.db");
+        let model = write_fake_model(dir.path());
+        let model_id = crate::memory::resolve_drain_models(std::slice::from_ref(&model))[0]
+            .0
+            .clone();
+        let mut conn = crate::app::open(&db, true).unwrap();
+        crate::memory::ensure_async_embed_queue(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('memory:personal', 'memory://activity', 'act-h', 1, 'indexed', 'memory-v1')",
+            [],
+        )
+        .unwrap();
+        let source_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO memories(source_id, kind, scope, observed_at, session, supersedes) VALUES (?1, 'fact', 'personal', '2026-12-28', NULL, NULL)",
+            [source_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunks(source_id, heading, line, text) VALUES (?1, '', 1, 'activity test')",
+            [source_id],
+        )
+        .unwrap();
+        let chunk_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO async_embed_queue(chunk_id, source_id, model_identity, batch_id, exclude_ids_json, status, attempts, max_attempts, next_retry_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'batch-1', '[]', 'pending', 0, 3, 0, 0, 0)",
+            rusqlite::params![chunk_id, source_id, model_id],
+        )
+        .unwrap();
+
+        let before_in_flight = crate::mcp::IN_FLIGHT.load(Ordering::SeqCst);
+        let before_last = LAST_ACTIVITY.swap(0, Ordering::SeqCst);
+        let mut saw_active = false;
+        let mut calls = 0usize;
+        let _outcome = drain_conn_bounded_with_runner(
+            &mut conn,
+            std::slice::from_ref(&model),
+            &[model_id.as_str()],
+            crate::memory::AsyncEmbedConfig::default(),
+            |_c, _models, _cfg, _now| {
+                calls += 1;
+                saw_active = saw_active || ACTIVE_DRAINS.load(Ordering::SeqCst) > 0;
+                assert_eq!(
+                    crate::mcp::IN_FLIGHT.load(Ordering::SeqCst),
+                    before_in_flight
+                );
+                Ok(crate::memory::AsyncEmbedDrainReport {
+                    claimed: usize::from(calls == 1),
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(saw_active, "ACTIVE_DRAINS must be nonzero during drain");
+        assert_ne!(
+            LAST_ACTIVITY.load(Ordering::SeqCst),
+            0,
+            "LAST_ACTIVITY must refresh when drain claims work"
+        );
+        assert_eq!(ACTIVE_DRAINS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            crate::mcp::IN_FLIGHT.load(Ordering::SeqCst),
+            before_in_flight
+        );
+        LAST_ACTIVITY.store(before_last, Ordering::SeqCst);
     }
 }

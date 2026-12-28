@@ -107,11 +107,20 @@ pub fn loaded_sessions(model: &Path) -> Option<(bool, bool)> {
 /// How long a failed model load is not retried (#1072): a broken model would otherwise cost every query a full load attempt.
 const LOAD_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// The last failed load of one model: the manifest hash asked for, when it failed, and why.
+/// The last failed load of one model: the manifest hash asked for, when it failed, why, and
+/// whether it came from a speculative prewarm (`get_or_load` still retries prewarm failures so it
+/// can report the real error).
 pub(super) struct LoadFailure {
     expected: String,
     at: Instant,
     error: String,
+    from_prewarm: bool,
+}
+
+impl LoadFailure {
+    fn is_cooling_down(&self, expected: &str, now: Instant, cooldown: Duration) -> bool {
+        self.expected == expected && now.saturating_duration_since(self.at) < cooldown
+    }
 }
 
 /// Per-model load gates: one thread loads a given model, others wanting the same one wait on its gate (single flight), while other models
@@ -177,8 +186,8 @@ pub(super) fn get_or_load_at<V: Clone>(
         return Ok(v);
     }
     if let Some(f) = failure.as_ref()
-        && f.expected == expected
-        && now().saturating_duration_since(f.at) < cooldown
+        && !f.from_prewarm
+        && f.is_cooling_down(expected, now(), cooldown)
     {
         bail!(
             "model load failed less than {}s ago, not retrying yet: {}",
@@ -194,6 +203,7 @@ pub(super) fn get_or_load_at<V: Clone>(
                 expected: expected.to_string(),
                 at: now(),
                 error: format!("{e:#}"),
+                from_prewarm: false,
             });
             return Err(e);
         }
@@ -227,30 +237,69 @@ pub fn prewarm_passage_encoders(models: &[PathBuf]) {
     );
 }
 
-/// One thread per recipe, behind the same per-model gate as [`get_or_load`], so a model is still loaded once. A failed
-/// load is not recorded: only the caller that needs the vectors starts the cooldown.
+/// One thread per recipe, behind the same per-model gate as [`get_or_load`], so a model is still loaded once. Skips a
+/// model whose last failed load (whether from `get_or_load` or an earlier prewarm) has the same hash and is still
+/// within `cooldown`; clears that record on success. A failed prewarm records `from_prewarm: true` so subsequent
+/// prewarms cool down too, while `get_or_load` still retries it once to report the real error.
 fn prewarm_with<V: Send>(
     pool: &Mutex<HashMap<PathBuf, (String, V)>>,
     gates: &LoadGates,
     recipes: &[(&Path, String)],
     load: impl Fn(&Path) -> Result<V> + Sync,
 ) {
+    prewarm_with_at(
+        pool,
+        gates,
+        recipes,
+        LOAD_FAILURE_COOLDOWN,
+        Instant::now,
+        load,
+    );
+}
+
+/// `prewarm_with` with the cooldown and the clock given, so tests need no sleeping.
+fn prewarm_with_at<V: Send>(
+    pool: &Mutex<HashMap<PathBuf, (String, V)>>,
+    gates: &LoadGates,
+    recipes: &[(&Path, String)],
+    cooldown: Duration,
+    now: impl Fn() -> Instant + Sync,
+    load: impl Fn(&Path) -> Result<V> + Sync,
+) {
     std::thread::scope(|s| {
         for (model, expected) in recipes {
             let load = &load;
+            let now = &now;
             s.spawn(move || {
                 let Ok(mut gates) = gates.lock() else { return };
                 let gate = gates.entry(model.to_path_buf()).or_default().clone();
                 drop(gates);
-                let _loading = gate.lock().unwrap_or_else(|e| e.into_inner());
+                let mut failure = gate.lock().unwrap_or_else(|e| e.into_inner());
                 let resident = pool
                     .lock()
                     .is_ok_and(|p| p.get(*model).is_some_and(|(sha, _)| sha == expected));
-                if !resident
-                    && let Ok(v) = load(model)
-                    && let Ok(mut p) = pool.lock()
+                if resident
+                    || failure
+                        .as_ref()
+                        .is_some_and(|f| f.is_cooling_down(expected, now(), cooldown))
                 {
-                    p.insert(model.to_path_buf(), (expected.clone(), v));
+                    return;
+                }
+                match load(model) {
+                    Ok(v) => {
+                        *failure = None;
+                        if let Ok(mut p) = pool.lock() {
+                            p.insert(model.to_path_buf(), (expected.clone(), v));
+                        }
+                    }
+                    Err(e) => {
+                        *failure = Some(LoadFailure {
+                            expected: expected.clone(),
+                            at: now(),
+                            error: format!("{e:#}"),
+                            from_prewarm: true,
+                        });
+                    }
                 }
             });
         }
