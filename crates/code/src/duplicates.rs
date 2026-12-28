@@ -239,7 +239,7 @@ pub fn code_audit(root: &Path, opts: AuditOptions) -> Result<AuditReport> {
         if crate::ts::language_for(rel).is_none() {
             continue;
         }
-        if crate::ts::is_minified_or_bundle(rel, None) {
+        if crate::ts::is_minified_or_bundle(rel, None) || is_bindgen_file_name(rel) {
             continue;
         }
         let Ok(guarded) = safe_read_source(root, rel) else {
@@ -370,6 +370,13 @@ fn is_ancestor_module(parent: &str, child: &str) -> bool {
     child
         .strip_prefix(parent)
         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether a repo-relative path names a generated `bindgen_*.rs` file (case-insensitive).
+fn is_bindgen_file_name(rel: &str) -> bool {
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("bindgen_") && lower.ends_with(".rs")
 }
 
 /// Test files by path (`tests/`, `*_test.go`, `*.test.ts`, `test_*.py`, the crate's `tests.rs`).
