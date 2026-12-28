@@ -1384,6 +1384,12 @@ fn classify_tool_error_separates_client_and_internal_errors() {
         "not_found"
     );
     assert_eq!(
+        classify_tool_error(
+            "this graph has no unresolved-call report; run `footnote code-index` again"
+        ),
+        "not_found"
+    );
+    assert_eq!(
         classify_tool_error("missing required field: body"),
         "invalid_input"
     );
@@ -1409,6 +1415,13 @@ fn classify_tool_error_separates_client_and_internal_errors() {
         "`kind=move` disagrees with prefix in target `rename:foo`",
         "git:show disallowed raw blob target: abc123",
         "git:log disallowed flag --exec",
+        "git:diff refused in repository with custom git filter.* driver",
+        "src/bin.dat: binary file refused by text source guard",
+        "src/bad.txt: source file is not valid UTF-8",
+        "src/dir: target is not a regular file",
+        ".git/config: path is git metadata or excluded by .footnoteignore",
+        "`reranker` cannot be used with `mode: \"lexical\"`",
+        "`code_sync_queue` is an internal RPC and is not available to agent MCP sessions",
         "/tmp/other is not a project Footnote knows: run `footnote code-index` or start an agent session there and try again",
     ] {
         assert_eq!(classify_tool_error(msg), "invalid_input", "{msg}");

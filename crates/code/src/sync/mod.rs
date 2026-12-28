@@ -159,7 +159,7 @@ use std::time::{Duration, Instant};
 /// Shape of the sync tables and the facts store. A graph or store with another version is rebuilt, never read.
 pub(crate) const SYNC_VERSION: &str = "1";
 /// Facts depend on the extraction code, so a new Footnote build reads every file again once.
-const FACTS_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/1");
+const FACTS_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/2");
 /// Shape of the stored compiler documents (`scip::Document` as JSON). Separate from `FACTS_VERSION`: a new release re-reads
 /// parser facts but keeps the precise pass's documents, so its first sync does not re-parse every compiler file.
 const COMPILER_VERSION: &str = "1";

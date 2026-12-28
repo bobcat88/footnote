@@ -639,11 +639,11 @@ fn state_metrics(path: &Path) -> String {
     }
 }
 
-/// Per-step run and failure counts since a cutoff, filled one line at a time.
+/// Per-step run, internal failure, and client-error counts since a cutoff, filled one line at a time.
 struct Failing {
     since: u64,
-    // name -> (runs, failed, last failure)
-    steps: std::collections::BTreeMap<String, (usize, usize, u64)>,
+    // name -> (runs, failed, last failure, client_errors)
+    steps: std::collections::BTreeMap<String, (usize, usize, u64, usize)>,
 }
 impl Failing {
     fn new(now_ms: u64, window_ms: u64) -> Self {
@@ -664,22 +664,34 @@ impl Failing {
             None => self.steps.entry(name.to_string()).or_default(),
         };
         e.0 += 1;
-        if row.ok.b == Some(false) && !is_client_error(row.err_kind.s.as_deref()) {
-            e.1 += 1;
-            e.2 = e.2.max(t);
+        if row.ok.b == Some(false) {
+            if is_client_error(row.err_kind.s.as_deref()) {
+                e.3 += 1;
+            } else {
+                e.1 += 1;
+                e.2 = e.2.max(t);
+            }
         }
     }
+    fn finish_split(self, min: usize) -> (Vec<Value>, Vec<Value>) {
+        let mut failures: Vec<Value> = Vec::new();
+        let mut client_errors: Vec<Value> = Vec::new();
+        for (name, (runs, failed, last, client)) in self.steps {
+            if failed >= min {
+                failures.push(
+                    json!({"step": name, "failed": failed, "runs": runs, "last_failure": last}),
+                );
+            }
+            if client > 0 {
+                client_errors.push(json!({"step": name, "count": client, "runs": runs}));
+            }
+        }
+        failures.sort_by_key(|v| std::cmp::Reverse(v["failed"].as_u64().unwrap_or(0)));
+        client_errors.sort_by_key(|v| std::cmp::Reverse(v["count"].as_u64().unwrap_or(0)));
+        (failures, client_errors)
+    }
     fn finish(self, min: usize) -> Vec<Value> {
-        let mut out: Vec<Value> = self
-            .steps
-            .into_iter()
-            .filter(|(_, (_, failed, _))| *failed >= min)
-            .map(|(name, (runs, failed, last))| {
-                json!({"step": name, "failed": failed, "runs": runs, "last_failure": last})
-            })
-            .collect();
-        out.sort_by_key(|v| std::cmp::Reverse(v["failed"].as_u64().unwrap_or(0)));
-        out
+        self.finish_split(min).0
     }
 }
 
@@ -693,20 +705,37 @@ fn is_client_error(err_kind: Option<&str>) -> bool {
 /// Steps that failed at least `min` times since `now_ms - window_ms`: name, failures, runs, last failure. Most failures first.
 #[must_use]
 pub fn failing(text: &str, now_ms: u64, window_ms: u64, min: usize) -> Vec<Value> {
+    failing_split(text, now_ms, window_ms, min).0
+}
+
+/// Same scan as [`failing`], returning `(internal_failures, client_errors)` separately.
+#[must_use]
+pub fn failing_split(
+    text: &str,
+    now_ms: u64,
+    window_ms: u64,
+    min: usize,
+) -> (Vec<Value>, Vec<Value>) {
     let mut steps = Failing::new(now_ms, window_ms);
     for line in text.lines().filter(|l| l.contains("\"span\"")) {
         if let Ok(row) = serde_json::from_str::<Row>(line) {
             steps.add(&row);
         }
     }
-    steps.finish(min)
+    steps.finish_split(min)
 }
 
 /// Steps failing again and again in the last 24 hours, from `<state>/metrics.jsonl` (`footnote status`).
 #[must_use]
 pub fn recent_failures(state: &Path) -> Vec<Value> {
+    recent_failures_split(state).0
+}
+
+/// Recent internal failures (`>= FAILING_MIN`) and caller validation/not-found errors separately.
+#[must_use]
+pub fn recent_failures_split(state: &Path) -> (Vec<Value>, Vec<Value>) {
     prune_archive(state);
-    failing(
+    failing_split(
         &state_metrics(&state.join("metrics.jsonl")),
         unix_ms(),
         FAILING_WINDOW_MS,
@@ -791,12 +820,19 @@ mod tests {
         lines.extend((0..3).map(|i| row_kind("mcp.footnote_code", now - i, "internal")));
         // Legacy entries without err_kind must still count (backward compatible).
         lines.extend((0..3).map(|i| row("hook.embed", now - i, false)));
-        let out = failing(&lines.join("\n"), now, FAILING_WINDOW_MS, FAILING_MIN);
+        let (out, client) = failing_split(&lines.join("\n"), now, FAILING_WINDOW_MS, FAILING_MIN);
         let steps: Vec<&str> = out.iter().filter_map(|v| v["step"].as_str()).collect();
         assert!(steps.contains(&"mcp.footnote_code"), "{out:?}");
         assert!(steps.contains(&"hook.embed"), "{out:?}");
         assert!(!steps.contains(&"mcp.footnote_get"), "{out:?}");
         assert!(!steps.contains(&"mcp.footnote_remember"), "{out:?}");
+        assert_eq!(
+            client,
+            vec![
+                json!({"step": "mcp.footnote_get", "count": 4, "runs": 4}),
+                json!({"step": "mcp.footnote_remember", "count": 4, "runs": 4}),
+            ]
+        );
     }
 
     #[test]

@@ -1697,14 +1697,49 @@ mod apple_sqlite_apfs_tests {
         {
             let _c = open_encrypted(&db_path, true, &key).unwrap();
         }
-        let writer = open_encrypted_existing(&db_path, true, &key).unwrap();
-        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
-        let db_path_clone = db_path.clone();
-        let handle =
-            std::thread::spawn(move || open_encrypted_existing(&db_path_clone, false, &key));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_path = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = open_encrypted_existing(&writer_path, true, &key).unwrap();
+            conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+            // Confirm that a zero-timeout reader actually fails with SQLITE_BUSY while held.
+            let probe = Connection::open_with_flags(
+                &writer_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            probe.busy_timeout(Duration::ZERO).unwrap();
+            let err = probe
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy),
+                "expected BEGIN EXCLUSIVE to block readers, got: {err:?}"
+            );
+            drop(probe);
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let reader_path = db_path.clone();
+        let reader = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            open_encrypted_existing(&reader_path, false, &key)
+        });
+        entered_rx.recv().unwrap();
+        // Hold past SQLite's initial retry window before releasing the exclusive lock.
         std::thread::sleep(Duration::from_millis(120));
-        writer.execute_batch("COMMIT;").unwrap();
-        let reader = handle.join().unwrap();
+        release_tx.send(()).unwrap();
+
+        writer.join().unwrap();
+        let reader = reader.join().unwrap();
         assert!(
             reader.is_ok(),
             "keyed_connection must wait for busy_timeout instead of failing immediately: {reader:?}"

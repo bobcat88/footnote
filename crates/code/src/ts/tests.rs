@@ -1,6 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[path = "../../../../tests/support/skip.rs"]
+mod test_skip;
+
 /// A full parser build of `root` without the facts cache.
 fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Vec<String>)> {
     let built = super::parse(
@@ -786,6 +789,7 @@ fn in_git_dot_folders_and_footnoteignore_paths_are_left_out() {
         .current_dir(t.path())
         .status();
     if !git.is_ok_and(|s| s.success()) {
+        test_skip::skip("git is not available");
         return; // no git on this machine: the walk path is covered above
     }
     let mut files = candidates(t.path());
@@ -3161,6 +3165,7 @@ fn has(rules: &[String], want: &str) -> bool {
 #[test]
 fn cpp_header_language_follows_its_folder_then_the_project() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let (syms, _) = c_project(&[
@@ -3190,6 +3195,7 @@ fn cpp_header_language_follows_its_folder_then_the_project() {
 #[test]
 fn cpp_member_calls_follow_the_declared_type_of_the_receiver() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3245,6 +3251,7 @@ fn cpp_member_calls_follow_the_declared_type_of_the_receiver() {
 #[test]
 fn cpp_a_header_declaration_is_a_reference_to_the_one_definition() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3273,6 +3280,7 @@ fn cpp_a_header_declaration_is_a_reference_to_the_one_definition() {
 #[test]
 fn cpp_overloads_narrow_by_arity_and_constness_and_abstain_otherwise() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3307,6 +3315,7 @@ fn cpp_overloads_narrow_by_arity_and_constness_and_abstain_otherwise() {
 #[test]
 fn cpp_qualified_calls_namespaces_and_templates() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3337,6 +3346,7 @@ fn cpp_qualified_calls_namespaces_and_templates() {
 #[test]
 fn cpp_constructors_and_initialisers_reach_the_class_and_its_fields() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3360,6 +3370,7 @@ fn cpp_constructors_and_initialisers_reach_the_class_and_its_fields() {
 #[test]
 fn cpp_virtual_calls_land_on_the_declaration_the_type_shows() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3386,6 +3397,7 @@ fn cpp_virtual_calls_land_on_the_declaration_the_type_shows() {
 #[test]
 fn cpp_same_named_classes_are_told_apart_by_nesting() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3413,6 +3425,7 @@ fn cpp_same_named_classes_are_told_apart_by_nesting() {
 #[test]
 fn cpp_a_receiver_of_unknown_type_links_only_a_method_the_project_has_once() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3432,6 +3445,7 @@ fn cpp_a_receiver_of_unknown_type_links_only_a_method_the_project_has_once() {
 #[test]
 fn cpp_export_and_annotation_macros_and_asserts_do_not_hide_code() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3464,6 +3478,7 @@ fn cpp_export_and_annotation_macros_and_asserts_do_not_hide_code() {
 #[test]
 fn cpp_namespaces_inline_using_and_std_filtering() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3498,6 +3513,7 @@ fn cpp_namespaces_inline_using_and_std_filtering() {
 #[test]
 fn cpp_type_aliases_trailing_returns_and_brace_init() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3523,6 +3539,7 @@ fn cpp_type_aliases_trailing_returns_and_brace_init() {
 #[test]
 fn cpp_template_overload_sets_narrow_by_include_and_namespace() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3552,6 +3569,7 @@ fn cpp_template_overload_sets_narrow_by_include_and_namespace() {
 #[test]
 fn cpp_dependent_lookup_keeps_only_visible_overload_signatures() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3587,6 +3605,7 @@ fn cpp_dependent_lookup_keeps_only_visible_overload_signatures() {
 #[test]
 fn cpp_nested_macro_assignment_follows_visible_wrappers_only() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3615,6 +3634,7 @@ fn cpp_nested_macro_assignment_follows_visible_wrappers_only() {
 #[test]
 fn cpp_no_plugin_keeps_c_and_skips_cpp() {
     if cpp_plugin::language().is_some() {
+        test_skip::skip_when_present("lang-cpp plugin is loaded");
         return;
     }
     let (syms, _) = c_project(&[
@@ -3628,6 +3648,7 @@ fn cpp_no_plugin_keeps_c_and_skips_cpp() {
 #[test]
 fn cpp_macro_field_declarations_and_self_loops_are_ignored() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -4821,6 +4842,7 @@ fn cpp_mask_ignores_comments_strings_enumerators_and_variables_758() {
 #[test]
 fn cpp_class_name_namespaces_nested_and_specializations_758() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -4871,6 +4893,7 @@ fn cpp_class_name_namespaces_nested_and_specializations_758() {
 #[test]
 fn cpp_classes_resolve_global_and_unknown_ns_758() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -4895,6 +4918,7 @@ fn cpp_classes_resolve_global_and_unknown_ns_758() {
 #[test]
 fn cpp_smart_ptr_const_fnptr_and_template_overload_758() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -4936,6 +4960,7 @@ fn cpp_smart_ptr_const_fnptr_and_template_overload_758() {
 #[test]
 fn cpp_inline_ns_keyed_and_free_fn_isolated_758() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(

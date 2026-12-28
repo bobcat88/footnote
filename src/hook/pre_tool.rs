@@ -1262,7 +1262,7 @@ fn handle_pre_tool_issue_create(
         .then(|| SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false));
     let signals = extract_task_signals(query, &e.cwd);
     let recall_q = build_recall_query(query, &signals);
-    let mut hits = recall(s, &db, &project, &recall_q, &signals.anchors, 12)?;
+    let mut hits = recall(state, s, &db, &project, &recall_q, &signals.anchors, 12)?;
     let mut raw_count = 0usize;
     let mut picked = Vec::new();
     if let Some(list) = hits["memories"].as_array_mut() {

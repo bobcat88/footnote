@@ -396,7 +396,16 @@ fn extract_rust_bridges(
     {
         return;
     }
-    let stripped = strip_comments_preserve_lines(text, CommentStyle::C);
+    let mut in_block = false;
+    let stripped = strip_comments_with(
+        text,
+        CommentOptions {
+            style: CommentStyle::C,
+            preserve_lines: true,
+            rust_char_literals: true,
+        },
+        &mut in_block,
+    );
     let mut pending_pymodule = false;
     let mut pending_pyfunction = false;
     let mut pending_pyo3_name: Option<String> = None;
@@ -1133,5 +1142,40 @@ export async function sync() {
 
         // Determinism across repeated calls.
         assert_eq!(bridges, detect(root, &files));
+    }
+
+    #[test]
+    fn rust_lifetimes_do_not_hide_commented_out_tauri_commands() {
+        let rust = r#"
+pub fn helper<'a>(state: State<'_, AppState>, x: &'a str) -> char {
+    let _c = 'x';
+    let _q = '"';
+    let _esc = '\'';
+    'a'
+}
+
+/*
+#[tauri::command]
+pub fn old_commented_cmd() {}
+*/
+
+#[tauri::command]
+pub fn live_cmd(state: State<'_, AppState>) {
+    let _s = "it's still live";
+}
+"#;
+        let mut py_modules = Vec::new();
+        let mut py_funcs = Vec::new();
+        let mut tauri_cmds = Vec::new();
+        extract_rust_bridges(
+            rust,
+            "src-tauri/src/lib.rs",
+            "src-tauri",
+            &mut py_modules,
+            &mut py_funcs,
+            &mut tauri_cmds,
+        );
+        let names: Vec<&str> = tauri_cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["live_cmd"]);
     }
 }

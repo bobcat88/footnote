@@ -108,8 +108,10 @@ fn name_only_evidence(c: &Connection) -> Result<(HashSet<String>, HashSet<i64>)>
 /// Python data-model lifecycle hooks invoked implicitly by the runtime rather than by explicit calls.
 const PYTHON_DUNDER_HOOKS: &[&str] = &[
     "__init__",
+    "__post_init__",
     "__new__",
     "__del__",
+    "__dir__",
     "__str__",
     "__repr__",
     "__enter__",
@@ -302,19 +304,34 @@ fn promote_source_root(d: &Def, cache: &mut SourceCache<'_>) -> bool {
     false
 }
 
-/// Extra source- and graph-based `perhaps` reasons beyond [`possible_use`] (#1164).
+/// Extra source- and graph-based `perhaps` reasons beyond [`possible_use`] (#1164, #1169).
 fn heuristic_reasons(
     d: &Def,
     live_siblings: &HashSet<(&str, &str, &str, bool)>,
-    mock_patched: &HashSet<String>,
+    py_refs: &dead_heuristics::PythonImplicitRefs,
     cache: &mut SourceCache<'_>,
 ) -> Vec<String> {
     let mut extra = Vec::new();
     if live_siblings.contains(&(d.path.as_str(), d.name.as_str(), d.kind.as_str(), d.method)) {
         extra.push("active sibling definition with same name is live".to_string());
     }
-    if d.path.ends_with(".py") && mock_patched.contains(&d.name) {
-        extra.push("referenced as a string in unittest.mock.patch".to_string());
+    if d.path.ends_with(".py") {
+        if py_refs.mock_patched.contains(&d.name) {
+            extra.push("referenced as a string in unittest.mock.patch".to_string());
+        }
+        if d.kind == "function" && py_refs.callback_targets.contains(&d.name) {
+            extra.push("passed as a target= callback in Python".to_string());
+        }
+        if d.kind == "function" && py_refs.self_method_calls.contains(&d.name) {
+            extra.push("called via self/cls.<method>() in Python source".to_string());
+        }
+    }
+    if dead_heuristics::is_js_ts_path(&d.path)
+        && d.kind == "value"
+        && let Some(file) = cache.get(&d.path)
+        && file.is_next_font_decl(d.line)
+    {
+        extra.push("next/font declaration (used via .className/.variable)".to_string());
     }
     if d.path.ends_with(".rs")
         && let Some(file) = cache.get(&d.path)
@@ -491,22 +508,17 @@ pub fn dead_symbols_with(c: &Connection, opts: &DeadSymbolsOptions) -> Result<Va
         .filter(|d| !d.test)
         .map(|d| (d.path.as_str(), d.name.as_str(), d.kind.as_str(), d.method))
         .collect();
-    let mock_patched = if cache.has_root() && ids.iter().any(|id| defs[id].path.ends_with(".py")) {
-        dead_heuristics::scan_python_mock_patches(c, &cache)
+    let py_refs = if cache.has_root() && ids.iter().any(|id| defs[id].path.ends_with(".py")) {
+        dead_heuristics::scan_python_implicit_refs(c, &cache)
     } else {
-        HashSet::new()
+        dead_heuristics::PythonImplicitRefs::default()
     };
 
     let mut why_map: HashMap<i64, Vec<String>> = HashMap::with_capacity(ids.len());
     for &id in &ids {
         let d = &defs[&id];
         let mut why = possible_use(d, &name_only, guessed.contains(&id));
-        why.extend(heuristic_reasons(
-            d,
-            &live_siblings,
-            &mock_patched,
-            &mut cache,
-        ));
+        why.extend(heuristic_reasons(d, &live_siblings, &py_refs, &mut cache));
         why_map.insert(id, why);
     }
 
@@ -2217,6 +2229,206 @@ fn fake() {}
         let v = dead_symbols(&c, 50).unwrap();
         assert_eq!(
             finding_by(&v, "fake", 4).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn python_post_init_dir_callbacks_and_mixin_self_calls_reduce_likely_fps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/worker.py"),
+            "import threading
+
+class Item:
+    def __post_init__(self):
+        self._after_init()
+    def __dir__(self):
+        return ['a']
+    def _after_init(self):
+        pass
+
+def _worker():
+    _worker_helper()
+
+def _worker_helper():
+    pass
+
+def _factory():
+    pass
+
+def _commented():
+    pass
+
+def _docstring():
+    pass
+
+def _eq():
+    pass
+
+class Mixin:
+    def _mixin_step():
+        _mixin_leaf()
+    def _mixin_leaf():
+        pass
+    def _cls_step(cls):
+        pass
+    def _attr_only():
+        pass
+    def _never_called():
+        pass
+
+def _start(obj):
+    threading.Thread(target=_worker).start()
+    threading.Thread(target=_factory()).start()
+    # threading.Thread(target=_commented)
+    \"\"\"
+    threading.Thread(target=_docstring)
+    \"\"\"
+    if target == _eq:
+        pass
+    obj._attr_only = 1
+    self._mixin_step()
+    cls._cls_step()
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/worker.py', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_pi', '__post_init__', 'function', 'def __post_init__(self):', 1, 4, 5),
+                (2, 's_dir', '__dir__', 'function', 'def __dir__(self):', 1, 6, 7),
+                (3, 's_ai', '_after_init', 'function', 'def _after_init(self):', 1, 8, 9),
+                (4, 's_w', '_worker', 'function', 'def _worker():', 1, 11, 12),
+                (5, 's_wh', '_worker_helper', 'function', 'def _worker_helper():', 1, 14, 15),
+                (6, 's_fac', '_factory', 'function', 'def _factory():', 1, 17, 18),
+                (7, 's_com', '_commented', 'function', 'def _commented():', 1, 20, 21),
+                (8, 's_doc', '_docstring', 'function', 'def _docstring():', 1, 23, 24),
+                (9, 's_eq', '_eq', 'function', 'def _eq():', 1, 26, 27),
+                (10, 's_ms', '_mixin_step', 'function', '(method) def _mixin_step()', 1, 30, 31),
+                (11, 's_ml', '_mixin_leaf', 'function', 'def _mixin_leaf():', 1, 32, 33),
+                (12, 's_cs', '_cls_step', 'function', 'def _cls_step(cls):', 1, 34, 35),
+                (13, 's_ao', '_attr_only', 'function', 'def _attr_only():', 1, 36, 37),
+                (14, 's_nc', '_never_called', 'function', 'def _never_called():', 1, 38, 39);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (3, 1, 5, 1, 'resolved'),
+                (5, 1, 12, 4, 'resolved'),
+                (11, 1, 31, 10, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        // Implicit hook roots (and their callees) are live and absent.
+        for (name, line) in [("__post_init__", 4), ("__dir__", 6), ("_after_init", 8)] {
+            assert!(
+                finding_by(&v, name, line).is_none(),
+                "{name} should be live: {v}"
+            );
+        }
+        // `target=` callback and its callee downgrade to `perhaps`.
+        let w = finding_by(&v, "_worker", 11).unwrap();
+        assert_eq!(w["confidence"], "perhaps", "{v}");
+        assert!(has_why(w, "target="), "{v}");
+        assert_eq!(
+            finding_by(&v, "_worker_helper", 14).unwrap()["confidence"],
+            "perhaps",
+            "{v}"
+        );
+        // `self.<method>()` / `cls.<method>()` and callee downgrade to `perhaps`.
+        let ms = finding_by(&v, "_mixin_step", 30).unwrap();
+        assert_eq!(ms["confidence"], "perhaps", "{v}");
+        assert!(has_why(ms, "self/cls.<method>()"), "{v}");
+        assert_eq!(
+            finding_by(&v, "_mixin_leaf", 32).unwrap()["confidence"],
+            "perhaps",
+            "{v}"
+        );
+        let cs = finding_by(&v, "_cls_step", 34).unwrap();
+        assert_eq!(cs["confidence"], "perhaps", "{v}");
+        assert!(has_why(cs, "self/cls.<method>()"), "{v}");
+        // Negative cases stay `likely`.
+        for (name, line) in [
+            ("_factory", 17),
+            ("_commented", 20),
+            ("_docstring", 23),
+            ("_eq", 26),
+            ("_attr_only", 36),
+            ("_never_called", 38),
+        ] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "likely", "{name} should stay likely: {v}");
+        }
+    }
+
+    #[test]
+    fn next_font_declarations_downgrade_to_perhaps_and_serde_skip_if_and_pymodule_init_promote() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dashboard/app")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("dashboard/app/layout.tsx"),
+            "import { Inter, Roboto_Mono as MonoFont } from \"next/font/google\";
+import localFont from 'next/font/local';
+const inter = Inter({ subsets: ['latin'] });
+const mono = MonoFont({ subsets: ['latin'] });
+const custom = localFont({ src: './c.woff2' });
+const deadVal = notAFont();
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/edge.rs"),
+            "struct S {
+    #[serde(skip_serializing_if = \"is_empty\")]
+    items: Vec<u8>,
+}
+fn is_empty(v: &[u8]) -> bool { v.is_empty() }
+#[pymodule_init]
+fn init_mod() {}
+fn truly_dead() {}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'dashboard/app/layout.tsx', 'h1'),
+                (2, 'src/edge.rs', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_inter', 'inter', 'value', 'const inter', 1, 3, 3),
+                (2, 's_mono', 'mono', 'value', 'const mono', 1, 4, 4),
+                (3, 's_custom', 'custom', 'value', 'const custom', 1, 5, 5),
+                (4, 's_dead_v', 'deadVal', 'value', 'const deadVal', 1, 6, 6),
+                (5, 's_empty', 'is_empty', 'function', 'fn is_empty(v: &[u8]) -> bool', 2, 5, 5),
+                (6, 's_init', 'init_mod', 'function', 'fn init_mod()', 2, 7, 7),
+                (7, 's_dead', 'truly_dead', 'function', 'fn truly_dead()', 2, 8, 8);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        for (name, line) in [("inter", 3), ("mono", 4), ("custom", 5)] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "perhaps", "{name}: {v}");
+            assert!(has_why(f, "next/font"), "{name}: {v}");
+        }
+        assert_eq!(
+            finding_by(&v, "deadVal", 6).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+        assert!(finding_by(&v, "is_empty", 5).is_none(), "{v}");
+        assert!(finding_by(&v, "init_mod", 7).is_none(), "{v}");
+        assert_eq!(
+            finding_by(&v, "truly_dead", 8).unwrap()["confidence"],
             "likely",
             "{v}"
         );

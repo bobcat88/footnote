@@ -103,6 +103,8 @@ pub(crate) struct CachedFile {
     serde_clap_fns: Option<HashSet<String>>,
     /// Rust function names referenced in `wrap_pyfunction!(...)`.
     wrap_pyfns: Option<HashSet<String>>,
+    /// Local identifiers imported from `next/font/*`.
+    next_font_loaders: Option<HashSet<String>>,
 }
 
 impl CachedFile {
@@ -118,6 +120,7 @@ impl CachedFile {
             line_starts,
             serde_clap_fns: None,
             wrap_pyfns: None,
+            next_font_loaders: None,
         }
     }
 
@@ -146,6 +149,28 @@ impl CachedFile {
     pub(crate) fn wrap_pyfunction_names(&mut self) -> &HashSet<String> {
         self.wrap_pyfns
             .get_or_insert_with(|| extract_wrap_pyfunctions(&self.text))
+    }
+
+    /// Whether `line_1based` declares a binding initialized by calling a `next/font/*` loader
+    /// (e.g. `const inter = Inter({ subsets: ["latin"] });`).
+    pub(crate) fn is_next_font_decl(&mut self, line_1based: i64) -> bool {
+        let loaders = self
+            .next_font_loaders
+            .get_or_insert_with(|| extract_next_font_loaders(&self.text));
+        if loaders.is_empty() || line_1based < 1 {
+            return false;
+        }
+        let idx = (line_1based - 1) as usize;
+        let Some(&start) = self.line_starts.get(idx) else {
+            return false;
+        };
+        let end = self
+            .line_starts
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        let line = self.text[start..end].trim_end_matches(['\r', '\n']);
+        line_calls_font_loader(line, loaders)
     }
 }
 
@@ -380,11 +405,11 @@ fn line_has_pyo3_attr(line: &str, names: &[&str]) -> bool {
     })
 }
 
-/// Whether `#[pymodule]` or `#[pyfunction]` appears immediately above `line_1based`.
+/// Whether `#[pymodule]`, `#[pymodule_init]`, or `#[pyfunction]` appears immediately above `line_1based`.
 pub(crate) fn has_pyo3_fn_attr(file: &CachedFile, line_1based: i64) -> bool {
     rust_attr_lines_above(file, line_1based, MAX_ATTR_LINES)
         .iter()
-        .any(|l| line_has_pyo3_attr(l, &["pymodule", "pyfunction"]))
+        .any(|l| line_has_pyo3_attr(l, &["pymodule", "pymodule_init", "pyfunction"]))
 }
 
 struct EnclosingBlock {
@@ -694,7 +719,13 @@ fn extract_serde_clap_callbacks(text: &str) -> HashSet<String> {
             continue;
         }
         if body.contains("serde(") {
-            for key in ["default", "serialize_with", "deserialize_with", "with"] {
+            for key in [
+                "default",
+                "serialize_with",
+                "deserialize_with",
+                "with",
+                "skip_serializing_if",
+            ] {
                 let mut search = body;
                 while let Some(idx) = search.find(key) {
                     let prev_ok = idx == 0 || !is_ident_byte(search.as_bytes()[idx - 1]);
@@ -1058,42 +1089,297 @@ fn extract_patch_targets(text: &str, out: &mut HashSet<String>) {
     }
 }
 
-/// Scan indexed Python test files (bounded by count and total bytes) for `unittest.mock.patch`
-/// string targets. Returns an empty set immediately when `cache` has no root.
-pub(crate) fn scan_python_mock_patches(c: &Connection, cache: &SourceCache<'_>) -> HashSet<String> {
-    let mut targets = HashSet::new();
+/// Extract local loader names imported from `"next/font/..."` or `'next/font/...'`.
+fn extract_next_font_loaders(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if !text.contains("next/font/") {
+        return out;
+    }
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(after_import) = t
+            .strip_prefix("import ")
+            .or_else(|| t.strip_prefix("import\t"))
+        else {
+            continue;
+        };
+        if !after_import.contains("next/font/") {
+            continue;
+        }
+        let Some((clause, from_part)) = after_import.rsplit_once("from") else {
+            continue;
+        };
+        let mod_path = from_part
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'');
+        if !mod_path.starts_with("next/font/") {
+            continue;
+        }
+        let clause = clause.trim();
+        if let Some(after_open) = clause.strip_prefix('{') {
+            let inside = after_open.split('}').next().unwrap_or("");
+            for item in inside.split(',') {
+                let item = item.trim();
+                let item = item.strip_prefix("type ").map_or(item, str::trim_start);
+                let local = item
+                    .split_once(" as ")
+                    .map_or(item, |(_, alias)| alias)
+                    .trim();
+                if is_ident_str(local) {
+                    out.insert(local.to_string());
+                }
+            }
+        } else {
+            let default_part = clause.split(',').next().unwrap_or("").trim();
+            if is_ident_str(default_part) {
+                out.insert(default_part.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Whether `line` initializes a binding via `= <loader>(` for a `next/font/*` loader.
+fn line_calls_font_loader(line: &str, loaders: &HashSet<String>) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if bytes[i] == b'='
+            && !(i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>'))
+            && !(i + 1 < bytes.len() && matches!(bytes[i + 1], b'=' | b'>'))
+        {
+            let rhs = line[i + 1..].trim_start();
+            let end = rhs
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rhs.len());
+            let callee = &rhs[..end];
+            if loaders.contains(callee) && rhs[end..].trim_start().starts_with('(') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Python implicit references gathered in one bounded scan across indexed `.py` files.
+#[derive(Default)]
+pub(crate) struct PythonImplicitRefs {
+    /// Targets named in `unittest.mock.patch(...)` / `patch.object(...)` in test files.
+    pub(crate) mock_patched: HashSet<String>,
+    /// Function/method leaf names passed as `target=<name>` keyword arguments in prod files.
+    pub(crate) callback_targets: HashSet<String>,
+    /// Method names called via `self.<name>(` or `cls.<name>(` in prod files.
+    pub(crate) self_method_calls: HashSet<String>,
+}
+
+/// Mask `#` comments and single/triple-quoted string literals on a Python line, tracking
+/// multi-line triple-quote state across lines.
+fn py_code_bytes_multiline(line: &str, in_triple: &mut Option<u8>) -> Vec<u8> {
+    let src = line.as_bytes();
+    let mut out = vec![b' '; src.len()];
+    let mut i = 0;
+    while i < src.len() {
+        if let Some(q) = *in_triple {
+            if i + 2 < src.len() && src[i] == q && src[i + 1] == q && src[i + 2] == q {
+                *in_triple = None;
+                i += 3;
+            } else if src[i] == b'\\' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let b = src[i];
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            if i + 2 < src.len() && src[i + 1] == b && src[i + 2] == b {
+                *in_triple = Some(b);
+                i += 3;
+                continue;
+            }
+            let quote = b;
+            i += 1;
+            while i < src.len() {
+                if src[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if src[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out[i] = b;
+        i += 1;
+    }
+    out
+}
+
+/// Extract `target=<callback>` keyword arguments and `self.<method>(` / `cls.<method>(` calls
+/// from non-test Python source text.
+fn extract_py_callbacks_and_self_calls(
+    text: &str,
+    callback_targets: &mut HashSet<String>,
+    self_method_calls: &mut HashSet<String>,
+) {
+    let mut in_triple = None;
+    for line in text.lines() {
+        let has_target = line.contains("target");
+        let has_recv = line.contains("self.") || line.contains("cls.");
+        if in_triple.is_none()
+            && !has_target
+            && !has_recv
+            && !line.contains("\"\"\"")
+            && !line.contains("'''")
+        {
+            continue;
+        }
+        let code = py_code_bytes_multiline(line, &mut in_triple);
+        let len = code.len();
+        let mut i = 0;
+        while i < len {
+            let prev_ident = i > 0 && is_ident_byte(code[i - 1]);
+            // `target=<ident>` or `target=<obj>.<ident>` (not followed by `(`, not `==`).
+            if !prev_ident
+                && code[i..].starts_with(b"target")
+                && (i + 6 == len || !is_ident_byte(code[i + 6]))
+                && !(i > 0 && matches!(code[i - 1], b'.' | b'=' | b'!' | b'<' | b'>'))
+            {
+                let mut j = i + 6;
+                while j < len && matches!(code[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < len && code[j] == b'=' && !(j + 1 < len && code[j + 1] == b'=') {
+                    j += 1;
+                    while j < len && matches!(code[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    let expr_start = j;
+                    while j < len && (is_ident_byte(code[j]) || code[j] == b'.') {
+                        j += 1;
+                    }
+                    if j > expr_start {
+                        let mut k = j;
+                        while k < len && matches!(code[k], b' ' | b'\t') {
+                            k += 1;
+                        }
+                        if !(k < len && code[k] == b'(') {
+                            let expr = &line[expr_start..j];
+                            if let Some(leaf) = expr.rsplit('.').next()
+                                && is_ident_str(leaf)
+                                && !matches!(leaf, "None" | "True" | "False" | "lambda")
+                            {
+                                callback_targets.insert(leaf.to_string());
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            // `self.<method>(` or `cls.<method>(`
+            let recv_len = if !prev_ident && (i == 0 || code[i - 1] != b'.') {
+                if code[i..].starts_with(b"self.") {
+                    5
+                } else if code[i..].starts_with(b"cls.") {
+                    4
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if recv_len > 0 {
+                let name_start = i + recv_len;
+                let mut j = name_start;
+                while j < len && is_ident_byte(code[j]) {
+                    j += 1;
+                }
+                if j > name_start {
+                    let mut k = j;
+                    while k < len && matches!(code[k], b' ' | b'\t') {
+                        k += 1;
+                    }
+                    if k < len && code[k] == b'(' {
+                        self_method_calls.insert(line[name_start..j].to_string());
+                    }
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Scan indexed Python files (bounded by count and total bytes) for `unittest.mock.patch`
+/// targets in test files, and `target=` callbacks plus `self`/`cls.<method>()` calls in prod
+/// files. Returns empty sets immediately when `cache` has no root.
+pub(crate) fn scan_python_implicit_refs(
+    c: &Connection,
+    cache: &SourceCache<'_>,
+) -> PythonImplicitRefs {
+    let mut refs = PythonImplicitRefs::default();
     if !cache.has_root() {
-        return targets;
+        return refs;
     }
     let Ok(mut stmt) = c.prepare("SELECT path FROM files WHERE path LIKE '%.py' ORDER BY path")
     else {
-        return targets;
+        return refs;
     };
     let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-        return targets;
+        return refs;
     };
-    let mut scanned_files = 0usize;
+    let mut scanned_test_files = 0usize;
+    let mut scanned_prod_files = 0usize;
     let mut scanned_bytes = 0usize;
     for row in rows.flatten() {
-        if scanned_files >= MAX_MOCK_SCAN_FILES {
+        if scanned_bytes > MAX_MOCK_SCAN_BYTES {
             break;
         }
         let path = row.replace('\\', "/");
-        if !is_test_caller(&path, "<top-level>", "file", None) {
+        let is_test = is_test_caller(&path, "<top-level>", "file", None);
+        if is_test {
+            if scanned_test_files >= MAX_MOCK_SCAN_FILES {
+                continue;
+            }
+        } else if scanned_prod_files >= MAX_MOCK_SCAN_FILES {
             continue;
         }
         let Some((text, bytes)) = cache.read_uncached(&path) else {
             continue;
         };
-        scanned_files += 1;
         scanned_bytes = scanned_bytes.saturating_add(bytes);
         if scanned_bytes > MAX_MOCK_SCAN_BYTES {
             break;
         }
-        if !text.contains("patch") {
-            continue;
+        if is_test {
+            scanned_test_files += 1;
+            if text.contains("patch") {
+                extract_patch_targets(&text, &mut refs.mock_patched);
+            }
+        } else {
+            scanned_prod_files += 1;
+            if text.contains("target") || text.contains("self.") || text.contains("cls.") {
+                extract_py_callbacks_and_self_calls(
+                    &text,
+                    &mut refs.callback_targets,
+                    &mut refs.self_method_calls,
+                );
+            }
         }
-        extract_patch_targets(&text, &mut targets);
     }
-    targets
+    refs
 }

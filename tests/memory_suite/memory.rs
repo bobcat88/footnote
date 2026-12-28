@@ -4,6 +4,9 @@ use std::{fs, path::Path};
 
 use crate::common;
 
+#[path = "../support/skip.rs"]
+mod test_skip;
+
 fn cmd(db: &Path, args: &[&str]) -> Command {
     let mut c = common::cli_cmd_for_db(db);
     c.args(args);
@@ -696,6 +699,7 @@ fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_availabl
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/models/minilm")
         });
     if !model.join("manifest.json").is_file() {
+        test_skip::skip("minilm model fixture missing (or FOOTNOTE_TEST_MODEL)");
         return;
     }
     let dir = tempfile::tempdir().unwrap();

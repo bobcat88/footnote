@@ -1071,27 +1071,33 @@ pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
     match l {
         Lang::Rust => rust_use(text),
         Lang::Ts | Lang::Tsx | Lang::Js => {
-            // The module is the last string: an import name can be a string too (`import { "a-b" as c } from "m"`).
-            let q = match text.chars().last().filter(|c| matches!(c, '"' | '\'')) {
-                Some(end) => text[..text.len() - 1].rfind(end),
-                None => text.find(['"', '\'']),
-            };
-            let Some(q) = q else {
-                return vec![];
-            };
-            let module = text[q + 1..].trim_end_matches(['"', '\'']).to_string();
-            let clause = text[..q].trim().trim_start_matches("import").trim_start();
+            let clause = text
+                .strip_prefix("import")
+                .filter(|r| {
+                    r.starts_with(|c: char| {
+                        c.is_whitespace() || matches!(c, '{' | '*' | '"' | '\'')
+                    })
+                })
+                .unwrap_or(text)
+                .trim_start();
             // `import type X` / `import type {..}` drops `type`; `import typeFoo` binds `typeFoo`.
             let clause = match clause.strip_prefix("type") {
                 Some(rest)
                     if rest.starts_with(|c: char| c.is_whitespace() || c == '{' || c == '*') =>
                 {
-                    rest
+                    rest.trim_start()
                 }
                 _ => clause,
             };
-            let clause = clause.trim().trim_end_matches("from").trim();
-            clause
+            if let Some(binding) = parse_ts_import_require(clause) {
+                return vec![binding];
+            }
+            let Some((binding_clause, module)) = find_js_from_module(clause) else {
+                return vec![];
+            };
+            let module = module.to_string();
+            binding_clause
+                .trim()
                 .replace(['{', '}'], ",")
                 .split(',')
                 .filter_map(|p| {
@@ -1299,3 +1305,165 @@ pub(super) const RUST_STD: &[&str] = &[
 
 pub(super) const PY_STDLIB: &str = "abc argparse array ast asyncio atexit base64 binascii bisect builtins bz2 calendar cmath cmd code codecs collections colorsys concurrent configparser contextlib contextvars copy csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest email encodings enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http imaplib importlib inspect io ipaddress itertools json keyword linecache locale logging lzma mailbox marshal math mimetypes mmap msvcrt multiprocessing netrc numbers operator optparse os pathlib pdb pickle pkgutil platform plistlib poplib posixpath pprint profile pstats pty pwd queue random re readline reprlib resource runpy sched secrets select selectors shelve shlex shutil signal site smtplib socket socketserver sqlite3 ssl stat statistics string struct subprocess sys sysconfig syslog tarfile tempfile termios textwrap threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle types typing unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo __future__";
 pub(super) const NODE_BUILTINS: &str = "assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads zlib";
+
+fn scan_js_quoted(s: &str) -> Option<(&str, usize)> {
+    let quote = s.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut escaped = false;
+    for (idx, ch) in s[1..].char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some((&s[1..1 + idx], idx + 2));
+        }
+    }
+    None
+}
+
+fn parse_ts_import_require(clause: &str) -> Option<(String, String)> {
+    let (lhs, rhs) = clause.split_once('=')?;
+    let name = lhs.trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    {
+        return None;
+    }
+    let after_req = rhs.trim_start().strip_prefix("require")?.trim_start();
+    let after_paren = after_req.strip_prefix('(')?.trim_start();
+    let (module, end) = scan_js_quoted(after_paren)?;
+    if after_paren[end..].trim() != ")" || module.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), module.to_string()))
+}
+
+fn find_js_from_module(clause: &str) -> Option<(&str, &str)> {
+    let mut brace_depth = 0usize;
+    let mut skip_until = 0usize;
+    for (i, ch) in clause.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                let (_, len) = scan_js_quoted(&clause[i..])?;
+                skip_until = i + len;
+            }
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            'f' if brace_depth == 0 && clause[i..].starts_with("from") => {
+                let before_ok = clause[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+                if before_ok {
+                    let after_from = clause[i + 4..].trim_start();
+                    if let Some((module, _)) = scan_js_quoted(after_from) {
+                        return Some((&clause[..i], module));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(bound: &str, module: &str) -> (String, String) {
+        (bound.to_string(), module.to_string())
+    }
+
+    #[test]
+    fn bindings_handles_import_attributes_and_ts_require() {
+        assert_eq!(
+            bindings(
+                Lang::Js,
+                r#"import cfg from "./config.json" with { type: "json" };"#
+            ),
+            vec![pair("cfg", "./config.json")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                "import cfg from './config.json' assert { type: 'json' };"
+            ),
+            vec![pair("cfg", "./config.json")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                "import {\n  a,\n  b as c,\n} from \"./data.json\" with {\n  type: \"json\",\n  note: \"x}\\\"y\"\n};"
+            ),
+            vec![pair("a", "./data.json"), pair("c", "./data.json")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                r#"import { "from" as f } from "./m.json" with { type: "json" };"#
+            ),
+            vec![pair("f", "./m.json")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                r#"import type { Config } from "./config.json" with { type: "json" };"#
+            ),
+            vec![pair("Config", "./config.json")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                r#"import cfg from "./a\"b.json" with { type: "json" };"#
+            ),
+            vec![pair("cfg", r#"./a\"b.json"#)]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Js,
+                r#"import "./side-effect.json" with { type: "json" };"#
+            ),
+            vec![]
+        );
+        assert_eq!(
+            bindings(Lang::Ts, r#"import fs = require("./x")"#),
+            vec![pair("fs", "./x")]
+        );
+        assert_eq!(
+            bindings(Lang::Ts, "import fs = require( './x' );"),
+            vec![pair("fs", "./x")]
+        );
+        assert_eq!(
+            bindings(Lang::Ts, r#"import typeFoo = require("./x");"#),
+            vec![pair("typeFoo", "./x")]
+        );
+        assert_eq!(
+            bindings(Lang::Ts, r#"import { a } from "./x=require('y')";"#),
+            vec![pair("a", "./x=require('y')")]
+        );
+    }
+
+    #[test]
+    fn bindings_handles_from_ident_and_unicode() {
+        assert_eq!(
+            bindings(Lang::Js, r#"import from from "./m""#),
+            vec![pair("from", "./m")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                "import café from \"./café.json\" with { type: \"json\" }"
+            ),
+            vec![pair("café", "./café.json")]
+        );
+    }
+}

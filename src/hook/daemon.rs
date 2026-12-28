@@ -372,6 +372,14 @@ pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
             STARTUPINFOW,
         },
     };
+    anyhow::ensure!(
+        command.get_envs().next().is_none(),
+        "background command cannot set environment overrides on Windows"
+    );
+    anyhow::ensure!(
+        command.get_current_dir().is_none(),
+        "background command cannot set a working directory override on Windows"
+    );
     let exe: Vec<u16> = command.get_program().encode_wide().chain(Some(0)).collect();
     let mut line = windows_arg(command.get_program());
     for arg in command.get_args() {
@@ -524,7 +532,7 @@ pub(crate) fn spawn_memory_backfill_if_needed(state: &Path) -> bool {
         return false;
     };
     let mut cmd = Command::new(exe);
-    cmd.args(["hook", "embed"]).env("FOOTNOTE_STATE_DIR", state);
+    cmd.args(["hook", "embed"]);
     spawn_background(&mut cmd).is_ok()
 }
 
@@ -580,8 +588,11 @@ pub(super) fn spawn_resident_daemon(s: &Settings, db: &Path) -> Result<()> {
 
 /// Start the daemon for the next prompts. A failed spawn (a locked or just-replaced executable, a process limit) is logged
 /// and dropped: the prompt in hand is still answered from the local database (#531).
-fn start_daemon_or_log(s: &Settings, db: &Path) {
-    best_effort_spawn(|| spawn_resident_daemon(s, db), log_spawn_failure);
+fn start_daemon_or_log(state: &Path, s: &Settings, db: &Path) {
+    best_effort_spawn(
+        || spawn_resident_daemon(s, db),
+        |e| log_spawn_failure(state, e),
+    );
 }
 
 pub(super) fn best_effort_spawn(
@@ -594,17 +605,15 @@ pub(super) fn best_effort_spawn(
 }
 
 /// One `hook.log` line: the time and the outer error only, like `hook::log_line`, so no path or user text lands in it.
-fn log_spawn_failure(e: &anyhow::Error) {
-    let Ok(state) = crate::state::state_dir() else {
-        return;
-    };
+fn log_spawn_failure(state: &Path, e: &anyhow::Error) {
     let dir = state.join("memory-hook");
     if crate::state::ensure_private_dir(&dir).is_ok() {
         let line = format!(
             "{} resident daemon spawn failed: {e}",
             time::OffsetDateTime::now_utc().unix_timestamp()
         );
-        let _ = crate::state::append_line(&dir.join("hook.log"), &line);
+        let _ =
+            crate::state::append_line_capped(&dir.join("hook.log"), &line, crate::state::LOG_CAP);
     }
 }
 
@@ -756,7 +765,7 @@ pub(super) fn recall_and_skills_pipelined(
         recall_limit,
         prompt,
         seen,
-        || start_daemon_or_log(s, db),
+        || start_daemon_or_log(state, s, db),
     )
 }
 
@@ -839,6 +848,7 @@ pub(super) fn recall_and_skills_pipelined_with(
 }
 
 pub(super) fn recall(
+    state: &Path,
     s: &Settings,
     db: &Path,
     project: &str,
@@ -846,12 +856,14 @@ pub(super) fn recall(
     anchors: &[String],
     limit: usize,
 ) -> Result<Value> {
-    recall_with(s, db, project, query, anchors, limit, || {
-        start_daemon_or_log(s, db)
+    recall_with(state, s, db, project, query, anchors, limit, || {
+        start_daemon_or_log(state, s, db)
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recall_with(
+    state: &Path,
     s: &Settings,
     db: &Path,
     project: &str,
@@ -861,6 +873,7 @@ pub(super) fn recall_with(
     start_daemon: impl FnOnce(),
 ) -> Result<Value> {
     recall_with_skip(
+        state,
         s,
         db,
         project,
@@ -874,6 +887,7 @@ pub(super) fn recall_with(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recall_with_skip(
+    state: &Path,
     s: &Settings,
     db: &Path,
     project: &str,
@@ -885,11 +899,11 @@ pub(super) fn recall_with_skip(
 ) -> Result<Value> {
     if s.resident && !s.models.is_empty() {
         let args = recall_args(s, project, query, anchors, limit);
-        let bp = db.parent().map(|st| backoff_path(st, db));
+        let bp = backoff_path(state, db);
         // A stalled daemon must not hold up the user's prompt or keep its connection open.
         match probe_daemon_with_backoff(
             db,
-            bp.as_deref(),
+            Some(&bp),
             DAEMON_PROBE_TIMEOUT,
             skip_until_ms,
             daemon_now_ms(),
@@ -1249,5 +1263,77 @@ mod resident_wanted_tests {
         assert_eq!(read_backoff_until(&bp, unix_now), 0);
         assert!(!bp.exists());
         assert_eq!(fs::read_to_string(&pid_file).unwrap(), "12345");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spawn_background_rejects_env_and_cwd_overrides() {
+        let t = tempfile::tempdir().unwrap();
+        let mut with_env = Command::new("nonexistent-footnote-test-exe");
+        with_env.env("FOOTNOTE_STATE_DIR", t.path());
+        let env_err = spawn_background(&mut with_env).unwrap_err().to_string();
+        assert!(env_err.contains("environment"), "{env_err}");
+
+        let mut with_cwd = Command::new("nonexistent-footnote-test-exe");
+        with_cwd.current_dir(t.path());
+        let cwd_err = spawn_background(&mut with_cwd).unwrap_err().to_string();
+        assert!(cwd_err.contains("working directory"), "{cwd_err}");
+    }
+
+    #[test]
+    fn spawn_failure_logs_to_state_and_rotates_past_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let dir = state.join("memory-hook");
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("hook.log");
+        let old = dir.join("hook.log.old");
+        let initial = vec![b'x'; crate::state::LOG_CAP as usize + 1];
+        fs::write(&log, &initial).unwrap();
+
+        log_spawn_failure(&state, &anyhow::anyhow!("spawn boom"));
+
+        assert_eq!(fs::read(&old).unwrap().len(), initial.len());
+        let active = fs::read_to_string(&log).unwrap();
+        assert!(
+            active.contains("resident daemon spawn failed: spawn boom"),
+            "{active}"
+        );
+        assert!(active.len() < 256, "{active}");
+    }
+
+    #[test]
+    fn recall_with_skip_uses_state_backoff_path_not_db_parent() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let db_dir = t.path().join("custom-db");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&db_dir).unwrap();
+        let db = db_dir.join("memory.db");
+        let conn = crate::app::open(&db, true).unwrap();
+        drop(conn);
+
+        let state_bp = backoff_path(&state, &db);
+        write_backoff_until(&state_bp, unix_now_ms() + DAEMON_STALL_BACKOFF_MS);
+        let s = Settings {
+            resident: true,
+            models: vec!["test-model".into()],
+            ..Default::default()
+        };
+        let skip = AtomicU64::new(0);
+        let started = std::cell::Cell::new(false);
+
+        recall_with_skip(&state, &s, &db, "proj", "query", &[], 4, &skip, || {
+            started.set(true);
+        })
+        .unwrap();
+
+        assert!(
+            !started.get(),
+            "active backoff under state must short-circuit as Stalled instead of spawning"
+        );
+        assert!(skip.load(Ordering::Relaxed) > 0);
+        assert!(!backoff_path(&db_dir, &db).exists());
+        assert!(state_bp.is_file());
     }
 }

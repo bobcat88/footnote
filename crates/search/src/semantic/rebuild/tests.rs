@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../../tests/support/skip.rs"]
+mod test_skip;
+
 /// Live heap bytes of the current thread, counted by a global allocator, so a test can read how much
 /// text a rebuild holds at once (#1118). Thread-local, so parallel tests do not disturb each other.
 mod heap {
@@ -170,6 +174,7 @@ fn bulk_rebuild_allocates_only_passage_session_and_zero_work_still_verifies() {
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models/minilm");
     if !fixture.join("manifest.json").is_file() {
+        test_skip::skip("minilm model fixture missing");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -287,6 +292,7 @@ fn needs_rebuild_covers_clean_dirty_and_manifest_cases() {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models/minilm")
         });
     if !fixture.join("manifest.json").is_file() {
+        test_skip::skip("minilm model fixture missing");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -405,6 +411,7 @@ fn zero_work_rebuild_and_needs_rebuild_acquire_no_write_locks() {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models/minilm")
         });
     if !fixture.join("manifest.json").is_file() {
+        test_skip::skip("minilm model fixture missing");
         return;
     }
     let t = tempfile::tempdir().unwrap();

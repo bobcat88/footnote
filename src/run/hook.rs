@@ -1300,6 +1300,9 @@ mod w4a_hook_tests {
 
     #[test]
     fn log_hook_decision_refuses_links() {
+        #[allow(clippy::duplicate_mod)]
+        #[path = "../../../../tests/support/skip.rs"]
+        mod test_skip;
         let decision = HookDecision::Pass("not-covered");
 
         // Linked `usage` directory: target directory must remain empty.
@@ -1345,6 +1348,8 @@ mod w4a_hook_tests {
         if link_file(&target_file, &usage.join(LEAN_HOOK_LOG)) {
             log_hook_decision(t2.path(), "claude-code", "Bash", Some("cargo"), &decision);
             assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep\n");
+        } else {
+            test_skip::skip("OS did not grant file symlink permission");
         }
 
         let t3 = tempfile::tempdir().unwrap();
@@ -1359,6 +1364,8 @@ mod w4a_hook_tests {
             log_hook_decision(t3.path(), "claude-code", "Bash", Some("cargo"), &decision);
             assert_eq!(fs::read_to_string(&target_old).unwrap(), "keep-old\n");
             assert_eq!(fs::metadata(&log3).unwrap().len(), initial.len() as u64);
+        } else {
+            test_skip::skip("OS did not grant file symlink permission");
         }
     }
 

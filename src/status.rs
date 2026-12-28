@@ -126,8 +126,9 @@ fn embedding_device(state: &Path) -> Value {
 }
 
 /// Repeated recent failures with a one-line verdict, so a silent breakage (#515: every embed failed for a day) shows up.
+/// Caller validation / not-found rejections are reported separately in `client_errors` instead of `summary`/`steps` (#1169).
 fn failing(state: &Path) -> Value {
-    let steps = footnote_core::metrics::recent_failures(state);
+    let (steps, client_errors) = footnote_core::metrics::recent_failures_split(state);
     let summary = match steps.as_slice() {
         [] => Value::Null,
         [one] => json!(format!(
@@ -142,7 +143,11 @@ fn failing(state: &Path) -> Value {
             many[0]["step"].as_str().unwrap_or("?")
         )),
     };
-    json!({"summary": summary, "steps": steps})
+    let mut out = json!({"summary": summary, "steps": steps});
+    if !client_errors.is_empty() {
+        out["client_errors"] = json!(client_errors);
+    }
+    out
 }
 
 const PROBE_CACHE_FILE: &str = "code-indexers-cache.json";
@@ -1378,5 +1383,49 @@ exit 1
             res["products"]["memory"]["recall"],
             format!("keyword only: model folder {} is missing", model.display())
         );
+    }
+
+    #[test]
+    fn failing_separates_client_errors_from_server_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let now = footnote_core::now_ms();
+        let row = |span: &str, t: u64, ok: bool, kind: Option<&str>| {
+            let mut v = json!({"span": span, "t": t, "pid": 1, "ms": 1.0, "ok": ok});
+            if let Some(k) = kind {
+                v["err_kind"] = json!(k);
+            }
+            v.to_string()
+        };
+        let mut lines: Vec<String> = (0..5)
+            .map(|i| row("mcp.footnote_code", now - i, false, Some("invalid_input")))
+            .collect();
+        lines.extend(
+            (0..2).map(|i| row("mcp.footnote_code", now - 10 - i, false, Some("not_found"))),
+        );
+        lines.extend((0..29).map(|i| row("mcp.footnote_code", now - 20 - i, true, None)));
+        std::fs::write(state.join("metrics.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let only_client = failing(state);
+        assert!(only_client["summary"].is_null(), "{only_client}");
+        assert_eq!(only_client["steps"], json!([]), "{only_client}");
+        assert_eq!(
+            only_client["client_errors"],
+            json!([{"step": "mcp.footnote_code", "count": 7, "runs": 36}]),
+            "{only_client}"
+        );
+
+        // Once 3 real internal failures occur, only those appear in `summary`/`steps`.
+        lines.extend(
+            (0..3).map(|i| row("mcp.footnote_code", now - 100 - i, false, Some("internal"))),
+        );
+        std::fs::write(state.join("metrics.jsonl"), lines.join("\n") + "\n").unwrap();
+        let mixed = failing(state);
+        assert_eq!(
+            mixed["summary"], "mcp.footnote_code failed 3 of 39 times in the last 24 hours",
+            "{mixed}"
+        );
+        assert_eq!(mixed["steps"][0]["failed"], 3, "{mixed}");
+        assert_eq!(mixed["client_errors"][0]["count"], 7, "{mixed}");
     }
 }

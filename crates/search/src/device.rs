@@ -124,14 +124,18 @@ pub fn gpu_plugin_receipt_path(state: &Path) -> PathBuf {
 
 /// Why the company policy forbids the GPU add-on (`plugins` rules, #388), or `None` when it does not. An unreadable policy
 /// forbids it.
-fn plugin_policy_refusal() -> Option<String> {
-    footnote_core::plugin_verify::check_plugin_policy(GPU_PLUGIN_ID)
+fn plugin_policy_refusal_at(policy_file: Option<PathBuf>) -> Option<String> {
+    footnote_core::plugin_verify::check_plugin_policy_at(policy_file, GPU_PLUGIN_ID)
         .err()
         .map(|e| e.to_string())
 }
 
 fn policy_gpu_disabled_reason() -> Option<&'static str> {
-    match footnote_core::config::policy() {
+    policy_gpu_disabled_reason_at(footnote_core::config::policy_path())
+}
+
+fn policy_gpu_disabled_reason_at(policy_file: Option<PathBuf>) -> Option<&'static str> {
+    match footnote_core::config::policy_arc_at(policy_file.clone()) {
         Err(_) => return Some("disabled by company policy (unreadable)"),
         Ok(policy)
             if policy
@@ -142,7 +146,7 @@ fn policy_gpu_disabled_reason() -> Option<&'static str> {
         }
         Ok(_) => {}
     }
-    match footnote_core::plugin_verify::check_plugin_policy(GPU_PLUGIN_ID) {
+    match footnote_core::plugin_verify::check_plugin_policy_at(policy_file, GPU_PLUGIN_ID) {
         Err(footnote_core::plugin_verify::PolicyRefusal::Unreadable(_)) => {
             Some("disabled by company policy (unreadable)")
         }
@@ -165,8 +169,12 @@ pub fn gpu_disabled_by_setting() -> bool {
 
 /// Whether GPU embedding is disabled by environment variable, company policy, or `library.embed_gpu = false` in `state`.
 pub fn gpu_disabled_in(state: &Path) -> bool {
+    gpu_disabled_in_at(state, footnote_core::config::policy_path())
+}
+
+fn gpu_disabled_in_at(state: &Path, policy_file: Option<PathBuf>) -> bool {
     disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref())
-        || policy_gpu_disabled_reason().is_some()
+        || policy_gpu_disabled_reason_at(policy_file).is_some()
         || gpu_disabled_in_settings(state)
 }
 
@@ -177,16 +185,20 @@ fn gpu_disabled_in_settings(state: &Path) -> bool {
 }
 
 /// The reason from the environment variable or company policy alone: no state folder is known.
-fn env_or_policy_reason() -> Option<String> {
+fn env_or_policy_reason_at(policy_file: Option<PathBuf>) -> Option<String> {
     if disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref()) {
         return Some("FOOTNOTE_EMBED_DEVICE=cpu".into());
     }
-    policy_gpu_disabled_reason().map(Into::into)
+    policy_gpu_disabled_reason_at(policy_file).map(Into::into)
 }
 
 /// Human-readable reason when GPU embedding is turned off by env var, company policy, or user setting.
 pub fn disabled_reason(state: &Path) -> Option<String> {
-    if let Some(reason) = env_or_policy_reason() {
+    disabled_reason_at(state, footnote_core::config::policy_path())
+}
+
+fn disabled_reason_at(state: &Path, policy_file: Option<PathBuf>) -> Option<String> {
+    if let Some(reason) = env_or_policy_reason_at(policy_file) {
         return Some(reason);
     }
     if gpu_disabled_in_settings(state) {
@@ -288,6 +300,10 @@ pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
 
 /// `gpu_backend_in`; with `warn`, the caller that is about to load the module hears on stderr why it will not.
 fn backend_in(state: &Path, warn: bool) -> Option<PathBuf> {
+    backend_in_at(state, warn, footnote_core::config::policy_path())
+}
+
+fn backend_in_at(state: &Path, warn: bool, policy_file: Option<PathBuf>) -> Option<PathBuf> {
     let path = std::path::absolute(gpu_module_path(state)).ok()?;
     footnote_core::no_links(&path).ok()?;
     let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -295,7 +311,7 @@ fn backend_in(state: &Path, warn: bool) -> Option<PathBuf> {
         return None;
     }
     // The policy is read on every call, before the cached hash check, so a rule added after install applies at once.
-    if let Some(why) = plugin_policy_refusal() {
+    if let Some(why) = plugin_policy_refusal_at(policy_file) {
         if warn {
             eprintln!(
                 "footnote: not loading the GPU backend at {}: {why}; embedding on the CPU",
@@ -520,13 +536,18 @@ pub fn off_reason() -> Option<String> {
         gpu_installed()
             || (BULK.load(Ordering::Relaxed) && prefer_rocm() && crate::gguf_runtime_ready()),
         footnote_core::state::state_dir().ok().as_deref(),
+        footnote_core::config::policy_path(),
     )
 }
 
-fn off_reason_in(installed: bool, state: Option<&Path>) -> Option<String> {
+fn off_reason_in(
+    installed: bool,
+    state: Option<&Path>,
+    policy_file: Option<PathBuf>,
+) -> Option<String> {
     let off = match state {
-        Some(state) => disabled_reason(state),
-        None => env_or_policy_reason(),
+        Some(state) => disabled_reason_at(state, policy_file),
+        None => env_or_policy_reason_at(policy_file),
     };
     off.or_else(|| (!installed).then(|| NOT_INSTALLED.into()))
 }
@@ -836,45 +857,48 @@ mod tests {
         file
     }
 
-    /// A temporary state folder and a company policy file (absent until written), set for the test's duration.
-    fn state_with_policy() -> (tempfile::TempDir, PathBuf, PathBuf, PolicyEnvGuard) {
+    /// A temporary state folder and a company policy file path (absent until written).
+    fn state_with_policy() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let state = temp.path().canonicalize().unwrap().join("state");
         std::fs::create_dir_all(&state).unwrap();
         let policy = temp.path().join("policy.json");
-        let guard = PolicyEnvGuard::set(&policy);
-        (temp, state, policy, guard)
+        (temp, state, policy)
+    }
+
+    fn gpu_backend_in_at(state: &Path, policy: &Path) -> Option<PathBuf> {
+        backend_in_at(state, false, Some(policy.to_path_buf()))
     }
 
     #[test]
     fn the_vulkan_module_is_found_only_where_it_is_installed() {
-        let (_t, state, _policy, _g) = state_with_policy();
-        assert_eq!(gpu_backend_in(&state), None);
+        let (_t, state, policy) = state_with_policy();
+        assert_eq!(gpu_backend_in_at(&state, &policy), None);
         let file = install_module(&state, b"module");
-        assert_eq!(gpu_backend_in(&state), Some(file.clone()));
+        assert_eq!(gpu_backend_in_at(&state, &policy), Some(file.clone()));
         // A second call with the module unchanged gives the same answer from the cached check.
-        assert_eq!(gpu_backend_in(&state), Some(file));
+        assert_eq!(gpu_backend_in_at(&state, &policy), Some(file));
     }
 
     #[test]
     fn a_vulkan_module_that_differs_from_its_recorded_hash_is_not_loaded() {
-        let (_t, state, _policy, _g) = state_with_policy();
+        let (_t, state, policy) = state_with_policy();
         let file = install_module(&state, b"module");
-        assert_eq!(gpu_backend_in(&state), Some(file.clone()));
+        assert_eq!(gpu_backend_in_at(&state, &policy), Some(file.clone()));
         std::fs::write(&file, b"another module").unwrap();
-        assert_eq!(gpu_backend_in(&state), None);
+        assert_eq!(gpu_backend_in_at(&state, &policy), None);
     }
 
     #[test]
     fn a_vulkan_module_without_a_matching_receipt_is_not_loaded() {
-        let (_t, state, _policy, _g) = state_with_policy();
+        let (_t, state, policy) = state_with_policy();
         let file = install_module(&state, b"module");
         let sum = footnote_core::hash(b"module");
         let engine = env!("CARGO_PKG_VERSION");
-        assert_eq!(gpu_backend_in(&state), Some(file.clone()));
+        assert_eq!(gpu_backend_in_at(&state, &policy), Some(file.clone()));
 
         std::fs::remove_file(gpu_plugin_receipt_path(&state)).unwrap();
-        assert_eq!(gpu_backend_in(&state), None, "missing receipt");
+        assert_eq!(gpu_backend_in_at(&state, &policy), None, "missing receipt");
 
         let other_sum = footnote_core::hash(b"other");
         let bad = [
@@ -909,19 +933,23 @@ mod tests {
         ];
         for (what, version, abi, platform, sha) in bad {
             write_receipt(&state, version, abi, platform, sha);
-            assert_eq!(gpu_backend_in(&state), None, "{what} mismatch");
+            assert_eq!(gpu_backend_in_at(&state, &policy), None, "{what} mismatch");
             let (r, _) = read_gpu_receipt(&state).unwrap();
             let why = check_gpu_receipt(&r, &sum).unwrap_err();
             assert!(why.contains(what), "{what}: {why}");
         }
 
         std::fs::write(gpu_plugin_receipt_path(&state), "{not json").unwrap();
-        assert_eq!(gpu_backend_in(&state), None, "malformed receipt");
+        assert_eq!(
+            gpu_backend_in_at(&state, &policy),
+            None,
+            "malformed receipt"
+        );
 
         // The matching receipt again: loaded, and the file was never rewritten by a load.
         write_receipt(&state, engine, PLUGIN_ABI_VERSION, current_platform(), &sum);
         let before = std::fs::read(gpu_plugin_receipt_path(&state)).unwrap();
-        assert_eq!(gpu_backend_in(&state), Some(file));
+        assert_eq!(gpu_backend_in_at(&state, &policy), Some(file));
         assert_eq!(
             std::fs::read(gpu_plugin_receipt_path(&state)).unwrap(),
             before
@@ -930,19 +958,19 @@ mod tests {
 
     #[test]
     fn a_policy_forbidding_the_plugin_after_install_stops_the_load() {
-        let (_t, state, policy, _g) = state_with_policy();
+        let (_t, state, policy) = state_with_policy();
         let file = install_module(&state, b"module");
-        assert_eq!(gpu_backend_in(&state), Some(file.clone()));
-        assert!(!gpu_disabled_in(&state));
+        assert_eq!(gpu_backend_in_at(&state, &policy), Some(file.clone()));
+        assert!(!gpu_disabled_in_at(&state, Some(policy.clone())));
         for rule in [
             r#"{"plugins": {"gpu-vulkan": {"action": "forbid", "reason": "managed"}}}"#,
             r#"{"plugins": {"*": {"action": "forbid"}}}"#,
             r#"{"plugins": {"gpu-vulkan": {"action": "maybe"}}}"#,
         ] {
             std::fs::write(&policy, rule).unwrap();
-            assert_eq!(gpu_backend_in(&state), None, "{rule}");
-            assert!(gpu_disabled_in(&state), "{rule}");
-            let reason = disabled_reason(&state).unwrap();
+            assert_eq!(gpu_backend_in_at(&state, &policy), None, "{rule}");
+            assert!(gpu_disabled_in_at(&state, Some(policy.clone())), "{rule}");
+            let reason = disabled_reason_at(&state, Some(policy.clone())).unwrap();
             assert!(reason.contains("policy"), "{rule}: {reason}");
         }
         std::fs::write(
@@ -950,18 +978,18 @@ mod tests {
             r#"{"plugins": {"gpu-vulkan": {"action": "allow"}}}"#,
         )
         .unwrap();
-        assert_eq!(gpu_backend_in(&state), Some(file));
+        assert_eq!(gpu_backend_in_at(&state, &policy), Some(file));
     }
 
     #[test]
     fn a_vulkan_module_with_no_recorded_hash_is_not_loaded() {
-        let (_t, state, _policy, _g) = state_with_policy();
+        let (_t, state, policy) = state_with_policy();
         let file = gpu_module_path(&state);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"module").unwrap();
-        assert_eq!(gpu_backend_in(&state), None);
+        assert_eq!(gpu_backend_in_at(&state, &policy), None);
         std::fs::write(gpu_module_hash_path(&file), "not a hash").unwrap();
-        assert_eq!(gpu_backend_in(&state), None);
+        assert_eq!(gpu_backend_in_at(&state, &policy), None);
     }
 
     #[test]
@@ -1009,36 +1037,6 @@ mod tests {
         assert_eq!(gpu_backend_in(&state), None);
     }
 
-    struct PolicyEnvGuard {
-        prev: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl PolicyEnvGuard {
-        fn set(path: &Path) -> Self {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::env::var_os("FOOTNOTE_POLICY_FILE");
-            // SAFETY: serialized by `LOCK` across tests in this module.
-            unsafe {
-                std::env::set_var("FOOTNOTE_POLICY_FILE", path);
-            }
-            Self { prev, _lock: lock }
-        }
-    }
-
-    impl Drop for PolicyEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: serialized by `LOCK` across tests in this module.
-            unsafe {
-                match &self.prev {
-                    Some(v) => std::env::set_var("FOOTNOTE_POLICY_FILE", v),
-                    None => std::env::remove_var("FOOTNOTE_POLICY_FILE"),
-                }
-            }
-        }
-    }
-
     #[test]
     fn gpu_policy_lock_overrides_malformed_library_settings() {
         let temp = tempfile::tempdir().unwrap();
@@ -1052,10 +1050,9 @@ mod tests {
             r#"{"library.embed_gpu": {"value": false, "reason": "managed"}}"#,
         )
         .unwrap();
-        let _guard = PolicyEnvGuard::set(&policy_path);
 
-        assert!(gpu_disabled_in(&state));
-        let reason = disabled_reason(&state).expect("expected policy reason");
+        assert!(gpu_disabled_in_at(&state, Some(policy_path.clone())));
+        let reason = disabled_reason_at(&state, Some(policy_path)).expect("expected policy reason");
         assert!(reason.contains("policy"), "unexpected reason: {reason}");
     }
 
@@ -1067,10 +1064,9 @@ mod tests {
 
         let policy_path = temp.path().join("policy.json");
         std::fs::write(&policy_path, "{not json").unwrap();
-        let _guard = PolicyEnvGuard::set(&policy_path);
 
-        assert!(gpu_disabled_in(&state));
-        let reason = disabled_reason(&state).expect("expected policy reason");
+        assert!(gpu_disabled_in_at(&state, Some(policy_path.clone())));
+        let reason = disabled_reason_at(&state, Some(policy_path)).expect("expected policy reason");
         assert!(reason.contains("policy"), "unexpected reason: {reason}");
     }
 
@@ -1085,11 +1081,11 @@ mod tests {
             r#"{"library.embed_gpu": {"value": false, "reason": "managed"}}"#,
         )
         .unwrap();
-        let _guard = PolicyEnvGuard::set(&policy_path);
 
         for installed in [false, true] {
             for state in [Some(state.as_path()), None] {
-                let reason = off_reason_in(installed, state).expect("expected a reason");
+                let reason = off_reason_in(installed, state, Some(policy_path.clone()))
+                    .expect("expected a reason");
                 assert!(reason.contains("policy"), "unexpected reason: {reason}");
             }
         }
@@ -1100,10 +1096,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let policy_path = temp.path().join("policy.json");
         std::fs::write(&policy_path, "{}").unwrap();
-        let _guard = PolicyEnvGuard::set(&policy_path);
         if std::env::var_os("FOOTNOTE_EMBED_DEVICE").is_none() {
-            assert_eq!(off_reason_in(true, None), None);
-            assert_eq!(off_reason_in(false, None).as_deref(), Some(NOT_INSTALLED));
+            assert_eq!(off_reason_in(true, None, Some(policy_path.clone())), None);
+            assert_eq!(
+                off_reason_in(false, None, Some(policy_path)).as_deref(),
+                Some(NOT_INSTALLED)
+            );
         }
     }
 
@@ -1237,8 +1235,6 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let empty_state = tmp.path().canonicalize().unwrap().join("empty-state");
             std::fs::create_dir_all(&empty_state).unwrap();
-            let policy = tmp.path().join("no-policy.json");
-            let _guard = PolicyEnvGuard::set(&policy);
             match mode.as_str() {
                 "valid" => {
                     let expected = std::path::absolute(gpu_module_path(&empty_state)).unwrap();
@@ -1268,7 +1264,7 @@ mod tests {
                 ])
                 .env(CHILD, mode)
                 .env_remove("FOOTNOTE_EMBED_DEVICE")
-                .env_remove("FOOTNOTE_POLICY_FILE")
+                .env("FOOTNOTE_POLICY_FILE", tmp.path().join("no-policy.json"))
                 .env_remove("FOOTNOTE_RUNTIME_DIR")
                 .env_remove("FOOTNOTE_PLUGINS_DIR")
                 .env_remove("FOOTNOTE_MODELS_DIR")
