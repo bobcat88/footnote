@@ -846,10 +846,27 @@ class TestReleaseLocal(unittest.TestCase):
                     release_local.build_artifacts(
                         root, "0.32.0", out_dir, dry_run=False, allow_no_installer=True, allow_missing_plugins=False, runner=fake_runner, which_fn=lambda _: None
                     )
+                recorded_cmds: list[list[str]] = []
+
+                def recording_runner(cmd, **kwargs):
+                    recorded_cmds.append(list(cmd))
+                    return fake_runner(cmd, **kwargs)
+
                 built = release_local.build_artifacts(
-                    root, "0.32.0", out_dir, dry_run=False, allow_no_installer=True, allow_missing_plugins=True, runner=fake_runner, which_fn=lambda _: None
+                    root,
+                    "0.32.0",
+                    out_dir,
+                    dry_run=False,
+                    allow_no_installer=True,
+                    allow_missing_plugins=True,
+                    runner=recording_runner,
+                    which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None,
                 )
             self.assertTrue(any(p.name.endswith(".zip") for p in built))
+            engine_calls = [c for c in recorded_cmds if c[:3] == ["cargo", "build", "--locked"]]
+            self.assertEqual(len(engine_calls), 1)
+            self.assertIn("--features", engine_calls[0])
+            self.assertIn("llama", engine_calls[0])
 
     def test_launcher_needs_npm_ci(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -900,6 +917,10 @@ class TestReleaseLocal(unittest.TestCase):
             release_local.verify_built_engine(
                 exe, vulkan_enabled=True, which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None, runner=good_all
             )
+
+            with mock.patch.object(release_local, "_find_llvm_objdump", return_value=None):
+                with self.assertRaisesRegex(release_local.ReleaseError, "llvm-objdump"):
+                    release_local.verify_built_engine(exe, vulkan_enabled=False, runner=good_all)
 
     def test_publish_gitlab_parallel_uploads_and_retries(self) -> None:
         tag = "v0.32.0"
@@ -1345,6 +1366,8 @@ class TestReleaseLocal(unittest.TestCase):
             ]
 
             with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
+                 mock.patch.object(release_local, "workspace_version", return_value="0.35.0"), \
+                 mock.patch.object(release_local, "check_release_tools"), \
                  mock.patch.object(release_local, "validate_preconditions"), \
                  mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
                  mock.patch.object(release_local, "build_artifacts", return_value=[]) as m_build, \
@@ -1364,6 +1387,8 @@ class TestReleaseLocal(unittest.TestCase):
 
             out_dir_no_plugins = Path(tmp) / "out-no-plugins"
             with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
+                 mock.patch.object(release_local, "workspace_version", return_value="0.35.0"), \
+                 mock.patch.object(release_local, "check_release_tools"), \
                  mock.patch.object(release_local, "validate_preconditions"), \
                  mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
                  mock.patch.object(release_local, "build_artifacts", return_value=[]) as m_build2, \
@@ -1444,6 +1469,8 @@ class TestReleaseLocal(unittest.TestCase):
             }
             with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
                  mock.patch.dict(release_local.PREBUILT_PLUGIN_PINS, pins), \
+                 mock.patch.object(release_local, "workspace_version", return_value="0.35.0"), \
+                 mock.patch.object(release_local, "check_release_tools"), \
                  mock.patch.object(release_local, "validate_preconditions"), \
                  mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
                  mock.patch.object(release_local, "build_artifacts", side_effect=fake_build), \
@@ -1456,6 +1483,8 @@ class TestReleaseLocal(unittest.TestCase):
 
             out_no_plugins = Path(tmp) / "out-no-plugins"
             with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
+                 mock.patch.object(release_local, "workspace_version", return_value="0.35.0"), \
+                 mock.patch.object(release_local, "check_release_tools"), \
                  mock.patch.object(release_local, "validate_preconditions"), \
                  mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
                  mock.patch.object(release_local, "build_artifacts", return_value=[]), \
@@ -1718,7 +1747,9 @@ class TestReleaseProvenance(unittest.TestCase):
 
     def _main(self, *extra: str, build=None):
         key = self.put("key.hex")
-        with mock.patch.object(release_local, "validate_preconditions"), \
+        with mock.patch.object(release_local, "workspace_version", return_value="0.43.0"), \
+             mock.patch.object(release_local, "check_release_tools"), \
+             mock.patch.object(release_local, "validate_preconditions"), \
              mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
              mock.patch.object(release_local, "head_commit", return_value="abc"), \
              mock.patch.object(release_local, "require_prebuilt_plugins"), \
@@ -2028,14 +2059,109 @@ class TestReleaseProvenance(unittest.TestCase):
         self.assertFalse(ws_dist.exists())
 
     def test_release_tools_fail_closed_unless_opted_out(self) -> None:
+        all_tools = {"openssl", "cargo", "llvm-objdump", "npm", "dist", "wsl", "glab", "gh"}
+
+        def which_except(*missing: str):
+            present = all_tools - set(missing)
+            return lambda name: name if name in present else None
+
+        ok = subprocess.CompletedProcess(args=["ok"], returncode=0, stdout="", stderr="")
         with mock.patch.object(release_local, "find_inno_setup", return_value=None):
             with self.assertRaisesRegex(release_local.ReleaseError, "--no-installer"):
-                release_local.check_release_tools(no_installer=False, no_linux=True, no_plugins=True)
+                release_local.check_release_tools(
+                    no_installer=False, no_linux=True, no_plugins=True, which_fn=which_except(), runner=lambda *a, **kw: ok
+                )
             with self.assertRaisesRegex(release_local.ReleaseError, "--no-linux"):
                 release_local.check_release_tools(
-                    no_installer=True, no_linux=False, no_plugins=True, which_fn=lambda _: None
+                    no_installer=True, no_linux=False, no_plugins=True, which_fn=which_except("dist"), runner=lambda *a, **kw: ok
                 )
-            release_local.check_release_tools(no_installer=True, no_linux=True, no_plugins=True)
+            for tool in ("openssl", "cargo", "glab", "gh"):
+                with self.assertRaisesRegex(release_local.ReleaseError, tool):
+                    release_local.check_release_tools(
+                        no_installer=True, no_linux=True, no_plugins=True, which_fn=which_except(tool), runner=lambda *a, **kw: ok
+                    )
+            with mock.patch.object(release_local, "_find_llvm_objdump", return_value=None):
+                with self.assertRaisesRegex(release_local.ReleaseError, "llvm-objdump"):
+                    release_local.check_release_tools(
+                        no_installer=True, no_linux=True, no_plugins=True, which_fn=which_except(), runner=lambda *a, **kw: ok
+                    )
+            # Disabled steps skip their tools.
+            release_local.check_release_tools(
+                no_installer=True,
+                no_linux=True,
+                no_plugins=True,
+                skip_build=True,
+                skip_publish=True,
+                which_fn=lambda name: "openssl" if name == "openssl" else None,
+                runner=lambda *a, **kw: ok,
+            )
+            release_local.check_release_tools(
+                no_installer=True, no_linux=True, no_plugins=True, which_fn=which_except(), runner=lambda *a, **kw: ok
+            )
+
+    def test_release_version_mismatch_fails_before_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "key.hex"
+            key_file.write_text("00" * 32, encoding="ascii")
+            with mock.patch.object(release_local, "workspace_version", return_value="0.40.0"), \
+                 mock.patch.object(release_local, "build_artifacts") as m_build:
+                rc = release_local.main(["--version", "0.41.0", "--key-file", str(key_file), "--out-dir", tmp, "--dry-run"])
+            self.assertEqual(rc, 1)
+            m_build.assert_not_called()
+
+    def test_verify_release_tag_checks_local_and_remote(self) -> None:
+        head = "a" * 40
+        other = "b" * 40
+        tag_obj = "c" * 40
+
+        def make_runner(*, local_rc: int = 0, local_sha: str = head, remote_stdout: str = f"{head}\trefs/tags/v0.40.0\n"):
+            def runner(cmd, **kwargs):
+                if cmd[:2] == ["git", "rev-parse"] and cmd[-1] == "HEAD":
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=head + "\n", stderr="")
+                if cmd[:3] == ["git", "rev-parse", "--verify"]:
+                    return subprocess.CompletedProcess(args=cmd, returncode=local_rc, stdout=local_sha + "\n", stderr="")
+                if cmd[:3] == ["git", "ls-remote", "origin"]:
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=remote_stdout, stderr="")
+                raise AssertionError(cmd)
+
+            return runner
+
+        release_local.verify_release_tag(ROOT, "0.40.0", runner=make_runner())
+        # Annotated remote tag uses peeled ^{} commit SHA.
+        release_local.verify_release_tag(
+            ROOT, "0.40.0", runner=make_runner(remote_stdout=f"{tag_obj}\trefs/tags/v0.40.0\n{head}\trefs/tags/v0.40.0^{{}}\n")
+        )
+        with self.assertRaisesRegex(release_local.ReleaseError, "local tag v0.40.0 does not exist"):
+            release_local.verify_release_tag(ROOT, "0.40.0", runner=make_runner(local_rc=128, local_sha=""))
+        with self.assertRaisesRegex(release_local.ReleaseError, "local tag v0.40.0"):
+            release_local.verify_release_tag(ROOT, "0.40.0", runner=make_runner(local_sha=other))
+        with self.assertRaisesRegex(release_local.ReleaseError, "remote tag v0.40.0 does not exist"):
+            release_local.verify_release_tag(ROOT, "0.40.0", runner=make_runner(remote_stdout=""))
+        with self.assertRaisesRegex(release_local.ReleaseError, "remote tag v0.40.0"):
+            release_local.verify_release_tag(ROOT, "0.40.0", runner=make_runner(remote_stdout=f"{other}\trefs/tags/v0.40.0\n"))
+
+    def test_main_skips_tag_check_for_skip_publish_and_dry_run_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "key.hex"
+            key_file.write_text("00" * 32, encoding="ascii")
+            base = ["--version", "0.40.0", "--key-file", str(key_file), "--out-dir", tmp, "--no-plugins"]
+            with mock.patch.object(release_local, "workspace_version", return_value="0.40.0"), \
+                 mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
+                 mock.patch.object(release_local, "validate_preconditions"), \
+                 mock.patch.object(release_local, "check_release_tools") as m_tools, \
+                 mock.patch.object(release_local, "verify_release_tag") as m_tag, \
+                 mock.patch.object(release_local, "build_artifacts", return_value=[]), \
+                 mock.patch.object(release_local, "package_and_sign", return_value=[]), \
+                 mock.patch.object(release_local, "publish_release"):
+                self.assertEqual(release_local.main([*base, "--skip-publish"]), 0)
+                m_tag.assert_not_called()
+                m_tools.assert_called_once()
+                m_tools.reset_mock()
+                self.assertEqual(release_local.main([*base, "--dry-run"]), 0)
+                m_tag.assert_not_called()
+                self.assertEqual(release_local.main(base), 0)
+                m_tag.assert_called_once_with(release_local.ROOT, "0.40.0")
+                m_tools.assert_called_once()
 
     def test_linux_release_is_the_default(self) -> None:
         self.assertFalse(release_local.parse_args([]).no_linux)

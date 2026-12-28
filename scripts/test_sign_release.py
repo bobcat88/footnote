@@ -110,6 +110,16 @@ class SignReleaseTests(unittest.TestCase):
         self.assertTrue(sig_path.read_text(encoding="ascii").startswith("footnote-sig-v1\n"))
         self.assertEqual(self.verify(self.exe)[0], 0)
 
+    def test_future_timestamp_beyond_24h_is_refused(self) -> None:
+        future = int(time.time()) + sign_release.MAX_TIMESTAMP_SKEW_SECS + 60
+        code, _ = run(
+            "--key-file", str(self.keyfile), "--version", "1.2.3", "--timestamp", str(future), "--file", str(self.exe)
+        )
+        self.assertEqual(code, 0)
+        code, err = self.verify(self.exe)
+        self.assertEqual(code, 1)
+        self.assertIn("dated in the future", err)
+
     def test_v2_key_with_embedded_public_key_signs(self) -> None:
         v2 = sign_release.V2_PREFIX.hex() + self.key[32:] + sign_release.V2_PUBLIC_TAG.hex() + self.public
         self.keyfile.write_text(v2, encoding="ascii")

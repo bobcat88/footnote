@@ -143,7 +143,9 @@ def installer_digest_problems(installer: dict, checksum_text: str, expected: str
         return [f"{installer['name']}.sha256 holds no SHA-256"]
     problems = []
     digest = str(installer.get("digest") or "")
-    if digest.startswith("sha256:") and digest[len("sha256:") :] != claimed:
+    if not digest.startswith("sha256:"):
+        problems.append(f"{installer['name']} on GitHub has no sha256 digest: cannot verify the installer")
+    elif digest[len("sha256:") :] != claimed:
         problems.append(f"{installer['name']} on GitHub does not match its .sha256: old installs would refuse it")
     if expected is not None and claimed != expected:
         problems.append(f"{installer['name']}.sha256 on GitHub is not the checksum of the verified GitLab installer")

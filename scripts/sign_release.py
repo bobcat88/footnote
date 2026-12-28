@@ -41,6 +41,7 @@ from _common import file_sha256  # noqa: E402
 
 FORMAT = "footnote-sig-v1"
 FORMAT_V2 = "footnote-sig-v2"
+MAX_TIMESTAMP_SKEW_SECS = 24 * 3600
 V1_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 V2_PREFIX = bytes.fromhex("3053020101300506032b657004220420")
 V2_PUBLIC_TAG = bytes.fromhex("a123032100")
@@ -209,6 +210,8 @@ def verify_files(public_hex: str, version: str, files: list[Path]) -> None:
                 openssl("pkeyutl", "-verify", "-pubin", "-inkey", str(pub_pem), "-rawin", "-in", str(msg), "-sigfile", str(sig))
             except SignError:
                 raise SignError(f"{sig_path.name}: the signature does not verify") from None
+            if ts is not None and ts > int(time.time()) + MAX_TIMESTAMP_SKEW_SECS:
+                raise SignError(f"{sig_path.name}: the release signature is dated in the future")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -105,8 +105,9 @@ class OldUpdaterTests(unittest.TestCase):
         good = "a" * 64
         self.assertEqual(installer_digest_problems(asset(SETUP, digest=f"sha256:{good}"), f"{good} *{SETUP}", good), [])
         self.assertTrue(installer_digest_problems(asset(SETUP), "not a hash"))
+        self.assertTrue(any("no sha256 digest" in p for p in installer_digest_problems(asset(SETUP), f"{good} *{SETUP}")))
         self.assertTrue(installer_digest_problems(asset(SETUP, digest=f"sha256:{'b' * 64}"), good))
-        self.assertTrue(installer_digest_problems(asset(SETUP), good, expected="d" * 64))
+        self.assertTrue(installer_digest_problems(asset(SETUP, digest=f"sha256:{good}"), good, expected="d" * 64))
 
 
 class ChecksumTests(unittest.TestCase):
@@ -419,7 +420,10 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse([c for c in github.calls if c[0] != "GET"], github.calls)
 
     def test_a_check_never_signs_in(self) -> None:
-        github = FakeGitHub(existing=bridge_release())
+        release = bridge_release(
+            assets=[asset("footnote-installer.sh"), asset(SETUP, digest=f"sha256:{'a' * 64}"), asset(f"{SETUP}.sha256")]
+        )
+        github = FakeGitHub(existing=release)
         with (
             mock.patch.object(gbr, "download", side_effect=lambda url, to: to.write_text(f"{'a' * 64} *{SETUP}\n")),
             contextlib.redirect_stdout(io.StringIO()),

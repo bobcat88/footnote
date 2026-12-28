@@ -485,6 +485,15 @@ def _launcher_needs_npm_ci(launcher_dir: Path) -> bool:
     return False
 
 
+def _find_llvm_objdump(which_fn: Callable[[str], str | None] = shutil.which) -> str | None:
+    objdump = which_fn("llvm-objdump") or which_fn("llvm-objdump.exe")
+    if objdump is None and os.name == "nt":
+        default_objdump = Path(r"C:\Program Files\LLVM\bin\llvm-objdump.exe")
+        if default_objdump.is_file():
+            objdump = str(default_objdump)
+    return objdump
+
+
 def verify_built_engine(
     engine_exe: Path,
     *,
@@ -493,16 +502,16 @@ def verify_built_engine(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
     """Check built footnote.exe does not statically import llama/ggml and carries the Vulkan pin when built."""
-    objdump = which_fn("llvm-objdump") or which_fn("llvm-objdump.exe")
-    if objdump is None and os.name == "nt":
-        default_objdump = Path(r"C:\Program Files\LLVM\bin\llvm-objdump.exe")
-        if default_objdump.is_file():
-            objdump = str(default_objdump)
-    if objdump is not None:
-        proc = _run([objdump, "-p", str(engine_exe)], cwd=engine_exe.parent, capture=True, runner=runner)
-        for line in proc.stdout.splitlines():
-            if "DLL Name:" in line and re.search(r"llama|ggml", line, re.IGNORECASE):
-                raise ReleaseError(f"footnote.exe imports a llama.cpp library at start: {line.strip()}")
+    objdump = _find_llvm_objdump(which_fn=which_fn)
+    if objdump is None:
+        raise ReleaseError(
+            "llvm-objdump not found; cannot verify footnote.exe imports "
+            "(install LLVM and add llvm-objdump to PATH)"
+        )
+    proc = _run([objdump, "-p", str(engine_exe)], cwd=engine_exe.parent, capture=True, runner=runner)
+    for line in proc.stdout.splitlines():
+        if "DLL Name:" in line and re.search(r"llama|ggml", line, re.IGNORECASE):
+            raise ReleaseError(f"footnote.exe imports a llama.cpp library at start: {line.strip()}")
     if vulkan_enabled:
         with tempfile.TemporaryDirectory(prefix="footnote-pincheck-") as pin_dir:
             proc = _run(
@@ -781,25 +790,87 @@ def build_dist_artifacts(
             shutil.rmtree(workspace_dist_dir, ignore_errors=True)
 
 
+def verify_release_tag(
+    root: Path,
+    version: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Require both local and remote tag `v{version}` to exist and point to HEAD."""
+    tag = f"v{normalize_version(version)}"
+    head = head_commit(root, runner=runner)
+    local_proc = _run(
+        ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+        cwd=root,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+    local_sha = local_proc.stdout.strip()
+    if local_proc.returncode != 0 or not local_sha:
+        raise ReleaseError(f"local tag {tag} does not exist; tag HEAD before publishing")
+    if local_sha != head:
+        raise ReleaseError(f"local tag {tag} ({local_sha}) does not equal HEAD ({head})")
+
+    remote_proc = _run(
+        ["git", "ls-remote", "origin", f"refs/tags/{tag}^{{}}", f"refs/tags/{tag}"],
+        cwd=root,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+    if remote_proc.returncode != 0:
+        detail = (remote_proc.stderr or remote_proc.stdout or "").strip()
+        raise ReleaseError(f"could not check remote tag {tag} on origin: {detail}")
+    refs: dict[str, str] = {}
+    for line in remote_proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            refs[parts[1]] = parts[0]
+    remote_sha = refs.get(f"refs/tags/{tag}^{{}}") or refs.get(f"refs/tags/{tag}")
+    if not remote_sha:
+        raise ReleaseError(f"remote tag {tag} does not exist on origin; push {tag} before publishing")
+    if remote_sha != head:
+        raise ReleaseError(f"remote tag {tag} ({remote_sha}) does not equal HEAD ({head})")
+
+
 def check_release_tools(
     *,
     no_installer: bool,
     no_linux: bool,
     no_plugins: bool,
     allow_missing_plugins: bool = False,
+    skip_build: bool = False,
+    skip_publish: bool = False,
     which_fn: Callable[[str], str | None] = shutil.which,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
     """Fail before the release is tagged or built when a tool or pinned DLL it needs is missing."""
-    if not no_installer and find_inno_setup(which_fn=which_fn) is None:
-        raise ReleaseError(
-            f"Inno Setup (ISCC.exe) not found; install {INNO_URL} (SHA-256 {INNO_SHA256}) or pass --no-installer"
-        )
-    if not no_linux:
-        for tool in ("dist", "wsl"):
+    if which_fn("openssl") is None:
+        raise ReleaseError("openssl not found on PATH; install OpenSSL 3 for signing and verification")
+    if not skip_build:
+        if which_fn("cargo") is None:
+            raise ReleaseError("cargo not found on PATH; install Rust toolchain before building")
+        if _find_llvm_objdump(which_fn=which_fn) is None:
+            raise ReleaseError(
+                "llvm-objdump not found; install LLVM and add llvm-objdump to PATH before building"
+            )
+        if not no_installer:
+            if find_inno_setup(which_fn=which_fn) is None:
+                raise ReleaseError(
+                    f"Inno Setup (ISCC.exe) not found; install {INNO_URL} (SHA-256 {INNO_SHA256}) or pass --no-installer"
+                )
+            if (which_fn("npm.cmd") or which_fn("npm")) is None:
+                raise ReleaseError("npm not found on PATH; install Node.js or pass --no-installer")
+        if not no_linux:
+            for tool in ("dist", "wsl"):
+                if which_fn(tool) is None:
+                    raise ReleaseError(f"{tool} not found on PATH; install it or pass --no-linux")
+            _run(_wsl_cmd(_WSL_PREAMBLE + "command -v dist cargo >/dev/null"), runner=runner)
+    if not skip_publish:
+        for tool in ("glab", "gh"):
             if which_fn(tool) is None:
-                raise ReleaseError(f"{tool} not found on PATH; install it or pass --no-linux")
-        _run(_wsl_cmd(_WSL_PREAMBLE + "command -v dist cargo >/dev/null"), runner=runner)
+                raise ReleaseError(f"{tool} not found on PATH; install it or pass --skip-publish")
     if not no_plugins:
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
         for name in PREBUILT_PLUGIN_PINS:
@@ -1065,7 +1136,7 @@ def build_artifacts(
     if vulkan_dll is not None:
         engine_cmd.extend(["--features", "gpu-module"])
         engine_env["FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN"] = file_sha256(vulkan_dll)
-    elif gguf_built:
+    elif gguf_built or allow_missing_plugins:
         engine_cmd.extend(["--features", "llama"])
     _cargo(engine_cmd, root=root, env=engine_env, runner=runner)
 
@@ -2000,12 +2071,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 no_linux=args.no_linux,
                 no_plugins=args.no_plugins,
                 allow_missing_plugins=args.allow_missing_plugins,
+                skip_build=args.skip_build,
+                skip_publish=args.skip_publish,
             )
             return 0
-        version = normalize_version(args.version) if args.version else workspace_version(ROOT)
+        ws_version = workspace_version(ROOT)
+        version = normalize_version(args.version) if args.version else ws_version
+        if version != ws_version:
+            raise ReleaseError(
+                f"--version {version} does not match Cargo.toml workspace version {ws_version}"
+            )
         out_dir = args.out_dir if args.out_dir.is_absolute() else (ROOT / args.out_dir)
         notes = extract_changelog_notes(ROOT / "CHANGELOG.md", version)
         validate_preconditions(ROOT, args.key_file, dry_run=args.dry_run)
+        if not args.dry_run:
+            if not args.skip_publish:
+                verify_release_tag(ROOT, version)
+            check_release_tools(
+                no_installer=args.no_installer,
+                no_linux=args.no_linux,
+                no_plugins=args.no_plugins,
+                allow_missing_plugins=args.allow_missing_plugins,
+                skip_build=args.skip_build,
+                skip_publish=args.skip_publish,
+            )
 
         reuse = args.skip_build
         if not args.dry_run and (args.skip_build or args.resume):
