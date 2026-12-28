@@ -19,7 +19,7 @@ Use the **Story** or **Bug** issue template (`.gitlab/issue_templates/Story.md`,
 Apply at least one type label, one area label, the priority matrix labels required by [`scripts/backlog_rank.py`](../scripts/backlog_rank.py), and (when filed by an AI agent) one agent-family label:
 
 - **Type:** `story`, `bug`
-- **Area:** `memory`, `library`, `code`, `launcher`, `installer`, `encryption`, `personal-corpus`, `alias`, `usage`, `engineering`, `bench`, `security`, `docs`
+- **Area:** `memory`, `library`, `code`, `launcher`, `installer`, `encryption`, `personal-corpus`, `skills`, `usage`, `engineering`, `bench`, `security`, `docs`
 - **Priority matrix:**
   - `val:1` .. `val:5` (user value)
   - `spd:1` .. `spd:5` (delivery speed)

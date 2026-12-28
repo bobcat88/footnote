@@ -32,7 +32,9 @@ The sidebar groups the screens by task.
 | Telemetry | **Usage** | See the tokens your agents used and their estimated cost. |
 | | **Activity** | See which memories reached your agents, and when. |
 | Setup | **Models** | See and switch the embedding models; turn the GPU add-on on or off. |
+| | **Plugins** | See and manage optional engine add-ons, verified before use. |
 | | **Projects** | See the projects agents worked in; ignore or add one. |
+| | **Footnote Enterprise** | Configure Alias, sign-on and policies. |
 
 `Ctrl+1` to `Ctrl+9` jump to Overview, Search, Memory, Library, Code, Projects, Models, Activity and Usage, in that order.
 The gear at the foot of the sidebar opens Options: colour palette, the Quick Palette shortcut, the version, automatic

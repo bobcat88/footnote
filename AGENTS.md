@@ -43,4 +43,4 @@ Add the project's own rules, gates and decisions here. They win over the block a
 - Issues migrated from GitHub keep their GitHub number in the "Migrated from GitHub" line. Every other `#N` is a GitLab number.
 
 ## Workflow overrides
-- Docs-only pushes skip the local gate: docs edits do not change compiled code, and CI still checks commits and links. Markdown under `rules/` and `skills/` is compiled in, so it is code.
+- Docs-only pushes skip the local gate: docs edits do not change compiled code, and CI still checks commits and links. A unit test includes Markdown under `rules/`, and scripts check Markdown under `skills/`, so both still require the gate.

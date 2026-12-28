@@ -157,7 +157,9 @@ pub fn list(state: &Path, quick: bool) -> Result<Value> {
         let span = crate::metrics::Span::begin(|| "projects.code_graph");
         let found = roots
             .iter()
-            .map(|root| crate::app::resolve_code_db(Path::new(root)).is_ok_and(|db| db.exists()))
+            .map(|root| {
+                crate::app::resolve_code_db_in(state, Path::new(root)).is_ok_and(|db| db.exists())
+            })
             .collect();
         if let Some(span) = span {
             span.finish(true);
@@ -205,18 +207,29 @@ fn ignored(state: &Path) -> std::collections::BTreeSet<String> {
         .unwrap_or_default()
 }
 
+fn canonical_portable(raw: &str) -> String {
+    footnote_core::path_map::strip_windows_verbatim_str(raw).replace('\\', "/")
+}
+
+fn resolve_folder(folder: &str) -> Result<String> {
+    let dir = Path::new(folder);
+    anyhow::ensure!(dir.is_dir(), "{folder} is not a folder");
+    let canonical = fs::canonicalize(dir)?;
+    let canonical_str = canonical.to_string_lossy();
+    let stripped = footnote_core::path_map::strip_windows_verbatim_str(&canonical_str);
+    let top = crate::hook::git(&stripped, &["rev-parse", "--show-toplevel"]);
+    if top.is_empty() {
+        Ok(canonical_portable(&canonical_str))
+    } else {
+        Ok(top)
+    }
+}
+
 /// `footnote projects add <folder>`: list a folder before any agent session starts there (the launcher's Add project). It
 /// gets the name and top folder a session there would record: the git remote's name, else the folder's, at the repository's
 /// top. Adding an ignored project stops ignoring it.
 pub fn add(state: &Path, folder: &str) -> Result<Value> {
-    let dir = Path::new(folder);
-    anyhow::ensure!(dir.is_dir(), "{folder} is not a folder");
-    let top = crate::hook::git(folder, &["rev-parse", "--show-toplevel"]);
-    let root = if top.is_empty() {
-        folder.replace('\\', "/")
-    } else {
-        top
-    };
+    let root = resolve_folder(folder)?;
     let name = crate::hook::project_of(&root);
     anyhow::ensure!(!name.is_empty(), "{folder} has no name to list it under");
     anyhow::ensure!(
@@ -1930,5 +1943,71 @@ mod tests {
             state.join("projects-ignored.lock").is_file(),
             "projects-ignored RMW must use a lock file"
         );
+    }
+
+    #[test]
+    fn resolve_folder_returns_absolute_path_for_non_git_relative_folders() {
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let expected =
+            super::canonical_portable(&std::fs::canonicalize(&notes).unwrap().to_string_lossy());
+        assert_eq!(
+            super::canonical_portable(r"\\?\UNC\server\share\notes"),
+            "//server/share/notes"
+        );
+
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(dir.path()).unwrap();
+        let from_rel = super::resolve_folder("notes").unwrap();
+        assert_eq!(from_rel, expected);
+        assert!(std::path::Path::new(&from_rel).is_absolute(), "{from_rel}");
+        assert!(!from_rel.starts_with(r"\\?\"), "{from_rel}");
+        assert!(!from_rel.starts_with("//?/"), "{from_rel}");
+        assert_eq!(
+            std::path::Path::new(&from_rel)
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("notes")
+        );
+
+        std::env::set_current_dir(&notes).unwrap();
+        let from_dot = super::resolve_folder(".").unwrap();
+        assert_eq!(from_dot, expected);
+        assert!(std::path::Path::new(&from_dot).is_absolute(), "{from_dot}");
+        assert_eq!(
+            std::path::Path::new(&from_dot)
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("notes")
+        );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn list_checks_code_graph_in_given_state_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_state = dir.path().join("custom-state");
+        let repo = dir.path().join("demo-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = footnote_core::portable(&repo);
+        super::seen(&custom_state, "demo-repo", &repo_str, "").unwrap();
+
+        let before = super::list(&custom_state, false).unwrap();
+        assert_eq!(before["projects"][0]["code_graph"], false, "{before}");
+
+        let db = crate::app::code_db_in(&custom_state, &repo).unwrap();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, b"").unwrap();
+
+        let after = super::list(&custom_state, false).unwrap();
+        assert_eq!(after["projects"][0]["code_graph"], true, "{after}");
     }
 }

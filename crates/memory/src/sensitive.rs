@@ -286,18 +286,26 @@ fn contains_bank_account_phrase(lower: &str) -> bool {
         || lower.contains("bic/swift")
 }
 
+fn is_label_sep_pad(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '\\')
+}
+
 fn contains_bank_account_label(lower: &str) -> bool {
     for label in ["account", "acct", "routing", "bsb", "bic", "swift"] {
         for (_, end) in keyword_spans(lower, label, false) {
-            let mut rest = lower[end..].trim_start();
+            let mut rest = lower[end..].trim_start_matches(is_label_sep_pad);
+            let after_underscore = rest.strip_prefix('_');
+            let suffix_cand = after_underscore.unwrap_or(rest);
             for suffix in ["number", "no.", "no", "#", "id"] {
-                if let Some(after) = rest.strip_prefix(suffix) {
-                    rest = after.trim_start();
+                if let Some(after) = suffix_cand.strip_prefix(suffix)
+                    && (after_underscore.is_none() || matches!(suffix, "number" | "no." | "no"))
+                {
+                    rest = after.trim_start_matches(is_label_sep_pad);
                     break;
                 }
             }
             if let Some(after_sep) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) {
-                let val = after_sep.trim_start();
+                let val = after_sep.trim_start_matches(is_label_sep_pad);
                 let digits: usize = val
                     .bytes()
                     .take_while(|c| c.is_ascii_digit() || *c == b' ' || *c == b'-')
@@ -366,12 +374,12 @@ fn has_payment_card_ctx(lower: &str) -> bool {
 }
 
 fn contains_card_cvv(lower: &str) -> bool {
+    let is_sep = |c: char| matches!(c, ':' | '=') || is_label_sep_pad(c);
     for cv in ["cvv", "cvc"] {
         for (_, end) in keyword_spans(lower, cv, false) {
             let after = &lower[end..];
-            if after.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace()) {
-                let val =
-                    after.trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace());
+            if after.starts_with(is_sep) {
+                let val = after.trim_start_matches(is_sep);
                 let d = val.bytes().take_while(|c| c.is_ascii_digit()).count();
                 if (3..=4).contains(&d) {
                     return true;
@@ -484,8 +492,92 @@ fn contains_tax_id_marker(lower: &str) -> bool {
     false
 }
 
+fn is_unicode_space(ch: char) -> bool {
+    !ch.is_ascii() && ch.is_whitespace()
+}
+
+fn is_unicode_dash(ch: char) -> bool {
+    matches!(ch, '\u{2010}'..='\u{2015}' | '\u{2212}')
+}
+
+fn needs_separator_normalization(text: &str) -> bool {
+    let mut prev_alnum = false;
+    let mut space_run = 0usize;
+    for ch in text.chars() {
+        if is_unicode_space(ch) || is_unicode_dash(ch) {
+            return true;
+        }
+        if ch == ' ' {
+            if prev_alnum {
+                space_run += 1;
+            }
+        } else if ch.is_ascii_alphanumeric() {
+            if space_run >= 2 {
+                return true;
+            }
+            prev_alnum = true;
+            space_run = 0;
+        } else {
+            prev_alnum = false;
+            space_run = 0;
+        }
+    }
+    false
+}
+
+fn normalize_separators(text: &str) -> Option<String> {
+    if !needs_separator_normalization(text) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut prev_alnum = false;
+    let mut pending_spaces = 0usize;
+    for ch in text.chars() {
+        let norm = if is_unicode_space(ch) {
+            ' '
+        } else if is_unicode_dash(ch) {
+            '-'
+        } else {
+            ch
+        };
+        if norm == ' ' {
+            if prev_alnum {
+                pending_spaces += 1;
+            } else {
+                out.push(' ');
+            }
+        } else if norm.is_ascii_alphanumeric() {
+            if pending_spaces > 0 {
+                out.push(' ');
+                pending_spaces = 0;
+            }
+            out.push(norm);
+            prev_alnum = true;
+        } else {
+            for _ in 0..pending_spaces {
+                out.push(' ');
+            }
+            pending_spaces = 0;
+            out.push(norm);
+            prev_alnum = false;
+        }
+    }
+    for _ in 0..pending_spaces {
+        out.push(' ');
+    }
+    Some(out)
+}
+
 /// Deterministic local sensitive-content detector for non-`personal` MCP writes (#221).
 pub(crate) fn sensitive_content_reason(text: &str) -> Option<&'static str> {
+    if let Some(reason) = sensitive_content_reason_inner(text) {
+        return Some(reason);
+    }
+    let normalized = normalize_separators(text)?;
+    sensitive_content_reason_inner(&normalized)
+}
+
+fn sensitive_content_reason_inner(text: &str) -> Option<&'static str> {
     // 1. Credentials (delegated to the shared redactor so rules stay in one place, #1064).
     if footnote_core::redact::has_credential_secret(text) {
         return Some("credential");
@@ -1096,6 +1188,64 @@ mod keyword_boundaries {
             ("COMPTE BANCAIRE 1234", Some("bank_account")),
             ("Account Number: 12345678", Some("bank_account")),
             ("plain prose about visa and account with no digits", None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(sensitive_content_reason(input), want, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn sensitive_content_reason_detects_unicode_separators_and_double_spaces() {
+        let cases = [
+            // IBAN with NBSP, NNBSP, en-dash, double spaces
+            (
+                "GB82\u{00A0}WEST\u{00A0}1234\u{00A0}5698\u{00A0}7654\u{00A0}32",
+                Some("iban"),
+            ),
+            (
+                "GB82\u{202F}WEST\u{202F}1234\u{202F}5698\u{202F}7654\u{202F}32",
+                Some("iban"),
+            ),
+            (
+                "GB82\u{2013}WEST\u{2013}1234\u{2013}5698\u{2013}7654\u{2013}32",
+                Some("iban"),
+            ),
+            ("GB82  WEST  1234  5698  7654  32", Some("iban")),
+            // Card numbers with NBSP, NNBSP, en-dash, double spaces
+            (
+                "4111\u{00A0}1111\u{00A0}1111\u{00A0}1111",
+                Some("payment_card"),
+            ),
+            (
+                "4111\u{202F}1111\u{202F}1111\u{202F}1111",
+                Some("payment_card"),
+            ),
+            (
+                "4111\u{2013}1111\u{2013}1111\u{2013}1111",
+                Some("payment_card"),
+            ),
+            ("4111  1111  1111  1111", Some("payment_card")),
+            // First-pass intact: en-dash after card brand
+            ("Visa\u{2013}4111 1111 1111 1111", Some("payment_card")),
+            // SSN with en-dash and no label
+            ("123\u{2013}45\u{2013}6789", Some("ssn_or_tax_id")),
+        ];
+        for (input, want) in cases {
+            assert_eq!(sensitive_content_reason(input), want, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn sensitive_content_reason_detects_quoted_and_underscore_labels() {
+        let cases = [
+            (r#"{"cvv": "482"}"#, Some("payment_card")),
+            (r#"{"cvv": 482}"#, Some("payment_card")),
+            (r#"{\"cvv\": \"482\"}"#, Some("payment_card")),
+            (r#"{"cvc": "482"}"#, Some("payment_card")),
+            (r#"{"account": "1234567890"}"#, Some("bank_account")),
+            (r#"{\"account\": \"1234567890\"}"#, Some("bank_account")),
+            ("account_number: 12345678", Some("bank_account")),
+            ("account_no: 12345678", Some("bank_account")),
         ];
         for (input, want) in cases {
             assert_eq!(sensitive_content_reason(input), want, "input={input:?}");

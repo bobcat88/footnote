@@ -23,7 +23,7 @@ mod html;
 mod read;
 mod runner;
 mod transport;
-mod urls;
+pub mod urls;
 pub use urls::{markdown_links, page_url};
 
 pub use crate::http::{

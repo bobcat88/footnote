@@ -232,29 +232,23 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
     res
 }
 
-/// The directory part of a URL path: a trailing document file name (`index.html`, `guide.md`) is dropped.
-fn scope_dir(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
-    match trimmed.rsplit_once('/') {
-        Some((dir, last)) if !path.ends_with('/') && last.contains('.') => dir,
-        _ => trimmed,
-    }
-}
-
-/// Whether the crawl scope `stored` (from `refresh.json`) covers the requested start URL `want`. A different origin is
+/// Whether the crawl scope `stored` (from `refresh.json`) covers the requested start URL `want`. A different host is
 /// not judged: a site that moved hosts keeps its original request as the scope's origin only until redirected (#1124).
 fn scope_covers(stored: &str, want: &str) -> bool {
     let (Ok(s), Ok(w)) = (url::Url::parse(stored), url::Url::parse(want)) else {
         return true;
     };
-    if s.scheme() != w.scheme()
-        || s.host_str().map(str::to_ascii_lowercase) != w.host_str().map(str::to_ascii_lowercase)
-        || s.port_or_known_default() != w.port_or_known_default()
-    {
+    if s.host_str().map(str::to_ascii_lowercase) != w.host_str().map(str::to_ascii_lowercase) {
         return true;
     }
-    let dir = scope_dir(s.path());
-    let req = scope_dir(w.path());
+    if s.port_or_known_default() != w.port_or_known_default() {
+        let both_default = s.port().is_none() && w.port().is_none();
+        if !both_default {
+            return false;
+        }
+    }
+    let dir = footnote_library::crawl::urls::scope_dir(&s);
+    let req = footnote_library::crawl::urls::scope_dir(&w);
     req == dir || req.strip_prefix(dir).is_some_and(|t| t.starts_with('/'))
 }
 
@@ -708,6 +702,30 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    fn scope_covers_checks_ports_versions_redirects_and_moved_hosts() {
+        assert!(!scope_covers(
+            "http://localhost:3000/docs/",
+            "http://localhost:8080/docs/"
+        ));
+        assert!(scope_covers(
+            "http://example.com/docs/",
+            "https://example.com/docs/"
+        ));
+        assert!(!scope_covers(
+            "https://docs.rs/tokio/1.40.0",
+            "https://docs.rs/tokio/1.41.0"
+        ));
+        assert!(scope_covers(
+            "https://docs.python.org/3.12/",
+            "https://docs.python.org/3.12"
+        ));
+        assert!(scope_covers(
+            "https://vite.dev/guide/",
+            "https://vitejs.dev/guide/"
+        ));
     }
 
     #[test]

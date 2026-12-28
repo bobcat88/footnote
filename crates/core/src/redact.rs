@@ -51,11 +51,12 @@ const VENDOR_PREFIXES: [(&str, usize, &[u8]); 13] = [
 ];
 
 /// Name stems that make an identifier a credential name (`MYSQL_PASSWORD`, `"client_secret"`).
-const SECRET_NAME_STEMS: [&str; 11] = [
+const SECRET_NAME_STEMS: [&str; 12] = [
     "secret",
     "token",
     "password",
     "passwd",
+    "passphrase",
     "credential",
     "api_key",
     "api-key",
@@ -85,6 +86,7 @@ const CREDENTIAL_PREFILTER: &[(&str, u32)] = &[
     ("token", KW_KV_STEM),
     ("password", KW_KV_STEM),
     ("passwd", KW_KV_STEM),
+    ("passphrase", KW_KV_STEM),
     ("credential", KW_KV_STEM),
     ("api_key", KW_KV_STEM),
     ("api-key", KW_KV_STEM),
@@ -296,8 +298,24 @@ fn split_line_at(text: &str, pos: usize) -> (usize, usize) {
     }
 }
 
+const PEM_KEY_SUFFIXES: [&str; 2] = ["PRIVATE KEY BLOCK-----", "PRIVATE KEY-----"];
+
+fn match_pem_suffix(line: &str) -> Option<(&str, &'static str)> {
+    PEM_KEY_SUFFIXES
+        .iter()
+        .find_map(|&suf| line.find(suf).map(|idx| (&line[..idx], suf)))
+}
+
 fn is_pem_metadata_line(line: &str) -> bool {
-    const PREFIXES: [&str; 2] = ["proc-type:", "dek-info:"];
+    const PREFIXES: [&str; 7] = [
+        "proc-type:",
+        "dek-info:",
+        "version:",
+        "comment:",
+        "messageid:",
+        "hash:",
+        "charset:",
+    ];
     let trimmed = line.trim_start();
     PREFIXES.iter().any(|p| {
         trimmed
@@ -314,9 +332,13 @@ fn is_pem_body_line(line: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'\\'))
 }
 
-fn find_pem_footer_end(text: &str, after_header: usize, expected_label: &str) -> Option<usize> {
+fn find_pem_footer_end(
+    text: &str,
+    after_header: usize,
+    expected_label: &str,
+    expected_suffix: &str,
+) -> Option<usize> {
     const END_PREFIX: &str = "-----END ";
-    const END_SUFFIX: &str = "PRIVATE KEY-----";
     let window_end = text.floor_char_boundary(
         after_header
             .saturating_add(MAX_PEM_BLOCK_BYTES)
@@ -328,10 +350,10 @@ fn find_pem_footer_end(text: &str, after_header: usize, expected_label: &str) ->
         let label_start = end_start + END_PREFIX.len();
         let (line_end, _) = split_line_at(text, label_start);
         let after_label = &text[label_start..line_end];
-        if let Some(suf_rel) = after_label.find(END_SUFFIX)
+        if let Some(suf_rel) = after_label.find(expected_suffix)
             && &after_label[..suf_rel] == expected_label
         {
-            return Some(label_start + suf_rel + END_SUFFIX.len());
+            return Some(label_start + suf_rel + expected_suffix.len());
         }
         search = label_start;
     }
@@ -340,7 +362,6 @@ fn find_pem_footer_end(text: &str, after_header: usize, expected_label: &str) ->
 
 fn scan_pem_private_keys(text: &str, mut out: Option<&mut Vec<(usize, usize)>>) -> bool {
     const BEGIN_PREFIX: &str = "-----BEGIN ";
-    const BEGIN_SUFFIX: &str = "PRIVATE KEY-----";
     let mut found = false;
     let mut search = 0;
     while let Some(rel) = text[search..].find(BEGIN_PREFIX) {
@@ -348,34 +369,55 @@ fn scan_pem_private_keys(text: &str, mut out: Option<&mut Vec<(usize, usize)>>) 
         let label_start = begin_start + BEGIN_PREFIX.len();
         let (line_end, _) = split_line_at(text, label_start);
         let header_tail = &text[label_start..line_end];
-        let Some(suf_rel) = header_tail.find(BEGIN_SUFFIX) else {
+        let Some((label, suffix)) = match_pem_suffix(header_tail) else {
             search = label_start;
             continue;
         };
-        let label = &header_tail[..suf_rel];
         if !is_pem_label(label) {
             search = label_start;
             continue;
         }
-        let header_end = label_start + suf_rel + BEGIN_SUFFIX.len();
-        let block_end = if let Some(footer_end) = find_pem_footer_end(text, header_end, label) {
-            footer_end
-        } else {
-            // Unclosed/truncated PEM: consume contiguous metadata and base64 body lines, stopping
-            // at the first blank line or prose line.
-            let mut end = header_end;
-            let (_, mut cursor) = split_line_at(text, header_end);
-            while cursor < text.len() {
-                let (content_end, next_line) = split_line_at(text, cursor);
-                let line = text[cursor..content_end].trim();
-                if line.is_empty() || (!is_pem_metadata_line(line) && !is_pem_body_line(line)) {
+        let header_end = label_start + label.len() + suffix.len();
+        let is_pgp = suffix == "PRIVATE KEY BLOCK-----";
+        let block_end =
+            if let Some(footer_end) = find_pem_footer_end(text, header_end, label, suffix) {
+                footer_end
+            } else {
+                // Unclosed/truncated PEM or PGP block: consume contiguous metadata/armor headers
+                // (stepping over at most one blank line before the body) and base64 body lines,
+                // stopping at the first blank line in the body or prose line.
+                let mut end = header_end;
+                let mut saw_metadata = false;
+                let mut skipped_blank = false;
+                let mut in_body = false;
+                let (_, mut cursor) = split_line_at(text, header_end);
+                while cursor < text.len() {
+                    let (content_end, next_line) = split_line_at(text, cursor);
+                    let line = text[cursor..content_end].trim();
+                    if line.is_empty() {
+                        if !in_body && !skipped_blank && (saw_metadata || is_pgp) {
+                            skipped_blank = true;
+                            cursor = next_line;
+                            continue;
+                        }
+                        break;
+                    }
+                    if !in_body && is_pem_metadata_line(line) {
+                        saw_metadata = true;
+                        end = content_end;
+                        cursor = next_line;
+                        continue;
+                    }
+                    if is_pem_body_line(line) {
+                        in_body = true;
+                        end = content_end;
+                        cursor = next_line;
+                        continue;
+                    }
                     break;
                 }
-                end = content_end;
-                cursor = next_line;
-            }
-            end
-        };
+                end
+            };
         found = true;
         search = block_end;
         match out.as_deref_mut() {
@@ -423,8 +465,8 @@ fn scan_url_credentials(text: &str, mut out: Option<&mut Vec<(usize, usize)>>) -
                 && !user.is_empty()
                 && user.len() <= 64
                 && pass.len() >= 6
-                && !pass.contains('<')
-                && !pass.contains('*')
+                && !pass.starts_with('<')
+                && !pass.contains("**")
                 && !pass.starts_with('$')
                 && !pass.starts_with("{{")
                 && !(pass.starts_with('%') && pass.ends_with('%'))
@@ -451,6 +493,23 @@ pub fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
+fn skip_optional_quote(bytes: &[u8], pos: usize) -> usize {
+    if bytes.get(pos) == Some(&b'\\')
+        && bytes
+            .get(pos + 1)
+            .is_some_and(|c| matches!(*c, b'"' | b'\''))
+    {
+        pos + 2
+    } else if bytes
+        .get(pos)
+        .is_some_and(|c| matches!(*c, b'"' | b'\'' | b'`'))
+    {
+        pos + 1
+    } else {
+        pos
+    }
+}
+
 fn scan_authorization_secrets(text: &str, mut out: Option<&mut Vec<(usize, usize)>>) -> bool {
     let b = text.as_bytes();
     let mut found = false;
@@ -460,10 +519,14 @@ fn scan_authorization_secrets(text: &str, mut out: Option<&mut Vec<(usize, usize
             continue;
         }
         let mut pos = skip_ascii_ws(b, m.end());
+        pos = skip_optional_quote(b, pos);
+        pos = skip_ascii_ws(b, pos);
         if b.get(pos) != Some(&b':') {
             continue;
         }
         pos = skip_ascii_ws(b, pos + 1);
+        pos = skip_optional_quote(b, pos);
+        pos = skip_ascii_ws(b, pos);
         let scheme_len = if b
             .get(pos..pos + 6)
             .is_some_and(|s| s.eq_ignore_ascii_case(b"bearer"))
@@ -505,7 +568,7 @@ fn scan_authorization_secrets(text: &str, mut out: Option<&mut Vec<(usize, usize
 fn is_token_count_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let compact: String = lower.chars().filter(|c| !matches!(c, '_' | '-')).collect();
-    if ["password", "passwd", "secret", "apikey", "privatekey"]
+    if ["password", "passwd", "passphrase", "secret", "apikey", "privatekey"]
         .iter()
         .any(|stem| compact.contains(stem))
         // Checked with separators kept, so `top_input` does not read as a PIN.
@@ -559,6 +622,75 @@ fn is_metadata_key_name(name: &str) -> bool {
         .any(|suf| tail.eq_ignore_ascii_case(suf))
 }
 
+/// Returns `true` when `s` is a variable or expression reference (`$NAME`, `${...}`, `$(...)`,
+/// `$env:X`, `$obj->field`, `$arr[...]`) rather than a literal secret starting with `$`.
+/// For unquoted values, trailing `)`, `]`, and `}` delimiters are trimmed and `$ident` followed
+/// by `.`, `->`, `(`, or `[` is treated as an expression.
+fn is_var_reference(s: &str, quoted: bool) -> bool {
+    let s = if quoted {
+        s
+    } else {
+        s.trim_end_matches([')', ']', '}'])
+    };
+    let Some(after) = s.strip_prefix('$') else {
+        return false;
+    };
+    if after.starts_with('{') || after.starts_with('(') {
+        return true;
+    }
+    let b = after.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1;
+    }
+    let tail = &after[i..];
+    if tail.is_empty() {
+        return true;
+    }
+    if let Some(rest) = tail.strip_prefix(':') {
+        return !rest.is_empty() && rest.bytes().all(is_word_byte);
+    }
+    if !quoted {
+        return tail.starts_with('.')
+            || tail.starts_with("->")
+            || tail.starts_with('(')
+            || tail.starts_with('[');
+    }
+    if let Some(rest) = tail.strip_prefix("->") {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|c| is_word_byte(c) || matches!(c, b'-' | b'>'));
+    }
+    tail.starts_with('[') && tail.ends_with(']')
+}
+
+fn find_closing_quote_on_line(line: &str, quote: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_password_key_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["password", "passwd", "passphrase"]
+        .iter()
+        .any(|suf| lower.ends_with(suf))
+}
+
 /// Returns the `(start, end)` byte span in `text` of the credential value following `name_end`,
 /// or `None` when the assignment is not a credential value.
 fn kv_secret_value_span(text: &str, name_start: usize, name_end: usize) -> Option<(usize, usize)> {
@@ -584,23 +716,58 @@ fn kv_secret_value_span(text: &str, name_start: usize, name_end: usize) -> Optio
     } else {
         return None;
     };
+    let sep_is_eq = sep_len == 1 && b.get(pos) == Some(&b'=');
     pos = skip_ascii_ws(b, pos + sep_len);
-    if b.get(pos)
-        .is_some_and(|c| matches!(*c, b'"' | b'\'' | b'`'))
-    {
+    let quote = b
+        .get(pos)
+        .copied()
+        .filter(|c| matches!(*c, b'"' | b'\'' | b'`'));
+    if quote.is_some() {
         pos += 1;
     }
     let rest = &text[pos..];
-    // Placeholders, masks and variable references are not credentials.
-    if rest.starts_with(['<', '*', '$']) || rest.starts_with("{{") {
+    // Placeholders and masks are not credentials. Single leading `*` inside quotes is masked.
+    if rest.starts_with('<')
+        || rest.starts_with("{{")
+        || rest.starts_with("**")
+        || (quote.is_none() && rest.starts_with('*'))
+    {
         return None;
     }
-    let raw_val = rest.split(char::is_whitespace).next().unwrap_or("");
+    let line_end = rest.find(['\n', '\r']).map_or(text.len(), |r| pos + r);
+    let line_rest = &text[pos..line_end];
+    let closing_quote_rel = quote.and_then(|q| find_closing_quote_on_line(line_rest, q));
+    let raw_val = match closing_quote_rel {
+        Some(close_rel) => &line_rest[..close_rel],
+        None => rest.split(char::is_whitespace).next().unwrap_or(""),
+    };
     if is_redacted_token(raw_val) {
         return None;
     }
-    let val = raw_val.trim_end_matches(['"', '\'', '`', ',', ';', ')', '}', ']']);
-    if val.len() < 8 || val.contains(char::is_control) {
+    let first_word = raw_val.split(char::is_whitespace).next().unwrap_or("");
+    let var_candidate = match closing_quote_rel {
+        Some(_) => first_word,
+        None => raw_val.trim_end_matches([',', ';']),
+    };
+    if is_var_reference(var_candidate, quote.is_some()) {
+        return None;
+    }
+    let val = first_word.trim_end_matches(['"', '\'', '`', ',', ';', ')', '}', ']']);
+    // For multi-word quoted passphrases with a short first word, mask only when the key ends in
+    // password/passwd/passphrase and the separator is `=`.
+    if val.len() < 8 {
+        if let Some(close_rel) = closing_quote_rel
+            && sep_is_eq
+            && is_password_key_name(name)
+        {
+            let full = &line_rest[..close_rel];
+            if full.len() >= 8 && !full.contains(char::is_control) {
+                return Some((pos, pos + close_rel));
+            }
+        }
+        return None;
+    }
+    if val.contains(char::is_control) {
         return None;
     }
     // Non-secret paths, URLs, scoped Rust/C++ symbols, generic types and env-var names.
@@ -627,7 +794,18 @@ fn kv_secret_value_span(text: &str, name_start: usize, name_end: usize) -> Optio
     if generic && val.bytes().all(|c| c.is_ascii_lowercase() || c == b'-') {
         return None;
     }
-    Some((pos, pos + val.len()))
+    let end = match closing_quote_rel {
+        Some(close_rel) => {
+            let full = &line_rest[..close_rel];
+            if !full.contains(char::is_control) {
+                pos + close_rel
+            } else {
+                pos + val.len()
+            }
+        }
+        None => pos + val.len(),
+    };
+    Some((pos, end))
 }
 
 fn scan_key_value_secrets(text: &str, mut out: Option<&mut Vec<(usize, usize)>>) -> bool {
@@ -956,6 +1134,153 @@ mod tests {
             assert_eq!(count, 0, "unexpected redaction on {sample}: {out}");
             assert!(matches!(out, Cow::Borrowed(_)), "allocated on {sample}");
         }
+    }
+
+    #[test]
+    fn redacts_quoted_auth_headers_passphrases_and_pgp_blocks() {
+        let bearer_tok = "dummyBearerTok_123456";
+        let basic_tok = "dXNlcjpkdW1teXBhc3M=";
+        let auth_json = format!(r#"{{"Authorization": "Bearer {bearer_tok}"}}"#);
+        let auth_js = format!(r#"{{Authorization: "Basic {basic_tok}"}}"#);
+        let auth_escaped = format!(r#"{{\"Authorization\": \"Bearer {bearer_tok}\"}}"#);
+        assert_redacted_and_idempotent(&auth_json, &[bearer_tok], 1);
+        assert_redacted_and_idempotent(&auth_js, &[basic_tok], 1);
+        assert_redacted_and_idempotent(&auth_escaped, &[bearer_tok], 1);
+
+        let phrase = "correct horse battery staple";
+        let kv_phrase = format!(r#"password = "{phrase}""#);
+        assert_redacted_and_idempotent(&kv_phrase, &[phrase, "correct", "staple"], 1);
+        assert_eq!(
+            redact_secrets(&kv_phrase).0.as_ref(),
+            r#"password = "[REDACTED]""#
+        );
+
+        let kv_passphrase = r#"passphrase = "short two three four""#;
+        assert_redacted_and_idempotent(kv_passphrase, &["short", "four"], 1);
+        assert_eq!(
+            redact_secrets(kv_passphrase).0.as_ref(),
+            r#"passphrase = "[REDACTED]""#
+        );
+
+        let kv_long_first = r#""password": "LongFirstWord extra words here""#;
+        assert_redacted_and_idempotent(kv_long_first, &["LongFirstWord", "words", "here"], 1);
+        assert_eq!(
+            redact_secrets(kv_long_first).0.as_ref(),
+            r#""password": "[REDACTED]""#
+        );
+
+        let pgp_body = "lQOYBFdummyPGPbodyLine1234567890+/=";
+        let pgp_closed = format!(
+            "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: Dummy\n\n{pgp_body}\n=abcd\n-----END PGP PRIVATE KEY BLOCK-----\nafter"
+        );
+        assert_redacted_and_idempotent(&pgp_closed, &["BEGIN PGP", pgp_body, "END PGP"], 1);
+        assert!(redact_secrets(&pgp_closed).0.contains("before\n"));
+        assert!(redact_secrets(&pgp_closed).0.contains("\nafter"));
+
+        let pgp_truncated = format!(
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: Dummy\nComment: test\n\n{pgp_body}\n\nKeep this prose line."
+        );
+        assert_redacted_and_idempotent(&pgp_truncated, &["BEGIN PGP", pgp_body], 1);
+        assert!(
+            redact_secrets(&pgp_truncated)
+                .0
+                .contains("\n\nKeep this prose line.")
+        );
+
+        // Must stay untouched.
+        for clean in [
+            r#""password": "Enter your password""#,
+            r#""Authorization": "Bearer $API_KEY""#,
+        ] {
+            assert!(!has_credential_secret(clean), "false positive: {clean}");
+            let (out, n) = redact_secrets(clean);
+            assert_eq!(n, 0, "unexpected redaction on {clean}: {out}");
+        }
+    }
+
+    #[test]
+    fn round2_dollar_star_and_url_password_edge_cases() {
+        // `$` values: mask literal secrets, skip real variable/expression references.
+        assert_redacted_and_idempotent(
+            r#"password = "$ecret!Value2024""#,
+            &["$ecret!Value2024"],
+            1,
+        );
+        for var_ref in [
+            r#"password = "$API_KEY_VALUE""#,
+            r#"password = "${API_KEY}""#,
+            r#"password = "$(cat /path/to/key)""#,
+            r#"password = "$env:MY_PASSWORD""#,
+            r#"password = "$obj->field""#,
+            r#"password = "$arr[0]""#,
+            r#"password = "$ecretValue""#,
+            "$password = $this->getPassword();",
+            "password = $config.password",
+            "connect(password=$DB_PASSWORD)",
+        ] {
+            assert!(!has_credential_secret(var_ref), "false positive: {var_ref}");
+            let (out, n) = redact_secrets(var_ref);
+            assert_eq!(n, 0, "unexpected redaction on {var_ref}: {out}");
+        }
+
+        // `*` values: mask quoted single leading `*`, skip `**...` and unquoted `*alias`.
+        assert_redacted_and_idempotent(r#"password = "*secretValue1""#, &["*secretValue1"], 1);
+        for skip_star in [
+            r#"password = "**masked_value**""#,
+            r#"password = "********""#,
+            "password: *alias_target",
+            "password = *pointer_name",
+        ] {
+            assert!(
+                !has_credential_secret(skip_star),
+                "false positive: {skip_star}"
+            );
+            let (out, n) = redact_secrets(skip_star);
+            assert_eq!(n, 0, "unexpected redaction on {skip_star}: {out}");
+        }
+
+        // URL passwords: skip only when starting with `<` or containing `**`.
+        assert_redacted_and_idempotent(
+            "https://svc:ab*cd1234@host.example/repo",
+            &["ab*cd1234"],
+            1,
+        );
+        assert_redacted_and_idempotent(
+            "https://svc:ab<cd1234@host.example/repo",
+            &["ab<cd1234"],
+            1,
+        );
+        for skip_url in [
+            "https://svc:<password>@host.example/repo",
+            "https://svc:******@host.example/repo",
+            "https://svc:ab**cd@host.example/repo",
+        ] {
+            assert!(
+                !has_credential_secret(skip_url),
+                "false positive: {skip_url}"
+            );
+            let (out, n) = redact_secrets(skip_url);
+            assert_eq!(n, 0, "unexpected redaction on {skip_url}: {out}");
+        }
+    }
+
+    #[test]
+    fn minified_json_redaction_is_idempotent_and_skips_empty_values() {
+        let with_secret = r#"{"password":"hunter2hunter2","user":"bob"}"#;
+        assert_redacted_and_idempotent(with_secret, &["hunter2hunter2"], 1);
+        assert_eq!(
+            redact_secrets(with_secret).0.as_ref(),
+            r#"{"password":"[REDACTED]","user":"bob"}"#
+        );
+
+        let empty_pw = r#"{"password":"","user":"bob"}"#;
+        assert!(
+            !has_credential_secret(empty_pw),
+            "false positive: {empty_pw}"
+        );
+        let (out, count) = redact_secrets(empty_pw);
+        assert_eq!(count, 0, "unexpected redaction on {empty_pw}: {out}");
+        assert!(matches!(out, Cow::Borrowed(_)), "allocated on {empty_pw}");
     }
 
     #[test]

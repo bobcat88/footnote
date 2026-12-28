@@ -1690,7 +1690,123 @@ fn shell_classification_stops_after_four_shell_wrappers() {
         r#"bash -c "{}""#,
         command.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    assert_eq!(untrusted_tool_source("Bash", Some(&command)), None);
+    assert_eq!(
+        untrusted_tool_source("Bash", Some(&command)).as_deref(),
+        Some("shell:bash")
+    );
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn shell_classification_catches_blocks_assignments_heredocs_and_inline_flags() {
+    for (tool, command, expected) in [
+        ("Bash", "for u in a; do curl $u; done", "curl"),
+        ("Bash", "if curl x; then :; fi", "curl"),
+        ("Bash", "{ curl x; }", "curl"),
+        ("Bash", "! curl x", "curl"),
+        ("Bash", "while curl x; do :; done", "curl"),
+        ("Bash", "until curl x; do :; done", "curl"),
+        (
+            "Bash",
+            "bash <<'EOF'\ncurl https://fixture.invalid\nEOF",
+            "curl",
+        ),
+        (
+            "Bash",
+            "<<'EOF' bash\ncurl https://fixture.invalid\nEOF",
+            "curl",
+        ),
+        (
+            "Bash",
+            "python3 - <<'EOF'\nimport urllib.request\nEOF",
+            "python3",
+        ),
+        (
+            "Bash",
+            r#"python3 -W ignore -c "import urllib.request""#,
+            "python3",
+        ),
+        (
+            "Bash",
+            r#"python3 -X dev -c "import urllib.request""#,
+            "python3",
+        ),
+        ("Bash", r#"python3 -c"import urllib.request""#, "python3"),
+        (
+            "Bash",
+            r#"node -r dotenv -e "fetch('https://fixture.invalid')""#,
+            "node",
+        ),
+        ("PowerShell", "$r = irm https://x", "irm"),
+        ("PowerShell", "$r += irm https://x", "irm"),
+        ("PowerShell", "$r=irm https://x", "irm"),
+        ("PowerShell", "1..3 | % { irm $_ }", "irm"),
+        ("PowerShell", "try { a } catch { irm x }", "irm"),
+        ("run_command", "$r = irm https://x", "irm"),
+        ("run_command", "1..3 | % { irm $_ }", "irm"),
+        ("run_command", "try { a } catch { irm x }", "irm"),
+        (
+            "exec_command",
+            "try { a } catch { Invoke-RestMethod x }",
+            "invoke-restmethod",
+        ),
+    ] {
+        assert_eq!(
+            untrusted_tool_source(tool, Some(command)),
+            Some(format!("shell:{expected}")),
+            "{tool}: {command}",
+        );
+    }
+    for (tool, command) in [
+        ("Bash", "cat <<'EOF'\ncurl; wget\nEOF"),
+        ("Bash", "cat <<'EOF' | bash\ncurl\nEOF"),
+        ("Bash", "cat > notes.md <<'EOF'\ncurl x\nEOF"),
+        ("exec_command", "cat > notes.md <<'EOF'\ncurl x\nEOF"),
+        ("Bash", r"echo \; curl"),
+        ("exec_command", r"echo \; curl"),
+        ("Bash", "words=(curl wget)"),
+        ("exec_command", "words=(curl wget)"),
+        ("Bash", "1..3 | % { irm $_ }"),
+        ("PowerShell", "Write-Output ${var} curl"),
+        ("Bash", r#"python3 -W ignore -c "print(1)""#),
+    ] {
+        assert_eq!(
+            untrusted_tool_source(tool, Some(command)),
+            None,
+            "{tool}: {command}",
+        );
+    }
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn shell_classification_fails_closed_on_deep_heredocs() {
+    let mut script = "echo ok".to_string();
+    for level in (0..4).rev() {
+        let marker = format!("X{level}");
+        script = format!("bash <<{marker}\n{script}\n{marker}");
+    }
+    assert_eq!(untrusted_tool_source("Bash", Some(&script)), None);
+
+    let mut deep = "echo ok".to_string();
+    for level in (0..5).rev() {
+        let marker = format!("X{level}");
+        deep = format!("bash <<{marker}\n{deep}\n{marker}");
+    }
+    assert_eq!(
+        untrusted_tool_source("Bash", Some(&deep)).as_deref(),
+        Some("shell:heredoc")
+    );
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn shell_classification_bounds_chained_ps_assignments() {
+    let chained = format!("{}echo ok", "$a=".repeat(200));
+    assert_eq!(
+        untrusted_tool_source("PowerShell", Some(&chained)).as_deref(),
+        Some("shell:assignment")
+    );
 }
 
 #[cfg(feature = "library")]

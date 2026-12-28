@@ -134,16 +134,36 @@ pub(super) fn fetch(
     }
 }
 
-/// The wait a response asks for with `Retry-After` (seconds), 2 s when absent, kept within 1 to 60 s.
+/// The wait a response asks for with `Retry-After` (delta-seconds or IMF-fixdate), 2 s when absent, kept within 1 to 60 s.
 pub(super) fn retry_after(r: &ureq::http::Response<ureq::Body>) -> Duration {
-    let wait = r
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    retry_after_duration(
+        r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+        SystemTime::now(),
+    )
+}
+
+pub(super) fn retry_after_duration(value: Option<&str>, now: SystemTime) -> Duration {
+    let wait = value
+        .and_then(|v| parse_retry_after(v, now))
         .unwrap_or(2)
         .clamp(1, 60);
     Duration::from_secs(wait)
+}
+
+/// Parse a `Retry-After` header value as delta-seconds or RFC 9110 HTTP-date (IMF-fixdate).
+/// Returns raw seconds (0 if a date is in the past) or `None` if unparseable.
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<u64> {
+    let trimmed = value.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs);
+    }
+    let dt = time::OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc2822)
+        .ok()?;
+    Some(
+        SystemTime::from(dt)
+            .duration_since(now)
+            .map_or(0, |d| d.as_secs()),
+    )
 }
 
 pub(super) fn page(r: &mut ureq::http::Response<ureq::Body>, url: &Url) -> Option<FetchedPage> {
@@ -178,4 +198,58 @@ pub(super) fn page(r: &mut ureq::http::Response<ureq::Body>, url: &Url) -> Optio
             fetched_at,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_parses_delta_seconds_and_clamps() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(retry_after_duration(Some("5"), now), Duration::from_secs(5));
+        assert_eq!(
+            retry_after_duration(Some(" 12 "), now),
+            Duration::from_secs(12)
+        );
+        assert_eq!(retry_after_duration(Some("0"), now), Duration::from_secs(1));
+        assert_eq!(
+            retry_after_duration(Some("120"), now),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn retry_after_parses_imf_fixdate_ahead_and_past() {
+        // 2023-11-14 22:13:20 UTC
+        let now = SystemTime::from(
+            time::OffsetDateTime::parse(
+                "Tue, 14 Nov 2023 22:13:20 GMT",
+                &time::format_description::well_known::Rfc2822,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            retry_after_duration(Some("Tue, 14 Nov 2023 22:13:25 GMT"), now),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            retry_after_duration(Some("Tue, 14 Nov 2023 22:13:10 GMT"), now),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            retry_after_duration(Some("Tue, 14 Nov 2023 22:15:20 GMT"), now),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn retry_after_falls_back_to_two_seconds_on_missing_or_invalid() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(retry_after_duration(None, now), Duration::from_secs(2));
+        assert_eq!(
+            retry_after_duration(Some("not-a-date"), now),
+            Duration::from_secs(2)
+        );
+    }
 }

@@ -24,8 +24,8 @@ pub mod miss;
 pub mod office;
 pub mod pdf;
 pub mod robots;
-/// Extractor of `.md` and `.txt` files; v4 redacts embedded credentials before chunking (#1064), so v3 sources re-index once.
-pub const UTF8_EXTRACTOR: &str = "utf8-v4";
+/// Extractor of `.md` and `.txt` files; v5 broadens credential redaction before chunking (#1173), so v4 sources re-index once.
+pub const UTF8_EXTRACTOR: &str = "utf8-v5";
 #[cfg(test)]
 mod scan_tests;
 
@@ -1614,7 +1614,7 @@ never via link
                 extract::extract_text(&bytes, ext),
             ] {
                 assert_eq!(e.status, "failed");
-                assert_eq!(e.extractor, "utf8-v4");
+                assert_eq!(e.extractor, UTF8_EXTRACTOR);
                 assert!(e.pages.is_empty());
             }
         }

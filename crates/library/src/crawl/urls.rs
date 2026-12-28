@@ -25,7 +25,7 @@ pub(super) fn is_doc_file(segment: &str) -> bool {
 }
 
 /// The start URL's folder: "/3/" and "/docs" keep theirs; "/guide/index.html" keeps "/guide".
-pub(super) fn scope_dir(start: &Url) -> &str {
+pub fn scope_dir(start: &Url) -> &str {
     let p = start.path();
     let last = p.rsplit('/').next().unwrap_or("");
     if p.ends_with('/') || !is_doc_file(last) {

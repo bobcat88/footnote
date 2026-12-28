@@ -10,9 +10,14 @@ use super::transport::{
 };
 use super::urls::{in_scope, next_url, normalize, page_key, page_url, redirect_scope, same_origin};
 use super::{
-    BTreeMap, Context, Duration, HashSet, MAX_CONCURRENCY, Mutex, Options, Path, QuarantinedPage,
-    Result, Url, Validators, Value, VecDeque, bail, fs, json, mpsc, thread,
+    BTreeMap, Context, Duration, HashMap, HashSet, MAX_CONCURRENCY, Mutex, Options, Path,
+    QuarantinedPage, Result, Url, Validators, Value, VecDeque, bail, fs, json, mpsc, thread,
 };
+
+/// Maximum requests attempted for a single URL when the site responds with 429, 503, or timeout.
+const MAX_URL_RETRIES: usize = 3;
+/// Maximum consecutive slowdown pauses with no clean response before stopping the crawl.
+const MAX_CONSECUTIVE_SLOWDOWNS: u32 = 6;
 
 pub(super) struct CrawlTask {
     pub(super) seq: u64,
@@ -324,6 +329,9 @@ struct CrawlState<'a> {
     skipped: usize,
     empty_pages: usize,
     slowed: usize,
+    slowed_per_url: HashMap<String, usize>,
+    retries_exhausted: usize,
+    ended_early_by_slowdown: bool,
     urls: serde_json::Map<String, Value>,
     meta: serde_json::Map<String, Value>, // file -> fetched URL, provenance, and validators, for `docs refresh`
     quarantined: Vec<QuarantinedPage>,
@@ -359,6 +367,9 @@ impl<'a> CrawlState<'a> {
             skipped: 0,
             empty_pages: 0,
             slowed: 0,
+            slowed_per_url: HashMap::new(),
+            retries_exhausted: 0,
+            ended_early_by_slowdown: false,
             urls: serde_json::Map::new(),
             meta: serde_json::Map::new(),
             quarantined,
@@ -397,8 +408,18 @@ impl<'a> CrawlState<'a> {
             WorkerOutcome::SlowDown(_) => {
                 clean = false;
                 self.slowed += 1;
-                self.flags.clear_taken(res.url.as_str());
-                self.queue.push_front(res.url); // asked again later, at a lower level
+                let tries = self
+                    .slowed_per_url
+                    .entry(res.url.as_str().to_string())
+                    .or_default();
+                *tries += 1;
+                if *tries >= MAX_URL_RETRIES {
+                    self.skipped += 1;
+                    self.retries_exhausted += 1;
+                } else {
+                    self.flags.clear_taken(res.url.as_str());
+                    self.queue.push_back(res.url); // asked again after other queued URLs
+                }
             }
             WorkerOutcome::Failed => self.skipped += 1,
             WorkerOutcome::Ignored => {}
@@ -479,6 +500,17 @@ impl<'a> CrawlState<'a> {
             let unit = if n == 1 { "page" } else { "pages" };
             out_val["warning"] =
                 json!(format!("{n} {unit}, no text: the site may need JavaScript"));
+        } else if self.ended_early_by_slowdown {
+            out_val["warning"] = json!(format!(
+                "crawl ended early after {} slowed responses (HTTP 429/503 or timeouts); {} pages saved",
+                self.slowed, self.pages
+            ));
+        } else if self.retries_exhausted > 0 {
+            let n = self.retries_exhausted;
+            let unit = if n == 1 { "page" } else { "pages" };
+            out_val["warning"] = json!(format!(
+                "{n} {unit} skipped after {MAX_URL_RETRIES} failed attempts (HTTP 429/503 or timeouts)"
+            ));
         }
         out_val
     }
@@ -490,10 +522,12 @@ struct Pacer {
     clean_since_ramp: usize,
     draining_wait: Option<Duration>,
     delay: Option<Duration>,
+    consecutive_slowdowns: u32,
 }
 
 impl Pacer {
     fn note_clean(&mut self) {
+        self.consecutive_slowdowns = 0;
         if self.draining_wait.is_none() && self.delay.is_none() {
             self.clean_since_ramp += 1;
             if self.clean_since_ramp >= self.level {
@@ -507,17 +541,32 @@ impl Pacer {
         self.draining_wait = Some(self.draining_wait.map_or(wait, |cur| cur.max(wait)));
     }
 
+    fn next_pause(&mut self, wait: Duration) -> Duration {
+        let factor = 1u32 << self.consecutive_slowdowns.min(6);
+        self.consecutive_slowdowns = self.consecutive_slowdowns.saturating_add(1);
+        let backed_off = wait.saturating_mul(factor).min(Duration::from_secs(60));
+        self.delay.map_or(backed_off, |d| backed_off.max(d))
+    }
+
     /// Nothing is in flight: after a slowdown halve the level and wait, otherwise honour the crawl delay.
-    fn pause_when_idle(&mut self, more_queued: bool) {
+    /// Returns `true` when consecutive slowdown pauses hit [`MAX_CONSECUTIVE_SLOWDOWNS`] without a clean response.
+    fn pause_when_idle(&mut self, more_queued: bool) -> bool {
         if let Some(w) = self.draining_wait.take() {
             self.level = (self.level / 2).max(1);
             self.clean_since_ramp = 0;
-            thread::sleep(self.delay.map_or(w, |d| w.max(d)));
+            let pause = self.next_pause(w);
+            if self.consecutive_slowdowns >= MAX_CONSECUTIVE_SLOWDOWNS {
+                return true;
+            }
+            if more_queued {
+                thread::sleep(pause);
+            }
         } else if let Some(d) = self.delay
             && more_queued
         {
             thread::sleep(d);
         }
+        false
     }
 }
 
@@ -616,7 +665,7 @@ fn run_pool(
             }
             while pacer.draining_wait.is_none()
                 && in_flight < pacer.level
-                && state.pages + ready_usable < state.max_pages
+                && state.pages + ready_usable + in_flight < state.max_pages
                 && requests < max_requests
                 && ready.len() < MAX_REORDER_BUFFER
             {
@@ -672,15 +721,32 @@ fn run_pool(
             if state.slowed > 50 && state.pages == 0 {
                 bail!("the site keeps refusing requests (HTTP 429/503 or timeouts)");
             }
-            if state.slowed > 500 || state.pages >= state.max_pages {
+            if state.slowed > 500 {
+                state.ended_early_by_slowdown = true;
+                break;
+            }
+            if state.pages >= state.max_pages {
                 break;
             }
             if in_flight == 0 {
                 if requests >= max_requests {
                     break;
                 }
-                pacer.pause_when_idle(state.has_queued());
+                if pacer.pause_when_idle(state.has_queued()) {
+                    state.ended_early_by_slowdown = true;
+                    if state.pages == 0 {
+                        bail!("the site keeps refusing requests (HTTP 429/503 or timeouts)");
+                    }
+                    break;
+                }
             }
+        }
+        if state.pages == 0
+            && state.slowed > 0
+            && state.empty_pages == 0
+            && state.quarantined.is_empty()
+        {
+            bail!("the site keeps refusing requests (HTTP 429/503 or timeouts)");
         }
         Ok(())
     })
@@ -710,6 +776,7 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
         clean_since_ramp: 0,
         draining_wait: None,
         delay,
+        consecutive_slowdowns: 0,
     };
     if o.max_pages > 0 {
         let pool = Pool {
@@ -854,21 +921,395 @@ mod tests {
     }
 
     #[test]
-    fn commit_requeues_a_slowed_url_without_ramping() {
+    fn commit_requeues_a_slowed_url_at_back_and_skips_after_three_attempts() {
         with_state(5, |state, out| {
-            let u = url("https://docs.test/a");
-            assert!(state.flags.mark_taken(u.as_str()));
-            let res = WorkerResult {
-                seq: 0,
-                url: u.clone(),
-                outcome: WorkerOutcome::SlowDown(Duration::from_secs(1)),
-            };
-            let c = commit(state, res, out);
-            assert!(!c.clean && !c.full);
+            let bad = url("https://docs.test/a");
+            let good = url("https://docs.test/b");
+            state.queue.push_back(good.clone());
+            assert!(state.flags.mark_taken(bad.as_str()));
+
+            // 1st slowdown -> pushed to back behind `good`
+            let c1 = commit(
+                state,
+                WorkerResult {
+                    seq: 0,
+                    url: bad.clone(),
+                    outcome: WorkerOutcome::SlowDown(Duration::from_secs(1)),
+                },
+                out,
+            );
+            assert!(!c1.clean && !c1.full);
             assert_eq!(state.slowed, 1);
-            assert_eq!(state.queue.front(), Some(&u));
-            assert!(!state.flags.is_taken(u.as_str()));
+            assert_eq!(state.skipped, 0);
+            assert_eq!(state.queue.front(), Some(&good));
+            assert_eq!(state.queue.back(), Some(&bad));
+            assert!(!state.flags.is_taken(bad.as_str()));
+
+            // 2nd slowdown -> still retried at back
+            assert!(state.flags.mark_taken(bad.as_str()));
+            commit(
+                state,
+                WorkerResult {
+                    seq: 1,
+                    url: bad.clone(),
+                    outcome: WorkerOutcome::SlowDown(Duration::from_secs(1)),
+                },
+                out,
+            );
+            assert_eq!(state.slowed, 2);
+            assert_eq!(state.skipped, 0);
+            assert!(!state.flags.is_taken(bad.as_str()));
+
+            // 3rd slowdown -> marked skipped, not re-queued
+            state.queue.clear();
+            assert!(state.flags.mark_taken(bad.as_str()));
+            commit(
+                state,
+                WorkerResult {
+                    seq: 2,
+                    url: bad.clone(),
+                    outcome: WorkerOutcome::SlowDown(Duration::from_secs(1)),
+                },
+                out,
+            );
+            assert_eq!(state.slowed, 3);
+            assert_eq!(state.skipped, 1);
+            assert_eq!(state.retries_exhausted, 1);
+            assert!(state.queue.is_empty());
+            assert!(state.flags.is_taken(bad.as_str()));
+
+            let report = state.report(out, false, (0, 0), 1);
+            assert!(
+                report["warning"].as_str().unwrap_or("").contains("skipped"),
+                "expected partial crawl warning: {report}"
+            );
         });
+    }
+
+    #[test]
+    fn pacer_doubles_wait_up_to_sixty_seconds_and_resets_on_clean() {
+        let mut pacer = Pacer {
+            level: 4,
+            clean_since_ramp: 0,
+            draining_wait: None,
+            delay: None,
+            consecutive_slowdowns: 0,
+        };
+        let base = Duration::from_secs(2);
+        assert_eq!(pacer.next_pause(base), Duration::from_secs(2));
+        assert_eq!(pacer.next_pause(base), Duration::from_secs(4));
+        assert_eq!(pacer.next_pause(base), Duration::from_secs(8));
+        assert_eq!(pacer.next_pause(base), Duration::from_secs(16));
+        assert_eq!(pacer.next_pause(base), Duration::from_secs(32));
+        assert_eq!(pacer.next_pause(base), Duration::from_secs(60));
+        assert_eq!(pacer.next_pause(base), Duration::from_secs(60));
+        pacer.note_clean();
+        assert_eq!(pacer.next_pause(base), Duration::from_secs(2));
+    }
+
+    fn spawn_http_fixture(
+        handler: impl Fn(&str) -> (&'static str, &'static str, String) + Send + Sync + 'static,
+    ) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        let handler = std::sync::Arc::new(handler);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen_srv = seen_srv.clone();
+                let handler = handler.clone();
+                thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    seen_srv.lock().unwrap().push(path.to_string());
+                    let (status, extra_headers, body) = handler(path);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn run_pool_sends_only_one_request_when_max_pages_is_one() {
+        let (port, seen) = spawn_http_fixture(|path| {
+            let body =
+                format!("<html><body><main><h1>{path}</h1><p>{TEXT}</p></main></body></html>");
+            ("200 OK", "Content-Type: text/html\r\n", body)
+        });
+        let start = url(&format!("http://127.0.0.1:{port}/docs/"));
+        let seeds = ["p1", "p2", "p3", "p4"]
+            .into_iter()
+            .map(|p| url(&format!("http://127.0.0.1:{port}/docs/{p}")))
+            .collect();
+        let o = Options {
+            start: start.as_str(),
+            max_pages: 1,
+            exclude: None,
+            concurrency: 4,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let mut state = CrawlState::new(&start, &o, seeds, Vec::new(), None);
+        let mut pacer = Pacer {
+            level: 4,
+            clean_since_ramp: 0,
+            draining_wait: None,
+            delay: None,
+            consecutive_slowdowns: 0,
+        };
+        let agent = agent_for(true);
+        let pool = Pool {
+            agent: &agent,
+            start: &start,
+            exclude: &o.exclude,
+            allow_loopback: true,
+            pinned: None,
+            robots: None,
+            workers: 4,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        run_pool(
+            pool,
+            &|_| true,
+            &mut pacer,
+            &mut state,
+            dir.path(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let paths = seen.lock().unwrap();
+        assert_eq!(
+            paths.len(),
+            1,
+            "expected exactly 1 page request, got {paths:?}"
+        );
+        assert_eq!(state.pages, 1);
+    }
+
+    #[test]
+    fn run_pool_saves_good_pages_and_caps_bad_url_at_three_requests() {
+        let (port, seen) = spawn_http_fixture(|path| {
+            if path == "/docs/bad" {
+                (
+                    "503 Service Unavailable",
+                    "Retry-After: 1\r\n",
+                    String::new(),
+                )
+            } else {
+                let body =
+                    format!("<html><body><main><h1>{path}</h1><p>{TEXT}</p></main></body></html>");
+                ("200 OK", "Content-Type: text/html\r\n", body)
+            }
+        });
+        let start = url(&format!("http://127.0.0.1:{port}/docs/"));
+        let seeds = ["bad", "g1", "g2", "g3", "g4", "g5"]
+            .into_iter()
+            .map(|p| url(&format!("http://127.0.0.1:{port}/docs/{p}")))
+            .collect();
+        let o = Options {
+            start: start.as_str(),
+            max_pages: 10,
+            exclude: None,
+            concurrency: 1,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let mut state = CrawlState::new(&start, &o, seeds, Vec::new(), None);
+        let mut pacer = Pacer {
+            level: 1,
+            clean_since_ramp: 0,
+            draining_wait: None,
+            delay: None,
+            consecutive_slowdowns: 0,
+        };
+        let agent = agent_for(true);
+        let pool = Pool {
+            agent: &agent,
+            start: &start,
+            exclude: &o.exclude,
+            allow_loopback: true,
+            pinned: None,
+            robots: None,
+            workers: 1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        run_pool(
+            pool,
+            &|_| true,
+            &mut pacer,
+            &mut state,
+            dir.path(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let bad_hits = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/docs/bad")
+            .count();
+        assert_eq!(state.pages, 5, "all 5 good pages should be saved");
+        assert_eq!(bad_hits, 3, "bad URL must get at most 3 requests");
+        assert_eq!(state.skipped, 1);
+        assert_eq!(state.retries_exhausted, 1);
+        let report = state.report(dir.path(), false, (0, 6), 1);
+        assert!(report["warning"].is_string(), "expected warning: {report}");
+    }
+
+    #[test]
+    fn run_pool_fails_when_site_always_returns_503() {
+        let (port, _seen) = spawn_http_fixture(|_| {
+            (
+                "503 Service Unavailable",
+                "Retry-After: 1\r\n",
+                String::new(),
+            )
+        });
+        let start = url(&format!("http://127.0.0.1:{port}/docs/"));
+        let seeds = vec![url(&format!("http://127.0.0.1:{port}/docs/only"))];
+        let o = Options {
+            start: start.as_str(),
+            max_pages: 5,
+            exclude: None,
+            concurrency: 1,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let mut state = CrawlState::new(&start, &o, seeds, Vec::new(), None);
+        let mut pacer = Pacer {
+            level: 1,
+            clean_since_ramp: 0,
+            draining_wait: None,
+            delay: None,
+            consecutive_slowdowns: 0,
+        };
+        let agent = agent_for(true);
+        let pool = Pool {
+            agent: &agent,
+            start: &start,
+            exclude: &o.exclude,
+            allow_loopback: true,
+            pinned: None,
+            robots: None,
+            workers: 1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let err = run_pool(
+            pool,
+            &|_| true,
+            &mut pacer,
+            &mut state,
+            dir.path(),
+            &mut |_, _| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("the site keeps refusing requests"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn report_only_emits_ended_early_warning_when_stopped_by_slowdowns() {
+        with_state(5, |state, out| {
+            let res = page_result("https://docs.test/a", "https://docs.test/a", TEXT, None);
+            commit(state, res, out);
+            state.queue.push_back(url("https://docs.test/b"));
+            state.slowed = 1;
+
+            let report = state.report(out, false, (0, 2), 1);
+            assert!(
+                report.get("warning").is_none(),
+                "unrelated slowdown must not claim crawl ended early: {report}"
+            );
+
+            state.ended_early_by_slowdown = true;
+            let report = state.report(out, false, (0, 2), 1);
+            let warning = report["warning"].as_str().unwrap_or("");
+            assert!(
+                warning.contains("crawl ended early after 1 slowed responses"),
+                "expected slowdown early-stop warning, got: {warning}"
+            );
+        });
+    }
+
+    #[test]
+    fn run_pool_stops_after_consecutive_slowdown_limit_with_many_urls() {
+        let (port, seen) = spawn_http_fixture(|_| {
+            (
+                "503 Service Unavailable",
+                "Retry-After: 1\r\n",
+                String::new(),
+            )
+        });
+        let start = url(&format!("http://127.0.0.1:{port}/docs/"));
+        let seeds = (0..12)
+            .map(|i| url(&format!("http://127.0.0.1:{port}/docs/p{i}")))
+            .collect();
+        let o = Options {
+            start: start.as_str(),
+            max_pages: 20,
+            exclude: None,
+            concurrency: 1,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let mut state = CrawlState::new(&start, &o, seeds, Vec::new(), None);
+        let mut pacer = Pacer {
+            level: 1,
+            clean_since_ramp: 0,
+            draining_wait: None,
+            delay: None,
+            consecutive_slowdowns: 0,
+        };
+        let agent = agent_for(true);
+        let pool = Pool {
+            agent: &agent,
+            start: &start,
+            exclude: &o.exclude,
+            allow_loopback: true,
+            pinned: None,
+            robots: None,
+            workers: 1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let err = run_pool(
+            pool,
+            &|_| true,
+            &mut pacer,
+            &mut state,
+            dir.path(),
+            &mut |_, _| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("the site keeps refusing requests (HTTP 429/503 or timeouts)"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(state.slowed, MAX_CONSECUTIVE_SLOWDOWNS as usize);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            MAX_CONSECUTIVE_SLOWDOWNS as usize
+        );
     }
 
     #[test]

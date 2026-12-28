@@ -32,6 +32,17 @@ section is also its GitHub release notes.
 - **Symbol lookup:** `Owner::name` is found beyond the first 100 matches, and `path::Owner::name` matches the owner precisely (#1204).
 - **Usage totals:** savings subtract retrieved output and count commands that grew, `cache-diagnose` uses synced prices, and Claude logs take the faster reader (#1217).
 - **Missed commands:** `gain --missed` counts `footnote run` as covered, reads subcommands after options such as `kubectl -n`, keeps `pnpm -w` subcommands, and refreshes when rules change (#1216).
+- **Code audit accuracy:** `footnote-allow` comments work above JS/TS `export` statements, Python `elif` chains are no longer over-scored, and `--base` hides invalid suppressions that already existed (#1207).
+- **Project paths:** manually added projects are saved with their full path (including Windows UNC paths), and the project list checks the code graph in the selected state folder (#1220).
+- **Steadier docs crawls:** failing pages are retried at the back of the queue (at most three times) with backoff, stops after six consecutive slowdown pauses, honours date-style `Retry-After` headers, and warns on partial crawls (#1194).
+- **Credential redaction:** covers more header, passphrase, and key formats while stabilizing minified JSON and skipping dollar expressions; text and Markdown sources re-index once (`utf8-v5`) (#1173).
+- **Sensitive-content checks:** recognize Unicode separators, double spaces, and quoted labels (#1178).
+- **Untrusted-source tracking:** recognizes more shell and PowerShell command forms (#1171).
+- **Cached docs matching:** cached sites match by port and version path, and live fetch matches library names by whole word (#1195).
+
+### Documentation
+
+- **Contributor and launcher docs:** clarified lean rules, gate scope, and issue areas, and added Plugins and Footnote Enterprise to Launcher setup docs (#1241).
 
 ## 0.47.1 - 2026-12-28
 

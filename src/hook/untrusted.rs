@@ -482,14 +482,22 @@ pub(super) enum ShellSyntax {
 }
 
 #[cfg(feature = "library")]
+#[derive(Clone, Copy)]
+pub(super) enum HereDocKind {
+    Shell,
+    Interpreter(&'static str, &'static str),
+}
+
+#[cfg(feature = "library")]
 #[derive(Default)]
 pub(super) struct ShellFrame {
     pub(super) end: Option<char>,
     pub(super) quote: Option<char>,
     pub(super) literal_group: bool,
+    pub(super) ps_var_braces: usize,
     pub(super) word: Option<String>,
     pub(super) args: Vec<String>,
-    pub(super) here_docs: Vec<(String, bool)>,
+    pub(super) here_docs: Vec<(String, bool, Option<HereDocKind>, bool)>,
 }
 
 #[cfg(feature = "library")]
@@ -538,7 +546,79 @@ pub(super) fn shell_here_doc(tail: &str) -> Option<(&str, bool, &str)> {
 const MAX_SHELL_BYTES: usize = 64 * 1024;
 
 #[cfg(feature = "library")]
+fn is_shell_env_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    })
+}
+
+#[cfg(feature = "library")]
+fn is_ps_var_name(name: &str) -> bool {
+    let Some(name) = name.strip_prefix('$') else {
+        return false;
+    };
+    !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+#[cfg(feature = "library")]
+fn is_shell_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "{" | "!" | "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "try"
+    )
+}
+
+#[cfg(feature = "library")]
+fn here_doc_interpreter(mut args: &[String]) -> Option<HereDocKind> {
+    while let Some((word, rest)) = args.split_first() {
+        if is_shell_env_assignment(word) || is_shell_keyword(word) {
+            args = rest;
+            continue;
+        }
+        let bin = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        let name = bin.strip_suffix(".exe").unwrap_or(&bin);
+        match name {
+            "env" | "sudo" | "command" | "nohup" | "time" | "timeout" | "xargs" | "exec"
+            | "nice" | "wsl" => {
+                args = after_shell_options(name, rest)?;
+                if name == "timeout" {
+                    args = args.get(1..)?;
+                }
+                continue;
+            }
+            "sh" | "bash" | "dash" | "zsh" | "ksh" => return Some(HereDocKind::Shell),
+            "python" => return Some(HereDocKind::Interpreter("python", "-c")),
+            "python3" => return Some(HereDocKind::Interpreter("python3", "-c")),
+            "py" => return Some(HereDocKind::Interpreter("py", "-c")),
+            "node" => return Some(HereDocKind::Interpreter("node", "-e")),
+            "deno" => return Some(HereDocKind::Interpreter("deno", "-e")),
+            "bun" => return Some(HereDocKind::Interpreter("bun", "-e")),
+            "ruby" => return Some(HereDocKind::Interpreter("ruby", "-e")),
+            "perl" => return Some(HereDocKind::Interpreter("perl", "-e")),
+            "php" => return Some(HereDocKind::Interpreter("php", "-r")),
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(feature = "library")]
+const MAX_HEREDOC_DEPTH: u8 = 4;
+
+#[cfg(feature = "library")]
+const HEREDOC_DEPTH_MARKER: &str = "\0footnote-heredoc-depth";
+
+#[cfg(feature = "library")]
 pub(super) fn split_shell_commands(cmd: &str, syntax: ShellSyntax) -> Vec<Vec<String>> {
+    split_shell_commands_inner(cmd, syntax, 0)
+}
+
+#[cfg(feature = "library")]
+fn split_shell_commands_inner(
+    cmd: &str,
+    syntax: ShellSyntax,
+    here_doc_depth: u8,
+) -> Vec<Vec<String>> {
     let mut commands = Vec::new();
     // A substitution can open its own quotes without changing the surrounding word.
     let mut frames = vec![ShellFrame::default()];
@@ -622,15 +702,29 @@ pub(super) fn split_shell_commands(cmd: &str, syntax: ShellSyntax) -> Vec<Vec<St
             && let Some((delimiter, strip_tabs, tail)) = shell_here_doc(chars.as_str())
         {
             frame.flush_word();
-            frame.here_docs.push((delimiter.to_owned(), strip_tabs));
+            let deferred = frame.args.is_empty();
+            let kind = (!deferred)
+                .then(|| here_doc_interpreter(&frame.args))
+                .flatten();
+            frame
+                .here_docs
+                .push((delimiter.to_owned(), strip_tabs, kind, deferred));
             chars = tail.chars();
         } else if matches!(c, '\n' | '\r') {
             frame.flush_command(&mut commands);
+            let last_cmd_idx = commands.len().checked_sub(1);
             if c == '\r' && next == Some('\n') {
                 chars.next();
             }
             let mut tail = chars.as_str();
-            for (delimiter, strip_tabs) in frame.here_docs.drain(..) {
+            for (delimiter, strip_tabs, kind, deferred) in frame.here_docs.drain(..) {
+                let kind = kind.or_else(|| {
+                    deferred
+                        .then_some(last_cmd_idx)
+                        .flatten()
+                        .and_then(|idx| here_doc_interpreter(&commands[idx]))
+                });
+                let mut body = String::new();
                 while !tail.is_empty() {
                     let (line, rest) = tail.split_once('\n').unwrap_or((tail, ""));
                     tail = rest;
@@ -643,10 +737,47 @@ pub(super) fn split_shell_commands(cmd: &str, syntax: ShellSyntax) -> Vec<Vec<St
                     if line == delimiter {
                         break;
                     }
+                    if kind.is_some() {
+                        body.push_str(line);
+                        body.push('\n');
+                    }
+                }
+                if let Some(kind) = kind
+                    && !body.is_empty()
+                {
+                    if here_doc_depth >= MAX_HEREDOC_DEPTH {
+                        // Fail closed when nested here-docs exceed the parse depth bound.
+                        commands.push(vec![HEREDOC_DEPTH_MARKER.to_owned()]);
+                    } else {
+                        match kind {
+                            HereDocKind::Shell => {
+                                commands.extend(split_shell_commands_inner(
+                                    &body,
+                                    ShellSyntax::Posix,
+                                    here_doc_depth + 1,
+                                ));
+                            }
+                            HereDocKind::Interpreter(bin, flag) => {
+                                commands.push(vec![bin.to_owned(), flag.to_owned(), body]);
+                            }
+                        }
+                    }
                 }
             }
             chars = tail.chars();
-        } else if matches!(c, '|' | '&') || (c == ';' && syntax != ShellSyntax::Cmd) {
+        } else if syntax == ShellSyntax::PowerShell
+            && c == '{'
+            && frame.word.as_deref().is_some_and(|w| w.ends_with('$'))
+        {
+            frame.word.get_or_insert_with(String::new).push(c);
+            frame.ps_var_braces += 1;
+        } else if syntax == ShellSyntax::PowerShell && c == '}' && frame.ps_var_braces > 0 {
+            frame.word.get_or_insert_with(String::new).push(c);
+            frame.ps_var_braces -= 1;
+        } else if matches!(c, '|' | '&')
+            || (c == ';' && syntax != ShellSyntax::Cmd)
+            || (syntax == ShellSyntax::PowerShell && matches!(c, '{' | '}'))
+        {
             frame.flush_command(&mut commands);
         } else if c == '#' && syntax != ShellSyntax::Cmd && frame.word.is_none() {
             let tail = chars.as_str();
@@ -834,9 +965,10 @@ pub(super) fn inline_network_code(bin: &str, args: &[String]) -> bool {
         "https.get(",
         "node:http",
     ];
-    let (flags, markers): (&[&str], &[&str]) = match bin {
+    let (flags, valued, markers): (&[&str], &[&str], &[&str]) = match bin {
         "python" | "python3" | "py" => (
             &["-c"],
+            &["-W", "-X"],
             &[
                 "urllib.request",
                 "urlopen(",
@@ -846,14 +978,15 @@ pub(super) fn inline_network_code(bin: &str, args: &[String]) -> bool {
                 "aiohttp.",
             ],
         ),
-        "node" => (&["-e", "--eval", "-p", "--print"], JS_MARKERS),
-        "deno" | "bun" => (&["eval", "-e", "--eval"], JS_MARKERS),
-        "ruby" => (&["-e"], &["net/http", "net::http", "open-uri"]),
-        "perl" => (&["-e", "-E"], &["lwp::", "http::tiny", "www::curl"]),
-        "php" => (&["-r"], &["curl_", "fsockopen("]),
+        "node" => (&["-e", "--eval", "-p", "--print"], &["-r"], JS_MARKERS),
+        "deno" | "bun" => (&["eval", "-e", "--eval"], &["-r"], JS_MARKERS),
+        "ruby" => (&["-e"], &["-r"], &["net/http", "net::http", "open-uri"]),
+        "perl" => (&["-e", "-E"], &[], &["lwp::", "http::tiny", "www::curl"]),
+        "php" => (&["-r"], &[], &["curl_", "fsockopen("]),
         _ => return false,
     };
-    for (index, arg) in args.iter().enumerate() {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
         let (flag, value) = arg.split_once('=').unwrap_or((arg, ""));
         if flags.contains(&flag) {
             let code = if flag == arg {
@@ -866,9 +999,24 @@ pub(super) fn inline_network_code(bin: &str, args: &[String]) -> bool {
                 || code.contains("https://")
                 || markers.iter().any(|marker| code.contains(marker));
         }
+        if let Some(attached) = flags
+            .iter()
+            .filter(|f| f.starts_with('-') && !f.starts_with("--") && f.len() == 2)
+            .find_map(|f| arg.strip_prefix(f))
+        {
+            let code = attached.to_ascii_lowercase();
+            return code.contains("http://")
+                || code.contains("https://")
+                || markers.iter().any(|marker| code.contains(marker));
+        }
+        if valued.contains(&flag) {
+            index += if flag == arg { 2 } else { 1 };
+            continue;
+        }
         if arg == "--" || !arg.starts_with('-') {
             break;
         }
+        index += 1;
     }
     false
 }
@@ -876,11 +1024,35 @@ pub(super) fn inline_network_code(bin: &str, args: &[String]) -> bool {
 #[cfg(feature = "library")]
 pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<String> {
     while let Some((word, rest)) = args.split_first() {
-        if word.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        }) {
+        if word == HEREDOC_DEPTH_MARKER {
+            return Some("shell:heredoc".to_string());
+        }
+        if is_shell_env_assignment(word) || is_shell_keyword(word) {
             args = rest;
             continue;
+        }
+        if is_ps_var_name(word)
+            && rest
+                .first()
+                .is_some_and(|op| matches!(op.as_str(), "=" | "+="))
+        {
+            args = &rest[1..];
+            continue;
+        }
+        if let Some((lhs, rhs)) = word.split_once('=')
+            && is_ps_var_name(lhs.strip_suffix('+').unwrap_or(lhs))
+        {
+            if rhs.is_empty() {
+                args = rest;
+                continue;
+            }
+            if depth >= 4 {
+                return Some("shell:assignment".to_string());
+            }
+            let mut owned = Vec::with_capacity(rest.len() + 1);
+            owned.push(rhs.to_owned());
+            owned.extend_from_slice(rest);
+            return shell_network_source(&owned, depth + 1);
         }
         let bin = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
         let name = bin.strip_suffix(".exe").unwrap_or(&bin);
@@ -912,7 +1084,7 @@ pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<Str
         };
         if let Some(syntax) = syntax {
             if depth >= 4 {
-                return None;
+                return Some(format!("shell:{bin}"));
             }
             let Some(script) = shell_command_script(syntax, rest) else {
                 // An encoded or file script is unreadable here, so it counts as untrusted.
@@ -998,6 +1170,82 @@ pub(super) fn shell_network_downloader(
 }
 
 #[cfg(feature = "library")]
+fn contains_posix_here_doc(cmd: &str) -> bool {
+    let mut rest = cmd;
+    while let Some(pos) = rest.find("<<") {
+        if shell_here_doc(&rest[pos + 1..]).is_some() {
+            return true;
+        }
+        rest = &rest[pos + 2..];
+    }
+    false
+}
+
+#[cfg(feature = "library")]
+fn has_ps_assignment(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > start {
+                let mut j = end;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=')
+                    || (bytes.get(j) == Some(&b'+') && bytes.get(j + 1) == Some(&b'='))
+                {
+                    return true;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(feature = "library")]
+fn looks_like_powershell(cmd: &str) -> bool {
+    if contains_posix_here_doc(cmd) {
+        return false;
+    }
+    if has_ps_assignment(cmd) {
+        return true;
+    }
+    let low = cmd.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let is_word_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    for needle in [
+        "irm",
+        "iwr",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "start-bitstransfer",
+        "-uri",
+    ] {
+        let mut from = 0;
+        while let Some(rel) = low[from..].find(needle) {
+            let start = from + rel;
+            let end = start + needle.len();
+            let before_ok = start == 0 || !is_word_char(bytes[start - 1]);
+            let after_ok = end == bytes.len() || !is_word_char(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "library")]
 pub(super) fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<String> {
     let trimmed = tool.trim();
     let low = trimmed.to_ascii_lowercase();
@@ -1038,12 +1286,16 @@ pub(super) fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<Str
     if (trimmed.is_empty() || matches!(low.as_str(), "pwsh" | "cmd") || is_shell_tool(trimmed))
         && let Some(c) = cmd
     {
-        let syntax = match low.as_str() {
-            "powershell" | "pwsh" => ShellSyntax::PowerShell,
-            "cmd" => ShellSyntax::Cmd,
-            _ => ShellSyntax::Posix,
+        return match low.as_str() {
+            "powershell" | "pwsh" => shell_network_downloader(c, ShellSyntax::PowerShell, 0),
+            "cmd" => shell_network_downloader(c, ShellSyntax::Cmd, 0),
+            "bash" => shell_network_downloader(c, ShellSyntax::Posix, 0),
+            _ => shell_network_downloader(c, ShellSyntax::Posix, 0).or_else(|| {
+                looks_like_powershell(c)
+                    .then(|| shell_network_downloader(c, ShellSyntax::PowerShell, 0))
+                    .flatten()
+            }),
         };
-        return shell_network_downloader(c, syntax, 0);
     }
     None
 }

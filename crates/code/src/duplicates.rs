@@ -194,7 +194,8 @@ pub struct AuditReport {
 
 impl AuditReport {
     /// Drops what `before` already reports and keeps new findings, findings with more copies than before, functions more
-    /// complex than before, new cycles and new hints. Returns how many were dropped.
+    /// complex than before, new cycles, new hints and invalid suppressions beyond what `before` had per file. Returns
+    /// how many were dropped.
     fn keep_new_or_worse(&mut self, before: &AuditReport) -> usize {
         let copies: FxHashMap<&str, usize> = before
             .findings
@@ -208,8 +209,16 @@ impl AuditReport {
             .collect();
         let cycles: FxHashSet<&str> = before.import_cycles.iter().map(|c| c.id.as_str()).collect();
         let hint_ids: FxHashSet<&str> = before.hints.iter().map(|h| h.id.as_str()).collect();
+        let mut pre_invalid: FxHashMap<&str, usize> = FxHashMap::default();
+        for inv in &before.invalid_suppressions {
+            *pre_invalid.entry(inv.path.as_str()).or_insert(0) += 1;
+        }
         let count = |r: &AuditReport| {
-            r.findings.len() + r.complex_functions.len() + r.import_cycles.len() + r.hints.len()
+            r.findings.len()
+                + r.complex_functions.len()
+                + r.import_cycles.len()
+                + r.hints.len()
+                + r.invalid_suppressions.len()
         };
         let total = count(self);
         self.findings.retain(|f| {
@@ -222,6 +231,15 @@ impl AuditReport {
         self.import_cycles
             .retain(|c| !cycles.contains(c.id.as_str()));
         self.hints.retain(|h| !hint_ids.contains(h.id.as_str()));
+        self.invalid_suppressions.retain(|inv| {
+            if let Some(left) = pre_invalid.get_mut(inv.path.as_str())
+                && *left > 0
+            {
+                *left -= 1;
+                return false;
+            }
+            true
+        });
         self.counts = AuditCounts::of(self);
         total - count(self)
     }
@@ -689,14 +707,15 @@ fn is_test_item(node: Node, src: &[u8]) -> bool {
     }
 }
 
-/// Declarations that can carry a directive or test marker: functions, methods, classes, modules and `*_item`,
-/// `*_definition` and `*_declaration` nodes.
+/// Declarations that can carry a directive or test marker: functions, methods, classes, modules, `export_statement`,
+/// and `*_item`, `*_definition` and `*_declaration` nodes.
 fn is_item(kind: &str) -> bool {
     kind.contains("function")
         || kind.contains("method")
         || kind.ends_with("_item")
         || kind.ends_with("_definition")
         || kind.ends_with("_declaration")
+        || kind == "export_statement"
 }
 
 /// Function-like nodes whose bodies are compared. Nested ones are part of their outermost function.
@@ -860,11 +879,11 @@ fn cognitive(node: Node, nesting: usize, src: &[u8], score: &mut usize) {
             *score += 1 + nesting;
             inner = nesting + 1;
         }
-        // A bare `else` block in the `alternative` field (Go, Java). Rust and JavaScript wrap theirs in `else_clause`.
-        if node
-            .child_by_field_name("alternative")
-            .is_some_and(|alt| alt.kind() != "else_clause" && !is_if(alt.kind()))
-        {
+        // A bare `else` block in the `alternative` field (Go, Java). Rust, JavaScript and Python wrap theirs in
+        // `else_clause` or `elif_clause`.
+        if node.child_by_field_name("alternative").is_some_and(|alt| {
+            !matches!(alt.kind(), "else_clause" | "elif_clause") && !is_if(alt.kind())
+        }) {
             *score += 1;
         }
     } else if kind == "elif_clause" {

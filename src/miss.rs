@@ -98,30 +98,85 @@ fn store(
     done
 }
 
-/// Whether the query names this docs entry: a word of it (3 letters or more) is part of the database's file name or of the
-/// address of the site it was crawled from. A live fetch for a library of many corpora goes only to these (#670).
+const GENERIC_TOKENS: &[&str] = &[
+    "www",
+    "com",
+    "org",
+    "net",
+    "io",
+    "dev",
+    "app",
+    "doc",
+    "docs",
+    "latest",
+    "stable",
+    "main",
+    "master",
+    "guide",
+    "api",
+    "ref",
+    "reference",
+    "book",
+    "manual",
+    "wiki",
+    "http",
+    "https",
+    "html",
+    "htm",
+    "index",
+    "home",
+    "page",
+    "pages",
+    "site",
+    "web",
+    "en",
+    "eng",
+    "english",
+];
+
+fn is_meaningful_token(tok: &str) -> bool {
+    tok.chars().count() >= 3 && !GENERIC_TOKENS.contains(&tok)
+}
+
+fn push_tokens(set: &mut std::collections::HashSet<String>, text: &str) {
+    for tok in text.split(|c: char| !c.is_alphanumeric()) {
+        let low = tok.to_lowercase();
+        if is_meaningful_token(&low) {
+            set.insert(low);
+        }
+    }
+}
+
+/// Whether the query names this docs entry: a non-generic whole word of it (3 letters or more) matches a token of the
+/// database's folder/file name or of the host and path of the site it was crawled from. A live fetch for a library of
+/// many corpora goes only to these (#670).
 pub fn names(db: &Path, query: &str) -> bool {
-    // The entry is `<site>/<version>.db`: the site is the folder, the stem is only a version such as `latest`.
-    let mut haystack = db
-        .parent()
-        .and_then(Path::file_name)
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let mut tokens = std::collections::HashSet::new();
+    // The entry is `<site>/<version>.db`: the site is the folder, the stem is only a version such as `latest`
+    // (or the corpus name in a flat `<name>.db` layout).
+    if let Some(parent) = db.parent().and_then(Path::file_name) {
+        push_tokens(&mut tokens, &parent.to_string_lossy());
+    }
     if let Some(stem) = db.file_stem() {
-        haystack.push(' ');
-        haystack.push_str(&stem.to_string_lossy().to_lowercase());
+        push_tokens(&mut tokens, &stem.to_string_lossy());
     }
     let dir = db.with_extension("pages");
     if footnote_core::no_links(&dir).is_ok()
         && let Ok(side) = Sidecar::load(&dir.join("refresh.json"))
     {
-        haystack.push(' ');
-        haystack.push_str(&side.scope.to_lowercase());
+        if let Ok(url) = url::Url::parse(&side.scope) {
+            if let Some(host) = url.host_str() {
+                push_tokens(&mut tokens, host);
+            }
+            push_tokens(&mut tokens, url.path());
+        } else {
+            push_tokens(&mut tokens, &side.scope);
+        }
     }
     query
-        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| w.chars().count() >= 3 && haystack.contains(w))
+        .map(str::to_lowercase)
+        .any(|w| is_meaningful_token(&w) && tokens.contains(&w))
 }
 
 #[cfg(test)]
@@ -162,6 +217,9 @@ mod tests {
         )
         .unwrap();
         assert!(names(&db, "tantivy reader reload policy"));
+        assert!(names(&db, "tantivy reader"));
+        assert!(!names(&db, "latest https docs"));
+        assert!(!names(&db, "tan"), "partial token must not match");
     }
 
     #[test]

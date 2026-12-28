@@ -307,6 +307,44 @@ fn suppression_without_a_reason_is_reported_and_ignored() {
 }
 
 #[test]
+fn suppression_attaches_to_js_export_statements() {
+    let body = "(values) {\n  let sum = 0;\n  let count = 0;\n  for (const value of values) {\n    if (value > 0) {\n      sum += value;\n      count += 1;\n    }\n  }\n  if (count === 0) {\n    return 0;\n  }\n  return sum / count;\n}\n";
+    let plain = format!("export function totalA{body}");
+    let cases = [
+        format!("// footnote-allow(duplicate): generated export\nexport function totalB{body}"),
+        format!("// footnote-allow(duplicate): generated default\nexport default function{body}"),
+        format!(
+            "// footnote-allow(duplicate): generated arrow\nexport const totalB = (values) =>{}",
+            body.trim_start_matches("(values)")
+        ),
+    ];
+    for allowed in cases {
+        let report = default_audit(&[("a.js", plain.as_str()), ("b.js", allowed.as_str())]);
+        assert!(
+            of_kind(&report, "duplicate_function").is_empty(),
+            "{allowed}: {report:?}"
+        );
+        assert!(report.invalid_suppressions.is_empty(), "{report:?}");
+    }
+
+    let invalid = format!("// footnote-allow(duplicate)\nexport function totalB{body}");
+    let report = default_audit(&[("a.js", plain.as_str()), ("b.js", invalid.as_str())]);
+    assert_eq!(
+        of_kind(&report, "duplicate_function").len(),
+        1,
+        "{report:?}"
+    );
+    assert_eq!(
+        report.invalid_suppressions,
+        vec![InvalidSuppression {
+            path: "b.js".to_string(),
+            line: 1,
+        }],
+        "{report:?}"
+    );
+}
+
+#[test]
 fn stable_ids_survive_line_shifts_and_renames() {
     let before = default_audit(&[("src/a.rs", RUST_A), ("src/b.rs", RUST_B)]);
     let shifted_b = format!(
@@ -462,6 +500,22 @@ fn a_run_of_one_boolean_operator_scores_once() {
     );
     assert_eq!(report.complex_functions.len(), 1, "{report:?}");
     assert_eq!(report.complex_functions[0].score, 2);
+}
+
+#[test]
+fn python_if_elif_else_scores_three() {
+    let report = audit(
+        &[(
+            "src/branch.py",
+            "def branch(a, b):\n    if a:\n        pass\n    elif b:\n        pass\n    else:\n        pass\n",
+        )],
+        AuditOptions {
+            max_complexity: 1,
+            ..AuditOptions::default()
+        },
+    );
+    assert_eq!(report.complex_functions.len(), 1, "{report:?}");
+    assert_eq!(report.complex_functions[0].score, 3);
 }
 
 #[test]
@@ -711,6 +765,26 @@ fn code_audit_since_reports_new_and_worse_findings() {
 fn code_audit_since_rejects_a_base_that_is_an_option() {
     let dir = repo_with(&[("src/a.rs", RUST_A)], &[]);
     assert!(code_audit_since(dir.path(), "--output=x", AuditOptions::default()).is_err());
+}
+
+#[test]
+fn code_audit_since_drops_shifted_pre_existing_invalid_suppressions() {
+    let base_file = format!("// footnote-allow(duplicate)\n{RUST_A}");
+    let shifted_file = format!("\n\n// shifted down\n// footnote-allow(duplicate)\n{RUST_A}");
+    let dir = repo_with(&[("src/a.rs", base_file.as_str())], &[]);
+    write_files(dir.path(), &[("src/a.rs", shifted_file.as_str())]);
+    let report = code_audit_since(dir.path(), "HEAD", AuditOptions::default()).unwrap();
+    assert!(report.invalid_suppressions.is_empty(), "{report:?}");
+    assert_eq!(report.counts.invalid_suppressions, 0);
+    assert_eq!(report.pre_existing, 1);
+
+    let extra_file =
+        format!("// footnote-allow(duplicate)\n{RUST_A}\n// footnote-allow(duplicate)\n{RUST_B}");
+    write_files(dir.path(), &[("src/a.rs", extra_file.as_str())]);
+    let report = code_audit_since(dir.path(), "HEAD", AuditOptions::default()).unwrap();
+    assert_eq!(report.invalid_suppressions.len(), 1, "{report:?}");
+    assert_eq!(report.counts.invalid_suppressions, 1);
+    assert_eq!(report.pre_existing, 1);
 }
 
 /// `RUST_C` is a second body, long enough to be compared, with no overlap with `RUST_A` or `RUST_B`.
