@@ -5236,3 +5236,138 @@ fn sibling_worktree_predicate_checks_gitdir_shape_and_containment() {
         assert_eq!(is_sibling_linked_worktree(&fake, &canon), want, "{line}");
     }
 }
+
+#[test]
+fn js_ts_import_attributes_and_import_require_end_to_end() {
+    let extract_facts = |l: Lang, src: &str| {
+        let compiled: Compiled = compile(l).map(|c| (l, c)).into_iter().collect();
+        let mut w = Worker::new();
+        extract(
+            &l,
+            src.as_bytes(),
+            &mut w,
+            &compiled,
+            None,
+            &FxHashMap::default(),
+        )
+    };
+
+    // Import attributes (`with` / `assert`) and attribute re-exports across JS, TS, TSX.
+    for (l, lang_str) in [
+        (Lang::Js, "javascript"),
+        (Lang::Ts, "typescript"),
+        (Lang::Tsx, "tsx"),
+    ] {
+        for kw in ["with", "assert"] {
+            let src = format!("import cfg from \"./config.json\" {kw} {{ type: \"json\" }};\n");
+            let facts = extract_facts(l, &src);
+            assert_eq!(
+                facts.imports.get("cfg").map(String::as_str),
+                Some("./config.json"),
+                "{lang_str} {kw} imports"
+            );
+            assert!(
+                facts.top_imports.contains("cfg"),
+                "{lang_str} {kw} top_imports"
+            );
+            let pkg_src =
+                format!("import cfg from \"my-pkg/data.json\" {kw} {{ type: \"json\" }};\n");
+            assert_eq!(
+                imports_in_source(lang_str, &pkg_src),
+                vec![("javascript", "my-pkg".to_string())],
+                "{lang_str} {kw} imports_in_source"
+            );
+
+            // `imports_in_source` extracts package deps from attribute re-exports across JS/TS/TSX,
+            // including multiline and star forms recovered via `labeled_statement` + `ERROR`.
+            for reexp in [
+                format!("export {{ a, b as c }} from \"reexp-pkg\" {kw} {{ type: \"json\" }};\n"),
+                format!("export * from \"reexp-pkg\" {kw} {{\n  type: \"json\"\n}}\n"),
+                format!("export * as ns from \"reexp-pkg\" {kw} {{ type: \"json\" }};\n"),
+            ] {
+                assert_eq!(
+                    imports_in_source(lang_str, &reexp),
+                    vec![("javascript", "reexp-pkg".to_string())],
+                    "{lang_str} {kw} reexport imports_in_source: {reexp:?}"
+                );
+            }
+        }
+
+        // JS `assert` error recovery must not corrupt subsequent statements.
+        let multi = "import cfg from \"./config.json\" assert { type: \"json\" };\nimport other from \"./other\";\nexport function f() { return other(); }\n";
+        let mf = extract_facts(l, multi);
+        assert_eq!(
+            mf.imports.get("cfg").map(String::as_str),
+            Some("./config.json")
+        );
+        assert_eq!(mf.imports.get("other").map(String::as_str), Some("./other"));
+        assert!(mf.top_imports.contains("cfg") && mf.top_imports.contains("other"));
+        assert!(mf.defs.iter().any(|d| d.name == "f"));
+
+        // Normal `labeled_statement` with a `source` property must never match the error-recovery query.
+        let fp = "lbl: { const o = { source: \"./fake\" }; }\n";
+        assert!(extract_facts(l, fp).reexports.is_empty());
+        assert!(imports_in_source(lang_str, fp).is_empty());
+
+        // Empty attribute object `with {}` still parses as `export_statement`, so `JS_REEXPORTS` handles it.
+        let empty_attr = "export { a } from \"./x\" with {};\n";
+        let ef = extract_facts(l, empty_attr);
+        assert_eq!(ef.reexports.len(), 1);
+        assert_eq!(ef.reexports[0].module, "./x");
+    }
+
+    // TypeScript `export type { T } from "./x" with { type: "json" }` also stays an `export_statement`.
+    for l in [Lang::Ts, Lang::Tsx] {
+        let tf = extract_facts(
+            l,
+            "export type { T } from \"./x\" with { type: \"json\" };\n",
+        );
+        assert_eq!(tf.reexports.len(), 1);
+        assert_eq!(tf.reexports[0].module, "./x");
+    }
+
+    // TypeScript `import fs = require("./x")` and `import type x = require("./y")`:
+    // both are wrapped in `import_statement` by `tree-sitter-typescript` and `tree-sitter-tsx`.
+    for (l, lang_str) in [(Lang::Ts, "typescript"), (Lang::Tsx, "tsx")] {
+        for (src, bound, target) in [
+            ("import fs = require(\"./x\");\n", "fs", "./x"),
+            ("import type x = require(\"./y\");\n", "x", "./y"),
+        ] {
+            let facts = extract_facts(l, src);
+            assert_eq!(
+                facts.imports.get(bound).map(String::as_str),
+                Some(target),
+                "{lang_str}: {src}"
+            );
+            assert!(facts.top_imports.contains(bound), "{lang_str} top: {src}");
+        }
+        assert_eq!(
+            imports_in_source(lang_str, "import fs = require(\"chalk\");\n"),
+            vec![("javascript", "chalk".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(lang_str, "import type x = require(\"zod\");\n"),
+            vec![("javascript", "zod".to_string())]
+        );
+    }
+
+    // `import_counts()` captures `with`, `assert`, `import = require`, and `import type = require`.
+    let cdir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cdir.path().join("a.ts"),
+        "import cfg from \"pkg-with\" with { type: \"json\" };\n\
+         import cfg2 from \"pkg-assert\" assert { type: \"json\" };\n\
+         import fs = require(\"pkg-req\");\n\
+         import type t = require(\"pkg-type-req\");\n",
+    )
+    .unwrap();
+    let counts = import_counts(cdir.path());
+    for pkg in ["pkg_with", "pkg_assert", "pkg_req", "pkg_type_req"] {
+        assert!(
+            counts
+                .iter()
+                .any(|((lang, name), n)| *lang == "javascript" && name == pkg && *n == 1),
+            "missing {pkg} in {counts:?}"
+        );
+    }
+}

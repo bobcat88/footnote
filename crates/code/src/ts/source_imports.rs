@@ -39,13 +39,30 @@ pub fn pypi_name(module: &str) -> String {
 pub(super) const RUST_SOURCE_IMPORTS: &str =
     "(use_declaration argument: (_) @imp) (extern_crate_declaration name: (identifier) @ec)";
 /// Static JS `import` / `export ... from` query for single-file import detection.
-pub(super) const JS_STATIC_SOURCE_IMPORTS: &str =
-    "(import_statement source: (string) @s) (export_statement source: (string) @s)";
+/// Includes the error-recovery shapes for `export ... from "..." with/assert { ... }` (`tree-sitter-javascript` 0.25.0
+/// recovers it as a `labeled_statement` labeled `"export"` or a direct `(ERROR "export" ... "from" source: (string) ... "{")`).
+pub(super) const JS_STATIC_SOURCE_IMPORTS: &str = concat!(
+    "(import_statement source: (string) @s) ",
+    "(export_statement source: (string) @s) ",
+    "(labeled_statement label: (statement_identifier) @_lbl ",
+    "(ERROR \"from\" source: (string) @s \"{\") ",
+    "(#eq? @_lbl \"export\")) ",
+    "(ERROR \"export\" \"from\" source: (string) @s \"{\")",
+);
 /// Static TS/TSX `import` / `export ... from` / `import x = require(...)` query for single-file import detection.
+/// Includes the error-recovery shapes for `export ... from "..." with/assert { ... }` (`tree-sitter-typescript` 0.23.2
+/// recovers it as a `labeled_statement` / `expression_statement` headed by `"export"` or a direct `(ERROR "export" ... "from" source: (string) ... "{")`).
 pub(super) const TS_STATIC_SOURCE_IMPORTS: &str = concat!(
     "(import_statement source: (string) @s) ",
     "(export_statement source: (string) @s) ",
-    "(import_require_clause source: (string) @s)",
+    "(import_require_clause source: (string) @s) ",
+    "(labeled_statement label: (statement_identifier) @_lbl ",
+    "(ERROR \"from\" source: (string) @s \"{\") ",
+    "(#eq? @_lbl \"export\")) ",
+    "(expression_statement (identifier) @_lbl ",
+    "(ERROR \"from\" source: (string) @s \"{\") ",
+    "(#eq? @_lbl \"export\")) ",
+    "(ERROR \"export\" \"from\" source: (string) @s \"{\")",
 );
 /// Dynamic JS/TS/TSX `require('...')` and `import('...')` query (run only when prefilter finds hints).
 pub(super) const JS_DYNAMIC_SOURCE_IMPORTS: &str = concat!(

@@ -220,42 +220,38 @@ fn install_runtime(built: &Path, state: &Path) {
     std::fs::write(llama::runtime_receipt_path(state), receipt.to_string()).unwrap();
 }
 
-struct EnvRestoreGuard {
-    key: &'static str,
-    prev: Option<std::ffi::OsString>,
-}
-
-impl EnvRestoreGuard {
-    fn set(key: &'static str, val: &std::path::Path) -> Self {
-        let prev = std::env::var_os(key);
-        // SAFETY: this integration test binary runs a single test; no other thread reads or mutates the environment concurrently.
-        unsafe { std::env::set_var(key, val) };
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvRestoreGuard {
-    fn drop(&mut self) {
-        // SAFETY: this integration test binary runs a single test; restoring the previous environment value on drop is sound.
-        unsafe {
-            match &self.prev {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-}
-
 #[test]
 fn a_gguf_model_loads_and_embeds_through_the_installed_runtime() {
+    const CHILD: &str = "FOOTNOTE_GGUF_RUNTIME_TEST_CHILD";
     let Some(built) = std::env::var_os("FOOTNOTE_GGUF_RUNTIME_DIR").map(PathBuf::from) else {
         eprintln!("skipped: FOOTNOTE_GGUF_RUNTIME_DIR names no runtime build");
         return;
     };
+    if std::env::var_os(CHILD).is_none() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gguf_runtime::a_gguf_model_loads_and_embeds_through_the_installed_runtime",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    let state = PathBuf::from(std::env::var_os("FOOTNOTE_STATE_DIR").unwrap());
     let t = tempfile::tempdir().unwrap();
-    let state = t.path().join("state");
-    std::fs::create_dir_all(&state).unwrap();
-    let _state_guard = EnvRestoreGuard::set("FOOTNOTE_STATE_DIR", &state);
     let model = t.path().join("tiny.gguf");
     std::fs::write(&model, tiny_bert()).unwrap();
 

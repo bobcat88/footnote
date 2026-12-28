@@ -122,6 +122,23 @@ describe("buildReviewInbox", () => {
     assert.deepEqual(model.untrustedAgents.map((a) => a.name), ["Codex", "custom-agent"]);
   });
 
+  it("collects droppedHookAgents only for hooked agents with silent_drop", () => {
+    const model = buildReviewInbox({
+      status: {
+        products: {
+          memory: {
+            agents: [
+              { agent: "claude-code", hooks: true, hook_coverage: { window_days: 7, recorded: 0, missed: 3, total: 3, silent_drop: true } },
+              { agent: "codex", hooks: true, hook_coverage: { window_days: 7, recorded: 2, missed: 1, total: 3, silent_drop: false } },
+              { agent: "grok", hooks: false, hook_coverage: { window_days: 7, recorded: 0, missed: 2, total: 2, silent_drop: true } },
+            ],
+          },
+        },
+      },
+    });
+    assert.deepEqual(model.droppedHookAgents.map((a) => a.name), ["Claude Code"]);
+  });
+
   it("disables auto-docs approvals when org locks auto_docs off", () => {
     const model = buildReviewInbox({
       autoDocs: {

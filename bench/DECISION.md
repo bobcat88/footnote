@@ -638,6 +638,49 @@ One run per arm through the compiled CLI (`3,401` queries, `seed = 1108`, 10,000
 - **Clarifications & provenance:** the more-than-five-gold count in item 2 is for dev; LoCoMo held-out has 12 such questions (13 of 1,982 overall). The candidate arm (`exe_sha256` `5f2ea14f...`) and the `0 / 23` added-session count came from an unmerged prototype and cannot be rebuilt from this repository.
 - **Not covered:** LongMemEval-S with the MIT pair, and the hop combined with a reranker.
 
+## Removing ambiguous EN/FR stopwords from lexical query planning (pre-registered 2026-12-28, #1192)
+
+Written 2026-12-28, before evaluating any `#1192` arm. `crates/search/src/lexical/query_plan.rs` merges English and French function words into a single sorted `STOPWORDS` slice without language detection. Seven entries collide with common English technical or domain terms (`ai`, `comment`, `eu`, `re`, `plus`, `son`, `ton`), which get downweighted to `STOPWORD_WEIGHT = 0.15` when a query has at least two other content terms. On two-word queries such as `"AI agent"`, removing `"ai"` leaves a single content term (`"agent"`), which disables path-only source aggregation (`agg_source` requires `plan_query(q).content.len() >= 2` under `per_source == Some(1)`).
+
+1. **Arms vs baseline (`STOPWORDS` as shipped at `#1065` / `SCHEMA_VERSION = 4`):**
+   - **Baseline:** current merged EN+FR `STOPWORDS` slice (`225` entries, checked pre-stem on lowercased ASCII-folded tokens).
+   - **Arm A:** remove `ai` and `eu` only (`223` entries).
+   - **Arm B:** remove all seven words: `ai`, `comment`, `eu`, `re`, `plus`, `son`, `ton` (`218` entries).
+2. **Required held-out datasets and guards (zero schema change, `SCHEMA_VERSION = 4`):**
+   - **`LoCoMo` held-out** (`locomo10.json`, `#1065` frozen 7-dialog split, `1,526` q, lexical + hybrid `bekko-a8m + gte-small`): `Delta Hit@1 >= 0.000`, `Delta Hit@5 >= 0.000`, `Delta All@5 >= 0.000`.
+   - **`LongMemEval-S` held-out** (`longmemeval_s_cleaned.json`, `#1065` frozen `349` q split, lexical + hybrid): `Delta Hit@1 >= 0.000`, `Delta Hit@5 >= 0.000`, `Delta All@5 >= 0.000`.
+   - **`Alloprof` FR held-out** (`bench/fetch.py` SHA-1 70% split, `1,624` q, lexical + hybrid `bekko-a8m + gte-small`): `Delta nDCG@10 >= 0.000`.
+   - **`bench/datasets/fr_en_memory_eval_v1.json`** (`150` q, `120` answerable, SHA-256 `e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743`, lexical + hybrid `bekko-a8m + gte-small` via `scripts/eval_fr_en_memory.py`): `Delta nDCG@10 >= 0.000`, `0 / 150` scope leaks, `0 / 150` superseded leaks, identical rankings across two passes.
+3. **Targeted functional & invariant checks:**
+   - `"AI agent"` (and `"ai agent"`) produces `2` content terms (`content.len() == 2`, `stops.is_empty()`), enabling `agg_source` under `per_source == Some(1)` and weighting both terms at `1.0`.
+   - `STOPWORDS` remains strictly sorted, deduplicated, lowercase, and ASCII-folded.
+   - `plan_query_all_terms_matches_main_analyzer` and all `footnote-search` `query_plan` unit tests pass.
+   - Rankings are deterministic across two passes on every evaluated dataset.
+4. **Decision rule (pre-registered):**
+   - Adopt **Arm B** iff ALL required held-out datasets (`LoCoMo`, `LongMemEval-S`, `Alloprof`), `fr_en_memory_eval_v1`, and all targeted/determinism checks pass with **zero regression**.
+   - Else adopt **Arm A** iff ALL required held-out datasets (`LoCoMo`, `LongMemEval-S`, `Alloprof`), `fr_en_memory_eval_v1`, and all targeted/determinism checks pass with **zero regression**.
+   - Else — including if any required held-out dataset (`LoCoMo`, `LongMemEval-S`, `Alloprof`) is unavailable or unmeasured locally — **leave `STOPWORDS` unchanged** in `crates/search/src/lexical/query_plan.rs`, record exact results for whatever was measured alongside the missing datasets honestly, and do not modify `query_plan.rs`.
+
+### Outcome (recorded 2026-12-28): **leave `STOPWORDS` unchanged** (held-out corpora unavailable locally)
+
+No arm can ship because all three required held-out datasets are absent from this machine (`bench/.cache/` does not exist). `crates/search/src/lexical/query_plan.rs` was **not** modified.
+
+- **Local dataset availability:**
+  - Available: `bench/datasets/fr_en_memory_eval_v1.json` (`136,087 B`, SHA-256 `e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743` verified via `scripts/eval_fr_en_memory.py --verify-only`, `130` memories, `150` queries / `120` answerable). Shipped models (`bekko-a8m`, `gte-small`, `jina-v5-nano`) exist under `%LOCALAPPDATA%\footnote\models`.
+  - Missing (not cached locally; not downloaded per time/size budget): `locomo10` (`2.81 MB`), `longmemeval_s` (`277.38 MB`), `alloprof` (`5.31 MB`), `scifact` (`2.82 MB`), `nfcorpus` (`2.45 MB`), `syntec` (`0.17 MB`).
+- **Baseline measurements executed locally:**
+  - `cargo test --locked -p footnote-search query_plan`: **PASS** (`2 suites ok, 4 passed, 0 failed, 0 ignored`), confirming `STOPWORDS` (`225` entries) is strictly sorted, deduplicated, lowercase, and ASCII-folded, and `plan_query_all_terms_matches_main_analyzer` holds.
+  - `scripts/eval_fr_en_memory.py --mode lexical --exe target/debug/footnote.exe` (`footnote 0.47.1`): `nDCG@10 = 0.6371`, `MRR@10 = 0.5704`, `any@1 = 0.4250`, `any@5 = 0.8250`, `all@5 = 0.7167`, `any@10 = 0.9333`, `all@10 = 0.8500`; slices `fr_cross_lingual_en_mem` `0.3758`, `fr_en_code_switch` `0.7217`, `fr_en_multi_hop` `0.8020`, `fr_pure` `0.6182`; `scope_leaks = 0`, `superseded_leaks = 0`, `abstain_raw = 0.0000`, `deterministic = True` (`e3395539c421...`); CLI cold p50 `19.18 ms`, p95 `22.13 ms`, mean `20.15 ms`.
+  - `scripts/eval_fr_en_memory.py --mode hybrid --exe target/debug/footnote.exe`: **cancelled after `> 120 s`** (debug binary cold-loads ONNX across 300 per-query CLI invocations; prior release receipts in `#1094`–`#1108` record baseline `nDCG@10 = 0.914601`, SHA-256 `44cabc2e...`).
+- **Arm A & Arm B token/invariant probes (no edits to `query_plan.rs` in the shared worktree):**
+  - **Targeted query probes** (lowercase ASCII-folded pre-stem classification):
+    - `"AI agent"` / `"ai agent"`: Baseline `content = ["agent"]`, `stops = ["ai"]` (`agg_source = false`); **Arm A & Arm B** `content = ["agent", "ai"]`, `stops = []` (`agg_source = true`).
+    - `"AI agent memory"`: Baseline `content = ["agent", "memory"]`, `stops = ["ai"]` (`agg_source = true`); **Arm A & Arm B** `content = ["agent", "ai", "memory"]`, `stops = []` (`agg_source = true`).
+    - `"comment exporter"`, `"re pattern"`, `"plus sign"`, `"son component"`, `"ton weight"`: only **Arm B** promotes each ambiguous word to `content` and flips `agg_source` from `false` to `true`; **Arm A** leaves them downweighted as stopwords. `"eu regulations"` flips under both **Arm A** and **Arm B**.
+  - **Arm A on `fr_en_memory_eval_v1.json`:** `0 / 150` queries contain `ai` or `eu` (`0` `agg_source` flips), so Arm A is token-for-token identical to the measured lexical baseline (`nDCG@10 = 0.6371`, `0 / 150` leaks). One memory (`mem-at-004`, `atlas-tfstate-eu-west-3`) contains `eu`.
+  - **Arm B on `fr_en_memory_eval_v1.json` (exposure audit; compiled Arm B run skipped without editing `query_plan.rs`):** `46 / 150` queries (`37` answerable, `9` abstain) contain removed French/code-switch tokens: `'comment'` `43` queries (`0 / 130` exact memory matches; `mem-100` has `'commentaire'`, which stems to `'commentair'`), `'plus'` `2` queries (`q-011`, `q-023`; `7 / 130` memories, including `mem-090` `"plus lente"` and English `mem-049`), `'son'` `2` queries (`q-034`, `q-035`; `1 / 130` memory `mem-045` — unrelated GPU-toggle note, so removing `'son'` promotes a high-IDF false-match risk from `0.15` to `1.0`), `'re'` `1` query (`q-089` `"ré-encoder"` split on hyphen; `0 / 130` exact memory matches), `'ai'`/`'eu'`/`'ton'` `0` queries. `0` `agg_source` flips. Affected categories: `fr_en_code_switch` `14`, `fr_pure` `10`, `abstention_oov` `8`, `fr_cross_lingual_en_mem` `7`, `fr_en_multi_hop` `6`, `abstention_wrong_scope` `1`.
+- **Re-open requirement:** Fetch the pinned corpora in `bench/datasets.lock.json` (`locomo10`, `longmemeval_s`, `alloprof`) and run compiled release builds of Baseline, Arm A, and Arm B against all pre-registered held-out splits plus `fr_en_memory_eval_v1` (lexical + hybrid) before removing any stopword.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -669,3 +712,4 @@ One run per arm through the compiled CLI (`3,401` queries, `seed = 1108`, 10,000
 - 2026-12-26: #1101 outcome recorded (LIB-51): shipped both opt-in `Apache-2.0` rerankers (`bge-reranker-v2-m3` passed 100% of gates with zero negative metrics across all 8 sealed suites; `mmarco-mminilm-l12` retained opt-in with dated amendment disclosing `lme_held_jina` Hit@1 `-0.011461` under 90.4% truncation at `ml = 384`; default remains OFF; `docs/assets/optin-reranker-1101.json`).
 - 2026-12-27: pre-registered bounded second-hop retrieval gates after the dev failure anatomy and ablation (#1108).
 - 2026-12-28: #1108 outcome recorded (LIB-52): the second hop fails gate 1 on LoCoMo held-out with the MIT pair and no win comes from an added session; the prototype was dropped and only the harness and receipt are recorded (`docs/assets/second-hop-1108.json`).
+- 2026-12-28: #1192 pre-registered and outcome recorded: `STOPWORDS` (`225` entries) left unchanged in `crates/search/src/lexical/query_plan.rs` because `LoCoMo`, `LongMemEval-S`, and `Alloprof` are not cached locally; recorded local `fr_en_memory_eval_v1` lexical baseline (`0.6371`), `query_plan` unit tests, `"AI agent"` / Arm A / Arm B token audits (Arm A `0 / 150` queries affected; Arm B `46 / 150` queries affected including high-IDF `'son'` risk on `mem-045`).

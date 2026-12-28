@@ -1717,9 +1717,6 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let empty_state = tmp.path().join("empty-state");
             std::fs::create_dir_all(&empty_state).unwrap();
-            let policy = tmp.path().join("no-policy.json");
-            // SAFETY: isolated single-test child process with no concurrent env readers.
-            unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy) };
             let variant = host_cpu_variant().expect("host cpu variant");
             match mode.as_str() {
                 "valid" => {
@@ -1799,6 +1796,7 @@ mod tests {
                 .env_remove("FOOTNOTE_RUNTIME_DIR")
                 .env_remove("FOOTNOTE_PLUGINS_DIR")
                 .env_remove("FOOTNOTE_MODELS_DIR")
+                .env("FOOTNOTE_POLICY_FILE", tmp.path().join("no-policy.json"))
                 .env(env_var, val)
                 .output()
                 .unwrap();

@@ -6,6 +6,7 @@
 
 use crate::query::is_test_caller;
 use crate::read::GuardCtx;
+use crate::unbuilt_variants::skip_rust_string_at;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -240,26 +241,6 @@ fn last_rust_path_segment(raw: &str) -> Option<&str> {
     is_ident_str(seg).then_some(seg)
 }
 
-/// If `src[i]` starts a double-quoted Rust string literal, return the byte index just past its
-/// closing `"`.
-fn skip_double_quoted(src: &[u8], i: usize) -> Option<usize> {
-    if src[i] != b'"' {
-        return None;
-    }
-    let mut j = i + 1;
-    while j < src.len() {
-        if src[j] == b'\\' {
-            j += 2;
-            continue;
-        }
-        if src[j] == b'"' {
-            return Some(j + 1);
-        }
-        j += 1;
-    }
-    Some(src.len())
-}
-
 /// If `src[i]` starts a single-character Rust literal (`'x'` or `'\x'`), return the byte index
 /// just past its closing quote. Leaves lifetimes like `'a` returning `None`.
 fn skip_char_literal(src: &[u8], i: usize) -> Option<usize> {
@@ -286,7 +267,7 @@ fn rust_code_bytes(line: &str) -> Vec<u8> {
         if b == b'/' && i + 1 < src.len() && src[i + 1] == b'/' {
             break;
         }
-        if let Some(next) = skip_double_quoted(src, i) {
+        if let Some(next) = skip_rust_string_at(src, i) {
             i = next;
             continue;
         }
@@ -413,6 +394,10 @@ pub(crate) fn has_pyo3_fn_attr(file: &CachedFile, line_1based: i64) -> bool {
 }
 
 struct EnclosingBlock {
+    /// 1-based line of the block's opening `{`.
+    open_line: i64,
+    /// Byte offset of the block's opening `{` within `open_line`.
+    open_col: usize,
     /// 1-based line where the block's declaration starts (used to inspect attributes above it).
     header_line: i64,
     /// Normalized header text preceding `{`.
@@ -421,13 +406,34 @@ struct EnclosingBlock {
 
 /// Locate the immediate enclosing Rust `{ ... }` block above `line_1based`.
 fn enclosing_block(file: &CachedFile, line_1based: i64) -> Option<EnclosingBlock> {
-    let mut cur = line_1based - 1;
+    enclosing_block_before(file, line_1based, None)
+}
+
+/// Locate the immediate enclosing Rust `{ ... }` block strictly before `line_1based` (or before
+/// byte offset `col_limit` on `line_1based` when given).
+fn enclosing_block_before(
+    file: &CachedFile,
+    line_1based: i64,
+    col_limit: Option<usize>,
+) -> Option<EnclosingBlock> {
+    let mut cur = if col_limit.is_some() {
+        line_1based
+    } else {
+        line_1based - 1
+    };
     let min_line = (cur - MAX_ENCLOSING_SCAN_LINES).max(1);
     let mut depth = 0i32;
     let mut open_pos: Option<(i64, usize)> = None;
     while cur >= min_line {
         let raw = file.line(cur)?;
-        let code = rust_code_bytes(raw);
+        let slice = if cur == line_1based
+            && let Some(limit) = col_limit
+        {
+            &raw[..limit.min(raw.len())]
+        } else {
+            raw
+        };
+        let code = rust_code_bytes(slice);
         for (idx, &b) in code.iter().enumerate().rev() {
             if b == b'}' {
                 depth += 1;
@@ -474,7 +480,7 @@ fn enclosing_block(file: &CachedFile, line_1based: i64) -> Option<EnclosingBlock
             .find(|b| !b.is_ascii_whitespace())
             .copied();
         if trimmed.starts_with("#[")
-            || matches!(last_code, Some(b';' | b'}'))
+            || matches!(last_code, Some(b';' | b'}' | b'{'))
             || line_closes_attribute(file, hcur)
         {
             break;
@@ -486,6 +492,8 @@ fn enclosing_block(file: &CachedFile, line_1based: i64) -> Option<EnclosingBlock
     parts.reverse();
     let header = parts.join(" ");
     Some(EnclosingBlock {
+        open_line,
+        open_col,
         header_line,
         header,
     })
@@ -631,9 +639,18 @@ pub(crate) fn enclosing_derived_field_trait(
     file: &CachedFile,
     line_1based: i64,
 ) -> Option<&'static str> {
-    let block = enclosing_block(file, line_1based)?;
+    let mut block = enclosing_block(file, line_1based)?;
     if !matches!(header_keyword(&block.header), Some("struct" | "enum")) {
-        return None;
+        // Climb from an enum struct variant `Variant { ... }` to its enclosing `enum` header.
+        let (climb_line, climb_col) = if block.header_line < block.open_line {
+            (block.header_line, None)
+        } else {
+            (block.open_line, Some(block.open_col))
+        };
+        block = enclosing_block_before(file, climb_line, climb_col)?;
+        if header_keyword(&block.header) != Some("enum") {
+            return None;
+        }
     }
     let attrs = rust_attr_lines_above(file, block.header_line, MAX_ATTR_LINES).join(" ");
     let mut rest = attrs.as_str();
@@ -651,7 +668,7 @@ pub(crate) fn enclosing_derived_field_trait(
     None
 }
 
-/// Advance past a `//` comment, char literal, or `"..."` string while iterating attribute text.
+/// Advance past a `//` comment, char literal, or Rust string literal while iterating attribute text.
 fn skip_rust_comments_to_attr(src: &[u8], start: usize) -> Option<(usize, usize)> {
     let mut i = start;
     while i < src.len() {
@@ -665,7 +682,7 @@ fn skip_rust_comments_to_attr(src: &[u8], start: usize) -> Option<(usize, usize)
             i = next;
             continue;
         }
-        if let Some(next) = skip_double_quoted(src, i) {
+        if let Some(next) = skip_rust_string_at(src, i) {
             i = next;
             continue;
         }
@@ -678,7 +695,7 @@ fn skip_rust_comments_to_attr(src: &[u8], start: usize) -> Option<(usize, usize)
                     j = next;
                     continue;
                 }
-                if let Some(next) = skip_double_quoted(src, j) {
+                if let Some(next) = skip_rust_string_at(src, j) {
                     j = next;
                     continue;
                 }
@@ -791,7 +808,7 @@ fn extract_wrap_pyfunctions(text: &str) -> HashSet<String> {
             i = next;
             continue;
         }
-        if let Some(next) = skip_double_quoted(src, i) {
+        if let Some(next) = skip_rust_string_at(src, i) {
             i = next;
             continue;
         }
@@ -1382,4 +1399,115 @@ pub(crate) fn scan_python_implicit_refs(
         }
     }
     refs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_strings_do_not_hide_serde_clap_or_pyo3_callbacks() {
+        let src = r##"
+const WIN: &str = r"C:\";
+const QUOTE: &str = r#"say "hi""#;
+
+#[derive(Deserialize)]
+struct Cfg {
+    #[serde(default = "after_raw_default")]
+    a: u32,
+}
+
+#[derive(Parser)]
+struct Cli {
+    #[arg(value_parser = after_raw_parser)]
+    b: u32,
+}
+
+fn reg(m: &Bound<'_, PyModule>) {
+    let _ = r"C:\";
+    m.add_function(wrap_pyfunction!(after_raw_pyfn, m));
+}
+"##;
+        let serde_clap = extract_serde_clap_callbacks(src);
+        assert!(
+            serde_clap.contains("after_raw_default"),
+            "missing serde callback: {serde_clap:?}"
+        );
+        assert!(
+            serde_clap.contains("after_raw_parser"),
+            "missing clap callback: {serde_clap:?}"
+        );
+
+        let pyfns = extract_wrap_pyfunctions(src);
+        assert!(
+            pyfns.contains("after_raw_pyfn"),
+            "missing wrap_pyfunction callback: {pyfns:?}"
+        );
+
+        // Raw string ending in `\` containing `}` must not leak brace characters.
+        let masked = rust_code_bytes(r#"let p = r"}\";"#);
+        assert!(!masked.contains(&b'}'), "{:?}", String::from_utf8(masked));
+    }
+
+    #[test]
+    fn enclosing_derived_field_trait_climbs_from_struct_variant_to_enum() {
+        let src = r#"
+#[derive(Debug, Deserialize)]
+enum Event {
+    Unit,
+    Tuple(u8),
+    First {
+        one: u8,
+    },
+    Filler1,
+    Filler2,
+    Filler3,
+    Filler4,
+    Filler5,
+    Filler6,
+
+    #[serde(rename = "big")]
+    Big {
+        alpha: u32,
+        beta: u32,
+    },
+}
+
+enum Plain {
+    #[doc = "plain"]
+    Variant {
+        plain_field: u32,
+    },
+}
+
+fn helper() {
+    let local = 1;
+}
+"#;
+        let file = CachedFile::from_text(src.to_string());
+        let line_of = |needle: &str| -> i64 {
+            src.lines().position(|l| l.contains(needle)).expect(needle) as i64 + 1
+        };
+
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("one: u8")),
+            Some("Deserialize")
+        );
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("alpha: u32")),
+            Some("Deserialize")
+        );
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("beta: u32")),
+            Some("Deserialize")
+        );
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("plain_field: u32")),
+            None
+        );
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("let local = 1")),
+            None
+        );
+    }
 }
