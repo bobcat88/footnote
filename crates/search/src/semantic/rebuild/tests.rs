@@ -2287,4 +2287,3 @@ fn mid_batch_pause_and_resume_with_duplicate_chunks_completes_cleanly() {
     assert_eq!(w2_tail_vecs[0], w2_tail_vecs[1]);
     assert_eq!(w2_tail_vecs[0], w2_tail_vecs[2]);
 }
-

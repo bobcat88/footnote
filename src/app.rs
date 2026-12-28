@@ -151,7 +151,9 @@ fn refuse_plain_open_of_marked_store(path: &Path) -> Result<()> {
         a == b
     };
     if same {
-        let ready_missing = here.parent().is_some_and(|dir| !dir.join("ready").is_file());
+        let ready_missing = here
+            .parent()
+            .is_some_and(|dir| !dir.join("ready").is_file());
         if ready_missing && here.symlink_metadata().is_ok() {
             bail!(
                 "{} is configured as an encrypted personal store and its `ready` marker is missing, but `memory.db` is still present; refusing to open or overwrite it. Inspect, back up, or remove it manually before restoring from a backup, or run `footnote personal stop-using` to go back to the plain database",

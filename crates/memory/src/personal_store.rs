@@ -520,7 +520,10 @@ mod tests {
 
         let init_err = create_new_with(&dir, &keys).unwrap_err().to_string();
         assert!(init_err.contains(DB), "{init_err}");
-        assert!(init_err.contains("remove the folder manually"), "{init_err}");
+        assert!(
+            init_err.contains("remove the folder manually"),
+            "{init_err}"
+        );
         assert_eq!(fs::read(dir.join(DB)).unwrap(), db_bytes);
         assert_eq!(fs::read(dir.join(KEY_ID)).unwrap(), id);
         assert_eq!(keys.load(&id).unwrap().as_deref(), Some(&*key));
