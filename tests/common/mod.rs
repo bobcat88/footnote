@@ -18,12 +18,20 @@ const SCRUBBED_AGENT_HOME_VARS: &[&str] =
     &["CLAUDE_CONFIG_DIR", "CODEX_HOME", "DSH_HOME", "GEMINI_HOME"];
 
 /// Variable-name prefixes scrubbed from a child's environment: git state, plus the agent-session variables that make the
-/// hook treat a run as a subagent (CLAUDE*, T3_*, T3CODE_*, FOOTNOTE_SUBAGENT), so tests pass inside a delegated shell.
+/// hook treat a run as a subagent (CLAUDE*, T3_*, T3CODE_*, FOOTNOTE_SUBAGENT) or change its rewrites (BASH_*, Claude
+/// Code's time limits), so tests pass inside a delegated shell.
 fn scrubbed_by_prefix(var: &std::ffi::OsStr) -> bool {
     let name = var.to_string_lossy().to_ascii_uppercase();
-    ["GIT_", "CLAUDE", "T3_", "T3CODE_", "FOOTNOTE_SUBAGENT"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    [
+        "GIT_",
+        "CLAUDE",
+        "T3_",
+        "T3CODE_",
+        "FOOTNOTE_SUBAGENT",
+        "BASH_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 /// Build an isolated `assert_cmd::Command` for the `footnote` binary.

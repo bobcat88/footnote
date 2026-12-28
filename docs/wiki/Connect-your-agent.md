@@ -54,10 +54,17 @@ warm prompt-time hook answers in 16.41 ms at the median ([BENCHMARKS.md](../../B
 | Session start | Gives the agent your latest handoff, project facts and binding preferences, and says whether a code graph or cached docs exist for the project. |
 | Each prompt | Recalls the memories that match what you asked. |
 | Before an edit | Shows the agent which code the change affects, when a code graph exists. |
-| Before a shell command | Lean: runs test, build and `git` commands through `footnote run`, which shortens the output and keeps the full text. |
+| Before a shell command | Lean: runs test, build and `git` commands through `footnote run`, which shortens the output and keeps the full text. In Claude Code it also stops agents from guessing how long a command takes, see below. |
 | End of a turn | Asks the agent to save what is worth keeping, and offers a handoff before a very long session gets costly. |
 
 Memory and its hooks are described in [Footnote Memory](Memory.md); code lookups in [Footnote Code](Code.md).
+
+**Long commands in Claude Code.** Claude Code tells the agent when a background command ends, so nobody needs to guess:
+
+- If you set `BASH_DEFAULT_TIMEOUT_MS` in the `env` part of your Claude Code settings, Footnote drops any shorter time
+  limit the agent picks for a foreground command. The result then comes back in the same call.
+- When the agent checks a background command a second time while it still runs, Footnote answers once with how to wait
+  for it. The same command sent again runs, so the agent can still follow a server's log.
 
 Use `footnote run --stdin --family git` to replay saved `git diff` or `git show` output with its edits visible.
 For numbered, path-prefixed ripgrep context, Footnote keeps match lines intact and shortens the paths on nearby lines.
