@@ -35,7 +35,8 @@ pub fn rescue(db: &Path, query: &str, room: usize) -> Vec<String> {
     let Ok(side) = Sidecar::load(&sidecar_path) else {
         return Vec::new();
     };
-    let found = Client::default().fetch_on_miss(&side.scope, query, &side.known(), room);
+    let scope = side.scope.clone();
+    let found = Client::default().fetch_on_miss(&scope, query, &side.known(), room);
     if found.is_empty() {
         return Vec::new();
     }
@@ -48,6 +49,9 @@ pub fn rescue(db: &Path, query: &str, room: usize) -> Vec<String> {
     let Ok(mut side) = Sidecar::load(&sidecar_path) else {
         return Vec::new();
     };
+    if side.scope != scope {
+        return Vec::new();
+    }
     let known = side.known();
     let found: Vec<_> = found
         .into_iter()
@@ -324,6 +328,78 @@ mod tests {
         assert!(!dir.join("2.md").exists(), "an orphaned page file is left");
         assert_eq!(std::fs::read(dir.join("urls.json")).unwrap(), urls_before);
         let side = Sidecar::load(&dir.join("refresh.json")).unwrap();
+        assert_eq!(side.pages.len(), 1);
+    }
+
+    #[test]
+    fn scope_change_during_live_fetch_stores_nothing() {
+        use std::io::{Read, Write};
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let sidecar_slot: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>> = Default::default();
+        let slot_for_server = sidecar_slot.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = match path.as_str() {
+                    "/docs/" => page("200 OK", &doc("Home")),
+                    "/docs/widgets/" => {
+                        if let Some(p) = slot_for_server.lock().unwrap().as_ref() {
+                            let mut side = Sidecar::load(p).unwrap();
+                            side.scope = "https://other.example/docs/".into();
+                            std::fs::write(p, serde_json::to_vec(&side).unwrap()).unwrap();
+                        }
+                        page("200 OK", &doc("ScopeChangedWidgets"))
+                    }
+                    "/sitemap.xml" => page(
+                        "200 OK",
+                        &format!(
+                            "<?xml version=\"1.0\"?><urlset><url><loc>http://127.0.0.1:{port}/docs/widgets/</loc></url></urlset>"
+                        ),
+                    ),
+                    _ => page("404 Not Found", ""),
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+        let docs_url = format!("http://127.0.0.1:{port}/docs/");
+        crate::docs::add(
+            &state,
+            &crate::docs::Add {
+                url: Some(&docs_url),
+                from: None,
+                site: Some("mockmiss"),
+                version: None,
+                max_pages: 1,
+                models: &[],
+                no_embed: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        let (_, _, db) = crate::docs::entries(&state).into_iter().next().unwrap();
+        let dir = db.with_extension("pages");
+        let sidecar_path = dir.join("refresh.json");
+        let urls_before = std::fs::read(dir.join("urls.json")).unwrap();
+        *sidecar_slot.lock().unwrap() = Some(sidecar_path.clone());
+
+        let urls = rescue(&db, "widgets", 3);
+        assert!(
+            urls.is_empty(),
+            "must store nothing on scope change: {urls:?}"
+        );
+        assert!(
+            !dir.join("2.md").exists(),
+            "no new page file may be written"
+        );
+        assert_eq!(std::fs::read(dir.join("urls.json")).unwrap(), urls_before);
+        let side = Sidecar::load(&sidecar_path).unwrap();
+        assert_eq!(side.scope, "https://other.example/docs/");
         assert_eq!(side.pages.len(), 1);
     }
 

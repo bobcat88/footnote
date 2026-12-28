@@ -429,6 +429,14 @@ impl Staging {
     }
 }
 
+/// Whether `path` is `dir` itself or lives inside it.
+fn is_same_or_inside(path: &Path, dir: &Path) -> bool {
+    match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
+        (Ok(p), Ok(d)) => p.starts_with(&d),
+        _ => false,
+    }
+}
+
 /// Put a finished crawl (`from` is `None`) or the folder `from` in place as `db`. Every undo of a failed build is here
 /// and only here: on an error the database, its index and its pages are the ones that were there before.
 fn swap_in_build(db: &Path, s: &Staging, from: Option<&Path>) -> Result<Value> {
@@ -463,7 +471,16 @@ fn swap_in_build(db: &Path, s: &Staging, from: Option<&Path>) -> Result<Value> {
     })();
     match built {
         Ok(report) => {
-            if crawled {
+            if let Some(src) = from {
+                if s.pages.exists() && !is_same_or_inside(src, &s.pages) {
+                    std::fs::remove_dir_all(&s.pages).map_err(|e| {
+                        anyhow::anyhow!(
+                            "could not remove stale crawled pages at {}: {e}",
+                            s.pages.display()
+                        )
+                    })?;
+                }
+            } else {
                 let _ = std::fs::remove_dir_all(&s.pages_old);
             }
             Ok(report)
@@ -778,5 +795,166 @@ mod tests {
         let _ = std::fs::remove_dir(&linked_state);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&linked_state);
+    }
+
+    #[test]
+    fn is_same_or_inside_matches_self_and_children_not_prefix_siblings() {
+        let t = tempfile::tempdir().unwrap();
+        let pages = t.path().join("latest.pages");
+        let child = pages.join("sub");
+        let sibling = t.path().join("latest.pages-other");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        assert!(is_same_or_inside(&pages, &pages));
+        assert!(is_same_or_inside(&child, &pages));
+        assert!(!is_same_or_inside(&sibling, &pages));
+        assert!(!is_same_or_inside(t.path(), &pages));
+    }
+
+    #[test]
+    fn crawl_then_from_force_deletes_pages_skips_refresh_and_drops_old_hits() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let reply = if path == "/docs/" {
+                    let text =
+                        "ZebraQuantumOld documentation paragraph with enough text. ".repeat(4);
+                    let body =
+                        format!("<html><body><main><h1>Old</h1><p>{text}</p></main></body></html>");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let url = format!("http://127.0.0.1:{port}/docs/");
+        let crawled = add_keyword(
+            &state,
+            &Add {
+                url: Some(&url),
+                from: None,
+                site: Some("demo"),
+                version: Some("1.0"),
+                max_pages: 5,
+                models: &[],
+                no_embed: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        let db = PathBuf::from(crawled["db"].as_str().unwrap());
+        let pages_dir = db.with_extension("pages");
+        assert!(pages_dir.join("refresh.json").is_file());
+
+        let local_src = t.path().join("local-docs");
+        std::fs::create_dir_all(&local_src).unwrap();
+        std::fs::write(
+            local_src.join("new.md"),
+            "# New\nMangoOrbitNew documentation paragraph with enough words.\n",
+        )
+        .unwrap();
+
+        add_keyword(
+            &state,
+            &Add {
+                url: None,
+                from: Some(&local_src),
+                site: Some("demo"),
+                version: Some("1.0"),
+                max_pages: 5,
+                models: &[],
+                no_embed: true,
+                force: true,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            !pages_dir.exists(),
+            "stale .pages dir must be deleted after --from --force"
+        );
+        let refreshed = crate::refresh::run(
+            &state,
+            Some("demo"),
+            &crate::refresh::TokenDiff::default(),
+            &Add {
+                url: None,
+                from: None,
+                site: Some("demo"),
+                version: Some("1.0"),
+                max_pages: 5,
+                models: &[],
+                no_embed: true,
+                force: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            refreshed["refreshed"][0]["skipped"].is_string(),
+            "expected skipped after --from --force, got {refreshed}"
+        );
+        let c = crate::app::open(&db, true).unwrap();
+        let old_hits =
+            footnote_search::store::search(&c, "ZebraQuantumOld", 5, &Default::default()).unwrap();
+        assert!(
+            old_hits["results"].as_array().unwrap().is_empty(),
+            "old crawled page must not be searchable: {old_hits}"
+        );
+        let new_hits =
+            footnote_search::store::search(&c, "MangoOrbitNew", 5, &Default::default()).unwrap();
+        assert!(
+            !new_hits["results"].as_array().unwrap().is_empty(),
+            "new local page must be searchable: {new_hits}"
+        );
+    }
+
+    #[test]
+    fn from_pages_dir_never_deletes_its_own_source() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let db = cache_db_path(&state, "demo", "1.0");
+        let pages_dir = db.with_extension("pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+        std::fs::write(
+            pages_dir.join("a.md"),
+            "# Kept\nKeptSourceSentinel documentation paragraph.\n",
+        )
+        .unwrap();
+
+        add_keyword(
+            &state,
+            &Add {
+                url: None,
+                from: Some(&pages_dir),
+                site: Some("demo"),
+                version: Some("1.0"),
+                max_pages: 5,
+                models: &[],
+                no_embed: true,
+                force: true,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            pages_dir.join("a.md").is_file(),
+            "--from <version>.pages must never delete its own source"
+        );
     }
 }

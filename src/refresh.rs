@@ -670,10 +670,15 @@ fn one(
                     }
                 };
                 let existed = before.is_some();
-                undo.push((target.clone(), before));
-                if existed {
-                    let _ = std::fs::remove_file(&target);
+                if existed
+                    && let Err(e) = std::fs::remove_file(&target)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    restore_pages(&undo);
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("could not remove {}", target.display())));
                 }
+                undo.push((target.clone(), before));
                 side.pages.remove(&file);
                 gone.push(file);
                 removed += 1;
@@ -739,6 +744,7 @@ fn one(
         Err(e) => {
             // The sidecar was not written, so the pages must match it again.
             restore_pages(&undo);
+            let _ = reindex(db, &dir);
             return Err(e);
         }
     };
@@ -1542,6 +1548,182 @@ mod tests {
         assert!(
             gap >= Duration::from_millis(900),
             "expected >= 900ms before retrying 429 with Retry-After: 1, got {gap:?}"
+        );
+    }
+
+    #[test]
+    fn gone_page_remove_error_leaves_sidecar_urls_and_index_unchanged() {
+        let port = serve(|_| status("404 Not Found"));
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("latest.db");
+        let dir = db.with_extension("pages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let page_file = dir.join("1.md");
+        std::fs::write(
+            &page_file,
+            "# GonePage\nGonePageSentinel documentation content with enough words.\n",
+        )
+        .unwrap();
+        let urls_bytes = serde_json::to_vec(&serde_json::json!({
+            "1.md": format!("http://127.0.0.1:{port}/p/1")
+        }))
+        .unwrap();
+        let urls_path = dir.join(URLS);
+        std::fs::write(&urls_path, &urls_bytes).unwrap();
+        reindex(&db, &dir).unwrap();
+
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "1.md".to_string(),
+            PageRec {
+                url: format!("http://127.0.0.1:{port}/p/1"),
+                validators: Validators::default(),
+            },
+        );
+        let side = Sidecar {
+            scope: format!("http://127.0.0.1:{port}/p/"),
+            max_pages: 5,
+            pages,
+            refreshed_unix: 0,
+            empty: BTreeMap::new(),
+        };
+        let sidecar_bytes = serde_json::to_vec(&side).unwrap();
+        let sidecar_path = dir.join("refresh.json");
+        std::fs::write(&sidecar_path, &sidecar_bytes).unwrap();
+
+        #[cfg(windows)]
+        let _lock_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ only: allows reading the page while denying delete.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&page_file)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(&dir, perms).unwrap();
+        }
+
+        let client = Client::default();
+        let res = one(&client, &TokenDiff::default(), &db, None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&dir, perms).unwrap();
+        }
+        #[cfg(windows)]
+        drop(_lock_handle);
+
+        assert!(res.is_err(), "expected remove_file failure, got {res:?}");
+        assert!(page_file.is_file(), "page file must remain");
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar_bytes);
+        assert_eq!(std::fs::read(&urls_path).unwrap(), urls_bytes);
+        let c = crate::app::open(&db, true).unwrap();
+        let hits =
+            footnote_search::store::search(&c, "GonePageSentinel", 5, &Default::default()).unwrap();
+        assert!(
+            !hits["results"].as_array().unwrap().is_empty(),
+            "index must remain unchanged: {hits}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_sidecar_write_reindexes_so_added_page_is_not_searchable() {
+        let port = serve(|path| match path {
+            "/robots.txt" => status("404 Not Found"),
+            "/p/1" => {
+                let text = "AlbatrossKeepOne paragraph with enough words. ".repeat(4);
+                let body = format!(
+                    "<html><body><main><h1>One</h1><p>{text}</p><a href=\"/p/2\">two</a></main></body></html>"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+            "/p/2" => {
+                let text = "FlamingoDropTwo paragraph with enough words. ".repeat(4);
+                let body =
+                    format!("<html><body><main><h1>Two</h1><p>{text}</p></main></body></html>");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+            _ => status("404 Not Found"),
+        });
+
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("latest.db");
+        let dir = db.with_extension("pages");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("1.md"),
+            "# One\nAlbatrossKeepOne paragraph with enough words.\n",
+        )
+        .unwrap();
+        reindex(&db, &dir).unwrap();
+
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "1.md".to_string(),
+            PageRec {
+                url: format!("http://127.0.0.1:{port}/p/1"),
+                validators: Validators::default(),
+            },
+        );
+        let side = Sidecar {
+            scope: format!("http://127.0.0.1:{port}/p/"),
+            max_pages: 5,
+            pages,
+            refreshed_unix: 0,
+            empty: BTreeMap::new(),
+        };
+        let sidecar_bytes = serde_json::to_vec(&side).unwrap();
+        let sidecar_path = dir.join("refresh.json");
+        std::fs::write(&sidecar_path, &sidecar_bytes).unwrap();
+
+        // FILE_SHARE_READ only: Sidecar::load can read refresh.json, while replacing it fails.
+        let _lock_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&sidecar_path)
+                .unwrap()
+        };
+
+        let client = Client::default();
+        let res = one(&client, &TokenDiff::default(), &db, None);
+        drop(_lock_handle);
+        let err = res.expect_err("expected refresh.json write failure");
+        assert!(
+            format!("{err:#}").contains("refresh.json"),
+            "unexpected error (expected refresh.json write failure): {err:#}"
+        );
+        assert!(!dir.join("2.md").exists(), "added page must be removed");
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), sidecar_bytes);
+        let c = crate::app::open(&db, true).unwrap();
+        let added_hits =
+            footnote_search::store::search(&c, "FlamingoDropTwo", 5, &Default::default()).unwrap();
+        assert!(
+            added_hits["results"].as_array().unwrap().is_empty(),
+            "added page must not remain searchable after failed refresh.json write: {added_hits}"
+        );
+        let existing_hits =
+            footnote_search::store::search(&c, "AlbatrossKeepOne", 5, &Default::default()).unwrap();
+        assert!(
+            !existing_hits["results"].as_array().unwrap().is_empty(),
+            "existing page must remain searchable: {existing_hits}"
         );
     }
 }
