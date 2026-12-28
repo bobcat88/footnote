@@ -1431,9 +1431,45 @@ fn classify_tool_error_separates_client_and_internal_errors() {
         "I/O error writing index",
         "code graph corrupt: malformed b-tree",
         "worker thread panicked",
+        "failed to load config: invalid syntax",
+        "storage error: stream is not valid UTF-8",
+        "failed to read index: missing header",
     ] {
         assert_eq!(classify_tool_error(msg), "internal", "{msg}");
     }
+
+    // Wrapped internal/storage/IO errors must never be hidden by inner validation wording.
+    let wrapped_config =
+        anyhow::anyhow!("file is not valid UTF-8").context("failed to load config");
+    assert_eq!(classify_tool_error_chain(&wrapped_config), "internal");
+    let wrapped_io = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "invalid input",
+    ))
+    .context("bad state");
+    assert_eq!(classify_tool_error_chain(&wrapped_io), "internal");
+    let wrapped_db = anyhow::Error::new(rusqlite::Error::InvalidQuery).context("missing row");
+    assert_eq!(classify_tool_error_chain(&wrapped_db), "internal");
+    // Neutral outer context wrapping an inner validation phrase must stay internal.
+    let wrapped_neutral =
+        anyhow::anyhow!("missing required field: body").context("unexpected failure");
+    assert_eq!(classify_tool_error_chain(&wrapped_neutral), "internal");
+    // Genuine top-level validation and not_found errors stay classified as client errors.
+    assert_eq!(
+        classify_tool_error_chain(&anyhow::anyhow!("memory 999 not found")),
+        "not_found"
+    );
+    assert_eq!(
+        classify_tool_error_chain(&anyhow::anyhow!(
+            "src/bad.txt: source file is not valid UTF-8"
+        )),
+        "invalid_input"
+    );
+
+    // Caller-controlled unknown tool names aggregate under `mcp.unknown`.
+    assert_eq!(metric_tool_name("footnote_recall"), "footnote_recall");
+    assert_eq!(metric_tool_name("attacker-controlled-name"), "unknown");
+    assert_eq!(metric_tool_name(""), "unknown");
 }
 
 #[test]

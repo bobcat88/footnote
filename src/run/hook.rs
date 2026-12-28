@@ -1267,6 +1267,11 @@ pub(super) fn log_hook_decision(
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../tests/support/skip.rs"]
+mod test_skip;
+
+#[cfg(test)]
 mod w4a_hook_tests {
     use super::*;
 
@@ -1300,9 +1305,6 @@ mod w4a_hook_tests {
 
     #[test]
     fn log_hook_decision_refuses_links() {
-        #[allow(clippy::duplicate_mod)]
-        #[path = "../../../../tests/support/skip.rs"]
-        mod test_skip;
         let decision = HookDecision::Pass("not-covered");
 
         // Linked `usage` directory: target directory must remain empty.

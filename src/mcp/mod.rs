@@ -1269,8 +1269,66 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
+fn is_internal_error_msg(lower: &str) -> bool {
+    [
+        "i/o error",
+        "io error",
+        "database",
+        "sqlite",
+        "malformed b-tree",
+        "corrupt",
+        "permission denied",
+        "panicked",
+        "timed out",
+        "failed to open",
+        "failed to read",
+        "failed to write",
+        "failed to load",
+        "failed to save",
+        "failed to persist",
+        "failed to create",
+        "failed to initialize",
+        "failed to connect",
+        "failed to migrate",
+        "config error",
+        "configuration error",
+        "loading config",
+        "reading config",
+        "parsing config",
+        "writing config",
+        "storage error",
+        "schema version",
+        "checksum mismatch",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+fn classify_tool_error_chain(err: &anyhow::Error) -> &'static str {
+    for cause in err.chain() {
+        if cause.is::<std::io::Error>()
+            || cause.is::<rusqlite::Error>()
+            || is_internal_error_msg(&cause.to_string().to_ascii_lowercase())
+        {
+            return "internal";
+        }
+    }
+    classify_tool_error(&err.to_string())
+}
+
+fn metric_tool_name(name: &str) -> &str {
+    if tool_spec(name).is_some_and(|t| t.available) {
+        name
+    } else {
+        "unknown"
+    }
+}
+
 fn classify_tool_error(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
+    if is_internal_error_msg(&lower) {
+        return "internal";
+    }
     if lower.contains("not found")
         || lower.contains("no memory")
         || lower.contains("no code graph")
@@ -1319,15 +1377,12 @@ fn classify_tool_error(msg: &str) -> &'static str {
 
 fn run_tool(shared: &Shared, name: &str, args: &Value, session_meta: &SessionMeta) -> Value {
     footnote_search::store::take_lean_bytes(); // only this call's results count
-    let span = crate::metrics::Span::begin(|| format!("mcp.{name}"));
+    let span = crate::metrics::Span::begin(|| format!("mcp.{}", metric_tool_name(name)));
     let result = dispatch(shared, name, args, session_meta);
     if let Some(span) = span {
         match &result {
             Ok(_) => span.finish(true),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                span.finish_err(classify_tool_error(&msg));
-            }
+            Err(e) => span.finish_err(classify_tool_error_chain(e)),
         }
     }
     log_lean(name);

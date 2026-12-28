@@ -11,16 +11,84 @@ fn format_skip(reason: &str) -> String {
     format!("SKIP: {name}: {reason}")
 }
 
+fn is_regular_non_link(meta: &std::fs::Metadata) -> bool {
+    let ft = meta.file_type();
+    if !ft.is_file() || ft.is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn record_skip(line: &str) {
     eprintln!("{line}");
     if let Some(log) = std::env::var_os("FOOTNOTE_SKIP_LOG").filter(|v| !v.is_empty()) {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
+        let path = std::path::Path::new(&log);
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                eprintln!(
+                    "SKIP LOG ERROR: FOOTNOTE_SKIP_LOG {} must be a pre-created regular file: {e}",
+                    path.display()
+                );
+                return;
+            }
+        };
+        if !is_regular_non_link(&meta) {
+            eprintln!(
+                "SKIP LOG ERROR: FOOTNOTE_SKIP_LOG {} is not a regular file (refusing symlink/reparse point/special file)",
+                path.display()
+            );
+            return;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.append(true);
+        #[cfg(windows)]
         {
-            let _ = writeln!(f, "{line}");
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut f = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!(
+                    "SKIP LOG ERROR: failed to open FOOTNOTE_SKIP_LOG {}: {e}",
+                    path.display()
+                );
+                return;
+            }
+        };
+        match f.metadata() {
+            Ok(opened_meta) if is_regular_non_link(&opened_meta) => {}
+            Ok(_) => {
+                eprintln!(
+                    "SKIP LOG ERROR: FOOTNOTE_SKIP_LOG {} changed to a non-regular file or link",
+                    path.display()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "SKIP LOG ERROR: failed to inspect opened FOOTNOTE_SKIP_LOG {}: {e}",
+                    path.display()
+                );
+                return;
+            }
+        }
+        if let Err(e) = writeln!(f, "{line}") {
+            eprintln!(
+                "SKIP LOG ERROR: failed to write FOOTNOTE_SKIP_LOG {}: {e}",
+                path.display()
+            );
         }
     }
 }

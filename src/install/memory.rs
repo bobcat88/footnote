@@ -958,20 +958,48 @@ pub(super) fn cached_config_check(path: &Path, kind: u8, check: impl FnOnce(&str
 /// leaves `<state>/memory-hook/<session>.json` in every session it runs in, and a Codex session file is named
 /// `rollout-<time>-<session>.jsonl`, so the newest Codex session of the last two weeks without that file means the hooks
 /// did not run. A session younger than a minute is skipped: its hook may still be starting.
-#[cfg(feature = "memory")]
+#[cfg(all(test, feature = "memory"))]
 pub(super) fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
+    codex_hooks_untrusted_with_budget(sessions, state, &mut ScanBudget::default())
+}
+
+#[cfg(feature = "memory")]
+fn codex_hooks_untrusted_with_budget(
+    sessions: &Path,
+    state: &Path,
+    budget: &mut ScanBudget,
+) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
     type CodexDayCache = HashMap<PathBuf, (u128, Option<PathBuf>)>;
     static DAY_CACHE: OnceLock<Mutex<CodexDayCache>> = OnceLock::new();
 
-    let newest = |dir: &Path| -> Option<PathBuf> {
-        std::fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .max_by_key(|p| p.file_name().map(|n| n.to_os_string()))
+    if !is_real_dir(sessions) {
+        return false;
+    }
+    let Some(hook_dir) = validated_hook_dir(state) else {
+        return false;
+    };
+
+    let mut newest = |dir: &Path| -> Option<PathBuf> {
+        if !is_real_dir(dir) {
+            return None;
+        }
+        let mut best: Option<(std::ffi::OsString, PathBuf)> = None;
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            if !budget.take_entry() {
+                break;
+            }
+            let name = entry.file_name();
+            if best.as_ref().is_none_or(|(b, _)| name > *b) {
+                let path = entry.path();
+                if is_real_dir(&path) {
+                    best = Some((name, path));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
     };
     // sessions/<year>/<month>/<day>/rollout-...jsonl; each level's names sort by date.
     let Some(day) = newest(sessions)
@@ -980,7 +1008,9 @@ pub(super) fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
     else {
         return false;
     };
-    let day_mtime_ns = std::fs::metadata(&day)
+    let day_mtime_ns = std::fs::symlink_metadata(&day)
+        .ok()
+        .filter(|m| !footnote_core::is_link_meta(m) && m.file_type().is_dir())
         .map(|m| mtime_nanos(&m))
         .unwrap_or(0);
     let cached_path = if day_mtime_ns != 0
@@ -995,18 +1025,36 @@ pub(super) fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
     let newest_path = match cached_path {
         Some(p) => p,
         None => {
-            let p = std::fs::read_dir(&day)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let modified = e.metadata().ok()?.modified().ok()?;
-                    Some((e.path(), modified))
-                })
-                .filter(|(p, _)| p.extension().is_some_and(|x| x == "jsonl"))
-                .max_by_key(|(_, modified)| *modified)
-                .map(|(p, _)| p);
-            if day_mtime_ns != 0
+            if !budget.take_dir() {
+                return false;
+            }
+            let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+            let mut complete = true;
+            for entry in std::fs::read_dir(&day).into_iter().flatten().flatten() {
+                if !budget.take_entry() {
+                    complete = false;
+                    break;
+                }
+                let path = entry.path();
+                if path.extension().is_none_or(|x| x != "jsonl") {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if footnote_core::is_link_meta(&meta) || !meta.file_type().is_file() {
+                    continue;
+                }
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(b, _)| modified > *b) {
+                    best = Some((modified, path));
+                }
+            }
+            let p = best.map(|(_, p)| p);
+            if complete
+                && day_mtime_ns != 0
                 && let Ok(mut guard) = DAY_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
             {
                 if guard.len() > 64 {
@@ -1020,11 +1068,13 @@ pub(super) fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
     let Some(path) = newest_path else {
         return false;
     };
-    let Some(age) = std::fs::metadata(&path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok())
-    else {
+    let Ok(Ok(meta)) = footnote_core::no_links_leaf_meta(&path) else {
+        return false;
+    };
+    if footnote_core::is_link_meta(&meta) || !meta.file_type().is_file() {
+        return false;
+    }
+    let Some(age) = meta.modified().ok().and_then(|t| t.elapsed().ok()) else {
         return false;
     };
     if age < std::time::Duration::from_secs(60) || age > std::time::Duration::from_secs(14 * 86_400)
@@ -1038,10 +1088,7 @@ pub(super) fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
     let Some(session) = stem.get(stem.len().saturating_sub(36)..) else {
         return false;
     };
-    !state
-        .join("memory-hook")
-        .join(format!("{session}.json"))
-        .exists()
+    matches!(hook_state(&hook_dir, session), HookState::Missing)
 }
 
 /// Whether the memory hook in `text` still has another post-tool matcher than this version installs, so it would
@@ -1078,6 +1125,93 @@ const HOOK_COVERAGE_MAX_ENTRIES: usize = 1024;
 const HOOK_COVERAGE_MAX_SESSIONS: usize = 256;
 
 #[cfg(feature = "memory")]
+#[derive(Clone, Copy, Debug)]
+struct ScanBudget {
+    dirs_remaining: usize,
+    entries_remaining: usize,
+    sessions_remaining: usize,
+}
+
+#[cfg(feature = "memory")]
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self {
+            dirs_remaining: HOOK_COVERAGE_MAX_DIRS,
+            entries_remaining: HOOK_COVERAGE_MAX_ENTRIES,
+            sessions_remaining: HOOK_COVERAGE_MAX_SESSIONS,
+        }
+    }
+}
+
+#[cfg(feature = "memory")]
+impl ScanBudget {
+    fn take_entry(&mut self) -> bool {
+        if self.entries_remaining == 0 {
+            return false;
+        }
+        self.entries_remaining -= 1;
+        true
+    }
+
+    fn take_dir(&mut self) -> bool {
+        if self.dirs_remaining == 0 {
+            return false;
+        }
+        self.dirs_remaining -= 1;
+        true
+    }
+
+    fn take_session(&mut self) -> bool {
+        if self.sessions_remaining == 0 {
+            return false;
+        }
+        self.sessions_remaining -= 1;
+        true
+    }
+}
+
+#[cfg(feature = "memory")]
+enum HookState {
+    Recorded,
+    Missing,
+    Inaccessible,
+}
+
+#[cfg(feature = "memory")]
+fn is_real_dir(path: &Path) -> bool {
+    matches!(
+        footnote_core::no_links_leaf_meta(path),
+        Ok(Ok(ref m)) if !footnote_core::is_link_meta(m) && m.file_type().is_dir()
+    )
+}
+
+#[cfg(feature = "memory")]
+fn validated_hook_dir(state: &Path) -> Option<PathBuf> {
+    let hook_dir = state.join("memory-hook");
+    match footnote_core::no_links_leaf_meta(&hook_dir) {
+        Ok(Ok(ref m)) if !footnote_core::is_link_meta(m) && m.file_type().is_dir() => {
+            Some(hook_dir)
+        }
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Some(hook_dir),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "memory")]
+fn hook_state(hook_dir: &Path, session_id: &str) -> HookState {
+    let path = hook_dir.join(format!("{session_id}.json"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !footnote_core::is_link_meta(&meta) && meta.file_type().is_file() => {
+            HookState::Recorded
+        }
+        // Symlinks, junctions, directories, or special files at the state path are not valid recordings.
+        Ok(_) => HookState::Missing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HookState::Missing,
+        Err(_) => HookState::Inaccessible,
+    }
+}
+
+#[cfg(feature = "memory")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct HookCoverage {
     pub(super) recorded: usize,
@@ -1092,7 +1226,7 @@ impl HookCoverage {
     }
 
     fn silent_drop(self) -> bool {
-        self.total() > 0 && self.recorded == 0
+        !self.truncated && self.total() > 0 && self.recorded == 0
     }
 
     fn to_json(self) -> Value {
@@ -1133,19 +1267,25 @@ fn session_id_from_transcript_name(layout: SessionLayout, name: &str) -> Option<
 }
 
 #[cfg(feature = "memory")]
-fn sorted_subdirs_desc(dir: &Path, entries_seen: &mut usize, truncated: &mut bool) -> Vec<PathBuf> {
+fn sorted_subdirs_desc(dir: &Path, budget: &mut ScanBudget, truncated: &mut bool) -> Vec<PathBuf> {
+    if !is_real_dir(dir) {
+        return Vec::new();
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
+        *truncated = true;
         return Vec::new();
     };
     let mut dirs = Vec::new();
     for entry in rd.flatten() {
-        if *entries_seen >= HOOK_COVERAGE_MAX_ENTRIES {
+        if !budget.take_entry() {
             *truncated = true;
             break;
         }
-        *entries_seen += 1;
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            dirs.push(entry.path());
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.file_type().is_dir())
+        {
+            dirs.push(path);
         }
     }
     dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
@@ -1155,25 +1295,25 @@ fn sorted_subdirs_desc(dir: &Path, entries_seen: &mut usize, truncated: &mut boo
 #[cfg(feature = "memory")]
 fn collect_codex_day_dirs(
     sessions: &Path,
-    entries_seen: &mut usize,
+    budget: &mut ScanBudget,
     truncated: &mut bool,
 ) -> Vec<PathBuf> {
     let mut days = Vec::new();
-    for year in sorted_subdirs_desc(sessions, entries_seen, truncated) {
-        for month in sorted_subdirs_desc(&year, entries_seen, truncated) {
-            for day in sorted_subdirs_desc(&month, entries_seen, truncated) {
-                if days.len() >= HOOK_COVERAGE_MAX_DIRS {
+    for year in sorted_subdirs_desc(sessions, budget, truncated) {
+        for month in sorted_subdirs_desc(&year, budget, truncated) {
+            for day in sorted_subdirs_desc(&month, budget, truncated) {
+                if !budget.take_dir() {
                     *truncated = true;
                     return days;
                 }
                 days.push(day);
             }
-            if *entries_seen >= HOOK_COVERAGE_MAX_ENTRIES {
+            if budget.entries_remaining == 0 {
                 *truncated = true;
                 return days;
             }
         }
-        if *entries_seen >= HOOK_COVERAGE_MAX_ENTRIES {
+        if budget.entries_remaining == 0 {
             *truncated = true;
             return days;
         }
@@ -1184,52 +1324,78 @@ fn collect_codex_day_dirs(
 /// Read-only 7-day transcript-vs-hook-state coverage audit (#1253). Uses bounded directory traversal plus
 /// filename and mtime checks only — never opens or parses transcript bodies.
 #[cfg(feature = "memory")]
-pub(super) fn hook_coverage(
+fn hook_coverage_with_budget(
     layout: SessionLayout,
     sessions: &Path,
     state: &Path,
+    budget: &mut ScanBudget,
 ) -> Option<HookCoverage> {
-    hook_coverage_at(layout, sessions, state, std::time::SystemTime::now())
+    hook_coverage_at_with_budget(
+        layout,
+        sessions,
+        state,
+        std::time::SystemTime::now(),
+        budget,
+    )
 }
 
 #[cfg(feature = "memory")]
+#[cfg_attr(not(test), allow(dead_code))]
 fn hook_coverage_at(
     layout: SessionLayout,
     sessions: &Path,
     state: &Path,
     now: std::time::SystemTime,
 ) -> Option<HookCoverage> {
-    if !sessions.is_dir() {
+    hook_coverage_at_with_budget(layout, sessions, state, now, &mut ScanBudget::default())
+}
+
+#[cfg(feature = "memory")]
+fn hook_coverage_at_with_budget(
+    layout: SessionLayout,
+    sessions: &Path,
+    state: &Path,
+    now: std::time::SystemTime,
+    budget: &mut ScanBudget,
+) -> Option<HookCoverage> {
+    if !is_real_dir(sessions) {
         return None;
     }
+    let hook_dir = validated_hook_dir(state)?;
     let mut cov = HookCoverage::default();
-    let mut entries_seen = 0usize;
     let leaf_dirs = match layout {
         SessionLayout::ClaudeProjects => {
-            let mut dirs = sorted_subdirs_desc(sessions, &mut entries_seen, &mut cov.truncated);
-            if dirs.len() > HOOK_COVERAGE_MAX_DIRS {
-                dirs.truncate(HOOK_COVERAGE_MAX_DIRS);
+            let mut dirs = sorted_subdirs_desc(sessions, budget, &mut cov.truncated);
+            if dirs.len() > budget.dirs_remaining {
+                dirs.truncate(budget.dirs_remaining);
                 cov.truncated = true;
             }
+            budget.dirs_remaining -= dirs.len();
             dirs
         }
         SessionLayout::CodexSessions => {
-            collect_codex_day_dirs(sessions, &mut entries_seen, &mut cov.truncated)
+            collect_codex_day_dirs(sessions, budget, &mut cov.truncated)
         }
     };
-    let hook_dir = state.join("memory-hook");
     let mut seen_ids = std::collections::HashSet::new();
     'dirs: for dir in leaf_dirs {
+        if !is_real_dir(&dir) {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else {
+            cov.truncated = true;
             continue;
         };
         for entry in rd.flatten() {
-            if entries_seen >= HOOK_COVERAGE_MAX_ENTRIES {
+            if !budget.take_entry() {
                 cov.truncated = true;
                 break 'dirs;
             }
-            entries_seen += 1;
-            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if footnote_core::is_link_meta(&meta) || !meta.file_type().is_file() {
                 continue;
             }
             let file_name = entry.file_name();
@@ -1239,10 +1405,9 @@ fn hook_coverage_at(
             let Some(session_id) = session_id_from_transcript_name(layout, name) else {
                 continue;
             };
-            let Some(age) = entry
-                .metadata()
+            let Some(age) = meta
+                .modified()
                 .ok()
-                .and_then(|m| m.modified().ok())
                 .and_then(|t| now.duration_since(t).ok())
             else {
                 continue;
@@ -1253,14 +1418,14 @@ fn hook_coverage_at(
             if !seen_ids.insert(session_id.to_string()) {
                 continue;
             }
-            if cov.total() >= HOOK_COVERAGE_MAX_SESSIONS {
+            if !budget.take_session() {
                 cov.truncated = true;
                 break 'dirs;
             }
-            if hook_dir.join(format!("{session_id}.json")).exists() {
-                cov.recorded += 1;
-            } else {
-                cov.missed += 1;
+            match hook_state(&hook_dir, session_id) {
+                HookState::Recorded => cov.recorded += 1,
+                HookState::Missing => cov.missed += 1,
+                HookState::Inaccessible => cov.truncated = true,
             }
         }
     }
@@ -1331,6 +1496,7 @@ pub(super) fn memory_registrations_in(home: &Path, state: Option<&Path>) -> Resu
     let memory_enabled =
         state.is_some_and(|s| footnote_core::config::policy_bool_switch(s, "memory.enabled", true));
     let mut out = Vec::new();
+    let mut scan_budget = ScanBudget::default();
     for agent in rows {
         let (mcp_file, mcp) = (&agent.mcp.0, agent.mcp.1.as_path());
         let mcp_server = match mcp_file {
@@ -1364,14 +1530,17 @@ pub(super) fn memory_registrations_in(home: &Path, state: Option<&Path>) -> Resu
         if let Some(sessions) = &agent.trust_sessions {
             let untrusted = hooks
                 && memory_enabled
-                && state.is_some_and(|s| codex_hooks_untrusted(sessions, s));
+                && state.is_some_and(|s| {
+                    codex_hooks_untrusted_with_budget(sessions, s, &mut scan_budget)
+                });
             row["hooks_untrusted"] = json!(untrusted);
         }
         if hooks
             && memory_enabled
             && let Some(s) = state
             && let Some((layout, sessions)) = &agent.coverage_sessions
-            && let Some(coverage) = hook_coverage(*layout, sessions, s)
+            && let Some(coverage) =
+                hook_coverage_with_budget(*layout, sessions, s, &mut scan_budget)
         {
             row["hook_coverage"] = coverage.to_json();
         }
@@ -1616,5 +1785,254 @@ mod coverage_tests {
         assert_eq!(codex["hooks_untrusted"], true, "{codex}");
         assert_eq!(codex["hook_coverage"]["silent_drop"], true, "{codex}");
         assert_eq!(codex["hook_coverage"]["missed"], 1, "{codex}");
+    }
+
+    #[cfg(unix)]
+    fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+
+    #[cfg(unix)]
+    fn link_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn link_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[test]
+    fn coverage_edges_future_exact_boundaries_and_duplicates() {
+        let t = tempfile::tempdir().unwrap();
+        let projects = t.path().join(".claude/projects");
+        let state = t.path().join("state");
+        std::fs::create_dir_all(state.join("memory-hook")).unwrap();
+        let now = SystemTime::now();
+
+        let id_future = uuid(100);
+        let id_exact_min = uuid(101);
+        let id_just_under_min = uuid(102);
+        let id_exact_max = uuid(103);
+        let id_just_over_max = uuid(104);
+        let id_dup = uuid(105);
+
+        let future_path = projects.join(format!("repo-a/{id_future}.jsonl"));
+        std::fs::create_dir_all(future_path.parent().unwrap()).unwrap();
+        std::fs::write(&future_path, "{}").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&future_path)
+            .unwrap()
+            .set_modified(now + Duration::from_secs(600))
+            .unwrap();
+
+        touch_with_age(
+            &projects.join(format!("repo-a/{id_exact_min}.jsonl")),
+            now,
+            HOOK_COVERAGE_MIN_AGE,
+        );
+        touch_with_age(
+            &projects.join(format!("repo-a/{id_just_under_min}.jsonl")),
+            now,
+            HOOK_COVERAGE_MIN_AGE - Duration::from_secs(1),
+        );
+        touch_with_age(
+            &projects.join(format!("repo-a/{id_exact_max}.jsonl")),
+            now,
+            HOOK_COVERAGE_MAX_AGE,
+        );
+        touch_with_age(
+            &projects.join(format!("repo-a/{id_just_over_max}.jsonl")),
+            now,
+            HOOK_COVERAGE_MAX_AGE + Duration::from_secs(1),
+        );
+        // Same session ID in two project directories counts once.
+        touch_with_age(
+            &projects.join(format!("repo-a/{id_dup}.jsonl")),
+            now,
+            Duration::from_secs(2 * 3600),
+        );
+        touch_with_age(
+            &projects.join(format!("repo-b/{id_dup}.jsonl")),
+            now,
+            Duration::from_secs(2 * 3600),
+        );
+
+        let cov = hook_coverage_at(SessionLayout::ClaudeProjects, &projects, &state, now)
+            .expect("coverage");
+        assert_eq!(cov.recorded, 0);
+        assert_eq!(cov.missed, 3);
+        assert_eq!(cov.total(), 3);
+        assert!(cov.silent_drop());
+    }
+
+    #[test]
+    fn coverage_rejects_symlinked_root_state_file_and_directory_state() {
+        let t = tempfile::tempdir().unwrap();
+        let real_projects = t.path().join("real-projects");
+        let state = t.path().join("state");
+        let hook_dir = state.join("memory-hook");
+        std::fs::create_dir_all(&hook_dir).unwrap();
+        let now = SystemTime::now();
+
+        let id_dir = uuid(201);
+        let id_link = uuid(202);
+        touch_with_age(
+            &real_projects.join(format!("repo-a/{id_dir}.jsonl")),
+            now,
+            Duration::from_secs(2 * 3600),
+        );
+        touch_with_age(
+            &real_projects.join(format!("repo-a/{id_link}.jsonl")),
+            now,
+            Duration::from_secs(2 * 3600),
+        );
+        // Directory at state path must not count as recorded.
+        std::fs::create_dir_all(hook_dir.join(format!("{id_dir}.json"))).unwrap();
+
+        // Symlinked transcript root is rejected.
+        let link_projects = t.path().join("link-projects");
+        if link_dir(&real_projects, &link_projects).is_ok() {
+            assert!(
+                hook_coverage_at(SessionLayout::ClaudeProjects, &link_projects, &state, now)
+                    .is_none()
+            );
+        }
+
+        // Symlinked state dir is rejected.
+        let link_state = t.path().join("link-state");
+        if link_dir(&state, &link_state).is_ok() {
+            assert!(
+                hook_coverage_at(
+                    SessionLayout::ClaudeProjects,
+                    &real_projects,
+                    &link_state,
+                    now
+                )
+                .is_none()
+            );
+        }
+
+        // Symlinked state file is rejected (not counted as recorded).
+        let decoy = t.path().join("decoy.json");
+        std::fs::write(&decoy, "{}").unwrap();
+        let state_link = hook_dir.join(format!("{id_link}.json"));
+        let _created_file_link = link_file(&decoy, &state_link).is_ok();
+
+        let cov = hook_coverage_at(SessionLayout::ClaudeProjects, &real_projects, &state, now)
+            .expect("coverage");
+        assert_eq!(cov.recorded, 0);
+        assert_eq!(cov.missed, 2);
+    }
+
+    #[test]
+    fn truncated_all_miss_does_not_report_silent_drop() {
+        let t = tempfile::tempdir().unwrap();
+        let projects = t.path().join(".claude/projects");
+        let state = t.path().join("state");
+        std::fs::create_dir_all(state.join("memory-hook")).unwrap();
+        let now = SystemTime::now();
+        for i in 0..5 {
+            touch_with_age(
+                &projects.join(format!("repo/{}.jsonl", uuid(300 + i))),
+                now,
+                Duration::from_secs(2 * 3600),
+            );
+        }
+        let mut budget = ScanBudget {
+            dirs_remaining: 10,
+            entries_remaining: 100,
+            sessions_remaining: 2,
+        };
+        let cov = hook_coverage_at_with_budget(
+            SessionLayout::ClaudeProjects,
+            &projects,
+            &state,
+            now,
+            &mut budget,
+        )
+        .expect("coverage");
+        assert_eq!(cov.recorded, 0);
+        assert_eq!(cov.missed, 2);
+        assert!(cov.truncated);
+        assert!(!cov.silent_drop());
+        assert_eq!(cov.to_json()["silent_drop"], false);
+        assert_eq!(cov.to_json()["truncated"], true);
+    }
+
+    #[test]
+    fn shared_budget_bounds_multiple_profiles_and_codex_trust() {
+        let t = tempfile::tempdir().unwrap();
+        let claude = t.path().join(".claude/projects");
+        let codex = t.path().join(".codex/sessions");
+        let state = t.path().join("state");
+        std::fs::create_dir_all(state.join("memory-hook")).unwrap();
+        let now = SystemTime::now();
+
+        for i in 0..3 {
+            touch_with_age(
+                &claude.join(format!("repo/{}.jsonl", uuid(400 + i))),
+                now,
+                Duration::from_secs(2 * 3600),
+            );
+        }
+        for i in 0..3 {
+            touch_with_age(
+                &codex.join(format!(
+                    "2026/12/27/rollout-2026-12-27T10-00-0{i}-{}.jsonl",
+                    uuid(410 + i)
+                )),
+                now,
+                Duration::from_secs(2 * 3600),
+            );
+        }
+
+        let mut budget = ScanBudget {
+            dirs_remaining: 10,
+            entries_remaining: 100,
+            sessions_remaining: 2,
+        };
+        let first = hook_coverage_at_with_budget(
+            SessionLayout::ClaudeProjects,
+            &claude,
+            &state,
+            now,
+            &mut budget,
+        )
+        .expect("first");
+        assert_eq!(first.total(), 2);
+        assert!(first.truncated);
+        assert!(!first.silent_drop());
+        assert_eq!(budget.sessions_remaining, 0);
+
+        let second = hook_coverage_at_with_budget(
+            SessionLayout::CodexSessions,
+            &codex,
+            &state,
+            now,
+            &mut budget,
+        )
+        .expect("second");
+        assert_eq!(second.total(), 0);
+        assert!(second.truncated);
+        assert!(!second.silent_drop());
+
+        // Codex trust scan shares the remaining entry/dir budget.
+        let mut tiny_budget = ScanBudget {
+            dirs_remaining: 0,
+            entries_remaining: 0,
+            sessions_remaining: 0,
+        };
+        assert!(!codex_hooks_untrusted_with_budget(
+            &codex,
+            &state,
+            &mut tiny_budget
+        ));
     }
 }

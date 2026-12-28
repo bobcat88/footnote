@@ -362,6 +362,17 @@ pub(super) fn windows_arg(arg: &std::ffi::OsStr) -> Vec<u16> {
     out
 }
 
+/// Spawn a detached background command on Windows with `bInheritHandles = FALSE`.
+///
+/// Only `command.get_program()` and `command.get_args()` are forwarded to `CreateProcessW`
+/// (`lpEnvironment = null`, inheriting the parent environment). Explicit `.env(...)` /
+/// `.env_remove(...)` and `.current_dir(...)` overrides are rejected.
+///
+/// # Limitation
+/// `Command::env_clear()` is invisible to `std::process::Command::get_envs()`, so calling
+/// `env_clear()` alone is not detected and the child still inherits the parent environment on
+/// Windows. Signature kept as `&mut Command` to avoid churning callers in other modules; do not
+/// pass commands that rely on `env_clear()`.
 #[cfg(windows)]
 pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -372,6 +383,8 @@ pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
             STARTUPINFOW,
         },
     };
+    // Note: `Command::env_clear()` is not visible in `get_envs()`, so Windows still inherits
+    // the parent environment when callers only invoke `env_clear()`.
     anyhow::ensure!(
         command.get_envs().next().is_none(),
         "background command cannot set environment overrides on Windows"

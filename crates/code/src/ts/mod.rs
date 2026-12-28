@@ -145,7 +145,18 @@ fn grammar(l: Lang) -> Option<(Language, &'static str, &'static str)> {
 
 const JS_IMPORTS: &str = "(import_statement) @imp";
 /// `export { a, b as c } from './x'` and `export * from './x'`: names a module hands on from another one (#404).
-const JS_REEXPORTS: &str = "(export_statement source: (string)) @reexp";
+/// Includes the tree-sitter error-recovery shapes for `export ... from "..." with/assert { ... }` (`tree-sitter-javascript`
+/// 0.25.0 and `tree-sitter-typescript` 0.23.2 recover them as `labeled_statement`, `expression_statement`, or direct `ERROR`).
+const JS_REEXPORTS: &str = concat!(
+    "(export_statement source: (string)) @reexp ",
+    "(labeled_statement label: (statement_identifier) @_lbl ",
+    "(ERROR \"from\" source: (string) \"{\") @reexp ",
+    "(#eq? @_lbl \"export\")) ",
+    "(expression_statement (identifier) @_lbl ",
+    "(ERROR \"from\" source: (string) \"{\") @reexp ",
+    "(#eq? @_lbl \"export\")) ",
+    "(ERROR \"export\" \"from\" source: (string) \"{\") @reexp",
+);
 /// How many re-export hops (`index.ts` -> `index.ts` -> the file that defines the name) are followed.
 const MAX_REEXPORT_HOPS: u8 = 4;
 /// The JavaScript tags query leaves `constructor` out of its method pattern (`#not-eq? @name "constructor"`). It is a definition

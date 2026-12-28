@@ -133,7 +133,16 @@ on_exit() {
 }
 trap on_exit EXIT
 
+abs_native_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -aw "$1"
+  else
+    printf '%s/%s\n' "$(cd "$(dirname "$1")" && pwd)" "$(basename "$1")"
+  fi
+}
+
 FOOTNOTE_SKIP_LOG="$(mktemp)"
+FOOTNOTE_SKIP_LOG="$(abs_native_path "$FOOTNOTE_SKIP_LOG")"
 export FOOTNOTE_SKIP_LOG
 
 pick_python() {
@@ -215,7 +224,23 @@ stamp_passed() {
   fi
 }
 print_test_skips() {
-  [[ -n ${FOOTNOTE_SKIP_LOG:-} && -s $FOOTNOTE_SKIP_LOG ]] || return 0
+  [[ -n ${FOOTNOTE_SKIP_LOG:-} ]] || return 0
+  if [[ ! -f $FOOTNOTE_SKIP_LOG ]]; then
+    GATE_OPTIONAL=1
+    printf 'check.sh: skip log missing or not a regular file: %s\n' "$FOOTNOTE_SKIP_LOG" >&2
+    return 0
+  fi
+  if [[ ! -r $FOOTNOTE_SKIP_LOG ]]; then
+    GATE_OPTIONAL=1
+    printf 'check.sh: skip log unreadable: %s\n' "$FOOTNOTE_SKIP_LOG" >&2
+    return 0
+  fi
+  [[ -s $FOOTNOTE_SKIP_LOG ]] || return 0
+  GATE_OPTIONAL=1
+  if [[ $MODE == "full" && -n ${FOOTNOTE_LANG_CPP_PATH:-} ]] && grep -q 'lang-cpp plugin unavailable' "$FOOTNOTE_SKIP_LOG"; then
+    printf 'check.sh: --full built/configured lang-cpp plugin failed to load from %s\n' "$FOOTNOTE_LANG_CPP_PATH" >&2
+    record_failure lang-cpp 1
+  fi
   local count
   count="$(sort -u "$FOOTNOTE_SKIP_LOG" | wc -l | tr -d '[:space:]')"
   printf 'check.sh: skipped tests / missing fixtures (%s):\n' "$count" >&2
@@ -720,7 +745,14 @@ lang_cpp_lib_name() {
 # Build the standalone C++ grammar plugin for --full runs and expose it to tests via FOOTNOTE_LANG_CPP_PATH.
 export_lang_cpp_path() {
   [[ -f crates/lang-cpp/Cargo.toml ]] || return 0
-  if [[ -n ${FOOTNOTE_LANG_CPP_PATH:-} && -f $FOOTNOTE_LANG_CPP_PATH ]]; then
+  if [[ -n ${FOOTNOTE_LANG_CPP_PATH:-} ]]; then
+    if [[ -f $FOOTNOTE_LANG_CPP_PATH ]]; then
+      FOOTNOTE_LANG_CPP_PATH="$(abs_native_path "$FOOTNOTE_LANG_CPP_PATH")"
+      export FOOTNOTE_LANG_CPP_PATH
+      return 0
+    fi
+    printf 'check.sh: FOOTNOTE_LANG_CPP_PATH does not exist: %s\n' "$FOOTNOTE_LANG_CPP_PATH" >&2
+    record_failure lang-cpp 1
     return 0
   fi
   local tdir lib_name candidate
@@ -735,14 +767,11 @@ export_lang_cpp_path() {
   step lang-cpp
   side_cargo ffi cargo_retry cargo build --locked --release --manifest-path crates/lang-cpp/Cargo.toml
   if [[ -f $candidate ]]; then
-    if command -v cygpath >/dev/null 2>&1; then
-      FOOTNOTE_LANG_CPP_PATH="$(cygpath -w "$candidate")"
-    else
-      FOOTNOTE_LANG_CPP_PATH="$(cd "$(dirname "$candidate")" && pwd)/$(basename "$candidate")"
-    fi
+    FOOTNOTE_LANG_CPP_PATH="$(abs_native_path "$candidate")"
     export FOOTNOTE_LANG_CPP_PATH
   else
-    skip_optional "crates/lang-cpp built library not found at $candidate: C++ parser tests will skip"
+    printf 'check.sh: crates/lang-cpp built library not found at %s\n' "$candidate" >&2
+    record_failure lang-cpp 1
   fi
 }
 

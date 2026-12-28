@@ -33,6 +33,8 @@ struct Def {
     importable: bool,
     /// The signature names `self` or `this`: dynamic dispatch can reach it without a call the graph shows.
     method: bool,
+    /// Python signature marks this symbol as a method (`(method)` prefix or leading `cls` receiver).
+    py_method_sig: bool,
 }
 
 fn is_public(signature: &str) -> bool {
@@ -48,6 +50,37 @@ fn is_method(signature: &str) -> bool {
     signature
         .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
         .any(|w| w == "self" || w == "this")
+}
+
+/// Whether a Python symbol signature indicates a method (`(method)` prefix or first param `cls`).
+fn is_python_method_signature(path: &str, signature: &str) -> bool {
+    if !path.ends_with(".py") {
+        return false;
+    }
+    let trimmed = signature.trim_start();
+    if trimmed.starts_with("(method)") {
+        return true;
+    }
+    let Some(open) = trimmed.find('(') else {
+        return false;
+    };
+    let after = &trimmed[open + 1..];
+    let first = after.split(',').next().unwrap_or(after);
+    let first = first.split(')').next().unwrap_or(first);
+    first.split(':').next().unwrap_or(first).trim() == "cls"
+}
+
+/// Whether a Python definition is plausibly a method rather than a module-level free function.
+fn is_python_method(d: &Def, cache: &mut SourceCache<'_>) -> bool {
+    if d.kind == "method" || d.method || d.py_method_sig {
+        return true;
+    }
+    if d.kind != "function" {
+        return false;
+    }
+    cache
+        .get(&d.path)
+        .is_some_and(|file| dead_heuristics::is_in_python_class(file, d.line))
 }
 
 fn load_defs(c: &Connection) -> Result<HashMap<i64, Def>> {
@@ -77,6 +110,7 @@ fn load_defs(c: &Connection) -> Result<HashMap<i64, Def>> {
                 public: is_public(&signature),
                 importable: is_python_export(&path, &name, &signature),
                 method: is_method(&signature),
+                py_method_sig: is_python_method_signature(&path, &signature),
                 test,
                 name,
                 kind,
@@ -322,14 +356,17 @@ fn heuristic_reasons(
         if d.kind == "function" && py_refs.callback_targets.contains(&d.name) {
             extra.push("passed as a target= callback in Python".to_string());
         }
-        if d.kind == "function" && py_refs.self_method_calls.contains(&d.name) {
+        if (d.kind == "function" || d.kind == "method")
+            && py_refs.self_method_calls.contains(&d.name)
+            && is_python_method(d, cache)
+        {
             extra.push("called via self/cls.<method>() in Python source".to_string());
         }
     }
     if dead_heuristics::is_js_ts_path(&d.path)
         && d.kind == "value"
         && let Some(file) = cache.get(&d.path)
-        && file.is_next_font_decl(d.line)
+        && file.is_next_font_decl(d.line, &d.name)
     {
         extra.push("next/font declaration (used via .className/.variable)".to_string());
     }
@@ -2432,5 +2469,109 @@ fn truly_dead() {}
             "likely",
             "{v}"
         );
+    }
+
+    #[test]
+    fn python_self_call_and_target_assignment_do_not_downgrade_unrelated_free_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/mod.py"),
+            "import threading
+
+class Runner:
+    def _run(self):
+        pass
+    def start(self):
+        self._run()
+
+def _run():
+    pass
+
+def _assigned():
+    pass
+
+def _callback():
+    pass
+
+def _wire():
+    target = _assigned
+    threading.Thread(
+        name='w',
+        target=_callback,
+    ).start()
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/mod.py', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_cls_run', '_run', 'function', 'def _run(self):', 1, 4, 5),
+                (2, 's_free_run', '_run', 'function', 'def _run():', 1, 9, 10),
+                (3, 's_assigned', '_assigned', 'function', 'def _assigned():', 1, 12, 13),
+                (4, 's_callback', '_callback', 'function', 'def _callback():', 1, 15, 16);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        // Class method `_run` still downgrades on `self._run()`.
+        let cls_run = finding_by(&v, "_run", 4).unwrap();
+        assert_eq!(cls_run["confidence"], "perhaps", "{v}");
+        assert!(has_why(cls_run, "self/cls.<method>()"), "{v}");
+        // Unrelated module-level free function `_run` stays `likely`.
+        let free_run = finding_by(&v, "_run", 9).unwrap();
+        assert_eq!(free_run["confidence"], "likely", "{v}");
+        // Ordinary assignment `target = _assigned` stays `likely`.
+        let assigned = finding_by(&v, "_assigned", 12).unwrap();
+        assert_eq!(assigned["confidence"], "likely", "{v}");
+        // Call keyword arg `Thread(..., target=_callback)` downgrades to `perhaps`.
+        let cb = finding_by(&v, "_callback", 15).unwrap();
+        assert_eq!(cb["confidence"], "perhaps", "{v}");
+        assert!(has_why(cb, "target="), "{v}");
+    }
+
+    #[test]
+    fn next_font_multiline_import_and_same_line_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        std::fs::write(
+            dir.path().join("app/layout.tsx"),
+            "import {
+  Inter,
+  Roboto_Mono as MonoFont,
+} from \"next/font/google\";
+const inter = Inter({ subsets: ['latin'] }), dead = other();
+const secondDead = foo(), mono = MonoFont({ subsets: ['latin'] });
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'app/layout.tsx', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_inter', 'inter', 'value', 'const inter', 1, 5, 5),
+                (2, 's_dead', 'dead', 'value', 'const dead', 1, 5, 5),
+                (3, 's_dead2', 'secondDead', 'value', 'const secondDead', 1, 6, 6),
+                (4, 's_mono', 'mono', 'value', 'const mono', 1, 6, 6);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        for (name, line) in [("inter", 5), ("mono", 6)] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "perhaps", "{name}: {v}");
+            assert!(has_why(f, "next/font"), "{name}: {v}");
+        }
+        for (name, line) in [("dead", 5), ("secondDead", 6)] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "likely", "{name}: {v}");
+        }
     }
 }

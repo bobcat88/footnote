@@ -1953,14 +1953,98 @@ pub(crate) fn skip_rust_string_at(b: &[u8], start: usize) -> Option<usize> {
     Some(b.len())
 }
 
+fn skip_rust_trivia_or_literal(b: &[u8], i: usize) -> Option<usize> {
+    let ch = *b.get(i)?;
+    if ch == b'/' && b.get(i + 1) == Some(&b'/') {
+        let mut j = i + 2;
+        while j < b.len() && b[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if ch == b'/' && b.get(i + 1) == Some(&b'*') {
+        let mut j = i + 2;
+        while j + 1 < b.len() && !(b[j] == b'*' && b[j + 1] == b'/') {
+            j += 1;
+        }
+        return Some((j + 2).min(b.len()));
+    }
+    if let Some(end) = skip_rust_string_at(b, i) {
+        return Some(end);
+    }
+    if ch == b'\'' {
+        if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' {
+            return Some(i + 3);
+        }
+        if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
+            return Some(i + 4);
+        }
+    }
+    None
+}
+
+/// Map each balanced `<` byte offset to the byte offset just after its matching `>` in O(N) time
+/// (respecting nested `<...>`, `()`/`[]`/`{}`, `->`/`=>`, comments, strings, and char literals).
+fn find_balanced_angle_ends(b: &[u8]) -> HashMap<usize, usize> {
+    let mut ends = HashMap::new();
+    if !b.contains(&b'>') {
+        return ends;
+    }
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut delim = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if let Some(end) = skip_rust_trivia_or_literal(b, i) {
+            i = end;
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' | b'{' => delim += 1,
+            b')' | b']' | b'}' => {
+                delim = delim.saturating_sub(1);
+                while stack.last().is_some_and(|&(_, d)| d > delim) {
+                    stack.pop();
+                }
+            }
+            b'<' => stack.push((i, delim)),
+            b'>' if !(i > 0 && matches!(b[i - 1], b'-' | b'=')) => {
+                if let Some(&(open, d)) = stack.last()
+                    && d == delim
+                {
+                    stack.pop();
+                    ends.insert(open, i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ends
+}
+
 fn split_first_top_level_comma(s: &str) -> Option<(&str, &str)> {
     let b = s.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;
+    let mut angle_ends: Option<HashMap<usize, usize>> = None;
     while i < b.len() {
-        if let Some(end) = skip_rust_string_at(b, i) {
+        if let Some(end) = skip_rust_trivia_or_literal(b, i) {
             i = end;
             continue;
+        }
+        if b[i] == b':' && b.get(i + 1) == Some(&b':') {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'<')
+                && let Some(&after) = angle_ends
+                    .get_or_insert_with(|| find_balanced_angle_ends(b))
+                    .get(&j)
+            {
+                i = after;
+                continue;
+            }
         }
         match b[i] {
             b'(' | b'[' | b'{' => depth += 1,
@@ -2047,109 +2131,29 @@ fn flatten_use_tree(
     }
 }
 
-/// If `b[start]` is `<`, return the byte index just after the matching `>` when balanced
-/// (respecting nested `<...>`, `()`/`[]`/`{}`, `->`/`=>`, comments, strings, and char literals).
-fn skip_balanced_angle(b: &[u8], start: usize) -> Option<usize> {
-    if b.get(start) != Some(&b'<') {
-        return None;
-    }
-    let mut i = start + 1;
-    let mut angle = 1usize;
-    let mut delim = 0usize;
-    while i < b.len() {
-        if let Some(end) = skip_rust_string_at(b, i) {
-            i = end;
-            continue;
-        }
-        match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(b.len());
-                continue;
-            }
-            b'\'' => {
-                if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' {
-                    i += 3;
-                    continue;
-                }
-                if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
-                    i += 4;
-                    continue;
-                }
-            }
-            b'(' | b'[' | b'{' => delim += 1,
-            b')' | b']' | b'}' => delim = delim.saturating_sub(1),
-            b'<' if delim == 0 => angle += 1,
-            b'>' if delim == 0 && !(i > 0 && matches!(b[i - 1], b'-' | b'=')) => {
-                angle -= 1;
-                if angle == 0 {
-                    return Some(i + 1);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Tokenize identifiers and `::` separators in macro token text, skipping comments, raw/normal
-/// strings, char literals, and balanced turbofish `::<...>` arguments.
+/// strings, char literals, and balanced turbofish `::<...>` arguments in O(N) time.
 fn tokenize_rust_code_idents(s: &str) -> Vec<String> {
     let b = s.as_bytes();
     let mut out = Vec::new();
+    let mut angle_ends: Option<HashMap<usize, usize>> = None;
     let mut i = 0;
     while i < b.len() {
-        let ch = b[i];
-        // Line comment
-        if ch == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment
-        if ch == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            continue;
-        }
-        // Raw, byte, C, or normal string literal
-        if let Some(end) = skip_rust_string_at(b, i) {
+        if let Some(end) = skip_rust_trivia_or_literal(b, i) {
             i = end;
             continue;
         }
-        // Char literal (skip `'a'`, avoid lifetimes `'a`)
-        if ch == b'\'' {
-            if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-            if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
-                i += 4;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
+        let ch = b[i];
         if ch == b':' && i + 1 < b.len() && b[i + 1] == b':' {
             let mut j = i + 2;
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if let Some(after) = skip_balanced_angle(b, j) {
+            if b.get(j) == Some(&b'<')
+                && let Some(&after) = angle_ends
+                    .get_or_insert_with(|| find_balanced_angle_ends(b))
+                    .get(&j)
+            {
                 i = after;
                 continue;
             }
@@ -3089,6 +3093,69 @@ fn inspect(e: MyEnum<u8>) -> bool {
         assert!(finding_by_name(&v, "MyEnum::Built").is_none(), "{v}");
         let dead = finding_by_name(&v, "MyEnum::Dead").expect("MyEnum::Dead");
         assert!(dead["prod_reads"].as_u64().unwrap() >= 1, "{dead}");
+    }
+
+    #[test]
+    fn matches_turbofish_comma_and_repeated_unmatched_angles() {
+        assert_eq!(
+            split_first_top_level_comma("fetch::<A, B>(1, 2), Mode::Ready"),
+            Some(("fetch::<A, B>(1, 2)", " Mode::Ready"))
+        );
+        assert_eq!(
+            split_first_top_level_comma("fetch::<fn(u8, u16) -> u8, B>(x), Mode::Ready"),
+            Some(("fetch::<fn(u8, u16) -> u8, B>(x)", " Mode::Ready"))
+        );
+        assert_eq!(
+            split_first_top_level_comma("unclosed::<a + fetch::<A, B>(x), Mode::Ready"),
+            Some(("unclosed::<a + fetch::<A, B>(x)", " Mode::Ready"))
+        );
+
+        let (_dir, v) = index_and_analyze(&[(
+            "src/matches_turbo.rs",
+            r#"
+enum Mode {
+    Ready,
+}
+fn fetch<A, B>() -> Mode {
+    let _ = [Mode::Ready];
+    unreachable!()
+}
+fn check() -> bool {
+    matches!(fetch::<u8, u16>(), Mode::Ready)
+}
+"#,
+        )]);
+        assert!(finding_by_name(&v, "Mode::Ready").is_none(), "{v}");
+
+        let (_dir, v_dead) = index_and_analyze(&[(
+            "src/matches_turbo_read.rs",
+            r#"
+enum Mode {
+    Ready,
+}
+fn fetch<A, B>() -> Mode {
+    unreachable!()
+}
+fn check() -> bool {
+    matches!(fetch::<u8, u16>(), Mode::Ready)
+}
+"#,
+        )]);
+        let ready = finding_by_name(&v_dead, "Mode::Ready").expect("Mode::Ready");
+        assert!(ready["prod_reads"].as_u64().unwrap() >= 1, "{ready}");
+
+        // Pathological repeated unmatched `::<` prefixes (with and without a trailing `>`): must stay linear.
+        let unmatched_no_gt = "x::<".repeat(10_000);
+        let unmatched_with_gt = format!("{}>", "x::<".repeat(10_000));
+        let start = std::time::Instant::now();
+        let _ = tokenize_rust_code_idents(&unmatched_no_gt);
+        let _ = tokenize_rust_code_idents(&unmatched_with_gt);
+        let _ = split_first_top_level_comma(&unmatched_with_gt);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "turbofish scanning too slow: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

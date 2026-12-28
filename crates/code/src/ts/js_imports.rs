@@ -844,9 +844,17 @@ pub(super) fn reexport_of(n: Node, src: &[u8]) -> Option<ReExport> {
             .ok()
             .map(|t| t.trim_matches(['"', '\'']).to_string())
     };
-    let module = unquote(n.child_by_field_name("source")?)?;
     let mut cur = n.walk();
     let children: Vec<Node> = n.children(&mut cur).collect();
+    // On tree-sitter `ERROR` nodes (e.g. `export ... from "..." with/assert { ... }`),
+    // `child_by_field_name("source")` can return `None` even when `field_name_for_child` reports `"source"`.
+    let source = n.child_by_field_name("source").or_else(|| {
+        children.iter().enumerate().find_map(|(i, &c)| {
+            let idx = u32::try_from(i).ok()?;
+            (n.field_name_for_child(idx) == Some("source")).then_some(c)
+        })
+    })?;
+    let module = unquote(source)?;
     if children.iter().any(|c| c.kind() == "namespace_export") {
         return None;
     }
@@ -1071,6 +1079,9 @@ pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
     match l {
         Lang::Rust => rust_use(text),
         Lang::Ts | Lang::Tsx | Lang::Js => {
+            let stripped =
+                (text.contains("//") || text.contains("/*")).then(|| strip_js_comments(text));
+            let text = stripped.as_deref().unwrap_or(text);
             let clause = text
                 .strip_prefix("import")
                 .filter(|r| {
@@ -1343,6 +1354,32 @@ fn parse_ts_import_require(clause: &str) -> Option<(String, String)> {
     Some((name.to_string(), module.to_string()))
 }
 
+fn strip_js_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i..i + 2) == Some(b"//") || bytes.get(i..i + 2) == Some(b"/*") {
+            i = super::source_imports::skip_js_ws_and_comments(bytes, i);
+            out.push(' ');
+            continue;
+        }
+        if matches!(bytes[i], b'"' | b'\'')
+            && let Some((_, len)) = scan_js_quoted(&s[i..])
+        {
+            out.push_str(&s[i..i + len]);
+            i += len;
+            continue;
+        }
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn find_js_from_module(clause: &str) -> Option<(&str, &str)> {
     let mut brace_depth = 0usize;
     let mut skip_until = 0usize;
@@ -1362,7 +1399,11 @@ fn find_js_from_module(clause: &str) -> Option<(&str, &str)> {
                     .chars()
                     .next_back()
                     .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
-                if before_ok {
+                let after_ok = clause[i + 4..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+                if before_ok && after_ok {
                     let after_from = clause[i + 4..].trim_start();
                     if let Some((module, _)) = scan_js_quoted(after_from) {
                         return Some((&clause[..i], module));
@@ -1464,6 +1505,47 @@ mod tests {
                 "import café from \"./café.json\" with { type: \"json\" }"
             ),
             vec![pair("café", "./café.json")]
+        );
+    }
+
+    #[test]
+    fn bindings_handles_comments_in_js_ts_imports() {
+        assert_eq!(
+            bindings(Lang::Js, r#"import { foo } from /* explanation */ "./m""#),
+            vec![pair("foo", "./m")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                r#"import { foo } from /* comment with "fake" */ "./m""#
+            ),
+            vec![pair("foo", "./m")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                "import /* leading */ {\n  // { from \"fake\"\n  a, // \"quoted\", fake\n  /* } from \"other\" */\n  b as c\n} from // note\n \"./m\" with { type: \"json\" };"
+            ),
+            vec![pair("a", "./m"), pair("c", "./m")]
+        );
+        assert_eq!(
+            bindings(
+                Lang::Ts,
+                r#"import /* c */ type /* c */ fs /* c */ = /* c */ require( /* c */ "./x" /* c */ );"#
+            ),
+            vec![pair("fs", "./x")]
+        );
+        assert_eq!(
+            bindings(Lang::Js, r#"import { a } from "http://example.com/m""#),
+            vec![pair("a", "http://example.com/m")]
+        );
+        assert_eq!(
+            bindings(Lang::Js, r#"import{a}from/*c*/"./m""#),
+            vec![pair("a", "./m")]
+        );
+        assert_eq!(
+            bindings(Lang::Js, r#"import fromFoo from "./m""#),
+            vec![pair("fromFoo", "./m")]
         );
     }
 }

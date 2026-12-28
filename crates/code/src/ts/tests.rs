@@ -5371,3 +5371,81 @@ fn js_ts_import_attributes_and_import_require_end_to_end() {
         );
     }
 }
+
+#[test]
+fn attribute_reexports_link_calls_through_barrels() {
+    for (ext, lang_str, lang) in [
+        ("js", "javascript", Lang::Js),
+        ("ts", "typescript", Lang::Ts),
+        ("tsx", "tsx", Lang::Tsx),
+    ] {
+        let compiled: Compiled = compile(lang).map(|c| (lang, c)).into_iter().collect();
+        let mut w = Worker::new();
+        for kw in ["with", "assert"] {
+            let def_file = format!("x.{ext}");
+            let barrel_named = format!("barrel_named.{ext}");
+            let barrel_star = format!("barrel_star.{ext}");
+            let barrel_ns = format!("barrel_ns.{ext}");
+            let barrel_multi = format!("barrel_multi.{ext}");
+            let main_named = format!("main_named.{ext}");
+            let main_star = format!("main_star.{ext}");
+            let main_multi = format!("main_multi.{ext}");
+            let named_src =
+                format!("export {{ a, b as c }} from \"./x\" {kw} {{ type: \"json\" }};\n");
+            let star_src = format!("export * from \"./x\" {kw} {{ type: \"json\" }};\n");
+            let ns_src = format!("export * as ns from \"./x\" {kw} {{ type: \"json\" }};\n");
+            let multi_src =
+                format!("export {{ a, b as c }} from \"./x\" {kw} {{\n  type: \"json\"\n}}\n");
+            let (docs, mut rules) = reexport_project(&[
+                (
+                    &def_file,
+                    "export function a() {}\nexport function b() {}\n",
+                ),
+                (&barrel_named, &named_src),
+                (&barrel_star, &star_src),
+                (&barrel_ns, &ns_src),
+                (&barrel_multi, &multi_src),
+                (
+                    &main_named,
+                    "import { a, c } from \"./barrel_named\";\nexport function run() { a(); c(); }\n",
+                ),
+                (
+                    &main_star,
+                    "import { a } from \"./barrel_star\";\nexport function run() { a(); }\n",
+                ),
+                (
+                    &main_multi,
+                    "import { a } from \"./barrel_multi\";\nexport function run() { a(); }\n",
+                ),
+            ]);
+            rules.sort();
+            let expected = vec![
+                format!("{main_multi}\t2\ta\t{def_file}\timport"),
+                format!("{main_named}\t2\ta\t{def_file}\timport"),
+                format!("{main_named}\t2\tc\t{def_file}\timport"),
+                format!("{main_star}\t2\ta\t{def_file}\timport"),
+            ];
+            assert_eq!(rules, expected, "{lang_str} {kw}");
+            assert!(
+                unresolved_names(&docs).is_empty(),
+                "{lang_str} {kw} unexpected unresolved: {:?}",
+                unresolved_names(&docs)
+            );
+            // `export * as ns from "./x" with/assert { ... }` preserves namespace-export semantics:
+            // skipped from `reexports` (no call-graph forwarding).
+            let ns_facts = extract(
+                &lang,
+                ns_src.as_bytes(),
+                &mut w,
+                &compiled,
+                None,
+                &FxHashMap::default(),
+            );
+            assert!(
+                ns_facts.reexports.is_empty(),
+                "{lang_str} {kw} namespace reexport should not enter reexports: len={}",
+                ns_facts.reexports.len()
+            );
+        }
+    }
+}

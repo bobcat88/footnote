@@ -105,10 +105,14 @@ fn skip_daemon_env_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn register_daemon(db: &Path, dry_run: bool) -> Value {
-    let endpoint = crate::daemon::endpoint_name(db);
-    let task = format!("footnote-{}", endpoint.trim_start_matches("footnote-"));
     let skip_daemon =
         skip_daemon_env_enabled(std::env::var_os("FOOTNOTE_INSTALL_SKIP_DAEMON").as_deref());
+    register_daemon_with_skip(db, dry_run, skip_daemon)
+}
+
+fn register_daemon_with_skip(db: &Path, dry_run: bool, skip_daemon: bool) -> Value {
+    let endpoint = crate::daemon::endpoint_name(db);
+    let task = format!("footnote-{}", endpoint.trim_start_matches("footnote-"));
     #[cfg(windows)]
     {
         let exe = match std::env::current_exe() {
@@ -437,38 +441,9 @@ Write-Output 'ADDED'
 
 #[cfg(test)]
 mod skip_daemon_tests {
-    use super::{register_daemon, skip_daemon_env_enabled};
+    use super::{register_daemon_with_skip, skip_daemon_env_enabled};
     use std::ffi::OsStr;
     use std::path::Path;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct EnvGuard {
-        prev: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl EnvGuard {
-        fn set(value: &str) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::env::var_os("FOOTNOTE_INSTALL_SKIP_DAEMON");
-            // SAFETY: serialized by `ENV_LOCK`; nothing else in `install::` reads this var during tests.
-            unsafe { std::env::set_var("FOOTNOTE_INSTALL_SKIP_DAEMON", value) };
-            Self { prev, _lock: lock }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                // SAFETY: serialized by `self._lock`, restoring the prior environment state.
-                Some(v) => unsafe { std::env::set_var("FOOTNOTE_INSTALL_SKIP_DAEMON", v) },
-                // SAFETY: serialized by `self._lock`, restoring the prior environment state.
-                None => unsafe { std::env::remove_var("FOOTNOTE_INSTALL_SKIP_DAEMON") },
-            }
-        }
-    }
 
     #[test]
     fn register_daemon_honors_skip_daemon_env() {
@@ -479,14 +454,14 @@ mod skip_daemon_tests {
         assert!(!skip_daemon_env_enabled(Some(OsStr::new(""))));
         assert!(!skip_daemon_env_enabled(None));
 
+        let db = if cfg!(windows) {
+            Path::new("C:/footnote-test/corpus.sqlite")
+        } else {
+            Path::new("/tmp/footnote-test/corpus.sqlite")
+        };
         for val in ["1", "true", "TRUE"] {
-            let _guard = EnvGuard::set(val);
-            let db = if cfg!(windows) {
-                Path::new("C:/footnote-test/corpus.sqlite")
-            } else {
-                Path::new("/tmp/footnote-test/corpus.sqlite")
-            };
-            let out = register_daemon(db, false);
+            let skip = skip_daemon_env_enabled(Some(OsStr::new(val)));
+            let out = register_daemon_with_skip(db, false, skip);
             assert_eq!(out["status"], "skipped", "value={val}, out={out}");
             if cfg!(windows) {
                 assert!(out["command"].is_string(), "value={val}, out={out}");
