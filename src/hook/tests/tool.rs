@@ -1792,6 +1792,359 @@ fn code_sync_after_tool_debounces_parallel_edit_bursts_and_active_sync_locks() {
     assert_eq!(spawns, 2);
 }
 
+#[cfg(feature = "code")]
+#[test]
+fn code_sync_after_tool_handles_apply_patch_forms_and_single_file_edits() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo_a, _) = impact_fixture(t.path());
+    let db_a = crate::app::code_db_in(&state, &repo_a).unwrap();
+    let fresh_a = db_a.with_extension("fresh");
+
+    // Second indexed repo for cross-repo patch and cross-repo move tests.
+    let repo_b = t.path().join("repo-b");
+    fs::create_dir_all(repo_b.join("src")).unwrap();
+    init_git_repo(&repo_b);
+    let db_b = crate::app::code_db_in(&state, &repo_b).unwrap();
+    fs::write(&db_b, b"").unwrap();
+    let fresh_b = db_b.with_extension("fresh");
+
+    let patch_ev = |key: &str, patch: &str| {
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-apply-patch",
+            "cwd": repo_a.to_string_lossy(),
+            "tool_name": "apply_patch",
+            "tool_input": { key: patch },
+        })
+    };
+
+    let mut now_ms = 100_000i64;
+    let step = super::post_tool::EDIT_SYNC_DEBOUNCE_MS + 100;
+
+    // 1. Add, Update, Delete, Move (old tracked -> new untracked, old untracked -> new tracked)
+    for (label, key, patch) in [
+        (
+            "add",
+            "command",
+            "*** Begin Patch\n*** Add File: src/added.rs\n+pub fn a() {}\n*** End Patch\n",
+        ),
+        (
+            "update",
+            "input",
+            "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-let x = 1;\n+let x = 2;\n*** End Patch\n",
+        ),
+        (
+            "delete",
+            "patch",
+            "*** Begin Patch\n*** Delete File: src/gone.rs\n*** End Patch\n",
+        ),
+        (
+            "move_old_tracked_to_untracked",
+            "command",
+            "*** Begin Patch\r\n*** Update File: src/old.rs\r\n*** Move to: docs/archived.md\r\n@@\r\n-old\r\n+new\r\n*** End Patch\r\n",
+        ),
+        (
+            "move_old_untracked_to_tracked",
+            "command",
+            "*** Begin Patch\n*** Update File: docs/draft.md\n*** Move to: src/promoted.rs\n@@\n-old\n+new\n*** End Patch\n",
+        ),
+        (
+            "multi_file_same_repo",
+            "command",
+            "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-1\n+2\n*** Add File: src/b.rs\n+pub fn b() {}\n*** End Patch\n",
+        ),
+    ] {
+        fs::write(&fresh_a, b"{\"at_ms\":1}").unwrap();
+        let ev = patch_ev(key, patch);
+        let mut spawned_roots = Vec::new();
+        let outcome = super::post_tool::code_sync_after_tool_with(
+            &state,
+            &Event::normalize(&ev),
+            &ev,
+            now_ms,
+            |root| spawned_roots.push(root.to_path_buf()),
+        );
+        assert_eq!(
+            outcome,
+            super::post_tool::CodeSyncOutcome::Spawned,
+            "{label}"
+        );
+        assert_eq!(spawned_roots.len(), 1, "{label}: {spawned_roots:?}");
+        assert!(!fresh_a.exists(), "{label}: stale .fresh left behind");
+        now_ms += step;
+    }
+
+    // 2. Multi-file patch spanning 2 repos invalidates and spawns once per matching root.
+    fs::write(&fresh_a, b"{\"at_ms\":1}").unwrap();
+    fs::write(&fresh_b, b"{\"at_ms\":1}").unwrap();
+    let cross_repo_patch = format!(
+        "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-1\n+2\n*** Update File: {}\n@@\n-3\n+4\n*** End Patch\n",
+        repo_b.join("src/b.rs").to_string_lossy()
+    );
+    let ev = patch_ev("command", &cross_repo_patch);
+    let mut spawned_roots = Vec::new();
+    let outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev),
+        &ev,
+        now_ms,
+        |root| spawned_roots.push(root.to_path_buf()),
+    );
+    assert_eq!(outcome, super::post_tool::CodeSyncOutcome::Spawned);
+    assert_eq!(
+        spawned_roots.len(),
+        2,
+        "expected one spawn per repo: {spawned_roots:?}"
+    );
+    assert!(!fresh_a.exists(), "repo_a .fresh not invalidated");
+    assert!(!fresh_b.exists(), "repo_b .fresh not invalidated");
+    assert!(
+        spawned_roots
+            .iter()
+            .any(|r| super::post_tool::path_within_root(&repo_a, r)
+                && super::post_tool::path_within_root(r, &repo_a)),
+        "missing repo_a in {spawned_roots:?}"
+    );
+    assert!(
+        spawned_roots
+            .iter()
+            .any(|r| super::post_tool::path_within_root(&repo_b, r)
+                && super::post_tool::path_within_root(r, &repo_b)),
+        "missing repo_b in {spawned_roots:?}"
+    );
+    now_ms += step;
+
+    // 3. Cross-repo Move (old path in repo_a, new path in repo_b) syncs both repos.
+    fs::write(&fresh_a, b"{\"at_ms\":1}").unwrap();
+    fs::write(&fresh_b, b"{\"at_ms\":1}").unwrap();
+    let cross_repo_move = format!(
+        "*** Begin Patch\n*** Update File: src/moved_out.rs\n*** Move to: {}\n@@\n-1\n+2\n*** End Patch\n",
+        repo_b.join("src/moved_in.rs").to_string_lossy()
+    );
+    let ev = patch_ev("command", &cross_repo_move);
+    let mut spawned_roots = Vec::new();
+    let outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev),
+        &ev,
+        now_ms,
+        |root| spawned_roots.push(root.to_path_buf()),
+    );
+    assert_eq!(outcome, super::post_tool::CodeSyncOutcome::Spawned);
+    assert_eq!(spawned_roots.len(), 2, "{spawned_roots:?}");
+    assert!(!fresh_a.exists());
+    assert!(!fresh_b.exists());
+    now_ms += step;
+
+    // 4. Patch touching only untracked files does not invalidate .fresh or spawn.
+    fs::write(&fresh_a, b"{\"at_ms\":1}").unwrap();
+    let untracked_patch = "*** Begin Patch\n*** Update File: docs/notes.md\n@@\n-a\n+b\n*** Add File: README.md\n+hi\n*** End Patch\n";
+    let ev = patch_ev("command", untracked_patch);
+    let mut spawned_roots = Vec::new();
+    let outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev),
+        &ev,
+        now_ms,
+        |root| spawned_roots.push(root.to_path_buf()),
+    );
+    assert_eq!(outcome, super::post_tool::CodeSyncOutcome::NotApplicable);
+    assert!(spawned_roots.is_empty());
+    assert!(fresh_a.exists());
+    now_ms += step;
+
+    // 5. Single-file Edit and Write tools keep existing behavior.
+    for (tool, file, expected_outcome) in [
+        (
+            "Edit",
+            "src/lib.rs",
+            super::post_tool::CodeSyncOutcome::Spawned,
+        ),
+        (
+            "Write",
+            "docs/notes.md",
+            super::post_tool::CodeSyncOutcome::NotApplicable,
+        ),
+        (
+            "Write",
+            "src/new.rs",
+            super::post_tool::CodeSyncOutcome::Spawned,
+        ),
+    ] {
+        fs::write(&fresh_a, b"{\"at_ms\":1}").unwrap();
+        let ev = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-single",
+            "cwd": repo_a.to_string_lossy(),
+            "tool_name": tool,
+            "tool_input": { "file_path": file },
+        });
+        let mut spawned_roots = Vec::new();
+        let outcome = super::post_tool::code_sync_after_tool_with(
+            &state,
+            &Event::normalize(&ev),
+            &ev,
+            now_ms,
+            |root| spawned_roots.push(root.to_path_buf()),
+        );
+        assert_eq!(outcome, expected_outcome, "{tool} {file}");
+        if expected_outcome == super::post_tool::CodeSyncOutcome::Spawned {
+            assert_eq!(spawned_roots.len(), 1, "{tool} {file}");
+            assert!(!fresh_a.exists(), "{tool} {file}");
+            now_ms += step;
+        } else {
+            assert!(spawned_roots.is_empty(), "{tool} {file}");
+            assert!(fresh_a.exists(), "{tool} {file}");
+        }
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn code_sync_after_tool_resolves_parent_traversal_and_linked_cwd_for_deleted_files() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo_a, _) = impact_fixture(t.path());
+    let db_a = crate::app::code_db_in(&state, &repo_a).unwrap();
+    let fresh_a = db_a.with_extension("fresh");
+
+    let repo_b = t.path().join("repo-b");
+    fs::create_dir_all(repo_b.join("src")).unwrap();
+    init_git_repo(&repo_b);
+    let db_b = crate::app::code_db_in(&state, &repo_b).unwrap();
+    fs::write(&db_b, b"").unwrap();
+    let fresh_b = db_b.with_extension("fresh");
+
+    let mut now_ms = 200_000i64;
+    let step = super::post_tool::EDIT_SYNC_DEBOUNCE_MS + 100;
+
+    // 1. `*** Delete File: ../repo-b/src/gone.rs` from repo_a syncs repo_b and NOT repo_a.
+    fs::write(&fresh_a, b"{\"at_ms\":1}").unwrap();
+    fs::write(&fresh_b, b"{\"at_ms\":1}").unwrap();
+    let rel_delete = "*** Begin Patch\n*** Delete File: ../repo-b/src/gone.rs\n*** End Patch\n";
+    let ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "s-parent-del",
+        "cwd": repo_a.to_string_lossy(),
+        "tool_name": "apply_patch",
+        "tool_input": { "command": rel_delete },
+    });
+    let mut spawned_roots = Vec::new();
+    let outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev),
+        &ev,
+        now_ms,
+        |root| spawned_roots.push(root.to_path_buf()),
+    );
+    assert_eq!(outcome, super::post_tool::CodeSyncOutcome::Spawned);
+    assert_eq!(
+        spawned_roots.len(),
+        1,
+        "expected only repo_b: {spawned_roots:?}"
+    );
+    assert!(
+        super::post_tool::path_within_root(&repo_b, &spawned_roots[0])
+            && super::post_tool::path_within_root(&spawned_roots[0], &repo_b),
+        "expected repo_b in {spawned_roots:?}"
+    );
+    assert!(
+        fresh_a.exists(),
+        "repo_a .fresh must stay intact when deleting ../repo-b/src/gone.rs"
+    );
+    assert!(!fresh_b.exists(), "repo_b .fresh must be invalidated");
+    now_ms += step;
+
+    // 2. Working folder reached through a junction (Windows) / symlink (Unix) with a deleted file.
+    let link_a = t.path().join("repo-a-link");
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_a.to_string_lossy(),
+                &repo_a.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&repo_a, &link_a).unwrap();
+    }
+
+    fs::write(&fresh_a, b"{\"at_ms\":1}").unwrap();
+    let gone_under_link =
+        "*** Begin Patch\n*** Delete File: src/removed_dir/gone.rs\n*** End Patch\n";
+    let ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "s-link-del",
+        "cwd": link_a.to_string_lossy(),
+        "tool_name": "apply_patch",
+        "tool_input": { "command": gone_under_link },
+    });
+    let mut spawned_roots = Vec::new();
+    let outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev),
+        &ev,
+        now_ms,
+        |root| spawned_roots.push(root.to_path_buf()),
+    );
+    assert_eq!(outcome, super::post_tool::CodeSyncOutcome::Spawned);
+    assert_eq!(
+        spawned_roots.len(),
+        1,
+        "expected one spawn for real root: {spawned_roots:?}"
+    );
+    assert!(
+        super::post_tool::path_within_root(&repo_a, &spawned_roots[0])
+            && super::post_tool::path_within_root(&spawned_roots[0], &repo_a),
+        "expected repo_a in {spawned_roots:?}"
+    );
+    assert!(!fresh_a.exists(), "repo_a .fresh must be invalidated");
+    now_ms += step;
+
+    // 3. Relative `../repo-b/src/gone.rs` from junction/symlink cwd also resolves via real parent.
+    fs::write(&fresh_a, b"{\"at_ms\":1}").unwrap();
+    fs::write(&fresh_b, b"{\"at_ms\":1}").unwrap();
+    let ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "s-link-rel-del",
+        "cwd": link_a.to_string_lossy(),
+        "tool_name": "apply_patch",
+        "tool_input": { "command": rel_delete },
+    });
+    let mut spawned_roots = Vec::new();
+    let outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev),
+        &ev,
+        now_ms,
+        |root| spawned_roots.push(root.to_path_buf()),
+    );
+    assert_eq!(outcome, super::post_tool::CodeSyncOutcome::Spawned);
+    assert_eq!(
+        spawned_roots.len(),
+        1,
+        "expected only repo_b: {spawned_roots:?}"
+    );
+    assert!(
+        super::post_tool::path_within_root(&repo_b, &spawned_roots[0])
+            && super::post_tool::path_within_root(&spawned_roots[0], &repo_b),
+        "expected repo_b in {spawned_roots:?}"
+    );
+    assert!(fresh_a.exists(), "repo_a .fresh must stay intact");
+    assert!(!fresh_b.exists(), "repo_b .fresh must be invalidated");
+
+    #[cfg(windows)]
+    let _ = fs::remove_dir(&link_a);
+    #[cfg(unix)]
+    let _ = fs::remove_file(&link_a);
+}
+
 #[test]
 fn pre_tool_edit_no_match_skips_session_delivery_sync() {
     let t = tempfile::tempdir().unwrap();

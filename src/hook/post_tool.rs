@@ -1,3 +1,5 @@
+#[cfg(feature = "code")]
+use super::pre_tool::input_str;
 use super::pre_tool::is_edit_tool;
 #[cfg(feature = "library")]
 use super::untrusted::untrusted_source_in_event;
@@ -659,8 +661,69 @@ pub(super) fn code_sync_after_tool_with_settings(
 }
 
 #[cfg(feature = "code")]
+fn apply_patch_paths(patch: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in patch.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let path = line
+            .strip_prefix("*** Add File: ")
+            .or_else(|| line.strip_prefix("*** Update File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .or_else(|| line.strip_prefix("*** Move to: "));
+        if let Some(trimmed) = path.map(str::trim).filter(|p| !p.is_empty()) {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "code")]
+fn strip_verbatim_if_windows(p: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(footnote_core::path_map::normalize_path_key(
+            &p.to_string_lossy(),
+        ))
+    } else {
+        p
+    }
+}
+
+#[cfg(feature = "code")]
+fn canonical_or_ancestor(p: &Path) -> PathBuf {
+    let cleaned = if cfg!(windows) {
+        let key = footnote_core::path_map::normalize_path_key(&p.to_string_lossy());
+        crate::app::normalize_lexical(Path::new(&key))
+    } else {
+        crate::app::normalize_lexical(p)
+    };
+    if let Ok(c) = std::fs::canonicalize(&cleaned) {
+        return c;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    while !cur.as_os_str().is_empty() {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            let mut out = c;
+            for seg in missing.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    cleaned
+}
+
+#[cfg(feature = "code")]
 fn norm_path_for_root(p: &Path) -> String {
-    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let p = canonical_or_ancestor(p);
     let s = footnote_core::path_map::normalize_path_key(&p.to_string_lossy());
     let s = s.trim_end_matches('/');
     if cfg!(windows) {
@@ -694,41 +757,62 @@ pub(super) fn code_sync_after_tool_with(
     mut spawn_fn: impl FnMut(&Path),
 ) -> CodeSyncOutcome {
     let tool = hook_tool_name(event);
-    let (edited, is_shell): (Option<PathBuf>, bool) =
+    let (edited, is_apply_patch, is_shell): (Vec<PathBuf>, bool, bool) =
         if is_edit_tool(tool) && e.name == "PostToolUse" {
-            let Some(raw) = hook_tool_input(event).and_then(|input| {
-                [
-                    "file_path",
-                    "filePath",
-                    "path",
-                    "Path",
-                    "TargetFile",
-                    "target_file",
-                ]
-                .into_iter()
-                .find_map(|k| input.get(k).and_then(Value::as_str))
-            }) else {
+            let Some(input) = hook_tool_input(event) else {
                 return CodeSyncOutcome::NotApplicable;
             };
-            if !footnote_code::sync::is_tracked_path(raw) {
+            let (raw_paths, is_patch): (Vec<&str>, bool) = if let Some(patch) =
+                input_str(input, &["command", "input", "patch"])
+                    .filter(|p| p.trim_start().starts_with("*** Begin Patch"))
+            {
+                (apply_patch_paths(patch), true)
+            } else if let Some(raw) = [
+                "file_path",
+                "filePath",
+                "path",
+                "Path",
+                "TargetFile",
+                "target_file",
+            ]
+            .into_iter()
+            .find_map(|k| input.get(k).and_then(Value::as_str))
+            {
+                (vec![raw], false)
+            } else {
+                return CodeSyncOutcome::NotApplicable;
+            };
+            let base = if e.cwd.is_empty() {
+                PathBuf::new()
+            } else {
+                strip_verbatim_if_windows(
+                    std::fs::canonicalize(&e.cwd).unwrap_or_else(|_| PathBuf::from(&e.cwd)),
+                )
+            };
+            let paths: Vec<PathBuf> = raw_paths
+                .into_iter()
+                .filter(|raw| footnote_code::sync::is_tracked_path(raw))
+                .map(|raw| {
+                    let mapped = footnote_core::path_map::map_host_path(raw.trim());
+                    let p = Path::new(&mapped);
+                    let joined = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        base.join(p)
+                    };
+                    strip_verbatim_if_windows(canonical_or_ancestor(&joined))
+                })
+                .collect();
+            if paths.is_empty() {
                 return CodeSyncOutcome::NotApplicable;
             }
-            let mapped = footnote_core::path_map::map_host_path(raw.trim());
-            let p = Path::new(&mapped);
-            (
-                Some(if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    Path::new(&e.cwd).join(p)
-                }),
-                false,
-            )
+            (paths, is_patch, false)
         } else if is_shell_tool(tool) {
             let cmd = extract_failed_command_line(event);
             if crate::run::is_read_only_shell_command(cmd) {
                 return CodeSyncOutcome::SkippedReadOnly;
             }
-            (None, true)
+            (Vec::new(), false, true)
         } else {
             return CodeSyncOutcome::NotApplicable;
         };
@@ -740,27 +824,49 @@ pub(super) fn code_sync_after_tool_with(
         return CodeSyncOutcome::NotApplicable;
     }
     let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
-    let mut push_root = |r: PathBuf| {
+    let push_root = |roots: &mut Vec<PathBuf>, r: PathBuf| {
         if !r.as_os_str().is_empty() && !roots.iter().any(|existing| existing == &r) {
             roots.push(r);
         }
     };
     if let Repo::Read(facts) = e.repo() {
-        push_root(facts.worktree_root.clone());
-        push_root(facts.main_root.clone());
+        push_root(&mut roots, facts.worktree_root.clone());
+        push_root(&mut roots, facts.main_root.clone());
     }
-    push_root(PathBuf::from(&e.cwd));
-    let edited_norm = edited.as_deref().map(norm_path_for_root);
+    let cwd_canon = strip_verbatim_if_windows(
+        std::fs::canonicalize(&e.cwd).unwrap_or_else(|_| PathBuf::from(&e.cwd)),
+    );
+    push_root(&mut roots, cwd_canon);
+    push_root(&mut roots, PathBuf::from(&e.cwd));
+    let edited_norm: Vec<String> = edited.iter().map(|p| norm_path_for_root(p)).collect();
+    if is_apply_patch {
+        let initial_norms: Vec<String> = roots.iter().map(|r| norm_path_for_root(r)).collect();
+        for (path, path_norm) in edited.iter().zip(edited_norm.iter()) {
+            if initial_norms.iter().any(|r| norm_within_norm(path_norm, r)) {
+                continue;
+            }
+            if let Some(dir) = path.ancestors().skip(1).find(|a| a.is_dir())
+                && let Repo::Read(facts) = super::git::read_repo(&dir.to_string_lossy())
+            {
+                push_root(&mut roots, facts.worktree_root);
+                push_root(&mut roots, facts.main_root);
+            }
+        }
+    }
     let mut seen_norm_roots: Vec<String> = Vec::with_capacity(roots.len());
+    let mut claimed: Vec<bool> = vec![false; edited_norm.len()];
+    let mut outcome = CodeSyncOutcome::NotApplicable;
     for root in roots {
         let root_norm = norm_path_for_root(&root);
         if seen_norm_roots.contains(&root_norm) {
             continue;
         }
         seen_norm_roots.push(root_norm.clone());
-        if edited_norm
-            .as_deref()
-            .is_some_and(|p| !norm_within_norm(p, &root_norm))
+        if !edited_norm.is_empty()
+            && !edited_norm
+                .iter()
+                .zip(claimed.iter())
+                .any(|(p, &done)| !done && norm_within_norm(p, &root_norm))
         {
             continue;
         }
@@ -768,9 +874,20 @@ pub(super) fn code_sync_after_tool_with(
             continue;
         };
         if db.is_file() {
+            for (p, done) in edited_norm.iter().zip(claimed.iter_mut()) {
+                if norm_within_norm(p, &root_norm) {
+                    *done = true;
+                }
+            }
             footnote_code::sync::forget_check(&db);
             if footnote_code::sync::updating(&db) {
-                return CodeSyncOutcome::Debounced;
+                if !is_apply_patch {
+                    return CodeSyncOutcome::Debounced;
+                }
+                if outcome == CodeSyncOutcome::NotApplicable {
+                    outcome = CodeSyncOutcome::Debounced;
+                }
+                continue;
             }
             let (ext, window_ms) = if is_shell {
                 ("sync-debounce", SHELL_SYNC_DEBOUNCE_MS)
@@ -778,13 +895,22 @@ pub(super) fn code_sync_after_tool_with(
                 ("sync-edit-debounce", EDIT_SYNC_DEBOUNCE_MS)
             };
             if !should_spawn_sync(&db, ext, now_ms, window_ms) {
-                return CodeSyncOutcome::Debounced;
+                if !is_apply_patch {
+                    return CodeSyncOutcome::Debounced;
+                }
+                if outcome == CodeSyncOutcome::NotApplicable {
+                    outcome = CodeSyncOutcome::Debounced;
+                }
+                continue;
             }
             spawn_fn(&root);
-            return CodeSyncOutcome::Spawned;
+            if !is_apply_patch {
+                return CodeSyncOutcome::Spawned;
+            }
+            outcome = CodeSyncOutcome::Spawned;
         }
     }
-    CodeSyncOutcome::NotApplicable
+    outcome
 }
 
 pub(super) fn handle_post_tool_failure(

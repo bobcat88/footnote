@@ -2370,7 +2370,7 @@ fn writes(a: &Action) -> bool {
 }
 /// Collapse `.` and `..` lexically without resolving symlinks or adding a Windows `\\?\` prefix.
 #[cfg(feature = "code")]
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut clean = PathBuf::new();
     for part in path.components() {
