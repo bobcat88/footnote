@@ -7,6 +7,28 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.47.0 - 2026-12-28
+
+[Visual gains report](docs/releases/v0.47.0.html): cleaner `code-audit` and `code-dead` results, Rust unbuilt-variant detection, Footnote self-cleanup, and the `audit-agent-context` skill (!866–!877).
+
+### Added
+
+- **Rust unbuilt enum variants:** `code-dead` flags variants read without construction, skipping `#[cfg(test)]` items and `let ... else` (#1153, !871, !876).
+- **Audit summary counts:** `code-audit` returns top-level `counts` (also with `--base`) and ranks `code-dead` findings before truncation (#1162, !870).
+- **`audit-agent-context` skill:** measure injected vs. on-demand rules and verify a failing violation check before trimming prose (#1163, !877).
+
+### Fixed
+
+- **Fewer false `import_cycles`:** ignore parent-child edges in `code-audit` and break Footnote's `src/hook ↔ src/mcp` cycle (6 → 0) (#1161, !866, !876).
+- **Quieter `code-dead` output:** downgrade Rust types, trait methods, and PascalCase JSX to `perhaps`; keep `Drop::drop` and dunders (#1159, !867, !874).
+- **Skip generated/minified files:** exclude `*.bundle.*`, `*.min.*`, minified JS/TS/CSS, and `bindgen_*.rs` from `code-audit` and indexing (#1158, !868, !874).
+- **Cleaner symbol indexing:** skip JS/TS DOM `on*` event assignments, empty names, `kind == "other"`, and SCIP parameter/module markers (#1160, #1162, !869, !870).
+- **Real C and C++ names:** unwrap declarators in `code-audit` so static wrappers, helpers, and complexity rows show actual function names (!872).
+
+### Changed
+
+- **Footnote self-cleanup:** removed 4 pass-through wrappers and unified duplicate helpers across crates (21 → 5 duplicate groups) (!875, !876).
+
 ## 0.46.0 - 2026-12-27
 
 [Visual gains report](docs/releases/v0.46.0.html): first published release after `v0.44.0` (`v0.45.0` was tagged without binaries), adding MCP `trace` and safety/reliability fixes (!858–!863).
