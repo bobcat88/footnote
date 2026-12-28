@@ -172,6 +172,105 @@ class TestReleaseLocal(unittest.TestCase):
             launcher.write_bytes(b"exe")
             self.assertEqual(release_local.find_launcher_exe(root, target_dir), launcher)
 
+    def test_find_git_bash_prefers_git_install_and_localappdata_over_wsl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wsl_bash = r"C:\Windows\System32\bash.exe"
+
+            # 1. <root>/cmd/git.exe -> <root>/bin/bash.exe over WSL bash.
+            git_root = base / "portable-git"
+            cmd_git = git_root / "cmd" / "git.exe"
+            bin_bash = git_root / "bin" / "bash.exe"
+            usr_bash = git_root / "usr" / "bin" / "bash.exe"
+            for p in (cmd_git, bin_bash, usr_bash):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"")
+            which = lambda name: str(cmd_git) if name == "git" else wsl_bash  # noqa: E731
+            self.assertEqual(
+                release_local.find_git_bash(which_fn=which, platform_name="nt", env={}),
+                str(bin_bash),
+            )
+
+            # 2. Falls back to <root>/usr/bin/bash.exe when bin/bash.exe is absent.
+            bin_bash.unlink()
+            self.assertEqual(
+                release_local.find_git_bash(which_fn=which, platform_name="nt", env={}),
+                str(usr_bash),
+            )
+
+            # 3. <root>/mingw64/bin/git.exe -> <root>/bin/bash.exe.
+            mingw_root = base / "mingw-git"
+            mingw_git = mingw_root / "mingw64" / "bin" / "git.exe"
+            mingw_bash = mingw_root / "bin" / "bash.exe"
+            for p in (mingw_git, mingw_bash):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"")
+            which_mingw = lambda name: str(mingw_git) if name == "git" else wsl_bash  # noqa: E731
+            self.assertEqual(
+                release_local.find_git_bash(which_fn=which_mingw, platform_name="nt", env={}),
+                str(mingw_bash),
+            )
+
+            # 4. %LOCALAPPDATA%/Programs/Git/bin/bash.exe when git is not on PATH.
+            local_app_data = base / "localappdata"
+            user_bash = local_app_data / "Programs" / "Git" / "bin" / "bash.exe"
+            user_bash.parent.mkdir(parents=True, exist_ok=True)
+            user_bash.write_bytes(b"")
+            self.assertEqual(
+                release_local.find_git_bash(
+                    which_fn=lambda name: None if name == "git" else wsl_bash,
+                    platform_name="nt",
+                    env={"LOCALAPPDATA": str(local_app_data)},
+                ),
+                str(user_bash),
+            )
+
+            # 5. Unrecognized git shim dir does not probe unrelated ancestor bin\bash.exe
+            #    and never falls back to WSL System32\bash.exe.
+            shim_root = base / "tools"
+            shim_git = shim_root / "shims" / "git.exe"
+            bogus_bash = shim_root / "bin" / "bash.exe"
+            for p in (shim_git, bogus_bash):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"")
+            orig_is_file = Path.is_file
+
+            def fake_is_file(self: Path) -> bool:
+                if str(self).startswith(r"C:\Program Files\Git"):
+                    return False
+                return orig_is_file(self)
+
+            with mock.patch.object(Path, "is_file", fake_is_file):
+                with self.assertRaises(release_local.ReleaseError):
+                    release_local.find_git_bash(
+                        which_fn=lambda name: str(shim_git) if name == "git" else wsl_bash,
+                        platform_name="nt",
+                        env={},
+                    )
+                # If a real per-user Git Bash exists, shim dir still loses to it.
+                self.assertEqual(
+                    release_local.find_git_bash(
+                        which_fn=lambda name: str(shim_git) if name == "git" else wsl_bash,
+                        platform_name="nt",
+                        env={"LOCALAPPDATA": str(local_app_data)},
+                    ),
+                    str(user_bash),
+                )
+
+            # 6. POSIX ignores Windows candidates and falls back to which("bash") or "bash".
+            self.assertEqual(
+                release_local.find_git_bash(
+                    which_fn=lambda name: "/usr/bin/bash" if name == "bash" else str(cmd_git),
+                    platform_name="posix",
+                    env={"LOCALAPPDATA": str(local_app_data)},
+                ),
+                "/usr/bin/bash",
+            )
+            self.assertEqual(
+                release_local.find_git_bash(which_fn=lambda _name: None, platform_name="posix", env={}),
+                "bash",
+            )
+
     def test_collect_vcrt_dlls_falls_back_to_second_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sys32 = Path(tmp) / "sys32"
