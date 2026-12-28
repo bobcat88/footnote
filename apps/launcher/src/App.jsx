@@ -120,7 +120,7 @@ function onTitleDoubleClick(e) {
   getCurrentWindow().toggleMaximize().catch(() => {});
 }
 
-export default function App({ loadScopes = load } = {}) {
+export default function App({ loadScopes = load, readRecent = footnoteRecent, SkillsView = Skills } = {}) {
   const [[screen, view], setScreen] = useState(() => resolveLauncherRoute(location.hash, loadLastRoute()));
   const [inboxTick, setInboxTick] = useState(0);
   const [inboxSummary, setInboxSummary] = useState(null);
@@ -259,14 +259,14 @@ export default function App({ loadScopes = load } = {}) {
     if (inboxTick === 0) return;
     let live = true;
     const reads = INBOX_READS.filter(([key]) => key !== "skillsList");
-    readInbox((...args) => footnoteRecent(SUMMARY_FRESH_MS, ...args), reads).then(({ values }) => {
+    readInbox((...args) => readRecent(SUMMARY_FRESH_MS, ...args), reads).then(({ values }) => {
       // A failed read keeps the last good value; the badge stays blank until `memory-review` has answered (#569).
       if (live) setInboxSummary((prev) => ({ ...prev, ...values }));
     });
     return () => {
       live = false;
     };
-  }, [inboxTick]);
+  }, [inboxTick, readRecent]);
 
   const inboxCounts =
     inboxSummary?.review != null ? countInboxPending({ ...inboxSummary, projects, status }) : null;
@@ -356,7 +356,7 @@ export default function App({ loadScopes = load } = {}) {
           ) : screen === "usage" ? (
             <Usage />
           ) : screen === "skills" ? (
-            <Skills onChange={() => refresh(["status"])} />
+            <SkillsView onChange={() => refresh(["status"])} />
           ) : screen === "code" ? (
             <Code projects={projects} status={status} view={["symbol", "layers", "impact", "dead", "io"].includes(view) ? view : "map"} go={(v) => go(`code/${v}`)} onRefresh={refresh} />
           ) : (

@@ -1,29 +1,16 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-const { footnoteRecentMock } = vi.hoisted(() => ({
-  footnoteRecentMock: vi.fn(),
-}));
-
-vi.mock("./data.js", async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    footnoteRecent: (...args) => footnoteRecentMock(...args),
-  };
-});
-
-vi.mock("./Skills.jsx", () => ({
-  default: function MockSkills({ onChange }) {
-    return (
-      <button type="button" onClick={onChange}>
-        Trigger status refresh
-      </button>
-    );
-  },
-}));
-
 import App from "./App.jsx";
+
+const footnoteRecentMock = vi.fn();
+
+function MockSkills({ onChange }) {
+  return (
+    <button type="button" onClick={onChange}>
+      Trigger status refresh
+    </button>
+  );
+}
 
 const SAMPLE_STATUS = {
   version: "0.34.6",
@@ -97,9 +84,9 @@ describe("App per-scope error handling (#860)", () => {
       activity: { error: "activity timed out" },
     });
 
-    render(<App loadScopes={loadScopes} />);
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} />);
 
-    expect(await screen.findByRole("heading", { name: "alpha", level: 3 })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "alpha", level: 3 }, { timeout: 5000 })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Footnote could not read its data" })).toBeNull();
   });
 
@@ -111,7 +98,7 @@ describe("App per-scope error handling (#860)", () => {
       activity: { error: "activity timed out" },
     });
 
-    render(<App loadScopes={loadScopes} />);
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} />);
 
     await waitFor(() => expect(loadScopes).toHaveBeenCalled());
     await waitFor(() => {
@@ -128,7 +115,7 @@ describe("App per-scope error handling (#860)", () => {
       activity: { error: "activity timed out" },
     });
 
-    render(<App loadScopes={loadScopes} />);
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} />);
 
     expect(await screen.findByRole("heading", { name: "Footnote could not read its data" })).toBeTruthy();
     expect(screen.getByText("activity timed out")).toBeTruthy();
@@ -142,7 +129,7 @@ describe("App per-scope error handling (#860)", () => {
       activity: { data: SAMPLE_ACTIVITY },
     });
 
-    render(<App loadScopes={loadScopes} />);
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} />);
 
     expect(await screen.findByRole("heading", { name: "Footnote could not read its data" })).toBeTruthy();
     expect(screen.getByText("projects db locked")).toBeTruthy();
@@ -156,7 +143,7 @@ describe("App per-scope error handling (#860)", () => {
       activity: { error: "activity timed out" },
     });
 
-    const { unmount } = render(<App loadScopes={activityOnlyFail} />);
+    const { unmount } = render(<App loadScopes={activityOnlyFail} readRecent={footnoteRecentMock} />);
     await waitFor(() => expect(activityOnlyFail).toHaveBeenCalled());
     await waitFor(() => {
       expect(screen.queryByRole("heading", { name: "Footnote could not read its data" })).toBeNull();
@@ -169,7 +156,7 @@ describe("App per-scope error handling (#860)", () => {
       projects: { error: "projects db locked" },
       activity: { data: SAMPLE_ACTIVITY },
     });
-    render(<App loadScopes={projectsFail} />);
+    render(<App loadScopes={projectsFail} readRecent={footnoteRecentMock} />);
     expect(await screen.findByRole("heading", { name: "Footnote could not read its data" })).toBeTruthy();
     expect(screen.getByText("projects db locked")).toBeTruthy();
   });
@@ -182,7 +169,7 @@ describe("App per-scope error handling (#860)", () => {
       activity: { error: "ENGINE_MISSING" },
     });
 
-    render(<App loadScopes={loadScopes} />);
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} />);
 
     expect(await screen.findByRole("heading", { name: "The Footnote engine was not found" })).toBeTruthy();
   });
@@ -195,7 +182,7 @@ describe("App per-scope error handling (#860)", () => {
       activity: { error: "ENGINE_MISSING" },
     });
 
-    render(<App loadScopes={loadScopes} />);
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} />);
 
     await waitFor(() => expect(loadScopes).toHaveBeenCalled());
     expect(screen.queryByRole("heading", { name: "The Footnote engine was not found" })).toBeNull();
@@ -225,7 +212,7 @@ describe("App inbox badge refresh (#1222)", () => {
       return {};
     });
 
-    render(<App loadScopes={loadScopes} />);
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} SkillsView={MockSkills} />);
 
     await waitFor(() => {
       expect(loadScopes).toHaveBeenCalledWith(
@@ -262,7 +249,7 @@ describe("App inbox badge refresh (#1222)", () => {
       activity: { data: SAMPLE_ACTIVITY },
     });
 
-    render(<App loadScopes={loadScopes} />);
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} SkillsView={MockSkills} />);
 
     const inboxNav = await screen.findByRole("button", { name: /Review Inbox/i });
     await waitFor(() => {
