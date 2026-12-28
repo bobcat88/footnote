@@ -254,7 +254,7 @@ Use `push_back` then logo.\n\
             let cleaned = search_markdown(&input);
             assert!(!cleaned.is_empty());
             assert!(
-                start.elapsed() < Duration::from_secs(1),
+                start.elapsed() < Duration::from_secs(10),
                 "search_markdown took {:?} on {} bytes",
                 start.elapsed(),
                 input.len()

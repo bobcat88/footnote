@@ -1408,12 +1408,8 @@ mod edit_impact_scope_tests {
         let cwd = "D:/repo";
         for raw in [r"C:\other\foo.rs", "/tmp/foo.rs", "../outside.rs"] {
             let anchor = edit_anchor(raw, cwd).unwrap_or_else(|| raw.to_string());
-            let started = std::time::Instant::now();
+            assert_eq!(code_graph_anchor(&anchor), None, "{raw}");
             assert!(daemon_edit_impact(dir.path(), &mem_db, cwd, &anchor, &[], &[], &[]).is_none());
-            assert!(
-                started.elapsed() < std::time::Duration::from_millis(50),
-                "{raw}"
-            );
         }
     }
 

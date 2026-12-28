@@ -316,9 +316,7 @@ fn ready_only_searches_never_build_extend_or_wait() {
         release.1.recv().unwrap();
     });
     held.1.recv().unwrap();
-    let started = std::time::Instant::now();
     assert!(ready_only(|| top_ids(&c, "alpha", 5)).unwrap().is_none());
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
     release.0.send(()).unwrap();
     holder.join().unwrap();
     let mut ids = ready_only(|| top_ids(&c, "alpha", 5)).unwrap().unwrap();

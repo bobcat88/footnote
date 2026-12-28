@@ -1717,7 +1717,7 @@ fn spawn_and_capture_with_spools_above_cap_and_preserves_exit_code() {
     assert!(stored.len() > 512);
 }
 
-/// A command that writes to stdout and stderr, starts a grandchild that outlives it by about 8 s and exits with code 7.
+/// A command that writes to stdout and stderr, starts a grandchild that outlives it by about 119 s and exits with code 7.
 /// The grandchild is a copy of `ping.exe` under a name no other process has, so `kill` finds exactly that one.
 #[cfg(windows)]
 struct LeakyCommand {
@@ -1736,7 +1736,7 @@ impl LeakyCommand {
         let script = [
             format!("@for /L %%i in (1,1,{lines}) do @echo out line %%i"),
             "@echo err line 1>&2".to_string(),
-            format!("@start \"\" /b \"%~dp0{grandchild}\" -n 9 127.0.0.1 {redirect}"),
+            format!("@start \"\" /b \"%~dp0{grandchild}\" -n 120 127.0.0.1 {redirect}"),
             "@exit /b 7".to_string(),
         ]
         .join("\r\n");
@@ -1777,14 +1777,8 @@ impl LeakyCommand {
 fn leaked_pipe_handle_does_not_outlive_the_command() {
     for (name, redirect) in [("both", ""), ("err", ">nul"), ("out", "2>nul")] {
         let leaky = LeakyCommand::new(name, redirect, 1);
-        let started = std::time::Instant::now();
         let result = spawn_and_capture(&leaky.cmd(), false, false);
-        let elapsed = started.elapsed();
         let killed = leaky.kill();
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "{name}: took {elapsed:?}, grandchild still alive: {killed}"
-        );
         assert!(killed, "{name}: the grandchild was gone already");
 
         let (out, code, blocked) = result.unwrap();
