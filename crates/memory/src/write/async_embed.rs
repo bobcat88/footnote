@@ -914,6 +914,21 @@ pub(super) fn cancel_for_chunks_in_tx(
     Ok(changed)
 }
 
+pub(super) fn clear_terminal_for_chunks_in_tx(tx: &Connection, chunk_ids: &[i64]) -> Result<usize> {
+    if chunk_ids.is_empty() || !has_table(tx, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(0);
+    }
+    let ids_json = chunk_ids_json(chunk_ids)?;
+    let deleted = tx
+        .prepare_cached(
+            "DELETE FROM async_embed_queue
+             WHERE chunk_id IN (SELECT value FROM json_each(?1))
+               AND status IN ('completed', 'cancelled', 'dropped')",
+        )?
+        .execute(params![ids_json])?;
+    Ok(deleted)
+}
+
 /// Cancel pending or in-progress async embedding jobs for `chunk_ids`.
 pub fn cancel_for_chunks(c: &mut Connection, chunk_ids: &[i64], now: i64) -> Result<usize> {
     if chunk_ids.is_empty() || !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
@@ -1064,18 +1079,21 @@ fn claim_due_jobs_for_models(
     Ok((claimed, skipped_backoff.max(0) as usize))
 }
 
-fn mark_dropped(c: &Connection, id: i64, reason: &str, now: i64) -> Result<()> {
-    c.prepare_cached(
-        "UPDATE async_embed_queue
-         SET status = 'dropped',
-             started_at = NULL,
-             next_retry_at = 0,
-             last_error = ?2,
-             updated_at = ?3
-         WHERE id = ?1",
-    )?
-    .execute(params![id, reason, now])?;
-    Ok(())
+fn mark_dropped(c: &Connection, job: &ClaimedJob, reason: &str, now: i64) -> Result<bool> {
+    let changed = c
+        .prepare_cached(
+            "UPDATE async_embed_queue
+             SET status = 'dropped',
+                 started_at = NULL,
+                 next_retry_at = 0,
+                 last_error = ?2,
+                 updated_at = ?3
+             WHERE id = ?1
+               AND status = 'in_progress'
+               AND attempts = ?4",
+        )?
+        .execute(params![job.id, reason, now, i64::from(job.attempts)])?;
+    Ok(changed == 1)
 }
 
 fn mark_failure(
@@ -1084,20 +1102,23 @@ fn mark_failure(
     err: &anyhow::Error,
     config: AsyncEmbedConfig,
     now: i64,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let msg = format!("{err:#}");
     if job.attempts >= job.max_attempts {
-        c.prepare_cached(
-            "UPDATE async_embed_queue
-             SET status = 'failed',
-                 started_at = NULL,
-                 next_retry_at = 0,
-                 last_error = ?2,
-                 updated_at = ?3
-             WHERE id = ?1",
-        )?
-        .execute(params![job.id, msg, now])?;
-        Ok(true)
+        let changed = c
+            .prepare_cached(
+                "UPDATE async_embed_queue
+                 SET status = 'failed',
+                     started_at = NULL,
+                     next_retry_at = 0,
+                     last_error = ?2,
+                     updated_at = ?3
+                 WHERE id = ?1
+                   AND status = 'in_progress'
+                   AND attempts = ?4",
+            )?
+            .execute(params![job.id, msg, now, i64::from(job.attempts)])?;
+        Ok((changed == 1).then_some(true))
     } else {
         let delay = async_embed_backoff_secs(
             job.attempts,
@@ -1105,17 +1126,26 @@ fn mark_failure(
             config.max_backoff_secs,
         );
         let next_retry = now.saturating_add(delay);
-        c.prepare_cached(
-            "UPDATE async_embed_queue
-             SET status = 'pending',
-                 started_at = NULL,
-                 next_retry_at = ?2,
-                 last_error = ?3,
-                 updated_at = ?4
-             WHERE id = ?1",
-        )?
-        .execute(params![job.id, next_retry, msg, now])?;
-        Ok(false)
+        let changed = c
+            .prepare_cached(
+                "UPDATE async_embed_queue
+                 SET status = 'pending',
+                     started_at = NULL,
+                     next_retry_at = ?2,
+                     last_error = ?3,
+                     updated_at = ?4
+                 WHERE id = ?1
+                   AND status = 'in_progress'
+                   AND attempts = ?5",
+            )?
+            .execute(params![
+                job.id,
+                next_retry,
+                msg,
+                now,
+                i64::from(job.attempts)
+            ])?;
+        Ok((changed == 1).then_some(false))
     }
 }
 
@@ -1217,10 +1247,9 @@ fn mark_job_completed_in_sp(
     sp: &Connection,
     job: &ClaimedJob,
     hints_json: Option<&str>,
-    batch_row_count: usize,
     now: i64,
-) -> Result<()> {
-    if let Some(hj) = hints_json {
+) -> Result<bool> {
+    let changed = if let Some(hj) = hints_json {
         sp.prepare_cached(
             "UPDATE async_embed_queue
              SET status = 'completed',
@@ -1228,18 +1257,11 @@ fn mark_job_completed_in_sp(
                  started_at = NULL,
                  last_error = NULL,
                  updated_at = ?3
-             WHERE id = ?1",
+             WHERE id = ?1
+               AND status = 'in_progress'
+               AND attempts = ?4",
         )?
-        .execute(params![job.id, hj, now])?;
-        if batch_row_count > 1 {
-            sp.prepare_cached(
-                "UPDATE async_embed_queue
-                 SET hints_json = ?1,
-                     updated_at = ?2
-                 WHERE batch_id = ?3 AND chunk_id = ?4 AND id <> ?5 AND status = 'completed'",
-            )?
-            .execute(params![hj, now, job.batch_id, job.chunk_id, job.id])?;
-        }
+        .execute(params![job.id, hj, now, i64::from(job.attempts)])?
     } else {
         sp.prepare_cached(
             "UPDATE async_embed_queue
@@ -1247,11 +1269,13 @@ fn mark_job_completed_in_sp(
                  started_at = NULL,
                  last_error = NULL,
                  updated_at = ?2
-             WHERE id = ?1",
+             WHERE id = ?1
+               AND status = 'in_progress'
+               AND attempts = ?3",
         )?
-        .execute(params![job.id, now])?;
-    }
-    Ok(())
+        .execute(params![job.id, now, i64::from(job.attempts)])?
+    };
+    Ok(changed == 1)
 }
 
 /// Drain due jobs from `async_embed_queue` using `embed_fn(conn, chunk_id, model_identity)`.
@@ -1376,23 +1400,25 @@ where
     for job in claimed {
         match chunk_liveness(c, job.chunk_id)? {
             None => {
-                mark_dropped(c, job.id, "source_missing", now)?;
-                report.dropped += 1;
+                if mark_dropped(c, &job, "source_missing", now)? {
+                    report.dropped += 1;
+                }
                 continue;
             }
             Some(false) => {
-                mark_dropped(c, job.id, "source_inactive", now)?;
-                report.dropped += 1;
+                if mark_dropped(c, &job, "source_inactive", now)? {
+                    report.dropped += 1;
+                }
                 continue;
             }
             Some(true) => {}
         }
 
         if let Err(err) = embed_fn(c, job.chunk_id, &job.model_identity) {
-            if mark_failure(c, &job, &err, config, now)? {
-                report.failed += 1;
-            } else {
-                report.retried += 1;
+            match mark_failure(c, &job, &err, config, now)? {
+                Some(true) => report.failed += 1,
+                Some(false) => report.retried += 1,
+                None => {}
             }
             continue;
         }
@@ -1409,12 +1435,12 @@ where
     let post_meta = active_chunks_meta_batch(c, &unique_chunks)?;
 
     let mut live_succeeded: Vec<ClaimedJob> = Vec::with_capacity(succeeded.len());
-    let mut dropped_after_embed: Vec<(i64, &'static str)> = Vec::new();
+    let mut dropped_after_embed: Vec<(ClaimedJob, &'static str)> = Vec::new();
     for job in succeeded {
         match post_meta.get(&job.chunk_id) {
-            None => dropped_after_embed.push((job.id, "source_missing_after_embed")),
+            None => dropped_after_embed.push((job, "source_missing_after_embed")),
             Some(meta) if meta.status != "indexed" => {
-                dropped_after_embed.push((job.id, "source_inactive_after_embed"));
+                dropped_after_embed.push((job, "source_inactive_after_embed"));
             }
             Some(_) => live_succeeded.push(job),
         }
@@ -1548,9 +1574,10 @@ where
 
     // Phase 2c: single `BEGIN IMMEDIATE` commit with per-chunk `SAVEPOINT`s (#822, #976).
     let mut tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    for (job_id, reason) in dropped_after_embed {
-        mark_dropped(&tx, job_id, reason, now)?;
-        report.dropped += 1;
+    for (job, reason) in dropped_after_embed {
+        if mark_dropped(&tx, &job, reason, now)? {
+            report.dropped += 1;
+        }
     }
 
     let mut all_fix_hit_ids: Vec<i64> = enriched_by_idx
@@ -1566,20 +1593,50 @@ where
     }
     let rec_seen_at = crate::dates::now_secs();
 
+    enum CompleteOutcome {
+        Completed { recs: usize },
+        Skipped,
+        Dropped(&'static str),
+    }
+
     for (idx, job) in live_succeeded.into_iter().enumerate() {
         if let Some(err) = enrich_errors.remove(&idx) {
-            if mark_failure(&tx, &job, &err, config, now)? {
-                report.failed += 1;
-            } else {
-                report.retried += 1;
+            match mark_failure(&tx, &job, &err, config, now)? {
+                Some(true) => report.failed += 1,
+                Some(false) => report.retried += 1,
+                None => {}
             }
             continue;
         }
         let enrichment = enriched_by_idx.remove(&idx);
         let sp = tx.savepoint()?;
-        let outcome: Result<usize> = (|| {
+        let outcome: Result<CompleteOutcome> = (|| {
+            // Update the job row first; record hints and recurrences only if we still own
+            // the lease (`rows_changed == 1`) and the source is still `indexed`.
+            let hints_json = enrichment.as_ref().and_then(|e| e.hints_json.as_deref());
+            if !mark_job_completed_in_sp(&sp, &job, hints_json, now)? {
+                return Ok(CompleteOutcome::Skipped);
+            }
+            match chunk_liveness(&sp, job.chunk_id)? {
+                None => return Ok(CompleteOutcome::Dropped("source_missing_after_embed")),
+                Some(false) => {
+                    return Ok(CompleteOutcome::Dropped("source_inactive_after_embed"));
+                }
+                Some(true) => {}
+            }
             let mut recs = 0usize;
             if let Some(ref enr) = enrichment {
+                if let Some(hj) = enr.hints_json.as_deref()
+                    && enr.batch_row_count > 1
+                {
+                    sp.prepare_cached(
+                        "UPDATE async_embed_queue
+                         SET hints_json = ?1,
+                             updated_at = ?2
+                         WHERE batch_id = ?3 AND chunk_id = ?4 AND id <> ?5 AND status = 'completed'",
+                    )?
+                    .execute(params![hj, now, job.batch_id, job.chunk_id, job.id])?;
+                }
                 if enr.is_fix
                     && let Some(ref session_key) = enr.session_key
                     && !live_fix_sources.is_empty()
@@ -1595,20 +1652,11 @@ where
                         }
                     }
                 }
-                mark_job_completed_in_sp(
-                    &sp,
-                    &job,
-                    enr.hints_json.as_deref(),
-                    enr.batch_row_count,
-                    now,
-                )?;
-            } else {
-                mark_job_completed_in_sp(&sp, &job, None, 1, now)?;
             }
-            Ok(recs)
+            Ok(CompleteOutcome::Completed { recs })
         })();
         match outcome {
-            Ok(recs) => {
+            Ok(CompleteOutcome::Completed { recs }) => {
                 sp.commit()?;
                 report.completed += 1;
                 report.recurrences_recorded += recs;
@@ -1618,12 +1666,21 @@ where
                     report.hints_by_chunk.insert(job.chunk_id, hints);
                 }
             }
+            Ok(CompleteOutcome::Skipped) => {
+                drop(sp);
+            }
+            Ok(CompleteOutcome::Dropped(reason)) => {
+                drop(sp);
+                if mark_dropped(&tx, &job, reason, now)? {
+                    report.dropped += 1;
+                }
+            }
             Err(err) => {
                 drop(sp);
-                if mark_failure(&tx, &job, &err, config, now)? {
-                    report.failed += 1;
-                } else {
-                    report.retried += 1;
+                match mark_failure(&tx, &job, &err, config, now)? {
+                    Some(true) => report.failed += 1,
+                    Some(false) => report.retried += 1,
+                    None => {}
                 }
             }
         }

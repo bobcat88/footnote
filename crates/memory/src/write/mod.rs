@@ -32,8 +32,8 @@ pub use async_embed::{
     requeue_failed_for_models, resolve_drain_models,
 };
 use async_embed::{
-    cancel_for_chunks_in_tx, enqueue_async_embeds_in_tx, enqueue_error_to_json,
-    enqueue_report_to_json, next_batch_id, resolve_model_identities,
+    cancel_for_chunks_in_tx, clear_terminal_for_chunks_in_tx, enqueue_async_embeds_in_tx,
+    enqueue_error_to_json, enqueue_report_to_json, next_batch_id, resolve_model_identities,
 };
 
 #[cfg(test)]
@@ -1603,6 +1603,7 @@ pub fn restore(c: &mut Connection, id: i64) -> Result<Value> {
         retire(&tx, old, "superseded")?;
     }
     reindex(&tx, source)?;
+    let mut restored_chunks = vec![id];
     let mut report = json!({"restored": id, "was": status});
     if status == "superseded" {
         let (undone, restored) = undo_merges(&tx, source, 0)?;
@@ -1610,7 +1611,9 @@ pub fn restore(c: &mut Connection, id: i64) -> Result<Value> {
             report["undid_merge"] = json!(undone);
             report["also_restored"] = json!(restored);
         }
+        restored_chunks.extend(restored);
     }
+    clear_terminal_for_chunks_in_tx(&tx, &restored_chunks)?;
     tx.commit()?;
     let _ = lexical::sync(c); // a stale derived index catches up at the next query
     Ok(report)

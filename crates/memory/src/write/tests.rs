@@ -3685,6 +3685,519 @@ mod async_embed_tests {
         );
         assert!(persisted_async_hints(&c, 7).unwrap().is_some());
     }
+
+    #[test]
+    fn cancelled_mid_embed_does_not_overwrite_status_or_record_side_effects() {
+        let (_dir, mut c) = test_db();
+        let cfg = AsyncEmbedConfig::default();
+        let model = "model-cancel-1185".to_string();
+
+        // Sub-case A: cancelled mid-embed before Ok(()) completion.
+        let existing_fix = save_one(
+            &mut c,
+            "Prior cache invalidation fix cobalt1185a.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("s-old-1185a"),
+        );
+        seed_chunk_vector(&c, &model, existing_fix, &unit_with_cosine(1.0));
+        let fix_ok = save_one(
+            &mut c,
+            "New cache invalidation fix cobalt1185a.",
+            "fix",
+            "alpha",
+            "2026-12-21",
+            Some("s-ok-1185a"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_ok],
+            std::slice::from_ref(&model),
+            "b-cancel-ok",
+            &HashSet::from([fix_ok]),
+            cfg,
+            100,
+        )
+        .unwrap();
+        let d_ok = drain_async_embed_queue(&mut c, cfg, 100, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            cancel_for_chunks(conn, &[id], 101).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d_ok.completed, 0);
+        assert_eq!(d_ok.dropped, 0);
+        assert!(d_ok.hints_by_chunk.is_empty());
+        assert_eq!(d_ok.recurrences_recorded, 0);
+        let (st_ok, err_ok): (String, Option<String>) = c
+            .query_row(
+                "SELECT status, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_ok],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st_ok, "cancelled");
+        assert_eq!(err_ok.as_deref(), Some("cancelled"));
+        assert!(persisted_async_hints(&c, fix_ok).unwrap().is_none());
+        assert!(recurrence_rows(&c).is_empty());
+
+        // Sub-case B: cancelled mid-embed before Err(...) failure.
+        let fix_err = save_one(
+            &mut c,
+            "Failing fix cobalt1185b.",
+            "fix",
+            "alpha",
+            "2026-12-21",
+            Some("s-err-1185b"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_err],
+            std::slice::from_ref(&model),
+            "b-cancel-err",
+            &HashSet::from([fix_err]),
+            cfg,
+            200,
+        )
+        .unwrap();
+        let d_err = drain_async_embed_queue(&mut c, cfg, 200, |conn, id, _| {
+            cancel_for_chunks(conn, &[id], 201).unwrap();
+            Err(anyhow::anyhow!("late embed failure"))
+        })
+        .unwrap();
+        assert_eq!(d_err.retried, 0);
+        assert_eq!(d_err.failed, 0);
+        let (st_err, err_err): (String, Option<String>) = c
+            .query_row(
+                "SELECT status, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_err],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st_err, "cancelled");
+        assert_eq!(err_err.as_deref(), Some("cancelled"));
+
+        // Sub-case C: source retired + job cancelled mid-embed does not turn into dropped.
+        let fix_drop = save_one(
+            &mut c,
+            "Forgotten fix cobalt1185c.",
+            "fix",
+            "alpha",
+            "2026-12-21",
+            Some("s-drop-1185c"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_drop],
+            std::slice::from_ref(&model),
+            "b-cancel-drop",
+            &HashSet::from([fix_drop]),
+            cfg,
+            300,
+        )
+        .unwrap();
+        let d_drop = drain_async_embed_queue(&mut c, cfg, 300, |conn, id, _| {
+            forget(conn, id).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d_drop.dropped, 0);
+        assert_eq!(d_drop.completed, 0);
+        let st_drop: String = c
+            .query_row(
+                "SELECT status FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_drop],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(st_drop, "cancelled");
+    }
+
+    #[test]
+    fn reclaimed_job_with_incremented_attempts_is_not_overwritten_on_finish() {
+        let (_dir, mut c) = test_db();
+        let cfg = AsyncEmbedConfig::default();
+        let model = "model-reclaim-1185".to_string();
+
+        let existing_fix = save_one(
+            &mut c,
+            "Prior reclaim fix amber1185.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("s-old-reclaim"),
+        );
+        seed_chunk_vector(&c, &model, existing_fix, &unit_with_cosine(1.0));
+
+        // Sub-case A: reclaimed with incremented attempts before completion.
+        let fix_ok = save_one(
+            &mut c,
+            "New reclaim fix amber1185a.",
+            "fix",
+            "alpha",
+            "2026-12-21",
+            Some("s-ok-reclaim"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_ok],
+            std::slice::from_ref(&model),
+            "b-reclaim-ok",
+            &HashSet::from([fix_ok]),
+            cfg,
+            100,
+        )
+        .unwrap();
+        let d_ok = drain_async_embed_queue(&mut c, cfg, 100, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            conn.execute(
+                "UPDATE async_embed_queue SET status = 'in_progress', attempts = attempts + 1, started_at = 150 WHERE chunk_id = ?1",
+                [id],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d_ok.completed, 0);
+        assert!(d_ok.hints_by_chunk.is_empty());
+        assert_eq!(d_ok.recurrences_recorded, 0);
+        let (st_ok, att_ok): (String, i64) = c
+            .query_row(
+                "SELECT status, attempts FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_ok],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st_ok, "in_progress");
+        assert_eq!(att_ok, 2);
+        assert!(persisted_async_hints(&c, fix_ok).unwrap().is_none());
+        assert!(recurrence_rows(&c).is_empty());
+
+        // Sub-case B: reclaimed with incremented attempts before failure.
+        let fix_err = save_one(
+            &mut c,
+            "New reclaim fix amber1185b.",
+            "fix",
+            "alpha",
+            "2026-12-21",
+            Some("s-err-reclaim"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_err],
+            std::slice::from_ref(&model),
+            "b-reclaim-err",
+            &HashSet::from([fix_err]),
+            cfg,
+            200,
+        )
+        .unwrap();
+        let d_err = drain_async_embed_queue(&mut c, cfg, 200, |conn, id, _| {
+            conn.execute(
+                "UPDATE async_embed_queue SET status = 'in_progress', attempts = attempts + 1, started_at = 250 WHERE chunk_id = ?1",
+                [id],
+            )
+            .unwrap();
+            Err(anyhow::anyhow!("stale worker error"))
+        })
+        .unwrap();
+        assert_eq!(d_err.retried, 0);
+        assert_eq!(d_err.failed, 0);
+        let (st_err, att_err, err_err): (String, i64, Option<String>) = c
+            .query_row(
+                "SELECT status, attempts, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_err],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(st_err, "in_progress");
+        assert_eq!(att_err, 2);
+        assert!(err_err.is_none());
+
+        // Sub-case C: reclaimed with incremented attempts before post-embed drop.
+        let fix_drop = save_one(
+            &mut c,
+            "New reclaim fix amber1185c.",
+            "fix",
+            "alpha",
+            "2026-12-21",
+            Some("s-drop-reclaim"),
+        );
+        let drop_src = source_of(&c, fix_drop);
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_drop],
+            std::slice::from_ref(&model),
+            "b-reclaim-drop",
+            &HashSet::from([fix_drop]),
+            cfg,
+            300,
+        )
+        .unwrap();
+        let d_drop = drain_async_embed_queue(&mut c, cfg, 300, |conn, id, _| {
+            conn.execute(
+                "UPDATE sources SET status = 'deleted' WHERE id = ?1",
+                [drop_src],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE async_embed_queue SET status = 'in_progress', attempts = attempts + 1, started_at = 350 WHERE chunk_id = ?1",
+                [id],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d_drop.dropped, 0);
+        assert_eq!(d_drop.completed, 0);
+        let (st_drop, att_drop): (String, i64) = c
+            .query_row(
+                "SELECT status, attempts FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_drop],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st_drop, "in_progress");
+        assert_eq!(att_drop, 2);
+    }
+
+    #[test]
+    fn completion_rolls_back_and_drops_if_source_retired_in_savepoint() {
+        let (_dir, mut c) = test_db();
+        let cfg = AsyncEmbedConfig::default();
+        let model = "model-retire-sp-1185".to_string();
+
+        let existing_fix = save_one(
+            &mut c,
+            "Prior retire-sp fix beryl1185.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("s-old-retire-sp"),
+        );
+        seed_chunk_vector(&c, &model, existing_fix, &unit_with_cosine(1.0));
+        let fix_id = save_one(
+            &mut c,
+            "New retire-sp fix beryl1185.",
+            "fix",
+            "alpha",
+            "2026-12-21",
+            Some("s-new-retire-sp"),
+        );
+        let fix_src = source_of(&c, fix_id);
+        enqueue_async_embeds(
+            &mut c,
+            &[fix_id],
+            std::slice::from_ref(&model),
+            "b-retire-sp",
+            &HashSet::from([fix_id]),
+            cfg,
+            400,
+        )
+        .unwrap();
+        c.execute_batch(&format!(
+            "CREATE TRIGGER retire_source_on_complete
+             AFTER UPDATE OF status ON async_embed_queue
+             WHEN NEW.status = 'completed' AND NEW.chunk_id = {fix_id}
+             BEGIN
+                 UPDATE sources SET status = 'deleted' WHERE id = {fix_src};
+             END;"
+        ))
+        .unwrap();
+
+        let d = drain_async_embed_queue(&mut c, cfg, 400, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d.completed, 0);
+        assert_eq!(d.dropped, 1);
+        assert!(d.hints_by_chunk.is_empty());
+        assert_eq!(d.recurrences_recorded, 0);
+        let (st, err): (String, Option<String>) = c
+            .query_row(
+                "SELECT status, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [fix_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "dropped");
+        assert_eq!(err.as_deref(), Some("source_inactive_after_embed"));
+        assert!(persisted_async_hints(&c, fix_id).unwrap().is_none());
+        assert!(recurrence_rows(&c).is_empty());
+    }
+
+    #[test]
+    fn restore_clears_completed_cancelled_dropped_rows_including_undone_merge() {
+        let (_dir, mut c) = test_db();
+        let cfg = AsyncEmbedConfig::default();
+        let models = vec![
+            "m-completed".to_string(),
+            "m-cancelled".to_string(),
+            "m-dropped".to_string(),
+        ];
+
+        // Sub-case A: forget then restore clears completed, cancelled, and dropped rows.
+        let id = save_one(
+            &mut c,
+            "Restorable memory jade1185.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            Some("s-restore-1185"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[id],
+            &models,
+            "b-restore-a",
+            &HashSet::new(),
+            cfg,
+            100,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'completed' WHERE chunk_id = ?1 AND model_identity = 'm-completed'",
+            [id],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'cancelled' WHERE chunk_id = ?1 AND model_identity = 'm-cancelled'",
+            [id],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'dropped' WHERE chunk_id = ?1 AND model_identity = 'm-dropped'",
+            [id],
+        )
+        .unwrap();
+        // Also ensure a `failed` row for another model is NOT deleted by restore.
+        let fail_model = "m-failed".to_string();
+        enqueue_async_embeds(
+            &mut c,
+            &[id],
+            std::slice::from_ref(&fail_model),
+            "b-restore-fail",
+            &HashSet::new(),
+            cfg,
+            100,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'failed' WHERE chunk_id = ?1 AND model_identity = 'm-failed'",
+            [id],
+        )
+        .unwrap();
+
+        forget(&mut c, id).unwrap();
+        restore(&mut c, id).unwrap();
+
+        let remaining_a: Vec<(String, String)> = c
+            .prepare("SELECT model_identity, status FROM async_embed_queue WHERE chunk_id = ?1 ORDER BY model_identity")
+            .unwrap()
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            remaining_a,
+            vec![("m-failed".to_string(), "failed".to_string())]
+        );
+
+        let re_enqueued_a = reconcile_missing_async_embeds(&mut c, &models, cfg, 200).unwrap();
+        assert_eq!(re_enqueued_a, 3);
+
+        // Sub-case B: undone merge restore clears rows for every restored chunk.
+        let a = save_one(
+            &mut c,
+            "Merge source A opal1185.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            Some("s-merge-a"),
+        );
+        let b = save_one(
+            &mut c,
+            "Merge source B opal1185.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            Some("s-merge-b"),
+        );
+        let merged = save_one(
+            &mut c,
+            "Merged memory opal1185.",
+            "fact",
+            "alpha",
+            "2026-12-21",
+            Some("s-merge-m"),
+        );
+        let src_a = source_of(&c, a);
+        let src_b = source_of(&c, b);
+        let src_m = source_of(&c, merged);
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memory_merges(
+                merged_id INTEGER NOT NULL REFERENCES sources(id),
+                source_id INTEGER NOT NULL REFERENCES sources(id),
+                merged_at TEXT NOT NULL,
+                PRIMARY KEY(merged_id, source_id)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS memory_merges_by_source ON memory_merges(source_id);",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO memory_merges(merged_id, source_id, merged_at) VALUES(?1, ?2, '2026-12-21'), (?1, ?3, '2026-12-21')",
+            params![src_m, src_a, src_b],
+        )
+        .unwrap();
+        enqueue_async_embeds(
+            &mut c,
+            &[a, b],
+            &models,
+            "b-merge",
+            &HashSet::new(),
+            cfg,
+            300,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'completed' WHERE chunk_id IN (?1, ?2) AND model_identity = 'm-completed'",
+            params![a, b],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'cancelled' WHERE chunk_id IN (?1, ?2) AND model_identity = 'm-cancelled'",
+            params![a, b],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'dropped' WHERE chunk_id IN (?1, ?2) AND model_identity = 'm-dropped'",
+            params![a, b],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE sources SET status = 'superseded' WHERE id IN (?1, ?2)",
+            params![src_a, src_b],
+        )
+        .unwrap();
+
+        let report = restore(&mut c, a).unwrap();
+        assert_eq!(report["also_restored"], json!([b]));
+        assert_eq!(report["undid_merge"], json!([merged]));
+
+        let left_ab: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM async_embed_queue WHERE chunk_id IN (?1, ?2)",
+                params![a, b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left_ab, 0);
+
+        let re_enqueued_b = reconcile_missing_async_embeds(&mut c, &models, cfg, 400).unwrap();
+        assert_eq!(re_enqueued_b, 6);
+    }
 }
 
 #[test]
