@@ -70,14 +70,25 @@ fn copies(exe: &Path, tag: &str) -> Result<Vec<PathBuf>> {
     Ok(found.into_iter().map(|(_, p)| p).collect())
 }
 
-/// Keep only the newest replaced copy (the one `rollback` uses) and drop every `.rolled-back-*` file: those are binaries a
-/// past `rollback` set aside, nothing reads them again (#625). The running binary has neither name. A file still in use
-/// cannot be removed and stays until a later update.
+const STAGED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Keep only the newest replaced copy (the one `rollback` uses), drop every `.rolled-back-*` file (binaries a past
+/// `rollback` set aside, nothing reads them again, #625), and drop `.staged-*` leftovers older than one day. The running
+/// binary has none of these names. A file still in use cannot be removed and stays until a later update.
 fn prune(exe: &Path) -> Result<()> {
+    let now = std::time::SystemTime::now();
+    let stale_staged = copies(exe, "staged")?.into_iter().filter(|p| {
+        std::fs::symlink_metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > STAGED_MAX_AGE)
+    });
     let stale = replaced(exe)?
         .into_iter()
         .skip(1)
-        .chain(copies(exe, "rolled-back")?);
+        .chain(copies(exe, "rolled-back")?)
+        .chain(stale_staged);
     for old in stale {
         let _ = std::fs::remove_file(old);
     }
@@ -107,10 +118,21 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 fn probe_footnote_version(from: &Path) -> Result<String> {
-    let out = std::process::Command::new(from)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("cannot run {}", from.display()))?;
+    let mut attempts = 0u8;
+    let out = loop {
+        match std::process::Command::new(from).arg("--version").output() {
+            Ok(out) => break out,
+            Err(e)
+                if cfg!(windows)
+                    && footnote_core::state::is_windows_sharing_or_lock_error(&e)
+                    && attempts < 5 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e).with_context(|| format!("cannot run {}", from.display())),
+        }
+    };
     let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || !version.starts_with("footnote ") {
         bail!("{} is not a Footnote binary that runs", from.display());
@@ -138,21 +160,28 @@ fn copy_staged(from: &Path, exe: &Path) -> Result<PathBuf> {
     footnote_core::no_links(from)?;
     let staged = aside(exe, "staged")?;
     footnote_core::no_links(&staged)?;
-    let mut dst = footnote_core::state::create_private_file_new(&staged)?;
-    if let Err(e) = copy_regular(from, &mut dst, MAX_COPY_BYTES) {
-        drop(dst);
+    let dst = footnote_core::state::create_private_file_new(&staged)?;
+    if let Err(e) = write_staged_file(from, &staged, dst) {
         let _ = std::fs::remove_file(&staged);
-        return Err(e).context("stage the new binary");
+        return Err(e);
     }
-    dst.sync_all()?;
+    Ok(staged)
+}
+
+fn write_staged_file(from: &Path, staged: &Path, mut dst: std::fs::File) -> Result<()> {
+    copy_regular(from, &mut dst, MAX_COPY_BYTES).context("stage the new binary")?;
+    dst.sync_all().context("sync the staged binary")?;
     drop(dst);
     // Owner-only and executable: the source's loose mode bits (group/world write) are never copied onto the new binary.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o700))
+            .context("set permissions on the staged binary")?;
     }
-    Ok(staged)
+    #[cfg(not(unix))]
+    let _ = staged;
+    Ok(())
 }
 
 /// Replace the running binary with `from`, after checking that `from` is a Footnote binary that runs.
@@ -211,6 +240,16 @@ fn update_exe(
     probe: impl FnOnce(&Path) -> Result<String>,
     refresh: impl FnOnce(&Path, &str) -> Value,
 ) -> Result<Value> {
+    update_exe_with_prune(from, exe, probe, prune, refresh)
+}
+
+fn update_exe_with_prune(
+    from: &Path,
+    exe: &Path,
+    probe: impl FnOnce(&Path) -> Result<String>,
+    prune_fn: impl FnOnce(&Path) -> Result<()>,
+    refresh: impl FnOnce(&Path, &str) -> Value,
+) -> Result<Value> {
     footnote_core::no_links(from)?;
     footnote_core::no_links(exe)?;
     ensure!(
@@ -251,7 +290,9 @@ fn update_exe(
         }
         return Err(e).context("move the new binary into place");
     }
-    prune(exe)?;
+    if let Err(e) = prune_fn(exe) {
+        eprintln!("warning: could not prune old binary copies: {e:#}");
+    }
     let plugins_refresh = refresh(exe, version.trim_start_matches("footnote "));
     Ok(
         json!({"updated": exe, "version": version, "previous": keep, "warning": warning, "plugins_refresh": plugins_refresh, "note": "`footnote rollback` puts the previous binary back; data in the state folder is not touched"}),
@@ -1000,6 +1041,75 @@ mod tests {
         super::prune(&exe).unwrap();
         assert!(exe.exists() && keep.exists() && other.exists());
         assert!(!old.exists() && !rb1.exists() && !rb2.exists());
+    }
+
+    #[test]
+    fn pruning_drops_old_staged_files_and_keeps_fresh_ones() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("footnote.exe");
+        let put_aged = |n: &str, age_secs: u64| {
+            let p = t.path().join(n);
+            std::fs::write(&p, n).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            p
+        };
+        put_aged("footnote.exe", 0);
+        let old_staged = put_aged("footnote.exe.staged-20260101000000", 25 * 60 * 60);
+        let fresh_staged = put_aged("footnote.exe.staged-20260102000000", 60 * 60);
+        super::prune(&exe).unwrap();
+        assert!(
+            !old_staged.exists(),
+            "staged file older than 1 day should be pruned"
+        );
+        assert!(fresh_staged.exists(), "fresh staged file should stay");
+    }
+
+    #[test]
+    fn post_swap_prune_error_does_not_fail_update_or_skip_plugin_refresh() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("footnote.exe");
+        let from = t.path().join("new-footnote.exe");
+        std::fs::write(&exe, b"old binary").unwrap();
+        std::fs::write(&from, b"new binary").unwrap();
+        let mut refreshed = false;
+        let out = super::update_exe_with_prune(
+            &from,
+            &exe,
+            |_| Ok("footnote 9.9.9".to_string()),
+            |_| anyhow::bail!("simulated prune failure"),
+            |placed, version| {
+                refreshed = true;
+                assert_eq!(placed, exe);
+                assert_eq!(version, "9.9.9");
+                serde_json::json!({"ok": true})
+            },
+        )
+        .unwrap();
+        assert!(
+            refreshed,
+            "plugin refresh must run even if post-swap prune fails"
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new binary");
+        assert_eq!(out["version"], "footnote 9.9.9");
+        assert_eq!(out["plugins_refresh"], serde_json::json!({"ok": true}));
+    }
+
+    #[test]
+    fn copy_staged_removes_staged_file_on_error() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("footnote.exe");
+        let missing = t.path().join("missing.exe");
+        assert!(super::copy_staged(&missing, &exe).is_err());
+        assert!(
+            super::copies(&exe, "staged").unwrap().is_empty(),
+            "no .staged-* file should remain after copy_staged fails"
+        );
     }
 
     #[test]

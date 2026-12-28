@@ -18,14 +18,38 @@ class PruneReplaced(unittest.TestCase):
         self.assertTrue(m, f"no {name} block")
         return m.group(1)
 
-    def test_all_old_copies_go_before_the_current_files_are_set_aside(self):
+    def test_prune_runs_only_in_post_install_not_before_set_aside(self):
         install = self.step("ssInstall")
-        self.assertIn("PruneReplaced(False)", install)
-        self.assertLess(install.index("PruneReplaced(False)"), install.index("SetAside('footnote.exe')"))
+        self.assertNotIn("PruneReplaced", install)
+        self.assertIn("PruneReplaced(True)", self.step("ssPostInstall"))
 
     def test_only_the_rollback_copy_is_kept_after_the_install(self):
         self.assertIn("PruneReplaced(True)", self.step("ssPostInstall"))
         self.assertIn("'footnote.exe.replaced-'", ISS)
+
+    def test_successful_upgrade_keeps_exact_set_aside_copy(self):
+        body = ISS[ISS.index("procedure PruneReplaced") :]
+        body = body[: body.index("\nend;")]
+        self.assertIn("CompareText(SetAsideOrig[I], EnginePath) = 0", body)
+        self.assertIn("KeepEngineName := ExtractFileName(SetAsideBackup[I]);", body)
+        keep_branch = body[body.index("if KeepEngineName <> '' then") :]
+        keep_branch = keep_branch[: keep_branch.index("else if not HasNewest then")]
+        self.assertIn("CompareText(FindRec.Name, KeepEngineName) <> 0", keep_branch)
+        self.assertNotIn("CompareFileTime", keep_branch)
+
+    def test_fallback_keeps_newest_when_nothing_set_aside(self):
+        body = ISS[ISS.index("procedure PruneReplaced") :]
+        body = body[: body.index("\nend;")]
+        fallback = body[body.index("else if not HasNewest then") :]
+        self.assertIn("CompareFileTime(FindRec.LastWriteTime, NewestTime)", fallback)
+        self.assertIn("CompareText(FindRec.Name, NewestName) > 0", fallback)
+        self.assertIn("Names[Count] := NewestName;", fallback)
+        self.assertRegex(ISS, r"external 'CompareFileTime@kernel32\.dll stdcall'")
+
+    def test_prune_clears_rolled_back_leftovers(self):
+        body = ISS[ISS.index("procedure PruneReplaced") :]
+        body = body[: body.index("\nend;")]
+        self.assertIn("*.rolled-back-*", body)
 
     def test_a_copy_still_in_use_does_not_fail_the_install(self):
         body = ISS[ISS.index("procedure PruneReplaced") :]
@@ -43,10 +67,29 @@ class RestoreOnFailedUpgrade(unittest.TestCase):
         for token in ("SetAsideOrig[SetAsideCount]", "SetAsideBackup[SetAsideCount]", "SetAsideCount := SetAsideCount + 1"):
             self.assertIn(token, body)
 
+    def test_set_aside_retries_rename_briefly(self):
+        body = ISS[ISS.index("function SetAside(") :]
+        body = body[: body.index("\nend;")]
+        self.assertRegex(body, r"for Attempt := 1 to \d+ do")
+        self.assertIn("RenameFile(Path, Dest)", body)
+        self.assertIn("Sleep(", body)
+
     def test_footnote_exe_failure_aborts_after_restoring(self):
         install = re.search(r"if CurStep = ssInstall then\s+begin(.*?)\n  end;", ISS, re.S).group(1)
         self.assertRegex(install, r"if not SetAside\('footnote\.exe'\) then")
         self.assertLess(install.index("RestoreSetAside"), install.index("RaiseException"))
+
+    def test_launcher_failure_aborts_after_restoring(self):
+        install = re.search(r"if CurStep = ssInstall then\s+begin(.*?)\n  end;", ISS, re.S).group(1)
+        self.assertRegex(install, r"if not SetAside\('footnote-launcher\.exe'\) then")
+        launcher_block = install[install.index("SetAside('footnote-launcher.exe')") :]
+        self.assertLess(launcher_block.index("RestoreSetAside"), launcher_block.index("RaiseException"))
+
+    def test_failed_upgrade_preserves_previous_rollback_copy(self):
+        install = re.search(r"if CurStep = ssInstall then\s+begin(.*?)\n  end;", ISS, re.S).group(1)
+        self.assertNotIn("PruneReplaced", install)
+        post = re.search(r"if CurStep = ssPostInstall then\s+begin(.*?)\n  end;", ISS, re.S).group(1)
+        self.assertIn("PruneReplaced(True)", post)
 
     def test_deinitialize_restores_unless_post_install_was_reached(self):
         self.assertIn("ReachedPostInstall := True", ISS[ISS.index("if CurStep = ssPostInstall") :])

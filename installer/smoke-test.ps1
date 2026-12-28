@@ -117,6 +117,8 @@ Check "one footnote.exe rollback copy (got $(@($copies | Where-Object Name -like
 Check 'sibling launcher survives the upgrades' (-not $sibling.HasExited)
 Check 'on PATH exactly once after the upgrades' ((PathEntries) -eq 1)
 Check "no other .replaced-* copy left ($(@($copies | Where-Object Name -notlike 'footnote.exe.replaced-*' | ForEach-Object Name) -join ', '))" (@($copies | Where-Object Name -notlike 'footnote.exe.replaced-*').Count -eq 0)
+$rolledBack = @(Get-ChildItem $app -Filter '*.rolled-back-*' -File)
+Check "no .rolled-back-* copy left ($($rolledBack.Name -join ', '))" ($rolledBack.Count -eq 0)
 
 if (-not $KeepInstalled) {
     Write-Host '== uninstall'

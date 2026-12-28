@@ -135,6 +135,9 @@ type
 procedure GetSystemTime(var T: TSystemTime);
   external 'GetSystemTime@kernel32.dll stdcall';
 
+function CompareFileTime(const lpFileTime1, lpFileTime2: TFileTime): Integer;
+  external 'CompareFileTime@kernel32.dll stdcall';
+
 // UTC, like stamp() in src/update.rs: both writers of .replaced-* copies are sorted by name (#1132).
 function Stamp: String;
 var
@@ -149,7 +152,7 @@ end;
 function SetAside(const Name: String): Boolean;
 var
   Path, Dest: String;
-  N: Integer;
+  N, Attempt: Integer;
 begin
   Result := True;
   Path := ExpandConstant('{app}\' + Name);
@@ -162,7 +165,17 @@ begin
       Dest := Path + '.replaced-' + Stamp + '-' + IntToStr(N);
       N := N + 1;
     end;
-    if RenameFile(Path, Dest) then
+    Result := False;
+    for Attempt := 1 to 5 do
+    begin
+      if RenameFile(Path, Dest) then
+      begin
+        Result := True;
+        break;
+      end;
+      if Attempt < 5 then Sleep(100);
+    end;
+    if Result then
     begin
       SetArrayLength(SetAsideOrig, SetAsideCount + 1);
       SetArrayLength(SetAsideBackup, SetAsideCount + 1);
@@ -171,10 +184,7 @@ begin
       SetAsideCount := SetAsideCount + 1;
     end
     else
-    begin
       Log('Could not set aside ' + Path);
-      Result := False;
-    end;
   end;
 end;
 
@@ -227,21 +237,88 @@ begin
 end;
 
 { Every upgrade sets the whole program folder aside (SetAside), so without a clean-up the copies pile up (#556). Delete the
-  *.replaced-* files that no process holds any more; one still in use fails to delete and stays for the next upgrade. With
-  KeepRollback, footnote.exe.replaced-* stays: `footnote rollback` puts the newest one back. }
+  *.replaced-* and *.rolled-back-* files that no process holds any more; one still in use fails to delete and stays for the
+  next upgrade. With KeepRollback, keep the footnote.exe copy this run set aside (or the newest by LastWriteTime when this
+  run did not set one aside): `footnote rollback` puts it back. }
 procedure PruneReplaced(KeepRollback: Boolean);
 var
   FindRec: TFindRec;
   Names: TArrayOfString;
   Count, I: Integer;
+  EnginePath, KeepEngineName, NewestName: String;
+  NewestTime: TFileTime;
+  HasNewest, IsEngine: Boolean;
 begin
   Count := 0;
+  HasNewest := False;
+  NewestName := '';
+  KeepEngineName := '';
+  EnginePath := ExpandConstant('{app}\footnote.exe');
+  if KeepRollback then
+    for I := SetAsideCount - 1 downto 0 do
+      if CompareText(SetAsideOrig[I], EnginePath) = 0 then
+      begin
+        KeepEngineName := ExtractFileName(SetAsideBackup[I]);
+        break;
+      end;
   if FindFirst(ExpandConstant('{app}\*.replaced-*'), FindRec) then
   begin
     try
       repeat
-        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
-           not (KeepRollback and (Pos('footnote.exe.replaced-', LowerCase(FindRec.Name)) = 1)) then
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        begin
+          IsEngine := Pos('footnote.exe.replaced-', LowerCase(FindRec.Name)) = 1;
+          if KeepRollback and IsEngine then
+          begin
+            if KeepEngineName <> '' then
+            begin
+              if CompareText(FindRec.Name, KeepEngineName) <> 0 then
+              begin
+                SetArrayLength(Names, Count + 1);
+                Names[Count] := FindRec.Name;
+                Count := Count + 1;
+              end;
+            end
+            else if not HasNewest then
+            begin
+              HasNewest := True;
+              NewestName := FindRec.Name;
+              NewestTime := FindRec.LastWriteTime;
+            end
+            else if (CompareFileTime(FindRec.LastWriteTime, NewestTime) > 0) or
+                    ((CompareFileTime(FindRec.LastWriteTime, NewestTime) = 0) and
+                     (CompareText(FindRec.Name, NewestName) > 0)) then
+            begin
+              SetArrayLength(Names, Count + 1);
+              Names[Count] := NewestName;
+              Count := Count + 1;
+              NewestName := FindRec.Name;
+              NewestTime := FindRec.LastWriteTime;
+            end
+            else
+            begin
+              SetArrayLength(Names, Count + 1);
+              Names[Count] := FindRec.Name;
+              Count := Count + 1;
+            end;
+          end
+          else
+          begin
+            SetArrayLength(Names, Count + 1);
+            Names[Count] := FindRec.Name;
+            Count := Count + 1;
+          end;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+  if FindFirst(ExpandConstant('{app}\*.rolled-back-*'), FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
         begin
           SetArrayLength(Names, Count + 1);
           Names[Count] := FindRec.Name;
@@ -342,21 +419,24 @@ begin
   begin
     StopLauncher;
     AdoptLegacyPathEntry(ExpandConstant('{app}'));
-    { Copies from earlier upgrades are dead weight; the files set aside next become the only generation. }
-    PruneReplaced(False);
     if not SetAside('footnote.exe') then
     begin
       RestoreSetAside;
       RaiseException('Could not replace footnote.exe. Close the programs using it and run setup again.');
     end;
-    SetAside('footnote-launcher.exe');
+    if not SetAside('footnote-launcher.exe') then
+    begin
+      RestoreSetAside;
+      RaiseException('Could not replace footnote-launcher.exe. Close the programs using it and run setup again.');
+    end;
     { A running footnote.exe also holds its VC++ runtime (and, before #458, llama.cpp / ggml DLLs). }
     SetAsideDlls;
   end;
   if CurStep = ssPostInstall then
   begin
     ReachedPostInstall := True;
-    { The launcher and DLL copies of the previous version are no longer needed; the old footnote.exe stays for rollback. }
+    { The launcher, DLL copies, older engine copies, and .rolled-back-* leftovers are no longer needed; only the
+      footnote.exe copy this run set aside (or the newest if none was set aside) stays for rollback. }
     PruneReplaced(True);
     UpdatePath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));
     { Unchecking "start with Windows" on a reinstall removes the entry a previous install made. }
