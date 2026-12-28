@@ -264,7 +264,7 @@ const TOOL_REGISTRY: &[ToolSpec] = &[
     spec("footnote_skills_suggest", MEMORY, HAS_SKILLS)
         .internal()
         .unlisted(&["model", "project", "query", "seen"]),
-    spec("footnote_code", CODE, HAS_CODE),
+    spec("footnote_code", CODE, HAS_CODE).unlisted(&["path", "confidence", "status", "offset"]),
     spec("footnote_code_sync_queue", CODE, HAS_CODE).unlisted(&["root"]),
     spec("footnote_edit_impact", CODE, HAS_CODE).unlisted(&[
         "anchor",

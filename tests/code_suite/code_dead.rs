@@ -256,3 +256,125 @@ fn main() {
         serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(via_mcp["unbuilt_variants"], via_cli["unbuilt_variants"]);
 }
+
+#[test]
+fn cli_and_mcp_code_dead_support_filters_pagination_and_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src/mcp")).unwrap();
+
+    fs::write(
+        repo.join("src/mcp/mod.rs"),
+        "fn dead_one() {}\nfn dead_two() { dead_three(); }\nfn dead_three() {}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/mcp_shared.rs"), "fn shared_dead() {}\n").unwrap();
+    fs::write(repo.join("src/util.py"), "def py_unused():\n    return 1\n").unwrap();
+
+    let root = repo.to_str().unwrap();
+    let (idx_ok, idx) = run_footnote(&state, &["code-index", root]);
+    assert!(idx_ok, "{idx}");
+
+    let (cli_ok, via_cli) = run_footnote(
+        &state,
+        &[
+            "code-dead",
+            "--root",
+            root,
+            "--path",
+            "src/mcp",
+            "--confidence",
+            "likely",
+            "--limit",
+            "1",
+            "--offset",
+            "1",
+        ],
+    );
+    assert!(cli_ok, "{via_cli}");
+    let syms = &via_cli["symbols"];
+    assert_eq!(syms["counts"]["found"], 3, "{syms}");
+    assert_eq!(syms["counts"]["unreferenced"], 2, "{syms}");
+    assert_eq!(syms["counts"]["unreachable"], 1, "{syms}");
+    assert_eq!(syms["offset"], 1, "{syms}");
+    assert_eq!(syms["limit"], 1, "{syms}");
+    assert_eq!(syms["truncated"], true, "{syms}");
+    assert_eq!(syms["findings"].as_array().unwrap().len(), 1, "{syms}");
+    assert_eq!(syms["findings"][0]["name"], "dead_two", "{syms}");
+
+    let kb = state.join("kb.db");
+    let replies = crate::common::mcp_batch(
+        &state,
+        Some(&kb),
+        None,
+        &[
+            (
+                1,
+                "footnote_code",
+                json!({
+                    "op": "dead",
+                    "root": root,
+                    "path": "src/mcp",
+                    "confidence": "likely",
+                    "limit": 1,
+                    "offset": 1
+                }),
+            ),
+            (
+                2,
+                "footnote_code",
+                json!({"op": "dead", "root": root, "status": "unreachable"}),
+            ),
+            (
+                3,
+                "footnote_code",
+                json!({"op": "dead", "root": root, "confidence": "invalid"}),
+            ),
+            (
+                4,
+                "footnote_code",
+                json!({"op": "dead", "root": root, "offset": -1}),
+            ),
+            (
+                5,
+                "footnote_code",
+                json!({"op": "impact", "target": "dead_one", "path": "src/mcp", "root": root}),
+            ),
+        ],
+    );
+
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    let via_mcp: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(via_mcp, via_cli);
+
+    assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
+    let unreach: Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(unreach["symbols"]["counts"]["found"], 1, "{unreach}");
+    assert_eq!(
+        unreach["symbols"]["findings"][0]["name"], "dead_three",
+        "{unreach}"
+    );
+
+    assert_eq!(replies[2]["result"]["isError"], true, "{}", replies[2]);
+    assert!(
+        replies[2].to_string().contains("confidence"),
+        "{}",
+        replies[2]
+    );
+
+    assert_eq!(replies[3]["result"]["isError"], true, "{}", replies[3]);
+    assert!(replies[3].to_string().contains("offset"), "{}", replies[3]);
+
+    assert_eq!(replies[4]["result"]["isError"], true, "{}", replies[4]);
+    assert!(
+        replies[4]
+            .to_string()
+            .contains("only supported for op=dead"),
+        "{}",
+        replies[4]
+    );
+}
