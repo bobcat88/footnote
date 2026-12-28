@@ -834,6 +834,9 @@ pub(super) fn line_parts(cmd: &str) -> Option<Vec<LinePart>> {
                         && !b[i].is_ascii_whitespace()
                         && !matches!(b[i], b';' | b'|' | b'&' | b'(' | b')' | b'{' | b'}')
                     {
+                        if matches!(b[i], b'\'' | b'"') {
+                            return None;
+                        }
                         i += 1;
                     }
                 }
@@ -1544,4 +1547,17 @@ pub(crate) fn split_simple_words(s: &str) -> Option<Vec<String>> {
         .filter(|word| !word.is_empty())
         .collect();
     (!words.is_empty()).then_some(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_parts;
+
+    #[test]
+    fn line_parts_fails_closed_on_quoted_redirect_targets() {
+        assert!(line_parts("git status > 'a;cargo test;echo '").is_none());
+        assert!(line_parts(r#"git status > "a;cargo test""#).is_none());
+        assert!(line_parts("git status >foo'bar;baz'").is_none());
+        assert!(line_parts("git status > out.txt").is_some());
+    }
 }

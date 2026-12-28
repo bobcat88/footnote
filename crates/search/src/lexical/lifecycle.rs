@@ -61,10 +61,15 @@ pub(super) fn swap_in_with(
     let (src, dst) = (sidecar(from, ".tantivy"), sidecar(to, ".tantivy"));
     footnote_core::no_links(&src)?;
     footnote_core::no_links(&dst)?;
+    anyhow::ensure!(
+        std::path::absolute(&src)? != std::path::absolute(&dst)?,
+        "cannot swap lexical index onto itself: {}",
+        dst.display()
+    );
     let _dst_lock = acquire_dir_lock(&dst, i64::MAX, None)?;
     let src_lock = acquire_dir_lock(&src, i64::MAX, None)?;
     for dir in [&src, &dst] {
-        evict_cached(dir, &None);
+        evict_all_cached(dir);
     }
     // If the database rename fails after partial cleanup, the old index must also read as stale.
     if fs::symlink_metadata(&dst).is_ok() && filesystem::mark_stale(&dst).is_ok() {

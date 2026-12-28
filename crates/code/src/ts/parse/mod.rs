@@ -502,13 +502,14 @@ fn extract_all(state: &mut LoadState, cache: &mut dyn FactsCache) -> Extracted {
         .enumerate()
         .map(|(i, f)| cache.facts(&f.0, &loaded.seen[i].sha, fps[i]))
         .collect();
-    let missing: Vec<usize> = (0..loaded.files.len())
+    let mut missing: Vec<usize> = (0..loaded.files.len())
         .filter(|&i| cached[i].is_none())
         .collect();
     // Materialize bytes lazily only for verified-unchanged files that missed the facts cache.
     if missing.iter().any(|&i| state.lazy[i]) {
         let mut clean_dirs = FxHashSet::default();
         let mut bad_dirs = FxHashSet::default();
+        let mut unread = FxHashSet::default();
         for &i in &missing {
             if !state.lazy[i] {
                 continue;
@@ -528,8 +529,13 @@ fn extract_all(state: &mut LoadState, cache: &mut dyn FactsCache) -> Extracted {
                     loaded.seen[i].sha = sha;
                 }
                 loaded.files[i].2 = b;
+            } else {
+                unread.insert(i);
             }
             state.lazy[i] = false;
+        }
+        if !unread.is_empty() {
+            missing.retain(|i| !unread.contains(i));
         }
     }
     let extracted = extract_files_with_trees(
@@ -1074,6 +1080,76 @@ const bar = () => 2;
         assert!(
             facts.calls.iter().any(|c| c.name == "reportErr"),
             "calls inside DOM handler body should still be extracted"
+        );
+    }
+
+    #[test]
+    fn unreadable_lazy_entry_is_skipped_and_does_not_poison_facts_cache() {
+        struct RecordingCache {
+            puts: Vec<(String, String)>,
+        }
+        impl FactsCache for RecordingCache {
+            fn facts(&mut self, _: &str, _: &str, _: &str) -> Option<FileFacts> {
+                None
+            }
+            fn put_facts(&mut self, path: &str, sha: &str, _: &str, _: &FileFacts) {
+                self.puts.push((path.to_string(), sha.to_string()));
+            }
+            fn macros(&mut self, _: &str, _: &str) -> Option<Vec<(String, Option<bool>)>> {
+                None
+            }
+            fn put_macros(&mut self, _: &str, _: &str, _: &[(String, Option<bool>)]) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("live.rs"), "pub fn live() {}\n").unwrap();
+        let canon = std::fs::canonicalize(root).ok();
+        let mut state = LoadState {
+            loaded: Loaded {
+                files: vec![
+                    ("gone.rs".to_string(), Lang::Rust, Vec::new()),
+                    ("live.rs".to_string(), Lang::Rust, Vec::new()),
+                ],
+                seen: vec![
+                    Seen {
+                        path: "gone.rs".to_string(),
+                        size: 16,
+                        mtime: 1,
+                        sha: "real-sha-of-gone".to_string(),
+                    },
+                    Seen {
+                        path: "live.rs".to_string(),
+                        size: 17,
+                        mtime: 1,
+                        sha: "sha-of-live".to_string(),
+                    },
+                ],
+                tsconfigs: TsConfigMap::default(),
+                crates: FxHashMap::default(),
+                js_stems: FxHashSet::default(),
+                truncated: None,
+            },
+            skipped: Vec::new(),
+            root: root.to_path_buf(),
+            canon_root: canon,
+            lazy: vec![true, true],
+        };
+        let mut cache = RecordingCache { puts: Vec::new() };
+        let extracted = extract_all(&mut state, &mut cache);
+        assert!(
+            !cache.puts.iter().any(|(p, _)| p == "gone.rs"),
+            "unreadable lazy entry must not poison facts cache: {:?}",
+            cache.puts
+        );
+        assert!(
+            cache.puts.iter().any(|(p, _)| p == "live.rs"),
+            "readable lazy entry should still be cached: {:?}",
+            cache.puts
+        );
+        assert!(
+            extracted.defs.iter().any(|d| d.name == "live"),
+            "readable lazy entry should still be extracted"
         );
     }
 }

@@ -686,6 +686,13 @@ pub(super) fn agy_reread_check_and_record_in(
     if size > AGY_REREAD_MAX_BYTES {
         return None;
     }
+    // Antigravity's default `read_file` window truncates at 46,080 bytes or 800 lines.
+    // Skip caching byte-truncated default reads so unseen ranges are never blocked.
+    const AGY_DEFAULT_READ_MAX_LINES: usize = 800;
+    const AGY_DEFAULT_READ_MAX_BYTES: u64 = 46_080;
+    if slice_range.is_none() && size > AGY_DEFAULT_READ_MAX_BYTES {
+        return None;
+    }
     let mtime_ns = u64::try_from(
         meta.modified()
             .ok()?
@@ -710,15 +717,24 @@ pub(super) fn agy_reread_check_and_record_in(
         prev.size == size
             && prev.mtime_ns == mtime_ns
             && mtime_ns.saturating_add(AGY_REREAD_RACY_NS) < prev.hashed_ns
+            && (slice_range.is_some() || prev.whole_read)
     });
-    let (content_hash, hashed_ns) = match trusted {
-        Some(prev) => (prev.content_hash.clone(), prev.hashed_ns),
+    let (content_hash, hashed_ns, effective_slice) = match trusted {
+        Some(prev) => (prev.content_hash.clone(), prev.hashed_ns, slice_range),
         None => {
             let bytes = fs::read(&file).ok()?;
             if bytes[..bytes.len().min(8192)].contains(&0) {
                 return None;
             }
-            (footnote_core::hash(&bytes), now_ns)
+            let effective_slice = if slice_range.is_none() {
+                let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+                let truncated = newlines > AGY_DEFAULT_READ_MAX_LINES
+                    || (newlines == AGY_DEFAULT_READ_MAX_LINES && !bytes.ends_with(b"\n"));
+                truncated.then_some((1, AGY_DEFAULT_READ_MAX_LINES as u64))
+            } else {
+                slice_range
+            };
+            (footnote_core::hash(&bytes), now_ns, effective_slice)
         }
     };
     let current_step = event["stepIdx"]
@@ -731,7 +747,7 @@ pub(super) fn agy_reread_check_and_record_in(
         && prev.content_hash == content_hash
     {
         prev.hashed_ns = hashed_ns;
-        match slice_range {
+        match effective_slice {
             None => {
                 if prev.whole_read
                     && current_step >= prev.step
@@ -804,8 +820,8 @@ pub(super) fn agy_reread_check_and_record_in(
             mtime_ns,
             content_hash,
             hashed_ns,
-            whole_read: slice_range.is_none(),
-            slices: slice_range
+            whole_read: effective_slice.is_none(),
+            slices: effective_slice
                 .map(|(start_line, end_line)| {
                     vec![AgyReadSlice {
                         step: current_step,
@@ -1612,5 +1628,77 @@ mod w4a_hook_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    fn agy_reread_does_not_mark_truncated_default_read_as_whole_file() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        // >800 lines, <= 46,080 bytes: default read covers lines 1..800 only.
+        let long_file = t.path().join("long.rs");
+        let content: String = (1..=900).map(|i| format!("let x{i} = {i};\n")).collect();
+        assert!(content.len() <= 46_080);
+        fs::write(&long_file, content).unwrap();
+
+        let call = |step: u64, start: Option<u64>, end: Option<u64>| {
+            let mut args = serde_json::Map::new();
+            args.insert("Path".into(), json!(long_file.to_string_lossy()));
+            if let Some(s) = start {
+                args.insert("StartLine".into(), json!(s));
+            }
+            if let Some(e) = end {
+                args.insert("EndLine".into(), json!(e));
+            }
+            let event = json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-truncated-default",
+                "stepIdx": step,
+                "toolCall": {"name": "read_file", "args": args}
+            });
+            let input = tool_input_object(&event).unwrap().clone();
+            agy_reread_check_and_record_in(&event, &input, &state)
+        };
+
+        assert!(
+            call(1, None, None).is_none(),
+            "initial default read allowed"
+        );
+        assert!(
+            call(2, Some(801), Some(900)).is_none(),
+            "unseen range past line 800 must stay allowed"
+        );
+        assert!(
+            call(3, Some(1), Some(800)).is_some(),
+            "already-read initial slice 1..800 still deduplicates"
+        );
+        assert!(
+            call(4, None, None).is_some(),
+            "repeating truncated default read still deduplicates"
+        );
+
+        // >46,080 bytes, <= 800 lines: default read is byte-truncated so caching is skipped.
+        let wide_file = t.path().join("wide.txt");
+        let wide_line = "a".repeat(200);
+        let wide_content: String = (0..250).map(|_| format!("{wide_line}\n")).collect();
+        assert!(wide_content.len() > 46_080);
+        fs::write(&wide_file, wide_content).unwrap();
+        let wide_ev = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-truncated-default",
+            "stepIdx": 5,
+            "toolCall": {"name": "read_file", "args": {"Path": wide_file.to_string_lossy()}}
+        });
+        let wide_input = tool_input_object(&wide_ev).unwrap().clone();
+        assert!(agy_reread_check_and_record_in(&wide_ev, &wide_input, &state).is_none());
+        let wide_slice = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-truncated-default",
+            "stepIdx": 6,
+            "toolCall": {"name": "read_file", "args": {"Path": wide_file.to_string_lossy(), "StartLine": 200, "EndLine": 250}}
+        });
+        let wide_slice_input = tool_input_object(&wide_slice).unwrap().clone();
+        assert!(agy_reread_check_and_record_in(&wide_slice, &wide_slice_input, &state).is_none());
     }
 }

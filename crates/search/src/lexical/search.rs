@@ -374,8 +374,15 @@ pub(super) fn tail_hits(
         tail.push((id, tokens(&indexed), tokens(&slug)));
     }
     let docs = searcher.total_num_docs()? + tail.len() as u64;
+    let has_url_terms = open.segments.has_url_terms
+        || (open.built_seq == 0 && tail.iter().any(|(_, _, url)| !url.is_empty()));
+    let fields: &[(Field, bool)] = if has_url_terms {
+        &[(open.body, false), (open.url, true)]
+    } else {
+        &[(open.body, false)]
+    };
     let mut stats = Vec::new();
-    for (field, url_field) in [(open.body, false), (open.url, true)] {
+    for &(field, url_field) in fields {
         let count = searcher.total_num_tokens(field)?
             + tail
                 .iter()
@@ -880,6 +887,104 @@ mod tests {
         assert!(
             actual.iter().position(|(id, _)| *id == 3).unwrap()
                 < actual.iter().position(|(id, _)| *id == 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn tail_hits_guards_url_scoring_by_has_url_terms_except_empty_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("pages");
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(
+            pages.join("urls.json"),
+            r#"{"2.md":"https://example.com/docs/guides/urlonlytoken/"}"#,
+        )
+        .unwrap();
+        let c = crate::store::open(&dir.path().join("tail_urls.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','memory:1','h1',1,'indexed','memory')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H1','1','alpha memory body')",
+            [],
+        )
+        .unwrap();
+        assert!(crate::lexical::sync(&c).unwrap().is_some());
+
+        // Source 2 introduces a URL slug while remaining in the un-flushed tail.
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,?1,?2,'h2',1,'indexed','utf8-v3')",
+            rusqlite::params![pages.to_str().unwrap(), pages.join("2.md").to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(2,'H2','1','plain guide text')",
+            [],
+        )
+        .unwrap();
+
+        let (schema, _id_field, body, url) = schema();
+        let index = Index::create_in_ram(schema);
+        index.tokenizers().register(ANALYZER, analyzer());
+        let mut writer: tantivy::IndexWriter = index.writer(15_000_000).unwrap();
+        writer.commit().unwrap();
+        let reader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+        let searcher = reader.searcher();
+        let open_populated = Open {
+            dir: PathBuf::new(),
+            db_path: None,
+            built_seq: 1,
+            db_id: None,
+            cipher_salt: None,
+            reader,
+            body,
+            url,
+            meta_stamp: None,
+            segments: SegmentCache {
+                id_cols: FxHashMap::default(),
+                has_url_terms: false,
+            },
+            has_sources: Some(true),
+        };
+        assert!(
+            tail_hits(
+                &c,
+                (&open_populated, &searcher),
+                2,
+                "urlonlytoken",
+                10,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_empty(),
+            "populated index with !has_url_terms must skip URL scoring in tail_hits"
+        );
+
+        let open_brand_new = Open {
+            built_seq: 0,
+            ..open_populated
+        };
+        let hits = tail_hits(
+            &c,
+            (&open_brand_new, &searcher),
+            2,
+            "urlonlytoken",
+            10,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![2],
+            "brand-new built_seq == 0 corpus must still score URL slugs in tail_hits"
         );
     }
 }

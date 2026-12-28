@@ -734,6 +734,25 @@ fn read_signature_floor(floor_file: &Path) -> Result<u64> {
         .context("the update signature floor file is corrupt; refusing update")
 }
 
+/// Advance `floor_file` monotonically under a sidecar lock so concurrent updates cannot roll the floor backward.
+fn advance_signature_floor(floor_file: &Path, ts: u64) -> Result<u64> {
+    let mut lock_name = floor_file.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_name);
+    let lock = footnote_core::state::open_lock_file(&lock_path)
+        .context("cannot open the update signature floor lock; refusing update")?;
+    lock.lock()
+        .context("cannot lock the update signature floor; refusing update")?;
+    let _guard = footnote_core::state::FileUnlockGuard(lock);
+    let current = read_signature_floor(floor_file)?;
+    let next = ts.max(current);
+    if next > current {
+        crate::atomic::write_bytes_atomic(floor_file, next.to_string().as_bytes())
+            .context("cannot persist the update signature floor; refusing update")?;
+    }
+    Ok(next)
+}
+
 fn download_attempt(
     state: &Path,
     release_api_url: &str,
@@ -874,8 +893,9 @@ fn download_attempt(
     })?;
     let (got, verified) = (fetched.sha256, fetched.checked);
     if let Some(ts) = verified.timestamp {
-        // Best effort: the floor only ever moves forward.
-        let _ = crate::atomic::write_bytes_atomic(&floor_file, ts.to_string().as_bytes());
+        seen.floor = advance_signature_floor(&floor_file, ts)
+            .map_err(AttemptError::Fatal)?
+            .max(seen.floor);
     }
     footnote_core::no_links(&to).map_err(AttemptError::Fatal)?;
     // Older downloads are not needed once a newer one is verified (even on cache hit).
@@ -2189,5 +2209,31 @@ mod tests {
         assert_eq!(out["installed"], "0.1.0");
         assert_eq!(out["latest"], "0.1.0");
         assert!(updates_is_clean(t.path()));
+    }
+
+    #[test]
+    fn advance_signature_floor_is_monotonic_and_propagates_errors() {
+        let t = tempfile::tempdir().unwrap();
+        let floor_file = t.path().join("update-signature-floor");
+
+        assert_eq!(
+            super::advance_signature_floor(&floor_file, 100).unwrap(),
+            100
+        );
+        assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "100");
+        assert_eq!(
+            super::advance_signature_floor(&floor_file, 50).unwrap(),
+            100
+        );
+        assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "100");
+        assert_eq!(
+            super::advance_signature_floor(&floor_file, 200).unwrap(),
+            200
+        );
+        assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "200");
+
+        let bad_dir = t.path().join("missing-parent");
+        let err = super::advance_signature_floor(&bad_dir.join("floor"), 300).unwrap_err();
+        assert!(format!("{err:#}").contains("floor"), "{err:#}");
     }
 }

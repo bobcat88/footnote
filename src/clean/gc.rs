@@ -391,6 +391,13 @@ fn orphan_graphs(dir: &Path, apply: bool, now: SystemTime) -> (Category, BTreeSe
             out.keep("link or not a regular file");
             continue;
         };
+        if ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+            let p = with_suffix(&db, suffix);
+            exists(&p) && plain_file(&p).is_none()
+        }) {
+            out.keep("link or not a regular file");
+            continue;
+        }
         // Read the times before opening: a reader can create an empty WAL.
         let wal = plain_file(&with_suffix(&db, "-wal")).filter(|m| m.len() > 0);
         let idle = older(&meta, ORPHAN_TTL, now) && wal.is_none_or(|m| older(&m, ORPHAN_TTL, now));
@@ -714,5 +721,40 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), before);
         sweep(dir.path(), true, SystemTime::now()).unwrap();
         assert!(fs::metadata(&path).unwrap().len() < before - 900_000);
+    }
+
+    #[test]
+    fn orphan_graph_with_linked_sidecar_is_kept_without_opening() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let code = state.join("code");
+            let orphan = code.join("orphan.db");
+            graph(&orphan, &dir.path().join("deleted"));
+            let target = dir.path().join("outside");
+            fs::create_dir_all(&target).unwrap();
+            let sidecar = with_suffix(&orphan, suffix);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&sidecar)
+                    .arg(&target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mklink /J failed for {suffix}");
+            }
+
+            let report = sweep(&state, true, SystemTime::now()).unwrap();
+            let cat = category(&report, "orphan_code_graphs");
+            assert_eq!(cat["count"], 0, "{suffix}: {report}");
+            assert_eq!(
+                cat["keep"]["link or not a regular file"], 1,
+                "{suffix}: {report}"
+            );
+            assert!(orphan.exists(), "{suffix}: orphan.db must remain");
+        }
     }
 }

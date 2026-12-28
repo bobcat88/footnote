@@ -641,9 +641,16 @@ fn scan_dir(
             let Ok(ft) = e.file_type() else { continue };
             let name = e.file_name().to_string_lossy().into_owned();
             if ft.is_dir() {
+                let Ok(m) = e.metadata() else { continue };
+                if footnote_core::is_link_meta(&m) {
+                    continue;
+                }
                 listed.insert(name, (0, 0, true));
             } else if ft.is_file() {
                 let Ok(m) = e.metadata() else { continue };
+                if footnote_core::is_link_meta(&m) {
+                    continue;
+                }
                 listed.insert(name, (m.len(), ts::mtime_ns(&m), false));
             }
         }
@@ -663,16 +670,26 @@ fn new_files(
     ig: &ignore::gitignore::Gitignore,
 ) -> Vec<String> {
     const MAX: usize = 500;
+    let start = root.join(rel);
+    if footnote_core::is_link(&start) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let canon_root = canon_root.to_path_buf();
-    let mut walk = ignore::WalkBuilder::new(root.join(rel));
+    let mut walk = ignore::WalkBuilder::new(start);
     walk.hidden(false)
         .follow_links(false)
+        .parents(false)
         .require_git(false)
         .git_global(false)
         .filter_entry(move |e| {
-            e.depth() == 0
-                || !e.file_type().is_some_and(|t| t.is_dir())
+            if e.depth() == 0 {
+                return true;
+            }
+            if footnote_core::is_link(e.path()) {
+                return false;
+            }
+            !e.file_type().is_some_and(|t| t.is_dir())
                 || !(e.file_name().to_string_lossy().starts_with('.')
                     || ts::is_skipped_dir(&e.file_name().to_string_lossy())
                     || ts::is_sibling_linked_worktree(e.path(), &canon_root))
@@ -734,5 +751,19 @@ mod cache_tests {
         remember_check(&mut cache, PathBuf::from("g5"), entry(Instant::now()));
         assert_eq!(cache.len(), MAX_CHECK_CACHE);
         assert!(cache.contains_key(Path::new("g3")));
+    }
+
+    #[test]
+    fn new_files_ignores_parent_gitignore_outside_root() {
+        let t = tempfile::tempdir().unwrap();
+        let outer = t.path();
+        std::fs::write(outer.join(".gitignore"), "ignored_by_parent.rs\n").unwrap();
+        let root = outer.join("repo");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/ignored_by_parent.rs"), "pub fn a() {}\n").unwrap();
+        let canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let ig = ts::load_footnote_ignore(&root);
+        let found = new_files(&root, &canon, "sub", &ig);
+        assert_eq!(found, vec!["sub/ignored_by_parent.rs"]);
     }
 }

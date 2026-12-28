@@ -198,7 +198,13 @@ pub(super) fn run_stale_anchors(
         }));
     }
     let read = crate::app::open(db, false)?;
-    sweep_with_conn(&read, state, root, project, code_db, fallback_to_cwd)
+    let sealed = crate::session_context::encrypted_store(db)
+        || footnote_search::store::is_encrypted_conn(&read);
+    let mut out = sweep_with_conn(&read, state, root, project, code_db, fallback_to_cwd)?;
+    if sealed {
+        out["stale"] = json!([]);
+    }
+    Ok(out)
 }
 
 pub(super) fn sweep_with_conn(
@@ -387,5 +393,31 @@ mod tests {
             super::registered_project_roots(&real),
             vec![("demo".to_string(), repo)]
         );
+    }
+
+    #[cfg(all(feature = "encryption", windows))]
+    #[test]
+    fn run_stale_anchors_redacts_stale_entries_for_sealed_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let store = crate::session_context::EncryptedStore::create(&state).unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut conn = crate::app::open(&store.db, true).unwrap();
+        let items = serde_json::json!([{
+            "text": "Sealed anchor secret text for regression test.",
+            "scope": "alpha",
+            "kind": "fact",
+            "tags": [],
+            "anchors": ["src/missing.rs"]
+        }]);
+        crate::memory::remember(&mut conn, &items, &[], "cli").unwrap();
+        drop(conn);
+
+        let report =
+            super::run_stale_anchors(&store.db, &state, Some(&repo), Some("alpha"), None, false)
+                .unwrap();
+        assert_eq!(report["counts"]["stale_memories"], 1, "{report}");
+        assert_eq!(report["stale"], serde_json::json!([]), "{report}");
     }
 }

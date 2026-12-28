@@ -778,13 +778,16 @@ fn analyze_segment(
             continue;
         }
         let words = &blk.toks;
+        if words
+            .first()
+            .is_some_and(|w| w.is_word && matches!(w.up.as_str(), "RETURN" | "XCTL" | "ABEND"))
+        {
+            cics_terminates_at_line.insert(blk.start_line);
+        }
         for k in 0..words.len() {
             let w = &words[k];
             if !w.is_word {
                 continue;
-            }
-            if matches!(w.up.as_str(), "RETURN" | "XCTL" | "ABEND") {
-                cics_terminates_at_line.insert(blk.start_line);
             }
             if w.up == "LABEL"
                 && words.get(k + 1).is_some_and(|p| p.is_other && p.raw == "(")
@@ -1406,6 +1409,39 @@ mod tests {
         assert!(
             !dead.contains(&"LIVE-PARA"),
             "LIVE-PARA should be reachable after conditional CICS RETURN, got {dead:?}"
+        );
+    }
+
+    #[test]
+    fn cics_handle_abend_label_allows_fallthrough_and_reaches_label() {
+        let src = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTHNDL.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           EXEC CICS HANDLE ABEND LABEL(ABEND-RTN) END-EXEC.
+       NEXT-PARA.
+           DISPLAY \"NEXT\".
+           STOP RUN.
+       ABEND-RTN.
+           DISPLAY \"ABEND\".
+           STOP RUN.
+       DEAD-PARA.
+           DISPLAY \"DEAD\".
+           STOP RUN.
+";
+        let dead = dead_names(src);
+        assert!(
+            !dead.contains(&"NEXT-PARA".to_string()),
+            "NEXT-PARA must be reachable by fall-through after HANDLE ABEND LABEL, got {dead:?}"
+        );
+        assert!(
+            !dead.contains(&"ABEND-RTN".to_string()),
+            "ABEND-RTN must be reachable via HANDLE ABEND LABEL, got {dead:?}"
+        );
+        assert!(
+            dead.contains(&"DEAD-PARA".to_string()),
+            "DEAD-PARA after STOP RUN must still be dead, got {dead:?}"
         );
     }
 
