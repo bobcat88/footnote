@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 
 mod execute;
 mod plan;
-pub mod shadow;
 mod state;
 
 pub(super) use self::plan::{ModelSyncPlan, PendingEntry, UnmatchedChunk, personal_chunk_set};

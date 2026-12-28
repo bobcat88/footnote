@@ -41,9 +41,9 @@ pub(super) fn filter_output_inner_with_secret_flag(
 ) -> String {
     match family {
         CommandFamily::CargoTest => filter_cargo_test(raw),
-        CommandFamily::CargoBuild => filter_cargo_build(raw),
-        CommandFamily::CBuild => filter_c_build(raw),
-        CommandFamily::CTest => filter_c_test(raw),
+        CommandFamily::CargoBuild => filter_cargo_build(raw, exit_code),
+        CommandFamily::CBuild => filter_c_build(raw, exit_code),
+        CommandFamily::CTest => filter_c_test(raw, exit_code),
         CommandFamily::TestRunner => filter_test_runner_with_exit(raw, exit_code),
         CommandFamily::Git => filter_git(subcommand, raw),
         CommandFamily::Search => filter_search(raw),
@@ -180,10 +180,16 @@ pub(super) fn strip_ansi(s: &str) -> String {
 }
 
 /// `s` without ANSI escapes; borrowed (no copy) when it has none.
-pub(super) fn strip_ansi_cow(s: &str) -> std::borrow::Cow<'_, str> {
+/// Strips CSI sequences (including private-mode `?` and colon SGR `:`) and OSC-8 hyperlinks (BEL or ST terminated).
+pub fn strip_ansi_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(s);
+    }
     static ANSI_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let Some(rx) = ANSI_RE
-        .get_or_init(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").ok())
+        .get_or_init(|| {
+            Regex::new(r"\x1b(?:\[[0-9;?:]*[A-Za-z]|\]8;;[^\x07\x1b]*(?:\x07|\x1b\\))").ok()
+        })
         .as_ref()
     else {
         return std::borrow::Cow::Borrowed(s);
@@ -290,7 +296,7 @@ pub(super) fn first_wac_block(clean: &str) -> Option<String> {
     Some(kept.join("\n"))
 }
 
-pub(super) fn filter_cargo_build(raw: &str) -> String {
+pub(super) fn filter_cargo_build(raw: &str, exit_code: Option<i32>) -> String {
     let clean = strip_ansi(raw);
     if let Some(wac) = first_wac_block(&clean) {
         return wac;
@@ -299,10 +305,12 @@ pub(super) fn filter_cargo_build(raw: &str) -> String {
     let mut compiled = 0usize;
     let mut in_diag = false;
     let mut in_caused_by = false;
+    let mut saw_error = false;
 
     for line in clean.lines() {
         let trimmed = line.trim();
         if in_caused_by_chain(line, trimmed, &mut in_caused_by) {
+            saw_error = true;
             kept.push(line.to_string());
             in_diag = false;
             continue;
@@ -322,6 +330,9 @@ pub(super) fn filter_cargo_build(raw: &str) -> String {
             continue;
         }
         if is_rustc_diag_start(trimmed) {
+            if trimmed.starts_with("error[") || trimmed.starts_with("error:") {
+                saw_error = true;
+            }
             in_diag = true;
             kept.push(line.to_string());
             continue;
@@ -331,23 +342,37 @@ pub(super) fn filter_cargo_build(raw: &str) -> String {
             continue;
         }
         in_diag = false;
-        if trimmed.starts_with("Finished ")
-            || trimmed.starts_with("error")
+        let is_err = trimmed.starts_with("error")
             || trimmed.contains("could not compile")
             || trimmed.contains("aborting due to")
+            || trimmed.starts_with("Caused by:");
+        if is_err
+            || trimmed.starts_with("Finished ")
             || trimmed.contains("generated ")
-            || trimmed.starts_with("Caused by:")
             || trimmed.starts_with("note:")
         {
+            if is_err {
+                saw_error = true;
+            }
             kept.push(line.to_string());
         }
     }
 
-    if kept.is_empty() && compiled > 0 {
-        return format!("cargo: ok ({compiled} crates)");
+    let failed = exit_code.is_some_and(|code| code != 0);
+    if kept.is_empty() {
+        if failed {
+            return cap_failed_tail(raw);
+        }
+        if compiled > 0 {
+            return format!("cargo: ok ({compiled} crates)");
+        }
+        return raw.to_string();
     }
     if compiled > 0 && !kept.iter().any(|l| l.starts_with("Finished ")) {
         kept.insert(0, format!("cargo: {compiled} crates compiled/checked"));
+    }
+    if failed && !saw_error {
+        kept.push(cap_failed_tail(raw));
     }
     kept.join("\n")
 }
@@ -486,6 +511,20 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
 
 /// Test-runner summaries stay under this many bytes: a head and a tail around a marker for the cut middle.
 const TEST_RUNNER_MAX_BYTES: usize = 2_400;
+
+/// Capped tail of raw output when a build or test command failed and the filter kept no error line.
+pub(super) fn cap_failed_tail(text: &str) -> String {
+    if text.len() <= TEST_RUNNER_MAX_BYTES {
+        return text.to_string();
+    }
+    let start = text.ceil_char_boundary(text.len().saturating_sub(TEST_RUNNER_MAX_BYTES));
+    let aligned = text[start..]
+        .find('\n')
+        .map(|i| start + i + 1)
+        .filter(|&pos| pos < text.len() && !text[pos..].trim().is_empty())
+        .unwrap_or(start);
+    format!("[... earlier output truncated ...]\n{}", &text[aligned..])
+}
 
 fn cap_test_runner_output(joined: String) -> String {
     if joined.len() <= TEST_RUNNER_MAX_BYTES {

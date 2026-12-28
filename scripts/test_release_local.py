@@ -156,10 +156,21 @@ class TestReleaseLocal(unittest.TestCase):
         self.assertLess(
             next(i for i, c in enumerate(recorded) if "PUT" in c), recorded.index(wiki)
         )
-        create_cmds = [c for c in recorded if c[:3] == ["glab", "release", "create"]]
+        create_cmds = [
+            c
+            for c in recorded
+            if c[:2] == ["glab", "api"]
+            and "POST" in c
+            and any(a.endswith("/releases") for a in c)
+        ]
         self.assertEqual(len(create_cmds), 1)
-        self.assertEqual(create_cmds[0][:6], ["glab", "release", "create", tag, "--name", tag])
-        self.assertEqual(len(create_cmds[0]), 8)
+        self.assertEqual(len(gitlab.created_payloads), 1)
+        self.assertEqual(gitlab.created_payloads[0]["tag_name"], tag)
+        self.assertEqual(gitlab.created_payloads[0]["name"], tag)
+        self.assertEqual(
+            [link["name"] for link in gitlab.created_payloads[0]["assets"]["links"]],
+            ["footnote.zip"],
+        )
         self.assertEqual(gitlab.uploads, ["publisher.txt", "footnote.zip"])
         self.assertEqual(list(gitlab.links), ["footnote.zip"])
 
@@ -1554,6 +1565,7 @@ class FakeGitLab:
         self.links: dict[str, dict] = {}
         self.pipelines: list[dict] = []
         self.uploads: list[str] = []
+        self.created_payloads: list[dict] = []
         self.fail_once: set[str] = set()
         self.exists = False
         self.lock = threading.Lock()
@@ -1564,7 +1576,7 @@ class FakeGitLab:
 
     def _call(self, cmd):
         if cmd[:3] == ["glab", "release", "view"]:
-            return _ok(cmd, code=0 if self.exists else 1)
+            return _ok(cmd, code=0 if self.exists else 1, stderr="" if self.exists else "404 Not Found")
         if cmd[:3] == ["glab", "release", "create"]:
             self.exists = True
             return _ok(cmd)
@@ -1594,6 +1606,18 @@ class FakeGitLab:
         if "/packages?" in endpoint:
             found = [{"id": 7, "name": "footnote", "version": self.tag[1:]}] if self.files else []
             return _ok(cmd, json.dumps(found))
+        if endpoint.endswith("/releases") and method == "POST":
+            body = json.loads(Path(cmd[cmd.index("--input") + 1]).read_text(encoding="utf-8"))
+            self.exists = True
+            self.created_payloads.append(body)
+            for link in body.get("assets", {}).get("links", []):
+                self.links[link["name"]] = {
+                    "name": link["name"],
+                    "url": link["url"],
+                    "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{self.tag}/downloads"
+                    + link["direct_asset_path"],
+                }
+            return _ok(cmd, json.dumps({"tag_name": body.get("tag_name")}))
         if endpoint.endswith("/assets/links"):
             fields = dict(cmd[i + 1].split("=", 1) for i, a in enumerate(cmd) if a == "-f")
             self.links[fields["name"]] = {
@@ -1604,6 +1628,8 @@ class FakeGitLab:
             }
             return _ok(cmd, "{}")
         if endpoint.endswith(f"/releases/{self.tag}"):
+            if not self.exists:
+                return _ok(cmd, code=1, stderr="404 Not Found")
             return _ok(cmd, json.dumps({"assets": {"links": list(self.links.values())}}))
         raise AssertionError(f"unexpected cmd: {cmd}")
 
@@ -1774,6 +1800,129 @@ class TestReleaseProvenance(unittest.TestCase):
         ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
         self.assertIn('"${PKG}/publisher.txt"', ci)
         self.assertLess(ci.index('"${PKG}/publisher.txt"'), ci.index('--upload-file "$f" "${PKG}/${name}"'))
+
+    def test_gitlab_failed_upload_leaves_no_release_create_call(self) -> None:
+        tag = "v0.43.0"
+        gl = FakeGitLab(tag)
+        recorded: list[list[str]] = []
+        good = self.put("good.zip", b"good")
+        bad = self.put("bad.zip", b"bad")
+        notes = self.put("notes.md", b"notes\n")
+
+        def runner(cmd, **kwargs):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["glab", "api"] and "PUT" in cmd and any(a.endswith("/bad.zip") for a in cmd):
+                return _ok(cmd, code=1, stderr="500 Internal Server Error")
+            return gl(cmd)
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "failed uploading bad.zip"):
+            release_local._publish_gitlab_release(
+                self.tmp, tag, [good, bad], notes, runner=runner, sleep_fn=lambda _: None, max_attempts=2
+            )
+        self.assertFalse(gl.exists)
+        self.assertEqual(gl.created_payloads, [])
+        self.assertFalse(
+            any(c[:2] == ["glab", "api"] and "POST" in c and any(a.endswith("/releases") for a in c) for c in recorded)
+        )
+
+    def test_gitlab_release_create_carries_every_asset_link(self) -> None:
+        tag = "v0.43.0"
+        gl = FakeGitLab(tag)
+        exe = self.put("Footnote-Setup-0.43.0-x64.exe", b"exe")
+        sha = self.put("Footnote-Setup-0.43.0-x64.exe.sha256", b"sha")
+        sig = self.put("Footnote-Setup-0.43.0-x64.exe.sig", b"sig")
+        notes = self.put("notes.md", b"release notes\n")
+        release_local._publish_gitlab_release(
+            self.tmp, tag, [exe, sha, sig], notes, runner=gl, sleep_fn=lambda _: None
+        )
+        self.assertTrue(gl.exists)
+        self.assertEqual(len(gl.created_payloads), 1)
+        payload = gl.created_payloads[0]
+        self.assertEqual(payload["tag_name"], tag)
+        self.assertEqual(payload["name"], tag)
+        self.assertEqual(payload["description"], "release notes\n")
+        links = payload["assets"]["links"]
+        self.assertEqual([link["name"] for link in links], [exe.name, sha.name, sig.name])
+        self.assertEqual([link["link_type"] for link in links], ["package", "other", "other"])
+        base = f"{release_local.GENERIC_PACKAGE_URL}/0.43.0"
+        for link in links:
+            self.assertEqual(link["url"], f"{base}/{link['name']}")
+            self.assertEqual(link["direct_asset_path"], f"/{link['name']}")
+
+    def test_package_and_sign_resume_reuses_valid_v2_signatures(self) -> None:
+        out = self.put("out/Footnote-Setup-0.43.0-x64.exe", b"exe-bytes").parent
+        exe = out / "Footnote-Setup-0.43.0-x64.exe"
+        v2_sig_bytes = b"footnote-sig-v2\nkey_id=00\nasset=Footnote-Setup-0.43.0-x64.exe\nversion=0.43.0\ntimestamp=1\nsha256=00\nsig=00\n"
+        exe_sig = out / f"{exe.name}.sig"
+        exe_sig.write_bytes(v2_sig_bytes)
+        key = self.put("key.hex", b"placeholder")
+        signed_files: list[str] = []
+
+        def runner(cmd, **kwargs):
+            if "--verify" in cmd:
+                return _ok(cmd)
+            if "--key-file" in cmd:
+                for i, arg in enumerate(cmd):
+                    if arg == "--file":
+                        target = Path(cmd[i + 1])
+                        signed_files.append(target.name)
+                        target.with_name(target.name + ".sig").write_bytes(b"footnote-sig-v2\nnew\n")
+                return _ok(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        # 1. With an already-valid v2 sig, resume does not re-sign it and leaves bytes identical.
+        assets = release_local.package_and_sign(
+            ROOT, "0.43.0", out, key, dry_run=False, resume=True, runner=runner
+        )
+        self.assertEqual(signed_files, [])
+        self.assertEqual(exe_sig.read_bytes(), v2_sig_bytes)
+        self.assertIn(exe_sig, assets)
+
+        # 2. If the sig is v1 (not v2), resume re-signs it.
+        exe_sig.write_bytes(b"footnote-sig-v1\nkey_id=00\n")
+        release_local.package_and_sign(
+            ROOT, "0.43.0", out, key, dry_run=False, resume=True, runner=runner
+        )
+        self.assertEqual(signed_files, [exe.name])
+        self.assertEqual(exe_sig.read_bytes(), b"footnote-sig-v2\nnew\n")
+
+    def test_gitlab_refuses_overwriting_different_binary_on_public_release(self) -> None:
+        tag = "v0.43.0"
+        gl = FakeGitLab(tag)
+        gl.exists = True
+        gl.files = {"app.exe": b"original-binary", "app.exe.sig": b"old-sig"}
+        exe = self.put("app.exe", b"tampered-binary")
+        sig = self.put("app.exe.sig", b"new-sig")
+        notes = self.put("notes.md", b"notes\n")
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "refusing to overwrite already-published asset app.exe"):
+            release_local._publish_gitlab_release(self.tmp, tag, [exe, sig], notes, runner=gl, sleep_fn=lambda _: None)
+        self.assertEqual(gl.uploads, [])
+        self.assertEqual(gl.files["app.exe"], b"original-binary")
+
+        # Updating only a .sig file on an existing release is still allowed.
+        same_exe = self.put("same/app.exe", b"original-binary")
+        release_local._publish_gitlab_release(self.tmp, tag, [same_exe, sig], notes, runner=gl, sleep_fn=lambda _: None)
+        self.assertEqual(gl.uploads, ["app.exe.sig"])
+        self.assertEqual(gl.files["app.exe.sig"], b"new-sig")
+
+    def test_gitlab_release_lookup_error_fails_closed_before_upload(self) -> None:
+        tag = "v0.43.0"
+        gl = FakeGitLab(tag)
+        gl.exists = True
+        gl.files = {"app.exe": b"original-binary"}
+        exe = self.put("app.exe", b"tampered-binary")
+        notes = self.put("notes.md", b"notes\n")
+
+        def runner(cmd, **kwargs):
+            if cmd[:2] == ["glab", "api"] and any(a.endswith(f"/releases/{tag}") for a in cmd):
+                return _ok(cmd, code=1, stderr="502 Bad Gateway")
+            return gl(cmd)
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "502 Bad Gateway"):
+            release_local._publish_gitlab_release(self.tmp, tag, [exe], notes, runner=runner, sleep_fn=lambda _: None)
+        self.assertEqual(gl.uploads, [])
+        self.assertEqual(gl.files["app.exe"], b"original-binary")
 
     def test_github_publish_refuses_a_digest_mismatch_after_upload(self) -> None:
         asset = self.put("a.bin", b"content")

@@ -97,6 +97,8 @@ def _safe_http_url(url: str) -> str:
 
 def build_html_report(repo: str, scored: list[ScoredIssue], wave: list[dict]) -> str:
     """Render a self-contained offline 2D Value x Speed scatter matrix HTML report."""
+    scored = [it for it in scored if not it.confidential]
+    wave = [entry for entry in wave if not entry["issue"].confidential]
     wave_slots = {entry["issue"].number: entry["slot"] for entry in wave}
     payload = []
     for it in scored:

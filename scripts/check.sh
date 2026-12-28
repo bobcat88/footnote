@@ -484,6 +484,8 @@ if [[ $MODE == "fast" ]]; then
       fi
     fi
     cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
+    # tauri::generate_context! needs the frontend folder at compile time, for clippy as for the tests.
+    mkdir -p apps/launcher/dist
     launcher_cargo cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
   fi
   if [[ -n $CHANGED_PACKAGES ]]; then
@@ -518,6 +520,8 @@ fi
 if [[ $MODE == "launcher-only" ]]; then
   step launcher
   cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
+  # tauri::generate_context! needs the frontend folder at compile time, for clippy as for the tests.
+  mkdir -p apps/launcher/dist
   launcher_cargo cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
   if command -v node >/dev/null 2>&1; then
     run_launcher_js_checks
@@ -525,7 +529,6 @@ if [[ $MODE == "launcher-only" ]]; then
     printf '%s\n' 'node not found: install Node 22 or newer so the Launcher lint, tests and site build can run' >&2
     exit 1
   fi
-  mkdir -p apps/launcher/dist
   case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*|Darwin*)
       launcher_cargo cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
@@ -574,6 +577,7 @@ if [[ $MODE == "full" ]]; then
   cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
   cargo_retry cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
   cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+  cargo_retry cargo clippy --locked -p footnote --features ort-dynamic,mimalloc,metrics -- -D warnings
 else
   # Scoped alternate-feature clippy on the root crate. ALT_FEATURES (gate_scope.py) names the passes that compile a
   # changed file: all four, unless every change stays inside crates that a pass does not build.

@@ -1772,18 +1772,29 @@ fn known_args(name: &str, args: &Value) -> Result<()> {
     check(&tool["inputSchema"], args, "", unlisted)
 }
 
-/// Validate `args["root"]` (or `session_root` when omitted/null) and reject symlinks without
-/// canonicalizing so callers preserve the caller's path form (e.g., `footnote_pack`).
+/// Validate `args["root"]` (or `session_root` when omitted/null) and reject remote/device paths and
+/// symlinks without canonicalizing so callers preserve the caller's path form (e.g., `footnote_pack`).
 pub(crate) fn parse_mcp_root(args: &Value, session_root: Option<&Path>) -> Result<PathBuf> {
+    parse_mcp_root_with(args, session_root, footnote_core::path_map::map_host_path)
+}
+
+fn parse_mcp_root_with(
+    args: &Value,
+    session_root: Option<&Path>,
+    map_path: impl FnOnce(&str) -> String,
+) -> Result<PathBuf> {
     let raw_root = match args.get("root") {
         None | Some(Value::Null) => session_root.map(Path::to_path_buf).ok_or_else(|| {
             anyhow::anyhow!("`root` is required when the MCP session has no bound project root")
         })?,
         Some(Value::String(r)) if !r.trim().is_empty() && r.len() <= 512 => {
-            PathBuf::from(footnote_core::path_map::map_host_path(r.trim()))
+            PathBuf::from(map_path(r.trim()))
         }
         _ => bail!("`root` must be a bounded string path"),
     };
+    if crate::records::is_remote_or_device(&raw_root) {
+        bail!("`root` must be a local folder; UNC and device paths are refused");
+    }
     footnote_core::no_links(&raw_root)?;
     Ok(raw_root)
 }
@@ -2972,6 +2983,7 @@ fn trusted_model(
     conn: Option<&Connection>,
     reader: &mut Option<app::reader_pool::Reader>,
 ) -> Result<app::SearchModel> {
+    const UNTRUSTED_MODEL: &str = "`model` must name an installed model (`footnote models list`) or a model folder this database already has vectors from";
     let models = crate::models::models_dir(&crate::state::state_dir()?);
     let is_name = !given.contains(['/', '\\']) && given != "." && given != "..";
     let path = if is_name {
@@ -2979,6 +2991,9 @@ fn trusted_model(
     } else {
         PathBuf::from(given)
     };
+    if crate::records::is_remote_or_device(&path) {
+        bail!("{UNTRUSTED_MODEL}");
+    }
     let inside = match (std::fs::canonicalize(&models), std::fs::canonicalize(&path)) {
         (Ok(root), Ok(p)) => p != root && p.starts_with(&root),
         _ => false,
@@ -3001,9 +3016,7 @@ fn trusted_model(
             return Ok((path, Some(model)));
         }
     }
-    bail!(
-        "`model` must name an installed model (`footnote models list`) or a model folder this database already has vectors from"
-    )
+    bail!("{UNTRUSTED_MODEL}")
 }
 
 #[cfg(all(test, feature = "memory"))]

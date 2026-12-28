@@ -1029,5 +1029,159 @@ class MergedOutcomeTests(unittest.TestCase):
         self.assertEqual(mock_fetch.call_count, 2)
 
 
+class ConfidentialVisibilityTests(unittest.TestCase):
+    def _sample_issues(self) -> list[dict]:
+        return [
+            {
+                **make_issue(10, "Secret bug", ["bug", "security", "val:5", "spd:5", "conf:high"], "secret body text"),
+                "confidential": True,
+            },
+            {
+                **make_issue(11, "Secret untriaged", ["story", "memory"], "secret untriaged body"),
+                "confidential": True,
+            },
+            make_issue(12, "Public runnable", ["story", "search", "val:4", "spd:4", "conf:high"], "public body text"),
+            make_issue(13, "Public blocked by secret", ["story", "code", "val:5", "spd:4", "conf:high"], "Depends: #10"),
+            make_issue(14, "Public untriaged", ["story", "hooks"], "public untriaged body"),
+        ]
+
+    def test_normalize_issue_carries_confidential(self) -> None:
+        pub = normalize_issue({"iid": 1, "title": "Pub", "labels": []})
+        self.assertIs(pub["confidential"], False)
+        sec = normalize_issue({"iid": 2, "title": "Sec", "labels": [], "confidential": True})
+        self.assertIs(sec["confidential"], True)
+
+    def test_default_hides_confidential_across_outputs_and_drops_body(self) -> None:
+        issues = self._sample_issues()
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "issues.json"
+            input_path.write_text(json.dumps(issues), encoding="utf-8")
+            html_path = Path(tmp) / "matrix.html"
+
+            # Table output (all + inactive)
+            code, out, err = _run_cli(["backlog_rank.py", "--input", str(input_path), "--all", "--include-inactive"])
+            self.assertEqual(code, 0)
+            self.assertNotIn("Secret bug", out)
+            self.assertNotIn("Secret untriaged", out)
+            self.assertIn("Public runnable", out)
+            self.assertIn("Public blocked by secret", out)
+            self.assertIn("dep-blocked", out)
+            self.assertIn("2 confidential issue(s) hidden", err)
+
+            # JSON outputs: --all, --tiers, --pick, --untriaged
+            for extra in (
+                ["--all", "--include-inactive"],
+                ["--tiers"],
+                ["--pick", "4"],
+                ["--untriaged"],
+            ):
+                code, out, err = _run_cli(["backlog_rank.py", "--input", str(input_path), *extra, "--format", "json"])
+                self.assertEqual(code, 0)
+                rows = json.loads(out)
+                nums = {r["number"] for r in rows}
+                self.assertNotIn(10, nums, f"secret #10 leaked in {extra}")
+                self.assertNotIn(11, nums, f"secret #11 leaked in {extra}")
+                for r in rows:
+                    self.assertNotIn("body", r, f"body leaked in {extra}")
+                self.assertIn("2 confidential issue(s) hidden", err)
+
+                if extra == ["--all", "--include-inactive"]:
+                    by_num = {r["number"]: r for r in rows}
+                    self.assertEqual(by_num[13]["status"], "dep-blocked")
+                    self.assertEqual(by_num[13]["open_deps"], [10])
+                elif extra == ["--untriaged"]:
+                    self.assertEqual(nums, {14})
+
+            # Text outputs: --tiers, --pick, --untriaged
+            for extra in (["--tiers"], ["--pick", "4"], ["--untriaged"]):
+                code, out, err = _run_cli(["backlog_rank.py", "--input", str(input_path), *extra])
+                self.assertEqual(code, 0)
+                self.assertNotIn("Secret bug", out)
+                self.assertNotIn("Secret untriaged", out)
+                self.assertIn("2 confidential issue(s) hidden", err)
+
+            # HTML report via CLI
+            code, _out, err = _run_cli(["backlog_rank.py", "--input", str(input_path), "--html", str(html_path)])
+            self.assertEqual(code, 0)
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertNotIn("Secret bug", html_text)
+            self.assertNotIn("Secret untriaged", html_text)
+            self.assertNotIn("secret body text", html_text)
+            self.assertIn("Public runnable", html_text)
+            self.assertIn("2 confidential issue(s) hidden", err)
+
+        # HTML report defense-in-depth when called directly with confidential ScoredIssues
+        scored, _ = compute_scores(issues)
+        wave = pick_wave(scored, 4, "3+1")
+        direct_html = build_html_report("example/repo", scored, wave)
+        self.assertNotIn("Secret bug", direct_html)
+        self.assertNotIn("Secret untriaged", direct_html)
+        self.assertIn("Public runnable", direct_html)
+
+    def test_include_confidential_shows_issues_and_still_drops_body(self) -> None:
+        issues = self._sample_issues()
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "issues.json"
+            input_path.write_text(json.dumps(issues), encoding="utf-8")
+
+            for extra, expect_num in (
+                (["--all", "--include-inactive"], 10),
+                (["--tiers"], 10),
+                (["--pick", "4"], 10),
+                (["--untriaged"], 11),
+            ):
+                code, out, err = _run_cli(
+                    ["backlog_rank.py", "--input", str(input_path), "--include-confidential", *extra, "--format", "json"]
+                )
+                self.assertEqual(code, 0)
+                rows = json.loads(out)
+                nums = {r["number"] for r in rows}
+                self.assertIn(expect_num, nums, f"#{expect_num} missing with --include-confidential in {extra}")
+                for r in rows:
+                    self.assertNotIn("body", r, f"body leaked with --include-confidential in {extra}")
+                self.assertNotIn("confidential issue(s) hidden", err)
+
+    def test_include_confidential_refused_with_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "issues.json"
+            input_path.write_text(json.dumps(self._sample_issues()), encoding="utf-8")
+            html_path = Path(tmp) / "matrix.html"
+            with self.assertRaises(SystemExit) as ctx:
+                _run_cli(
+                    [
+                        "backlog_rank.py",
+                        "--input",
+                        str(input_path),
+                        "--include-confidential",
+                        "--html",
+                        str(html_path),
+                    ]
+                )
+            self.assertIn("--include-confidential", str(ctx.exception))
+            self.assertIn("--html", str(ctx.exception))
+            self.assertFalse(html_path.exists())
+
+    def test_apply_json_works_on_confidential_issues(self) -> None:
+        from backlog_rank import apply_triage_json
+
+        issues = [
+            {
+                **make_issue(99, "Secret issue", ["story", "security"], "secret desc"),
+                "confidential": True,
+            }
+        ]
+        client = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "triage.json"
+            plan_path.write_text(json.dumps({"99": {"val": 5, "spd": 4, "conf": "high"}}), encoding="utf-8")
+            updated, skipped = apply_triage_json("example/repo", plan_path, issues, dry_run=False, client=client)
+        self.assertEqual((updated, skipped), (1, 0))
+        client.request.assert_called_once_with(
+            "PUT",
+            "/projects/example%2Frepo/issues/99",
+            {"add_labels": "conf:high,spd:4,val:5"},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

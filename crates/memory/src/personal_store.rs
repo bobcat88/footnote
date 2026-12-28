@@ -51,9 +51,9 @@ fn remove_partial(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
-/// A creation that crashed between writing its key and its `ready` marker (#131): no marker, only files creation writes, none
-/// touched for two minutes (so a creation still running in another process is left alone). Its key is deleted from the
-/// credential store and the folder removed, so the next attempt starts clean. A completed store is never touched.
+/// A creation that crashed between writing its key and its `ready` marker (#131): no marker, only files creation writes, no
+/// non-empty `memory.db` (#1175), and none touched for two minutes (so a creation still running in another process is left alone).
+/// Its key is deleted from the credential store and the folder removed, so the next attempt starts clean. A completed store is never touched.
 fn abandon_unfinished(dir: &Path, keys: &impl Keys) -> Result<()> {
     abandon_unfinished_at(dir, keys, std::time::SystemTime::now())
 }
@@ -86,7 +86,15 @@ fn abandon_unfinished_at(dir: &Path, keys: &impl Keys, now: std::time::SystemTim
                 dir.display()
             );
         }
-        if fs::symlink_metadata(e.path())?.modified()? > recent {
+        let meta = fs::symlink_metadata(e.path())?;
+        // A missing `ready` marker beside a non-empty database could be a damaged live store, not a crash (#1175).
+        if name == DB && meta.is_file() && meta.len() > 0 {
+            bail!(
+                "{} is missing its ready marker but still holds a non-empty {DB}; refusing to remove it or its key. Back it up and remove the folder manually if this was a failed creation",
+                dir.display()
+            );
+        }
+        if meta.modified()? > recent {
             bail!(
                 "{} is being created by another process; try again in two minutes",
                 dir.display()
@@ -491,6 +499,43 @@ mod tests {
         assert!(err.contains("link"), "{err}");
         assert!(fs::symlink_metadata(dir.join(DB)).is_ok(), "link kept");
         assert_eq!(fs::read_to_string(&outside).unwrap(), "not ours");
+    }
+
+    #[test]
+    fn missing_ready_marker_with_non_empty_db_survives_init_and_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("personal");
+        let backup = tmp.path().join("backup.db");
+        let keys = FixtureKeys::default();
+        let token = create_new_with(&dir, &keys).unwrap();
+        let key = recovery::decode(&token).unwrap();
+        footnote_search::store::copy_encrypted(&dir.join(DB), &backup, &key).unwrap();
+        let id = read_exact_file::<16>(&dir.join(KEY_ID)).unwrap();
+        let db_bytes = fs::read(dir.join(DB)).unwrap();
+        assert!(!db_bytes.is_empty());
+
+        fs::remove_file(dir.join(MARKER)).unwrap();
+        age(&dir.join(KEY_ID), 3600);
+        age(&dir.join(DB), 3600);
+
+        let init_err = create_new_with(&dir, &keys).unwrap_err().to_string();
+        assert!(init_err.contains(DB), "{init_err}");
+        assert!(init_err.contains("remove the folder manually"), "{init_err}");
+        assert_eq!(fs::read(dir.join(DB)).unwrap(), db_bytes);
+        assert_eq!(fs::read(dir.join(KEY_ID)).unwrap(), id);
+        assert_eq!(keys.load(&id).unwrap().as_deref(), Some(&*key));
+
+        let restore_err = restore_new_with(&dir, &backup, &token, &keys)
+            .unwrap_err()
+            .to_string();
+        assert!(restore_err.contains(DB), "{restore_err}");
+        assert!(
+            restore_err.contains("remove the folder manually"),
+            "{restore_err}"
+        );
+        assert_eq!(fs::read(dir.join(DB)).unwrap(), db_bytes);
+        assert_eq!(fs::read(dir.join(KEY_ID)).unwrap(), id);
+        assert_eq!(keys.load(&id).unwrap().as_deref(), Some(&*key));
     }
 
     // Windows only: its `SystemTime` starts in 1601, so a representable instant can sit inside the 120 s window.

@@ -22,7 +22,11 @@ def decide(**kw):
 
 class Decide(unittest.TestCase):
     def test_docs_only_needs_no_run(self):
-        self.assertEqual(decide(changed=["CHANGELOG.md", "docs/adr/0002-x.md"], behind_main=True, dirty=True), 0)
+        self.assertEqual(decide(changed=["CHANGELOG.md", "docs/adr/0002-x.md"], behind_main=True, dirty=False), 0)
+
+    def test_docs_only_refuses_other_commit_or_dirty_tree(self):
+        self.assertEqual(decide(changed=["docs/a.md"], head="b" * 40), 1)
+        self.assertEqual(decide(changed=["docs/a.md"], dirty=True), 1)
 
     def test_docs_only_with_failing_hygiene_is_refused(self):
         code, msg = pp.decide(SHA, changed=["docs/a.md"], behind_main=False, tree="t1", passed=set(), head=SHA,

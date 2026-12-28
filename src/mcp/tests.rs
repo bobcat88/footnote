@@ -3400,3 +3400,52 @@ fn lean_find_keeps_the_skipped_count() {
         300
     );
 }
+
+#[test]
+fn parse_mcp_root_and_trusted_model_refuse_remote_and_device_paths() {
+    let remote_paths = [
+        r"\\192.0.2.1\share",
+        "//192.0.2.1/share",
+        r"\\?\UNC\server\share",
+        r"\\.\pipe\foo",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let missing_db = dir.path().join("missing.db");
+    let expected_model_err = "`model` must name an installed model (`footnote models list`) or a model folder this database already has vectors from";
+
+    for remote in remote_paths {
+        let root_err = parse_mcp_root(&json!({ "root": remote }), None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            root_err, "`root` must be a local folder; UNC and device paths are refused",
+            "parse_mcp_root({remote})"
+        );
+
+        let mut reader = None;
+        let model_err = trusted_model(&missing_db, remote, None, &mut reader)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(model_err, expected_model_err, "trusted_model({remote})");
+    }
+
+    // A local verbatim drive path (e.g. `\\?\C:\...` from canonicalize on Windows) is allowed.
+    let canonical = dir.path().canonicalize().unwrap();
+    assert!(!crate::records::is_remote_or_device(&canonical));
+    assert_eq!(
+        parse_mcp_root(&json!({ "root": canonical }), None).unwrap(),
+        canonical
+    );
+    #[cfg(windows)]
+    {
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    // A UNC path mapped to a local folder before the guard still passes.
+    let local_target = dir.path().to_string_lossy().into_owned();
+    let mapped = parse_mcp_root_with(&json!({ "root": r"\\server\share\proj" }), None, |_| {
+        local_target.clone()
+    })
+    .unwrap();
+    assert_eq!(mapped, dir.path());
+}

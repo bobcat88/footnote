@@ -99,6 +99,16 @@ class ParallelJobs(unittest.TestCase):
         self.assertLess(rust.index("mkdir -p apps/launcher/dist"), rust.index("cargo clippy"))
         self.assertLess(rust.index("cargo clippy"), rust.index("cargo test"))
 
+    def test_launcher_dist_created_before_clippy_in_fast_and_launcher_only(self) -> None:
+        fast_start = SCRIPT.index('if [[ $MODE == "fast" ]]; then')
+        fast_end = SCRIPT.index('if [[ $MODE == "launcher-only" ]]; then', fast_start)
+        fast = SCRIPT[fast_start:fast_end]
+        self.assertLess(fast.index("mkdir -p apps/launcher/dist"), fast.index("cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml"))
+
+        launcher_end = SCRIPT.index("# full and rust-scoped modes", fast_end)
+        launcher = SCRIPT[fast_end:launcher_end]
+        self.assertLess(launcher.index("mkdir -p apps/launcher/dist"), launcher.index("cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml"))
+
     def test_python_and_release_check_start_after_the_tests(self) -> None:
         tests_end = SCRIPT.index("\nstep_end\n")
         for name in ("rel", "py"):

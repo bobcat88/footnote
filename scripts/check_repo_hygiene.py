@@ -227,7 +227,7 @@ def _iter_markdown_links(text: str) -> list[tuple[int, str]]:
 
 
 def find_broken_doc_links(files: list[str], root: Path = ROOT) -> list[str]:
-    """Validate that relative Markdown links in tracked docs/**/*.md resolve to tracked paths."""
+    """Validate that relative Markdown links in tracked docs/**/*.md and top-level *.md resolve to tracked paths."""
     tracked_files = {f.replace("\\", "/") for f in files}
     tracked_dirs: set[str] = set()
     if tracked_files:
@@ -238,7 +238,9 @@ def find_broken_doc_links(files: list[str], root: Path = ROOT) -> list[str]:
             tracked_dirs.add("/".join(parts[:idx]))
 
     broken: list[str] = []
-    doc_files = sorted(f for f in tracked_files if f.startswith("docs/") and f.endswith(".md"))
+    doc_files = sorted(
+        f for f in tracked_files if (f.startswith("docs/") or "/" not in f) and f.endswith(".md")
+    )
     for doc_path in doc_files:
         full_path = root / doc_path
         if not full_path.is_file():
@@ -288,17 +290,20 @@ def find_misplaced_tests(files: list[str], root: Path | None = None) -> list[str
         if path.startswith("skills/"):
             continue
         parts = path.split("/")
-        if PY_TEST_RE.search(path) and not (len(parts) == 2 and parts[0] == "scripts"):
+        if PY_TEST_RE.search(path) and not (
+            len(parts) == 2 and parts[0] == "scripts" and parts[1].startswith("test_")
+        ):
             out.append(
                 f"{path}:1: Python tests live directly in scripts/ as test_*.py; "
                 "unittest discover in scripts/check.sh does not enter subfolders"
             )
         elif JS_TEST_RE.search(path) and not (
-            path.startswith("apps/launcher/src/") or (len(parts) == 2 and parts[0] == "scripts")
+            (path.startswith("apps/launcher/src/") and re.search(r"\.test\.jsx?$", path))
+            or path == "scripts/lint_launcher.test.mjs"
         ):
             out.append(
-                f"{path}:1: JS tests live next to their module in apps/launcher/src/ "
-                "(or in scripts/ for Node scripts); scripts/check.sh runs no others"
+                f"{path}:1: JS tests live next to their module in apps/launcher/src/ as *.test.{{js,jsx}} "
+                "(or scripts/lint_launcher.test.mjs); scripts/check.sh runs no others"
             )
         elif "tests" in parts[:-1] and not path.endswith(".rs") and "fixtures" not in parts[:-1]:
             out.append(f"{path}:1: data under tests/ lives in tests/fixtures/")

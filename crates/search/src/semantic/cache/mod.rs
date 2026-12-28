@@ -3,24 +3,68 @@ use super::quant::check_blob;
 use super::rebuild::{
     has_embedding_state_table, is_embedding_state_clean, read_embedding_state, rebuild_fingerprint,
 };
-#[cfg(test)]
-use super::record_signature;
 use super::{chunk_signature_matches, chunk_text, helper_hash, record_signature_matches};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, TransactionState};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-mod snapshot;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub(super) use self::snapshot::{
-    DEFAULT_SNAPSHOT_MAX_BYTES, FallbackReason, PrivacyScope, ResidentSnapshot, SnapshotCache,
-    SnapshotConfig, SnapshotKey, SnapshotLookup, SnapshotStats, estimate_matrix_bytes,
-    estimate_verified_bytes,
-};
+/// Conservative estimate of heap memory retained by a dense [`Matrix`].
+pub(in crate::semantic) fn estimate_matrix_bytes(matrix: &Matrix) -> usize {
+    std::mem::size_of::<Matrix>()
+        .saturating_add(
+            matrix
+                .keys
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(u8, i64)>()),
+        )
+        .saturating_add(matrix.sigs.text.capacity())
+        .saturating_add(
+            matrix
+                .sigs
+                .ends
+                .capacity()
+                .saturating_mul(std::mem::size_of::<usize>()),
+        )
+        .saturating_add(
+            matrix
+                .scale
+                .capacity()
+                .saturating_mul(std::mem::size_of::<f32>()),
+        )
+        .saturating_add(
+            matrix
+                .q
+                .capacity()
+                .saturating_mul(std::mem::size_of::<i8>()),
+        )
+}
+
+/// Conservative estimate of heap memory retained by a [`Verified`] row-check set.
+pub(in crate::semantic) fn estimate_verified_bytes(verified: &Verified) -> usize {
+    std::mem::size_of::<Verified>()
+        .saturating_add(
+            verified
+                .current
+                .capacity()
+                .saturating_mul(std::mem::size_of::<bool>()),
+        )
+        .saturating_add(
+            verified
+                .chunks
+                .capacity()
+                .saturating_mul(std::mem::size_of::<i64>().saturating_add(1)),
+        )
+        .saturating_add(
+            verified
+                .records
+                .capacity()
+                .saturating_mul(std::mem::size_of::<i64>().saturating_add(1)),
+        )
+}
 
 /// Every stored vector of one model, decoded once per process: a long-lived session (the MCP front-end, the daemon) pays the load on the
 /// first hybrid query and then scores 50,000 entries in a few milliseconds instead of re-reading them from SQLite on every query.

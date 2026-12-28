@@ -73,7 +73,15 @@ def normalize_issue(row: dict) -> dict:
         "labels": [str(lbl) for lbl in row.get("labels", [])],
         "body": row.get("description") or "",
         "url": row.get("web_url", ""),
+        "confidential": bool(row.get("confidential", False)),
     }
+
+
+def _serialize_issue(it) -> dict:
+    """Serialize a ScoredIssue for JSON output without leaking description text."""
+    data = asdict(it)
+    data.pop("body", None)
+    return data
 
 
 def fetch_open_issues(project: str, client: GitLab | None = None, limit: int | None = None) -> list[dict]:
@@ -200,6 +208,7 @@ def main() -> int:
     parser.add_argument("--top", type=int, default=None, metavar="N", help="Print top N runnable issues")
     parser.add_argument("--all", action="store_true", help="Print all scored runnable issues")
     parser.add_argument("--include-inactive", action="store_true", help="Include blocked/dep-blocked/manual/deferred items")
+    parser.add_argument("--include-confidential", action="store_true", help="Include confidential issues in output (cannot be combined with --html)")
     parser.add_argument("--pick", type=int, default=None, metavar="N", help="Pick an execution wave of N runnable issues")
     parser.add_argument("--mix", default=None, help="Wave mix rule: 'pure' or 'Q+B' (default: '3+1' when --pick 4)")
     parser.add_argument("--tiers", action="store_true", help="Print shadow-mode tier proposals for all open non-epic issues")
@@ -218,6 +227,9 @@ def main() -> int:
     parser.add_argument("--html", type=Path, default=None, help="Write standalone 2D Value x Speed HTML matrix report")
     parser.add_argument("--format", choices=("table", "json"), default="table", help="Output format")
     args = parser.parse_args()
+
+    if args.html and args.include_confidential:
+        raise SystemExit("--include-confidential cannot be combined with --html")
 
     now_dt: datetime | None = None
     if args.record_merged:
@@ -259,6 +271,14 @@ def main() -> int:
         raw_issues = fetch_open_issues(repo)
 
     scored, _epics = compute_scores(raw_issues)
+    if not args.include_confidential:
+        hidden_count = sum(1 for it in scored if it.confidential)
+        if hidden_count:
+            scored = [it for it in scored if not it.confidential]
+            print(
+                f"Note: {hidden_count} confidential issue(s) hidden (pass --include-confidential to show).",
+                file=sys.stderr,
+            )
     seats = tuple(x.strip() for x in args.seats.split(",") if x.strip()) if args.seats else None
     if seats and (unknown := [x for x in seats if x not in DEFAULT_LADDERS]):
         raise SystemExit(f"unknown --seats provider(s): {', '.join(unknown)} (use anthropic, openai, google)")
@@ -267,7 +287,7 @@ def main() -> int:
     if args.untriaged:
         untriaged = [it for it in scored if it.val is None or it.spd is None]
         if args.format == "json":
-            print(json.dumps([asdict(it) for it in untriaged], indent=2))
+            print(json.dumps([_serialize_issue(it) for it in untriaged], indent=2))
         elif not untriaged:
             print(f"[{repo}] 0 untriaged open issues.")
         else:
@@ -314,7 +334,7 @@ def main() -> int:
             for it in scored:
                 prop = propose_tier(it, ladders=ladders, seats=seats, blast_radius=blast.get(it.number))
                 rows.append({
-                    **asdict(it),
+                    **_serialize_issue(it),
                     "tier": prop.tier,
                     "tier_floor": prop.floor,
                     "tier_reason": prop.reason,
@@ -346,7 +366,7 @@ def main() -> int:
                             "named_paths": e["named_paths"],
                             "blast_radius": e["blast_radius"],
                             "tier_signals": e["tier_signals"],
-                            **asdict(e["issue"]),
+                            **_serialize_issue(e["issue"]),
                         }
                         for e in wave
                     ],
@@ -365,7 +385,7 @@ def main() -> int:
 
     if args.top is not None or args.all or not args.html:
         if args.format == "json":
-            print(json.dumps([asdict(it) for it in display], indent=2))
+            print(json.dumps([_serialize_issue(it) for it in display], indent=2))
         else:
             print(format_issue_table(display, include_status=args.include_inactive))
     return 0

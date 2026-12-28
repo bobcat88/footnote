@@ -16,6 +16,15 @@ fn is_c_primary_error(trimmed: &str) -> bool {
         || lower.starts_with("collect2: error:")
         || lower.starts_with("failed:")
         || lower.starts_with("ninja: build stopped")
+        || lower.starts_with("ninja: fatal:")
+        || lower.starts_with("make: ***")
+        || (lower.starts_with("make[") && lower.contains("]: ***"))
+        || lower.starts_with("gmake: ***")
+        || (lower.starts_with("gmake[") && lower.contains("]: ***"))
+        || lower.starts_with("mingw32-make: ***")
+        || lower.contains("nmake : fatal error u")
+        || lower.contains("msbuild : error msb")
+        || lower.contains("): error msb")
         || (lower.contains("): error c") || lower.contains("): fatal error"))
         || lower.contains("link : fatal error")
         || lower.contains(": error lnk")
@@ -74,13 +83,15 @@ fn is_c_progress_line(trimmed: &str) -> bool {
 /// Folds progress lines and verbose C++ template instantiation / overload candidate cascades while
 /// preserving every primary `error:` / `fatal error:` + `file:line:col` and linker error.
 #[must_use]
-pub(super) fn filter_c_build(raw: &str) -> String {
+pub(super) fn filter_c_build(raw: &str, exit_code: Option<i32>) -> String {
     let clean = strip_ansi(raw);
     let mut kept: Vec<String> = Vec::new();
     let mut progress_count = 0usize;
     let mut in_cascade = false;
     let mut cascade_folded = 0usize;
     let mut in_primary_diag = false;
+    let mut in_traceback = false;
+    let mut saw_error = false;
 
     let flush_cascade = |kept: &mut Vec<String>, folded: &mut usize| {
         if *folded >= 2 {
@@ -97,6 +108,27 @@ pub(super) fn filter_c_build(raw: &str) -> String {
                 in_cascade = false;
             }
             in_primary_diag = false;
+            in_traceback = false;
+            continue;
+        }
+
+        if trimmed.starts_with("Traceback (most recent call last):") {
+            if in_cascade {
+                flush_cascade(&mut kept, &mut cascade_folded);
+                in_cascade = false;
+            }
+            in_primary_diag = false;
+            in_traceback = true;
+            saw_error = true;
+            kept.push(line.to_string());
+            continue;
+        }
+
+        if in_traceback {
+            kept.push(line.to_string());
+            if !line.starts_with(char::is_whitespace) {
+                in_traceback = false;
+            }
             continue;
         }
 
@@ -113,6 +145,7 @@ pub(super) fn filter_c_build(raw: &str) -> String {
                 in_cascade = false;
             }
             in_primary_diag = true;
+            saw_error = true;
             kept.push(line.to_string());
             continue;
         }
@@ -167,11 +200,13 @@ pub(super) fn filter_c_build(raw: &str) -> String {
             in_primary_diag = false;
         }
 
-        if trimmed.contains("error generated.")
+        let is_err = trimmed.contains("error generated.")
             || trimmed.contains("errors generated.")
-            || trimmed.contains("Build FAILED.")
-            || trimmed.contains("Build succeeded.")
-        {
+            || trimmed.contains("Build FAILED.");
+        if is_err || trimmed.contains("Build succeeded.") {
+            if is_err {
+                saw_error = true;
+            }
             kept.push(line.to_string());
         }
     }
@@ -180,22 +215,30 @@ pub(super) fn filter_c_build(raw: &str) -> String {
         flush_cascade(&mut kept, &mut cascade_folded);
     }
 
-    if kept.is_empty() && progress_count > 0 {
-        return format!("c-build: ok ({progress_count} steps)");
-    }
+    let failed = exit_code.is_some_and(|code| code != 0);
     if kept.is_empty() {
+        if failed {
+            return cap_failed_tail(raw);
+        }
+        if progress_count > 0 {
+            return format!("c-build: ok ({progress_count} steps)");
+        }
         return raw.to_string();
+    }
+    if failed && !saw_error {
+        kept.push(cap_failed_tail(raw));
     }
     kept.join("\n")
 }
 
 /// Compact `ctest` output: drop passing test lines while preserving failing test names, failure output, and summaries.
 #[must_use]
-pub(super) fn filter_c_test(raw: &str) -> String {
+pub(super) fn filter_c_test(raw: &str, exit_code: Option<i32>) -> String {
     let clean = strip_ansi(raw);
     let mut kept: Vec<String> = Vec::new();
     let mut passed_count = 0usize;
     let mut in_failed_list = false;
+    let mut saw_error = false;
 
     for line in clean.lines() {
         let trimmed = line.trim();
@@ -215,6 +258,7 @@ pub(super) fn filter_c_test(raw: &str) -> String {
 
         if trimmed == "The following tests FAILED:" {
             in_failed_list = true;
+            saw_error = true;
             kept.push(line.to_string());
             continue;
         }
@@ -224,27 +268,35 @@ pub(super) fn filter_c_test(raw: &str) -> String {
             continue;
         }
 
-        if trimmed.contains("***Failed")
+        let is_err = trimmed.contains("***Failed")
             || trimmed.contains("***Timeout")
             || trimmed.contains("***Exception")
             || trimmed.contains("***Not Run")
-            || trimmed.contains("tests passed,")
-            || trimmed.starts_with("Total Test time")
             || trimmed.starts_with("Errors while running CTest")
             || trimmed.starts_with("No tests were found")
             || trimmed.contains("FAILED")
             || trimmed.contains("Assertion")
-            || trimmed.contains("error:")
-        {
+            || trimmed.contains("error:");
+        if is_err || trimmed.contains("tests passed,") || trimmed.starts_with("Total Test time") {
+            if is_err {
+                saw_error = true;
+            }
             kept.push(line.to_string());
         }
     }
 
-    if kept.is_empty() && passed_count > 0 {
-        return format!("ctest: ok ({passed_count} passed)");
-    }
+    let failed = exit_code.is_some_and(|code| code != 0);
     if kept.is_empty() {
+        if failed {
+            return cap_failed_tail(raw);
+        }
+        if passed_count > 0 {
+            return format!("ctest: ok ({passed_count} passed)");
+        }
         return raw.to_string();
+    }
+    if failed && !saw_error {
+        kept.push(cap_failed_tail(raw));
     }
     kept.join("\n")
 }
@@ -261,7 +313,7 @@ mod cbuild_tests {
 [3/4] Building CXX object src/c.cpp.o
 [4/4] Linking CXX executable app
 ";
-        let out = filter_c_build(raw);
+        let out = filter_c_build(raw, Some(0));
         assert_eq!(out, "c-build: ok (4 steps)");
     }
 
@@ -285,7 +337,7 @@ src/vec.hpp:18:6: note: candidate: 'void foo(const char*)'
 ld: error: undefined symbol: missing_fn()
 ninja: build stopped: subcommand failed.
 ";
-        let out = filter_c_build(raw);
+        let out = filter_c_build(raw, Some(1));
         assert!(
             out.contains("src/main.cpp:42:13: error: no matching function"),
             "{out}"
@@ -319,12 +371,105 @@ The following tests FAILED:
 \t  2 - beta (Failed)
 Errors while running CTest
 ";
-        let out = filter_c_test(raw);
+        let out = filter_c_test(raw, Some(8));
         assert!(!out.contains("alpha"), "{out}");
         assert!(!out.contains("gamma"), "{out}");
         assert!(out.contains("2/3 Test #2: beta"), "{out}");
         assert!(out.contains("The following tests FAILED:"), "{out}");
         assert!(out.contains("2 - beta (Failed)"), "{out}");
         assert!(out.contains("67% tests passed"), "{out}");
+    }
+
+    #[test]
+    fn cmake_generator_error_keeps_traceback_and_make_error() {
+        let raw = "\
+-- Configuring done
+-- Generating done
+[ 10%] Generating foo.c
+Traceback (most recent call last):
+  File \"gen.py\", line 10, in <module>
+    raise RuntimeError(\"boom\")
+RuntimeError: boom
+make[2]: *** [gen] Error 1
+make: *** [all] Error 2
+";
+        let out = filter_c_build(raw, Some(2));
+        assert!(out.contains("Traceback (most recent call last):"), "{out}");
+        assert!(out.contains("RuntimeError: boom"), "{out}");
+        assert!(out.contains("make[2]: *** [gen] Error 1"), "{out}");
+        assert!(out.contains("make: *** [all] Error 2"), "{out}");
+        assert!(!out.contains(": ok ("), "{out}");
+    }
+
+    #[test]
+    fn c_primary_error_matches_make_ninja_and_msbuild() {
+        assert!(is_c_primary_error("make: *** [Makefile:12: all] Error 2"));
+        assert!(is_c_primary_error("make[2]: *** [gen] Error 1"));
+        assert!(is_c_primary_error("gmake: *** [all] Error 127"));
+        assert!(is_c_primary_error("gmake[2]: *** [gen] Error 1"));
+        assert!(is_c_primary_error("mingw32-make: *** [all] Error 2"));
+        assert!(is_c_primary_error(
+            "NMAKE : fatal error U1077: 'cl.exe' : return code '0x2'"
+        ));
+        assert!(is_c_primary_error(
+            "ninja: fatal: chdir to 'build' - No such file or directory"
+        ));
+        assert!(is_c_primary_error(
+            "MSBUILD : error MSB1009: Project file does not exist."
+        ));
+        assert!(is_c_primary_error(
+            "src\\app.vcxproj(12,5): error MSB4019: The imported project was not found."
+        ));
+    }
+
+    #[test]
+    fn c_build_warning_plus_unrecognized_failure_appends_tail() {
+        let raw = "\
+foo.c:3:1: warning: unused variable 'x'
+/bin/sh: gen: not found
+";
+        let out = filter_c_build(raw, Some(127));
+        assert!(out.contains("warning: unused variable 'x'"), "{out}");
+        assert!(out.contains("/bin/sh: gen: not found"), "{out}");
+    }
+
+    #[test]
+    fn ctest_nonzero_exit_with_passing_summary_appends_tail() {
+        let raw = "\
+Test project /tmp/build
+1/1 Test #1: alpha ...   Passed    0.01 sec
+100% tests passed, 0 tests failed out of 1
+segfault in teardown hook
+";
+        let out = filter_c_test(raw, Some(139));
+        assert!(out.contains("100% tests passed, 0 tests failed"), "{out}");
+        assert!(out.contains("segfault in teardown hook"), "{out}");
+    }
+
+    #[test]
+    fn nonzero_exit_never_emits_ok_summary() {
+        let cbuild_progress = "\
+[1/2] Building CXX object src/a.cpp.o
+[2/2] Linking CXX executable app
+";
+        let cbuild_out = filter_c_build(cbuild_progress, Some(2));
+        assert!(!cbuild_out.contains(": ok"), "{cbuild_out}");
+        assert!(
+            cbuild_out.contains("Linking CXX executable app"),
+            "{cbuild_out}"
+        );
+
+        let ctest_progress = "\
+Test project /tmp/build
+1/1 Test #1: alpha ...   Passed    0.01 sec
+";
+        let ctest_out = filter_c_test(ctest_progress, Some(1));
+        assert!(!ctest_out.contains(": ok"), "{ctest_out}");
+        assert!(ctest_out.contains("alpha"), "{ctest_out}");
+
+        let cargo_progress = "   Compiling demo v0.1.0\n    Checking demo v0.1.0\n";
+        let cargo_out = filter_cargo_build(cargo_progress, Some(101));
+        assert!(!cargo_out.contains(": ok"), "{cargo_out}");
+        assert!(cargo_out.contains("Checking demo"), "{cargo_out}");
     }
 }

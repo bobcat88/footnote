@@ -2098,6 +2098,138 @@ fn issue_1041_python_fail_closed_on_ambiguous_or_unrewritable_imports() {
 }
 
 #[test]
+fn issue_1202_python_move_rewrites_relative_imports() {
+    // 1. Moving `pkg/a.py` -> `pkg/sub/a.py` rewrites `from .b import x` and `from . import b`.
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "pkg/__init__.py", "");
+    write_file(t.path(), "pkg/sub/__init__.py", "");
+    write_file(t.path(), "pkg/b.py", "x = 1\n");
+    write_file(
+        t.path(),
+        "pkg/a.py",
+        "from .b import x\nfrom . import b\n\ndef run():\n    return x + b.x\n",
+    );
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "pkg/a.py",
+        "pkg/sub/a.py",
+    )
+    .unwrap();
+    assert!(plan.safe, "expected safe Python move: {:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let moved = fs::read_to_string(t.path().join("pkg/sub/a.py")).unwrap();
+    assert!(moved.contains("from ..b import x"), "{moved}");
+    assert!(moved.contains("from .. import b"), "{moved}");
+
+    // 2. Moving out of the package is blocked with `unrewritable_import`.
+    let t_out = tempfile::tempdir().unwrap();
+    write_file(t_out.path(), "pkg/__init__.py", "");
+    write_file(t_out.path(), "other/__init__.py", "");
+    write_file(t_out.path(), "pkg/b.py", "x = 1\n");
+    write_file(
+        t_out.path(),
+        "pkg/a.py",
+        "from .b import x\n\ndef run():\n    return x\n",
+    );
+    let mv_out = plan_refactor(
+        None,
+        t_out.path(),
+        RefactorKind::Move,
+        "pkg/a.py",
+        "other/a.py",
+    )
+    .unwrap();
+    assert!(!mv_out.safe, "move leaving package must be blocked");
+    assert!(
+        mv_out
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "unrewritable_import"),
+        "{:?}",
+        mv_out.conflicts
+    );
+
+    // 3. Moving into a non-package subfolder (no `__init__.py`) is blocked with `unrewritable_import`.
+    let t_non_pkg = tempfile::tempdir().unwrap();
+    write_file(t_non_pkg.path(), "pkg/__init__.py", "");
+    write_file(t_non_pkg.path(), "pkg/b.py", "x = 1\n");
+    write_file(
+        t_non_pkg.path(),
+        "pkg/a.py",
+        "from .b import x\n\ndef run():\n    return x\n",
+    );
+    let mv_non_pkg = plan_refactor(
+        None,
+        t_non_pkg.path(),
+        RefactorKind::Move,
+        "pkg/a.py",
+        "pkg/sub/a.py",
+    )
+    .unwrap();
+    assert!(
+        !mv_non_pkg.safe,
+        "move into non-package folder must be blocked"
+    );
+    assert!(
+        mv_non_pkg
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "unrewritable_import"),
+        "{:?}",
+        mv_non_pkg.conflicts
+    );
+
+    // 4. Same-folder move leaves relative imports unchanged.
+    let t_same = tempfile::tempdir().unwrap();
+    write_file(t_same.path(), "pkg/__init__.py", "");
+    write_file(t_same.path(), "pkg/b.py", "x = 1\n");
+    let src = "from .b import x\nfrom . import b\n\ndef run():\n    return x + b.x\n";
+    write_file(t_same.path(), "pkg/a.py", src);
+    let mv_same = plan_refactor(
+        None,
+        t_same.path(),
+        RefactorKind::Move,
+        "pkg/a.py",
+        "pkg/a_moved.py",
+    )
+    .unwrap();
+    assert!(
+        mv_same.safe,
+        "expected safe same-folder move: {:?}",
+        mv_same.conflicts
+    );
+    apply_plan(t_same.path(), None, &mv_same).unwrap();
+    let same_moved = fs::read_to_string(t_same.path().join("pkg/a_moved.py")).unwrap();
+    assert_eq!(same_moved, src);
+}
+
+#[test]
+fn issue_1202_namespace_package_rename_rewrites_relative_importer() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "ns/a.py", "x = 1\n");
+    write_file(
+        t.path(),
+        "ns/b.py",
+        "from .a import x\n\ndef run():\n    return x\n",
+    );
+
+    let plan = plan_refactor(None, t.path(), RefactorKind::Move, "ns/a.py", "ns/c.py").unwrap();
+    assert!(
+        plan.safe,
+        "expected safe namespace package rename: {:?}",
+        plan.conflicts
+    );
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let importer = fs::read_to_string(t.path().join("ns/b.py")).unwrap();
+    assert!(importer.contains("from .c import x"), "{importer}");
+}
+
+#[test]
 fn issue_1041_typescript_path_alias_move_rename_and_extends() {
     // 1. Direct tsconfig.json `paths: {"@/*": ["src/*"]}`: move, dissolve, and rename.
     let t = tempfile::tempdir().unwrap();

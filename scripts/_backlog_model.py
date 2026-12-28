@@ -46,6 +46,7 @@ class ScoredIssue:
     score: float = 0.0
     status: str = "untriaged"  # runnable | untriaged | blocked | dep-blocked | manual | deferred
     body: str = field(default="", repr=False)
+    confidential: bool = False
 
 
 @dataclass

@@ -109,9 +109,11 @@ RUST_INPUTS = (
     ("tools/extract.py", "footnote-library"),
     ("README.md", "footnote-core"),
     ("SECURITY.md", "footnote-core"),
+    ("docs/benchmarks/memory-*.json", "footnote-memory"),
     ("docs/benchmarks/*.json", "footnote-search"),
     ("bench/datasets/fr_en_memory_eval_v1*.json", "footnote-memory"),
     ("bench/datasets/memory-hook-prompts/dataset.json", "footnote"),
+    ("scripts/testdata/golden.sig", "footnote"),
     # Read by a root-crate test (src/app/tests.rs) while it sits in the Launcher workspace.
     ("apps/launcher/src-tauri/src/daemon.rs", "footnote"),
 )
@@ -147,7 +149,7 @@ STAMP = "footnote-gate-passed"
 STAMP_SATISFIES = {
     "full": {"full"},
     "rust-scoped": {"full", "rust-scoped"},
-    "python-only": {"full", "rust-scoped", "python-only", "docs"},
+    "python-only": {"full", "rust-scoped", "python-only"},
     "docs": {"full", "rust-scoped", "python-only", "docs", "launcher-only"},
     "launcher-only": {"full", "launcher-only"},
     "release-prep": {"full", "release-prep"},

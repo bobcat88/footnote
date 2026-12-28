@@ -425,6 +425,10 @@ impl PyWorkspaceCtx {
         Some(top.to_string())
     }
 
+    pub(in crate::refactor) fn has_file(&self, path: &str) -> bool {
+        self.py_files.contains(path)
+    }
+
     pub(in crate::refactor) fn relative_stays_in_package(
         &self,
         imp_dir: &str,

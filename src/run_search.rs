@@ -18,7 +18,7 @@
 //!
 //! Safety, as for every read of a handle: a text over the 8 MiB store cap, or one the credential scan flags, is refused,
 //! and only lines of the stored text come back (cut at 300 characters, at most 40 lines per block, 16 KiB per page).
-use crate::run::{MAX_STORE_BYTES, contains_secrets};
+use crate::run::{MAX_STORE_BYTES, contains_secrets, strip_ansi_cow};
 use anyhow::{Context, Result, bail};
 use regex::{Captures, Regex};
 use serde_json::{Value, json};
@@ -93,15 +93,6 @@ struct Group {
 #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("static pattern"))
-}
-
-fn ansi(s: &str) -> Cow<'_, str> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    if s.contains('\x1b') {
-        re(&RE, r"\x1b\[[0-9;?]*[A-Za-z]").replace_all(s, "")
-    } else {
-        Cow::Borrowed(s)
-    }
 }
 
 fn leading_spaces(s: &str) -> usize {
@@ -324,7 +315,7 @@ pub fn search(id: &str, text: &str, matcher: &Matcher, skip: usize) -> Result<Va
             "output handle `{id}` holds text that looks like a credential; refusing to return any of it"
         );
     }
-    let lines: Vec<Cow<str>> = text.lines().map(ansi).collect();
+    let lines: Vec<Cow<str>> = text.lines().map(strip_ansi_cow).collect();
     let mut groups: Vec<Group> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut occurrences = 0usize;

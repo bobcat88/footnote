@@ -107,7 +107,9 @@ class UninstallCleanup(unittest.TestCase):
         tasks = [
             ("footnote-a1", app + "\\footnote.exe"),  # ours
             ("footnote-b2", app.lower() + "\\footnote.exe"),  # ours, other case
+            ("footnote-e5", '"' + app.replace("\\", "/") + '/footnote.exe"'),  # ours, quoted forward slashes
             ("footnote-c3", app + "-2\\footnote.exe"),  # sibling folder with the same prefix
+            ("footnote-f6", '"' + app.replace("\\", "/") + '-2/footnote.exe"'),  # sibling folder, quoted forward slashes
             ("footnote-d4", "D:\\other\\footnote.exe"),  # other install
             ("Backup-nightly", app + "\\footnote.exe"),  # unrelated name
         ]
@@ -120,7 +122,7 @@ class UninstallCleanup(unittest.TestCase):
         exe = shutil.which("powershell") or shutil.which("pwsh")
         out = subprocess.run([exe, "-NoProfile", "-Command", script], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(sorted(out.stdout.split()), ["footnote-a1", "footnote-b2"])
+        self.assertEqual(sorted(out.stdout.split()), ["footnote-a1", "footnote-b2", "footnote-e5"])
 
 if __name__ == "__main__":
     unittest.main()
