@@ -463,6 +463,178 @@ fn contains_ssn_pattern(text: &str, has_ssn_ctx: impl FnOnce() -> bool) -> bool 
     false
 }
 
+fn parse_ascii_u64(digits: &[u8]) -> u64 {
+    digits
+        .iter()
+        .fold(0u64, |acc, &d| acc * 10 + u64::from(d - b'0'))
+}
+
+fn french_nir_valid(c: &[u8; 15]) -> bool {
+    if !matches!(c[0], b'1' | b'2' | b'3' | b'4' | b'7' | b'8') {
+        return false;
+    }
+    if !c[1..5].iter().all(u8::is_ascii_digit) || !c[7..15].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let month = parse_ascii_u64(&c[3..5]);
+    if !matches!(month, 1..=12 | 20..=42 | 62..=63 | 99) {
+        return false;
+    }
+    let dept_num = if c[5] == b'2' && matches!(c[6], b'A' | b'a') {
+        19u64
+    } else if c[5] == b'2' && matches!(c[6], b'B' | b'b') {
+        18u64
+    } else if c[5].is_ascii_digit() && c[6].is_ascii_digit() {
+        let d = parse_ascii_u64(&c[5..7]);
+        if d == 0 {
+            return false;
+        }
+        d
+    } else {
+        return false;
+    };
+    let commune = parse_ascii_u64(&c[7..10]);
+    let order = parse_ascii_u64(&c[10..13]);
+    if commune == 0 || order == 0 {
+        return false;
+    }
+    let key = parse_ascii_u64(&c[13..15]);
+    if !(1..=97).contains(&key) {
+        return false;
+    }
+    let first_5 = parse_ascii_u64(&c[0..5]);
+    let base = first_5 * 100_000_000 + dept_num * 1_000_000 + commune * 1_000 + order;
+    key == 97 - (base % 97)
+}
+
+fn is_fr_join_punct(c: u8) -> bool {
+    matches!(c, b'.' | b'/' | b'-' | b'_')
+}
+
+fn fr_left_boundary_ok(b: &[u8], start: usize) -> bool {
+    start == 0 || !(b[start - 1].is_ascii_alphanumeric() || is_fr_join_punct(b[start - 1]))
+}
+
+fn fr_right_boundary_ok(b: &[u8], end: usize) -> bool {
+    end >= b.len()
+        || !(b[end].is_ascii_alphanumeric()
+            || (is_fr_join_punct(b[end])
+                && end + 1 < b.len()
+                && b[end + 1].is_ascii_alphanumeric()))
+}
+
+fn extract_exact_or_grouped<const N: usize>(
+    b: &[u8],
+    start: usize,
+    groups: &[usize],
+) -> Option<[u8; N]> {
+    if start + N <= b.len()
+        && b[start..start + N].iter().all(u8::is_ascii_alphanumeric)
+        && fr_right_boundary_ok(b, start + N)
+    {
+        let mut buf = [0u8; N];
+        buf.copy_from_slice(&b[start..start + N]);
+        return Some(buf);
+    }
+
+    let mut buf = [0u8; N];
+    let mut out = 0usize;
+    let mut pos = start;
+    for (idx, &glen) in groups.iter().enumerate() {
+        if pos + glen > b.len() || !b[pos..pos + glen].iter().all(u8::is_ascii_alphanumeric) {
+            return None;
+        }
+        buf[out..out + glen].copy_from_slice(&b[pos..pos + glen]);
+        out += glen;
+        pos += glen;
+        if idx + 1 < groups.len() {
+            if pos >= b.len() || !matches!(b[pos], b' ' | b'-') {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    if out == N && fr_right_boundary_ok(b, pos) {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn contains_french_nir(text: &str) -> bool {
+    const NIR_GROUPS: [usize; 7] = [1, 2, 2, 2, 3, 3, 2];
+    let b = text.as_bytes();
+    for i in 0..b.len().saturating_sub(14) {
+        if matches!(b[i], b'1' | b'2' | b'3' | b'4' | b'7' | b'8')
+            && fr_left_boundary_ok(b, i)
+            && let Some(cand) = extract_exact_or_grouped::<15>(b, i, &NIR_GROUPS)
+            && french_nir_valid(&cand)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn rib_char_value(ch: u8) -> Option<u32> {
+    if ch.is_ascii_digit() {
+        return Some(u32::from(ch - b'0'));
+    }
+    match ch.to_ascii_uppercase() {
+        b'A' | b'J' => Some(1),
+        b'B' | b'K' | b'S' => Some(2),
+        b'C' | b'L' | b'T' => Some(3),
+        b'D' | b'M' | b'U' => Some(4),
+        b'E' | b'N' | b'V' => Some(5),
+        b'F' | b'O' | b'W' => Some(6),
+        b'G' | b'P' | b'X' => Some(7),
+        b'H' | b'Q' | b'Y' => Some(8),
+        b'I' | b'R' | b'Z' => Some(9),
+        _ => None,
+    }
+}
+
+fn french_rib_valid(c: &[u8; 23]) -> bool {
+    if !c[0..10].iter().all(u8::is_ascii_digit) || !c[21..23].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let bank = parse_ascii_u64(&c[0..5]);
+    let branch = parse_ascii_u64(&c[5..10]);
+    if bank == 0 || branch == 0 {
+        return false;
+    }
+    let mut account = 0u64;
+    for &ch in &c[10..21] {
+        let Some(digit) = rib_char_value(ch) else {
+            return false;
+        };
+        account = account * 10 + u64::from(digit);
+    }
+    if account == 0 {
+        return false;
+    }
+    let key = parse_ascii_u64(&c[21..23]);
+    if !(1..=97).contains(&key) {
+        return false;
+    }
+    (89 * bank + 15 * branch + 3 * account + key).is_multiple_of(97)
+}
+
+fn contains_french_rib(text: &str) -> bool {
+    const RIB_GROUPS: [usize; 4] = [5, 5, 11, 2];
+    let b = text.as_bytes();
+    for i in 0..b.len().saturating_sub(22) {
+        if b[i].is_ascii_digit()
+            && fr_left_boundary_ok(b, i)
+            && let Some(cand) = extract_exact_or_grouped::<23>(b, i, &RIB_GROUPS)
+            && french_rib_valid(&cand)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn contains_tax_id_marker(lower: &str) -> bool {
     for marker in [
         "social security",
@@ -607,7 +779,7 @@ fn sensitive_content_reason_inner(text: &str) -> Option<&'static str> {
         }
     }
 
-    // 4. SSN / Tax ID (DDD-DD-DDDD needs 9 digits; tax markers need >= 5 digits).
+    // 4. SSN / French NIR / Tax ID (DDD-DD-DDDD needs 9 digits; NIR needs 14+; tax markers >= 5).
     if total_digits >= 5 {
         if total_digits >= 9
             && contains_ssn_pattern(text, || {
@@ -619,12 +791,18 @@ fn sensitive_content_reason_inner(text: &str) -> Option<&'static str> {
         {
             return Some("ssn_or_tax_id");
         }
+        if total_digits >= 14 && contains_french_nir(text) {
+            return Some("ssn_or_tax_id");
+        }
         if (flags & (KW_SSN_CTX | KW_SSN_MARKER)) != 0 && contains_tax_id_marker(lower.get()) {
             return Some("ssn_or_tax_id");
         }
     }
 
-    // 5. Bank account or statement.
+    // 5. Bank account, French RIB, or statement.
+    if total_digits >= 12 && contains_french_rib(text) {
+        return Some("bank_account");
+    }
     let need_bank_stmt = (flags & KW_BANK_STMT) != 0;
     let need_bank_phrase = total_digits >= 4 && (flags & KW_BANK_PHRASE) != 0;
     let need_bank_label = total_digits >= 6 && (flags & KW_BANK_LABEL) != 0;
@@ -1249,6 +1427,129 @@ mod keyword_boundaries {
         ];
         for (input, want) in cases {
             assert_eq!(sensitive_content_reason(input), want, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn sensitive_content_reason_detects_french_nir() {
+        let positives = [
+            // Unspaced, spaced, dashed
+            "185057800608491",
+            "1 85 05 78 006 084 91",
+            "1-85-05-78-006-084-91",
+            "nir:185057800608491",
+            // Unicode spaces, en-dash, double spaces
+            "1\u{00A0}85\u{00A0}05\u{00A0}78\u{00A0}006\u{00A0}084\u{00A0}91",
+            "1\u{202F}85\u{202F}05\u{202F}78\u{202F}006\u{202F}084\u{202F}91",
+            "1\u{2013}85\u{2013}05\u{2013}78\u{2013}006\u{2013}084\u{2013}91",
+            "1  85  05  78  006  084  91",
+            // Corsica 2A / 2B (upper and lower)
+            "2 90 04 2A 123 456 13",
+            "290042a12345613",
+            "2 90 04 2B 123 456 40",
+            "2-90-04-2b-123-456-40",
+            // Foreign department 99 and special month 20
+            "175059912345612",
+            "1 85 20 78 006 084 40",
+            // Embedded in prose, trailing punctuation, after earlier numbers
+            "185057800608491 est mon NIR",
+            "NIR 1 85 05 78 006 084 91 de Jean",
+            "NIR: 185057800608491.",
+            "dossier 12 185057800608491",
+        ];
+        for input in positives {
+            assert_eq!(
+                sensitive_content_reason(input),
+                Some("ssn_or_tax_id"),
+                "expected NIR hit for {input:?}"
+            );
+        }
+
+        let negatives = [
+            // Wrong check digits
+            "185057800608490",
+            "1 85 05 78 006 084 00",
+            "2 90 04 2A 123 456 40",
+            "2 90 04 2B 123 456 13",
+            // Invalid sex or month or dept 00
+            "5 85 05 78 006 084 91",
+            "1 85 13 78 006 084 12",
+            "1 85 05 00 006 084 12",
+            // Embedded in longer digit/alnum run or join punctuation
+            "9185057800608491",
+            "1850578006084910",
+            "185057800608491.5",
+            "id185057800608491",
+            "123456789012345678901",
+            // Non-standard grouping
+            "1 850 578 0060 8491",
+            // Too short
+            "18505780060849",
+        ];
+        for input in negatives {
+            assert_eq!(
+                sensitive_content_reason(input),
+                None,
+                "expected clean for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sensitive_content_reason_detects_french_rib() {
+        let positives = [
+            // Unspaced, spaced, dashed numeric
+            "30004008040001020304513",
+            "30004 00804 00010203045 13",
+            "30004-00804-00010203045-13",
+            "rib:30004008040001020304513",
+            // Letter-bearing account numbers (uppercase and lowercase)
+            "30004 00804 000102A3B4C 71",
+            "3000400804000102a3b4c71",
+            "20041 01005 0500013M026 06",
+            "20041-01005-0500013m026-06",
+            // Unicode separators and double spaces
+            "20041\u{00A0}01005\u{00A0}0500013M026\u{00A0}06",
+            "20041\u{202F}01005\u{202F}0500013M026\u{202F}06",
+            "20041\u{2013}01005\u{2013}0500013M026\u{2013}06",
+            "20041  01005  0500013M026  06",
+            // Embedded in prose
+            "RIB 30004 00804 00010203045 13 BNP Paribas",
+        ];
+        for input in positives {
+            assert_eq!(
+                sensitive_content_reason(input),
+                Some("bank_account"),
+                "expected RIB hit for {input:?}"
+            );
+        }
+
+        let negatives = [
+            // Wrong check digits
+            "30004008040001020304514",
+            "30004 00804 000102A3B4C 72",
+            "20041 01005 0500013M026 07",
+            "20041 01005 0500013M026 00",
+            // Existing 21-digit benign sample
+            "123456789012345678901",
+            // Embedded in longer token / path
+            "foo/30004008040001020304513",
+            "30004008040001020304513/bar",
+            "x30004008040001020304513",
+            "300040080400010203045139",
+            // Non-standard grouping
+            "30004 0080 400010203045 13",
+            // 23-char hex hash, UUID, commit SHA
+            "1234567890abcdef1234567",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "ab12cd34ef5678901234567890abcdef12345678",
+        ];
+        for input in negatives {
+            assert_eq!(
+                sensitive_content_reason(input),
+                None,
+                "expected clean for {input:?}"
+            );
         }
     }
 }
