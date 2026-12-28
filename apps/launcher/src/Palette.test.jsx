@@ -47,4 +47,24 @@ describe("Quick Palette Capture draft (#1127)", () => {
     fireEvent.change(box(), { target: { value: "" } });
     expect(box().value).toBe("");
   });
+
+  it("keeps newly typed capture text and draft when an earlier save resolves (#1226)", async () => {
+    let resolveSave;
+    const slowRemember = vi.fn(() => new Promise((resolve) => { resolveSave = resolve; }));
+    render(<Palette run={run} remember={slowRemember} />);
+
+    fireEvent.change(box(), { target: { value: "first note" } });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(slowRemember).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(box(), { target: { value: "second note typed in flight" } });
+    expect(box().value).toBe("second note typed in flight");
+    expect(localStorage.getItem(KEY)).toBe("second note typed in flight");
+
+    resolveSave({ stored: [{ id: 8, scope: "global", kind: "fact", text: "first note" }] });
+    await waitFor(() => expect(screen.getByText(/Saved memory #8/i)).toBeTruthy());
+
+    expect(box().value).toBe("second note typed in flight");
+    expect(localStorage.getItem(KEY)).toBe("second note typed in flight");
+  });
 });

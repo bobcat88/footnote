@@ -8,7 +8,7 @@ license: MIT
 
 ## Run
 - `python <skills>/make-launch-video/scripts/video-check/video_check.py <video.mp4> [--webp <preview.webp>] [--manifest <sheet_manifest.json>] [--storyboard <beats.json>] [--json]` → reads files only, exit 1 on FAIL. Tests: `python -m unittest discover -s <skills>/make-launch-video/scripts/video-check/tests`.
-- Contact sheet: `python D:/agent-rules/tools/motion_sheet.py <video.mp4> --out <dir> --provenance <live|simulated> --max-frames 16 --cols 4` (or `ffmpeg` equivalent if outside that workspace).
+- Contact sheet: `ffmpeg -i <video.mp4> -vf "fps=<16/duration>,scale=480:-1,tile=4x4" -frames:v 1 <dir>/sheet.png` (optional timestamp overlay via `drawtext`). For V6 `--manifest`, write JSON with `{"provenance": "live"|"simulated", "frames": 16, "sheet": "<dir>/sheet.png"}` (`frames >= 8`, non-empty PNG).
 
 | Id | Check | Level |
 |---|---|---|

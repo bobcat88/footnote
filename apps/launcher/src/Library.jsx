@@ -166,9 +166,9 @@ function ClearMissingPicto({ count, busy, onClear }) {
 export default function Library({ status: parentStatus, refresh, poll = pollVisible, exec = footnote }) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
-  const [busyPath, setBusyPath] = useState(null);
+  const [busyPaths, setBusyPaths] = useState(() => new Set());
   const [removeError, setRemoveError] = useState(null);
-  const [busyDoc, setBusyDoc] = useState(null);
+  const [busyDocs, setBusyDocs] = useState(() => new Set());
   const [buildingIdx, setBuildingIdx] = useState(() => new Set());
   const [pruning, setPruning] = useState(false);
   const [pruneError, setPruneError] = useState(null);
@@ -384,7 +384,7 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
   };
 
   const remove = async (path) => {
-    setBusyPath(path);
+    setBusyPaths((s) => new Set(s).add(path));
     setRemoveError(null);
     try {
       await footnote("corpora", "remove", path);
@@ -393,13 +393,17 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
     } catch (e) {
       setRemoveError({ path, message: String(e) });
     } finally {
-      setBusyPath(null);
+      setBusyPaths((s) => {
+        const next = new Set(s);
+        next.delete(path);
+        return next;
+      });
     }
   };
 
   const removeDoc = async (doc) => {
     const key = `${doc.site}@${doc.version}`;
-    setBusyDoc(key);
+    setBusyDocs((s) => new Set(s).add(key));
     try {
       await footnote("docs", "remove", doc.site, "--version", doc.version);
       toast(`Removed ${doc.site} (${doc.version}).`);
@@ -408,7 +412,11 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
     } catch (e) {
       toast(String(e), "warn");
     } finally {
-      setBusyDoc(null);
+      setBusyDocs((s) => {
+        const next = new Set(s);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
@@ -576,7 +584,7 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
                   {g.docs.map((d) => {
                     const key = `${d.site}@${d.version}`;
                     return (
-                      <DocRow key={key} d={d} paused={state.paused} busy={busyDoc === key} building={buildingIdx.has(key)}
+                      <DocRow key={key} d={d} paused={state.paused} busy={busyDocs.has(key)} building={buildingIdx.has(key)}
                         crawling={siteCrawling(liveJobs ?? state.jobs, d.site)} onRemove={removeDoc} onBuild={buildDocIndex} />
                     );
                   })}
@@ -667,7 +675,7 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
             {removeError && (
               <div className="copy warn small" role="alert">
                 <span>{removeError.message}</span>{" "}
-                <button type="button" className="btn" disabled={busyPath !== null}
+                <button type="button" className="btn" disabled={busyPaths.has(removeError.path)}
                   onClick={() => remove(removeError.path)}>Retry</button>{" "}
                 <button type="button" className="btn" onClick={() => setRemoveError(null)}>Dismiss</button>
               </div>
@@ -683,7 +691,7 @@ export default function Library({ status: parentStatus, refresh, poll = pollVisi
                   {own.map((c) => {
                     const name = corpusName(c.path);
                     return (
-                      <FolderRow key={c.path} c={c} busy={busyPath === c.path} building={buildingIdx.has(c.path)}
+                      <FolderRow key={c.path} c={c} busy={busyPaths.has(c.path)} building={buildingIdx.has(c.path)}
                         crawling={folderIndexing(liveJobs ?? state.jobs, c.path)} onRemove={() => remove(c.path)}
                         onBuild={() => buildIndex(c.path, ["corpora", "reindex", c.path], name)} />
                     );

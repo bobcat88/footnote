@@ -142,11 +142,8 @@ pub(super) fn shell_prefix(raw_cmd: &str) -> Option<String> {
     }
 
     let sub = if SUBCOMMAND_BINS.contains(&bin.as_str()) {
-        words
-            .iter()
-            .skip(1)
-            .find(|w| !w.starts_with('-'))
-            .map(|w| w.to_ascii_lowercase())
+        crate::run::subcommand_of(&words)
+            .map(str::to_ascii_lowercase)
             .filter(|s| {
                 !s.is_empty()
                     && s.len() <= 24
@@ -223,7 +220,12 @@ impl DeltaState for MissedFileState {
 /// Bumped when `MissedFileState` changes meaning, so every transcript is read again once.
 /// 2: commands that are secret, multi-line or over `MISSED_CMD_MAX` are no longer stored, so a format-1 cache holding them is dropped.
 /// 3: raw `cmd` is never stored; `covered` is computed at parse time and persisted as a bool, so format-2 caches are dropped (#915).
-pub(super) const MISSED_FORMAT: u32 = 3;
+/// 4: `prefix` reuses `subcommand_of` (skipping value-taking flags and `python -c` code), `footnote run` counts as covered, other `footnote` subcommands are excluded, and `rules_version` invalidates cached coverage on rule changes (#1216).
+pub(super) const MISSED_FORMAT: u32 = 4;
+
+/// Version stamp for rewrite and classification rules cached in `MissedIndex.rules_version`.
+/// Bump the suffix whenever `would_rewrite`, `subcommand_of`, or coverage handling changes.
+pub(super) const MISSED_RULES_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ":1");
 
 /// Largest `usage/missed.json` read back; a bigger file is ignored and rebuilt.
 pub(super) const MISSED_INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -275,6 +277,8 @@ pub(super) struct MissedIndex {
     #[serde(default)]
     pub(super) format: u32,
     #[serde(default)]
+    pub(super) rules_version: String,
+    #[serde(default)]
     pub(super) files: BTreeMap<String, MissedFileState>,
 }
 
@@ -292,6 +296,24 @@ pub(super) fn missed_with_sources(
     first: &str,
     covered: fn(&str, &str, &str) -> bool,
 ) -> (Value, u64) {
+    missed_with_sources_version(
+        state,
+        source_list,
+        days,
+        first,
+        covered,
+        MISSED_RULES_VERSION,
+    )
+}
+
+pub(super) fn missed_with_sources_version(
+    state: &Path,
+    source_list: &[(&'static str, PathBuf, Parse)],
+    days: u16,
+    first: &str,
+    covered: fn(&str, &str, &str) -> bool,
+    rules_version: &str,
+) -> (Value, u64) {
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(
             (u64::from(days) + 2) * 86_400,
@@ -299,10 +321,11 @@ pub(super) fn missed_with_sources(
         .unwrap_or(std::time::UNIX_EPOCH);
     let path = state.join("usage").join("missed.json");
     let mut index = read_missed_index(&path, MISSED_INDEX_MAX_BYTES).unwrap_or_default();
-    let mut dirty = index.format != MISSED_FORMAT;
+    let mut dirty = index.format != MISSED_FORMAT || index.rules_version != rules_version;
     if dirty {
         index = MissedIndex {
             format: MISSED_FORMAT,
+            rules_version: rules_version.to_owned(),
             ..Default::default()
         };
     }
@@ -593,7 +616,13 @@ pub(super) fn apply_missed_line(
         match event {
             MissedEvent::Call { id, tool, cmd } => {
                 if let Some(prefix) = shell_prefix(&cmd) {
-                    let covered = rules(&cmd, agent, &tool);
+                    let covered = if prefix == "footnote run" {
+                        true
+                    } else if prefix == "footnote" || prefix.starts_with("footnote ") {
+                        continue;
+                    } else {
+                        rules(&cmd, agent, &tool)
+                    };
                     insert_pending(
                         &mut st.pending,
                         id.into_owned(),
@@ -1221,5 +1250,143 @@ mod bound_tests {
         assert_eq!(write(1500), ["a-new"]);
         assert!(write(100).is_empty());
         assert!(encode_missed_index(&mut index, 1).is_none());
+    }
+
+    #[test]
+    fn shell_prefix_skips_value_flags_and_python_inline_code() {
+        assert_eq!(
+            shell_prefix("kubectl -n billing_prod get pods").as_deref(),
+            Some("kubectl get")
+        );
+        assert_eq!(
+            shell_prefix("git -C x status").as_deref(),
+            Some("git status")
+        );
+        assert_eq!(
+            shell_prefix("python -c secret_val").as_deref(),
+            Some("python")
+        );
+        assert_eq!(
+            shell_prefix("python3 -W ignore -c secret_val arg").as_deref(),
+            Some("python3")
+        );
+        assert_eq!(
+            shell_prefix("aws --profile prod s3 ls").as_deref(),
+            Some("aws s3")
+        );
+        assert_eq!(
+            shell_prefix("docker -H tcp://host:2375 ps").as_deref(),
+            Some("docker ps")
+        );
+        assert_eq!(
+            shell_prefix("gh -R org/repo pr list").as_deref(),
+            Some("gh pr")
+        );
+        assert_eq!(
+            shell_prefix("footnote run -- cargo test").as_deref(),
+            Some("footnote run")
+        );
+    }
+
+    #[test]
+    fn footnote_run_is_covered_and_other_footnote_subcommands_are_excluded() {
+        let mut st = MissedFileState::default();
+        let line = MissedLine {
+            date: Some("2026-12-25".into()),
+            events: vec![
+                MissedEvent::Call {
+                    id: "1".into(),
+                    tool: "Bash".into(),
+                    cmd: "footnote run -- cargo test".into(),
+                },
+                MissedEvent::Result {
+                    id: "1".into(),
+                    bytes: 120,
+                },
+                MissedEvent::Call {
+                    id: "2".into(),
+                    tool: "Bash".into(),
+                    cmd: "footnote status".into(),
+                },
+                MissedEvent::Result {
+                    id: "2".into(),
+                    bytes: 80,
+                },
+                MissedEvent::Call {
+                    id: "3".into(),
+                    tool: "Bash".into(),
+                    cmd: "footnote remember note".into(),
+                },
+                MissedEvent::Result {
+                    id: "3".into(),
+                    bytes: 40,
+                },
+                MissedEvent::Call {
+                    id: "4".into(),
+                    tool: "Bash".into(),
+                    cmd: "footnote --help".into(),
+                },
+                MissedEvent::Result {
+                    id: "4".into(),
+                    bytes: 20,
+                },
+            ],
+        };
+        apply_missed_line(&mut st, line, "claude-code", |_, _, _| false);
+        assert_eq!(st.calls.len(), 1);
+        assert_eq!(st.calls[0].prefix, "footnote run");
+        assert!(st.calls[0].is_covered());
+        assert_eq!(st.calls[0].bytes, 120);
+    }
+
+    #[test]
+    fn changing_rules_version_invalidates_cached_covered_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let proj = home.path().join("projects/demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let ts = format!("{today}T08:00:00Z");
+        let body = json!({"type": "assistant", "timestamp": ts, "message": {"content": [
+            {"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "git status"}}]}})
+        .to_string()
+            + "\n"
+            + &json!({"type": "user", "timestamp": ts, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "xyz"}]}})
+            .to_string()
+            + "\n";
+        std::fs::write(proj.join("session.jsonl"), &body).unwrap();
+        let sources = [(
+            "claude-code",
+            home.path().join("projects"),
+            super::super::parsers::claude_line as Parse,
+        )];
+        let uncover: fn(&str, &str, &str) -> bool = |_, _, _| false;
+        let cover: fn(&str, &str, &str) -> bool = |_, _, _| true;
+
+        let (v1, read1) =
+            missed_with_sources_version(state.path(), &sources, 7, &today, uncover, "rules-v1");
+        assert_eq!(read1, body.len() as u64);
+        assert_eq!(v1["covered_calls"], 0);
+        assert_eq!(v1["uncovered_calls"], 1);
+
+        // Same version: warm cache, no re-read even if rule fn changes.
+        let (warm, read_warm) =
+            missed_with_sources_version(state.path(), &sources, 7, &today, cover, "rules-v1");
+        assert_eq!(read_warm, 0);
+        assert_eq!(warm["covered_calls"], 0);
+
+        // New rules version: invalidates cache and recomputes `covered`.
+        let (v2, read2) =
+            missed_with_sources_version(state.path(), &sources, 7, &today, cover, "rules-v2");
+        assert_eq!(read2, body.len() as u64);
+        assert_eq!(v2["covered_calls"], 1);
+        assert_eq!(v2["uncovered_calls"], 0);
+
+        let cache =
+            read_missed_index(&state.path().join("usage/missed.json"), MISSED_INDEX_MAX_BYTES)
+                .unwrap();
+        assert_eq!(cache.format, MISSED_FORMAT);
+        assert_eq!(cache.rules_version, "rules-v2");
     }
 }

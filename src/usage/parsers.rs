@@ -91,6 +91,7 @@ impl<'a> Lax<'a> {
 /// The few fields of a Claude Code line that `claude_line` reads. Everything else (the reply's `content`, often
 /// hundreds of KB) is skipped by the parser without being built.
 #[derive(Deserialize, Default)]
+#[serde(default)]
 pub(super) struct ClaudeLine<'a> {
     #[serde(borrow, rename = "type")]
     pub(super) kind: Lax<'a>,
@@ -115,6 +116,7 @@ pub(super) struct ClaudeLine<'a> {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 pub(super) struct ClaudeMessage<'a> {
     #[serde(borrow)]
     pub(super) id: Lax<'a>,
@@ -125,6 +127,7 @@ pub(super) struct ClaudeMessage<'a> {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 pub(super) struct ClaudeUsage<'a> {
     #[serde(borrow)]
     pub(super) input_tokens: Lax<'a>,
@@ -139,6 +142,7 @@ pub(super) struct ClaudeUsage<'a> {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 pub(super) struct ClaudeCacheCreation<'a> {
     #[serde(borrow)]
     pub(super) ephemeral_1h_input_tokens: Lax<'a>,

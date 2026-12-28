@@ -4,7 +4,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, GitFork, X } from "lucide-react";
 import { footnote } from "./data.js";
 import { formatBytes as formatBaseBytes, num } from "./format.js";
-import { PathPill, toast } from "./ui.jsx";
+import { PathPill, Scroll, toast } from "./ui.jsx";
 
 export const formatBytes = (bytes) => formatBaseBytes(bytes, { binary: true });
 
@@ -277,7 +277,7 @@ export default function IndexOffer({
         </p>
       </div>
 
-      <div className="picker-list">
+      <Scroll compact className="picker-list">
         <ul className="inbox-health-list">
           {list.map((repo) => {
             const pv = previews[repo.root];
@@ -336,7 +336,7 @@ export default function IndexOffer({
             );
           })}
         </ul>
-      </div>
+      </Scroll>
 
       {phase === "preview" && needsLargeConfirm && (
         <div className="picker-note">

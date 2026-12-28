@@ -68,6 +68,6 @@ G5: tab through every focusable element and record order and focus visibility (`
 ## Motion inspection (G7)
 Static frame 0 of an animated `.webp` or `.gif` does not verify motion, easing, overshoot, or continuity. Whenever a UI includes animations, transitions, or springs:
 1. Record or export a multi-frame clip under `qloop-ui/pass-N/motion/<transition>.mp4` (or `.webm`; optional looping `.webp` for inline preview).
-2. Run `python <rules>/tools/motion_sheet.py <clip> --out qloop-ui/pass-N/motion --provenance live|simulated --mp4` to generate a timestamped PNG contact sheet (`<stem>__sheet.png`), optional H.264 `.mp4`, and SHA-256 JSON manifest (`<stem>__manifest.json`).
+2. Generate a timestamped PNG contact sheet (`<stem>__sheet.png`) with `ffmpeg`, e.g. `ffmpeg -i <clip> -vf "fps=<16/duration>,scale=480:-1,drawtext=text='%{pts\:hms}':x=8:y=8:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.6,tile=4x4" -frames:v 1 qloop-ui/pass-N/motion/<stem>__sheet.png` (and optional H.264 `.mp4` copy). Record a JSON manifest (`<stem>__manifest.json`) with `provenance` (`live`|`simulated`), `frames` (`>= 8`), `sheet` path, and optional file SHA-256.
 3. Inspect the multi-frame `.mp4`/`.webm` or the contact sheet. If `ffmpeg`/`ffprobe` is missing or motion was not inspected, mark G7 `NOT RUN` (cap 85).
 4. Label provenance explicitly on every motion clip and manifest: **live** (runtime capture) vs **simulated** (synthetic sprite/curve preview). Never present a simulated preview as a live recording.

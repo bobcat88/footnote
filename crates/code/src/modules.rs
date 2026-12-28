@@ -241,7 +241,8 @@ impl ModuleResolver {
             let Ok(entries) = std::fs::read_dir(&abs) else {
                 continue;
             };
-            let mut has_manifest = false;
+            let mut has_module_info = false;
+            let mut has_other_manifest = false;
             let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
             for entry in entries.flatten() {
                 let Ok(ft) = entry.file_type() else {
@@ -255,8 +256,10 @@ impl ModuleResolver {
                     continue;
                 };
                 if ft.is_file() {
-                    if MANIFEST_FILES.contains(&name_str) {
-                        has_manifest = true;
+                    if name_str == "module-info.java" {
+                        has_module_info = true;
+                    } else if MANIFEST_FILES.contains(&name_str) {
+                        has_other_manifest = true;
                     }
                 } else if ft.is_dir() && level < MAX_SCAN_DEPTH {
                     if SKIP_DIRS.contains(&name_str) {
@@ -273,8 +276,12 @@ impl ModuleResolver {
                     subdirs.push((entry.path(), child_rel));
                 }
             }
-            if has_manifest && !rel.is_empty() {
-                let normalized = strip_trailing_source_root(&rel);
+            if (has_module_info || has_other_manifest) && !rel.is_empty() {
+                let normalized = if has_module_info && !has_other_manifest {
+                    strip_trailing_source_root(&rel)
+                } else {
+                    rel.clone()
+                };
                 if !normalized.is_empty() {
                     found.insert(normalized);
                 }
@@ -554,5 +561,106 @@ mod tests {
         assert_eq!(module_block("site/src/index.js", 2), "site");
         assert_eq!(module_block("app/src/main.rs", 2), "app");
         assert_eq!(module_block("build.rs", 2), ".");
+    }
+
+    #[test]
+    fn from_root_keeps_app_and_lib_packages_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/app/src")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/app/package.json"),
+            r#"{"name":"@acme/app"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/lib/src")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/lib/package.json"),
+            r#"{"name":"@acme/lib"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("app/src")).unwrap();
+        std::fs::write(
+            dir.path().join("app/package.json"),
+            r#"{"name":"root-app"}"#,
+        )
+        .unwrap();
+
+        let resolver = ModuleResolver::from_root(dir.path(), 2);
+        let paths = vec![
+            "packages/app/src/index.ts".into(),
+            "packages/lib/src/index.ts".into(),
+            "app/src/main.ts".into(),
+        ];
+        let (map, labels) = resolver.resolve_all(&paths);
+        assert_eq!(map["packages/app/src/index.ts"], "packages/app");
+        assert_eq!(map["packages/lib/src/index.ts"], "packages/lib");
+        assert_eq!(map["app/src/main.ts"], "app");
+        assert_ne!(
+            resolver.resolve_one("packages/app/src/index.ts"),
+            resolver.resolve_one("packages/lib/src/index.ts")
+        );
+        assert_eq!(labels["packages/app"], "packages/app");
+        assert_eq!(labels["packages/lib"], "lib");
+        assert_eq!(labels["app"], "app");
+    }
+
+    #[test]
+    fn from_root_does_not_strip_source_root_when_other_manifest_coexists_with_module_info() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("services/app")).unwrap();
+        std::fs::write(
+            dir.path().join("services/app/module-info.java"),
+            "module app {}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("services/app/Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+
+        let resolver = ModuleResolver::from_root(dir.path(), 2);
+        assert_eq!(
+            resolver.resolve_one("services/app/src/main.rs"),
+            "services/app"
+        );
+    }
+
+    #[test]
+    fn import_cycle_between_packages_app_and_lib_stays_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/app")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/app/package.json"),
+            r#"{"name":"@acme/app"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("packages/lib")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/lib/package.json"),
+            r#"{"name":"@acme/lib"}"#,
+        )
+        .unwrap();
+
+        let resolver = ModuleResolver::from_root(dir.path(), 2);
+        let edges = [
+            ("packages/app/index.ts", "packages/lib/index.ts"),
+            ("packages/lib/index.ts", "packages/app/index.ts"),
+        ];
+        let mut cross_module_edges = BTreeSet::new();
+        for (src, dst) in edges {
+            let from = resolver.resolve_one(src);
+            let to = resolver.resolve_one(dst);
+            if from != to {
+                cross_module_edges.insert((from, to));
+            }
+        }
+        assert_eq!(
+            cross_module_edges,
+            BTreeSet::from([
+                ("packages/app".to_string(), "packages/lib".to_string()),
+                ("packages/lib".to_string(), "packages/app".to_string()),
+            ])
+        );
     }
 }

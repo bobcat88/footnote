@@ -60,6 +60,21 @@ class SessionsTests(unittest.TestCase):
                 sessions.write_exclusive(out, '{"ok": false}')
             self.assertEqual(out.read_text(encoding="utf-8"), '{"ok": true}')
 
+    def _make_receipt(self, **overrides):
+        rankings = {"q1": [{"sid": "D1", "id": "chunk-1"}]}
+        receipt = {
+            "protocol": sessions.PROTOCOL,
+            "dataset": "locomo",
+            "split": "dev",
+            "dataset_pin": "pin-123",
+            "two_pass_identical": True,
+            "rankings_sha256": sessions.digest(rankings),
+            "queries": {"q1": {"id": "q1", "kind": "single-hop", "gold": ["D1"]}},
+            "rankings": rankings,
+        }
+        receipt.update(overrides)
+        return receipt
+
     def test_compare_skips_empty_slice_and_refuses_overwrite(self) -> None:
         import argparse
         import json
@@ -68,10 +83,7 @@ class SessionsTests(unittest.TestCase):
             base = Path(tmp) / "a.json"
             cand = Path(tmp) / "b.json"
             out = Path(tmp) / "cmp.json"
-            receipt = {
-                "queries": {"q1": {"id": "q1", "kind": "single-hop", "gold": ["D1"]}},
-                "rankings": {"q1": [{"sid": "D1"}]},
-            }
+            receipt = self._make_receipt()
             base.write_text(json.dumps(receipt), encoding="utf-8")
             cand.write_text(json.dumps(receipt), encoding="utf-8")
             args = argparse.Namespace(base=str(base), candidate=str(cand), seed=7, out=str(out))
@@ -82,6 +94,45 @@ class SessionsTests(unittest.TestCase):
             self.assertFalse(any(k.startswith("multi-gold/") for k in data))
             with self.assertRaises(SystemExit):
                 sessions.compare(args)
+
+    def test_compare_refuses_mismatched_metadata_and_invalid_receipts(self) -> None:
+        import argparse
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "a.json"
+            cand = Path(tmp) / "b.json"
+            valid = self._make_receipt()
+            args = argparse.Namespace(base=str(base), candidate=str(cand), seed=7, out=None)
+
+            for field, other in (
+                ("protocol", "session-v0"),
+                ("dataset", "longmemeval_s"),
+                ("split", "heldout"),
+                ("dataset_pin", "pin-other"),
+            ):
+                with self.subTest(mismatch=field):
+                    base.write_text(json.dumps(valid), encoding="utf-8")
+                    cand.write_text(json.dumps(self._make_receipt(**{field: other})), encoding="utf-8")
+                    with self.assertRaises(SystemExit) as ctx:
+                        sessions.compare(args)
+                    self.assertIn(field, str(ctx.exception))
+
+            for label, bad_field in (("base", "a"), ("candidate", "b")):
+                for field, bad_val in (
+                    ("two_pass_identical", False),
+                    ("two_pass_identical", None),
+                    ("rankings_sha256", "0" * 64),
+                    ("rankings_sha256", None),
+                ):
+                    with self.subTest(label=label, field=field, bad_val=bad_val):
+                        a_rec = self._make_receipt(**{field: bad_val}) if bad_field == "a" else valid
+                        b_rec = self._make_receipt(**{field: bad_val}) if bad_field == "b" else valid
+                        base.write_text(json.dumps(a_rec), encoding="utf-8")
+                        cand.write_text(json.dumps(b_rec), encoding="utf-8")
+                        with self.assertRaises(SystemExit) as ctx:
+                            sessions.compare(args)
+                        self.assertIn(field, str(ctx.exception))
 
     def test_readline_with_timeout_kills_stalled_child(self) -> None:
         import subprocess

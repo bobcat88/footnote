@@ -21,7 +21,7 @@ Pass = gates G1–G8 all pass / mean of 9 categories ≥ 9.0 (≥ 90/100) / ever
 node <skills>/review-ui-quality/scripts/slop-scan/slop-scan.mjs <url|file> --scope app|web [--steps steps.json] [--annotate-prose prose.png] --out qloop-ui/pass-N/slop.json
 node <skills>/review-ui-quality/scripts/design-check/design-check.mjs <url|file> [--profile generic|apple|material] --out qloop-ui/pass-N/design.json
 node <skills>/review-ui-quality/scripts/ref-capture/ref-capture.mjs <urls> --out refs   # reference screenshots + tokens
-python <rules>/tools/motion_sheet.py <clip> --out qloop-ui/pass-N/motion --provenance live|simulated --mp4   # animated transitions/springs
+ffmpeg -i <clip> -vf "fps=<16/duration>,scale=480:-1,tile=4x4" -frames:v 1 qloop-ui/pass-N/motion/sheet.png   # animated transitions/springs
 ```
 
 | Gate | Check | Fail caps at |

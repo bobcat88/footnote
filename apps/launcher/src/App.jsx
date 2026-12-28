@@ -127,6 +127,7 @@ export default function App({ loadScopes = load } = {}) {
   const [state, setState] = useState({ loading: true, scopeErrors: [undefined, undefined, undefined] });
   const refreshSeqRef = useRef(0);
   const slotSeqRef = useRef([0, 0, 0]);
+  const initialLoadDoneRef = useRef(false);
   const [maximized, setMaximized] = useState(false);
   const [collapsed, setCollapsed] = useState(() => readFlag(SIDEBAR_KEY));
   const [updateError, setUpdateError] = useState(null);
@@ -168,7 +169,6 @@ export default function App({ loadScopes = load } = {}) {
     const reads = targetIndices.map((i) => [ALL_SCOPES[i]]);
     const seq = ++refreshSeqRef.current;
     for (const slotIdx of targetIndices) slotSeqRef.current[slotIdx] = seq;
-    const hasInboxScope = list.some((scope) => scope !== "status");
     setState((s) => ({ ...s, loading: true }));
     const r = await loadScopes(reads, { force });
     const isLatest = seq === refreshSeqRef.current;
@@ -195,7 +195,8 @@ export default function App({ loadScopes = load } = {}) {
         scopeErrors: nextErrors,
       };
     });
-    if (hasInboxScope) setInboxTick((t) => t + 1);
+    if (targetIndices.length === ALL_SCOPES.length) initialLoadDoneRef.current = true;
+    if (initialLoadDoneRef.current) setInboxTick((t) => t + 1);
   }, [loadScopes]);
   useEffect(() => {
     refresh(ALL_SCOPES, { force: false });

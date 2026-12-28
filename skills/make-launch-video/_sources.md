@@ -1,7 +1,6 @@
 ---
-skill_hash: f3e17a803d7df633
-reviewed: 2026-12-25
-proof_status: measured
+skill_hash: af7d454b78217bb3
+reviewed: 2026-12-28
 ---
 # make-launch-video: sources
 

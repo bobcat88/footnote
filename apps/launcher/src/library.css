@@ -133,7 +133,7 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
 .doc-progress { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t-s); font-variant-numeric: tabular-nums; }
 .doc-progress progress { width: 64px; height: 4px; accent-color: var(--acc); }
 
-@container viewport (max-width: 960px) {
+@container viewport (max-width: 1020px) {
   .docs .row-head, .corpora .row-head { display: none; }
   .docs .rows .line-row, .corpora .rows .line-row {
     display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 12px;

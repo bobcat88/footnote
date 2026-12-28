@@ -16,6 +16,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .mono { font-family: var(--f-mono); font-size: var(--t-s); }
 .ok { color: var(--ok); }
 .warn { color: var(--warn); }
+.bad { color: var(--bad); }
 .dimmed { color: var(--dim); }
 .small { font-size: var(--t-s); }
 .id { color: var(--acc); }

@@ -10,11 +10,11 @@ Multi-pass, evidence-backed optimization audit. Never modify tracked repo files;
 
 ## Run
 ```bash
-python skills/hunt-code-optimizations/scripts/scan_hotspots.py --root . --out scratch/scan.md
-python skills/hunt-code-optimizations/scripts/audit_deps.py --root . --out scratch/deps-audit.md
-python -m unittest discover -s skills/hunt-code-optimizations/scripts -p "test_*.py" -v
+python <skills>/hunt-code-optimizations/scripts/scan_hotspots.py --root . --out scratch/scan.md
+python <skills>/hunt-code-optimizations/scripts/audit_deps.py --root . --out scratch/deps-audit.md
+python -m unittest discover -s <skills>/hunt-code-optimizations/scripts -p "test_*.py" -v
 ```
-Read [references/known-ledger.md](references/known-ledger.md) first; skip any item already shipped, rejected, or open in `#254`–`#267`.
+Read an optional per-project ledger file first (if present, e.g., `scratch/known-ledger.md`); skip any item already shipped, rejected, or tracked.
 
 ## Lenses & Rules
 | Id | Lens | Target |
@@ -28,7 +28,7 @@ Read [references/known-ledger.md](references/known-ledger.md) first; skip any it
 | O7 | Simplification | Deduplicate cross-file helpers, shrink monster functions, unify boundary traits |
 | O8 | Cross-Crate | Trace end-to-end journeys; kill `Value` ping-pong, duplicate hashes, unbatched IPC |
 
-Detailed pass order and contrarian prompts: [references/pass-playbook.md](references/pass-playbook.md). Pass history: [references/pass-log.md](references/pass-log.md).
+Detailed pass order and contrarian prompts: [references/pass-playbook.md](references/pass-playbook.md).
 
 ## Evidence Format (Required per Finding)
 - `ID` + `Title` + `Crate` + `Category` (`perf|algo|arxiv|dep|robustness|simplify`)

@@ -852,3 +852,140 @@ fn slice_guarded_text_zero_width_char_boundary_does_not_emit_stray_newline() {
     assert_eq!(slice.end_line, 1);
     assert!(slice.truncated_bytes);
 }
+
+#[test]
+fn parse_symbol_query_supports_file_owner_name_and_keeps_existing_forms() {
+    assert_eq!(
+        parse_symbol_query("src/a.rs::Foo::bar"),
+        ReadTarget::Symbol {
+            name: "bar".into(),
+            qualifier: Some("Foo".into()),
+            file_filter: Some("src/a.rs".into()),
+        }
+    );
+    assert_eq!(
+        parse_symbol_query("src/a.rs:Foo::bar"),
+        ReadTarget::Symbol {
+            name: "bar".into(),
+            qualifier: Some("Foo".into()),
+            file_filter: Some("src/a.rs".into()),
+        }
+    );
+    assert_eq!(
+        parse_symbol_query("src/a.py::Foo.bar"),
+        ReadTarget::Symbol {
+            name: "bar".into(),
+            qualifier: Some("Foo".into()),
+            file_filter: Some("src/a.py".into()),
+        }
+    );
+    assert_eq!(
+        parse_symbol_query("Foo::bar"),
+        ReadTarget::Symbol {
+            name: "bar".into(),
+            qualifier: Some("Foo".into()),
+            file_filter: None,
+        }
+    );
+    assert_eq!(
+        parse_symbol_query("Owner.method"),
+        ReadTarget::Symbol {
+            name: "method".into(),
+            qualifier: Some("Owner".into()),
+            file_filter: None,
+        }
+    );
+    assert_eq!(
+        parse_symbol_query("file.rs:sym"),
+        ReadTarget::Symbol {
+            name: "sym".into(),
+            qualifier: None,
+            file_filter: Some("file.rs".into()),
+        }
+    );
+    assert_eq!(
+        parse_read_target("src/a.rs::Foo::bar", None),
+        ReadTarget::Symbol {
+            name: "bar".into(),
+            qualifier: Some("Foo".into()),
+            file_filter: Some("src/a.rs".into()),
+        }
+    );
+    assert_eq!(
+        parse_read_target("path/file.rs:10-20", None),
+        ReadTarget::FileSlice {
+            path: "path/file.rs".into(),
+            start: 10,
+            end: 20,
+        }
+    );
+}
+
+#[test]
+fn matching_defs_finds_qualified_symbol_past_first_hundred_matches() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(crate::SCHEMA).unwrap();
+    for i in 1..=150 {
+        let path = format!("src/f{i:03}.rs");
+        let sha = format!("sha{i}");
+        c.execute(
+            "INSERT INTO files(id, path, sha256) VALUES (?1, ?2, ?3)",
+            params![i, path, sha],
+        )
+        .unwrap();
+        let (owner, sig) = if i == 150 {
+            ("Owner", "pub fn new() -> Owner")
+        } else {
+            ("Other", "pub fn new() -> Other")
+        };
+        let scip = format!("scip:{owner}#new().");
+        c.execute(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+             VALUES (?1, ?2, 'new', 'method', ?3, ?1, 1, 3)",
+            params![i, scip, sig],
+        )
+        .unwrap();
+    }
+
+    let found = matching_defs(&c, "Owner::new").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "src/f150.rs");
+    assert_eq!(found[0].signature, "pub fn new() -> Owner");
+
+    // Same file with multiple methods named `bar`: `src/a.rs::Foo::bar` picks only Foo::bar.
+    c.execute(
+        "INSERT INTO files(id, path, sha256) VALUES (200, 'src/a.rs', 'shaa'), (201, 'src/b.rs', 'shab')",
+        [],
+    )
+    .unwrap();
+    c.execute_batch(
+        "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+            (201, 'scip:Other#bar().', 'bar', 'method', 'fn bar(&self)', 200, 1, 2),
+            (202, 'scip:Foo#bar().', 'bar', 'method', 'fn bar(&self)', 200, 5, 6),
+            (203, 'scip:Foo#bar().', 'bar', 'method', 'fn bar(&self)', 201, 1, 2);",
+    )
+    .unwrap();
+    let exact = matching_defs(&c, "src/a.rs::Foo::bar").unwrap();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].path, "src/a.rs");
+    assert_eq!(exact[0].line, 5);
+}
+
+#[test]
+fn matching_defs_owner_filter_not_defeated_by_filename_or_module_case() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(crate::SCHEMA).unwrap();
+    c.execute_batch(
+        "INSERT INTO files(id, path, sha256) VALUES (1, 'src/parser.rs', 'hp');
+         INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+             (10, 'scip:parser/Lexer#new().', 'new', 'method', 'pub fn new() -> Lexer', 1, 1, 3),
+             (11, 'scip:parser/Parser#new().', 'new', 'method', 'pub fn new() -> Parser', 1, 5, 7);",
+    )
+    .unwrap();
+
+    let found = matching_defs(&c, "src/parser.rs::Parser::new").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "src/parser.rs");
+    assert_eq!(found[0].line, 5);
+    assert_eq!(found[0].signature, "pub fn new() -> Parser");
+}

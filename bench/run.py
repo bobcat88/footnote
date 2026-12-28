@@ -33,19 +33,16 @@ RECEIPTS = HERE / "receipts"
 K = 20
 
 
-def get_engine(name: str, lab_json: str | None = None):
-    """`lab:<name>` builds a lab engine (config from --lab-json, else lab/configs.json); `ext:<name>` a competing product
-    (bench/competitors/<product>_engine.py); anything else is a Footnote product engine."""
-    if name.startswith("lab:"):
-        sys.path.insert(0, str(HERE / "lab"))
-        import lab
-        cfg = json.loads(lab_json) if lab_json else json.loads((HERE / "lab" / "configs.json").read_text())[name[4:]]
-        return lab.LabEngine(name[4:], cfg)
-    if name.startswith("ext:"):  # competing products, each run from its own pinned environment (bench/competitors/)
-        sys.path.insert(0, str(HERE / "competitors"))
-        product = name[4:].split("-")[0]
-        module = __import__(f"{product}_engine")
-        return module.ENGINES[name[4:]]()
+DIRTY_PATHS = ("src", "crates", "Cargo.toml", "Cargo.lock", "bench")
+
+
+def get_engine(name: str):
+    """Build a Footnote product engine. `lab:` and `ext:` engines are not bundled in this repository."""
+    if name.startswith(("lab:", "ext:")):
+        raise SystemExit(
+            f"engine {name!r} is not included in this repository; use a product engine: "
+            + ", ".join(sorted(engines.ENGINES))
+        )
     return engines.ENGINES[name]()
 
 
@@ -100,10 +97,9 @@ def pct(values: list[float], p: float) -> float:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("dataset", choices=sorted(n for n, s in fetch.DATASETS.items() if s["kind"] not in ("longmemeval", "locomo")))
-    ap.add_argument("engine", help="product engine: " + ", ".join(sorted(engines.ENGINES)) + " | lab:<name>")
+    ap.add_argument("engine", help="product engine: " + ", ".join(sorted(engines.ENGINES)))
     ap.add_argument("--split", choices=["test", "dev", "heldout"], default="test",
                     help="dev = tuning set, heldout = test minus tuning queries, test = official evaluation set")
-    ap.add_argument("--lab-json", help="inline lab config (JSON) for lab:<name>")
     ap.add_argument("--queries", type=int, help="score only the first N queries (receipt is marked partial)")
     ap.add_argument("--no-repeat", action="store_true", help="skip the second pass (determinism then unchecked)")
     ap.add_argument("--det-queries", type=int, default=200,
@@ -115,7 +111,7 @@ def main() -> int:
     if partial:
         queries = dict(list(queries.items())[: args.queries])
         qrels = {q: qrels[q] for q in queries}
-    engine = get_engine(args.engine, args.lab_json)
+    engine = get_engine(args.engine)
     print(f"[{args.dataset}/{engine.id}] preparing index over {len(corpus)} documents ...", flush=True)
     build = engine.prepare(args.dataset, corpus)
     print(f"  build: {build}", flush=True)
@@ -142,7 +138,7 @@ def main() -> int:
         "partial": partial,
         "dataset": {"id": args.dataset, "split": args.split, "pin": pin, "documents": len(corpus), "queries": len(queries)},
         "engine": {"id": engine.id, "config": engine.config, "versions": engine.versions()},
-        "code": {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain", "--", "src", "bench")),
+        "code": {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain", "--", *DIRTY_PATHS)),
                  "metrics_sha256": hashlib.sha256((HERE / "metrics.py").read_bytes()).hexdigest(),
                  "harness_sha256": harness_hash()},
         "machine": machine(),

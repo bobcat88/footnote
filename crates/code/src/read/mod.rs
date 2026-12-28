@@ -227,12 +227,16 @@ pub fn parse_read_target(raw: &str, db: Option<&Connection>) -> ReadTarget {
         };
     }
 
-    // 2. File-qualified symbol: `path/to/file.rs::symbol` or `path/to/file.rs:symbol`.
+    // 2. File-qualified symbol: `path/to/file.rs::symbol`, `path/to/file.rs:symbol`, or `path/to/file.rs::Owner::symbol`.
+    if let Some(target) = parse_file_qualified_symbol(trimmed) {
+        return target;
+    }
     if let Some((lhs, rhs)) = trimmed
         .rsplit_once("::")
         .or_else(|| trimmed.rsplit_once(':'))
         && looks_like_file_path(lhs)
         && is_ident(rhs)
+        && !lhs.contains("::")
     {
         let file = lhs.replace('\\', "/").trim_start_matches("./").to_string();
         return ReadTarget::Symbol {
@@ -266,15 +270,66 @@ pub fn parse_read_target(raw: &str, db: Option<&Connection>) -> ReadTarget {
     parse_symbol_query(trimmed)
 }
 
-/// Parse a symbol query string (`sym`, `mod::sym`, `file.rs::sym`, `mod.sym`).
+/// Split `path::Owner::name`, `path:Owner::name`, `path::Owner.name`, or `path::name`
+/// at the first `::` or `:` right after a known file extension.
+fn parse_file_qualified_symbol(trimmed: &str) -> Option<ReadTarget> {
+    for (idx, _) in trimmed.match_indices(':') {
+        let lhs = &trimmed[..idx];
+        if !has_known_file_ext(lhs) {
+            continue;
+        }
+        let rest = trimmed[idx..]
+            .strip_prefix("::")
+            .or_else(|| trimmed[idx..].strip_prefix(':'))?;
+        if rest.is_empty() {
+            return None;
+        }
+        let file = lhs.replace('\\', "/").trim_start_matches("./").to_string();
+        if let Some((qual, name)) = rest.rsplit_once("::")
+            && !qual.is_empty()
+            && is_ident(name)
+        {
+            return Some(ReadTarget::Symbol {
+                name: name.to_string(),
+                qualifier: Some(qual.to_string()),
+                file_filter: Some(file),
+            });
+        }
+        if let Some((qual, name)) = rest.rsplit_once('.')
+            && !qual.is_empty()
+            && is_ident(name)
+        {
+            return Some(ReadTarget::Symbol {
+                name: name.to_string(),
+                qualifier: Some(qual.to_string()),
+                file_filter: Some(file),
+            });
+        }
+        if is_ident(rest) {
+            return Some(ReadTarget::Symbol {
+                name: rest.to_string(),
+                qualifier: None,
+                file_filter: Some(file),
+            });
+        }
+        return None;
+    }
+    None
+}
+
+/// Parse a symbol query string (`sym`, `mod::sym`, `file.rs::sym`, `file.rs::Owner::sym`, `mod.sym`).
 #[must_use]
 pub fn parse_symbol_query(raw: &str) -> ReadTarget {
     let trimmed = raw.trim();
+    if let Some(target) = parse_file_qualified_symbol(trimmed) {
+        return target;
+    }
     if let Some((lhs, rhs)) = trimmed
         .rsplit_once("::")
         .or_else(|| trimmed.rsplit_once(':'))
         && looks_like_file_path(lhs)
         && is_ident(rhs)
+        && !lhs.contains("::")
     {
         return ReadTarget::Symbol {
             name: rhs.to_string(),
@@ -319,10 +374,21 @@ pub(crate) fn qualifier_matches(qualifier: &str, path: &str, signature: &str, sc
     )
     .to_ascii_lowercase();
     let ql = qualifier.to_ascii_lowercase();
-    if hay.contains(&ql) {
+    qualifier_in_hay(&ql, &hay)
+}
+
+/// Match a qualifier against a symbol's owner/signature/scip only (case-sensitive, excluding path),
+/// used when a file filter already narrows the lookup to a specific file.
+pub(crate) fn owner_matches(qualifier: &str, signature: &str, scip: &str) -> bool {
+    let hay = format!("{signature} {}", scip.replace('\\', "/"));
+    qualifier_in_hay(qualifier, &hay)
+}
+
+fn qualifier_in_hay(qualifier: &str, hay: &str) -> bool {
+    if hay.contains(qualifier) {
         return true;
     }
-    let parts: Vec<&str> = ql
+    let parts: Vec<&str> = qualifier
         .split("::")
         .flat_map(|p| p.split('.'))
         .filter(|p| !p.is_empty())
@@ -920,9 +986,10 @@ pub fn lookup_with_stats_in(
     Ok((payload, stats))
 }
 
-/// Definitions matching `target` (`name`, `qualifier::name` or `path::name`), at most ten.
+/// Definitions matching `target` (`name`, `qualifier::name`, `path::name`, or `path::qualifier::name`), at most ten.
 fn matching_defs(c: &Connection, target: &str) -> Result<Vec<crate::lookup_shape::Def>> {
     use crate::lookup_shape::{DEF_COLUMNS, Def};
+    const MAX_DEFS: usize = 10;
     let (name, qualifier, file_filter) = match parse_symbol_query(target) {
         ReadTarget::Symbol {
             name,
@@ -931,35 +998,49 @@ fn matching_defs(c: &Connection, target: &str) -> Result<Vec<crate::lookup_shape
         } => (name, qualifier, file_filter),
         _ => (target.trim().to_string(), None, None),
     };
-    let raw_rows: Vec<Def> = if let Some(ref fpath) = file_filter {
+    let mut matched = Vec::new();
+    let mut push_if_match = |row: rusqlite::Result<Def>| -> Result<bool> {
+        let d = row?;
+        let matches = qualifier.as_deref().is_none_or(|q| {
+            if file_filter.is_some() {
+                owner_matches(q, &d.signature, &d.scip)
+            } else {
+                qualifier_matches(q, &d.path, &d.signature, &d.scip)
+            }
+        });
+        if matches {
+            matched.push(d);
+        }
+        Ok(matched.len() >= MAX_DEFS)
+    };
+    if let Some(ref fpath) = file_filter {
         let mut defs = c.prepare_cached(&format!(
             "SELECT {DEF_COLUMNS}
              FROM symbols s JOIN files f ON f.id = s.file_id
              WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'
-             ORDER BY s.line LIMIT 10"
+             ORDER BY s.line"
         ))?;
         let rows = defs.query_map(params![&name, fpath], Def::from_row)?;
-        rows.collect::<rusqlite::Result<_>>()?
+        for row in rows {
+            if push_if_match(row)? {
+                break;
+            }
+        }
     } else {
-        let row_cap: i64 = if qualifier.is_some() { 100 } else { 10 };
         let mut defs = c.prepare_cached(&format!(
             "SELECT {DEF_COLUMNS}
              FROM symbols s JOIN files f ON f.id = s.file_id
              WHERE s.name = ?1 AND s.kind != 'module'
-             ORDER BY f.path, s.line LIMIT ?2"
+             ORDER BY f.path, s.line"
         ))?;
-        let rows = defs.query_map(params![&name, row_cap], Def::from_row)?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    Ok(raw_rows
-        .into_iter()
-        .filter(|d| {
-            qualifier
-                .as_deref()
-                .is_none_or(|q| qualifier_matches(q, &d.path, &d.signature, &d.scip))
-        })
-        .take(10)
-        .collect())
+        let rows = defs.query_map(params![&name], Def::from_row)?;
+        for row in rows {
+            if push_if_match(row)? {
+                break;
+            }
+        }
+    }
+    Ok(matched)
 }
 
 /// Answer files changed since indexing. A file already read for the answer is compared by its hash. Any other file is

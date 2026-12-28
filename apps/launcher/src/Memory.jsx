@@ -30,7 +30,7 @@ export default function Memory({ refresh }) {
   const [offset, setOffset] = useState(0);
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
-  const [busyId, setBusyId] = useState(null);
+  const [busyIds, setBusyIds] = useState(() => new Set());
   const [actionError, setActionError] = useState(null);
   const [open, setOpen] = useState(() => new Set());
 
@@ -72,7 +72,7 @@ export default function Memory({ refresh }) {
   }, [round]);
 
   const forget = useCallback(async (id, cmd = "forget") => {
-    setBusyId(id);
+    setBusyIds((s) => new Set(s).add(id));
     setActionError(null);
     try {
       await footnote(cmd, String(id));
@@ -81,7 +81,11 @@ export default function Memory({ refresh }) {
     } catch (e) {
       setActionError({ id, cmd, message: String(e) });
     } finally {
-      setBusyId(null);
+      setBusyIds((s) => {
+        const next = new Set(s);
+        next.delete(id);
+        return next;
+      });
     }
   }, [refresh]);
   // Stable, so `memo(Row)` holds: a row hands its own id back.
@@ -143,7 +147,7 @@ export default function Memory({ refresh }) {
       {actionError && (
         <div className="empty warn" role="alert">
           <span>{actionError.message}</span>{" "}
-          <button type="button" className="btn" disabled={busyId !== null}
+          <button type="button" className="btn" disabled={busyIds.has(actionError.id)}
             onClick={() => forget(actionError.id, actionError.cmd)}>Retry</button>{" "}
           <button type="button" className="btn" onClick={() => setActionError(null)}>Dismiss</button>
         </div>
@@ -164,7 +168,7 @@ export default function Memory({ refresh }) {
           <p className="dimmed small">Global preferences an agent saved. None is used until you approve it.</p>
           <ul className="memos">
             {pending.map((m) => (
-              <Row key={m.id} m={m} open={open.has(m.id)} flip={flip} review busy={busyId === m.id}
+              <Row key={m.id} m={m} open={open.has(m.id)} flip={flip} review busy={busyIds.has(m.id)}
                 onApprove={approve} onRemove={remove} />
             ))}
           </ul>
@@ -180,7 +184,7 @@ export default function Memory({ refresh }) {
       ) : (
         <ul className="memos" aria-label="Memories">
           {memories.map((m) => (
-            <Row key={m.id} m={m} open={open.has(m.id)} flip={flip} busy={busyId === m.id} onRemove={remove} />
+            <Row key={m.id} m={m} open={open.has(m.id)} flip={flip} busy={busyIds.has(m.id)} onRemove={remove} />
           ))}
         </ul>
       )}

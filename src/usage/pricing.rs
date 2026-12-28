@@ -20,7 +20,7 @@ pub(super) struct Price {
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
-pub(super) struct LiteLlmCache {
+pub(crate) struct LiteLlmCache {
     pub(super) synced_at: String,
     pub(super) models: HashMap<String, Price>,
 }
@@ -47,7 +47,7 @@ fn is_valid_price(p: &Price) -> bool {
         .all(is_valid_scaled_price)
 }
 
-pub(super) fn load_litellm_cache_with_hash_in(state: &Path) -> Option<(LiteLlmCache, String)> {
+pub(crate) fn load_litellm_cache_with_hash_in(state: &Path) -> Option<(LiteLlmCache, String)> {
     let path = litellm_cache_path_in(state);
     footnote_core::no_links(&path).ok()?;
     let bytes = footnote_core::bounded_read(&path).ok()?;
@@ -343,7 +343,7 @@ pub(super) static LITELLM_ACTIVE: std::sync::RwLock<Option<LiteLlmCache>> =
 static LITELLM_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Make `catalog` the synced LiteLLM catalog requests are priced from, and drop every memoised price.
-pub(super) fn set_litellm_active(catalog: Option<LiteLlmCache>) {
+pub(crate) fn set_litellm_active(catalog: Option<LiteLlmCache>) {
     if let Ok(mut g) = LITELLM_ACTIVE.write() {
         *g = catalog;
         LITELLM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -399,7 +399,7 @@ fn litellm_memo_lookup(model: &str) -> Option<Price> {
 /// Tests run reports in parallel: each one holds this from setting `LITELLM_ACTIVE` until its last price, so another test's
 /// catalog (usually none) never prices its requests.
 #[cfg(test)]
-pub(super) static LITELLM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static LITELLM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(super) static BUNDLED_LITELLM: std::sync::OnceLock<Option<LiteLlmCache>> =
     std::sync::OnceLock::new();
 

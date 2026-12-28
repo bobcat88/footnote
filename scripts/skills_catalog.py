@@ -557,7 +557,6 @@ def generate_catalog(
         "themes": dict(sorted(theme_counts.items())),
         "marketplace": {
             "name": "footnote-skills",
-            "claude_code_add": "/plugin marketplace add https://gitlab.com/johanproust/footnote.git",
             "codex_skills_dir": "~/.codex/skills",
             "footnote_index_example": "footnote skills index <theme> skills/<skill-name>",
         },

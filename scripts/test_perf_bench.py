@@ -239,6 +239,68 @@ class RealProfileTests(unittest.TestCase):
         rc = pb.main(["--profile", "real", "--only", "not-a-valid-op", "--binary", "footnote"])
         self.assertEqual(rc, 2)
 
+    def test_select_real_models_picks_shipped_pair_and_skips_if_missing(self):
+        available = [Path("models/bekko-a25m"), Path("models/bekko-a8m"), Path("models/gte-small")]
+        logs: list[str] = []
+        picked = pb.select_real_models(available, log=logs.append)
+        self.assertEqual([p.name for p in picked], ["bekko-a8m", "gte-small"])
+        self.assertEqual(logs, [])
+
+        for missing_set in (
+            [Path("models/bekko-a25m"), Path("models/bekko-a8m")],
+            [Path("models/bekko-a25m"), Path("models/gte-small")],
+            [],
+        ):
+            with self.subTest(available=[p.name for p in missing_set]):
+                logs = []
+                self.assertEqual(pb.select_real_models(missing_set, log=logs.append), [])
+                self.assertEqual(len(logs), 1)
+                self.assertIn("running without embeddings", logs[0])
+
+    def test_compare_refuses_unlike_profile_embeddings_and_models_unless_overridden(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+
+        def make_doc(profile="real", embeddings_enabled=True, models_used=None):
+            meta = {
+                "version": "footnote 0.35.0",
+                "binary": "footnote.exe",
+                "binary_commit": "abcdef1234",
+                "corpus_commit": pb.CORPUS_COMMIT,
+                "timestamp": "2026-12-02T00:00:00+00:00",
+                "profile": profile,
+                "real_profile": {
+                    "embeddings_enabled": embeddings_enabled,
+                    "models_used": ["bekko-a8m", "gte-small"] if models_used is None else models_used,
+                },
+            }
+            return {"meta": meta, "ops": {"find": result(0.100, 0.110)}}
+
+        cases = (
+            ("profile", make_doc(profile="small", embeddings_enabled=False, models_used=[])),
+            ("embeddings_enabled", make_doc(embeddings_enabled=False)),
+            ("models_used", make_doc(models_used=["bekko-a25m", "gte-small"])),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            a_path = Path(tmp) / "a.json"
+            b_path = Path(tmp) / "b.json"
+            a_path.write_text(json.dumps(make_doc()), encoding="utf-8")
+            for field, b_doc in cases:
+                with self.subTest(field=field):
+                    b_path.write_text(json.dumps(b_doc), encoding="utf-8")
+                    err = io.StringIO()
+                    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                        rc = pb.main(["compare", str(a_path), str(b_path)])
+                    self.assertEqual(rc, 1)
+                    self.assertIn(field, err.getvalue())
+                    self.assertIn("--allow-mismatch", err.getvalue())
+
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        rc_ok = pb.main(["compare", str(a_path), str(b_path), "--allow-mismatch"])
+                    self.assertEqual(rc_ok, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

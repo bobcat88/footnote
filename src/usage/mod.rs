@@ -16,6 +16,9 @@ mod shell;
 mod tests;
 pub(crate) mod transcript;
 
+#[cfg(test)]
+pub(crate) use pricing::LITELLM_TEST_LOCK;
+pub(crate) use pricing::{load_litellm_cache_with_hash_in, set_litellm_active};
 pub use pricing::sync_prices;
 pub use report::{gain, session, usage};
 

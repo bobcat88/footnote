@@ -46,7 +46,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   });
   // Reads that failed on the last load, and the first error, so a failed read never passes for an empty one (#569).
   const [readFail, setReadFail] = useState({ failed: [], error: null });
-  const [busyKey, setBusyKey] = useState(null);
+  const [busyKeys, setBusyKeys] = useState(() => new Set());
   const [busySkill, setBusySkill] = useState(null);
   const [offerRepos, setOfferRepos] = useState([]);
   const [pruning, setPruning] = useState(false);
@@ -118,9 +118,20 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     });
   }, []);
 
+  const addBusyKey = useCallback((key) => {
+    setBusyKeys((prev) => new Set(prev).add(key));
+  }, []);
+  const deleteBusyKey = useCallback((key) => {
+    setBusyKeys((prev) => {
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+
   const decideMemory = useCallback(async (id, verb) => {
     const key = `mem:${id}`;
-    setBusyKey(key);
+    addBusyKey(key);
     try {
       await footnote(verb, String(id));
       toast(verb === "memory-restore" ? `Approved memory #${id}` : `Forgot memory #${id}`);
@@ -128,9 +139,9 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     } catch (e) {
       toast(String(e), "warn");
     } finally {
-      setBusyKey(null);
+      deleteBusyKey(key);
     }
-  }, [refreshAll]);
+  }, [addBusyKey, deleteBusyKey, refreshAll]);
   const approveMemory = useCallback((id) => decideMemory(id, "memory-restore"), [decideMemory]);
   const rejectMemory = useCallback((id) => decideMemory(id, "forget"), [decideMemory]);
 
@@ -168,7 +179,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     const root = proj.root || proj.project;
     if (!root) return;
     const key = `auto:${root}`;
-    setBusyKey(key);
+    addBusyKey(key);
     let changed = false;
     try {
       if (yes && !model.autoEnabled) {
@@ -184,7 +195,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
       if (changed) {
         await refreshAll(["status"]).catch((e) => toast(String(e), "warn"));
       }
-      setBusyKey(null);
+      deleteBusyKey(key);
     }
   };
 
@@ -204,7 +215,8 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   };
 
   const removeCorpus = async (c) => {
-    setBusyKey(`corpus:${c.path}`);
+    const key = `corpus:${c.path}`;
+    addBusyKey(key);
     try {
       await footnote("corpora", "remove", c.path);
       toast(`Removed ${c.name}`);
@@ -212,7 +224,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     } catch (e) {
       toast(String(e), "warn");
     } finally {
-      setBusyKey(null);
+      deleteBusyKey(key);
     }
   };
 
@@ -384,7 +396,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                         idPrefix="inbox-memo"
                         scope={String(m.scope || "global")}
                         date={m.observed_at || (m.ts ? shortDate(m.ts) : "")}
-                        busy={busyKey === `mem:${m.id}`}
+                        busy={busyKeys.has(`mem:${m.id}`)}
                         onApprove={approveMemory}
                         onRemove={rejectMemory}
                       />
@@ -550,7 +562,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                 <ul className="changes">
                   {model.autoPrompts.map((p) => {
                     const root = p.root || p.project;
-                    const busy = busyKey === `auto:${root}`;
+                    const busy = busyKeys.has(`auto:${root}`);
                     return (
                       <li key={root} className={`change surface sq lit${busy ? " is-busy" : ""}`}>
                         <div className="head">
@@ -636,7 +648,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                         <PathPill path={c.path} keep={2} missing />
                         <Trash
                           what={c.name}
-                          busy={busyKey === `corpus:${c.path}`}
+                          busy={busyKeys.has(`corpus:${c.path}`)}
                           onConfirm={() => removeCorpus(c)}
                         />
                       </li>
@@ -659,7 +671,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                     <button
                       type="button"
                       className="btn primary"
-                      disabled={offerRepos.length > 0 || busyKey !== null}
+                      disabled={offerRepos.length > 0 || busyKeys.size > 0}
                       onClick={indexAllMissing}
                     >
                       Index all missing
