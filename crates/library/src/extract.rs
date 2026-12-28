@@ -581,6 +581,7 @@ pub enum PdfEnvelope {
     Extracted { extraction: Extraction },
     NeedsOcr,
     Unavailable,
+    Undecided,
     Error { error: String },
 }
 
@@ -600,6 +601,7 @@ fn pdf_envelope(path: &Path) -> PdfEnvelope {
             crate::pdf::PdfOutcome::Extracted(extraction) => PdfEnvelope::Extracted { extraction },
             crate::pdf::PdfOutcome::NeedsOcr => PdfEnvelope::NeedsOcr,
             crate::pdf::PdfOutcome::Unavailable => PdfEnvelope::Unavailable,
+            crate::pdf::PdfOutcome::Undecided => PdfEnvelope::Undecided,
         })
     })()
     .unwrap_or_else(|e| PdfEnvelope::Error {
@@ -670,6 +672,7 @@ fn pdf_outcome(envelope: PdfEnvelope) -> Result<crate::pdf::PdfOutcome> {
         }
         PdfEnvelope::NeedsOcr => crate::pdf::PdfOutcome::NeedsOcr,
         PdfEnvelope::Unavailable => crate::pdf::PdfOutcome::Unavailable,
+        PdfEnvelope::Undecided => crate::pdf::PdfOutcome::Undecided,
         PdfEnvelope::Error { error } => bail!("{error}"),
     })
 }
@@ -1178,6 +1181,33 @@ for line in sys.stdin:
         assert_eq!(calls.get(), 2);
         assert_eq!(pdf_path.borrow().as_ref(), helper_path.borrow().as_ref());
         assert_eq!(result.pages[0].text, expected.pages[0].text);
+    }
+
+    #[test]
+    fn pdf_undecided_roundtrips_and_falls_back() {
+        assert!(serde_json::from_slice::<PdfEnvelope>(br#"{"outcome":"undecided"}"#).is_ok());
+        assert!(matches!(
+            pdf_outcome(PdfEnvelope::Undecided).unwrap(),
+            crate::pdf::PdfOutcome::Undecided
+        ));
+        let helper_called = std::cell::Cell::new(false);
+        let result = extract_pdf_with_fallback(
+            b"%PDF-1.4\n",
+            |_dir, _source| Ok(crate::pdf::PdfOutcome::Undecided),
+            |_dir, _source| {
+                helper_called.set(true);
+                Extraction::from_pages(
+                    vec![Page {
+                        page: 1,
+                        text: "fallback text".into(),
+                    }],
+                    "helper",
+                )
+            },
+        )
+        .unwrap();
+        assert!(helper_called.get());
+        assert_eq!(result.pages[0].text, "fallback text");
     }
 
     fn test_python_bin() -> Option<PathBuf> {

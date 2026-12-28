@@ -19,7 +19,7 @@ mod precheck;
 #[cfg(test)]
 mod tests;
 
-use self::precheck::check_form_xobject_expansion_budget;
+use self::precheck::{PrecheckOutcome, check_form_xobject_expansion_budget};
 use crate::extract::{self, Extraction, Page};
 use anyhow::{Context, Result, bail};
 use pdfium_render::prelude::*;
@@ -54,6 +54,8 @@ pub enum PdfOutcome {
     Unavailable,
     /// At least one page needs OCR escalation via `tools/extract.py`.
     NeedsOcr,
+    /// Precheck could not inspect every stream or object stream; fall back to `tools/extract.py`.
+    Undecided,
 }
 
 #[must_use]
@@ -714,7 +716,9 @@ pub fn try_extract_pdf(bytes: &[u8]) -> Result<PdfOutcome> {
 }
 
 fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
-    check_form_xobject_expansion_budget(bytes)?;
+    if check_form_xobject_expansion_budget(bytes)? == PrecheckOutcome::Undecided {
+        return Ok(PdfOutcome::Undecided);
+    }
     let doc = pdfium
         .load_pdf_from_byte_slice(bytes, None)
         .map_err(|err| match err {

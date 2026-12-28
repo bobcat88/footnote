@@ -1106,7 +1106,10 @@ fn form_xobject_precheck_accepts_benign_form_xobject() {
             form_obj,
         ];
     let pdf = build_pdf(&objects);
-    assert!(check_form_xobject_expansion_budget(&pdf).is_ok());
+    assert!(matches!(
+        check_form_xobject_expansion_budget(&pdf),
+        Ok(PrecheckOutcome::Safe)
+    ));
 }
 
 #[test]
@@ -1363,9 +1366,65 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn ascii_hex_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = String::with_capacity(data.len().saturating_mul(2).saturating_add(1));
+    for b in data {
+        out.push_str(&format!("{b:02X}"));
+    }
+    out.push('>');
+    out.into_bytes()
+}
+
+fn ascii85_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(4) {
+        let mut buf = [0u8; 4];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let val = u32::from_be_bytes(buf);
+        if chunk.len() == 4 && val == 0 {
+            out.push(b'z');
+            continue;
+        }
+        let mut rem = val;
+        let mut digits = [0u8; 5];
+        for slot in digits.iter_mut().rev() {
+            *slot = u8::try_from(rem % 85).unwrap().saturating_add(b'!');
+            rem /= 85;
+        }
+        out.extend_from_slice(&digits[..chunk.len().saturating_add(1)]);
+    }
+    out.extend_from_slice(b"~>");
+    out
+}
+
+fn build_objstm(entries: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut index = Vec::new();
+    let mut body = Vec::new();
+    for &(obj_num, obj_bytes) in entries {
+        index.extend_from_slice(format!("{obj_num} {} ", body.len()).as_bytes());
+        body.extend_from_slice(obj_bytes);
+        body.push(b'\n');
+    }
+    let first = index.len();
+    index.extend_from_slice(&body);
+    let compressed = zlib_compress(&index);
+    let mut obj = format!(
+        "<< /Type /ObjStm /N {} /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+        entries.len(),
+        compressed.len()
+    )
+    .into_bytes();
+    obj.extend_from_slice(&compressed);
+    obj.extend_from_slice(b"\nendstream");
+    obj
+}
+
 #[test]
-fn precheck_rejects_256kib_flate_truncation() {
-    // Direct decode_stream_for_precheck check: payload inflating to >= 256 KiB fails closed.
+fn precheck_rejects_16mib_flate_truncation() {
+    assert_eq!(MAX_PRECHECK_INFLATE_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_PRECHECK_TOTAL_BYTES, 64 * 1024 * 1024);
+
+    // Direct decode_stream_for_precheck check: payload inflating to >= 16 MiB fails closed.
     let mut padded = vec![b' '; usize::try_from(MAX_PRECHECK_INFLATE_BYTES).unwrap()];
     padded.extend_from_slice(b"/Sub Do /Sub Do /Sub Do /Sub Do\n");
     let compressed = zlib_compress(&padded);
@@ -1381,7 +1440,7 @@ fn precheck_rejects_256kib_flate_truncation() {
         decode_stream_for_precheck(b"<< /Filter /FlateDecode >>", &zlib_compress(&exact)).is_err()
     );
 
-    // Full PDF check: a Form XObject hiding `/Sub Do` past 256 KiB padding fails closed.
+    // Full PDF check: a Form XObject inflating past 16 MiB fails closed.
     let mut form = format!(
             "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Filter /FlateDecode /Resources << /XObject << /Sub 6 0 R >> >> /Length {} >>\nstream\n",
             compressed.len()
@@ -1409,50 +1468,134 @@ fn precheck_rejects_256kib_flate_truncation() {
 }
 
 #[test]
-fn precheck_hex_unescapes_filters_and_rejects_unsupported_or_chained_filters() {
+fn precheck_accepts_1mib_content_stream() {
+    let mut page_stream = vec![b' '; 1024 * 1024];
+    page_stream.extend_from_slice(b"BT /F1 12 Tf 72 720 Td (Large stream) Tj ET\n");
+    let compressed = zlib_compress(&page_stream);
+    let mut contents = format!(
+        "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+        compressed.len()
+    )
+    .into_bytes();
+    contents.extend_from_slice(&compressed);
+    contents.extend_from_slice(b"\nendstream");
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        contents,
+    ]);
+    assert_eq!(
+        check_form_xobject_expansion_budget(&pdf).unwrap(),
+        PrecheckOutcome::Safe
+    );
+}
+
+#[test]
+fn precheck_rejects_total_decoded_bytes_over_64mib() {
+    let chunk = vec![b' '; 14 * 1024 * 1024];
+    let compressed = zlib_compress(&chunk);
+    let mut stream_obj = format!(
+        "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+        compressed.len()
+    )
+    .into_bytes();
+    stream_obj.extend_from_slice(&compressed);
+    stream_obj.extend_from_slice(b"\nendstream");
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        stream_obj.clone(),
+        stream_obj.clone(),
+        stream_obj.clone(),
+        stream_obj.clone(),
+        stream_obj,
+    ]);
+    let err = check_form_xobject_expansion_budget(&pdf).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("total inflation limit"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn precheck_hex_unescapes_and_decodes_ascii_and_chained_filters() {
     let plain = b"/Sub Do /Sub Do\n";
     let compressed = zlib_compress(plain);
+    let a85_plain = ascii85_encode(plain);
+    let a85_flate = ascii85_encode(&compressed);
+    let hex_plain = ascii_hex_encode(plain);
+    let hex_flate = ascii_hex_encode(&compressed);
+    let double_compressed = zlib_compress(&compressed);
 
-    // Hex-escaped /Fl#61teDecode (single name and single-element array) decodes cleanly.
+    // Supported single filters (including hex-escaped names).
     assert_eq!(
         decode_stream_for_precheck(b"<< /Filter /Fl#61teDecode >>", &compressed).unwrap(),
-        plain
+        StreamDecode::Decoded(plain.to_vec())
     );
     assert_eq!(
         decode_stream_for_precheck(b"<< /F#69lter [/Fl#61teDecode] >>", &compressed).unwrap(),
-        plain
+        StreamDecode::Decoded(plain.to_vec())
+    );
+    assert_eq!(
+        decode_stream_for_precheck(b"<< /Filter /ASCIIHexDecode >>", &hex_plain).unwrap(),
+        StreamDecode::Decoded(plain.to_vec())
+    );
+    assert_eq!(
+        decode_stream_for_precheck(b"<< /Filter /ASCII85Decode >>", &a85_plain).unwrap(),
+        StreamDecode::Decoded(plain.to_vec())
+    );
+    assert_eq!(
+        decode_stream_for_precheck(b"<< /Filter /ASCII#38#35Decode >>", &a85_plain).unwrap(),
+        StreamDecode::Decoded(plain.to_vec())
+    );
+    assert_eq!(
+        decode_stream_for_precheck(b"<< /Filter [/ASCII85Decode] >>", &a85_plain).unwrap(),
+        StreamDecode::Decoded(plain.to_vec())
     );
 
-    // Unsupported single filters fail closed (including hex-escaped names and indirect refs).
+    // Supported chained filters ending in /FlateDecode.
+    assert_eq!(
+        decode_stream_for_precheck(b"<< /Filter [/ASCII85Decode /FlateDecode] >>", &a85_flate)
+            .unwrap(),
+        StreamDecode::Decoded(plain.to_vec())
+    );
+    assert_eq!(
+        decode_stream_for_precheck(b"<< /Filter [/ASCIIHexDecode /FlateDecode] >>", &hex_flate)
+            .unwrap(),
+        StreamDecode::Decoded(plain.to_vec())
+    );
+    assert_eq!(
+        decode_stream_for_precheck(
+            b"<< /Filter [/FlateDecode /FlateDecode] >>",
+            &double_compressed
+        )
+        .unwrap(),
+        StreamDecode::Decoded(plain.to_vec())
+    );
+
+    // Unsupported filters and indirect /Filter return Undecided.
     for header in [
-        b"<< /Filter /ASCIIHexDecode >>".as_slice(),
-        b"<< /Filter /ASCII85Decode >>".as_slice(),
         b"<< /Filter /LZWDecode >>".as_slice(),
-        b"<< /Filter /ASCII#38#35Decode >>".as_slice(),
-        b"<< /Filter [/ASCII85Decode] >>".as_slice(),
+        b"<< /Filter /RunLengthDecode >>".as_slice(),
+        b"<< /Filter [/LZWDecode /FlateDecode] >>".as_slice(),
         b"<< /Filter 9 0 R >>".as_slice(),
     ] {
-        assert!(
-            decode_stream_for_precheck(header, plain).is_err(),
-            "expected failure for header {}",
+        assert_eq!(
+            decode_stream_for_precheck(header, plain).unwrap(),
+            StreamDecode::Undecided,
+            "expected Undecided for header {}",
             String::from_utf8_lossy(header)
         );
     }
 
-    // Chained filters fail closed even when every stage is /FlateDecode.
-    let double_compressed = zlib_compress(&compressed);
-    for header in [
-        b"<< /Filter [/FlateDecode /FlateDecode] >>".as_slice(),
-        b"<< /Filter [/Fl#61teDecode /FlateDecode] >>".as_slice(),
-        b"<< /Filter [/FlateDecode /ASCII85Decode] >>".as_slice(),
-    ] {
-        let err = decode_stream_for_precheck(header, &double_compressed).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("chained"),
-            "expected chained-filter error for {}: {err:#}",
-            String::from_utf8_lossy(header)
-        );
-    }
+    let page_stream = b"/F0 Do\n";
+    let mut contents = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+    contents.extend_from_slice(page_stream);
+    contents.extend_from_slice(b"endstream");
 
     // Full PDF precheck catches a Form XObject cycle compressed with /Fl#61teDecode.
     let cycle_compressed = zlib_compress(b"/Sub Do\n");
@@ -1463,10 +1606,6 @@ fn precheck_hex_unescapes_filters_and_rejects_unsupported_or_chained_filters() {
         .into_bytes();
     cycle_form.extend_from_slice(&cycle_compressed);
     cycle_form.extend_from_slice(b"\nendstream");
-    let page_stream = b"/F0 Do\n";
-    let mut contents = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
-    contents.extend_from_slice(page_stream);
-    contents.extend_from_slice(b"endstream");
     let hex_cycle_pdf = build_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -1478,23 +1617,47 @@ fn precheck_hex_unescapes_filters_and_rejects_unsupported_or_chained_filters() {
     let err = check_form_xobject_expansion_budget(&hex_cycle_pdf).unwrap_err();
     assert!(format!("{err:#}").contains("visit budget"), "{err:#}");
 
-    // Full PDF precheck rejects a Form XObject using chained filters.
-    let mut chained_form = format!(
-            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Filter [/FlateDecode /FlateDecode] /Length {} >>\nstream\n",
-            double_compressed.len()
+    // Full PDF precheck decodes [/ASCII85Decode /FlateDecode] Form XObjects and catches cycles.
+    let cycle_a85_flate = ascii85_encode(&cycle_compressed);
+    let mut a85_cycle_form = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Filter [/ASCII85Decode /FlateDecode] /Resources << /XObject << /Sub 6 0 R >> >> /Length {} >>\nstream\n",
+            cycle_a85_flate.len()
         )
         .into_bytes();
-    chained_form.extend_from_slice(&double_compressed);
-    chained_form.extend_from_slice(b"\nendstream");
-    let chained_pdf = build_pdf(&[
+    a85_cycle_form.extend_from_slice(&cycle_a85_flate);
+    a85_cycle_form.extend_from_slice(b"\nendstream");
+    let a85_cycle_pdf = build_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
             contents.clone(),
-            chained_form,
+            a85_cycle_form,
         ]);
-    assert!(check_form_xobject_expansion_budget(&chained_pdf).is_err());
+    let err = check_form_xobject_expansion_budget(&a85_cycle_pdf).unwrap_err();
+    assert!(format!("{err:#}").contains("visit budget"), "{err:#}");
+
+    // Full PDF precheck returns Undecided for an LZW-filtered Form XObject.
+    let lzw_form = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Filter /LZWDecode /Length {} >>\nstream\n",
+            plain.len()
+        )
+        .into_bytes();
+    let mut lzw_form_full = lzw_form;
+    lzw_form_full.extend_from_slice(plain);
+    lzw_form_full.extend_from_slice(b"\nendstream");
+    let lzw_pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            contents.clone(),
+            lzw_form_full,
+        ]);
+    assert_eq!(
+        check_form_xobject_expansion_budget(&lzw_pdf).unwrap(),
+        PrecheckOutcome::Undecided
+    );
 
     // Benign JPEG Image XObject (/Subtype /Image /Filter /DCTDecode) must still be accepted.
     let jpeg_img = b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length 4 >>\nstream\n\xFF\xD8\xFF\xD9\nendstream".to_vec();
@@ -1506,7 +1669,232 @@ fn precheck_hex_unescapes_filters_and_rejects_unsupported_or_chained_filters() {
             contents,
             jpeg_img,
         ]);
-    assert!(check_form_xobject_expansion_budget(&img_pdf).is_ok());
+    assert_eq!(
+        check_form_xobject_expansion_budget(&img_pdf).unwrap(),
+        PrecheckOutcome::Safe
+    );
+}
+
+#[test]
+fn precheck_applies_visit_budget_to_objstm_resources() {
+    // Store the shared /Resources /XObject map in an /ObjStm (obj 21), referenced indirectly by
+    // Form XObject 6.
+    let levels = 15usize;
+    let mut xobj_entries = String::new();
+    for level in 1..levels {
+        let obj_num = 6 + level;
+        xobj_entries.push_str(&format!("/F{level} {obj_num} 0 R "));
+    }
+    let res_dict = format!("<< /XObject << {xobj_entries}>> >>");
+    let objstm = build_objstm(&[(21, res_dict.as_bytes())]);
+
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    let page_stream = b"/F0 Do\n";
+    let mut obj5 = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+    obj5.extend_from_slice(page_stream);
+    obj5.extend_from_slice(b"endstream");
+    objects.push(obj5);
+
+    let root_body = b"/F1 Do /F1 Do /F1 Do /F1 Do\n";
+    let mut root_form = format!(
+        "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Resources 21 0 R /Length {} >>\nstream\n",
+        root_body.len()
+    )
+    .into_bytes();
+    root_form.extend_from_slice(root_body);
+    root_form.extend_from_slice(b"endstream");
+    objects.push(root_form);
+
+    for level in 1..levels {
+        let body = if level + 1 < levels {
+            let next = level + 1;
+            format!("/F{next} Do /F{next} Do /F{next} Do /F{next} Do\n").into_bytes()
+        } else {
+            b"BT /F1 12 Tf 72 720 Td (Leaf) Tj ET\n".to_vec()
+        };
+        let mut form = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Length {} >>\nstream\n",
+            body.len()
+        )
+        .into_bytes();
+        form.extend_from_slice(&body);
+        form.extend_from_slice(b"endstream");
+        objects.push(form);
+    }
+    objects.push(objstm);
+
+    let dag_pdf = build_pdf(&objects);
+    let err = check_form_xobject_expansion_budget(&dag_pdf).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("visit budget"),
+        "expected ObjStm DAG rejection, got: {err:#}"
+    );
+
+    // Undecodable /ObjStm (corrupt payload, unsupported filter, bogus /First, nested /ObjStm,
+    // comment between /Type and /ObjStm with invalid payload, missing endstream, space after
+    // stream keyword, unreadable /Type, duplicate /N or /First) returns PrecheckOutcome::Undecided.
+    let nested_objstm = build_objstm(&[(99, b"<< /Type /ObjStm /N 0 /First 0 >>")]);
+    for bad_objstm in [
+        b"<< /Type /ObjStm /N 1 /First 10 /Filter /FlateDecode /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 10 /Filter /LZWDecode /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 999 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type%c\n/ObjStm /N 1 /First 10 /Filter /FlateDecode /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 4 /Length 4 >>\nstream\nXXXX".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 4 /Length 4 >>\nstream \nXXXX\nendstream".to_vec(),
+        b"<< /Type 9 0 R /N 1 /First 4 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type /ObjStm /N 1 /N 2 /First 4 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 4 /First 8 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Info (a\nstream\nb) /Type /ObjStm /N 1 /First 4 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< % stream\n/Type /ObjStm /N 1 /First 4 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Hex <73747265616D> /Type /ObjStm /N 1 /First 4 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 4 >> /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type 9 0 R /N 1 /First 4 >>".to_vec(),
+        b"<< /Type /ObjStm /N 9 0 R /First 4 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 9 0 R /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+        nested_objstm,
+    ] {
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+            bad_objstm.clone(),
+        ]);
+        assert_eq!(
+            check_form_xobject_expansion_budget(&pdf).unwrap(),
+            PrecheckOutcome::Undecided,
+            "expected Undecided for {}",
+            String::from_utf8_lossy(&bad_objstm)
+        );
+    }
+
+    // Comment between /Type and /ObjStm is parsed like standard whitespace.
+    let mut comment_objects = objects.clone();
+    if let Some(last) = comment_objects.last_mut() {
+        let raw = build_objstm(&[(21, res_dict.as_bytes())]);
+        let needle = b"/Type /ObjStm";
+        if let Some(pos) = raw.windows(needle.len()).position(|w| w == needle) {
+            let mut updated = Vec::with_capacity(raw.len() + 4);
+            updated.extend_from_slice(&raw[..pos]);
+            updated.extend_from_slice(b"/Type%c\n/ObjStm");
+            updated.extend_from_slice(&raw[pos + needle.len()..]);
+            *last = updated;
+        }
+    }
+    let comment_dag_pdf = build_pdf(&comment_objects);
+    let err = check_form_xobject_expansion_budget(&comment_dag_pdf).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("visit budget"),
+        "expected commented ObjStm DAG rejection, got: {err:#}"
+    );
+}
+
+#[test]
+fn precheck_charges_intermediate_and_partial_stage_bytes_against_total_budget() {
+    // Five ObjStm objects with [/FlateDecode /ASCIIHexDecode] whose first stage inflates 14 MiB
+    // of whitespace reach MAX_PRECHECK_TOTAL_BYTES.
+    let whitespace = vec![b' '; 14 * 1024 * 1024];
+    let compressed = zlib_compress(&whitespace);
+    let mut chained_objstm = format!(
+        "<< /Type /ObjStm /N 1 /First 4 /Filter [/FlateDecode /ASCIIHexDecode] /Length {} >>\nstream\n",
+        compressed.len()
+    )
+    .into_bytes();
+    chained_objstm.extend_from_slice(&compressed);
+    chained_objstm.extend_from_slice(b"\nendstream");
+
+    let chained_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+        chained_objstm.clone(),
+        chained_objstm.clone(),
+        chained_objstm.clone(),
+        chained_objstm.clone(),
+        chained_objstm,
+    ]);
+    let err = check_form_xobject_expansion_budget(&chained_pdf).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("total inflation limit"),
+        "expected total inflation limit error for chained stage, got: {err:#}"
+    );
+
+    // Five ObjStm objects whose truncated FlateDecode streams inflate 14 MiB before failing
+    // count partial output toward MAX_PRECHECK_TOTAL_BYTES.
+    let mut truncated = compressed;
+    truncated.truncate(truncated.len().saturating_sub(2));
+    let mut trunc_objstm = format!(
+        "<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length {} >>\nstream\n",
+        truncated.len()
+    )
+    .into_bytes();
+    trunc_objstm.extend_from_slice(&truncated);
+    trunc_objstm.extend_from_slice(b"\nendstream");
+
+    let trunc_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+        trunc_objstm.clone(),
+        trunc_objstm.clone(),
+        trunc_objstm.clone(),
+        trunc_objstm.clone(),
+        trunc_objstm,
+    ]);
+    let err = check_form_xobject_expansion_budget(&trunc_pdf).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("total inflation limit"),
+        "expected total inflation limit error for partial inflate, got: {err:#}"
+    );
+}
+
+#[test]
+fn precheck_rejects_filter_chain_and_objstm_count_limits() {
+    let err = decode_stream_for_precheck(
+        b"<< /Filter [/FlateDecode /FlateDecode /FlateDecode /FlateDecode /FlateDecode] >>",
+        b"",
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("filter chain exceeds"),
+        "unexpected filter chain limit error: {err:#}"
+    );
+
+    let err = decode_stream_for_precheck(
+        b"<< /Filter [/FlateDecode /FlateDecode /FlateDecode /FlateDecode /LZWDecode] >>",
+        b"",
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("filter chain exceeds"),
+        "unexpected mixed filter chain limit error: {err:#}"
+    );
+
+    let too_many_objstm =
+        b"<< /Type /ObjStm /N 100001 /First 0 /Length 0 >>\nstream\nendstream".to_vec();
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+        too_many_objstm,
+    ]);
+    let err = check_form_xobject_expansion_budget(&pdf).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("object stream count exceeds"),
+        "unexpected ObjStm count limit error: {err:#}"
+    );
 }
 
 #[test]
@@ -1619,6 +2007,369 @@ fn parse_xobject_entries_handles_50k_unclosed_dicts_linearly() {
         elapsed < std::time::Duration::from_secs(1),
         "parse_xobject_entries took {elapsed:?} on 50k unclosed /XObject <<"
     );
+}
+
+#[test]
+fn precheck_scanners_handle_comments_and_ref_array_whitespace_linearly() {
+    let repeated_comment = b"/a%".repeat(256 * 1024 / 3);
+    let mut dict_obj = b"<< ".to_vec();
+    dict_obj.extend_from_slice(&repeated_comment);
+    dict_obj.extend_from_slice(b"\n >>");
+    let mut stream_obj = format!("<< /Length {} >>\nstream\n", repeated_comment.len()).into_bytes();
+    stream_obj.extend_from_slice(&repeated_comment);
+    stream_obj.extend_from_slice(b"\nendstream");
+    let comment_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".to_vec(),
+        dict_obj,
+        stream_obj,
+    ]);
+    let t0 = std::time::Instant::now();
+    let res = check_form_xobject_expansion_budget(&comment_pdf).unwrap();
+    let comment_elapsed = t0.elapsed();
+    assert_eq!(res, PrecheckOutcome::Safe);
+    assert!(
+        comment_elapsed < std::time::Duration::from_secs(1),
+        "repeated /a% precheck took {comment_elapsed:?}"
+    );
+    eprintln!("repeated /a% (256 KiB) precheck elapsed: {comment_elapsed:?}");
+
+    let mut ws_array = vec![b' '; 128 * 1024];
+    ws_array.extend_from_slice(b"% c\n");
+    ws_array.extend(std::iter::repeat_n(b' ', 128 * 1024));
+    let mut arr_obj = b"[ ".to_vec();
+    arr_obj.extend_from_slice(&ws_array);
+    arr_obj.extend_from_slice(b"5 0 R ]");
+    let mut page_obj = b"<< /Type /Page /Parent 2 0 R /Contents [ ".to_vec();
+    page_obj.extend_from_slice(&ws_array);
+    page_obj.extend_from_slice(b"5 0 R ] >>");
+    let pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        page_obj,
+        arr_obj,
+        b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+    ]);
+    let t1 = std::time::Instant::now();
+    let pdf_res = check_form_xobject_expansion_budget(&pdf).unwrap();
+    let pdf_elapsed = t1.elapsed();
+    assert_eq!(pdf_res, PrecheckOutcome::Safe);
+    assert!(
+        pdf_elapsed < std::time::Duration::from_secs(1),
+        "whitespace ref array precheck took {pdf_elapsed:?}"
+    );
+    eprintln!("whitespace/comment ref array (256 KiB) precheck elapsed: {pdf_elapsed:?}");
+
+    assert_eq!(
+        decode_stream_for_precheck(
+            b"<< /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 4 >> >>",
+            b"XXXX"
+        )
+        .unwrap(),
+        StreamDecode::Undecided
+    );
+}
+
+#[test]
+fn precheck_handles_strings_percent_objstm_and_edge_cases() {
+    // Percent inside a literal string in content stream does not hide trailing Do operators.
+    let levels = 15usize;
+    let mut xobj_entries = String::new();
+    for level in 1..levels {
+        let obj_num = 6 + level;
+        xobj_entries.push_str(&format!("/F{level} {obj_num} 0 R "));
+    }
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /X (%) /Resources << /XObject << /F0 6 0 R {xobj_entries}>> >> /Contents 5 0 R >>"
+        )
+        .into_bytes(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    let page_stream = b"/F0 Do\n";
+    let mut obj5 = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+    obj5.extend_from_slice(page_stream);
+    obj5.extend_from_slice(b"endstream");
+    objects.push(obj5);
+
+    let root_body = b"BT (100%) Tj ET /F1 Do /F1 Do /F1 Do\n";
+    let mut root_form = format!(
+        "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Length {} >>\nstream\n",
+        root_body.len()
+    )
+    .into_bytes();
+    root_form.extend_from_slice(root_body);
+    root_form.extend_from_slice(b"endstream");
+    objects.push(root_form);
+
+    for level in 1..levels {
+        let body = if level + 1 < levels {
+            let next = level + 1;
+            format!("BT (100%) Tj ET /F{next} Do /F{next} Do /F{next} Do\n").into_bytes()
+        } else {
+            b"BT /F1 12 Tf 72 720 Td (Leaf) Tj ET\n".to_vec()
+        };
+        let mut form = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Length {} >>\nstream\n",
+            body.len()
+        )
+        .into_bytes();
+        form.extend_from_slice(&body);
+        form.extend_from_slice(b"endstream");
+        objects.push(form);
+    }
+
+    let pct_pdf = build_pdf(&objects);
+    let t_pct = std::time::Instant::now();
+    let err = check_form_xobject_expansion_budget(&pct_pdf).unwrap_err();
+    let pct_elapsed = t_pct.elapsed();
+    assert!(
+        format!("{err:#}").contains("visit budget"),
+        "expected visit budget error with literal string percent, got: {err:#}"
+    );
+    eprintln!("literal string (100%) precheck elapsed: {pct_elapsed:?}");
+
+    // Comment containing ']' inside /Contents array must not truncate later references.
+    let mut bracket_comment_objects = objects.clone();
+    bracket_comment_objects[2] = format!(
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F0 6 0 R {xobj_entries}>> >> /Contents [ % ]\n 5 0 R ] >>"
+    )
+    .into_bytes();
+    let bracket_comment_pdf = build_pdf(&bracket_comment_objects);
+    let err = check_form_xobject_expansion_budget(&bracket_comment_pdf).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("visit budget"),
+        "expected visit budget error with commented bracket, got: {err:#}"
+    );
+
+    // /Type as a value followed by /Type /ObjStm must be recognized as an ObjStm.
+    let type_as_val = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+        b"<< /K /Type /Type /ObjStm /N 1 /First 4 /Length 4 >>\nstream\nXXXX\nendstream".to_vec(),
+    ]);
+    assert_eq!(
+        check_form_xobject_expansion_budget(&type_as_val).unwrap(),
+        PrecheckOutcome::Undecided
+    );
+
+    // 'endobj' inside a literal string before /Type /ObjStm must not truncate the object.
+    let endobj_in_str = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+        b"<< /X (endobj) /Type /ObjStm /N 1 /First 4 /Length 4 >>\nstream\nXXXX\nendstream"
+            .to_vec(),
+    ]);
+    assert_eq!(
+        check_form_xobject_expansion_budget(&endobj_in_str).unwrap(),
+        PrecheckOutcome::Undecided
+    );
+
+    // Hex string containing '(' must not mask a following /Filter.
+    assert_eq!(
+        decode_stream_for_precheck(b"<< /X <(> /Filter /LZWDecode >>", b"XXXX").unwrap(),
+        StreamDecode::Undecided
+    );
+
+    // Repeated unclosed dict objects scan linearly.
+    let unclosed = b"1 0 obj<<endobj ".repeat(10_000);
+    let t_unclosed = std::time::Instant::now();
+    let scanned = scan_indirect_objects(&unclosed);
+    let unclosed_elapsed = t_unclosed.elapsed();
+    assert_eq!(scanned.len(), 10_000);
+    assert!(
+        unclosed_elapsed < std::time::Duration::from_secs(1),
+        "10k unclosed dict scan took {unclosed_elapsed:?}"
+    );
+    eprintln!("10k 1 0 obj<<endobj scan elapsed: {unclosed_elapsed:?}");
+
+    // Long run of digits in a reference array scans linearly.
+    let zeros = vec![b'0'; 256 * 1024];
+    let mut zero_page = b"<< /Type /Page /Parent 2 0 R /Contents [ ".to_vec();
+    zero_page.extend_from_slice(&zeros);
+    zero_page.extend_from_slice(b" 5 0 R ] >>");
+    let zero_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        zero_page,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+    ]);
+    let t_zeros = std::time::Instant::now();
+    assert_eq!(
+        check_form_xobject_expansion_budget(&zero_pdf).unwrap(),
+        PrecheckOutcome::Safe
+    );
+    let zeros_elapsed = t_zeros.elapsed();
+    assert!(
+        zeros_elapsed < std::time::Duration::from_secs(1),
+        "256 KiB zero run precheck took {zeros_elapsed:?}"
+    );
+    eprintln!("256 KiB zero run ref array precheck elapsed: {zeros_elapsed:?}");
+
+    // Outlines with indirect /First (and non-ObjStm dicts with indirect /N) stay Safe.
+    let outlines_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 0 >>\nstream\nendstream".to_vec(),
+        b"<< /Type /Outlines /First 12 0 R /Last 20 0 R >>".to_vec(),
+        b"<< /Type /Bead /N 13 0 R /V 14 0 R >>".to_vec(),
+    ]);
+    assert_eq!(
+        check_form_xobject_expansion_budget(&outlines_pdf).unwrap(),
+        PrecheckOutcome::Safe
+    );
+
+    // Literal string containing '%' before a Form XObject Do must still count the Do.
+    let pct_str_cycle = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F1 6 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 16 >>\nstream\n(/X %) Tj /F1 Do\nendstream".to_vec(),
+        b"<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Resources << /XObject << /F1 6 0 R >> >> /Length 7 >>\nstream\n/F1 Do\nendstream"
+            .to_vec(),
+    ]);
+    assert!(
+        check_form_xobject_expansion_budget(&pct_str_cycle).is_err(),
+        "expected cycle after literal string containing '%' to be rejected"
+    );
+
+    // Comment between name and Do must still count the Do.
+    let comment_before_do = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F1 6 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 10 >>\nstream\n/F1%c\nDo\nendstream".to_vec(),
+        b"<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Resources << /XObject << /F1 6 0 R >> >> /Length 7 >>\nstream\n/F1 Do\nendstream"
+            .to_vec(),
+    ]);
+    assert!(
+        check_form_xobject_expansion_budget(&comment_before_do).is_err(),
+        "expected cycle with comment between name and Do to be rejected"
+    );
+
+    // Repeated '/A%' without newline scans linearly in count_do_invocations.
+    let pct_repeat = b"/A%".repeat(85 * 1024);
+    let mut pct_stream = format!("<< /Length {} >>\nstream\n", pct_repeat.len()).into_bytes();
+    pct_stream.extend_from_slice(&pct_repeat);
+    pct_stream.extend_from_slice(b"\nendstream");
+    let pct_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        pct_stream,
+    ]);
+    let t_pct = std::time::Instant::now();
+    assert_eq!(
+        check_form_xobject_expansion_budget(&pct_pdf).unwrap(),
+        PrecheckOutcome::Safe
+    );
+    let pct_elapsed = t_pct.elapsed();
+    assert!(
+        pct_elapsed < std::time::Duration::from_secs(1),
+        "256 KiB /A% stream precheck took {pct_elapsed:?}"
+    );
+    eprintln!("256 KiB /A% stream precheck elapsed: {pct_elapsed:?}");
+
+    // Unclosed '<<' whose matching '>>' sits in a later object must not silently swallow objects.
+    let swallowed_objs = b"%PDF-1.4\n\
+1 0 obj << endobj\n\
+2 0 obj << /Type /Catalog /Pages 3 0 R >> endobj\n\
+3 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n\
+9 0 obj >> endobj\n";
+    assert_eq!(
+        check_form_xobject_expansion_budget(swallowed_objs).unwrap(),
+        PrecheckOutcome::Undecided
+    );
+
+    // Literal string containing '>>' inside /XObject dict must not hide later entries.
+    let (inline_xobjs, _) = parse_xobject_entries(b"<< /XObject << /X (>>) /Fm 5 0 R >> >>");
+    assert_eq!(inline_xobjs, vec![(b"Fm".to_vec(), 5)]);
+
+    // Repeated 'stream' without 'endstream' scans linearly.
+    let no_endstream = b"1 0 obj stream\nendobj ".repeat(10_000);
+    let t_no_es = std::time::Instant::now();
+    let scanned_no_es = scan_indirect_objects(&no_endstream);
+    let no_es_elapsed = t_no_es.elapsed();
+    assert_eq!(scanned_no_es.len(), 10_000);
+    assert!(
+        no_es_elapsed < std::time::Duration::from_secs(1),
+        "10k stream-without-endstream scan took {no_es_elapsed:?}"
+    );
+    eprintln!("10k stream-without-endstream scan elapsed: {no_es_elapsed:?}");
+
+    // Literal string containing '%' followed by '/F1 Do' and a trailing 'Do' must still detect cycle.
+    let pct_str_trailing_do_cycle = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F1 6 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Length 19 >>\nstream\n(/X %) Tj /F1 Do\nDo\nendstream".to_vec(),
+        b"<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Resources << /XObject << /F1 6 0 R >> >> /Length 7 >>\nstream\n/F1 Do\nendstream"
+            .to_vec(),
+    ]);
+    let t_pct_trailing = std::time::Instant::now();
+    assert!(
+        check_form_xobject_expansion_budget(&pct_str_trailing_do_cycle).is_err(),
+        "expected cycle in '(/X %) Tj /F1 Do\\nDo' to be rejected"
+    );
+    eprintln!(
+        "pct_str_trailing_do_cycle elapsed: {:?}",
+        t_pct_trailing.elapsed()
+    );
+
+    // Repeated '%/A\n' scans linearly in count_do_invocations.
+    let pct_nl_repeat = b"%/A\n".repeat(20_000);
+    let mut pct_nl_stream = format!("<< /Length {} >>\nstream\n", pct_nl_repeat.len()).into_bytes();
+    pct_nl_stream.extend_from_slice(&pct_nl_repeat);
+    pct_nl_stream.extend_from_slice(b"\nendstream");
+    let pct_nl_pdf = build_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        pct_nl_stream,
+    ]);
+    let t_pct_nl = std::time::Instant::now();
+    assert_eq!(
+        check_form_xobject_expansion_budget(&pct_nl_pdf).unwrap(),
+        PrecheckOutcome::Safe
+    );
+    let pct_nl_elapsed = t_pct_nl.elapsed();
+    assert!(
+        pct_nl_elapsed < std::time::Duration::from_secs(1),
+        "20k %/A\\n stream precheck took {pct_nl_elapsed:?}"
+    );
+    eprintln!("20k %/A\\n stream precheck elapsed: {pct_nl_elapsed:?}");
+
+    // Repeated '1 0 obj%endobj ' scans linearly in scan_indirect_objects.
+    let pct_endobj = b"1 0 obj%endobj ".repeat(10_000);
+    let t_pct_endobj = std::time::Instant::now();
+    let scanned_pct_endobj = scan_indirect_objects(&pct_endobj);
+    let pct_endobj_elapsed = t_pct_endobj.elapsed();
+    assert_eq!(scanned_pct_endobj.len(), 10_000);
+    assert!(
+        pct_endobj_elapsed < std::time::Duration::from_secs(1),
+        "10k obj%endobj scan took {pct_endobj_elapsed:?}"
+    );
+    eprintln!("10k obj%endobj scan elapsed: {pct_endobj_elapsed:?}");
 }
 
 #[test]
