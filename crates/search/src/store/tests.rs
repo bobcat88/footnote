@@ -704,6 +704,108 @@ mod fastpath_tests {
         );
     }
 
+    fn chunk_rows(doc: &str) -> Vec<(String, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("fence.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','p','h',1,'indexed','t')",
+            [],
+        )
+        .unwrap();
+        text_chunks(&c, 1, doc, None).unwrap();
+        c.prepare("SELECT heading, text FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn nested_backtick_fence_does_not_treat_inner_hash_as_heading() {
+        let doc = concat!(
+            "# Top\n\n",
+            "````markdown\n",
+            "```bash\n",
+            "# x\n",
+            "```\n",
+            "````\n\n",
+            "## Next\n\n",
+            "Body text.\n",
+        );
+        let chunks = chunk_rows(doc);
+        let joined: String = chunks.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(joined, doc);
+        assert!(
+            chunks.iter().all(|(h, _)| !h.contains("x")),
+            "inner `# x` must not become a heading: {:?}",
+            chunks.iter().map(|(h, _)| h).collect::<Vec<_>>()
+        );
+
+        // Force a chunk flush before `## Next` so it gets its own heading path.
+        let padded = format!(
+            "# Top\n\n````markdown\n```bash\n# x\n```\n````\n\n{}\n\n## Next\n\nAfter.\n",
+            "a".repeat(600)
+        );
+        let padded_chunks = chunk_rows(&padded);
+        let headings: Vec<&str> = padded_chunks.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(headings, vec!["Top", "Top > Next"]);
+    }
+
+    #[test]
+    fn inline_backtick_fence_line_does_not_toggle_fence_state() {
+        let doc = format!(
+            "# Top\n\n```x```\n\n{}\n\n## Real\n\nAfter.\n",
+            "a".repeat(600)
+        );
+        let chunks = chunk_rows(&doc);
+        let headings: Vec<&str> = chunks.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(headings, vec!["Top", "Top > Real"]);
+
+        // Also ensure dialogue detection ignores inline backtick spans.
+        let dlg = concat!(
+            "# Chat\n\n",
+            "```x```\n",
+            "Alice: one\n",
+            "Bob: two\n",
+            "Alice: three\n",
+            "Bob: four\n",
+            "Alice: five\n",
+            "Bob: six\n",
+        );
+        assert!(chunks::is_named_dialogue(dlg));
+    }
+
+    #[test]
+    fn indented_fences_in_lists_hide_inner_headings() {
+        let doc = format!(
+            "# Top\n\n- item\n\n  ```\n  # not a heading\n  ```\n\n{}\n\n## Real\n\nAfter.\n",
+            "a".repeat(600)
+        );
+        let chunks = chunk_rows(&doc);
+        let headings: Vec<&str> = chunks.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(headings, vec!["Top", "Top > Real"]);
+    }
+
+    #[test]
+    fn tilde_and_backtick_fences_cannot_close_each_other() {
+        let tilde_doc = format!(
+            "# Top\n\n~~~\n```\n# still inside tilde\n~~~\n\n{}\n\n## After Tilde\n\nDone.\n",
+            "a".repeat(600)
+        );
+        let tilde_headings: Vec<String> =
+            chunk_rows(&tilde_doc).into_iter().map(|(h, _)| h).collect();
+        assert_eq!(tilde_headings, vec!["Top", "Top > After Tilde"]);
+
+        let tick_doc = format!(
+            "# Top\n\n```\n~~~\n# still inside backtick\n```\n\n{}\n\n## After Tick\n\nDone.\n",
+            "a".repeat(600)
+        );
+        let tick_headings: Vec<String> =
+            chunk_rows(&tick_doc).into_iter().map(|(h, _)| h).collect();
+        assert_eq!(tick_headings, vec!["Top", "Top > After Tick"]);
+    }
+
     fn explain(c: &Connection, sql: &str) -> String {
         let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         // Unbound parameters read as NULL, which does not change the plan.

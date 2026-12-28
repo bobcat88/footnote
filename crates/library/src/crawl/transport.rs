@@ -184,7 +184,8 @@ pub(super) fn page(r: &mut ureq::http::Response<ureq::Body>, url: &Url) -> Optio
         .unwrap_or("")
         .to_ascii_lowercase();
     let last = url.clone();
-    let body = crate::http::read_text(r.body_mut(), MAX_BYTES).ok()?;
+    let body =
+        crate::http::read_text_for_html(r.body_mut(), MAX_BYTES, kind.contains("html")).ok()?;
     let hash = footnote_core::hash(body.as_bytes());
     let fetched_at = now_unix();
     Some(FetchedPage {
@@ -251,5 +252,97 @@ mod tests {
             retry_after_duration(Some("not-a-date"), now),
             Duration::from_secs(2)
         );
+    }
+
+    fn html_response(content_type: &str, bytes: &[u8]) -> ureq::http::Response<ureq::Body> {
+        let mut builder =
+            ureq::Body::builder().mime_type(content_type.split(';').next().unwrap().trim());
+        if let Some(charset) = content_type
+            .split(';')
+            .skip(1)
+            .find_map(|p| p.trim().strip_prefix("charset="))
+        {
+            builder = builder.charset(charset);
+        }
+        let body = builder.data(bytes.to_vec());
+        ureq::http::Response::builder()
+            .status(200)
+            .header("content-type", content_type)
+            .body(body)
+            .unwrap()
+    }
+
+    #[test]
+    fn page_decodes_windows_1252_declared_only_by_meta_charset() {
+        let url = Url::parse("https://example.com/old.html").unwrap();
+        let cases: &[&[u8]] = &[
+            b"<html><head><meta charset=windows-1252></head><body>caf\xe9</body></html>",
+            b"<html><head><meta charset=\"windows-1252\"></head><body>caf\xe9</body></html>",
+            b"<html><head><META CHARSET='iso-8859-1'></head><body>caf\xe9</body></html>",
+            b"<html><head><meta http-equiv=\"content-type\" content=\"text/html; charset=windows-1252\"></head><body>caf\xe9</body></html>",
+            b"<html><head><meta content=\"text/html; charset='iso-8859-1'\" http-equiv=Content-Type></head><body>caf\xe9</body></html>",
+        ];
+        for raw in cases {
+            let mut resp = html_response("text/html", raw);
+            let fetched = page(&mut resp, &url).unwrap();
+            assert!(
+                fetched.body.contains("café"),
+                "expected 'café' in {:?} for raw {:?}",
+                fetched.body,
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn page_keeps_valid_utf8_even_with_wrong_meta_charset() {
+        let url = Url::parse("https://example.com/utf8.html").unwrap();
+        let raw = "<html><head><meta charset=\"windows-1252\"></head><body>café</body></html>";
+        let mut resp = html_response("text/html", raw.as_bytes());
+        let fetched = page(&mut resp, &url).unwrap();
+        assert_eq!(fetched.body, raw);
+    }
+
+    #[test]
+    fn page_prefers_header_charset_over_meta_charset() {
+        let url = Url::parse("https://example.com/header.html").unwrap();
+        // Header says utf-8, meta wrongly says windows-1252.
+        let raw = b"<html><head><meta charset=\"windows-1252\"></head><body>caf\xe9</body></html>";
+        let mut resp = html_response("text/html; charset=utf-8", raw);
+        let fetched = page(&mut resp, &url).unwrap();
+        assert!(
+            fetched.body.contains("caf\u{fffd}"),
+            "header charset=utf-8 must win over meta windows-1252: {:?}",
+            fetched.body
+        );
+    }
+
+    #[test]
+    fn page_ignores_meta_charset_after_first_1024_bytes() {
+        let url = Url::parse("https://example.com/late.html").unwrap();
+        let mut raw = b"<html><head>".to_vec();
+        raw.extend(std::iter::repeat_n(b' ', 1024));
+        raw.extend_from_slice(b"<meta charset=\"windows-1252\"></head><body>caf\xe9</body></html>");
+        let mut resp = html_response("text/html", &raw);
+        let fetched = page(&mut resp, &url).unwrap();
+        assert!(fetched.body.contains("caf\u{fffd}"));
+    }
+
+    #[test]
+    fn page_maps_utf16_meta_charset_to_utf8() {
+        let url = Url::parse("https://example.com/utf16.html").unwrap();
+        let cases: &[&[u8]] = &[
+            b"<html><head><meta charset=utf-16></head><body>caf\xe9</body></html>",
+            b"<html><head><meta http-equiv=\"content-type\" content=\"text/html; charset=utf-16\"></head><body>caf\xe9</body></html>",
+        ];
+        for raw in cases {
+            let mut resp = html_response("text/html", raw);
+            let fetched = page(&mut resp, &url).unwrap();
+            assert!(
+                fetched.body.contains("<body>caf\u{fffd}</body>"),
+                "meta charset=utf-16 must decode as UTF-8, not UTF-16 garbage: {:?}",
+                fetched.body
+            );
+        }
     }
 }

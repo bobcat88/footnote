@@ -5,12 +5,156 @@ use url::Url;
 /// The limit applies to the raw bytes. They are decoded with the declared charset (a BOM wins),
 /// and invalid sequences become U+FFFD instead of failing the read.
 pub fn read_text(body: &mut ureq::Body, max_bytes: u64) -> Result<String, ureq::Error> {
-    let encoding = body
+    read_text_for_html(body, max_bytes, false)
+}
+
+/// Like [`read_text`], and for HTML responses without a `Content-Type` charset header, inspects
+/// `<meta charset>` and `<meta http-equiv="content-type" content="...; charset=...">` in the first
+/// 1,024 bytes when the body is not valid UTF-8.
+pub(crate) fn read_text_for_html(
+    body: &mut ureq::Body,
+    max_bytes: u64,
+    is_html: bool,
+) -> Result<String, ureq::Error> {
+    let header_enc = body
         .charset()
-        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()));
     let bytes = body.with_config().limit(max_bytes).read_to_vec()?;
-    Ok(encoding.decode(&bytes).0.into_owned())
+    Ok(decode_response_bytes(&bytes, header_enc, is_html))
+}
+
+pub(crate) fn decode_response_bytes(
+    bytes: &[u8],
+    header_enc: Option<&'static encoding_rs::Encoding>,
+    is_html: bool,
+) -> String {
+    let encoding = if let Some(enc) = header_enc {
+        enc
+    } else if is_html && std::str::from_utf8(bytes).is_err() {
+        sniff_html_meta_charset(bytes).unwrap_or(encoding_rs::UTF_8)
+    } else {
+        encoding_rs::UTF_8
+    };
+    encoding.decode(bytes).0.into_owned()
+}
+
+fn is_html_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+}
+
+fn trim_html_ws(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if is_html_ws(first) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if is_html_ws(last) {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Extract the trimmed value of attribute `name` from a lowercased `<meta ...>` attribute slice.
+fn meta_attr_value<'a>(attrs: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut i = 0;
+    while i < attrs.len() {
+        while i < attrs.len() && (is_html_ws(attrs[i]) || attrs[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < attrs.len() && !is_html_ws(attrs[i]) && !matches!(attrs[i], b'=' | b'/' | b'>') {
+            i += 1;
+        }
+        let attr_name = &attrs[name_start..i];
+        while i < attrs.len() && is_html_ws(attrs[i]) {
+            i += 1;
+        }
+        if i >= attrs.len() || attrs[i] != b'=' {
+            continue;
+        }
+        i += 1; // skip '='
+        while i < attrs.len() && is_html_ws(attrs[i]) {
+            i += 1;
+        }
+        let val = if let Some(&quote) = attrs.get(i).filter(|&&b| b == b'"' || b == b'\'') {
+            i += 1;
+            let val_start = i;
+            let end_rel = attrs[val_start..].iter().position(|&b| b == quote)?;
+            i = val_start + end_rel + 1;
+            &attrs[val_start..val_start + end_rel]
+        } else {
+            let val_start = i;
+            while i < attrs.len() && !is_html_ws(attrs[i]) && !matches!(attrs[i], b'/' | b'>') {
+                i += 1;
+            }
+            &attrs[val_start..i]
+        };
+        if attr_name == name {
+            return Some(trim_html_ws(val));
+        }
+    }
+    None
+}
+
+/// Extract the `charset` parameter value from a lowercased `content` attribute (e.g. `text/html; charset=windows-1252`).
+fn charset_param(content: &[u8]) -> Option<&[u8]> {
+    for part in content.split(|&b| b == b';') {
+        let part = trim_html_ws(part);
+        if let Some(rest) = part.strip_prefix(b"charset") {
+            let rest = trim_html_ws(rest);
+            if let Some(val) = rest.strip_prefix(b"=") {
+                let val = trim_html_ws(val);
+                let val = val
+                    .strip_prefix(b"\"")
+                    .and_then(|v| v.strip_suffix(b"\""))
+                    .or_else(|| val.strip_prefix(b"'").and_then(|v| v.strip_suffix(b"'")))
+                    .unwrap_or(val);
+                return Some(trim_html_ws(val));
+            }
+        }
+    }
+    None
+}
+
+/// Inspect the first 1,024 bytes of an HTML document for `<meta charset=...>` or
+/// `<meta http-equiv="content-type" content="...; charset=...">`.
+pub(crate) fn sniff_html_meta_charset(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let head = &bytes[..bytes.len().min(1024)];
+    let lower: Vec<u8> = head.iter().map(u8::to_ascii_lowercase).collect();
+    let mut i = 0;
+    while let Some(rel) = lower[i..].windows(5).position(|w| w == b"<meta") {
+        let tag_start = i + rel + 5;
+        let next = lower.get(tag_start).copied()?;
+        if !matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+            i = tag_start;
+            continue;
+        }
+        let Some(end_rel) = lower[tag_start..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let attrs = &lower[tag_start..tag_start + end_rel];
+        i = tag_start + end_rel + 1;
+
+        if let Some(val) = meta_attr_value(attrs, b"charset")
+            && let Some(enc) = encoding_rs::Encoding::for_label(val)
+        {
+            return Some(enc.output_encoding());
+        }
+        if meta_attr_value(attrs, b"http-equiv").is_some_and(|v| v == b"content-type")
+            && let Some(content) = meta_attr_value(attrs, b"content")
+            && let Some(charset) = charset_param(content)
+            && let Some(enc) = encoding_rs::Encoding::for_label(charset)
+        {
+            return Some(enc.output_encoding());
+        }
+    }
+    None
 }
 
 /// Most requests in flight to one host.

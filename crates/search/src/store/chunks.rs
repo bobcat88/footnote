@@ -281,6 +281,46 @@ fn is_named_speaker_label(raw_lbl: &str, lower: &str) -> bool {
     count >= 1
 }
 
+/// Active Markdown fenced code block delimiter (character `` ` `` or `~`, and opening length >= 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeFence {
+    ch: char,
+    len: usize,
+}
+
+impl CodeFence {
+    /// Update fence state for one line per CommonMark (leading indentation is trimmed so fences inside
+    /// lists stay intact). An opening backtick fence cannot contain another backtick in its info string;
+    /// a closing fence must use the same character with length >= the opening length and only trailing whitespace.
+    fn advance(state: Option<Self>, line: &str) -> Option<Self> {
+        let t = line.trim_start();
+        let Some(ch) = t.chars().next().filter(|&c| c == '`' || c == '~') else {
+            return state;
+        };
+        let len = t.bytes().take_while(|&b| b == ch as u8).count();
+        if len < 3 {
+            return state;
+        }
+        let rest = &t[len..];
+        match state {
+            None => {
+                if ch == '`' && rest.contains('`') {
+                    None
+                } else {
+                    Some(Self { ch, len })
+                }
+            }
+            Some(open) => {
+                if ch == open.ch && len >= open.len && rest.trim().is_empty() {
+                    None
+                } else {
+                    Some(open)
+                }
+            }
+        }
+    }
+}
+
 /// Conservatively detect short-turn multi-speaker human dialogues (`0` false positives on ordinary
 /// documentation, scientific papers, YAML/code, and long-turn AI transcripts).
 pub(crate) fn is_named_dialogue(text: &str) -> bool {
@@ -292,18 +332,19 @@ pub(crate) fn is_named_dialogue(text: &str) -> bool {
             break;
         }
     }
-    let mut in_fence = false;
+    let mut fence: Option<CodeFence> = None;
     let mut nonempty = 0usize;
     let mut ai_user = 0usize;
     let mut ai_asst = 0usize;
     let mut speakers: HashMap<&str, usize> = HashMap::new();
     for line in lines {
         let st = line.trim();
-        if st.starts_with("```") || st.starts_with("~~~") {
-            in_fence = !in_fence;
+        let next_fence = CodeFence::advance(fence, line);
+        if next_fence != fence {
+            fence = next_fence;
             continue;
         }
-        if in_fence || st.is_empty() {
+        if fence.is_some() || st.is_empty() {
             continue;
         }
         nonempty += 1;
@@ -363,7 +404,7 @@ fn plan_named_dialogue_chunks(
     let mut date = "";
     let mut turns: Vec<(i64, String)> = Vec::new();
     let mut in_preamble = true;
-    let mut in_fence = false;
+    let mut fence: Option<CodeFence> = None;
     let mut cur_line = 1i64;
     let mut cur_text = String::new();
 
@@ -381,10 +422,8 @@ fn plan_named_dialogue_chunks(
         }
         in_preamble = false;
         let st = line.trim();
-        if st.starts_with("```") || st.starts_with("~~~") {
-            in_fence = !in_fence;
-        }
-        let is_new_turn = if !in_fence {
+        fence = CodeFence::advance(fence, line);
+        let is_new_turn = if fence.is_none() {
             parse_turn_speaker(st).is_some_and(|raw_lbl| {
                 let lower = raw_lbl.to_ascii_lowercase();
                 is_ai_role(&lower) || is_named_speaker_label(raw_lbl, &lower)
@@ -527,11 +566,11 @@ pub fn plan_chunks(text: &str, page: Option<i64>) -> Vec<PlannedChunk> {
     let mut chunk = String::new();
     let (mut len, mut level0) = (0usize, 0usize); // chunk length in characters, level of the heading it started at
     let mut line = 1;
-    let mut fence = false;
+    let mut fence: Option<CodeFence> = None;
     for (n, s) in text.lines().enumerate() {
-        let t = s.trim_start();
-        let fence_line = t.starts_with("```") || t.starts_with("~~~");
-        let head = if fence { None } else { heading_of(s) };
+        let in_fence = fence.is_some();
+        let next_fence = CodeFence::advance(fence, s);
+        let head = if in_fence { None } else { heading_of(s) };
         // Characters in this line, counted once; an ASCII line has one per byte.
         let chars = if s.is_ascii() {
             s.len()
@@ -540,7 +579,7 @@ pub fn plan_chunks(text: &str, page: Option<i64>) -> Vec<PlannedChunk> {
         };
         let flush = match head {
             Some((level, _)) => len >= FLOOR || level < level0,
-            None => !fence && len + chars > TARGET,
+            None => !in_fence && len + chars > TARGET,
         };
         if flush {
             push(&mut out, &heading, line, &chunk);
@@ -569,18 +608,16 @@ pub fn plan_chunks(text: &str, page: Option<i64>) -> Vec<PlannedChunk> {
             line = n as i64 + 1;
         }
         let line_chars = chars + 1;
-        if len + line_chars <= if fence { MAX } else { TARGET } {
+        if len + line_chars <= if in_fence { MAX } else { TARGET } {
             // No flush can occur inside this line: copy it whole.
             chunk.push_str(s);
             chunk.push('\n');
             len += line_chars;
-            if fence_line {
-                fence = !fence;
-            }
+            fence = next_fence;
             continue;
         }
         for ch in s.chars().chain(std::iter::once('\n')) {
-            if len >= if fence { MAX } else { TARGET } {
+            if len >= if in_fence { MAX } else { TARGET } {
                 push(&mut out, &heading, line, &chunk);
                 chunk.clear();
                 len = 0;
@@ -589,9 +626,7 @@ pub fn plan_chunks(text: &str, page: Option<i64>) -> Vec<PlannedChunk> {
             chunk.push(ch);
             len += 1;
         }
-        if fence_line {
-            fence = !fence;
-        }
+        fence = next_fence;
     }
     push(&mut out, &heading, line, &chunk);
     out
