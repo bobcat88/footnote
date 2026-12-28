@@ -926,12 +926,8 @@ fn parse_remember_item_with_flags<'a>(
         Value::Null => None,
         v => {
             let target_chunk = v.as_i64().context("`supersedes` must be a memory id")?;
-            let (source, private) = live_memory_source(tx, target_chunk, origin == "mcp")?;
-            anyhow::ensure!(
-                private == (scope == "personal"),
-                "supersession crosses the personal scope boundary"
-            );
-            if origin == "mcp" {
+            let target_scope = if origin == "mcp" {
+                let (source, _) = memory_source(tx, target_chunk, true)?;
                 let target_scope: String = tx
                     .prepare_cached(&format!(
                         "SELECT {MEMORY_SCOPE} FROM memories m WHERE m.source_id=?1"
@@ -941,6 +937,16 @@ fn parse_remember_item_with_flags<'a>(
                 let allowed = target_scope == "global"
                     || routing_project.is_some_and(|p| normalize_scope(p) == target_scope);
                 anyhow::ensure!(allowed, "no agent memory with id {target_chunk}");
+                Some(target_scope)
+            } else {
+                None
+            };
+            let (source, private) = live_memory_source(tx, target_chunk, origin == "mcp")?;
+            anyhow::ensure!(
+                private == (scope == "personal"),
+                "supersession crosses the personal scope boundary"
+            );
+            if let Some(target_scope) = target_scope {
                 anyhow::ensure!(
                     target_scope == scope,
                     "memory {target_chunk} is in scope `{target_scope}`; a memory in scope `{scope}` cannot supersede it. Save with scope `{target_scope}`, or save without `supersedes`"

@@ -5595,6 +5595,98 @@ fn mcp_supersedes_refuses_cross_project_without_leaking_target_scope() {
 }
 
 #[test]
+fn mcp_supersedes_checks_project_scope_before_status() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Beta live fact for scope check.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-01"},
+            {"text": "Beta deleted fact for scope check.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-01"},
+            {"text": "Beta superseded fact for scope check.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-01"},
+            {"text": "Beta pending fact for scope check.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-01"},
+            {"text": "Beta archived fact for scope check.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-01"},
+            {"text": "Global retired fact for scope check.", "kind": "fact", "scope": "global", "observed_at": "2026-12-01"},
+            {"text": "Alpha retired fact for scope check.", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-01"},
+            {"text": "Personal live fact for scope check.", "kind": "fact", "scope": "personal", "observed_at": "2026-12-01"}
+        ]),
+    );
+    let (
+        beta_live,
+        beta_deleted,
+        beta_superseded,
+        beta_pending,
+        beta_archived,
+        global_retired,
+        alpha_retired,
+        personal_live,
+    ) = (
+        ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
+    );
+    super::forget(&mut c, beta_deleted).unwrap();
+    super::supersede_memory(
+        &mut c,
+        beta_superseded,
+        "Beta replacement fact for scope check.",
+        None,
+        &[],
+    )
+    .unwrap();
+    let pending_source: i64 = c
+        .query_row(
+            "SELECT source_id FROM chunks WHERE id=?1",
+            [beta_pending],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.execute(
+        "UPDATE sources SET status='pending' WHERE id=?1",
+        [pending_source],
+    )
+    .unwrap();
+    super::archive_memory(&mut c, beta_archived).unwrap();
+    super::forget(&mut c, global_retired).unwrap();
+    super::forget(&mut c, alpha_retired).unwrap();
+    let unknown_id = i64::MAX - 1;
+
+    // Cross-project targets (every status), unknown IDs, and personal IDs must all return the same error.
+    for id in [
+        beta_live,
+        beta_deleted,
+        beta_superseded,
+        beta_pending,
+        beta_archived,
+        unknown_id,
+        personal_live,
+    ] {
+        for routing_project in [Some("alpha"), None] {
+            let err = mcp_supersede(&mut c, routing_project, "alpha", "fact", id)
+                .expect_err("out-of-scope supersedes must fail");
+            let msg = err.to_string();
+            assert_eq!(
+                msg,
+                format!("no agent memory with id {id}"),
+                "unexpected error for id {id} (routing={routing_project:?}): {msg}"
+            );
+        }
+    }
+
+    // In-scope retired targets must still report `is not live`.
+    for (routing_project, scope, id) in [
+        (Some("alpha"), "global", global_retired),
+        (None, "global", global_retired),
+        (Some("alpha"), "alpha", alpha_retired),
+    ] {
+        let err = mcp_supersede(&mut c, routing_project, scope, "fact", id)
+            .expect_err("in-scope retired supersedes must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("is not live"),
+            "expected not-live error for id {id} (routing={routing_project:?}, scope={scope}): {msg}"
+        );
+    }
+}
+
+#[test]
 fn prompt_tags_is_scoped_to_current_project() {
     let (_dir, mut c) = test_db();
     save_test(
