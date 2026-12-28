@@ -37,6 +37,7 @@ import {
 import ActivityWeek from "./ActivityWeek.jsx";
 import Sidebar from "./Sidebar.jsx";
 import Overview, { Problem, useUpdatedNote } from "./Overview.jsx";
+import { handleRovingKey } from "./Palette.jsx";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
 import { AGENTS, footnote, footnoteRecent, SUMMARY_FRESH_MS, dismissUpdateError, getUpdateError, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
 import {
@@ -426,14 +427,6 @@ export function Options({ version, readHotkey = getQuickPaletteHotkey, run = foo
       setAutoBusy(false);
     }
   };
-  const onKey = (e) => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    const list = [...(menu.current?.querySelectorAll("[role='radio']") ?? [])];
-    const at = list.indexOf(document.activeElement);
-    if (at < 0) return;
-    e.preventDefault();
-    list[(at + (e.key === "ArrowRight" ? 1 : list.length - 1)) % list.length]?.focus();
-  };
   return (
     <>
       <Tip tip="Options" side="right">
@@ -443,12 +436,17 @@ export function Options({ version, readHotkey = getQuickPaletteHotkey, run = foo
         </button>
       </Tip>
       <div ref={menu} id="options" popover="auto" role="dialog" aria-label="Options" className="menu options lglass"
-        style={{ "--anchor": "--options" }} onToggle={onToggle} onKeyDown={onKey}>
+        style={{ "--anchor": "--options" }} onToggle={onToggle}>
         <div className="menu-title">Palette · {PALETTES.find((p) => p.id === palette)?.name}</div>
-        <div className="swatches" role="radiogroup" aria-label="Palette">
+        <div
+          className="swatches"
+          role="radiogroup"
+          aria-label="Palette"
+          onKeyDown={(e) => handleRovingKey(e, PALETTES.map((p) => p.id), palette, choose, '[role="radio"]')}
+        >
           {PALETTES.map((p) => (
             <button key={p.id} type="button" role="radio" aria-checked={palette === p.id} aria-label={p.name} className="swatch"
-              data-swatch={p.id} onClick={() => choose(p.id)}>
+              tabIndex={palette === p.id ? 0 : -1} data-swatch={p.id} onClick={() => choose(p.id)}>
               {palette === p.id && <Check size={13} strokeWidth={2.6} aria-hidden="true" />}
             </button>
           ))}

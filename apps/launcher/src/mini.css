@@ -18,7 +18,7 @@ html.mini-win, html.mini-win body { background: var(--bg); }
   text-transform: uppercase; letter-spacing: 0.08em; }
 .mw-ic { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: var(--r-7); color: var(--acc);
   background: color-mix(in srgb, var(--acc) 15%, transparent); }
-.mw-card.bad .mw-ic { color: var(--white); background: var(--bad); }
+.mw-card.bad .mw-ic { color: var(--acc-ink); background: var(--bad); }
 .mw-card.warn .mw-ic { color: var(--warn); background: color-mix(in srgb, var(--warn) 15%, transparent); }
 .mw-card.ok .mw-ic { color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
 .mw-big { font: 700 38px / 1.05 var(--f-title); color: var(--text); letter-spacing: -0.02em; font-variant-numeric: tabular-nums;

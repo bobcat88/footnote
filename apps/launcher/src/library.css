@@ -115,10 +115,10 @@ button.stat.clear-missing-stat:active:not(:disabled) { scale: 0.96; }
 button.stat.clear-missing-stat.busy .g-sweep { animation: sweep-brush 620ms var(--ease) infinite; }
 @keyframes sweep-brush { 0%, 100% { rotate: 0deg; } 50% { rotate: -18deg; translate: -1.5px 0; } }
 .clear-missing-count { font-size: var(--t-s); font-weight: 600; }
-button.stat.clear-missing-stat.armed, button.stat.clear-missing-stat.armed:hover:not(:disabled) { color: var(--white);
+button.stat.clear-missing-stat.armed, button.stat.clear-missing-stat.armed:hover:not(:disabled) { color: var(--acc-ink);
   background: var(--bad); border-color: var(--bad); animation: clear-nudge 300ms var(--ease); }
 button.stat.clear-missing-stat.armed .stat-ic, button.stat.clear-missing-stat.armed:hover:not(:disabled) .stat-ic,
-button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad); background: var(--white); }
+button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad); background: var(--acc-ink); }
 @keyframes clear-nudge { 20% { translate: -3px 0; } 45% { translate: 2px 0; } 70% { translate: -1px 0; } 100% { translate: 0 0; } }
 
 /* Library: compact rows capped to a readable width, grouped by language. */

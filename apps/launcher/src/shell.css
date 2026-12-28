@@ -268,7 +268,7 @@ main > .scroll-wrap { flex: 1; }
 .switch span { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--mute);
   box-shadow: 0 2px 6px -1px var(--shade); transition: translate 300ms var(--spring), background-color 200ms var(--ease), scale 160ms var(--ease); }
 .switch[aria-checked="true"] { background: var(--ok); border-color: var(--ok); }
-.switch[aria-checked="true"] span { translate: 18px 0; background: var(--white); }
+.switch[aria-checked="true"] span { translate: 18px 0; background: var(--acc-ink); }
 .switch:hover:not(:disabled) { border-color: var(--text); }
 .switch:active:not(:disabled) span { scale: 1.12 0.92; }
 .switch:focus-visible { outline: 2px solid var(--acc); outline-offset: 3px; }
@@ -296,7 +296,7 @@ main > .scroll-wrap { flex: 1; }
 .trash .lid { transform-origin: 19px 6.5px; transition: rotate 300ms var(--spring), translate 300ms var(--spring); }
 .trash:hover:not(:disabled), .trash:focus-visible { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
 .trash:hover:not(:disabled) .lid, .trash:focus-visible .lid { rotate: 18deg; translate: 0 -1.5px; }
-.trash.armed, .trash.armed:hover:not(:disabled) { color: var(--white); background: var(--bad); border-color: var(--bad); animation: shake 300ms var(--ease); }
+.trash.armed, .trash.armed:hover:not(:disabled) { color: var(--acc-ink); background: var(--bad); border-color: var(--bad); animation: shake 300ms var(--ease); }
 .trash.armed .lid { rotate: 28deg; translate: 0 -2.5px; }
 .trash.busy { color: var(--bad); }
 .trash:disabled:not(.busy) { opacity: 0.4; cursor: default; }
@@ -390,7 +390,7 @@ button.path-pill:hover .drive { background: var(--acc); color: var(--acc-ink); }
 button.stat:not(:where(.bad, .sent, .miss)) { background: var(--key-bg); box-shadow: var(--key-shadow); }
 .stat.on .stat-ic { color: var(--acc); background: color-mix(in srgb, var(--acc) 16%, transparent); }
 .stat.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
-.stat.bad .stat-ic { color: var(--white); background: var(--bad); }
+.stat.bad .stat-ic { color: var(--acc-ink); background: var(--bad); }
 .stat.warn { color: var(--warn); }
 .stat.warn .stat-ic { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
 button.stat.warn:hover:not(:disabled) { color: var(--warn); border-color: var(--warn); }
@@ -399,7 +399,7 @@ button.stat.warn:hover:not(:disabled) .stat-ic { color: var(--warn); }
 button.stat:hover:not(:disabled) { color: var(--text); border-color: var(--acc); }
 button.stat:hover:not(:disabled) .stat-ic { color: var(--acc); }
 button.stat.bad:hover:not(:disabled) { color: var(--bad); border-color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
-button.stat.bad:hover:not(:disabled) .stat-ic { color: var(--white); }
+button.stat.bad:hover:not(:disabled) .stat-ic { color: var(--acc-ink); }
 button.stat:active:not(:disabled) { scale: 0.95; }
 button.stat:disabled { cursor: progress; opacity: 0.7; }
 .stat.sent { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 55%, transparent); }
@@ -462,8 +462,8 @@ button.stat.sent:hover:not(:disabled) .stat-ic { color: var(--acc-ink); }
 .vd.no { color: var(--bad); }
 .vd path { stroke-dasharray: 1; stroke-dashoffset: 0; }
 .vd:hover:not(:disabled), .vd:focus-visible { scale: 1.1; }
-.vd.yes:hover:not(:disabled), .vd.yes:focus-visible, .vd.yes.chosen { color: var(--white); background: var(--ok); border-color: var(--ok); }
-.vd.no:hover:not(:disabled), .vd.no:focus-visible, .vd.no.chosen { color: var(--white); background: var(--bad); border-color: var(--bad); }
+.vd.yes:hover:not(:disabled), .vd.yes:focus-visible, .vd.yes.chosen { color: var(--acc-ink); background: var(--ok); border-color: var(--ok); }
+.vd.no:hover:not(:disabled), .vd.no:focus-visible, .vd.no.chosen { color: var(--acc-ink); background: var(--bad); border-color: var(--bad); }
 .vd.yes:hover:not(:disabled) path { animation: draw 300ms var(--ease-out); }
 .vd.no:hover:not(:disabled) path { animation: draw 260ms var(--ease-out); }
 .vd.no:hover:not(:disabled) path + path { animation-delay: 90ms; animation-fill-mode: backwards; }

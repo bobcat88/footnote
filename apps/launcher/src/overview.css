@@ -30,7 +30,7 @@
 .agent.off .stat.miss .stat-ic { color: var(--bad); }
 .ic-btn.fix { width: 28px; height: 28px; }
 .agent.part .ic-btn.fix { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 55%, var(--line2)); }
-.agent.off .ic-btn.fix { color: var(--white); background: var(--bad); border-color: var(--bad); }
+.agent.off .ic-btn.fix { color: var(--acc-ink); background: var(--bad); border-color: var(--bad); }
 .ic-btn.fix:hover:not(:disabled) svg { animation: wrench 300ms var(--ease); }
 @keyframes wrench { 30% { rotate: -25deg; } 60% { rotate: 15deg; } 100% { rotate: 0deg; } }
 

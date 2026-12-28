@@ -690,8 +690,21 @@ export default function CodeMap({
     onNavigate?.({ trail: nextTrail, selectedNodeId: null, mapView: view.current });
   }, [onNavigate]);
   useEffect(() => {
+    const hasOpenOverlay = () => {
+      if (typeof document === "undefined") return false;
+      try {
+        return Boolean(document.querySelector('[popover="auto"]:popover-open, dialog[open]'));
+      } catch {
+        return Boolean(document.querySelector("dialog[open]"));
+      }
+    };
     const key = (e) => {
-      if (e.key !== "Escape" || e.target.closest?.("input, select, textarea, [role='listbox']")) return;
+      if (
+        e.key !== "Escape" ||
+        e.defaultPrevented ||
+        hasOpenOverlay() ||
+        e.target.closest?.("input, select, textarea, [role='listbox']")
+      ) return;
       if (sel) { const id = sel; setSel(null); drawn.current?.cards[id]?.focus({ preventScroll: true }); } else upLevel();
     };
     addEventListener("keydown", key);

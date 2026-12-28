@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Options } from "./App.jsx";
 
@@ -64,5 +64,39 @@ describe("Options settings", () => {
     await waitFor(() => expect(control.disabled).toBe(false));
     expect(control.getAttribute("aria-checked")).toBe("true");
     expect(screen.getByRole("switch", { name: "Check for updates automatically", hidden: true }).getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("uses a single tab stop on the palette radiogroup and moves focus and selection with all four arrow keys", async () => {
+    const readHotkey = vi.fn(() => Promise.resolve({ enabled: false, registered: false }));
+    const run = vi.fn(() => Promise.resolve({ value: false }));
+    render(<Options readHotkey={readHotkey} run={run} />);
+    const group = screen.getByRole("radiogroup", { name: "Palette", hidden: true });
+    const getRadios = () => within(group).getAllByRole("radio", { hidden: true });
+
+    let radios = getRadios();
+    expect(radios.length).toBe(5);
+    expect(radios.filter((r) => r.getAttribute("tabindex") === "0")).toHaveLength(1);
+    expect(radios.filter((r) => r.getAttribute("tabindex") === "-1")).toHaveLength(4);
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[0].getAttribute("tabindex")).toBe("0");
+
+    radios[0].focus();
+    const steps = [
+      ["ArrowRight", 1],
+      ["ArrowDown", 2],
+      ["ArrowLeft", 1],
+      ["ArrowUp", 0],
+    ];
+    for (const [key, expectedIdx] of steps) {
+      await act(async () => {
+        fireEvent.keyDown(document.activeElement, { key });
+        await new Promise((r) => requestAnimationFrame(r));
+      });
+      radios = getRadios();
+      expect(radios[expectedIdx].getAttribute("aria-checked")).toBe("true");
+      expect(radios[expectedIdx].getAttribute("tabindex")).toBe("0");
+      expect(radios.filter((r) => r.getAttribute("tabindex") === "0")).toHaveLength(1);
+      expect(document.activeElement).toBe(radios[expectedIdx]);
+    }
   });
 });

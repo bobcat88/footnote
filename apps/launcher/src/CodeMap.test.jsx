@@ -27,6 +27,56 @@ it("navigates up once on Escape in StrictMode without render warnings", () => {
   expect(errors.mock.calls.flat().join(" ")).not.toMatch(/Cannot update a component|while rendering/i);
 });
 
+it("ignores Escape when defaultPrevented is set or a dialog/popover is open", () => {
+  const onNavigate = vi.fn();
+  const exec = () => new Promise(() => {});
+  render(
+    <CodeMap
+      root="D:/work/atlas"
+      project="atlas"
+      exec={exec}
+      restore={{ seq: 1, trail: ["engine", "block:core"] }}
+      onNavigate={onNavigate}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "All blocks" })).toBeTruthy();
+
+  // defaultPrevented Escape is ignored.
+  const prevented = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  prevented.preventDefault();
+  window.dispatchEvent(prevented);
+  expect(onNavigate).not.toHaveBeenCalled();
+
+  // Open <dialog open> blocks global Escape.
+  const dialog = document.createElement("dialog");
+  dialog.setAttribute("open", "");
+  document.body.appendChild(dialog);
+  try {
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onNavigate).not.toHaveBeenCalled();
+  } finally {
+    dialog.remove();
+  }
+
+  // Open [popover="auto"]:popover-open blocks global Escape.
+  const origQuerySelector = document.querySelector.bind(document);
+  const querySpy = vi.spyOn(document, "querySelector").mockImplementation((sel) => {
+    if (sel.includes(":popover-open")) return document.createElement("div");
+    return origQuerySelector(sel);
+  });
+  try {
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onNavigate).not.toHaveBeenCalled();
+  } finally {
+    querySpy.mockRestore();
+  }
+
+  // With no overlay and not prevented, Escape navigates up once.
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(onNavigate).toHaveBeenCalledTimes(1);
+  expect(onNavigate.mock.calls[0][0].trail).toEqual(["engine"]);
+});
+
 it("calls terminateWorker on unmount when given a custom layout engine", async () => {
   const terminateWorker = vi.fn();
   const layout = vi.fn(() => new Promise(() => {}));
