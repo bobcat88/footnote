@@ -5,6 +5,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_GIT_DIFF_STDOUT: usize = 16 << 20;
 
 /// Change kind of a file parsed from unified diff output (#85).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,8 +434,8 @@ fn diff_command(root: &Path, base: Option<&str>) -> Result<std::process::Command
     } else {
         let has_head = footnote_core::git_command(root)
             .and_then(|mut cmd| {
-                cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"])
-                    .output()
+                cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+                crate::deep::run_limited(&mut cmd, GIT_DIFF_TIMEOUT, Some(MAX_GIT_DIFF_STDOUT))
             })
             .is_ok_and(|o| o.status.success());
         if has_head {
@@ -446,13 +450,22 @@ fn diff_command(root: &Path, base: Option<&str>) -> Result<std::process::Command
 /// Run read-only `git diff --unified=0` inside `root` against `HEAD` (working tree) or `base`,
 /// returning `(unified_diff, untracked_files)` (#85).
 pub(crate) fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
+    git_diff_with_limits(root, base, GIT_DIFF_TIMEOUT, MAX_GIT_DIFF_STDOUT)
+}
+
+fn git_diff_with_limits(
+    root: &Path,
+    base: Option<&str>,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<(String, Vec<String>)> {
     if !root.is_dir() {
         bail!("{}: project folder does not exist", root.display());
     }
-    let inside = footnote_core::git_command(root)
-        .context("failed to locate git; ensure git is installed and on PATH")?
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
+    let mut inside_cmd = footnote_core::git_command(root)
+        .context("failed to locate git; ensure git is installed and on PATH")?;
+    inside_cmd.args(["rev-parse", "--is-inside-work-tree"]);
+    let inside = crate::deep::run_limited(&mut inside_cmd, timeout, Some(max_stdout))
         .context("failed to run git; ensure git is installed and on PATH")?;
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
         bail!(
@@ -465,35 +478,37 @@ pub(crate) fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<S
         check_base_ref(b)?;
     }
     let mut cmd = diff_command(root, base)?;
-    let out = cmd.output().context("failed to run git diff")?;
+    let out = crate::deep::run_limited(&mut cmd, timeout, Some(max_stdout))
+        .context("failed to run git diff")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let target = base.unwrap_or("HEAD");
         bail!("git diff failed for {target:?}: {err}");
     }
     let mut untracked = Vec::new();
-    if base.is_none()
-        && let Ok(u) = footnote_core::git_command(root).and_then(|mut cmd| {
-            cmd.args([
-                "-c",
-                "core.quotepath=false",
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-            ])
-            .output()
-        })
-        && u.status.success()
-    {
-        for line in String::from_utf8_lossy(&u.stdout).lines() {
-            let p = unquote_git_path(line).replace('\\', "/");
-            let p = p.trim_start_matches("./");
-            if !p.is_empty() {
-                untracked.push(p.to_string());
+    if base.is_none() {
+        let mut u_cmd = footnote_core::git_command(root)
+            .context("failed to locate git; ensure git is installed and on PATH")?;
+        u_cmd.args([
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ]);
+        let u = crate::deep::run_limited(&mut u_cmd, timeout, Some(max_stdout))
+            .context("failed to run git ls-files")?;
+        if u.status.success() {
+            for line in String::from_utf8_lossy(&u.stdout).lines() {
+                let p = unquote_git_path(line).replace('\\', "/");
+                let p = p.trim_start_matches("./");
+                if !p.is_empty() {
+                    untracked.push(p.to_string());
+                }
             }
+            untracked.sort();
+            untracked.dedup();
         }
-        untracked.sort();
-        untracked.dedup();
     }
     Ok((String::from_utf8_lossy(&out.stdout).into_owned(), untracked))
 }
@@ -878,11 +893,40 @@ pub fn impact_diff(
 ) -> Result<Value> {
     let base = base.map(str::trim).filter(|s| !s.is_empty());
     let (diff_text, untracked) = git_diff(root, base)?;
-    let diff_files = parse_unified_diff(&diff_text);
-    annotated(
+    let guard = read::GuardCtx::new(root);
+    let mut excluded_files = 0usize;
+    let diff_files: Vec<DiffFile> = parse_unified_diff(&diff_text)
+        .into_iter()
+        .filter(|d| {
+            let norm = d.path.replace('\\', "/");
+            if guard.not_excluded(&norm).is_ok() {
+                true
+            } else {
+                excluded_files += 1;
+                false
+            }
+        })
+        .collect();
+    let untracked: Vec<String> = untracked
+        .into_iter()
+        .filter(|p| {
+            let norm = p.replace('\\', "/");
+            if guard.not_excluded(&norm).is_ok() {
+                true
+            } else {
+                excluded_files += 1;
+                false
+            }
+        })
+        .collect();
+    let mut out = annotated(
         db,
         impact_from_diff(db, Some(root), &diff_files, base, &untracked, depth, limit),
-    )
+    )?;
+    if let Some(counts) = out.get_mut("counts").and_then(Value::as_object_mut) {
+        counts.insert("excluded_files".into(), json!(excluded_files));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1163,5 +1207,67 @@ diff --git a/x.rs b/x.rs
             "\x07\x08\x0c\x0b\t\n\r\"\\"
         );
         assert_eq!(unquote_git_path(r#""a\qb""#), "aqb");
+    }
+
+    #[test]
+    fn impact_diff_filters_footnoteignored_changed_and_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_ok(root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join(".footnoteignore"), "secrets/\n").unwrap();
+        std::fs::write(root.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(root.join("secrets/key.txt"), "v1\n").unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "init"]);
+
+        std::fs::write(root.join("src/ok.rs"), "pub fn ok() { /* edited */ }\n").unwrap();
+        std::fs::write(root.join("secrets/key.txt"), "v2\n").unwrap();
+        std::fs::write(root.join("secrets/new_secret.txt"), "s3\n").unwrap();
+
+        let db = root.join("index.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES ('root', 'repo'), ('origin', 'compiler')",
+            [],
+        )
+        .unwrap();
+
+        let out = impact_diff(&db, root, None, 3, 50).unwrap();
+        let dumped = serde_json::to_string(&out).unwrap();
+        assert!(
+            !dumped.contains("secrets/"),
+            "ignored path leaked into output: {dumped}"
+        );
+        assert_eq!(out["counts"]["excluded_files"], json!(2), "{out}");
+        assert_eq!(out["counts"]["changed_files"], json!(1), "{out}");
+        assert_eq!(status_of(&out, "src/ok.rs"), Some("modified"), "{out}");
+    }
+
+    #[test]
+    fn git_diff_reports_oversized_stdout_and_unknown_base_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_ok(root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "line1\n").unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("a.txt"), format!("{}\n", "x".repeat(512))).unwrap();
+
+        let err = git_diff_with_limits(root, None, Duration::from_secs(10), 64).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("64") || msg.contains("exceeded"),
+            "expected cap error, got: {msg}"
+        );
+
+        let err = git_diff(root, Some("definitely-no-such-ref")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("definitely-no-such-ref"),
+            "expected unknown base in error, got: {msg}"
+        );
     }
 }

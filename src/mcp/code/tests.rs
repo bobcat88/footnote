@@ -263,6 +263,28 @@ fn git_status_diff_and_impact_never_run_submodule_filters() {
 }
 
 #[test]
+fn git_status_command_sets_lc_all_c_only_for_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let lc_all = |cmd: &std::process::Command| {
+        cmd.get_envs()
+            .find(|(k, _)| *k == "LC_ALL")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+    };
+    let base_lc_all = lc_all(&footnote_core::git_command(dir.path()).unwrap());
+    let status_cmd = git_command_for(dir.path(), "status").unwrap();
+    assert_eq!(lc_all(&status_cmd).as_deref(), Some("C"));
+    for sub in ["diff", "log", "show", "ls-files"] {
+        let cmd = git_command_for(dir.path(), sub).unwrap();
+        assert_eq!(
+            lc_all(&cmd),
+            base_lc_all,
+            "{sub} should not override LC_ALL"
+        );
+    }
+}
+
+#[test]
 fn git_search_blocks_hunk_breakout_show_tree_blob_and_ls_files_filter() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

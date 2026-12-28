@@ -984,6 +984,14 @@ pub(super) fn submodule_guard_args(sub: &str) -> &'static [&'static str] {
     }
 }
 
+pub(super) fn git_command_for(canon_root: &Path, sub: &str) -> Result<std::process::Command> {
+    let mut cmd = footnote_core::git_command(canon_root).context("failed to configure git")?;
+    if sub == "status" {
+        cmd.env("LC_ALL", "C");
+    }
+    Ok(cmd)
+}
+
 pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
     const ALLOWED_SUBCOMMANDS: &[&str] = &[
         "status",
@@ -1185,7 +1193,7 @@ pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<Stri
         git_args.push("--pretty=medium");
     }
     git_args.extend(args.iter().map(String::as_str));
-    let cmd = footnote_core::git_command(canon_root).context("failed to configure git")?;
+    let cmd = git_command_for(canon_root, sub)?;
     let Some((_code, text)) =
         crate::git_query::run_git_command(cmd, &git_args, std::time::Duration::from_secs(3))
     else {

@@ -1002,6 +1002,7 @@ pub(crate) fn without_python_stub() -> Option<std::ffi::OsString> {
     let runs = deep::run_limited(
         std::process::Command::new(stub.join("python3.exe")).args(["-c", "pass"]),
         std::time::Duration::from_secs(30),
+        None,
     )
     .is_ok_and(|o| o.status.success());
     (!runs).then(|| std::env::join_paths(dirs.iter().filter(|d| *d != stub)).ok())?
@@ -1185,7 +1186,7 @@ pub(crate) fn precise_at_with_cargo_env(
     } else {
         None
     };
-    let out = deep::run_limited(&mut cmd, deep::timeout());
+    let out = deep::run_limited(&mut cmd, deep::timeout(), None);
     let out = match out {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(ix.install),
         r => r.with_context(|| format!("run {}", ix.name))?,

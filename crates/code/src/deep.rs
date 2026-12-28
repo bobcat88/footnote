@@ -6,6 +6,8 @@ use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A compiler indexer: its upstream, its licence (checked 20 Nov 2026 with `npm view`) and the one command that installs it.
@@ -122,6 +124,7 @@ pub fn is_present(tool: &Tool, root: &Path) -> bool {
         run_limited(
             Command::new(program).arg("--version"),
             Duration::from_secs(60),
+            None,
         )
         .is_ok_and(|o| !String::from_utf8_lossy(&o.stderr).contains("Unknown binary"))
     })
@@ -159,6 +162,7 @@ impl Env for System<'_> {
         let out = run_limited(
             Command::new(program).args(&tool.install[1..]),
             Duration::from_secs(600),
+            None,
         )?;
         eprint!("{}", String::from_utf8_lossy(&out.stderr));
         anyhow::ensure!(
@@ -242,8 +246,39 @@ fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> 
     })
 }
 
+/// Read stdout up to `cap + 1` bytes so exact-cap outputs pass and over-cap outputs set `overflowed` immediately.
+fn drain_capped(
+    mut r: impl Read + Send + 'static,
+    cap: usize,
+    overflowed: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut keep = Vec::new();
+        let mut buf = [0u8; 8192];
+        let limit = cap.saturating_add(1);
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let room = limit.saturating_sub(keep.len());
+            keep.extend_from_slice(&buf[..n.min(room)]);
+            if keep.len() > cap {
+                overflowed.store(true, Ordering::Release);
+                break;
+            }
+        }
+        keep
+    })
+}
+
 /// Run a command with no stdin, capped output and a time limit; a command past its limit is killed with its children.
-pub fn run_limited(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
+/// When `max_stdout` is `Some(cap)`, reads 1 byte past `cap` and returns an `InvalidData` error (never a partial result)
+/// if stdout exceeds `cap`; when `None`, drains both streams while keeping only the first 64 KiB.
+pub fn run_limited(
+    cmd: &mut Command,
+    limit: Duration,
+    max_stdout: Option<usize>,
+) -> io::Result<Output> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -257,11 +292,25 @@ pub fn run_limited(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
             "the child's stdout or stderr is not piped",
         ));
     };
-    let (out, err) = (drain(stdout), drain(stderr));
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let out = match max_stdout {
+        Some(cap) => drain_capped(stdout, cap, Arc::clone(&overflowed)),
+        None => drain(stdout),
+    };
+    let err = drain(stderr);
     let started = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
+        }
+        if overflowed.load(Ordering::Acquire) {
+            footnote_core::kill_process_tree(&mut child);
+            let _ = out.join();
+            let _ = err.join();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("stdout exceeded {} bytes", max_stdout.unwrap_or(MAX_OUTPUT)),
+            ));
         }
         if started.elapsed() > limit {
             // The npm launcher is a .cmd that starts node: kill the whole tree, not only the launcher.
@@ -273,10 +322,20 @@ pub fn run_limited(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    if let Some(cap) = max_stdout
+        && (overflowed.load(Ordering::Acquire) || stdout.len() > cap)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stdout exceeded {cap} bytes"),
+        ));
+    }
     Ok(Output {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
@@ -458,8 +517,32 @@ mod tests {
             c
         };
         let started = Instant::now();
-        let e = run_limited(&mut c, Duration::from_millis(300)).unwrap_err();
+        let e = run_limited(&mut c, Duration::from_millis(300), None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stdout_cap_allows_exact_size_and_rejects_one_byte_over() {
+        let emit = |bytes: usize| {
+            if cfg!(windows) {
+                let mut c = Command::new("powershell");
+                c.args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("[Console]::Out.Write('a' * {bytes})"),
+                ]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", &format!("printf '%0*d' {bytes} 0")]);
+                c
+            }
+        };
+        let exact = run_limited(&mut emit(16), Duration::from_secs(10), Some(16)).unwrap();
+        assert_eq!(exact.stdout.len(), 16);
+        let over = run_limited(&mut emit(17), Duration::from_secs(10), Some(16)).unwrap_err();
+        assert_eq!(over.kind(), io::ErrorKind::InvalidData);
+        assert!(over.to_string().contains("16"), "{over}");
     }
 }
