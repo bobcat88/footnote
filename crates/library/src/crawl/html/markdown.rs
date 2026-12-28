@@ -1309,14 +1309,15 @@ impl<'a> Emitter<'a> {
     fn table(&self, id: usize) -> Table {
         let (mut rows, mut links, mut columns) = (0, 0, 0);
         let (mut named, mut nested, mut listing, mut content) = (false, false, false, false);
-        let mut stack: Vec<usize> = self.children(id).collect();
-        while let Some(cur) = stack.pop() {
+        let mut stack: Vec<(usize, bool)> = self.children(id).map(|child| (child, false)).collect();
+        while let Some((cur, in_pre)) = stack.pop() {
             if let HtmlNodeData::Text(text) = &self.nodes[cur].data {
                 content |= !text.trim().is_empty();
             }
             let Some((tag, attrs)) = self.element(cur) else {
                 continue;
             };
+            let mut child_in_pre = in_pre;
             match tag {
                 "table" => {
                     nested = true;
@@ -1334,10 +1335,13 @@ impl<'a> Emitter<'a> {
                 "th" | "caption" => named = true,
                 "a" => links += usize::from(attr(attrs, "href").is_some()),
                 "img" => content = true,
-                "pre" => listing |= self.pre_text(cur).trim().contains('\n'),
+                "pre" if !in_pre => {
+                    listing |= self.pre_text(cur).trim().contains('\n');
+                    child_in_pre = true;
+                }
                 _ => {}
             }
-            stack.extend(self.children(cur));
+            stack.extend(self.children(cur).map(|child| (child, child_in_pre)));
         }
         let layout = if !content || (!named && (nested || listing)) {
             Layout::Flow
@@ -1441,6 +1445,7 @@ fn span(attrs: &[Attribute], name: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::super::parse_page;
+    use super::{HtmlNode, HtmlNodeData, to_markdown};
 
     fn md(html: &str) -> String {
         let page = parse_page(html);
@@ -1696,19 +1701,100 @@ mod tests {
 
     #[test]
     fn hostile_nesting_and_spans_stay_small() {
-        let deep = 5_000;
-        for (html, limit) in [
-            ("<blockquote>x".repeat(deep), 200),
-            ("<ul><li>x".repeat(deep), 200),
-            ("<table><tr><td>x".repeat(deep), 20),
-            ("<b><i>x<p>".repeat(deep), 20),
+        for (html, deep, limit) in [
+            ("<blockquote>x".repeat(1_000), 1_000, 200),
+            ("<ul><li>x".repeat(500), 500, 200),
+            ("<table><tr><td>x".repeat(250), 250, 20),
+            ("<b><i>x<p>".repeat(300), 300, 20),
             (
                 "<table><tr><td colspan=9999 rowspan=9999>x".repeat(10),
+                10,
                 20_000,
             ),
         ] {
             let len = md(&html).len();
             assert!(len > 0 && len < limit * deep, "{len} from {}", &html[..20]);
         }
+    }
+
+    fn nested_pre_table_dom(depth: usize) -> Vec<HtmlNode> {
+        use markup5ever::{LocalName, QualName, ns};
+        let elem = |tag: &str| {
+            HtmlNode::new(HtmlNodeData::Element {
+                name: QualName::new(None, ns!(html), LocalName::from(tag)),
+                attrs: Vec::new(),
+                template_contents: None,
+            })
+        };
+        let mut nodes = vec![HtmlNode::new(HtmlNodeData::Document)];
+        let link = |nodes: &mut Vec<HtmlNode>, parent: usize, child: usize| {
+            nodes[child].parent = Some(parent);
+            nodes[child].prev_sibling = nodes[parent].last_child;
+            if let Some(last) = nodes[parent].last_child {
+                nodes[last].next_sibling = Some(child);
+            } else {
+                nodes[parent].first_child = Some(child);
+            }
+            nodes[parent].last_child = Some(child);
+        };
+        let push = |nodes: &mut Vec<HtmlNode>, parent: usize, node: HtmlNode| {
+            let id = nodes.len();
+            nodes.push(node);
+            link(nodes, parent, id);
+            id
+        };
+        let table = push(&mut nodes, 0, elem("table"));
+        let tr = push(&mut nodes, table, elem("tr"));
+        let mut parent = push(&mut nodes, tr, elem("td"));
+        for _ in 0..depth {
+            parent = push(&mut nodes, parent, elem("pre"));
+        }
+        push(
+            &mut nodes,
+            parent,
+            HtmlNode::new(HtmlNodeData::Text("x".into())),
+        );
+        nodes
+    }
+
+    #[test]
+    fn table_with_nested_pre_scales_linearly() {
+        let small = nested_pre_table_dom(1_500);
+        let large = nested_pre_table_dom(3_000);
+        let bench = |nodes: &[HtmlNode]| {
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                let out = to_markdown(nodes, 0);
+                assert!(!out.is_empty());
+            }
+            start.elapsed()
+        };
+        let t_small = bench(&small);
+        let t_large = bench(&large);
+        assert!(
+            t_large < t_small.mul_f64(3.5) + std::time::Duration::from_millis(50),
+            "expected linear scaling for nested <pre> in <table>: 1500={t_small:?}, 3000={t_large:?}"
+        );
+    }
+
+    #[test]
+    fn table_counts_links_and_lines_inside_nested_pre() {
+        let links_html = "<table><tr><td><pre><a href=\"/a\">A</a><pre><a href=\"/b\">B</a><a href=\"/c\">C</a></pre></pre></td></tr></table>";
+        let out = md(links_html);
+        assert!(
+            out.contains("A") && out.contains("B") && out.contains("C"),
+            "{out}"
+        );
+
+        let multiline = "<table><tr><td><pre><pre>line1\nline2</pre></pre></td></tr></table>";
+        let out = md(multiline);
+        assert!(
+            out.contains("```"),
+            "expected fenced code block flow layout: {out}"
+        );
+        assert!(
+            !out.contains("| --- |"),
+            "expected flow layout, not pipe table: {out}"
+        );
     }
 }

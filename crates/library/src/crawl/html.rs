@@ -4,8 +4,9 @@ use html5ever::tendril::TendrilSink;
 use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use markup5ever::{Attribute, QualName};
 use std::{
-    cell::{Ref, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::HashSet,
+    rc::Rc,
 };
 
 mod markdown;
@@ -255,23 +256,47 @@ fn for_each_child_rev(nodes: &[HtmlNode], parent: usize, mut f: impl FnMut(usize
     }
 }
 
+/// Maximum DOM nesting depth accepted during HTML parsing.
+const MAX_DOM_DEPTH: usize = 1_024;
+/// Maximum node visits allowed across `update_subtree_depths` calls during one parse.
+const MAX_DEPTH_VISITS: usize = 500_000;
+/// Input chunk size fed to `html5ever` between depth checks.
+const HTML_PARSE_CHUNK_BYTES: usize = 16 * 1024;
+
+struct SinkState {
+    nodes: Vec<HtmlNode>,
+    depths: Vec<usize>,
+    depth_visits: usize,
+}
+
 struct HtmlSink {
-    nodes: RefCell<Vec<HtmlNode>>,
+    state: RefCell<SinkState>,
+    too_deep: Rc<Cell<bool>>,
 }
 
 impl Default for HtmlSink {
     fn default() -> Self {
-        Self {
-            nodes: RefCell::new(vec![HtmlNode::new(HtmlNodeData::Document)]),
-        }
+        Self::with_depth_flag(Rc::new(Cell::new(false)))
     }
 }
 
 impl HtmlSink {
+    fn with_depth_flag(too_deep: Rc<Cell<bool>>) -> Self {
+        Self {
+            state: RefCell::new(SinkState {
+                nodes: vec![HtmlNode::new(HtmlNodeData::Document)],
+                depths: vec![0],
+                depth_visits: 0,
+            }),
+            too_deep,
+        }
+    }
+
     fn alloc(&self, data: HtmlNodeData) -> usize {
-        let mut nodes = self.nodes.borrow_mut();
-        let id = nodes.len();
-        nodes.push(HtmlNode::new(data));
+        let mut state = self.state.borrow_mut();
+        let id = state.nodes.len();
+        state.nodes.push(HtmlNode::new(data));
+        state.depths.push(0);
         id
     }
 
@@ -291,33 +316,116 @@ impl HtmlSink {
         }
     }
 
-    fn append_child(nodes: &mut [HtmlNode], parent: usize, child: usize) {
-        nodes[child].parent = Some(parent);
-        nodes[child].prev_sibling = nodes[parent].last_child;
-        nodes[child].next_sibling = None;
-        if let Some(last) = nodes[parent].last_child {
-            nodes[last].next_sibling = Some(child);
-        } else {
-            nodes[parent].first_child = Some(child);
+    fn record_depth(state: &mut SinkState, parent: usize, child: usize, too_deep: &Cell<bool>) {
+        let depth = state.depths[parent].saturating_add(1);
+        Self::update_subtree_depths(state, child, depth, too_deep);
+    }
+
+    fn bump_depth_visit(state: &mut SinkState, too_deep: &Cell<bool>) -> bool {
+        if state.depth_visits >= MAX_DEPTH_VISITS {
+            too_deep.set(true);
+            return false;
         }
-        nodes[parent].last_child = Some(child);
+        state.depth_visits += 1;
+        true
+    }
+
+    fn update_subtree_depths(
+        state: &mut SinkState,
+        root: usize,
+        root_depth: usize,
+        too_deep: &Cell<bool>,
+    ) {
+        if too_deep.get() {
+            return;
+        }
+        if root_depth > MAX_DOM_DEPTH {
+            state.depths[root] = root_depth;
+            too_deep.set(true);
+            return;
+        }
+        if !Self::bump_depth_visit(state, too_deep) {
+            return;
+        }
+        let has_children = state.nodes[root].first_child.is_some();
+        let template_contents = match state.nodes[root].data {
+            HtmlNodeData::Element {
+                template_contents, ..
+            } => template_contents,
+            _ => None,
+        };
+        if !has_children && template_contents.is_none() {
+            if state.depths[root] < root_depth {
+                state.depths[root] = root_depth;
+            }
+            return;
+        }
+        let mut stack = vec![(root, root_depth)];
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > MAX_DOM_DEPTH {
+                state.depths[cur] = depth;
+                too_deep.set(true);
+                return;
+            }
+            if state.depths[cur] >= depth {
+                continue;
+            }
+            state.depths[cur] = depth;
+            if let HtmlNodeData::Element {
+                template_contents: Some(tc),
+                ..
+            } = state.nodes[cur].data
+                && state.depths[tc] < depth
+            {
+                if !Self::bump_depth_visit(state, too_deep) {
+                    return;
+                }
+                stack.push((tc, depth));
+            }
+            let child_depth = depth.saturating_add(1);
+            let mut next = state.nodes[cur].first_child;
+            while let Some(child) = next {
+                if !Self::bump_depth_visit(state, too_deep) {
+                    return;
+                }
+                if state.depths[child] < child_depth {
+                    stack.push((child, child_depth));
+                }
+                next = state.nodes[child].next_sibling;
+            }
+        }
+    }
+
+    fn append_child(state: &mut SinkState, parent: usize, child: usize, too_deep: &Cell<bool>) {
+        Self::record_depth(state, parent, child, too_deep);
+        state.nodes[child].parent = Some(parent);
+        state.nodes[child].prev_sibling = state.nodes[parent].last_child;
+        state.nodes[child].next_sibling = None;
+        if let Some(last) = state.nodes[parent].last_child {
+            state.nodes[last].next_sibling = Some(child);
+        } else {
+            state.nodes[parent].first_child = Some(child);
+        }
+        state.nodes[parent].last_child = Some(child);
     }
 
     fn insert_before_sibling(
-        nodes: &mut [HtmlNode],
+        state: &mut SinkState,
         parent: usize,
         sibling: usize,
         new_child: usize,
+        too_deep: &Cell<bool>,
     ) {
-        let prev = nodes[sibling].prev_sibling;
-        nodes[new_child].parent = Some(parent);
-        nodes[new_child].prev_sibling = prev;
-        nodes[new_child].next_sibling = Some(sibling);
+        Self::record_depth(state, parent, new_child, too_deep);
+        let prev = state.nodes[sibling].prev_sibling;
+        state.nodes[new_child].parent = Some(parent);
+        state.nodes[new_child].prev_sibling = prev;
+        state.nodes[new_child].next_sibling = Some(sibling);
         match prev {
-            Some(p) => nodes[p].next_sibling = Some(new_child),
-            None => nodes[parent].first_child = Some(new_child),
+            Some(p) => state.nodes[p].next_sibling = Some(new_child),
+            None => state.nodes[parent].first_child = Some(new_child),
         }
-        nodes[sibling].prev_sibling = Some(new_child);
+        state.nodes[sibling].prev_sibling = Some(new_child);
     }
 }
 
@@ -327,7 +435,7 @@ impl TreeSink for HtmlSink {
     type ElemName<'a> = Ref<'a, QualName>;
 
     fn finish(self) -> Self::Output {
-        self.nodes.into_inner()
+        self.state.into_inner().nodes
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
@@ -337,9 +445,11 @@ impl TreeSink for HtmlSink {
     }
 
     fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
-        Ref::map(self.nodes.borrow(), |nodes| match &nodes[*target].data {
-            HtmlNodeData::Element { name, .. } => name,
-            _ => unreachable!("elem_name called on non-element node"),
+        Ref::map(self.state.borrow(), |state| {
+            match &state.nodes[*target].data {
+                HtmlNodeData::Element { name, .. } => name,
+                _ => unreachable!("elem_name called on non-element node"),
+            }
         })
     }
 
@@ -370,22 +480,25 @@ impl TreeSink for HtmlSink {
     }
 
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
-        let mut nodes = self.nodes.borrow_mut();
+        let mut state = self.state.borrow_mut();
         match child {
             NodeOrText::AppendText(text) => {
-                if let Some(last) = nodes[*parent].last_child
-                    && let HtmlNodeData::Text(existing) = &mut nodes[last].data
+                if let Some(last) = state.nodes[*parent].last_child
+                    && let HtmlNodeData::Text(existing) = &mut state.nodes[last].data
                 {
                     existing.push_str(&text);
                     return;
                 }
-                let id = nodes.len();
-                nodes.push(HtmlNode::new(HtmlNodeData::Text(text.to_string())));
-                Self::append_child(&mut nodes, *parent, id);
+                let id = state.nodes.len();
+                state
+                    .nodes
+                    .push(HtmlNode::new(HtmlNodeData::Text(text.to_string())));
+                state.depths.push(0);
+                Self::append_child(&mut state, *parent, id, &self.too_deep);
             }
             NodeOrText::AppendNode(id) => {
-                Self::detach_from_parent(&mut nodes, id);
-                Self::append_child(&mut nodes, *parent, id);
+                Self::detach_from_parent(&mut state.nodes, id);
+                Self::append_child(&mut state, *parent, id, &self.too_deep);
             }
         }
     }
@@ -396,7 +509,7 @@ impl TreeSink for HtmlSink {
         prev_element: &Self::Handle,
         child: NodeOrText<Self::Handle>,
     ) {
-        let has_parent = self.nodes.borrow()[*element].parent.is_some();
+        let has_parent = self.state.borrow().nodes[*element].parent.is_some();
         if has_parent {
             self.append_before_sibling(element, child);
         } else {
@@ -413,7 +526,7 @@ impl TreeSink for HtmlSink {
     }
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
-        match &self.nodes.borrow()[*target].data {
+        match &self.state.borrow().nodes[*target].data {
             HtmlNodeData::Element {
                 template_contents: Some(id),
                 ..
@@ -429,40 +542,43 @@ impl TreeSink for HtmlSink {
     fn set_quirks_mode(&self, _mode: QuirksMode) {}
 
     fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
-        let mut nodes = self.nodes.borrow_mut();
-        let Some(parent) = nodes[*sibling].parent else {
+        let mut state = self.state.borrow_mut();
+        let Some(parent) = state.nodes[*sibling].parent else {
             return;
         };
         match new_node {
             NodeOrText::AppendText(text) => {
-                if let Some(prev) = nodes[*sibling].prev_sibling
-                    && let HtmlNodeData::Text(existing) = &mut nodes[prev].data
+                if let Some(prev) = state.nodes[*sibling].prev_sibling
+                    && let HtmlNodeData::Text(existing) = &mut state.nodes[prev].data
                 {
                     existing.push_str(&text);
                     return;
                 }
-                let id = nodes.len();
-                nodes.push(HtmlNode::new(HtmlNodeData::Text(text.to_string())));
-                Self::insert_before_sibling(&mut nodes, parent, *sibling, id);
+                let id = state.nodes.len();
+                state
+                    .nodes
+                    .push(HtmlNode::new(HtmlNodeData::Text(text.to_string())));
+                state.depths.push(0);
+                Self::insert_before_sibling(&mut state, parent, *sibling, id, &self.too_deep);
             }
             NodeOrText::AppendNode(id) => {
                 if id == *sibling {
                     return;
                 }
-                Self::detach_from_parent(&mut nodes, id);
-                if nodes[*sibling].parent != Some(parent) {
+                Self::detach_from_parent(&mut state.nodes, id);
+                if state.nodes[*sibling].parent != Some(parent) {
                     return;
                 }
-                Self::insert_before_sibling(&mut nodes, parent, *sibling, id);
+                Self::insert_before_sibling(&mut state, parent, *sibling, id, &self.too_deep);
             }
         }
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
-        let mut nodes = self.nodes.borrow_mut();
+        let mut state = self.state.borrow_mut();
         if let HtmlNodeData::Element {
             attrs: existing, ..
-        } = &mut nodes[*target].data
+        } = &mut state.nodes[*target].data
         {
             for attr in attrs {
                 if !existing.iter().any(|a| a.name == attr.name) {
@@ -473,34 +589,38 @@ impl TreeSink for HtmlSink {
     }
 
     fn remove_from_parent(&self, target: &Self::Handle) {
-        let mut nodes = self.nodes.borrow_mut();
-        Self::detach_from_parent(&mut nodes, *target);
+        let mut state = self.state.borrow_mut();
+        Self::detach_from_parent(&mut state.nodes, *target);
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
         if node == new_parent {
             return;
         }
-        let mut nodes = self.nodes.borrow_mut();
-        let Some(first) = nodes[*node].first_child.take() else {
+        let mut state = self.state.borrow_mut();
+        let Some(first) = state.nodes[*node].first_child.take() else {
             return;
         };
+        let child_depth = state.depths[*new_parent]
+            .saturating_add(1)
+            .max(state.depths[*node].saturating_add(2));
         let mut last = first;
         let mut cur = Some(first);
         while let Some(child) = cur {
-            nodes[child].parent = Some(*new_parent);
+            state.nodes[child].parent = Some(*new_parent);
+            Self::update_subtree_depths(&mut state, child, child_depth, &self.too_deep);
             last = child;
-            cur = nodes[child].next_sibling;
+            cur = state.nodes[child].next_sibling;
         }
-        nodes[*node].last_child = None;
-        if let Some(prev_last) = nodes[*new_parent].last_child {
-            nodes[prev_last].next_sibling = Some(first);
-            nodes[first].prev_sibling = Some(prev_last);
+        state.nodes[*node].last_child = None;
+        if let Some(prev_last) = state.nodes[*new_parent].last_child {
+            state.nodes[prev_last].next_sibling = Some(first);
+            state.nodes[first].prev_sibling = Some(prev_last);
         } else {
-            nodes[*new_parent].first_child = Some(first);
-            nodes[first].prev_sibling = None;
+            state.nodes[*new_parent].first_child = Some(first);
+            state.nodes[first].prev_sibling = None;
         }
-        nodes[*new_parent].last_child = Some(last);
+        state.nodes[*new_parent].last_child = Some(last);
     }
 }
 
@@ -704,7 +824,34 @@ struct Page {
 
 /// Parse a page and, in one DOM walk, collect its hidden text and its links and find its main landmark.
 fn parse_page(html: &str) -> Page {
-    let nodes = html5ever::parse_document(HtmlSink::default(), Default::default()).one(html);
+    let too_deep = Rc::new(Cell::new(false));
+    let mut parser = html5ever::parse_document(
+        HtmlSink::with_depth_flag(Rc::clone(&too_deep)),
+        Default::default(),
+    );
+    let mut offset = 0;
+    while offset < html.len() {
+        let mut end = (offset + HTML_PARSE_CHUNK_BYTES).min(html.len());
+        while end > offset && !html.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == offset {
+            break;
+        }
+        parser.process(html5ever::tendril::StrTendril::from_slice(
+            &html[offset..end],
+        ));
+        if too_deep.get() {
+            return Page {
+                nodes: vec![HtmlNode::new(HtmlNodeData::Document)],
+                root: 0,
+                hidden: Vec::new(),
+                hrefs: Vec::new(),
+            };
+        }
+        offset = end;
+    }
+    let nodes = parser.finish();
     let (mut hidden, mut hrefs) = (Vec::new(), Vec::new());
     let mut text_buf = String::new();
     // The first visible main landmark.
@@ -1163,8 +1310,90 @@ mod tests {
             })
             .unwrap();
         let (source, hidden) = handle.join().expect("50k deep DOM must not overflow stack");
-        assert!(source.contains("deep"));
-        assert!(hidden.iter().any(|h| h.contains("secret")));
+        assert!(source.is_empty(), "expected clean rejection, got: {source}");
+        assert!(hidden.is_empty(), "expected empty hidden, got: {hidden:?}");
+    }
+
+    #[test]
+    fn deeply_nested_8mib_page_is_rejected_quickly() {
+        let url = Url::parse("https://example.com/docs").unwrap();
+        for tag in ["pre", "div"] {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            let depth = (8 * 1024 * 1024) / (open.len() + close.len());
+            let html = format!("{}payload{}", open.repeat(depth), close.repeat(depth));
+            let start = std::time::Instant::now();
+            let (source, hidden) = markdown_with_hidden(&html, &url);
+            let elapsed = start.elapsed();
+            assert!(
+                source.is_empty() && hidden.is_empty(),
+                "{tag}: expected clean rejection"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "{tag}: took too long ({elapsed:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_nested_reparented_elements_are_rejected() {
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let block = format!("<b>{}</b>", "<div>".repeat(9));
+        let html = block.repeat(200);
+        let start = std::time::Instant::now();
+        let (source, hidden) = markdown_with_hidden(&html, &url);
+        let elapsed = start.elapsed();
+        assert!(
+            source.is_empty() && hidden.is_empty(),
+            "expected clean rejection for reparented nesting"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "reparented nesting took too long ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn repeated_reparenting_of_wide_subtree_is_rejected_quickly() {
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let tags = ["b", "i", "u", "s", "em", "strong", "small", "big", "code"];
+        let mut opens = String::new();
+        let mut closes = String::new();
+        for i in 0..510 {
+            let tag = tags[i % tags.len()];
+            opens.push_str(&format!("<{tag} a{i}=\"1\">"));
+            closes.push_str(&format!("</{tag}>"));
+        }
+        let children = "<span></span>".repeat(5_000);
+        let html = format!("{opens}<div>{children}</div>{closes}");
+        let start = std::time::Instant::now();
+        let (source, hidden) = markdown_with_hidden(&html, &url);
+        let elapsed = start.elapsed();
+        assert!(
+            source.is_empty() && hidden.is_empty(),
+            "expected clean rejection for repeated wide-subtree reparenting"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "repeated wide-subtree reparenting took too long ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_templates_are_rejected() {
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let depth = MAX_DOM_DEPTH + 10;
+        let html = format!(
+            "{}payload{}",
+            "<template>".repeat(depth),
+            "</template>".repeat(depth)
+        );
+        let (source, hidden) = markdown_with_hidden(&html, &url);
+        assert!(
+            source.is_empty() && hidden.is_empty(),
+            "expected clean rejection for nested templates"
+        );
     }
 
     #[test]

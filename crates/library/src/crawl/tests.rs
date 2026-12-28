@@ -1368,7 +1368,7 @@ fn template_like_tags_do_not_hide_a_nested_template_opening() {
 
 #[test]
 fn deeply_nested_and_unclosed_templates_stay_hidden() {
-    let nesting = 20_000;
+    let nesting = 1_000;
     let inner = format!(
         "{}text{}",
         "<template>".repeat(nesting),
