@@ -2317,9 +2317,28 @@ fn writes(a: &Action) -> bool {
         _ => false,
     }
 }
+/// Collapse `.` and `..` lexically without resolving symlinks or adding a Windows `\\?\` prefix.
+#[cfg(feature = "code")]
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            part => clean.push(part),
+        }
+    }
+    clean
+}
+
 #[cfg(feature = "code")]
 pub(crate) fn canonical(root: &Path) -> Result<PathBuf> {
-    std::path::absolute(root).map_err(|e| anyhow::anyhow!("project folder {}: {e}", root.display()))
+    let abs = std::path::absolute(root)
+        .map_err(|e| anyhow::anyhow!("project folder {}: {e}", root.display()))?;
+    Ok(normalize_lexical(&abs))
 }
 
 #[cfg(feature = "code")]
@@ -2619,7 +2638,7 @@ pub(crate) fn code_db(root: &Path) -> Result<PathBuf> {
 /// Returns `None` for regular checkouts (`.git` directory), submodules (no `commondir`), or non-git paths.
 #[cfg(feature = "code")]
 pub(crate) fn worktree_main_root(root: &Path) -> Option<PathBuf> {
-    let abs_root = std::path::absolute(root).ok()?;
+    let abs_root = normalize_lexical(&std::path::absolute(root).ok()?);
     for dir in abs_root.ancestors() {
         let dot_git = dir.join(".git");
         let meta = match std::fs::symlink_metadata(&dot_git) {
@@ -2650,7 +2669,7 @@ pub(crate) fn worktree_main_root(root: &Path) -> Option<PathBuf> {
         if footnote_core::no_links(&raw_git_dir).is_err() {
             return None;
         }
-        let git_dir = std::path::absolute(&raw_git_dir).ok()?;
+        let git_dir = normalize_lexical(&std::path::absolute(&raw_git_dir).ok()?);
         let commondir_path = git_dir.join("commondir");
         if footnote_core::no_links(&commondir_path).is_err() {
             return None;
@@ -2672,7 +2691,7 @@ pub(crate) fn worktree_main_root(root: &Path) -> Option<PathBuf> {
         if footnote_core::no_links(&raw_common).is_err() {
             return None;
         }
-        let common_dir = std::path::absolute(&raw_common).ok()?;
+        let common_dir = normalize_lexical(&std::path::absolute(&raw_common).ok()?);
         if common_dir.file_name() != Some(std::ffi::OsStr::new(".git")) || !common_dir.is_dir() {
             return None;
         }
@@ -2845,19 +2864,10 @@ fn read_refactor_plan(p: &Path, stdin: impl std::io::Read) -> Result<String> {
 #[cfg(feature = "code")]
 fn write_refactor_plan(out: &Path, body: &str) -> Result<()> {
     use anyhow::Context as _;
-    use std::path::Component;
     footnote_core::no_links(out)
         .with_context(|| format!("refusing symlink/reparse point `{}`", out.display()))?;
     // The atomic writer refuses `..`; folding it by name is sound because no component may be a link.
-    let mut clean = PathBuf::new();
-    for part in std::path::absolute(out)?.components() {
-        match part {
-            Component::ParentDir => {
-                clean.pop();
-            }
-            part => clean.push(part),
-        }
-    }
+    let clean = normalize_lexical(&std::path::absolute(out)?);
     crate::atomic::write_bytes_atomic(&clean, body.as_bytes())
         .with_context(|| format!("failed to write refactor plan `{}`", out.display()))
 }

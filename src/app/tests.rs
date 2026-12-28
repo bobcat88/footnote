@@ -300,6 +300,70 @@ mod window_read_tests {
         );
     }
 
+    #[cfg(feature = "code")]
+    #[test]
+    fn canonical_and_normalize_lexical_collapse_dot_and_parent_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let x = tmp.path().join("x");
+        let sub = tmp.path().join("a").join("b");
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let expected = super::super::canonical(&x).unwrap();
+        let via_parent =
+            super::super::canonical(&tmp.path().join("a").join("..").join("x")).unwrap();
+        let via_dots =
+            super::super::canonical(&sub.join(".").join("..").join("..").join("x")).unwrap();
+        assert_eq!(via_parent, expected);
+        assert_eq!(via_dots, expected);
+        assert!(!via_parent.components().any(|c| matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )));
+
+        let collapsed = super::super::normalize_lexical(
+            &tmp.path()
+                .join("main-repo")
+                .join(".git")
+                .join("worktrees")
+                .join("wt1")
+                .join("..")
+                .join(".."),
+        );
+        assert_eq!(collapsed, tmp.path().join("main-repo").join(".git"));
+        assert_eq!(collapsed.file_name(), Some(std::ffi::OsStr::new(".git")));
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn worktree_main_root_resolves_relative_commondir_and_parent_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        let wt_git = main_repo.join(".git").join("worktrees").join("wt1");
+        let wt_root = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            "gitdir: ../main-repo/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}\n", wt_root.join(".git").display()),
+        )
+        .unwrap();
+
+        let dotted_root = main_repo.join("..").join("wt1");
+        let resolved = super::super::worktree_main_root(&dotted_root);
+        assert_eq!(resolved, Some(super::super::canonical(&main_repo).unwrap()));
+        assert!(!resolved.unwrap().components().any(|c| matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )));
+    }
+
     #[cfg(all(feature = "code", windows))]
     #[test]
     fn code_db_in_normalizes_windows_casing_and_resolves_legacy_graph() {
