@@ -104,9 +104,9 @@ fn render_qr(output: &mut impl Write, width: usize, modules: &[u8]) -> Result<()
 fn select_store(state: &std::path::Path, store: &std::path::Path) -> Result<PathBuf> {
     drop(personal_store::open_existing(store, false)?); // unlocks now, or fails before anything changes
     let db = std::path::absolute(store.join("memory.db"))?;
-    footnote_core::config::set_value(state, "memory", "db", serde_json::json!(db))?;
-    // Marks the path as an encrypted store, so `app::open` refuses a plain open if its markers vanish (#1135).
+    // Marks the path as an encrypted store before selecting it, so `app::open` refuses a plain open (#1135, #1176).
     footnote_core::config::set_value(state, "memory", "encrypted_store", serde_json::json!(db))?;
+    footnote_core::config::set_value(state, "memory", "db", serde_json::json!(db))?;
     crate::clean::scrub_sealed_state(state)?;
     Ok(db)
 }

@@ -132,25 +132,19 @@ pub fn open(path: &Path, write: bool) -> Result<rusqlite::Connection> {
     footnote_search::store::open(path, write)
 }
 
-/// `footnote personal use` records the store's database in `memory.encrypted_store`. If that path no longer reads as a personal
-/// store (its `ready` marker, key id or database vanished), opening it as a plain database would create a new plaintext
-/// `memory.db`, so refuse and point to the restore (#1135). Unmarked paths are untouched.
+const PERSONAL_READY: &[u8] = b"footnote-personal-v1\n";
+
+/// `footnote personal use` records the store's database in `memory.encrypted_store`. Refuse a plain open for that path or for a
+/// `memory.db` beside a surviving store marker (`key.id`, or `ready` holding the store marker bytes) so plaintext is not created
+/// there (#1135, #1176). Unmarked paths and unrelated `ready` files are untouched.
 fn refuse_plain_open_of_marked_store(path: &Path) -> Result<()> {
+    let here = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let marked = crate::state::state_dir()
         .and_then(|state| footnote_core::config::product_settings_arc(&state, "memory"))
         .ok()
         .and_then(|s| s["encrypted_store"].as_str().map(PathBuf::from));
-    let Some(marked) = marked else {
-        return Ok(());
-    };
-    let here = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let (a, b) = (here.to_string_lossy(), marked.to_string_lossy());
-    let same = if cfg!(windows) {
-        a.eq_ignore_ascii_case(&b)
-    } else {
-        a == b
-    };
-    if same {
+    let same_as_marked = marked.is_some_and(|marked| same_store_path(&here, &marked));
+    if same_as_marked {
         let ready_missing = here
             .parent()
             .is_some_and(|dir| !dir.join("ready").is_file());
@@ -165,7 +159,49 @@ fn refuse_plain_open_of_marked_store(path: &Path) -> Result<()> {
             here.display()
         );
     }
+    if is_memory_db_name(&here)
+        && let Some(dir) = here.parent()
+        && (dir.join("key.id").symlink_metadata().is_ok() || has_personal_ready_marker(dir))
+    {
+        bail!(
+            "{} sits beside encrypted personal-store metadata; refusing to open it as a plaintext database. Restore it from a backup with `footnote personal restore`",
+            here.display()
+        );
+    }
     Ok(())
+}
+
+fn same_store_path(a: &Path, b: &Path) -> bool {
+    let (a, b) = (
+        footnote_core::path_map::normalize_path_key(&a.to_string_lossy()),
+        footnote_core::path_map::normalize_path_key(&b.to_string_lossy()),
+    );
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+fn is_memory_db_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        if cfg!(windows) {
+            name.to_string_lossy().eq_ignore_ascii_case("memory.db")
+        } else {
+            name == "memory.db"
+        }
+    })
+}
+
+fn has_personal_ready_marker(dir: &Path) -> bool {
+    let ready = dir.join("ready");
+    let Ok(meta) = std::fs::symlink_metadata(&ready) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != PERSONAL_READY.len() as u64 {
+        return false;
+    }
+    std::fs::read(&ready).is_ok_and(|bytes| bytes == PERSONAL_READY)
 }
 
 /// Scan bounds per `index` run: a mistake such as pointing at a whole disk aborts and rolls back instead of filling the database.

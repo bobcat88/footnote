@@ -384,3 +384,113 @@ fn vanished_store_markers_refuse_a_plaintext_open() {
     assert!(remember(&plain).status.success());
     assert!(plain.exists());
 }
+
+#[test]
+fn backup_on_encrypted_store_fails_without_output_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let store = temp.path().join("store");
+    let db = store.join("memory.db");
+    let output = temp.path().join("plain-backup.db");
+    common::cli_cmd(&state)
+        .args(["personal", "init", "--store"])
+        .arg(&store)
+        .assert()
+        .success();
+    let _cleanup = Cleanup::for_store(&store);
+
+    let failed = common::cli_cmd(&state)
+        .arg("--db")
+        .arg(&db)
+        .args(["backup", "--output"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(!output.exists(), "backup must not leave an output file");
+}
+
+#[test]
+fn marked_store_refuses_verbatim_and_mixed_path_spellings() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let store = temp.path().join("store");
+    let db = store.join("memory.db");
+    let footnote = || common::cli_cmd(&state);
+    let note = serde_json::json!([{"text": "Synthetic heron nests by the old mill", "kind": "fact", "scope": "global", "observed_at": "2026-11-17"}]);
+    footnote()
+        .args(["personal", "init", "--store"])
+        .arg(&store)
+        .assert()
+        .success();
+    let _cleanup = Cleanup::for_store(&store);
+    footnote()
+        .args(["personal", "use", "--store"])
+        .arg(&store)
+        .assert()
+        .success();
+
+    for name in ["ready", "key.id", "memory.db"] {
+        std::fs::remove_file(store.join(name)).unwrap();
+    }
+    let abs = std::path::absolute(&db).unwrap();
+    let plain_str = abs.to_string_lossy().into_owned();
+    let verbatim = format!(r"\\?\{}", plain_str.trim_start_matches(r"\\?\"));
+    let forward_verbatim = format!("//?/{}", plain_str.replace('\\', "/"));
+    let mixed = plain_str.replace('\\', "/").to_ascii_uppercase();
+
+    for spelling in [verbatim, forward_verbatim, mixed] {
+        let refused = footnote()
+            .arg("--db")
+            .arg(&spelling)
+            .arg("remember")
+            .write_stdin(note.to_string())
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "expected refusal for {spelling}");
+        assert!(!db.exists(), "no plaintext memory.db for {spelling}");
+    }
+}
+
+#[test]
+fn single_surviving_marker_refuses_plain_open_but_unrelated_ready_allows_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let footnote = || common::cli_cmd(&state);
+    let note = serde_json::json!([{"text": "Synthetic heron nests by the old mill", "kind": "fact", "scope": "global", "observed_at": "2026-11-17"}]);
+    let remember = |db: &Path| {
+        footnote()
+            .arg("--db")
+            .arg(db)
+            .arg("remember")
+            .write_stdin(note.to_string())
+            .output()
+            .unwrap()
+    };
+
+    // Only `key.id` present beside `memory.db`: must refuse without creating `memory.db`.
+    let key_only_dir = temp.path().join("key-only");
+    std::fs::create_dir_all(&key_only_dir).unwrap();
+    std::fs::write(key_only_dir.join("key.id"), [0x11_u8; 16]).unwrap();
+    let key_only_db = key_only_dir.join("memory.db");
+    let refused = remember(&key_only_db);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(!key_only_db.exists());
+
+    // Only `ready` with the exact store marker bytes beside `memory.db`: must refuse.
+    let ready_only_dir = temp.path().join("ready-only");
+    std::fs::create_dir_all(&ready_only_dir).unwrap();
+    std::fs::write(ready_only_dir.join("ready"), b"footnote-personal-v1\n").unwrap();
+    let ready_only_db = ready_only_dir.join("memory.db");
+    let refused = remember(&ready_only_db);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(!ready_only_db.exists());
+
+    // Unrelated file named `ready`: must still allow opening a plain database.
+    let unrelated_dir = temp.path().join("unrelated-ready");
+    std::fs::create_dir_all(&unrelated_dir).unwrap();
+    std::fs::write(unrelated_dir.join("ready"), b"not a store marker\n").unwrap();
+    let unrelated_db = unrelated_dir.join("memory.db");
+    assert!(remember(&unrelated_db).status.success());
+    assert!(unrelated_db.exists());
+}
