@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PALETTES, Scroll, Select, Tip, Toasts, toast } from "./ui.jsx";
@@ -120,6 +123,49 @@ describe("ui controls (#707)", () => {
       vi.advanceTimersByTime(5000);
     });
     expect(screen.queryByText("Broke")).toBeNull();
+  });
+
+  it("Toasts gives a replacement normal toast its full 4200 ms after a warning toast runs 5 s (#1221)", () => {
+    vi.useFakeTimers();
+    render(<Toasts />);
+    act(() => {
+      toast("Warning note", "warn");
+    });
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(screen.getByText("Warning note")).toBeTruthy();
+    act(() => {
+      toast("Fresh note", "ok");
+    });
+    expect(screen.getByText("Fresh note")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(4199);
+    });
+    expect(screen.getByText("Fresh note")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(2);
+    });
+    expect(screen.queryByText("Fresh note")).toBeNull();
+  });
+
+  it("Toasts renders stacked notes in one container without inline bottom offsets (#1221)", () => {
+    vi.useFakeTimers();
+    render(<Toasts />);
+    act(() => {
+      toast("Sticky first", "ok", { sticky: true });
+      toast("Sticky second", "warn", { sticky: true });
+      toast("Transient top", "ok");
+    });
+    const region = screen.getByRole("status");
+    expect(region.classList.contains("toasts")).toBe(true);
+    const items = Array.from(region.querySelectorAll(".toast"));
+    expect(items).toHaveLength(3);
+    for (const item of items) {
+      expect(item.style.bottom).toBe("");
+    }
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "shell.css"), "utf8");
+    expect(css).toMatch(/\.toasts\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column/);
   });
   it("PALETTES defines all five launcher palettes including Daylight", () => {
     expect(PALETTES.map((p) => p.id)).toEqual(["afterglow", "graphite", "midnight", "ember", "daylight"]);

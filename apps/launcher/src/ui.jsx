@@ -489,13 +489,14 @@ export function Toasts() {
   const [sticky, setSticky] = useState([]);
   const [transient, setTransient] = useState(null);
   const [paused, setPaused] = useState(false);
-  const left = useRef(0);
+  const left = useRef(new Map());
   useEffect(() => {
     const on = (e) => {
       const d = e.detail;
       if (d.sticky || d.action) setSticky((list) => [...list.filter((n) => n.id !== d.id), d].slice(-MAX_STICKY));
       else {
-        left.current = toastLife(d.tone);
+        left.current.clear();
+        left.current.set(d.id, toastLife(d.tone));
         setTransient(d);
       }
     };
@@ -506,13 +507,26 @@ export function Toasts() {
   useEffect(() => {
     if (tid === undefined || paused) return undefined;
     const started = Date.now();
-    const timer = setTimeout(() => setTransient(null), left.current);
+    const remaining = left.current.get(tid) ?? 0;
+    const timer = setTimeout(() => {
+      left.current.delete(tid);
+      setTransient((cur) => (cur?.id === tid ? null : cur));
+    }, remaining);
     return () => {
       clearTimeout(timer);
-      left.current = Math.max(0, left.current - (Date.now() - started));
+      if (left.current.has(tid)) {
+        left.current.set(tid, Math.max(0, remaining - (Date.now() - started)));
+      }
     };
   }, [tid, paused]);
-  const drop = (note) => (note === transient ? setTransient(null) : setSticky((list) => list.filter((n) => n !== note)));
+  const drop = (note) => {
+    if (note === transient) {
+      left.current.delete(note.id);
+      setTransient(null);
+    } else {
+      setSticky((list) => list.filter((n) => n !== note));
+    }
+  };
   const stack = transient ? [...sticky, transient] : sticky;
   return (
     <div
@@ -524,13 +538,12 @@ export function Toasts() {
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
     >
-      {stack.map((note, i) => {
+      {stack.map((note) => {
         const bad = note.tone === "warn" || note.tone === "error";
         return (
           <div
             key={note.id ?? note.at}
             className={`toast lglass sq${bad ? " warn" : ""}`}
-            style={{ bottom: 22 + (stack.length - 1 - i) * 52 }}
           >
             {bad ? <CircleAlert size={15} strokeWidth={1.9} /> : <Check size={15} strokeWidth={2} />}
             <span>{note.text}</span>
