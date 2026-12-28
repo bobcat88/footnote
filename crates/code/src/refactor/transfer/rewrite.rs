@@ -1,9 +1,10 @@
 //! Moved and dissolved source-file body rewriting for Rust, JS/TS, and Python.
 
 use super::super::imports::{
-    PyModuleResolution, apply_raw_replacements, apply_text_edits, js_dynamic_import_sources,
-    js_dynamic_opaque_arguments, js_import_sources, make_python_relative_import,
-    make_relative_specifier, resolve_python_from, strip_quotes,
+    PyModuleResolution, PyWorkspaceCtx, apply_raw_replacements, apply_text_edits,
+    js_dynamic_import_sources, js_dynamic_opaque_arguments, js_import_sources,
+    make_python_relative_import, make_relative_specifier, resolve_python_from,
+    resolve_python_from_in_files, strip_quotes,
 };
 use super::super::rust_mod::{
     RustCrate, RustModPath, RustUseLeaf, RustUseScopeAction, flatten_rust_path_nodes,
@@ -70,6 +71,7 @@ pub(super) fn collect_moved_js_specifier_edits<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rewrite_moved_file_contents(
     lang: Option<CodeLang>,
     text: &str,
@@ -77,6 +79,7 @@ pub(super) fn rewrite_moved_file_contents(
     to_norm: &str,
     old_mod: Option<&RustModPath>,
     new_mod: Option<&RustModPath>,
+    py_ctx: Option<&PyWorkspaceCtx>,
     conflicts: &mut Vec<RefactorConflict>,
 ) -> Result<String> {
     let Some(lang) = lang else {
@@ -88,7 +91,7 @@ pub(super) fn rewrite_moved_file_contents(
         Err(_) => return Ok(text.to_string()),
     };
     Ok(rewrite_moved_tree_contents(
-        lang, &tree, text, from_norm, to_norm, old_mod, new_mod, conflicts,
+        lang, &tree, text, from_norm, to_norm, old_mod, new_mod, py_ctx, conflicts,
     ))
 }
 
@@ -102,6 +105,7 @@ pub(super) fn rewrite_moved_tree_contents(
     to_norm: &str,
     old_mod: Option<&RustModPath>,
     new_mod: Option<&RustModPath>,
+    py_ctx: Option<&PyWorkspaceCtx>,
     conflicts: &mut Vec<RefactorConflict>,
 ) -> String {
     let bytes = text.as_bytes();
@@ -166,7 +170,24 @@ pub(super) fn rewrite_moved_tree_contents(
                 }
             }
         }
-        CodeLang::Python | CodeLang::Go | CodeLang::Java => {}
+        CodeLang::Python => {
+            let from_dir = dir_of(from_norm);
+            let to_dir = dir_of(to_norm);
+            if from_dir != to_dir {
+                collect_python_relative_import_edits(
+                    tree.root_node(),
+                    bytes,
+                    from_dir,
+                    to_dir,
+                    from_norm,
+                    to_norm,
+                    py_ctx,
+                    &mut edits,
+                    conflicts,
+                );
+            }
+        }
+        CodeLang::Go | CodeLang::Java => {}
     }
 
     apply_text_edits(text, edits)
@@ -300,6 +321,7 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
             to_norm,
             old_mod,
             new_mod,
+            None,
             &mut Vec::new(),
         )
         .unwrap_or(trimmed),
@@ -309,6 +331,7 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
                 &trimmed,
                 from_norm,
                 to_norm,
+                None,
                 None,
                 None,
                 &mut Vec::new(),
@@ -322,6 +345,64 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_python_relative_import_edits(
+    root: Node<'_>,
+    bytes: &[u8],
+    from_dir: &str,
+    to_dir: &str,
+    from_norm: &str,
+    to_norm: &str,
+    py_ctx: Option<&PyWorkspaceCtx>,
+    edits: &mut Vec<TextEdit>,
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    walk_ast(root, |node| {
+        if node.kind() == "import_from_statement" {
+            if let Some(mnode) = node.child_by_field_name("module_name") {
+                let mtxt = node_text(mnode, bytes);
+                if mtxt.starts_with('.') {
+                    let resolved = match py_ctx {
+                        Some(ctx) => {
+                            resolve_python_from_in_files(from_dir, mtxt, |p| ctx.has_file(p))
+                        }
+                        None => resolve_python_from(from_dir, mtxt),
+                    };
+                    if let Some(target_py) = resolved {
+                        if let Some(ctx) = py_ctx
+                            && (!ctx.relative_stays_in_package(from_dir, to_norm)
+                                || !ctx.relative_stays_in_package(to_dir, &target_py))
+                        {
+                            conflicts.push(RefactorConflict::at(
+                                "unrewritable_import",
+                                from_norm,
+                                Some(mnode.start_position().row + 1),
+                                format!(
+                                    "relative Python import `from {mtxt} import ...` cannot be rewritten for move `{from_norm}` -> `{to_norm}` outside its package"
+                                ),
+                            ));
+                        } else {
+                            let new_spec = make_python_relative_import(to_dir, &target_py);
+                            edits.push(node_text_edit(mnode, bytes, new_spec));
+                        }
+                    } else if py_ctx.is_some() {
+                        conflicts.push(RefactorConflict::at(
+                            "unrewritable_import",
+                            from_norm,
+                            Some(mnode.start_position().row + 1),
+                            format!(
+                                "relative Python import `from {mtxt} import ...` cannot be resolved for move `{from_norm}` -> `{to_norm}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    });
+}
+
 pub(super) fn rewrite_dissolved_python_relative_imports(
     text: &str,
     from_dir: &str,
@@ -330,23 +411,18 @@ pub(super) fn rewrite_dissolved_python_relative_imports(
     let Ok(tree) = parse_tree(CodeLang::Python, "dissolve.py", text) else {
         return text.to_string();
     };
-    let bytes = text.as_bytes();
     let mut edits = Vec::new();
-    walk_ast(tree.root_node(), |node| {
-        if node.kind() == "import_from_statement" {
-            if let Some(mnode) = node.child_by_field_name("module_name") {
-                let mtxt = node_text(mnode, bytes);
-                if mtxt.starts_with('.')
-                    && let Some(target_py) = resolve_python_from(from_dir, mtxt)
-                {
-                    let new_spec = make_python_relative_import(to_dir, &target_py);
-                    edits.push(node_text_edit(mnode, bytes, new_spec));
-                }
-            }
-            return false;
-        }
-        true
-    });
+    collect_python_relative_import_edits(
+        tree.root_node(),
+        text.as_bytes(),
+        from_dir,
+        to_dir,
+        "",
+        "",
+        None,
+        &mut edits,
+        &mut Vec::new(),
+    );
     apply_text_edits(text, edits)
 }
 

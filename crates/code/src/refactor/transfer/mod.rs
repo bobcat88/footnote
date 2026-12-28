@@ -403,6 +403,7 @@ pub(super) fn plan_move(
             &to_norm,
             ctx.old_mod.as_ref(),
             ctx.new_mod.as_ref(),
+            Some(&ctx.py_ctx),
             &mut conflicts,
         ),
         _ => rewrite_moved_file_contents(
@@ -412,6 +413,7 @@ pub(super) fn plan_move(
             &to_norm,
             ctx.old_mod.as_ref(),
             ctx.new_mod.as_ref(),
+            Some(&ctx.py_ctx),
             &mut conflicts,
         )?,
     };
@@ -831,6 +833,7 @@ mod tests {
             "src/x/c.rs",
             Some(&old_mod),
             Some(&new_mod),
+            None,
             &mut conflicts,
         )
         .unwrap();
@@ -874,6 +877,7 @@ mod tests {
             "src/x/b.rs",
             Some(&old_mod),
             Some(&new_mod),
+            None,
             &mut conflicts,
         )
         .unwrap();
