@@ -63,6 +63,7 @@ pub(crate) fn persist_temp(temp: tempfile::NamedTempFile, path: &Path) -> Result
 pub(crate) type FileLock = FileUnlockGuard;
 
 const LOCK_OPEN_RETRY_BUDGET: Duration = Duration::from_secs(1);
+const MAX_LOCK_RETRIES: usize = 100;
 
 fn is_retryable_lock_open_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<std::io::Error>()
@@ -79,7 +80,7 @@ pub(crate) fn open_lock_file_retrying(lock_path: &Path) -> Result<std::fs::File>
 }
 
 #[cfg(windows)]
-fn lock_file_id(file: &std::fs::File) -> Option<(u32, u32, u32)> {
+fn lock_file_id(file: &std::fs::File) -> std::io::Result<(u32, u32, u32)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -90,7 +91,10 @@ fn lock_file_id(file: &std::fs::File) -> Option<(u32, u32, u32)> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `file` is an open `File` handle and `info` is a valid, aligned out-pointer.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    (ok != 0).then_some((
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
         info.dwVolumeSerialNumber,
         info.nFileIndexHigh,
         info.nFileIndexLow,
@@ -104,8 +108,10 @@ pub(crate) fn matches_lock_path(file: &std::fs::File, lock_path: &Path) -> Resul
     {
         use std::os::unix::fs::MetadataExt;
         footnote_core::no_links(lock_path)?;
-        let Ok(path_meta) = std::fs::symlink_metadata(lock_path) else {
-            return Ok(false);
+        let path_meta = match std::fs::symlink_metadata(lock_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
         };
         if !path_meta.is_file() {
             anyhow::bail!("lock path must be a regular file");
@@ -120,9 +126,7 @@ pub(crate) fn matches_lock_path(file: &std::fs::File, lock_path: &Path) -> Resul
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         };
         footnote_core::no_links(lock_path)?;
-        let Some(fd_id) = lock_file_id(file) else {
-            return Ok(false);
-        };
+        let fd_id = lock_file_id(file)?;
         let path_file = match std::fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -147,7 +151,7 @@ pub(crate) fn matches_lock_path(file: &std::fs::File, lock_path: &Path) -> Resul
         if !path_meta.is_file() {
             anyhow::bail!("lock path must be a regular file");
         }
-        Ok(lock_file_id(&path_file) == Some(fd_id))
+        Ok(lock_file_id(&path_file)? == fd_id)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -165,15 +169,26 @@ fn open_locked(lock_path: &Path) -> Result<FileLock> {
     Ok(FileUnlockGuard(file))
 }
 
-/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
-pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
-    loop {
+fn lock_file_exclusive_with<F>(lock_path: &Path, mut matches: F) -> Result<FileLock>
+where
+    F: FnMut(&std::fs::File, &Path) -> Result<bool>,
+{
+    for _ in 0..MAX_LOCK_RETRIES {
         let guard = open_locked(lock_path)?;
-        if matches_lock_path(&guard.0, lock_path)? {
+        if matches(&guard.0, lock_path)? {
             let _ = guard.0.set_modified(SystemTime::now());
             return Ok(guard);
         }
     }
+    anyhow::bail!(
+        "failed to acquire exclusive lock on {} after {MAX_LOCK_RETRIES} retries",
+        lock_path.display()
+    );
+}
+
+/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
+pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
+    lock_file_exclusive_with(lock_path, matches_lock_path)
 }
 
 /// Acquire a shared blocking lock on `lock_path` when the lock file already exists.
@@ -340,5 +355,34 @@ mod tests {
         assert!(reopened.metadata().unwrap().is_file());
         drop(reopened);
         closer.join().unwrap();
+    }
+
+    #[test]
+    fn exclusive_lock_caps_retries_and_propagates_match_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retry.lock");
+
+        let mut mismatch_attempts = 0;
+        let err = match lock_file_exclusive_with(&path, |_, _| {
+            mismatch_attempts += 1;
+            Ok(false)
+        }) {
+            Ok(_) => panic!("expected retry cap error"),
+            Err(err) => err,
+        };
+        assert_eq!(mismatch_attempts, MAX_LOCK_RETRIES);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&MAX_LOCK_RETRIES.to_string()), "{msg}");
+
+        let mut error_attempts = 0;
+        let err = match lock_file_exclusive_with(&path, |_, _| {
+            error_attempts += 1;
+            Err(anyhow::anyhow!("boom"))
+        }) {
+            Ok(_) => panic!("expected propagated error"),
+            Err(err) => err,
+        };
+        assert_eq!(error_attempts, 1);
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
     }
 }
