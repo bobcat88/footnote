@@ -135,18 +135,15 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
                     .into_bytes(),
             ),
         );
-        // Scoped package resolves via the single-encoded packument endpoint `/@scope%2Fname`.
+        // Scoped package resolves via the single-encoded version endpoint `/@scope%2Fname/<ver>`.
         r.insert(
-            "/@acme%2Fui".into(),
+            "/@acme%2Fui/2.1.0".into(),
             (
                 200,
                 "application/json",
-                json!({
-                    "dist-tags": {"latest": "2.1.0"},
-                    "versions": {"2.1.0": {"homepage": format!("{docs_base}/acme-ui/")}}
-                })
-                .to_string()
-                .into_bytes(),
+                json!({"homepage": format!("{docs_base}/acme-ui/")})
+                    .to_string()
+                    .into_bytes(),
             ),
         );
         r.insert(
@@ -293,7 +290,7 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
     {
         let reg_paths = reg_log.lock().unwrap();
         assert!(
-            reg_paths.iter().any(|p| p == "/@acme%2Fui"),
+            reg_paths.iter().any(|p| p == "/@acme%2Fui/2.1.0"),
             "{reg_paths:?}"
         );
         assert!(
@@ -642,16 +639,13 @@ fn docs_auto_rejects_crafted_manifest_entries_and_encodes_scoped_npm() {
             ),
         );
         r.insert(
-            "/@types%2Fnode".into(),
+            "/@types%2Fnode/20.11.0".into(),
             (
                 200,
                 "application/json",
-                json!({
-                    "dist-tags": {"latest": "22.0.0"},
-                    "versions": {"20.11.0": {"homepage": format!("{docs_base}/types-node/")}}
-                })
-                .to_string()
-                .into_bytes(),
+                json!({"homepage": format!("{docs_base}/types-node/")})
+                    .to_string()
+                    .into_bytes(),
             ),
         );
     }
@@ -707,7 +701,7 @@ fn docs_auto_rejects_crafted_manifest_entries_and_encodes_scoped_npm() {
 
     let reg_paths = reg_log.lock().unwrap();
     assert!(
-        reg_paths.iter().any(|p| p == "/@types%2Fnode"),
+        reg_paths.iter().any(|p| p == "/@types%2Fnode/20.11.0"),
         "{reg_paths:?}"
     );
     let docs_paths = docs_log.lock().unwrap();

@@ -257,6 +257,24 @@ fn lib_json(l: &Lib) -> Value {
     })
 }
 
+/// PEP 503 canonicalization: lowercase and collapse runs of `-`, `_`, and `.` to a single `-`.
+fn normalize_pypi_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for c in raw.chars().flat_map(char::to_lowercase) {
+        if matches!(c, '-' | '_' | '.') {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(c);
+            prev_dash = false;
+        }
+    }
+    out
+}
+
 /// The docs cache site of `l`: qualified by ecosystem so cargo `uuid` and npm `uuid` never share a corpus (#529).
 /// Cargo keeps the `docsrs-` convention; scoped npm names get their suffix during normalization.
 fn cache_key(l: &Lib) -> (String, String) {
@@ -264,6 +282,7 @@ fn cache_key(l: &Lib) -> (String, String) {
     let site = match l.eco.as_str() {
         "cargo" => format!("docsrs-{name}"),
         "npm" if name.starts_with('@') => name,
+        "pypi" => format!("{}-pypi", normalize_pypi_name(&name)),
         // `github.com/foo/bar-baz` and `github.com/foo-bar/baz` flatten to one `safe()` name: hash the raw path (#1124).
         "go" if l.name.contains('/') => {
             let short: String = name.chars().take(64).collect();
@@ -300,11 +319,16 @@ fn cached_key(state: &Path, l: &Lib, libs: &[Lib]) -> Result<Option<(String, Str
     if (l.eco == "npm" && l.name.starts_with('@')) || (l.eco == "go" && l.name.contains('/')) {
         return Ok(None);
     }
+    let safe_name = docs::safe("site", &l.name).unwrap_or_else(|_| l.name.clone());
+    // Reuse a corpus cached before PyPI keys collapsed `-`, `_`, and `.` runs (#1200).
+    if l.eco == "pypi" {
+        let legacy_pypi = (format!("{safe_name}-pypi"), key.1.clone());
+        if legacy_pypi.0 != key.0 && docs::is_cached(state, &legacy_pypi.0, &legacy_pypi.1)? {
+            return Ok(Some(legacy_pypi));
+        }
+    }
     let twin = libs.iter().any(|o| o.name == l.name && o.eco != l.eco);
-    let legacy = (
-        docs::safe("site", &l.name).unwrap_or_else(|_| l.name.clone()),
-        key.1,
-    );
+    let legacy = (safe_name, key.1);
     Ok((!twin && docs::is_cached(state, &legacy.0, &legacy.1)?).then_some(legacy))
 }
 
@@ -1295,7 +1319,47 @@ mod tests {
     }
 
     #[test]
-    fn resolve_npm_scoped_packages_use_single_encoded_packument_and_precedence() {
+    fn pypi_cache_keys_normalize_pep503_and_reuse_legacy_corpus() {
+        let typing_under = mk_lib("pypi", "typing_extensions", None, false);
+        let typing_dash = mk_lib("pypi", "typing-extensions", None, false);
+        assert_eq!(cache_key(&typing_under).0, "typing-extensions-pypi");
+        assert_eq!(cache_key(&typing_under), cache_key(&typing_dash));
+        assert_eq!(
+            cache_key(&mk_lib("pypi", "foo.bar", None, false)).0,
+            "foo-bar-pypi"
+        );
+        assert_eq!(
+            cache_key(&mk_lib("pypi", "a__.-b", None, false)).0,
+            "a-b-pypi"
+        );
+        assert_eq!(
+            cache_key(&mk_lib("pypi", "Foo__Bar", None, false)).0,
+            "foo-bar-pypi"
+        );
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        put_corpus(state, "typing_extensions-pypi", "latest");
+        assert_eq!(
+            cached_key(state, &typing_under, std::slice::from_ref(&typing_under))
+                .unwrap()
+                .unwrap()
+                .0,
+            "typing_extensions-pypi"
+        );
+
+        put_corpus(state, "typing-extensions-pypi", "latest");
+        assert_eq!(
+            cached_key(state, &typing_under, std::slice::from_ref(&typing_under))
+                .unwrap()
+                .unwrap()
+                .0,
+            "typing-extensions-pypi"
+        );
+    }
+
+    #[test]
+    fn resolve_npm_uses_version_then_latest_then_packument_for_scoped_and_unscoped() {
         let types_node_packument = r#"{
             "homepage": "https://fallback.example/node",
             "dist-tags": {"latest": "22.0.0"},
@@ -1305,21 +1369,36 @@ mod tests {
                 "18.0.0": {}
             }
         }"#;
-        let cf_packument = r#"{
-            "homepage": "https://docs.example/cf-top",
-            "dist-tags": {"latest": "4.0.0"},
-            "versions": {"4.0.0": {}}
+        let aws_packument = r#"{
+            "homepage": "https://docs.example/aws-packument",
+            "dist-tags": {"latest": "3.500.0"},
+            "versions": {"3.500.0": {}}
+        }"#;
+        let unscoped_packument = r#"{
+            "homepage": "https://docs.example/unscoped-packument",
+            "dist-tags": {"latest": "1.2.0"},
+            "versions": {"1.2.0": {}}
         }"#;
         let (port, logged) = mock_registry(
             vec![
+                (
+                    "/@types%2Fnode/20.11.0",
+                    r#"{"homepage": "https://docs.example/types-node-20"}"#,
+                ),
+                (
+                    "/@types%2Fnode/latest",
+                    r#"{"homepage": "https://docs.example/types-node-latest"}"#,
+                ),
                 ("/@types%2Fnode", types_node_packument),
-                ("/@cloudflare%2Fworkers-types", cf_packument),
+                ("/@aws-sdk%2Fclient-s3", aws_packument),
+                ("/unscoped-pkg", unscoped_packument),
             ],
             None,
         );
         let base_url = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
         let agent = registry::http_agent(true);
 
+        // Exact version hits `/<name>/<version>` directly for scoped npm.
         assert_eq!(
             resolve_npm(
                 &agent,
@@ -1330,6 +1409,7 @@ mod tests {
             .unwrap(),
             "https://docs.example/types-node-20"
         );
+        // Missing version falls back to `/latest`.
         assert_eq!(
             resolve_npm(
                 &agent,
@@ -1340,6 +1420,7 @@ mod tests {
             .unwrap(),
             "https://docs.example/types-node-latest"
         );
+        // Non-exact version skips `/<version>` and goes straight to `/latest`.
         assert_eq!(
             resolve_npm(
                 &agent,
@@ -1350,25 +1431,43 @@ mod tests {
             .unwrap(),
             "https://docs.example/types-node-latest"
         );
+        // Large scoped npm falls back version -> latest -> full packument.
         assert_eq!(
             resolve_npm(
                 &agent,
                 &base_url,
                 true,
-                &mk_lib("npm", "@cloudflare/workers-types", None, false)
+                &mk_lib("npm", "@aws-sdk/client-s3", Some("3.499.0"), true)
             )
             .unwrap(),
-            "https://docs.example/cf-top"
+            "https://docs.example/aws-packument"
+        );
+        // Unscoped npm follows the exact same version -> latest -> full packument order.
+        assert_eq!(
+            resolve_npm(
+                &agent,
+                &base_url,
+                true,
+                &mk_lib("npm", "unscoped-pkg", Some("1.1.0"), true)
+            )
+            .unwrap(),
+            "https://docs.example/unscoped-packument"
         );
 
         let requests = logged.lock().unwrap();
         assert_eq!(
             *requests,
             vec![
-                "/@types%2Fnode",
-                "/@types%2Fnode",
-                "/@types%2Fnode",
-                "/@cloudflare%2Fworkers-types",
+                "/@types%2Fnode/20.11.0",
+                "/@types%2Fnode/18.0.0",
+                "/@types%2Fnode/latest",
+                "/@types%2Fnode/latest",
+                "/@aws-sdk%2Fclient-s3/3.499.0",
+                "/@aws-sdk%2Fclient-s3/latest",
+                "/@aws-sdk%2Fclient-s3",
+                "/unscoped-pkg/1.1.0",
+                "/unscoped-pkg/latest",
+                "/unscoped-pkg",
             ]
         );
     }

@@ -355,14 +355,6 @@ pub(super) fn resolve_npm(
     }
     stack::validate_lib(lib)?;
     let exact_ver = exact_version(lib);
-    if lib.name.starts_with('@') {
-        let packument_url = npm_packument_url(base_url, lib)?;
-        let Some(json) = get_json(agent, &packument_url, base_url, allow_loopback)? else {
-            return Err(format!("package `{}` not found on npm", lib.name));
-        };
-        return npm_packument_homepage(&json, exact_ver, allow_loopback)
-            .ok_or_else(|| "no homepage URL in npm metadata".to_string());
-    }
     if let Some(v) = exact_ver {
         let ver_url = build_registry_url(base_url, &[&lib.name, v])?;
         if let Some(json) = get_json(agent, &ver_url, base_url, allow_loopback)?
