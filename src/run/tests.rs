@@ -962,9 +962,41 @@ fn terminal_normalization_keeps_frames_and_borrows_clean_text() {
         std::borrow::Cow::Borrowed(_)
     ));
     assert_eq!(strip_ansi_cow("\x1b[31mred\x1b[0m"), "red");
+    assert_eq!(strip_ansi_cow("\x1b[?25lhidden\x1b[?25h"), "hidden");
+    assert_eq!(strip_ansi_cow("\x1b[4:3mwavy\x1b[0m"), "wavy");
+    assert_eq!(strip_ansi_cow("\x1b[38:2::255:0:0mrgb\x1b[0m"), "rgb");
+    assert_eq!(
+        strip_ansi_cow("\x1b]8;;https://example.com\x07link-bel\x1b]8;;\x07"),
+        "link-bel"
+    );
+    assert_eq!(
+        strip_ansi_cow("\x1b]8;;https://example.com\x1b\\link-st\x1b]8;;\x1b\\"),
+        "link-st"
+    );
     let raw = "a\r\nspin 1\rspin 2\x1b[0m\r\n\x1b[2K\x1b[32mdone\x1b[0m\n\x1b[2K\n";
     assert_eq!(normalize_terminal_output(raw), "a\nspin 2\ndone\n");
     assert_eq!(normalize_terminal_output("x\n\ny"), "x\n\ny");
+}
+
+#[test]
+fn cargo_build_preserves_unrecognized_json_and_help_output() {
+    let json = r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types"}}
+{"reason":"build-finished","success":false}
+"#;
+    assert_eq!(
+        filter_output_for_exit(CommandFamily::CargoBuild, Some("check"), json, 101),
+        json
+    );
+    assert_eq!(
+        filter_output_for_exit(CommandFamily::CargoBuild, Some("check"), json, 0),
+        json
+    );
+    let help =
+        "Compile a local package and all of its dependencies\n\nUsage: cargo build [OPTIONS]\n";
+    assert_eq!(
+        filter_output_for_exit(CommandFamily::CargoBuild, Some("build"), help, 0),
+        help
+    );
 }
 
 #[test]

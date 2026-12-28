@@ -1446,11 +1446,8 @@ pub(super) fn spawn_and_capture_with(
     if drained.is_err() {
         footnote_core::kill_process_tree(&mut child);
     }
-    let exit_code = child
-        .wait()
-        .context("wait for child process")?
-        .code()
-        .unwrap_or(1);
+    let status = child.wait().context("wait for child process")?;
+    let exit_code = status_exit_code(&status);
     out_reader
         .join()
         .map_err(|_| anyhow::anyhow!("stdout reader failed"))??;
@@ -1501,4 +1498,18 @@ pub(super) fn spawn_and_capture_with(
         }
     };
     Ok((Some(combined), exit_code, blocked))
+}
+
+fn status_exit_code(status: &std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    1
 }
