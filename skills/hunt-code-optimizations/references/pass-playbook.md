@@ -16,5 +16,5 @@ Two parallel research hunters split the codebase:
    - *What work done at query time can move to index/compile/build time?*
    - *What exact upper bound or cheap sketch prunes 90% of work with zero recall loss?*
    - *What OS/process/linker default wastes cycles on every invocation?*
-9. **Pass 9 — Adversarial Cross-Verification (Swapped Domains):** Agent A verifies Domain B candidates; Agent B verifies Domain A candidates against exact disk lines, invariants, and `known-ledger.md`. Label each `VERIFIED | REVISED | ALREADY-COVERED | REJECTED`.
+9. **Pass 9 — Adversarial Cross-Verification (Swapped Domains):** Agent A verifies Domain B candidates; Agent B verifies Domain A candidates against exact disk lines, invariants, and the project's optional known ledger. Label each `VERIFIED | REVISED | ALREADY-COVERED | REJECTED`.
 10. **Pass 10 — Conditional Convergence Resolution:** Run only if Pass 9 leaves contested high-value findings or under-explored crates; otherwise stop at 9.

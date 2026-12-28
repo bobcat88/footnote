@@ -1,6 +1,6 @@
 ---
-skill_hash: f61579951d1b20da
-reviewed: 2026-12-25
+skill_hash: 209689b2b0c49293
+reviewed: 2026-12-28
 ---
 # write-plainly: sources
 

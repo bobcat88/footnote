@@ -16,7 +16,6 @@
   },
   "marketplace": {
     "name": "footnote-skills",
-    "claude_code_add": "/plugin marketplace add https://gitlab.com/johanproust/footnote.git",
     "codex_skills_dir": "~/.codex/skills",
     "footnote_index_example": "footnote skills index <theme> skills/<skill-name>"
   },
@@ -325,16 +324,16 @@
       "description": "Use when auditing Rust, TypeScript/React, or Python crates across multiple deep passes for algorithmic speedups, arXiv research transfer, better dependencies, zero-cost robustness, and code simplification. Runs scan_hotspots.py and audit_deps.py to map hot loops, allocations, and crate bloat.",
       "path": "skills/hunt-code-optimizations",
       "skill_md": "skills/hunt-code-optimizations/SKILL.md",
-      "content_sha256": "8e058a6f30a800c11205e838111f3a665890d868fe75c064b91f860c97ae8b2d",
-      "skill_hash": "8e058a6f30a800c1",
+      "content_sha256": "874005d1eca78d172661321c3ad6a23abeaec67c7f3b804c631bf1be446f0288",
+      "skill_hash": "874005d1eca78d17",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-12-21",
+        "reviewed": "2026-12-28",
         "source_hash_matches": true
       },
       "skill_md_lines": 38,
-      "file_count": 9,
+      "file_count": 7,
       "has_scripts": true,
       "scripts": [
         "scripts/audit_deps.py",
@@ -342,8 +341,6 @@
       ],
       "has_references": true,
       "references": [
-        "references/known-ledger.md",
-        "references/pass-log.md",
         "references/pass-playbook.md",
         "references/research-radar.md"
       ],
@@ -416,12 +413,12 @@
       "description": "Use when creating or polishing a short product launch, release, or demo video (10-25 s) locally from real app screenshots, live captures, and brand tokens: storyboards at human reading pace, smooth transitions, balanced audio, zero-dependency video_check.py validation, and mandatory ffmpeg contact-sheet inspection.",
       "path": "skills/make-launch-video",
       "skill_md": "skills/make-launch-video/SKILL.md",
-      "content_sha256": "f3e17a803d7df633dd983cc490f89b9ba74a1e33daa6459fb34e8992fe474c3f",
-      "skill_hash": "f3e17a803d7df633",
-      "proof_status": "measured",
+      "content_sha256": "af7d454b78217bb3e92756cdf993cfc23f619a6c5f0883443113f0b6964ece83",
+      "skill_hash": "af7d454b78217bb3",
+      "proof_status": "field-evidence",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-12-25",
+        "reviewed": "2026-12-28",
         "source_hash_matches": true
       },
       "skill_md_lines": 32,
@@ -526,12 +523,12 @@
       "description": "Use to review, QA, audit, critique or polish a user interface (web page, site, web app, Tauri or WebView2 app, Win32 window, component, theme, motion), when the user says /QLoop-UI or asks for a UI quality loop, or wants to know whether a screen is good enough to ship. Replaces \"looks good to me\" with hard gates, screenshot evidence, one or two independent critics and an anchored 9-category score. Also run it at the end of any substantial UI build, even unasked.",
       "path": "skills/review-ui-quality",
       "skill_md": "skills/review-ui-quality/SKILL.md",
-      "content_sha256": "c07eac8309dd22776c0564f504ecd214c480a3444ab2b634fe01f09d2a5064bf",
-      "skill_hash": "c07eac8309dd2277",
+      "content_sha256": "66704d5ac693f80e6899e79f41ac8d391494642c96dc91edaa10a13b372e42e0",
+      "skill_hash": "66704d5ac693f80e",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-12-25",
+        "reviewed": "2026-12-28",
         "source_hash_matches": true
       },
       "skill_md_lines": 58,
@@ -754,22 +751,24 @@
       "description": "Use for any prose a person or agent will read (docs, READMEs, PR and issue text, commit messages, release notes, UI copy, emails) and for agent-facing text (skills, AGENTS.md, CLAUDE.md, prompts). Cuts machine-written tells, filler and vague claims; keeps agent docs short and pointed. Runs prose-lint.",
       "path": "skills/write-plainly",
       "skill_md": "skills/write-plainly/SKILL.md",
-      "content_sha256": "f61579951d1b20dadf84d395eb8c691d3131e422e9d91af446391963e38c3c0c",
-      "skill_hash": "f61579951d1b20da",
+      "content_sha256": "209689b2b0c49293ee0aec9ba664d65af829827926c18ab39e990a58145cf47c",
+      "skill_hash": "209689b2b0c49293",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-12-25",
+        "reviewed": "2026-12-28",
         "source_hash_matches": true
       },
-      "skill_md_lines": 70,
-      "file_count": 3,
+      "skill_md_lines": 51,
+      "file_count": 4,
       "has_scripts": true,
       "scripts": [
         "scripts/prose-lint/prose-lint.mjs"
       ],
-      "has_references": false,
-      "references": [],
+      "has_references": true,
+      "references": [
+        "references/rules.md"
+      ],
       "has_assets": false,
       "assets": []
     }
