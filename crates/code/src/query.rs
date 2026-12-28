@@ -833,6 +833,34 @@ fn resolve_impact_seeds(
     file_filter: Option<&str>,
 ) -> Result<(Vec<ImpactSeed>, usize)> {
     if let Some(fpath) = file_filter {
+        if let Some(qual) = qualifier {
+            let mut stmt = c.prepare(
+                "SELECT s.id, s.kind, f.path, s.signature, s.scip FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'
+                 ORDER BY f.path, s.line",
+            )?;
+            let rows = stmt.query_map(params![sym_name, fpath], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                ))
+            })?;
+            let mut start = Vec::new();
+            let mut total = 0usize;
+            for row in rows {
+                let (id, kind, path, signature, scip) = row?;
+                if read::qualifier_matches(qual, &path, &signature, &scip) {
+                    total += 1;
+                    if start.len() < MAX_IMPACT_SEEDS {
+                        start.push((id, kind, path));
+                    }
+                }
+            }
+            return Ok((start, total));
+        }
         let total: usize = c.query_row(
             "SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id
              WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'",
@@ -1230,5 +1258,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn impact_target_filters_by_both_file_and_owner_qualifier() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/a.rs', 'h1'),
+                (2, 'src/b.rs', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (10, 'scip:Other#bar().', 'bar', 'method', 'fn bar(&self)', 1, 1, 2),
+                (11, 'scip:Foo#bar().', 'bar', 'method', 'fn bar(&self)', 1, 5, 6),
+                (12, 'scip:Foo#bar().', 'bar', 'method', 'fn bar(&self)', 2, 1, 2);
+            ",
+        )
+        .unwrap();
+
+        let (name, ids) = impact_target(&c, "src/a.rs::Foo::bar").unwrap();
+        assert_eq!(name, "bar");
+        assert_eq!(ids, vec![11]);
+
+        let resp = impact_conn(&c, "src/a.rs::Foo::bar", 2, 10).unwrap();
+        assert_eq!(resp["found_total"], 1);
+        assert_eq!(resp["found"][0]["path"], "src/a.rs");
     }
 }
