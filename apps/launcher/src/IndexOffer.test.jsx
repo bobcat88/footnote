@@ -256,4 +256,29 @@ describe("IndexOffer dialog (#656)", () => {
     });
     expect(calls.some((c) => c[0] === "code-index" && c[1] === "D:/work/two")).toBe(false);
   });
+
+  it("wraps large repository lists in Scroll with picker-list class", async () => {
+    const repos = Array.from({ length: 25 }, (_, i) => ({
+      name: `repo-${i + 1}`,
+      root: `D:/work/repo-${i + 1}`,
+    }));
+    const exec = async (cmd, flag, root) => {
+      if (cmd === "code-index" && flag === "--preview") {
+        return { canonical_root: root, files: 10, bytes: 1024, truncated: false, large_repo: false, elapsed_ms: 1 };
+      }
+      return { indexed: true };
+    };
+
+    const { container } = render(
+      <IndexOffer repos={repos} exec={exec} onDone={() => {}} onClose={() => {}} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("repo-25")).toBeTruthy();
+    });
+
+    const scrollWrap = container.querySelector(".scroll-wrap.picker-list");
+    expect(scrollWrap).toBeTruthy();
+    expect(scrollWrap.querySelector(".scroll .inbox-health-list")).toBeTruthy();
+  });
 });
