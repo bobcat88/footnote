@@ -6,6 +6,7 @@
 //! `crate::read::safe_read_source`.
 
 use crate::DiffFile;
+use crate::c_boundary::normalize_rel_path;
 use crate::read::safe_read_source;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -297,17 +298,13 @@ fn load_config(root: Option<&Path>) -> HighStakesConfig {
         .unwrap_or_default()
 }
 
-fn normalize_path(path: &str) -> String {
-    crate::c_boundary::normalize_rel_path(path)
-}
-
 /// Package or crate boundary used by `cross_crate_public_api`.
 ///
 /// Workspace member containers (`crates/<name>`, `packages/<name>`, `apps/<name>`, `libs/<name>`,
 /// `services/<name>`, `modules/<name>`) group by their two-segment member root; files under `src/`
 /// or `lib/` belong to the root package; other paths fall back to the first two directory segments.
 pub(crate) fn package_root(path: &str) -> String {
-    let norm = normalize_path(path);
+    let norm = normalize_rel_path(path);
     let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() <= 1 {
         return ".".to_string();
@@ -360,8 +357,8 @@ pub(crate) fn glob_match_flat(pattern: &str, text: &str) -> bool {
 /// Patterns containing `/` match anchored path segments (`**` matches zero or more segments).
 /// Patterns without `/` match any individual path segment (file name or folder name).
 pub(crate) fn glob_match_path(pattern: &str, path: &str) -> bool {
-    let norm_pat = normalize_path(pattern.trim());
-    let norm_path = normalize_path(path.trim());
+    let norm_pat = normalize_rel_path(pattern.trim());
+    let norm_path = normalize_rel_path(path.trim());
     if norm_pat.is_empty() || norm_path.is_empty() {
         return false;
     }
@@ -498,7 +495,7 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
         .diff_files
         .iter()
         .map(|df| {
-            let path = normalize_path(&df.path);
+            let path = normalize_rel_path(&df.path);
             let suppressed = is_suppressed_path(&path);
             let lines = if suppressed {
                 Vec::new()
@@ -514,7 +511,7 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
     let untracked_paths: Vec<(String, bool)> = input
         .untracked_files
         .iter()
-        .map(|p| normalize_path(p))
+        .map(|p| normalize_rel_path(p))
         .filter(|p| !p.is_empty())
         .map(|p| {
             let suppressed = is_suppressed_path(&p);
@@ -525,7 +522,7 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
         .changed_symbols
         .iter()
         .map(|s| {
-            let path = normalize_path(s.path);
+            let path = normalize_rel_path(s.path);
             let suppressed = is_suppressed_path(&path) || is_suppressed_symbol(s.name);
             (s.name, path, suppressed)
         })
@@ -583,7 +580,7 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
     // 2. Default cross-crate public API category.
     if !disabled_categories.contains(CAT_CROSS_CRATE_API) {
         for sym in input.cross_crate_symbols {
-            let sym_path = normalize_path(sym.path);
+            let sym_path = normalize_rel_path(sym.path);
             if is_suppressed_path(&sym_path) || is_suppressed_symbol(sym.name) {
                 continue;
             }

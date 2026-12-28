@@ -184,18 +184,6 @@ fn read_existing_page(path: &Path) -> Result<Option<Vec<u8>>> {
 /// The file beside the pages that maps each `N.md` to the URL it came from (written by the crawler).
 pub(crate) const URLS: &str = "urls.json";
 
-/// A page's URL as the crawler records it in `urls.json` (`crawl::urls::page_url`): a fetched `.md` source is cited by its
-/// rendered page.
-fn page_url(u: &url::Url) -> String {
-    let s = u.as_str();
-    match s.strip_suffix(".md") {
-        Some(page) => page
-            .strip_suffix("/index")
-            .map_or(page.to_string(), |dir| format!("{dir}/")),
-        None => s.to_string(),
-    }
-}
-
 /// Drop and set entries of `urls.json` in one atomic write. A missing or unreadable file counts as empty.
 fn update_urls(dir: &Path, drop: &[String], put: &[(String, String)]) -> Result<()> {
     let path = dir.join(URLS);
@@ -285,7 +273,7 @@ impl Sidecar {
                 break;
             }
             written.push(path);
-            puts.push((format!("{n}.md"), page_url(&f.url)));
+            puts.push((format!("{n}.md"), crawl::page_url(&f.url)));
             recs.push((
                 format!("{n}.md"),
                 PageRec {

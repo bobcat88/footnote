@@ -14,6 +14,7 @@ mod cache;
 pub mod config;
 pub mod jobs;
 pub mod metrics;
+pub mod net;
 pub mod path_map;
 #[cfg(windows)]
 pub mod pipe_drain;
@@ -884,6 +885,20 @@ pub fn bounded_read(p: &Path) -> Result<Vec<u8>> {
         bail!("source must be a regular file");
     }
     bounded_read_checked(p)
+}
+
+/// Like [`bounded_read`], but returns `Ok(None)` when `p` does not exist.
+pub fn bounded_read_optional(p: &Path) -> Result<Option<Vec<u8>>> {
+    match bounded_read(p) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Read at most `max + 1` bytes of `reader` into the empty `out`; `false` when the source holds more than `max`.

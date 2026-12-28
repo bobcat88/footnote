@@ -91,7 +91,7 @@ pub(super) fn normalize(mut u: Url) -> Url {
 
 /// The address a reader would cite: a Markdown copy listed by llms.txt (`/guide/features.md`, `/concepts/config/index.md`)
 /// stands for its HTML page (`/guide/features`, `/concepts/config/`).
-pub(super) fn page_url(u: &Url) -> String {
+pub fn page_url(u: &Url) -> String {
     let s = u.as_str();
     match s.strip_suffix(".md") {
         Some(page) => page

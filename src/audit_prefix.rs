@@ -1214,11 +1214,6 @@ fn probe_command(entry: &McpEntry, root: &Path, home: &Path) -> Result<Command, 
     Ok(cmd)
 }
 
-/// Ends the probe and its child process tree so shims or servers that spawned subprocesses never leak.
-fn kill_tree(child: &mut std::process::Child) {
-    footnote_core::kill_process_tree(child);
-}
-
 /// Probes every entry, at most `PROBE_WORKERS` at a time; the outcomes come back in `entries` order.
 fn probe_all(
     entries: &[McpEntry],
@@ -1274,7 +1269,7 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
             .err();
     }
     let Some(stdout) = child.stdout.take() else {
-        kill_tree(&mut child);
+        footnote_core::kill_process_tree(&mut child);
         let _ = child.wait();
         return ProbeOutcome {
             status: "error",
@@ -1299,7 +1294,7 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
             note: Some(format!("timed out after {}s", timeout.as_secs())),
         },
     };
-    kill_tree(&mut child);
+    footnote_core::kill_process_tree(&mut child);
     let _ = child.wait();
     note_send_error(outcome, send_error)
 }

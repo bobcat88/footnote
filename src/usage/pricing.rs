@@ -67,62 +67,12 @@ const PRICES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 #[cfg(not(feature = "library"))]
 pub(super) mod http_fallback {
     use anyhow::{Context, Result, bail};
+    use footnote_core::net::{is_private_or_special_ip, loopback_name, resolved_ips_allowed};
     use std::net::IpAddr;
     use std::time::Duration;
     use url::Url;
 
     const MAX_REDIRECTS: usize = 5;
-
-    fn is_private_or_special_ip(ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(v4) => {
-                let o = v4.octets();
-                let this_network = o[0] == 0;
-                let cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
-                let ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
-                let deprecated_6to4_relay = o[..3] == [192, 88, 99];
-                let benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18;
-                this_network
-                    || o[0] >= 240
-                    || v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_multicast()
-                    || v4.is_documentation()
-                    || cgnat
-                    || ietf_protocol
-                    || deprecated_6to4_relay
-                    || benchmarking
-            }
-            IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    return is_private_or_special_ip(IpAddr::V4(v4));
-                }
-                let [a, b, c, d, e, f, _, _] = v6.segments();
-                let unique_local = a & 0xfe00 == 0xfc00;
-                let link_or_site_local = matches!(a & 0xffc0, 0xfe80 | 0xfec0);
-                let special = matches!(
-                    [a, b, c, d, e, f],
-                    [0, 0, 0, 0, 0, 0]
-                        | [0, 0, 0, 0, 0xffff, 0]
-                        | [0x64, 0xff9b, 0, 0, 0, 0]
-                        | [0x64, 0xff9b, 1, _, _, _]
-                        | [0x100, 0, 0, 0, _, _]
-                        | [0x2001, 0 | 0xdb8, _, _, _, _]
-                        | [0x2002, _, _, _, _, _]
-                );
-                v6.is_multicast() || unique_local || link_or_site_local || special
-            }
-        }
-    }
-
-    fn loopback_name(host: &str) -> bool {
-        let h = host.trim_end_matches('.').trim_matches(['[', ']']);
-        h.eq_ignore_ascii_case("localhost")
-            || h.rsplit_once('.')
-                .is_some_and(|(_, label)| label.eq_ignore_ascii_case("localhost"))
-            || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-    }
 
     pub(super) fn validate_https_target(url: &Url, allow_loopback: bool) -> bool {
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
@@ -170,14 +120,11 @@ pub(super) mod http_fallback {
         {
             let addresses = ureq::unversioned::resolver::DefaultResolver::default()
                 .resolve(uri, config, timeout)?;
-            let local = self.allow_loopback && uri.host().is_some_and(loopback_name);
-            if addresses.iter().any(|a| {
-                if local {
-                    !a.ip().is_loopback()
-                } else {
-                    is_private_or_special_ip(a.ip())
-                }
-            }) {
+            if !resolved_ips_allowed(
+                uri.host(),
+                addresses.iter().map(|a| a.ip()),
+                self.allow_loopback,
+            ) {
                 return Err(ureq::Error::HostNotFound);
             }
             Ok(addresses)

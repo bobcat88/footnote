@@ -91,34 +91,13 @@ pub(super) fn parse_tree_with(parser: &mut Parser, path: &str, text: &str) -> Re
     let tree = parser
         .parse(text, None)
         .context("tree-sitter failed to parse source file")?;
-    if ast_depth_exceeds(tree.root_node(), MAX_AST_DEPTH) {
+    if crate::ts::ast_depth_exceeds(tree.root_node(), MAX_AST_DEPTH) {
         return Err(ParseDepthExceeded {
             path: path.to_string(),
         }
         .into());
     }
     Ok(tree)
-}
-
-/// Iterative (heap-free, stack-safe) check that no node sits more than `limit` levels below `root`.
-pub(super) fn ast_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
-    let mut cursor = root.walk();
-    let mut depth = 0usize;
-    loop {
-        if cursor.goto_first_child() {
-            depth += 1;
-            if depth > limit {
-                return true;
-            }
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return false;
-            }
-            depth -= 1;
-        }
-    }
 }
 
 pub(super) fn validate_identifier(

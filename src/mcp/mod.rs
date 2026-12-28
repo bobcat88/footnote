@@ -577,10 +577,6 @@ fn handshake_line(reader: &mut impl BufRead) -> Result<Value> {
     serde_json::from_slice(&buf).context("authentication line must be a JSON object")
 }
 
-fn is_nonce(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 pub(crate) fn proof(token: &str, side: &str, server_nonce: &str, client_nonce: &str) -> String {
     crate::audit::hmac_sha256(
         token.as_bytes(),
@@ -683,7 +679,8 @@ fn server_handshake_meta<R: BufRead, W: Write>(
     let provided = auth["proof"].as_str().unwrap_or_default();
     let expected = proof(token, "c", server_nonce, client_nonce);
     // Both checks always run, so a malformed nonce is not distinguishable by timing.
-    let valid = is_nonce(client_nonce) & ct_eq(expected.as_bytes(), provided.as_bytes());
+    let valid = footnote_core::plugin_verify::is_valid_sha256(client_nonce)
+        & ct_eq(expected.as_bytes(), provided.as_bytes());
     if !valid {
         bail!("authentication failed");
     }
@@ -758,7 +755,7 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
     let server_nonce = hello["footnote"]["hello"]["nonce"]
         .as_str()
         .unwrap_or_default();
-    if !is_nonce(server_nonce) {
+    if !footnote_core::plugin_verify::is_valid_sha256(server_nonce) {
         bail!("peer did not send a valid hello; not a footnote daemon");
     }
     let auth = AuthFields {

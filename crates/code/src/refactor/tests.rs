@@ -1,9 +1,10 @@
 use super::cycle::check_import_cycle_after_rewrite;
-use super::graph::{MAX_AST_DEPTH, ast_depth_exceeds};
+use super::graph::MAX_AST_DEPTH;
 use super::imports::rewrite_workspace_imports;
 use super::transfer::{TransferOutputs, TransferSpec};
 #[allow(unused_imports)]
 use super::*;
+use crate::ts::ast_depth_exceeds;
 use std::process::Command;
 
 pub(super) fn write_file(root: &Path, rel: &str, text: &str) {

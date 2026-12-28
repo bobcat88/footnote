@@ -1205,6 +1205,14 @@ pub(super) fn lock_run_file_exclusive(lock_path: &Path) -> Option<RunFileLock> {
     crate::atomic::lock_file_exclusive(lock_path).ok()
 }
 
+/// Ensures `path`'s parent directory exists privately and exclusively locks `path` with a `.lock` extension.
+pub(super) fn lock_run_state_file(path: &Path) -> Option<RunFileLock> {
+    if let Some(parent) = path.parent() {
+        crate::state::ensure_private_dir(parent).ok()?;
+    }
+    lock_run_file_exclusive(&path.with_extension("lock"))
+}
+
 pub(crate) const LEAN_HOOK_LOG: &str = "lean-hooks.jsonl";
 
 const OUTLINE_REDIRECT: &str = "outline_redirect";

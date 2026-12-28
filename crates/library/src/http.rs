@@ -75,6 +75,8 @@ pub(crate) struct CrawlResolver {
     allow_loopback: bool,
 }
 
+pub(crate) use footnote_core::net::{is_private_or_special_ip, loopback_name};
+
 impl ureq::unversioned::resolver::Resolver for CrawlResolver {
     fn resolve(
         &self,
@@ -84,60 +86,14 @@ impl ureq::unversioned::resolver::Resolver for CrawlResolver {
     ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let addresses = ureq::unversioned::resolver::DefaultResolver::default()
             .resolve(uri, config, timeout)?;
-        let local = self.allow_loopback && uri.host().is_some_and(loopback_name);
-        if addresses.iter().any(|a| {
-            if local {
-                !a.ip().is_loopback()
-            } else {
-                is_private_or_special_ip(a.ip())
-            }
-        }) {
+        if !footnote_core::net::resolved_ips_allowed(
+            uri.host(),
+            addresses.iter().map(|a| a.ip()),
+            self.allow_loopback,
+        ) {
             return Err(ureq::Error::HostNotFound);
         }
         Ok(addresses)
-    }
-}
-
-pub(crate) fn is_private_or_special_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            let this_network = o[0] == 0;
-            let cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
-            let ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
-            let deprecated_6to4_relay = o[..3] == [192, 88, 99];
-            let benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18;
-            this_network
-                || o[0] >= 240
-                || v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || cgnat
-                || ietf_protocol
-                || deprecated_6to4_relay
-                || benchmarking
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_private_or_special_ip(IpAddr::V4(v4));
-            }
-            let [a, b, c, d, e, f, _, _] = v6.segments();
-            let unique_local = a & 0xfe00 == 0xfc00;
-            let link_or_site_local = matches!(a & 0xffc0, 0xfe80 | 0xfec0);
-            let special = matches!(
-                [a, b, c, d, e, f],
-                [0, 0, 0, 0, 0, 0]           // IPv4-compatible, unspecified and loopback
-                    | [0, 0, 0, 0, 0xffff, 0]  // IPv4-translated
-                    | [0x64, 0xff9b, 0, 0, 0, 0] // NAT64 well-known prefix
-                    | [0x64, 0xff9b, 1, _, _, _] // NAT64 local-use prefix
-                    | [0x100, 0, 0, 0, _, _]    // discard-only
-                    | [0x2001, 0 | 0xdb8, _, _, _, _] // Teredo and documentation
-                    | [0x2002, _, _, _, _, _] // 6to4
-            );
-            v6.is_multicast() || unique_local || link_or_site_local || special
-        }
     }
 }
 
@@ -148,14 +104,6 @@ pub(crate) fn is_loopback_host(url: &Url) -> bool {
 /// True when `url` targets `localhost` or a loopback IP literal.
 pub fn is_loopback_url(url: &Url) -> bool {
     is_loopback_host(url)
-}
-
-pub(crate) fn loopback_name(host: &str) -> bool {
-    let h = host.trim_end_matches('.').trim_matches(['[', ']']);
-    h.eq_ignore_ascii_case("localhost")
-        || h.rsplit_once('.')
-            .is_some_and(|(_, label)| label.eq_ignore_ascii_case("localhost"))
-        || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Reject non-http(s) URLs and any private, loopback, link-local, or cloud-metadata address unless the crawl itself
