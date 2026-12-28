@@ -510,19 +510,6 @@ struct FileDiff<'a> {
     note: Option<&'static str>,
 }
 
-fn read_optional_bounded(path: &Path) -> Result<Option<Vec<u8>>> {
-    match footnote_core::bounded_read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// What the pending change to a skill changes, line by line, against the revision it would replace (#472): the review the
 /// user does before `approve`, in the window or the terminal. Text files only; a binary or very large file is named with
 /// a note to open the folder.
@@ -553,10 +540,10 @@ pub fn diff(state: &Path, name: &str, scope: &str) -> Result<Value> {
     {
         let Ok(path) = inside(rel) else { continue };
         let before = match old.as_ref() {
-            Some(d) => read_optional_bounded(&d.join(&path))?,
+            Some(d) => footnote_core::bounded_read_optional(&d.join(&path))?,
             None => None,
         };
-        let after = read_optional_bounded(&new.join(&path))?;
+        let after = footnote_core::bounded_read_optional(&new.join(&path))?;
         let status = match (&before, &after) {
             (None, Some(_)) => "added",
             (Some(_), None) => "removed",

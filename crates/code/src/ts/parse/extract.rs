@@ -20,7 +20,7 @@ use tree_sitter::Node;
 pub(in crate::ts) const MAX_AST_DEPTH: usize = 512;
 
 /// Iterative (heap-free, stack-safe) check that no node sits more than `limit` levels below `root`.
-pub(in crate::ts) fn ast_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
+pub(crate) fn ast_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
     let mut cursor = root.walk();
     let mut depth = 0usize;
     loop {

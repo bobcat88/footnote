@@ -24,7 +24,7 @@ mod read;
 mod runner;
 mod transport;
 mod urls;
-pub use urls::markdown_links;
+pub use urls::{markdown_links, page_url};
 
 pub use crate::http::{
     MAX_CONCURRENCY, get_validated, get_validated_https, is_loopback_url, is_safe_url,

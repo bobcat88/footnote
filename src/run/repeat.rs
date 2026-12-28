@@ -90,18 +90,11 @@ pub(super) fn save_repeat_state(path: &Path, mut map: BTreeMap<String, RepeatEnt
     }
 }
 
-fn lock_repeat_state(path: &Path) -> Option<super::hook::RunFileLock> {
-    if let Some(parent) = path.parent() {
-        crate::state::ensure_private_dir(parent).ok()?;
-    }
-    super::hook::lock_run_file_exclusive(&path.with_extension("lock"))
-}
-
 pub(super) fn clear_repeat_entry(cwd: &Path, cmd: &[String]) {
     let Ok(path) = repeat_state_path() else {
         return;
     };
-    let Some(_lock) = lock_repeat_state(&path) else {
+    let Some(_lock) = super::hook::lock_run_state_file(&path) else {
         return;
     };
     if !path.is_file() {
@@ -120,7 +113,7 @@ pub(super) fn check_and_bump_repeat(
     exit_code: i32,
 ) -> Option<(String, u32)> {
     let path = repeat_state_path().ok()?;
-    let _lock = lock_repeat_state(&path)?;
+    let _lock = super::hook::lock_run_state_file(&path)?;
     let mut map = load_repeat_state(&path);
     let key = repeat_key(cwd, cmd);
     let now = footnote_core::now_secs();
@@ -154,7 +147,7 @@ pub(super) fn record_repeat_entry(
     let Ok(path) = repeat_state_path() else {
         return;
     };
-    let Some(_lock) = lock_repeat_state(&path) else {
+    let Some(_lock) = super::hook::lock_run_state_file(&path) else {
         return;
     };
     let mut map = load_repeat_state(&path);
@@ -376,7 +369,7 @@ mod w4a_repeat_tests {
             for idx in 0..8 {
                 let path = &path;
                 s.spawn(move || {
-                    let _lock = lock_repeat_state(path).unwrap();
+                    let _lock = super::hook::lock_run_state_file(path).unwrap();
                     let mut map = load_repeat_state(path);
                     map.insert(
                         format!("k-{idx}"),

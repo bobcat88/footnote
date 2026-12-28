@@ -802,13 +802,14 @@ mod ts_js;
 mod type_env;
 
 pub(super) use dyn_lang::{class_fields, class_supers, head_dyn, is_null_literal, receiver_dyn};
+pub(crate) use extract::ast_depth_exceeds;
 #[cfg(test)]
 pub(super) use extract::extract;
 use extract::extract_with_tree;
 pub(super) use extract::{
-    LocalBindings, MAX_AST_DEPTH, SmallIdx, assigns, ast_depth_exceeds, binding, binds_locally,
-    bytes_has_word, first_line_sig, has_word, is_ident, narrow, owner_name, param_type, rebinds,
-    swap_self, swap_self_base,
+    LocalBindings, MAX_AST_DEPTH, SmallIdx, assigns, binding, binds_locally, bytes_has_word,
+    first_line_sig, has_word, is_ident, narrow, owner_name, param_type, rebinds, swap_self,
+    swap_self_base,
 };
 pub(super) use java::{enclosing_classes, in_anonymous, java_fields, java_supers, receiver_java};
 pub(super) use python::{

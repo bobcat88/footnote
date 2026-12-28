@@ -988,17 +988,10 @@ pub(super) fn load_wac_blocks(path: &Path) -> BTreeMap<String, WacBlock> {
     blocks
 }
 
-fn lock_wac_blocks(path: &Path) -> Option<super::hook::RunFileLock> {
-    if let Some(parent) = path.parent() {
-        crate::state::ensure_private_dir(parent).ok()?;
-    }
-    super::hook::lock_run_file_exclusive(&path.with_extension("lock"))
-}
-
 /// The cargo command blocked in `cwd` within the last `WAC_CIRCUIT_SECS` seconds, if any.
 pub(super) fn wac_blocked_recently(cwd: &Path) -> Option<String> {
     let path = wac_blocks_path().ok()?;
-    let _lock = lock_wac_blocks(&path)?;
+    let _lock = super::hook::lock_run_state_file(&path)?;
     load_wac_blocks(&path)
         .remove(&wac_key(cwd))
         .map(|b| b.command)
@@ -1008,7 +1001,7 @@ pub(super) fn record_wac_block(cwd: &Path, cmd: &[String]) {
     let Ok(path) = wac_blocks_path() else {
         return;
     };
-    let Some(_lock) = lock_wac_blocks(&path) else {
+    let Some(_lock) = super::hook::lock_run_state_file(&path) else {
         return;
     };
     let mut blocks = load_wac_blocks(&path);

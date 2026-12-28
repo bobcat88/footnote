@@ -811,7 +811,7 @@ pub fn build_rescue_query(query: &str) -> String {
 }
 
 /// The finite number at `key` of every memory, or `None` at the first memory without one.
-fn finite_scores(memories: &[Value], key: &str) -> Option<Vec<f64>> {
+pub(crate) fn finite_scores(memories: &[Value], key: &str) -> Option<Vec<f64>> {
     memories
         .iter()
         .map(|m| m.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()))

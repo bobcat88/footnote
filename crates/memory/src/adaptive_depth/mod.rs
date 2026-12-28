@@ -14,7 +14,7 @@
 //! ranks once and slices both depths from that pass (#973). The recorded requested depth, row
 //! count and recall call count stay logical: they count what the policy asked for.
 
-use crate::{is_en_stopword, round4};
+use crate::{abstention::finite_scores, is_en_stopword, round4};
 use anyhow::{Result, bail};
 use rusqlite::Connection;
 use rustc_hash::FxHashSet;
@@ -392,14 +392,6 @@ fn candidate_lexical_score(q_tokens: &[&str], memory: &Value, hay: &mut String) 
         }
     }
     (q_tokens.len() - unmatched.len()) as f64 / q_tokens.len() as f64
-}
-
-/// The finite number at `key` of every memory, or `None` at the first memory without one.
-fn finite_scores(memories: &[Value], key: &str) -> Option<Vec<f64>> {
-    memories
-        .iter()
-        .map(|m| m.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()))
-        .collect()
 }
 
 fn extract_scores(query: &str, memories: &[Value]) -> (DepthSignalSource, Vec<f64>) {

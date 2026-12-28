@@ -585,10 +585,6 @@ pub fn endpoint_name(db: &Path) -> String {
     format!("footnote-{}", &digest[..16])
 }
 
-fn endpoint_of(db: &Path) -> String {
-    endpoint_name(db)
-}
-
 /// Local socket name: a namespaced pipe on Windows, a socket file in the private (0700) state folder elsewhere, so no other
 /// local user can take the name first (#208; Linux's abstract namespace is open to everyone).
 fn name_of(endpoint: &str) -> Result<Name<'static>> {
@@ -626,7 +622,7 @@ fn spawn_session<F>(
 /// Run the daemon: accept many concurrent agents, one thread each.
 pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     crate::metrics::keep_fresh();
-    let endpoint = endpoint_of(&shared.db);
+    let endpoint = endpoint_name(&shared.db);
     // One daemon per corpus: several MCP servers may start one at the same moment. The loser leaves quietly (on Unix its
     // listener would otherwise replace the winner's socket file and strand the winner's models).
     let Some(_single_instance) = lock_single_instance(&endpoint)? else {
@@ -937,7 +933,7 @@ fn connect_endpoint(endpoint: &str) -> Result<Stream> {
 /// opening a session (#562).
 #[cfg(any(feature = "memory", test))]
 pub fn is_running(state: &Path, db: &Path) -> bool {
-    let lock_path = state.join(format!("{}.lock", endpoint_of(db)));
+    let lock_path = state.join(format!("{}.lock", endpoint_name(db)));
     let Ok(file) = std::fs::File::open(lock_path) else {
         return false;
     };
@@ -955,7 +951,7 @@ pub fn is_running(state: &Path, db: &Path) -> bool {
 /// answers, through `hook::spawn_background`, which keeps the agent's stdout pipe out of the child (a daemon that
 /// inherited it on Windows would hold the pipe open after this process exits and hang the agent).
 pub fn connect(db: &Path) -> Result<Stream> {
-    let stream = connect_endpoint(&endpoint_of(db))?;
+    let stream = connect_endpoint(&endpoint_name(db))?;
     verify_peer(&stream, &current_owner()?)?;
     Ok(stream)
 }

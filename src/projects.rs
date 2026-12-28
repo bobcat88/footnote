@@ -34,24 +34,11 @@ fn today() -> String {
     time::OffsetDateTime::now_utc().date().to_string()
 }
 
-fn read_state_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match footnote_core::bounded_read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 fn load_known_project(state: &Path, project: &str) -> Result<Value> {
     let path = state
         .join("projects")
         .join(format!("{}.json", file_name(project)));
-    read_state_optional(&path)?
+    footnote_core::bounded_read_optional(&path)?
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .ok_or_else(|| {
             anyhow::anyhow!("no project named {project}: `footnote projects` lists them")
@@ -72,7 +59,8 @@ pub fn seen(state: &Path, project: &str, root: &str, agent: &str) -> Result<()> 
         return Ok(()); // the user asked Footnote to leave this project alone
     }
     let path = dir.join(format!("{}.json", file_name(project)));
-    let prev = read_state_optional(&path)?.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let prev = footnote_core::bounded_read_optional(&path)?
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let first = prev
         .as_ref()
         .and_then(|v| v["first_seen"].as_str().map(str::to_string))

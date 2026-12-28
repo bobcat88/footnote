@@ -2397,10 +2397,6 @@ fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn looks_like_agy_pre_tool_use(raw: &str) -> bool {
-    shell::looks_like_agy_pre_tool_use(raw)
-}
-
 fn log_hook_error(state: &Path, err: &anyhow::Error) {
     // Keep only the outer stage, never the error chain: SQLite/parser errors can quote user text or paths.
     let dir = state.join("memory-hook");
@@ -2481,20 +2477,20 @@ pub fn run(embed: bool) {
 
     // Set by `footnote memory-clean` on the agent it runs, so that session neither recalls nor saves memories.
     if std::env::var_os("FOOTNOTE_HOOK_OFF").is_some() {
-        if looks_like_agy_pre_tool_use(&input) {
+        if shell::looks_like_agy_pre_tool_use(&input) {
             println!("{{\"decision\":\"allow\"}}");
         }
         return;
     }
     let Ok(state) = crate::state::state_dir() else {
-        if looks_like_agy_pre_tool_use(&input) {
+        if shell::looks_like_agy_pre_tool_use(&input) {
             println!("{{\"decision\":\"allow\"}}");
         }
         return;
     };
     if let Err(e) = read_res.context("event read") {
         log_hook_error(&state, &e);
-        if looks_like_agy_pre_tool_use(&input) {
+        if shell::looks_like_agy_pre_tool_use(&input) {
             println!("{{\"decision\":\"allow\"}}");
         }
         return;
@@ -2504,7 +2500,7 @@ pub fn run(embed: bool) {
         Ok(None) => {}
         Err(e) => {
             log_hook_error(&state, &e);
-            if looks_like_agy_pre_tool_use(&input) {
+            if shell::looks_like_agy_pre_tool_use(&input) {
                 println!("{{\"decision\":\"allow\"}}");
             }
         }

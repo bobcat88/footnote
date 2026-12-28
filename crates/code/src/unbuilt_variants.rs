@@ -34,7 +34,7 @@
 
 use crate::origin;
 use crate::query::is_test_caller;
-use crate::read::GuardCtx;
+use crate::read::{GuardCtx, is_ident};
 use crate::ts::rust_node_is_test_scope;
 use anyhow::Result;
 use rusqlite::Connection;
@@ -1452,7 +1452,7 @@ impl<'a> WalkCtx<'a> {
         while i < tokens.len() {
             // Collect any `A::B::C` chain.
             let mut chain = vec![tokens[i].as_str()];
-            while i + 2 < tokens.len() && tokens[i + 1] == "::" && is_ident_token(&tokens[i + 2]) {
+            while i + 2 < tokens.len() && tokens[i + 1] == "::" && is_ident(&tokens[i + 2]) {
                 chain.push(tokens[i + 2].as_str());
                 i += 2;
             }
@@ -1479,8 +1479,7 @@ impl<'a> WalkCtx<'a> {
                         role,
                     });
                 }
-            } else if is_ident_token(chain[0])
-                && chain[0].starts_with(|ch: char| ch.is_ascii_uppercase())
+            } else if is_ident(chain[0]) && chain[0].starts_with(|ch: char| ch.is_ascii_uppercase())
             {
                 self.mentions.push(Mention {
                     scope_id: self.scope_id,
@@ -1821,15 +1820,6 @@ fn flatten_use_tree(
         }
         _ => {}
     }
-}
-
-fn is_ident_token(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Tokenize identifiers and `::` separators in macro token text, skipping comments, raw/normal

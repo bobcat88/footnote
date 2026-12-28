@@ -614,7 +614,7 @@ impl FileFacts {
 
 mod js_imports;
 mod parse;
-pub(crate) use parse::rust_node_is_test_scope;
+pub(crate) use parse::{ast_depth_exceeds, rust_node_is_test_scope};
 mod source_imports;
 #[cfg(test)]
 mod tests;
