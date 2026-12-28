@@ -708,9 +708,22 @@ class TestInstallLocal(unittest.TestCase):
                 dest = install_local.install_launcher(
                     built, d, platform="win32", runner=runner, spawn=lambda cmd, **kw: spawned.append(cmd)
                 )
-                self.assertEqual(seen[0][1], str(dest))
+                self.assertEqual(seen[0][1], str(dest.resolve()))
                 self.assertIn("$_.Path -eq $env:FOOTNOTE_LAUNCHER_PATH", seen[0][0])
                 self.assertEqual(spawned, [[str(dest), "--tray"]] if running else [])
+
+            unnormalized = root / "sub" / ".." / "install"
+            seen_norm: list[str] = []
+
+            def runner_norm(cmd, **kwargs):
+                seen_norm.append(kwargs["env"]["FOOTNOTE_LAUNCHER_PATH"])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            dest_norm = install_local.install_launcher(
+                built, unnormalized, platform="win32", runner=runner_norm, spawn=lambda *_a, **_kw: None
+            )
+            self.assertEqual(seen_norm, [str(dest_norm.resolve())])
+            self.assertNotIn("..", seen_norm[0])
 
     def _vulkan_receipt(self, state: Path, *, signed: bool = True, sha: str | None = None) -> str:
         (state / "gpu").mkdir(parents=True, exist_ok=True)

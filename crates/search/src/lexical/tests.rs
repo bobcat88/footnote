@@ -2519,8 +2519,34 @@ fn swap_in_with_rejects_same_source_and_destination() {
     let sub = t.path().join("sub");
     fs::create_dir_all(&sub).unwrap();
     let alias = sub.join("..").join("same.db");
-    assert!(swap_in_with(&db_path, &db_path, |_| Ok(())).is_err());
-    assert!(swap_in_with(&alias, &db_path, |_| Ok(())).is_err());
+    let assert_same = |from: &Path, to: &Path| {
+        let err = swap_in_with(from, to, |_| Ok(())).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot swap lexical index onto itself"),
+            "unexpected error for {} -> {}: {err}",
+            from.display(),
+            to.display()
+        );
+    };
+    assert_same(&db_path, &db_path);
+    assert_same(&alias, &db_path);
+    assert_same(&db_path, &alias);
+
+    // Fallback lexical normalization when the parent directory does not exist yet.
+    let missing_a = t
+        .path()
+        .join("missing")
+        .join("sub")
+        .join("..")
+        .join("same.db");
+    let missing_b = t.path().join("missing").join("same.db");
+    assert_same(&missing_a, &missing_b);
+
+    #[cfg(windows)]
+    {
+        let upper = t.path().join("SAME.DB");
+        assert_same(&upper, &db_path);
+    }
 }
 
 #[test]

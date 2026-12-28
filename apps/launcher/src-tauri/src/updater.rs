@@ -77,9 +77,16 @@ pub(crate) async fn install_update(
         {
             return Err(format!("not a Footnote installer: {}", installer.display()));
         }
-        // Re-check after `update --download` in case a download started while the engine replied.
-        if let Some(reply) = update_preflight(confirmed, lock_unpoison(&INSTALL).is_some()) {
-            return Ok(reply);
+        // Re-check after `update --download` in case a download started while the engine replied,
+        // and stop any active download before launching the installer when confirmed.
+        {
+            let mut slot = lock_unpoison(&INSTALL);
+            if let Some(reply) = update_preflight(confirmed, slot.is_some()) {
+                return Ok(reply);
+            }
+            if confirmed {
+                stop_install_in(&mut slot);
+            }
         }
         run_installer(&installer, got["version"].as_str().unwrap_or("unknown"))?;
         std::mem::forget(guard);

@@ -137,6 +137,11 @@ pub(crate) fn logical_drives() -> Vec<String> {
     }
 }
 
+fn is_disallowed_canonical_path(canon: &str) -> bool {
+    let lower = canon.to_ascii_lowercase();
+    lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\") || lower.starts_with(r"\??\unc\")
+}
+
 pub(crate) fn browse_folders_at(
     path: Option<String>,
     gguf: Option<bool>,
@@ -160,18 +165,16 @@ pub(crate) fn browse_folders_at(
         .canonicalize()
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     let canon = canonical.to_string_lossy();
-    if canon.starts_with(r"\\?\UNC\")
-        || canon.starts_with(r"\\.\")
-        || canon.starts_with(r"\??\UNC\")
-    {
+    if is_disallowed_canonical_path(&canon) {
         return Err("network and device paths are not supported".into());
     }
+    let display_path = PathBuf::from(crate::source_location::editor_path(&canonical));
     let has_git = |p: &Path| std::fs::symlink_metadata(p.join(".git")).is_ok();
     let show_files = gguf == Some(true) || extensions.as_ref().is_some_and(|e| !e.is_empty());
     let mut folders_heap = BoundedEntries::new(BROWSE_LIMIT);
     let mut files_heap = BoundedEntries::new(BROWSE_LIMIT);
-    for (seq, e) in std::fs::read_dir(&dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
+    for (seq, e) in std::fs::read_dir(&canonical)
+        .map_err(|e| format!("{}: {e}", display_path.display()))?
         .flatten()
         .enumerate()
     {
@@ -210,7 +213,7 @@ pub(crate) fn browse_folders_at(
             let p = e.path();
             serde_json::json!({
                 "name": e.file_name().to_string_lossy(),
-                "path": p.to_string_lossy().replace('\\', "/"),
+                "path": crate::source_location::editor_path(&p).replace('\\', "/"),
                 "git": has_git(&p),
             })
         })
@@ -222,15 +225,15 @@ pub(crate) fn browse_folders_at(
             let p = e.path();
             serde_json::json!({
                 "name": e.file_name().to_string_lossy(),
-                "path": p.to_string_lossy().replace('\\', "/"),
+                "path": crate::source_location::editor_path(&p).replace('\\', "/"),
                 "bytes": e.metadata().map_or(0, |m| m.len()),
             })
         })
         .collect();
     Ok(serde_json::json!({
-        "path": dir.to_string_lossy().replace('\\', "/"),
-        "parent": dir.parent().map(|p| p.to_string_lossy().replace('\\', "/")),
-        "git": has_git(&dir),
+        "path": display_path.to_string_lossy().replace('\\', "/"),
+        "parent": display_path.parent().map(|p| p.to_string_lossy().replace('\\', "/")),
+        "git": has_git(&canonical),
         "drives": drives,
         "folders": folders,
         "files": files,
@@ -398,5 +401,40 @@ mod tests {
             }
         }
         assert_eq!(bounded.into_sorted_entries(), vec!["aaa", "Alpha"]);
+    }
+
+    #[test]
+    fn canonical_unc_check_is_case_insensitive() {
+        for bad in [
+            r"\\?\UNC\server\share",
+            r"\\?\unc\server\share",
+            r"\\?\Unc\server\share",
+            r"\??\UNC\server\share",
+            r"\??\unc\server\share",
+            r"\\.\pipe\foo",
+        ] {
+            assert!(is_disallowed_canonical_path(bad), "{bad}");
+        }
+        assert!(!is_disallowed_canonical_path(r"\\?\C:\Users\me"));
+    }
+
+    #[test]
+    fn browse_folders_normalizes_path_and_parent_from_canonical() {
+        let root = TestDir::new("canon-parent");
+        let child = root.0.join("sub");
+        std::fs::create_dir(&child).unwrap();
+        let expected_path =
+            crate::source_location::editor_path(&child.canonicalize().unwrap()).replace('\\', "/");
+        let expected_parent =
+            crate::source_location::editor_path(&root.0.canonicalize().unwrap()).replace('\\', "/");
+        let unnormalized = child.join(".");
+        let res = browse_folders_at(
+            Some(unnormalized.to_string_lossy().into_owned()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res["path"], expected_path);
+        assert_eq!(res["parent"], expected_parent);
     }
 }

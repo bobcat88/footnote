@@ -389,9 +389,7 @@ pub(super) struct AgyReadCache {
     entries: BTreeMap<String, AgyReadEntry>,
 }
 
-const fn default_true() -> bool {
-    true
-}
+const AGY_READ_ENTRY_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgyReadSlice {
@@ -409,7 +407,10 @@ pub(super) struct AgyReadEntry {
     /// Wall clock when `content_hash` was computed (Unix ns); 0 in caches written before #731, which are never trusted.
     #[serde(default)]
     hashed_ns: u64,
-    #[serde(default = "default_true")]
+    /// Coverage schema version; entries written before truncation-aware default reads (< 2) are discarded on read.
+    #[serde(default)]
+    coverage_version: u8,
+    #[serde(default)]
     whole_read: bool,
     #[serde(default)]
     slices: Vec<AgyReadSlice>,
@@ -706,6 +707,11 @@ pub(super) fn agy_reread_check_and_record_in(
     let cache_dir = cache_path.parent()?;
     let _lock = lock_reread_cache(cache_dir, &cache_path)?;
     let mut cache: AgyReadCache = load_json_or_default(&cache_path);
+    // Drop entries persisted under older coverage schemas so pre-upgrade `whole_read: true`
+    // flags (including truncated default reads) are never trusted.
+    cache
+        .entries
+        .retain(|_, entry| entry.coverage_version >= AGY_READ_ENTRY_VERSION);
     // Reuse the stored hash only when the stamp matches and the mtime was already old when it was hashed (the racy-git
     // rule): a same-size edit inside the mtime's clock tick would otherwise be called unchanged (#731).
     let now_ns = SystemTime::now()
@@ -820,6 +826,7 @@ pub(super) fn agy_reread_check_and_record_in(
             mtime_ns,
             content_hash,
             hashed_ns,
+            coverage_version: AGY_READ_ENTRY_VERSION,
             whole_read: effective_slice.is_none(),
             slices: effective_slice
                 .map(|(start_line, end_line)| {
@@ -877,6 +884,11 @@ pub(super) fn agy_reread_invalidate_in(
         return;
     }
     let mut cache: AgyReadCache = load_json_or_default(&cache_path);
+    // Drop entries persisted under older coverage schemas so pre-upgrade `whole_read: true`
+    // flags (including truncated default reads) are never trusted.
+    cache
+        .entries
+        .retain(|_, entry| entry.coverage_version >= AGY_READ_ENTRY_VERSION);
     let removed = cache.entries.remove(&path_key).is_some();
     if let Some(step) = event["stepIdx"].as_u64() {
         cache.last_step = cache.last_step.max(step);
@@ -916,6 +928,11 @@ pub(super) fn agy_reread_note_step_in(state: Option<&Path>, event: &Value) {
         return;
     }
     let mut cache: AgyReadCache = load_json_or_default(&cache_path);
+    // Drop entries persisted under older coverage schemas so pre-upgrade `whole_read: true`
+    // flags (including truncated default reads) are never trusted.
+    cache
+        .entries
+        .retain(|_, entry| entry.coverage_version >= AGY_READ_ENTRY_VERSION);
     cache.last_step = cache.last_step.saturating_add(1);
     save_reread_cache(cache_dir, &cache_path, &mut cache);
 }
@@ -1700,5 +1717,86 @@ mod w4a_hook_tests {
         });
         let wide_slice_input = tool_input_object(&wide_slice).unwrap().clone();
         assert!(agy_reread_check_and_record_in(&wide_slice, &wide_slice_input, &state).is_none());
+    }
+
+    #[test]
+    fn agy_reread_discards_legacy_persisted_whole_read_entries() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        let long_file = t.path().join("long.rs");
+        let content: String = (1..=900).map(|i| format!("let x{i} = {i};\n")).collect();
+        fs::write(&long_file, &content).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&long_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let meta = fs::metadata(&long_file).unwrap();
+        let mtime_ns = u64::try_from(
+            meta.modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let now_ns = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let path_key = canonical_path_hash(&long_file).unwrap();
+        let conv_id = "conv-legacy-whole-read";
+        let cache_path = reread_cache_file(&state, conv_id);
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        // Legacy persisted schema (no `coverage_version`) claiming `whole_read: true`.
+        let legacy = json!({
+            "last_step": 1,
+            "entries": {
+                path_key: {
+                    "step": 1,
+                    "size": meta.len(),
+                    "mtime_ns": mtime_ns,
+                    "content_hash": footnote_core::hash(content.as_bytes()),
+                    "hashed_ns": now_ns,
+                    "whole_read": true,
+                    "slices": []
+                }
+            }
+        });
+        fs::write(&cache_path, legacy.to_string()).unwrap();
+
+        let call = |step: u64, start: u64, end: u64| {
+            let event = json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": conv_id,
+                "stepIdx": step,
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {
+                        "Path": long_file.to_string_lossy(),
+                        "StartLine": start,
+                        "EndLine": end,
+                    }
+                }
+            });
+            let input = tool_input_object(&event).unwrap().clone();
+            agy_reread_check_and_record_in(&event, &input, &state)
+        };
+
+        assert!(
+            call(2, 801, 900).is_none(),
+            "legacy whole_read: true entry must not block unseen range 801..900"
+        );
+        assert!(
+            call(3, 801, 900).is_some(),
+            "new versioned slice entry still deduplicates repeats"
+        );
     }
 }

@@ -53,6 +53,52 @@ pub fn swap_in(from: &Path, to: &Path) -> Result<()> {
     swap_in_with(from, to, filesystem::remove_index)
 }
 
+/// Normalize `.` and `..` without touching the filesystem (fallback when a parent does not exist yet).
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn fold_case(s: &std::ffi::OsStr) -> std::ffi::OsString {
+    match s.to_str() {
+        Some(text) => text.to_lowercase().into(),
+        None => s.to_os_string(),
+    }
+}
+
+fn normalized_index_key(path: &Path) -> Result<(PathBuf, std::ffi::OsString)> {
+    let abs = std::path::absolute(path)?;
+    let name = abs.file_name().map(ToOwned::to_owned).unwrap_or_default();
+    let parent = match abs.parent() {
+        Some(p) => match fs::canonicalize(p) {
+            Ok(canon) => canon,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => lexical_normalize(p),
+            Err(e) => return Err(e.into()),
+        },
+        None => PathBuf::new(),
+    };
+    #[cfg(windows)]
+    let (parent, name) = (
+        PathBuf::from(fold_case(parent.as_os_str())),
+        fold_case(&name),
+    );
+    Ok((parent, name))
+}
+
+fn same_index_path(a: &Path, b: &Path) -> Result<bool> {
+    Ok(normalized_index_key(a)? == normalized_index_key(b)?)
+}
+
 pub(super) fn swap_in_with(
     from: &Path,
     to: &Path,
@@ -62,7 +108,7 @@ pub(super) fn swap_in_with(
     footnote_core::no_links(&src)?;
     footnote_core::no_links(&dst)?;
     anyhow::ensure!(
-        std::path::absolute(&src)? != std::path::absolute(&dst)?,
+        !same_index_path(&src, &dst)?,
         "cannot swap lexical index onto itself: {}",
         dst.display()
     );

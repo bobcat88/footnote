@@ -469,15 +469,44 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn score_arg_param(arg: &str, param: &str) -> i32 {
+    fn is_const_ty(t: &str) -> bool {
+        if t.contains('*') {
+            t.ends_with("const")
+        } else {
+            t.starts_with("const") || t.ends_with("const")
+        }
+    }
+
+    fn score_arg_param(arg: &str, param: &str, lvalue: Option<bool>) -> i32 {
         let a = Self::norm_ty(arg);
         let p = Self::norm_ty(param);
         if a == p {
             return 4;
         }
-        let p_no_ref = p.strip_suffix('&').unwrap_or(p);
-        let p_val = p_no_ref.strip_prefix("const").unwrap_or(p_no_ref);
-        let a_val = a.strip_prefix("const").unwrap_or(a);
+        let p_no_ref = p
+            .strip_suffix("&&")
+            .or_else(|| p.strip_suffix('&'))
+            .unwrap_or(p);
+        let a_no_ref = a
+            .strip_suffix("&&")
+            .or_else(|| a.strip_suffix('&'))
+            .unwrap_or(a);
+        let is_rvalue_ref = p.ends_with("&&");
+        let is_lvalue_ref = !is_rvalue_ref && p.ends_with('&');
+        let is_const_ref = is_lvalue_ref && Self::is_const_ty(p_no_ref);
+        let a_is_lvalue_ref = a.ends_with('&') && !a.ends_with("&&");
+        let a_is_const = Self::is_const_ty(a_no_ref);
+        let known_lvalue = if a_is_lvalue_ref { Some(true) } else { lvalue };
+        if is_lvalue_ref && !is_const_ref && (a_is_const || known_lvalue != Some(true)) {
+            return -10;
+        }
+        if is_rvalue_ref && known_lvalue != Some(false) {
+            return -10;
+        }
+        let p_base = Self::norm_ty(p_no_ref);
+        let a_base = Self::norm_ty(a_no_ref);
+        let p_val = p_base.strip_prefix("const").unwrap_or(p_base);
+        let a_val = a_base.strip_prefix("const").unwrap_or(a_base);
         if a_val == p_val {
             return 3;
         }
@@ -545,8 +574,17 @@ impl<'a> Index<'a> {
                 let Some(&param) = params.get(i) else {
                     continue;
                 };
+                let lvalue = if raw.starts_with("@field:") {
+                    Some(true)
+                } else if raw.starts_with("@addr:") {
+                    Some(false)
+                } else if raw.starts_with("@mcall:") {
+                    Some(arg.ends_with('&') && !arg.ends_with("&&"))
+                } else {
+                    None
+                };
                 any_scored = true;
-                score += Self::score_arg_param(&arg, param);
+                score += Self::score_arg_param(&arg, param, lvalue);
             }
             if !any_scored {
                 continue;
@@ -1344,10 +1382,96 @@ mod tests {
 
     #[test]
     fn score_arg_param_handles_non_const_and_const_lvalue_refs() {
-        assert_eq!(Index::score_arg_param("Foo", "Foo&"), 3);
-        assert_eq!(Index::score_arg_param("Foo", "constFoo&"), 3);
-        assert_eq!(Index::score_arg_param("constFoo", "constFoo&"), 3);
-        assert_eq!(Index::score_arg_param("Foo&", "Foo&"), 4);
+        assert_eq!(Index::score_arg_param("Foo", "Foo&", Some(true)), 3);
+        assert_eq!(Index::score_arg_param("Foo", "Foo&", Some(false)), -10);
+        assert_eq!(Index::score_arg_param("Foo", "Foo&", None), -10);
+        assert_eq!(Index::score_arg_param("int", "int&", None), -10);
+        assert_eq!(Index::score_arg_param("int", "int&", Some(false)), -10);
+        assert_eq!(Index::score_arg_param("int", "constint&", None), 3);
+        assert_eq!(Index::score_arg_param("constFoo", "Foo&", Some(true)), -10);
+        assert_eq!(Index::score_arg_param("Foo", "constFoo&", None), 3);
+        assert_eq!(Index::score_arg_param("constFoo", "constFoo&", None), 3);
+        assert_eq!(Index::score_arg_param("Foo&", "Foo&", None), 4);
+        assert_eq!(Index::score_arg_param("Foo&", "constFoo&", None), 3);
+        assert_eq!(
+            Index::score_arg_param("constchar*", "constchar*&", None),
+            -10
+        );
+        assert_eq!(
+            Index::score_arg_param("constchar*", "constchar*const&", None),
+            3
+        );
+    }
+
+    #[test]
+    fn literal_does_not_bind_non_const_lvalue_ref_overload() {
+        let files = vec![("a.cpp".to_string(), Lang::Cpp, Vec::new())];
+        let mut f_ref = mk_def(0, "f", None, false, "(int&)");
+        f_ref.arity = Some(1);
+        f_ref.min_args = Some(1);
+        let mut f_dbl = mk_def(0, "f", None, false, "(double)");
+        f_dbl.arity = Some(1);
+        f_dbl.min_args = Some(1);
+        let mut g_ref = mk_def(0, "g", None, false, "(int&)");
+        g_ref.arity = Some(1);
+        g_ref.min_args = Some(1);
+        let mut g_cref = mk_def(0, "g", None, false, "(constint&)");
+        g_cref.arity = Some(1);
+        g_cref.min_args = Some(1);
+
+        let mut facts = Facts::default();
+        facts
+            .call_args
+            .insert([10, 0, 10, 1], vec![Some("int".into())]);
+        facts
+            .call_args
+            .insert([11, 0, 11, 1], vec![Some("int".into())]);
+        let mut cpp = FxHashMap::default();
+        cpp.insert(0, facts);
+
+        let loaded = Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = Extracted {
+            defs: vec![f_ref, f_dbl, g_ref, g_cref],
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+
+        // f(1) with f(int&) and f(double): must abstain rather than pick nonviable f(int&).
+        let mut c_f = Call::new("f".into(), String::new(), [10, 0, 10, 1]);
+        c_f.file = 0;
+        c_f.args = Some(1);
+        assert!(ix.targets(&c_f, &seen).is_empty());
+
+        // g(1) with g(int&) and g(const int&): must pick g(const int&).
+        let mut c_g = Call::new("g".into(), String::new(), [11, 0, 11, 1]);
+        c_g.file = 0;
+        c_g.args = Some(1);
+        let hit = ix.targets(&c_g, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(constint&)");
     }
 
     #[test]

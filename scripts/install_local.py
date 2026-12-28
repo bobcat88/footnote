@@ -584,7 +584,7 @@ def install_launcher(
         shell = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
         res = runner(
             [shell, "-NoProfile", "-NonInteractive", "-Command", _STOP_LAUNCHER_PS],
-            env={**os.environ, "FOOTNOTE_LAUNCHER_PATH": str(dest)},
+            env={**os.environ, "FOOTNOTE_LAUNCHER_PATH": str(dest.resolve())},
             capture_output=True,
             text=True,
             check=False,

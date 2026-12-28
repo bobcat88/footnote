@@ -987,6 +987,9 @@ pub(super) fn remove_strays(state: &Path, spec: &PluginSpec) {
     }
     let files = spec.files();
     let dir = plugin_dir(state, spec.id);
+    if footnote_core::no_links(&dir).is_err() {
+        return;
+    }
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         // Windows file names ignore case: `Companion.DLL` is the plugin's own `companion.dll`.

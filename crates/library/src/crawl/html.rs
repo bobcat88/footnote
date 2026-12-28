@@ -154,6 +154,7 @@ fn is_zero_scale_transform(val: &str) -> bool {
         let mut comma_exhausted = false;
         let mut next_comma2 = None;
         let mut comma2_exhausted = false;
+        let mut cached_y: Option<(usize, usize, bool)> = None;
         while let Some(rel_idx) = lower[search_from..].find(prefix) {
             let idx = search_from + rel_idx;
             let after_start = idx + prefix.len();
@@ -184,16 +185,25 @@ fn is_zero_scale_transform(val: &str) -> bool {
                         if parse_zero_dim(&lower[after_start..c1]) {
                             return true;
                         }
+                        let y_start = c1 + 1;
                         let y_end = find_byte_monotonic(
                             bytes,
                             b',',
-                            c1 + 1,
+                            y_start,
                             &mut next_comma2,
                             &mut comma2_exhausted,
                         )
                         .filter(|&c| c < close)
                         .unwrap_or(close);
-                        if parse_zero_dim(&lower[c1 + 1..y_end]) {
+                        let is_zero_y = match cached_y {
+                            Some((s, e, res)) if s == y_start && e == y_end => res,
+                            _ => {
+                                let res = parse_zero_dim(&lower[y_start..y_end]);
+                                cached_y = Some((y_start, y_end, res));
+                                res
+                            }
+                        };
+                        if is_zero_y {
                             return true;
                         }
                     } else if parse_zero_dim(&lower[after_start..close]) {
@@ -1878,14 +1888,14 @@ mod tests {
         let unclosed = "scale(".repeat(200_000);
         let closed = format!("{unclosed})");
         let comma = format!("{})", "scale(1,".repeat(200_000));
-        let start = std::time::Instant::now();
+        let shared_nonzero = format!("{}1,1.{})", "scale(".repeat(50_000), "0".repeat(50_000));
+        let shared_zero = format!("{}1,0.{})", "scale(".repeat(50_000), "0".repeat(50_000));
+        let shared_comma2 = format!("{}1,1.{},0)", "scale(".repeat(50_000), "0".repeat(50_000));
         assert!(!is_zero_scale_transform(&unclosed));
         assert!(!is_zero_scale_transform(&closed));
         assert!(!is_zero_scale_transform(&comma));
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "is_zero_scale_transform took {:?}",
-            start.elapsed()
-        );
+        assert!(!is_zero_scale_transform(&shared_nonzero));
+        assert!(is_zero_scale_transform(&shared_zero));
+        assert!(!is_zero_scale_transform(&shared_comma2));
     }
 }

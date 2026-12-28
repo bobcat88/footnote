@@ -913,11 +913,12 @@ def build_linux_plugins(
         f"cd {shlex.quote(wsl_root)}; "
         f"out_dir={shlex.quote(wsl_out)}; "
         'CARGO_TARGET_DIR="$tmp" cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml; '
-        'out="$(find "$tmp/release/build" -maxdepth 4 -type d -path "*/out" -exec test -d {}/backends \\; -print | head -n 1)"; '
+        'out="$(find "$tmp/release/build" -maxdepth 4 -type d -path "*/out" -exec test -d {}/backends \\; -print -quit)"; '
         'test -n "$out" || { echo "missing gguf-runtime out/backends" >&2; exit 1; }; '
         'cp -L "$tmp/release/libfootnote_gguf.so" "$out/lib/libggml-base.so" "$out/lib/libggml.so" "$out/lib/libllama.so" "$out_dir/"; '
         'cp -L "$out"/backends/libggml-cpu-*.so "$out_dir/"; '
-        'if readelf -d "$out_dir/libfootnote_gguf.so" | grep -q "libllama-common"; then '
+        'dyn="$(readelf -d "$out_dir/libfootnote_gguf.so")"; '
+        'if grep -q "libllama-common" <<<"$dyn"; then '
         'echo "unexpected libllama-common NEEDED in libfootnote_gguf.so" >&2; exit 1; fi; '
         'strip --strip-unneeded "$out_dir"/libfootnote_gguf.so "$out_dir"/libggml*.so "$out_dir"/libllama.so; '
         'CARGO_TARGET_DIR="$tmp" cargo build --release --locked --manifest-path crates/lang-cpp/Cargo.toml; '
@@ -1875,6 +1876,13 @@ def _publish_github_release(
     created_draft = False
     is_draft = False
     if view.returncode != 0:
+        detail = (view.stderr or view.stdout or "").strip()
+        combined = f"{view.stderr or ''}\n{view.stdout or ''}".lower()
+        if "release not found" not in combined and "404" not in combined:
+            suffix = f": {detail}" if detail else ""
+            raise ReleaseError(
+                f"failed to inspect GitHub release {tag} on {GITHUB_REPO} (exit {view.returncode}){suffix}"
+            )
         _run(
             [
                 "gh",
@@ -1907,22 +1915,34 @@ def _publish_github_release(
             or remote.get("size") != asset.stat().st_size
             or (digest.startswith("sha256:") and digest[7:] != file_sha256(asset))
         ):
+            if remote is not None and not is_draft and not asset.name.endswith(".sig"):
+                raise ReleaseError(
+                    f"GitHub release {tag} on {GITHUB_REPO} is already published and asset "
+                    f"{asset.name} differs (state/size/digest); refusing to overwrite"
+                )
             missing.append(asset)
-    for start in range(0, len(missing), batch_size):
-        batch = missing[start : start + batch_size]
+    if created_draft or is_draft:
+        batches = [(missing[start : start + batch_size], True) for start in range(0, len(missing), batch_size)]
+    else:
+        replace_sigs = [asset for asset in missing if asset.name.endswith(".sig") and asset.name in present]
+        new_assets = [asset for asset in missing if asset not in replace_sigs]
+        batches = [(new_assets[start : start + batch_size], False) for start in range(0, len(new_assets), batch_size)]
+        batches += [(replace_sigs[start : start + batch_size], True) for start in range(0, len(replace_sigs), batch_size)]
+    for batch, clobber in batches:
         batch_names = [asset.name for asset in batch]
+        upload_cmd = [
+            "gh",
+            "release",
+            "upload",
+            tag,
+            "--repo",
+            GITHUB_REPO,
+            *(["--clobber"] if clobber else []),
+            *[str(asset) for asset in batch],
+        ]
         for attempt in range(1, max_attempts + 1):
             proc = _run(
-                [
-                    "gh",
-                    "release",
-                    "upload",
-                    tag,
-                    "--repo",
-                    GITHUB_REPO,
-                    "--clobber",
-                    *[str(asset) for asset in batch],
-                ],
+                upload_cmd,
                 cwd=root,
                 capture=True,
                 check=False,
@@ -1950,8 +1970,10 @@ def _publish_github_release(
             )
         for asset in assets:
             digest = str(final[asset.name].get("digest") or "")
-            if digest.startswith("sha256:") and digest[7:] != file_sha256(asset):
-                raise ReleaseError(f"GitHub release {tag} digest mismatch for {asset.name}")
+            if not digest.startswith("sha256:") or digest[7:] != file_sha256(asset):
+                raise ReleaseError(
+                    f"GitHub release {tag} missing or mismatched digest for {asset.name}: {digest!r}"
+                )
 
     if created_draft or is_draft:
         _run(

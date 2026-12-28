@@ -1507,10 +1507,10 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
     let (objects, ambiguous_endobj) = scan_indirect_objects_checked(bytes);
     let mut obj_xobjects: HashMap<u32, HashMap<Vec<u8>, u32>> = HashMap::new();
     let mut dict_maps: HashMap<u32, HashMap<Vec<u8>, u32>> = HashMap::new();
-    let mut array_refs: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut array_refs: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
     let mut indirect_xobj_refs: HashMap<u32, HashSet<u32>> = HashMap::new();
     let mut indirect_res_refs: HashMap<u32, HashSet<u32>> = HashMap::new();
-    let mut content_owners: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut content_owners: HashMap<u32, HashMap<u32, usize>> = HashMap::new();
     let mut streams: Vec<(u32, &[u8], &[u8])> = Vec::new();
     let mut do_calls: HashMap<u32, HashMap<Vec<u8>, usize>> = HashMap::new();
     let mut remaining_total_bytes = MAX_PRECHECK_TOTAL_BYTES;
@@ -1523,10 +1523,10 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
          is_non_stream: bool,
          obj_xobjects: &mut HashMap<u32, HashMap<Vec<u8>, u32>>,
          dict_maps: &mut HashMap<u32, HashMap<Vec<u8>, u32>>,
-         array_refs: &mut HashMap<u32, Vec<u32>>,
+         array_refs: &mut HashMap<u32, Vec<(u32, usize)>>,
          indirect_xobj_refs: &mut HashMap<u32, HashSet<u32>>,
          indirect_res_refs: &mut HashMap<u32, HashSet<u32>>,
-         content_owners: &mut HashMap<u32, HashSet<u32>>| {
+         content_owners: &mut HashMap<u32, HashMap<u32, usize>>| {
             let (inline, indirect) = parse_xobject_entries(header);
             if !inline.is_empty() {
                 let map = obj_xobjects.entry(obj_num).or_default();
@@ -1548,10 +1548,12 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                     .extend(res_refs);
             }
             for content_obj in parse_contents_refs(header) {
-                content_owners
+                let entry = content_owners
                     .entry(content_obj)
                     .or_default()
-                    .insert(obj_num);
+                    .entry(obj_num)
+                    .or_insert(0);
+                *entry = entry.saturating_add(1);
             }
             if is_non_stream {
                 let top_refs = parse_dict_name_refs(header);
@@ -1564,8 +1566,17 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                 let mut arr = parse_indirect_ref_array_body(header);
                 if !arr.is_empty() {
                     arr.sort_unstable();
-                    arr.dedup();
-                    array_refs.insert(obj_num, arr);
+                    let mut merged: Vec<(u32, usize)> = Vec::new();
+                    for id in arr {
+                        if let Some((last_id, count)) = merged.last_mut()
+                            && *last_id == id
+                        {
+                            *count = count.saturating_add(1);
+                        } else {
+                            merged.push((id, 1));
+                        }
+                    }
+                    array_refs.insert(obj_num, merged);
                 }
             }
         };
@@ -1669,12 +1680,13 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
             return Ok(PrecheckOutcome::Undecided);
         }
         remaining_content_owner_pairs = remaining_content_owner_pairs.saturating_sub(pair_count);
-        let owners_copy: Vec<u32> = owners.iter().copied().collect();
-        for &target in targets {
-            content_owners
-                .entry(target)
-                .or_default()
-                .extend(owners_copy.iter().copied());
+        let owners_copy: Vec<(u32, usize)> = owners.iter().map(|(&o, &c)| (o, c)).collect();
+        for &(target, target_count) in targets {
+            let target_owners = content_owners.entry(target).or_default();
+            for &(owner, owner_count) in &owners_copy {
+                let entry = target_owners.entry(owner).or_insert(0);
+                *entry = entry.saturating_add(owner_count.saturating_mul(target_count));
+            }
         }
     }
 
@@ -1754,7 +1766,8 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                 continue;
             }
             if let Some(owner_list) = owners {
-                for &owner in owner_list {
+                for (&owner, &owner_count) in owner_list {
+                    let total_count = count.saturating_mul(owner_count);
                     for target in resolve_xobject_name_inherited(
                         owner,
                         name,
@@ -1763,7 +1776,7 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                         &xobject_parents,
                         &mut remaining_inherit_steps,
                     )? {
-                        add_weighted_edge(&mut weighted, owner, target, count);
+                        add_weighted_edge(&mut weighted, owner, target, total_count);
                     }
                 }
             }

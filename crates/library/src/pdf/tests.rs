@@ -2506,3 +2506,47 @@ fn precheck_dedups_and_caps_indirect_content_owner_expansion() {
         precheck::PrecheckOutcome::Undecided
     );
 }
+
+#[test]
+fn precheck_preserves_repeated_contents_multiplicity_for_form_xobjects() {
+    let build_repeated_form_pdf = |outer_repeats: usize, inner_repeats: usize| {
+        let content_stream = b"/Fm0 Do";
+        let form_stream = b"q Q";
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 6 0 R >> >> /Contents [{}] >>",
+                "4 0 R ".repeat(outer_repeats)
+            )
+            .into_bytes(),
+            format!("[{}]", "5 0 R ".repeat(inner_repeats)).into_bytes(),
+            format!(
+                "<< /Length {} >>\nstream\n/Fm0 Do\nendstream",
+                content_stream.len()
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {} >>\nstream\nq Q\nendstream",
+                form_stream.len()
+            )
+            .into_bytes(),
+        ])
+    };
+
+    // 50 x 50 = 2_500 Form invocations (+ 1 root) <= MAX_PAGE_OBJECT_VISITS -> Safe.
+    let under_budget = build_repeated_form_pdf(50, 50);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&under_budget).unwrap(),
+        precheck::PrecheckOutcome::Safe
+    );
+
+    // 120 x 120 = 14_400 Form invocations (> MAX_PAGE_OBJECT_VISITS) -> Err.
+    let over_budget = build_repeated_form_pdf(120, 120);
+    let err = precheck::check_form_xobject_expansion_budget(&over_budget)
+        .expect_err("repeated /Contents invoking Form XObject past visit budget must fail");
+    assert!(
+        err.to_string().contains("exceeds visit budget"),
+        "unexpected error: {err}"
+    );
+}

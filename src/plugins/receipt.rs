@@ -88,10 +88,21 @@ pub(crate) fn read_receipt(state: &Path, id: &str) -> Result<Option<Receipt>> {
 /// Remove plugin `id`'s receipt and its folder when nothing else is left in it.
 pub(crate) fn forget_receipt(state: &Path, id: &str) {
     let path = receipt_path(state, id);
-    let _ = std::fs::remove_file(path.with_extension("json.part"));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir(plugin_dir(state, id));
-    let _ = std::fs::remove_dir(state.join("plugins"));
+    if path
+        .parent()
+        .is_some_and(|d| footnote_core::no_links(d).is_ok())
+    {
+        let _ = std::fs::remove_file(path.with_extension("json.part"));
+        let _ = std::fs::remove_file(&path);
+    }
+    let dir = plugin_dir(state, id);
+    if footnote_core::no_links(&dir).is_ok() {
+        let _ = std::fs::remove_dir(&dir);
+    }
+    let root = state.join("plugins");
+    if footnote_core::no_links(&root).is_ok() {
+        let _ = std::fs::remove_dir(root);
+    }
 }
 
 /// A regular file of at most `max` bytes, not reached through a link.

@@ -527,13 +527,11 @@ pub(crate) fn session_loop_with<R: BufRead, W: Write>(
         // One span per request (#517): `daemon.<method>` on the shared daemon, `serve.<method>` in-process. A tool call also
         // writes `mcp.<tool>`; this one adds the transport and the JSON-RPC envelope around it.
         let span = crate::metrics::Span::begin(|| {
-            let method = request["method"].as_str().unwrap_or("invalid");
-            let method = if method.starts_with("notifications/") {
-                "notification"
-            } else {
-                method
-            };
-            format!("{}.{method}", if authenticate { "daemon" } else { "serve" })
+            format!(
+                "{}.{}",
+                if authenticate { "daemon" } else { "serve" },
+                metric_method(&request)
+            )
         });
         let response = handle(shared, &request, &session, &mut session_meta);
         if let Some(span) = span {
@@ -550,6 +548,20 @@ pub(crate) fn session_loop_with<R: BufRead, W: Write>(
 /// classified on the `mcp.<tool>` span instead of double-counted on `daemon.tools/call`.
 fn response_ok(response: &Value) -> bool {
     response.get("error").is_none()
+}
+
+fn metric_method(request: &Value) -> &'static str {
+    match request["method"].as_str() {
+        Some("initialize") => "initialize",
+        Some("ping") => "ping",
+        Some("tools/list") => "tools/list",
+        Some("tools/call") => "tools/call",
+        Some("footnote/read") => "footnote/read",
+        Some("server/discover") => "server/discover",
+        Some(m) if m.starts_with("notifications/") => "notification",
+        None => "invalid",
+        Some(_) => "unknown",
+    }
 }
 
 /// Whether a request's span counts as a success. Clients of MCP 2026-07-28 that also speak the `initialize` protocol
@@ -1874,6 +1886,11 @@ fn parse_mcp_root_with(
         bail!("`root` must be a local folder; UNC and device paths are refused");
     }
     footnote_core::no_links(&raw_root)?;
+    if let Ok(canon) = std::fs::canonicalize(&raw_root)
+        && crate::records::is_remote_or_device(&canon)
+    {
+        bail!("`root` must be a local folder; UNC and device paths are refused");
+    }
     Ok(raw_root)
 }
 
@@ -1882,15 +1899,21 @@ fn parse_mcp_root_with(
 #[cfg(any(test, feature = "code"))]
 pub(crate) fn resolve_mcp_root(args: &Value, session_root: Option<&Path>) -> Result<PathBuf> {
     let raw_root = parse_mcp_root(args, session_root)?;
-    #[cfg(feature = "code")]
-    {
-        app::canonical(&raw_root)
+    let resolved = {
+        #[cfg(feature = "code")]
+        {
+            app::canonical(&raw_root)?
+        }
+        #[cfg(not(feature = "code"))]
+        {
+            std::path::absolute(&raw_root)
+                .map_err(|e| anyhow::anyhow!("project folder {}: {e}", raw_root.display()))?
+        }
+    };
+    if crate::records::is_remote_or_device(&resolved) {
+        bail!("`root` must be a local folder; UNC and device paths are refused");
     }
-    #[cfg(not(feature = "code"))]
-    {
-        std::path::absolute(&raw_root)
-            .map_err(|e| anyhow::anyhow!("project folder {}: {e}", raw_root.display()))
-    }
+    Ok(resolved)
 }
 
 /// A `footnote_remember` call that saves, shown after an argument error (#1068).
@@ -2418,6 +2441,9 @@ fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
     let Some(want) = canon(root) else {
         return false;
     };
+    if crate::records::is_remote_or_device(&want) {
+        return false;
+    }
     let in_projects = recorded_project_roots(state)
         .iter()
         .any(|p| want.starts_with(p));

@@ -587,6 +587,7 @@ impl<W: Write> Write for DeadlineWriter<W> {
         }
         let mut pause = Duration::from_millis(1);
         loop {
+            DeadlineReader::remaining(self.deadline)?;
             match self.inner.write(buf) {
                 // On Windows, a PIPE_NOWAIT byte-mode named pipe can complete with Ok(0) when the
                 // buffer is full instead of WouldBlock; retry both until the deadline.
@@ -4109,6 +4110,66 @@ mod tests {
         };
         let err = stalled.write_all(b"x").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn deadline_writer_handles_permanent_zero_broken_pipe_and_expired_deadline() {
+        struct ScriptedWriter {
+            calls: usize,
+            mode: std::io::ErrorKind,
+            always_zero: bool,
+        }
+        impl Write for ScriptedWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.always_zero {
+                    return Ok(0);
+                }
+                Err(std::io::Error::from(self.mode))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Permanent Ok(0) terminates with TimedOut at the deadline.
+        let mut zero_writer = DeadlineWriter {
+            inner: ScriptedWriter {
+                calls: 0,
+                mode: std::io::ErrorKind::Other,
+                always_zero: true,
+            },
+            deadline: Instant::now() + Duration::from_millis(25),
+        };
+        let err = zero_writer.write(b"abc").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(zero_writer.inner.calls >= 1);
+
+        // BrokenPipe propagates immediately on the first attempt.
+        let mut broken = DeadlineWriter {
+            inner: ScriptedWriter {
+                calls: 0,
+                mode: std::io::ErrorKind::BrokenPipe,
+                always_zero: false,
+            },
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let err = broken.write(b"abc").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(broken.inner.calls, 1);
+
+        // Already-expired deadline returns TimedOut without calling inner write.
+        let mut expired = DeadlineWriter {
+            inner: ScriptedWriter {
+                calls: 0,
+                mode: std::io::ErrorKind::BrokenPipe,
+                always_zero: false,
+            },
+            deadline: Instant::now(),
+        };
+        let err = expired.write(b"abc").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(expired.inner.calls, 0);
     }
 
     #[cfg(windows)]

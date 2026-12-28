@@ -151,6 +151,48 @@ fn anchored_memories_for_edit(
     Ok((conn, raw_count, list))
 }
 
+/// The edit anchor as a repo-relative path for JIT doc hints, rejecting files outside the project root.
+#[cfg(feature = "library")]
+fn doc_hint_anchor(anchor: &str) -> Option<String> {
+    #[cfg(feature = "code")]
+    {
+        code_graph_anchor(anchor)
+    }
+    #[cfg(not(feature = "code"))]
+    {
+        use std::path::Component;
+        let trimmed = anchor.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.chars().any(char::is_control)
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+        {
+            return None;
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return None;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        let mut parts = Vec::new();
+        for comp in Path::new(&normalized).components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let s = seg.to_str()?;
+                    if s.is_empty() || s.contains(':') {
+                        return None;
+                    }
+                    parts.push(s);
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+}
+
 #[cfg(feature = "library")]
 pub(super) fn probe_jit_doc_hints_with_text(
     state: &Path,
@@ -159,12 +201,9 @@ pub(super) fn probe_jit_doc_hints_with_text(
     already_shown: &[String],
     cached_text: Option<&str>,
 ) -> Vec<String> {
-    #[cfg(feature = "code")]
-    let Some(rel_anchor) = code_graph_anchor(anchor) else {
+    let Some(rel_anchor) = doc_hint_anchor(anchor) else {
         return Vec::new();
     };
-    #[cfg(not(feature = "code"))]
-    let rel_anchor = anchor;
     if !product_enabled(state, "library") {
         return Vec::new();
     }
@@ -718,6 +757,12 @@ pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
+        } else if c == '\\'
+            && matches!(chars.peek(), Some(';' | '|' | '&' | '\\'))
+            && let Some(escaped) = chars.next()
+        {
+            // Only unescape operator chars and '\\' outside quotes so Windows paths stay intact.
+            cur.push(escaped);
         } else if c == ';' {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
@@ -1576,76 +1621,6 @@ mod edit_impact_scope_tests {
             .unwrap();
         assert!(ctx_out.contains("Keep outside.rs untouched"), "{ctx_out}");
     }
-
-    #[cfg(feature = "library")]
-    #[test]
-    fn probe_jit_doc_hints_skips_out_of_repo_anchor() {
-        let t = tempfile::tempdir().unwrap();
-        let state = t.path().join("state");
-        let repo = t.path().join("repo");
-        fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-        let db = state.join("docs/serde/1.0.db");
-        fs::create_dir_all(db.parent().unwrap()).unwrap();
-        {
-            let c = crate::app::open(&db, true).unwrap();
-            c.execute(
-                "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('r', 'p.md', 's', 1, 'indexed', 'md')",
-                [],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO chunks(source_id, heading, page, line, text) VALUES (1, 'H', NULL, 1, 'doc body')",
-                [],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES ('m', '{}', 'h', 2)",
-                [],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO embeddings(model, kind, id, signature, vector) VALUES ('m', 'chunk', 1, 'sig', '[1.0,0.0]')",
-                [],
-            )
-            .unwrap();
-        }
-        let outside = t.path().join("outside.rs");
-        fs::write(&outside, "use serde::Serialize;\n").unwrap();
-        assert!(
-            probe_jit_doc_hints_with_text(
-                &state,
-                &repo,
-                outside.to_str().unwrap(),
-                &[],
-                Some("use serde::Serialize;\n"),
-            )
-            .is_empty()
-        );
-        assert!(
-            probe_jit_doc_hints_with_text(
-                &state,
-                &repo,
-                "../outside.rs",
-                &[],
-                Some("use serde::Serialize;\n"),
-            )
-            .is_empty()
-        );
-        assert!(
-            probe_jit_doc_hints_with_text(&state, &repo, "../outside.rs", &[], None).is_empty()
-        );
-        assert_eq!(
-            probe_jit_doc_hints_with_text(
-                &state,
-                &repo,
-                "src/main.rs",
-                &[],
-                Some("use serde::Serialize;\n"),
-            ),
-            vec!["serde".to_string()]
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1735,5 +1710,114 @@ mod pre_tool_regression_tests {
         assert!(super::super::post_tool::is_branch_switch_command(
             "echo ok;git checkout main"
         ));
+    }
+
+    #[test]
+    fn shell_tokens_preserves_escaped_operators_outside_quotes() {
+        assert_eq!(shell_tokens(r"echo foo\;bar"), ["echo", "foo;bar"]);
+        assert_eq!(shell_tokens(r"echo a\|b"), ["echo", "a|b"]);
+        assert_eq!(shell_tokens(r"echo a\&&b"), ["echo", "a&&b"]);
+        assert_eq!(shell_tokens(r"echo a\&\&b"), ["echo", "a&&b"]);
+        assert_eq!(shell_tokens(r"echo a\|\|b"), ["echo", "a||b"]);
+        assert_eq!(shell_tokens(r"echo a\||b"), ["echo", "a|", "|", "b"]);
+        assert_eq!(
+            shell_tokens(r"echo foo\\;bar"),
+            ["echo", r"foo\", ";", "bar"]
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"C:\tools\gh.exe issue create -t bug").as_deref(),
+            Some("bug")
+        );
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn probe_jit_doc_hints_skips_out_of_repo_anchor() {
+        for raw in [
+            r"C:\other\foo.rs",
+            "C:/other/foo.rs",
+            "/tmp/foo.rs",
+            r"\tmp\foo.rs",
+            "../outside.rs",
+            r"..\outside.rs",
+            "src/../../outside.rs",
+        ] {
+            assert_eq!(doc_hint_anchor(raw), None, "{raw}");
+        }
+        assert_eq!(
+            doc_hint_anchor("src/main.rs").as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            doc_hint_anchor(r"./src\lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let db = state.join("docs/serde/1.0.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let c = crate::app::open(&db, true).unwrap();
+            c.execute(
+                "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('r', 'p.md', 's', 1, 'indexed', 'md')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO chunks(source_id, heading, page, line, text) VALUES (1, 'H', NULL, 1, 'doc body')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES ('m', '{}', 'h', 2)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embeddings(model, kind, id, signature, vector) VALUES ('m', 'chunk', 1, 'sig', '[1.0,0.0]')",
+                [],
+            )
+            .unwrap();
+        }
+        let outside = t.path().join("outside.rs");
+        fs::write(&outside, "use serde::Serialize;\n").unwrap();
+        assert!(
+            probe_jit_doc_hints_with_text(
+                &state,
+                &repo,
+                outside.to_str().unwrap(),
+                &[],
+                Some("use serde::Serialize;\n"),
+            )
+            .is_empty()
+        );
+        assert!(
+            probe_jit_doc_hints_with_text(
+                &state,
+                &repo,
+                "../outside.rs",
+                &[],
+                Some("use serde::Serialize;\n"),
+            )
+            .is_empty()
+        );
+        assert!(
+            probe_jit_doc_hints_with_text(&state, &repo, "../outside.rs", &[], None).is_empty()
+        );
+        #[cfg(feature = "code")]
+        assert_eq!(
+            probe_jit_doc_hints_with_text(
+                &state,
+                &repo,
+                "src/main.rs",
+                &[],
+                Some("use serde::Serialize;\n"),
+            ),
+            vec!["serde".to_string()]
+        );
     }
 }

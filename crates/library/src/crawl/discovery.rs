@@ -708,8 +708,13 @@ mod llms_cap_tests {
         for i in 0..30 {
             root_body.push_str(&format!("- [RootDoc {i}](/docs/r{i}.md)\n"));
         }
-        std::thread::spawn(move || {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
+                if server_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let path = String::from_utf8_lossy(&buf[..n])
@@ -751,6 +756,9 @@ mod llms_cap_tests {
             },
             None,
         );
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
         assert_eq!(found.via_llms, expected_cap);
         assert!(
             found

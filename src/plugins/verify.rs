@@ -83,6 +83,12 @@ pub(crate) fn verify_readonly(
     Ok(receipt)
 }
 
+fn same_except_verified_at(verified: &Receipt, current: &Receipt) -> bool {
+    let mut now = current.clone();
+    now.verified_at = verified.verified_at;
+    now == *verified
+}
+
 /// `verify_readonly`, then record the time of the check under the change lock. The receipt is read again under the lock
 /// and must still be the one verified; recording the time is best effort, so a read-only state folder or a change in
 /// progress does not fail a valid verification.
@@ -98,7 +104,7 @@ pub(crate) fn verify_spec(
     let now = read_receipt(state, spec.id).ok().flatten();
     ensure!(
         now.as_ref()
-            .is_some_and(|r| r.sha256 == receipt.sha256 && r.version == receipt.version),
+            .is_some_and(|r| same_except_verified_at(&receipt, r)),
         "plugin {} changed while it was being verified; run `footnote plugins verify {}` again",
         spec.id,
         spec.id
@@ -106,4 +112,61 @@ pub(crate) fn verify_spec(
     receipt.verified_at = footnote_core::now_secs();
     let _ = write_receipt(state, &receipt);
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::receipt::ReceiptFile;
+
+    #[test]
+    fn receipt_change_check_covers_all_metadata_fields() {
+        let base = Receipt {
+            id: "test-plugin".into(),
+            name: "Test".into(),
+            platform: "linux-x86_64".into(),
+            version: "1.0.0".into(),
+            abi_version: 1,
+            sha256: "aaa".into(),
+            size_bytes: 10,
+            source: "https://example.invalid/a".into(),
+            path: PathBuf::from("/tmp/p"),
+            installed_at: 100,
+            verified_at: 100,
+            signature_key_id: Some("k1".into()),
+            manifest_verified: true,
+            files: vec![ReceiptFile {
+                name: "comp.bin".into(),
+                sha256: "bbb".into(),
+                size_bytes: 5,
+            }],
+        };
+        let mut only_time = base.clone();
+        only_time.verified_at = 200;
+        assert!(same_except_verified_at(&base, &only_time));
+
+        let mut changed = base.clone();
+        changed.files[0].sha256 = "ccc".into();
+        assert!(!same_except_verified_at(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.abi_version = 2;
+        assert!(!same_except_verified_at(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.platform = "windows-x86_64".into();
+        assert!(!same_except_verified_at(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.source = "https://example.invalid/b".into();
+        assert!(!same_except_verified_at(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.signature_key_id = Some("k2".into());
+        assert!(!same_except_verified_at(&base, &changed));
+
+        let mut changed = base.clone();
+        changed.manifest_verified = false;
+        assert!(!same_except_verified_at(&base, &changed));
+    }
 }

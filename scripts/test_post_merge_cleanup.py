@@ -104,13 +104,13 @@ class RemoteDeletionTests(unittest.TestCase):
         result, output, calls = self.run_cleanup((1, "remote ref does not exist"), (0, ""))
         self.assertEqual(result, 0)
         self.assertIn("already deleted", output)
-        self.assertEqual(calls.count(("ls-remote", "--heads", "origin", "--", "feat/x")), 2)
+        self.assertEqual(calls.count(("ls-remote", "--heads", "origin", "--", "refs/heads/feat/x")), 2)
 
     def test_auth_failure_still_fails(self):
         result, output, calls = self.run_cleanup((1, "authentication failed"))
         self.assertEqual(result, 1)
         self.assertIn("FAILED authentication failed", output)
-        self.assertEqual(calls.count(("ls-remote", "--heads", "origin", "--", "feat/x")), 1)
+        self.assertEqual(calls.count(("ls-remote", "--heads", "origin", "--", "refs/heads/feat/x")), 1)
 
     def test_failed_or_nonempty_recheck_still_fails(self):
         for recheck in ((1, "network failure"), (0, "abc refs/heads/feat/x")):
@@ -118,6 +118,54 @@ class RemoteDeletionTests(unittest.TestCase):
                 result, output, _ = self.run_cleanup((1, "remote ref does not exist"), recheck)
                 self.assertEqual(result, 1)
                 self.assertIn("FAILED", output)
+
+    def test_ls_remote_error_refuses(self):
+        def fake_git(cwd, *args):
+            if args[:2] == ("rev-parse", "--verify"):
+                return 1, ""
+            if args[:2] == ("ls-remote", "--heads"):
+                return 128, "fatal: unable to access origin"
+            raise AssertionError(f"unexpected git call: {args}")
+
+        output = io.StringIO()
+        with (mock.patch("post_merge_cleanup.git", side_effect=fake_git),
+              mock.patch("post_merge_cleanup.find_worktree", return_value=None),
+              mock.patch("post_merge_cleanup.merged_mr_shas") as m_mr,
+              mock.patch.object(sys, "argv", ["cleanup", "feat/x", "--apply"]),
+              redirect_stdout(output)):
+            from post_merge_cleanup import main
+            result = main()
+        self.assertEqual(result, 1)
+        m_mr.assert_not_called()
+
+    def test_ls_remote_ignores_suffix_collision_and_status_error_skips_ff(self):
+        calls = []
+
+        def fake_git(cwd, *args):
+            calls.append(args)
+            if args[:2] == ("rev-parse", "--verify"):
+                return 1, ""
+            if args[:2] == ("ls-remote", "--heads"):
+                return 0, "deadbeef refs/heads/other/feat/x"
+            if args[:2] == ("branch", "--show-current"):
+                return 0, "main"
+            if args[:2] == ("status", "--porcelain"):
+                return 128, ""
+            return 0, ""
+
+        output = io.StringIO()
+        with (mock.patch("post_merge_cleanup.git", side_effect=fake_git),
+              mock.patch("post_merge_cleanup.find_worktree", return_value=None),
+              mock.patch("post_merge_cleanup.merged_mr_shas", return_value=["abc"]),
+              mock.patch("post_merge_cleanup.detect_project", return_value="example/repo"),
+              mock.patch.object(sys, "argv", ["cleanup", "feat/x", "--apply"]),
+              redirect_stdout(output)):
+            from post_merge_cleanup import main
+            result = main()
+        self.assertEqual(result, 0)
+        self.assertFalse(any(c[:2] == ("push", "origin") for c in calls))
+        self.assertFalse(any(c[:2] == ("merge", "--ff-only") for c in calls))
+        self.assertIn("fast-forward main: skipped", output.getvalue())
 
 
 if __name__ == "__main__":

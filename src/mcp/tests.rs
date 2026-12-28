@@ -2524,6 +2524,13 @@ fn unlisted_mcp_rpcs_enforce_known_args_and_length_bounds() {
         );
     }
 
+    // `footnote_memory_recall` accepts `min_rerank_logit` alongside `reranker`.
+    known_args(
+        "footnote_memory_recall",
+        &json!({"query": "ok", "reranker": "r", "min_rerank_logit": 0.5}),
+    )
+    .unwrap();
+
     // `footnote_find` accepts `allow_live_fetch` and `find_tool` caps `query` to MAX_QUERY bytes.
     known_args(
         "footnote_find",
@@ -3506,4 +3513,159 @@ fn parse_mcp_root_and_trusted_model_refuse_remote_and_device_paths() {
     })
     .unwrap();
     assert_eq!(mapped, dir.path());
+}
+
+#[test]
+fn metric_method_allowlists_known_methods() {
+    for allowed in [
+        "initialize",
+        "ping",
+        "tools/list",
+        "tools/call",
+        "footnote/read",
+        "server/discover",
+    ] {
+        assert_eq!(metric_method(&json!({"method": allowed})), allowed);
+    }
+    assert_eq!(
+        metric_method(&json!({"method": "notifications/initialized"})),
+        "notification"
+    );
+    assert_eq!(metric_method(&json!({})), "invalid");
+    assert_eq!(metric_method(&json!({"method": 42})), "invalid");
+    assert_eq!(
+        metric_method(&json!({"method": "arbitrary/unbounded-client-string"})),
+        "unknown"
+    );
+}
+
+#[test]
+fn per_session_arg_enforces_bounds() {
+    assert_eq!(per_session_arg(&json!({})).unwrap(), None);
+    assert_eq!(
+        per_session_arg(&json!({"per_session": null})).unwrap(),
+        None
+    );
+    assert_eq!(
+        per_session_arg(&json!({"per_session": 1})).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        per_session_arg(&json!({"per_session": 20})).unwrap(),
+        Some(20)
+    );
+    for bad in [json!(0), json!(21), json!(-1), json!(u64::MAX), json!("2")] {
+        let err = per_session_arg(&json!({"per_session": bad}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err, "`per_session` must be an integer from 1 to 20",
+            "{bad}"
+        );
+    }
+}
+
+#[cfg(all(feature = "memory", feature = "code"))]
+#[test]
+fn joined_find_skips_memory_and_cross_links_when_memory_disabled() {
+    const CHILD: &str = "FOOTNOTE_MCP_JOINED_MEM_OFF_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let policy = t.path().join("policy.json");
+        let repo = t.path().join("alpha");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(&policy, "{}").unwrap();
+        // SAFETY: isolated child process with no concurrent env readers.
+        unsafe {
+            std::env::set_var("FOOTNOTE_STATE_DIR", &state);
+            std::env::set_var("FOOTNOTE_POLICY_FILE", &policy);
+        }
+
+        let status = footnote_core::git_command(&repo)
+            .unwrap()
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        std::fs::write(
+            repo.join("src/main.rs"),
+            "pub fn parse(x: i32) -> i32 { x }\n",
+        )
+        .unwrap();
+        let code_db = app::code_db_in(&state, &repo).unwrap();
+        std::fs::create_dir_all(code_db.parent().unwrap()).unwrap();
+        footnote_code::index(&repo, &code_db).unwrap();
+
+        let mem_db = state.join("memory.db");
+        let mut mem = app::open(&mem_db, true).unwrap();
+        crate::memory::remember(
+            &mut mem,
+            &json!([{
+                "text": "secret-alpha-memory on src/main.rs `parse`",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-12-01",
+                "code": ["parse", "src/main.rs"]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        drop(mem);
+
+        let meta = SessionMeta {
+            project: Some("alpha".into()),
+            ..Default::default()
+        };
+
+        // Disable memory via memory.json: no memory hits and no code cross-links.
+        footnote_core::config::set_value(&state, "memory", "enabled", json!(false)).unwrap();
+        let out = joined::joined_find(&mem_db, &json!({"query": "src/main.rs", "limit": 5}), &meta)
+            .unwrap()
+            .value;
+        assert_eq!(out["products"][0]["state"], "off");
+        assert!(out["products"][0]["results"].as_array().unwrap().is_empty());
+        let code_results = out["products"][2]["results"].as_array().unwrap();
+        assert!(!code_results.is_empty(), "expected code hit: {out}");
+        for hit in code_results {
+            assert_eq!(hit["links"]["memory_ids"], json!([]));
+        }
+        for block in out["products"][2]["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(block["links"]["memory_ids"], json!([]));
+            assert!(block.get("memories").is_none());
+        }
+
+        // Corrupt memory.db with memory.enabled=false must not error because memory.db is never opened.
+        std::fs::write(&mem_db, b"not a sqlite database").unwrap();
+        let out = joined::joined_find(&mem_db, &json!({"query": "src/main.rs", "limit": 5}), &meta)
+            .unwrap()
+            .value;
+        assert_eq!(out["products"][0]["state"], "off");
+
+        // Corrupt memory.json fails closed and must not open corrupt memory.db either.
+        std::fs::write(state.join("memory.json"), "{broken").unwrap();
+        let out = joined::joined_find(&mem_db, &json!({"query": "src/main.rs", "limit": 5}), &meta)
+            .unwrap()
+            .value;
+        assert_eq!(out["products"][0]["state"], "off");
+        return;
+    }
+
+    let me = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(me)
+        .args([
+            "--exact",
+            "mcp::tests::joined_find_skips_memory_and_cross_links_when_memory_disabled",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
 }

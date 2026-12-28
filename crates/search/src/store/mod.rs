@@ -562,7 +562,7 @@ pub fn backup(c: &Connection, output: &Path) -> Result<Value> {
     let cloned = {
         #[cfg(target_os = "macos")]
         {
-            platform::try_apfs_backup(c, output)
+            platform::try_apfs_backup(c, output)?
         }
         #[cfg(not(target_os = "macos"))]
         {

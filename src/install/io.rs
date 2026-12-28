@@ -409,6 +409,26 @@ pub(super) fn add_server(
     })
 }
 
+pub(super) fn update_hook_command(hook: &mut Value, command: &str) -> bool {
+    let mut changed = false;
+    if hook["command"] != command {
+        hook["command"] = json!(command);
+        changed = true;
+    }
+    let windows = if command.starts_with(['\'', '"']) {
+        format!("& {command}")
+    } else {
+        command.to_string()
+    };
+    for key in ["command_windows", "commandWindows"] {
+        if hook.get(key).is_some() && hook[key] != windows {
+            hook[key] = json!(&windows);
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(feature = "memory")]
 /// Add the memory hook command to every listed event of a Claude-format `hooks` object, once.
 pub(super) fn add_hooks(
@@ -435,19 +455,7 @@ pub(super) fn add_hooks(
                 for hook in group["hooks"].as_array_mut().into_iter().flatten() {
                     if hook["command"].as_str().is_some_and(is_memory_hook) {
                         found = true;
-                        if hook["command"] != command {
-                            hook["command"] = json!(command);
-                            for key in ["command_windows", "commandWindows"] {
-                                if hook.get(key).is_some() {
-                                    hook[key] = json!(if command.starts_with('"') {
-                                        format!("& {command}")
-                                    } else {
-                                        command.to_string()
-                                    });
-                                }
-                            }
-                            changed = true;
-                        }
+                        changed |= update_hook_command(hook, command);
                     }
                 }
             }

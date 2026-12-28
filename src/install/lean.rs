@@ -4,7 +4,10 @@ use footnote_core::portable;
 use serde_json::{Value, json};
 use std::path::Path;
 
-use super::io::{edit_text, merge_json, remove_matching_hooks, remove_mcp_entry, try_edit_text};
+use super::io::{
+    edit_text, merge_json, remove_matching_hooks, remove_mcp_entry, try_edit_text,
+    update_hook_command,
+};
 use super::memory::MEMORY_SERVER;
 #[cfg(feature = "memory")]
 use super::memory::is_memory_hook;
@@ -144,8 +147,12 @@ pub(super) fn is_lean_hook(command: &str) -> bool {
         .trim()
         .strip_suffix(" hook lean")
         .is_some_and(|exe| {
-            let exe = exe.trim_matches(['\'', '"']).replace('\\', "/");
-            matches!(exe.rsplit('/').next(), Some("footnote" | "footnote.exe"))
+            exe.trim_matches(['\'', '"'])
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|n| {
+                    n.eq_ignore_ascii_case("footnote") || n.eq_ignore_ascii_case("footnote.exe")
+                })
         })
 }
 
@@ -235,10 +242,7 @@ pub(super) fn add_matcher_hook(
             for hook in group["hooks"].as_array_mut().into_iter().flatten() {
                 if hook["command"].as_str().is_some_and(is_ours) {
                     found = true;
-                    if hook["command"] != command {
-                        hook["command"] = json!(command);
-                        changed = true;
-                    }
+                    changed |= update_hook_command(hook, command);
                 }
             }
             // An older install's matcher is widened too (#240: Claude Code's lean hook now also sees Read).

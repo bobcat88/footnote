@@ -105,9 +105,18 @@ def main() -> int:
     dirty = bool(worktree and Path(worktree).exists() and git(worktree, "status", "--porcelain")[1])
     local_rc, local_sha = git(ROOT, "rev-parse", "--verify", "--quiet", f"refs/heads/{a.branch}")
     local_exists = local_rc == 0
-    _, remote_out = git(ROOT, "ls-remote", "--heads", "origin", "--", a.branch)
-    remote_exists = bool(remote_out)
-    remote_sha = remote_out.split()[0] if remote_out else ""
+    remote_ref = f"refs/heads/{a.branch}"
+    remote_rc, remote_out = git(ROOT, "ls-remote", "--heads", "origin", "--", remote_ref)
+    if remote_rc != 0:
+        print(f"refused: failed to query remote origin for {a.branch}: {remote_out}", file=sys.stderr)
+        return 1
+    remote_sha = ""
+    for line in remote_out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[1] == remote_ref:
+            remote_sha = parts[0]
+            break
+    remote_exists = bool(remote_sha)
     mr_shas = merged_mr_shas(GitLab(), detect_project(None), a.branch)
     merged = mr_shas is not None
     local_merged = (not local_exists) or (merged and is_commit_merged(ROOT, local_sha, mr_shas or []))
@@ -141,7 +150,7 @@ def main() -> int:
     for label, args in cmds:
         code, out = git(ROOT, *args)
         if label == "remote branch" and code and "remote ref does not exist" in out:
-            check_code, check_out = git(ROOT, "ls-remote", "--heads", "origin", "--", a.branch)
+            check_code, check_out = git(ROOT, "ls-remote", "--heads", "origin", "--", remote_ref)
             if check_code == 0 and not check_out:
                 print("remote branch: ok (already deleted)")
                 continue
@@ -151,7 +160,8 @@ def main() -> int:
         if code:
             return 1
     on_main = git(ROOT, "branch", "--show-current")[1] == "main"
-    clean = not git(ROOT, "status", "--porcelain")[1]
+    status_rc, status_out = git(ROOT, "status", "--porcelain")
+    clean = status_rc == 0 and not status_out
     if on_main and clean:
         code, out = git(ROOT, "merge", "--ff-only", "origin/main")
         print(f"fast-forward main: {'ok' if code == 0 else 'FAILED ' + out}")

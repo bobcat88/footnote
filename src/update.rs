@@ -734,8 +734,19 @@ fn read_signature_floor(floor_file: &Path) -> Result<u64> {
         .context("the update signature floor file is corrupt; refusing update")
 }
 
-/// Advance `floor_file` monotonically under a sidecar lock so concurrent updates cannot roll the floor backward.
-fn advance_signature_floor(floor_file: &Path, ts: u64) -> Result<u64> {
+fn check_signature_floor(ts: Option<u64>, floor: u64) -> Result<()> {
+    match ts {
+        Some(ts) if ts < floor => {
+            bail!("the release signature is older than one already accepted; refusing a rollback")
+        }
+        None if floor > 0 => bail!(
+            "the release signature lacks a timestamp (v1) after a signature floor was established; refusing a rollback"
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn lock_signature_floor(floor_file: &Path) -> Result<footnote_core::state::FileUnlockGuard> {
     let mut lock_name = floor_file.as_os_str().to_os_string();
     lock_name.push(".lock");
     let lock_path = std::path::PathBuf::from(lock_name);
@@ -743,14 +754,107 @@ fn advance_signature_floor(floor_file: &Path, ts: u64) -> Result<u64> {
         .context("cannot open the update signature floor lock; refusing update")?;
     lock.lock()
         .context("cannot lock the update signature floor; refusing update")?;
-    let _guard = footnote_core::state::FileUnlockGuard(lock);
-    let current = read_signature_floor(floor_file)?;
-    let next = ts.max(current);
-    if next > current {
+    Ok(footnote_core::state::FileUnlockGuard(lock))
+}
+
+/// Check `ts` against `floor_file` (plus `seen_floor`) and advance it while the caller holds the floor lock.
+/// Rejects older timestamps and untimestamped signatures once a nonzero floor exists.
+fn advance_signature_floor_locked(
+    floor_file: &Path,
+    ts: Option<u64>,
+    seen_floor: u64,
+) -> Result<u64> {
+    let file_current = read_signature_floor(floor_file)?;
+    let current = file_current.max(seen_floor);
+    check_signature_floor(ts, current)?;
+    let next = ts.unwrap_or(0).max(current);
+    if next > file_current {
         crate::atomic::write_bytes_atomic(floor_file, next.to_string().as_bytes())
             .context("cannot persist the update signature floor; refusing update")?;
     }
     Ok(next)
+}
+
+/// Advance `floor_file` monotonically under a sidecar lock so concurrent updates cannot roll the floor backward.
+#[cfg(test)]
+fn advance_signature_floor(floor_file: &Path, ts: Option<u64>) -> Result<u64> {
+    let _guard = lock_signature_floor(floor_file)?;
+    advance_signature_floor_locked(floor_file, ts, 0)
+}
+
+struct RemoveOnDrop(Option<std::path::PathBuf>);
+
+impl RemoveOnDrop {
+    fn path(&self) -> Result<&Path> {
+        self.0
+            .as_deref()
+            .context("staged installer path already disarmed")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Verify the signature floor, advance it, publish `staged` to `to` (or re-verify cache hit), and clean up old
+/// installers — all under the signature floor lock so losing attempts never clobber or delete a winner's file.
+fn publish_verified_installer(
+    dir: &Path,
+    floor_file: &Path,
+    to: &Path,
+    staged: Option<&mut RemoveOnDrop>,
+    expected_sha256: &str,
+    ts: Option<u64>,
+    seen_floor: u64,
+) -> Result<u64> {
+    let _floor_guard = lock_signature_floor(floor_file)?;
+    let next_floor = advance_signature_floor_locked(floor_file, ts, seen_floor)?;
+    footnote_core::no_links(to)?;
+    if let Some(staged_guard) = staged {
+        footnote_core::state::rename_retrying(
+            staged_guard.path()?,
+            to,
+            std::time::Duration::from_millis(250),
+        )
+        .with_context(|| {
+            format!(
+                "could not place {} (stop any process using it and try again)",
+                to.display()
+            )
+        })?;
+        staged_guard.disarm();
+    } else {
+        let still_valid = std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file())
+            && crate::models::sha256_file(to).is_ok_and(|h| h == expected_sha256);
+        ensure!(
+            still_valid,
+            "cached installer {} changed during verification",
+            to.display()
+        );
+    }
+    // Older downloads are not needed once a newer one is verified (even on cache hit).
+    // Preserve in-flight temp files belonging to concurrent attempts.
+    for old in std::fs::read_dir(dir)?.flatten() {
+        let p = old.path();
+        if p == to {
+            continue;
+        }
+        let fname = old.file_name();
+        let fname = fname.to_string_lossy();
+        if fname.ends_with(".part") || fname.ends_with(".staged") {
+            continue;
+        }
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(next_floor)
 }
 
 fn download_attempt(
@@ -832,82 +936,94 @@ fn download_attempt(
     let floor = read_signature_floor(&floor_file)
         .map_err(AttemptError::Fatal)?
         .max(seen.floor);
-    match early.timestamp {
-        Some(ts) if ts < floor => {
-            return Err(AttemptError::Fatal(anyhow::anyhow!(
-                "the release signature is older than one already accepted; refusing a rollback"
-            )));
-        }
-        None if floor > 0 => {
-            return Err(AttemptError::Fatal(anyhow::anyhow!(
-                "the release signature lacks a timestamp (v1) after a signature floor was established; refusing a rollback"
-            )));
-        }
-        _ => {}
-    }
+    check_signature_floor(early.timestamp, floor).map_err(AttemptError::Fatal)?;
     seen.floor = early.timestamp.unwrap_or(0).max(floor);
     let dir = state.join("updates");
     crate::state::ensure_private_dir(&dir).map_err(AttemptError::Fatal)?;
     footnote_core::no_links(&dir).map_err(AttemptError::Fatal)?;
     let to = dir.join(&name);
-    let part = dir.join(format!("{name}.part"));
-    let max_bytes = asset["size"]
-        .as_u64()
-        .filter(|&s| s > 0)
-        .map(|s| s.saturating_add(s / 10 + 1024 * 1024))
-        .unwrap_or(512 * 1024 * 1024);
-    // Already fetched (the launcher downloads first, then installs when the user restarts): reuse it only if it still
-    // matches both the checksum and the signature; otherwise it is removed and fetched again.
-    let integrity_failed = std::cell::Cell::new(false);
-    let fetched = crate::models::fetch_verified(
-        &crate::models::VerifiedDownload {
-            state,
-            job_kind: "update.download",
-            label: &name,
-            url,
-            dest: &to,
-            part: &part,
-            max_bytes,
-            expected: Some(&expected),
-            remove_stale: true,
-        },
-        |_| {
-            integrity_failed.set(true);
-            "the installer's SHA-256 does not match the release's checksum; nothing was kept".into()
-        },
-        |_, got| {
-            let res = verify_detached(&sig_text, &name, &version, got, pinned_keys, revoked_ids)
-                .context("the installer's signature is not valid; nothing was kept");
-            if res.is_err() {
-                integrity_failed.set(true);
-            }
-            res
-        },
-    )
-    .map_err(|e| {
-        if integrity_failed.get() || !is_transport_fetch_err(&e) {
-            AttemptError::Fatal(e)
-        } else {
-            AttemptError::Transport(e)
-        }
-    })?;
-    let (got, verified) = (fetched.sha256, fetched.checked);
-    if let Some(ts) = verified.timestamp {
-        seen.floor = advance_signature_floor(&floor_file, ts)
-            .map_err(AttemptError::Fatal)?
-            .max(seen.floor);
-    }
     footnote_core::no_links(&to).map_err(AttemptError::Fatal)?;
-    // Older downloads are not needed once a newer one is verified (even on cache hit).
-    for old in std::fs::read_dir(&dir)
-        .map_err(|e| AttemptError::Fatal(e.into()))?
-        .flatten()
-    {
-        if old.path() != to {
-            let _ = std::fs::remove_file(old.path());
+    // Already fetched (the launcher downloads first, then installs when the user restarts): reuse it only if it still
+    // matches both the checksum and the signature; otherwise download to unique per-attempt temp paths so concurrent
+    // attempts never clobber each other or delete a winner's published installer.
+    let cached_hit = if std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_file()) {
+        let got = crate::models::sha256_file(&to).map_err(AttemptError::Fatal)?;
+        if got == expected {
+            verify_detached(&sig_text, &name, &version, &got, pinned_keys, revoked_ids)
+                .ok()
+                .map(|verified| (got, verified))
+        } else {
+            None
         }
-    }
-    if fetched.cached {
+    } else {
+        None
+    };
+    let (got, verified, cached, mut staged_guard) = if let Some((got, verified)) = cached_hit {
+        (got, verified, true, None)
+    } else {
+        static ATTEMPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = ATTEMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce = format!("{}.{seq}", std::process::id());
+        let staged = dir.join(format!("{name}.{nonce}.staged"));
+        let part = dir.join(format!("{name}.{nonce}.part"));
+        let legacy_part = dir.join(format!("{name}.part"));
+        let max_bytes = asset["size"]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_add(s / 10 + 1024 * 1024))
+            .unwrap_or(512 * 1024 * 1024);
+        let staged_guard = RemoveOnDrop(Some(staged.clone()));
+        let integrity_failed = std::cell::Cell::new(false);
+        let fetched = crate::models::fetch_verified(
+            &crate::models::VerifiedDownload {
+                state,
+                job_kind: "update.download",
+                label: &name,
+                url,
+                dest: &staged,
+                part: &part,
+                max_bytes,
+                expected: Some(&expected),
+                remove_stale: true,
+            },
+            |_| {
+                integrity_failed.set(true);
+                "the installer's SHA-256 does not match the release's checksum; nothing was kept"
+                    .into()
+            },
+            |_, got| {
+                let res =
+                    verify_detached(&sig_text, &name, &version, got, pinned_keys, revoked_ids)
+                        .context("the installer's signature is not valid; nothing was kept");
+                if res.is_err() {
+                    integrity_failed.set(true);
+                }
+                res
+            },
+        );
+        let _ = std::fs::remove_file(&legacy_part);
+        let fetched = fetched.map_err(|e| {
+            if integrity_failed.get() || !is_transport_fetch_err(&e) {
+                AttemptError::Fatal(e)
+            } else {
+                AttemptError::Transport(e)
+            }
+        })?;
+        // Keep `staged_guard` armed until `publish_verified_installer` renames it into `to`.
+        let _ = staged_guard.path();
+        (fetched.sha256, fetched.checked, false, Some(staged_guard))
+    };
+    seen.floor = publish_verified_installer(
+        &dir,
+        &floor_file,
+        &to,
+        staged_guard.as_mut(),
+        &got,
+        verified.timestamp,
+        seen.floor,
+    )
+    .map_err(AttemptError::Fatal)?;
+    if cached {
         return Ok(json!({
             "installer": to, "version": version, "sha256": got, "cached": true,
             "signature_key_id": verified.key_id,
@@ -2212,28 +2328,139 @@ mod tests {
     }
 
     #[test]
-    fn advance_signature_floor_is_monotonic_and_propagates_errors() {
+    fn advance_signature_floor_is_monotonic_and_rejects_rollback_or_missing_ts() {
         let t = tempfile::tempdir().unwrap();
         let floor_file = t.path().join("update-signature-floor");
 
+        // Missing timestamp is accepted only while no floor exists.
         assert_eq!(
-            super::advance_signature_floor(&floor_file, 100).unwrap(),
+            super::advance_signature_floor(&floor_file, None).unwrap(),
+            0
+        );
+        assert_eq!(
+            super::advance_signature_floor(&floor_file, Some(100)).unwrap(),
             100
         );
         assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "100");
-        assert_eq!(
-            super::advance_signature_floor(&floor_file, 50).unwrap(),
-            100
-        );
+        // (a) Lower ts rejected when floor is already higher.
+        let err = super::advance_signature_floor(&floor_file, Some(50)).unwrap_err();
+        assert!(format!("{err:#}").contains("older than"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "100");
+        // (b) Missing ts rejected when floor > 0.
+        let err = super::advance_signature_floor(&floor_file, None).unwrap_err();
+        assert!(format!("{err:#}").contains("lacks a timestamp"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "100");
         assert_eq!(
-            super::advance_signature_floor(&floor_file, 200).unwrap(),
+            super::advance_signature_floor(&floor_file, Some(200)).unwrap(),
             200
         );
         assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "200");
 
         let bad_dir = t.path().join("missing-parent");
-        let err = super::advance_signature_floor(&bad_dir.join("floor"), 300).unwrap_err();
+        let err = super::advance_signature_floor(&bad_dir.join("floor"), Some(300)).unwrap_err();
         assert!(format!("{err:#}").contains("floor"), "{err:#}");
+    }
+
+    #[test]
+    fn losing_publish_attempt_never_deletes_winners_installer() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("updates");
+        std::fs::create_dir_all(&dir).unwrap();
+        let floor_file = t.path().join("update-signature-floor");
+
+        // Winner B publishes winner.exe at ts=200.
+        let winner_to = dir.join("winner.exe");
+        let winner_bytes = b"winner-200";
+        let winner_sha = footnote_core::hash(winner_bytes);
+        let winner_staged_path = dir.join("winner.exe.1.0.staged");
+        std::fs::write(&winner_staged_path, winner_bytes).unwrap();
+        let mut winner_staged = super::RemoveOnDrop(Some(winner_staged_path.clone()));
+        assert_eq!(
+            super::publish_verified_installer(
+                &dir,
+                &floor_file,
+                &winner_to,
+                Some(&mut winner_staged),
+                &winner_sha,
+                Some(200),
+                0,
+            )
+            .unwrap(),
+            200
+        );
+        assert_eq!(std::fs::read(&winner_to).unwrap(), winner_bytes);
+        assert!(!winner_staged_path.exists());
+
+        // Loser A (older ts=150) finishes downloading with a different filename and tries to publish.
+        let loser_to = dir.join("loser.exe");
+        let loser_bytes = b"loser-150";
+        let loser_sha = footnote_core::hash(loser_bytes);
+        let loser_staged_path = dir.join("loser.exe.1.1.staged");
+        std::fs::write(&loser_staged_path, loser_bytes).unwrap();
+        let mut loser_staged = super::RemoveOnDrop(Some(loser_staged_path.clone()));
+        let err = super::publish_verified_installer(
+            &dir,
+            &floor_file,
+            &loser_to,
+            Some(&mut loser_staged),
+            &loser_sha,
+            Some(150),
+            100,
+        )
+        .unwrap_err();
+        drop(loser_staged);
+        assert!(format!("{err:#}").contains("older than"), "{err:#}");
+        assert!(!loser_staged_path.exists(), "loser staged file cleaned up");
+        assert!(!loser_to.exists(), "loser installer not published");
+        assert_eq!(std::fs::read(&winner_to).unwrap(), winner_bytes);
+        assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "200");
+
+        // Loser C (untimestamped v1) finishes after floor=200 targeting winner.exe itself.
+        let v1_staged_path = dir.join("winner.exe.1.2.staged");
+        std::fs::write(&v1_staged_path, b"v1-downgrade").unwrap();
+        let mut v1_staged = super::RemoveOnDrop(Some(v1_staged_path.clone()));
+        let err = super::publish_verified_installer(
+            &dir,
+            &floor_file,
+            &winner_to,
+            Some(&mut v1_staged),
+            &footnote_core::hash(b"v1-downgrade"),
+            None,
+            0,
+        )
+        .unwrap_err();
+        drop(v1_staged);
+        assert!(format!("{err:#}").contains("lacks a timestamp"), "{err:#}");
+        assert!(!v1_staged_path.exists(), "v1 staged file cleaned up");
+        assert_eq!(std::fs::read(&winner_to).unwrap(), winner_bytes);
+        assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "200");
+
+        // A winning attempt also preserves an unrelated in-flight .part / .staged file.
+        let inflight_part = dir.join("other.exe.2.0.part");
+        let inflight_staged = dir.join("other.exe.2.0.staged");
+        let stale_old = dir.join("old.exe");
+        std::fs::write(&inflight_part, b"part").unwrap();
+        std::fs::write(&inflight_staged, b"staged").unwrap();
+        std::fs::write(&stale_old, b"old").unwrap();
+        let next_staged_path = dir.join("winner2.exe.3.0.staged");
+        std::fs::write(&next_staged_path, b"winner-250").unwrap();
+        let mut next_staged = super::RemoveOnDrop(Some(next_staged_path));
+        assert_eq!(
+            super::publish_verified_installer(
+                &dir,
+                &floor_file,
+                &dir.join("winner2.exe"),
+                Some(&mut next_staged),
+                &footnote_core::hash(b"winner-250"),
+                Some(250),
+                200,
+            )
+            .unwrap(),
+            250
+        );
+        assert!(!winner_to.exists(), "previous published installer removed");
+        assert!(!stale_old.exists(), "stale installer removed");
+        assert!(inflight_part.exists(), "in-flight .part preserved");
+        assert!(inflight_staged.exists(), "in-flight .staged preserved");
     }
 }

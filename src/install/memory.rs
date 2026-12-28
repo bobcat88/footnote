@@ -64,18 +64,41 @@ pub(super) fn is_memory_hook(command: &str) -> bool {
 }
 
 #[cfg(feature = "memory")]
+fn has_dsh_marker(text: &str, marker: &str) -> bool {
+    let m = marker.trim_end_matches(['\r', '\n']);
+    text.split('\n')
+        .any(|raw| raw.strip_suffix('\r').unwrap_or(raw) == m)
+}
+
+#[cfg(feature = "memory")]
 pub(super) fn find_dsh_block(text: &str, marker: &str, tail: &str) -> Option<(usize, usize)> {
     let m = marker.trim_end_matches(['\r', '\n']);
     let t = tail.trim_end_matches(['\r', '\n']);
-    let start = text.find(m)?;
-    let rel_end = text[start..].find(t)?;
-    let mut end = start + rel_end + t.len();
-    if text[end..].starts_with("\r\n") {
-        end += 2;
-    } else if text[end..].starts_with('\n') {
-        end += 1;
+    let mut offset = 0usize;
+    let mut start: Option<usize> = None;
+    let mut saw_insert = false;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(block_start) = start {
+            if line.trim_start_matches([' ', '\t']) == t {
+                return Some((block_start, offset + raw.len()));
+            }
+            if line.trim_end_matches([' ', '\t']) == "- insert:" {
+                if saw_insert {
+                    return None;
+                }
+                saw_insert = true;
+            } else if !line.is_empty() && !line.starts_with([' ', '\t']) {
+                return None;
+            }
+        } else if line == m {
+            start = Some(offset);
+            saw_insert = false;
+        }
+        offset += raw.len();
     }
-    Some((start, end))
+    None
 }
 
 #[cfg(feature = "memory")]
@@ -105,8 +128,7 @@ pub(super) fn upsert_dsh_block(
         }
         return Ok("registered");
     }
-    let m = marker.trim_end_matches(['\r', '\n']);
-    if existing.contains(m) {
+    if has_dsh_marker(&existing, marker) {
         bail!(
             "{} has an incomplete Footnote block (missing `{}`); remove or repair it and re-run install",
             path.display(),
@@ -787,9 +809,18 @@ pub(super) fn uninstall_memory_agent(
     }
     if matches!(mcp_file, McpFile::DeepSeekPatch) {
         // The patch holds the one block install appended.
-        let status = edit_text(mcp, dry_run, |text| {
-            let (start, end) = find_dsh_block(text, DSH_MARKER, DSH_TAIL)?;
-            Some(format!("{}{}", &text[..start], &text[end..]))
+        let status = try_edit_text(mcp, dry_run, |text| {
+            if let Some((start, end)) = find_dsh_block(text, DSH_MARKER, DSH_TAIL) {
+                return Ok(Some(format!("{}{}", &text[..start], &text[end..])));
+            }
+            if has_dsh_marker(text, DSH_MARKER) {
+                bail!(
+                    "{} has an incomplete Footnote block (missing `{}`); remove or repair it and re-run uninstall",
+                    mcp.display(),
+                    DSH_TAIL.trim()
+                );
+            }
+            Ok(None)
         });
         add(label, "hooks bridge + mcp server", mcp, status)?;
     }
@@ -806,12 +837,15 @@ pub(super) fn uninstall_memory_agent(
             RememberFile::AntigravitySkill => match std::fs::read_to_string(path) {
                 Ok(text) if text.contains(REMEMBER_PREFIX) => {
                     if !dry_run {
-                        let _ = std::fs::remove_file(path);
+                        backup(path)?;
+                        std::fs::remove_file(path)
+                            .with_context(|| format!("remove {}", path.display()))?;
                     }
                     Ok(if dry_run { "would remove" } else { "removed" })
                 }
                 Ok(_) => Ok("not found"),
-                Err(_) => Ok("not present"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("not present"),
+                Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
             },
         };
         add(label, "/remember", path, status)?;
@@ -873,13 +907,11 @@ pub(super) fn uninstall_memory_in(home: &Path, dry_run: bool) -> Result<Value> {
                 let executable = entry["command"]
                     .as_str()
                     .and_then(|command| command.rsplit(['/', '\\']).next());
-                matches!(executable, Some("footnote" | "footnote.exe"))
-                    && entry["args"].as_array().is_some_and(|args| {
-                        args.len() == 3
-                            && args[0] == "--db"
-                            && args[1].is_string()
-                            && args[2] == "mcp"
-                    })
+                executable.is_some_and(|n| {
+                    n.eq_ignore_ascii_case("footnote") || n.eq_ignore_ascii_case("footnote.exe")
+                }) && entry["args"].as_array().is_some_and(|args| {
+                    args.len() == 3 && args[0] == "--db" && args[1].is_string() && args[2] == "mcp"
+                })
             });
             Ok(ours && servers.remove(SERVER).is_some())
         })?
