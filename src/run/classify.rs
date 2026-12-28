@@ -155,7 +155,13 @@ mod subcommand_tests {
         assert_eq!(subcommand_of(&argv("python -c secret_val")), None);
         assert_eq!(subcommand_of(&argv("python3 -csecret_val")), None);
         assert_eq!(subcommand_of(&argv("python3 -W ignore -c secret_val")), None);
+        assert_eq!(subcommand_of(&argv("python -uc \"print(1)\"")), None);
         assert_eq!(subcommand_of(&argv("python -m pytest")), Some("pytest"));
+        assert_eq!(subcommand_of(&argv("pnpm -w test")), Some("test"));
+        assert_eq!(subcommand_of(&argv("pnpm -w add left-pad")), Some("add"));
+        assert_eq!(subcommand_of(&argv("npm -w pkg test")), Some("test"));
+        assert_eq!(subcommand_of(&argv("make -j build")), Some("build"));
+        assert_eq!(subcommand_of(&argv("make -j 4 build")), Some("build"));
     }
 }
 
@@ -272,7 +278,6 @@ pub fn subcommand_of(cmd: &[String]) -> Option<&str> {
             "-f",
             "--file",
             "--makefile",
-            "-j",
             "--jobs",
             "-I",
             "--include-dir",
@@ -289,7 +294,7 @@ pub fn subcommand_of(cmd: &[String]) -> Option<&str> {
             "--set",
             "--color",
         ],
-        "npm" | "pnpm" | "yarn" | "bun" => &[
+        "npm" => &[
             "-C",
             "--dir",
             "--prefix",
@@ -300,13 +305,37 @@ pub fn subcommand_of(cmd: &[String]) -> Option<&str> {
             "-w",
             "--config",
         ],
+        "pnpm" | "yarn" | "bun" => &[
+            "-C",
+            "--dir",
+            "--prefix",
+            "--cwd",
+            "--filter",
+            "-F",
+            "--config",
+        ],
         "wrangler" => &["-c", "--config", "-e", "--env"],
         _ => &[],
     };
-    let mut args = cmd.iter().skip(1);
+    let mut args = cmd.iter().skip(1).peekable();
     while let Some(a) = args.next() {
-        if is_python && (a == "-c" || a.starts_with("-c")) {
+        if is_python
+            && a.starts_with('-')
+            && !a.starts_with("--")
+            && !a.starts_with("-W")
+            && !a.starts_with("-X")
+            && a[1..].contains('c')
+        {
             return None;
+        }
+        if bin == "make" && a == "-j" {
+            if args
+                .peek()
+                .is_some_and(|next| !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()))
+            {
+                args.next();
+            }
+            continue;
         }
         if takes_value.contains(&a.as_str()) {
             args.next();
