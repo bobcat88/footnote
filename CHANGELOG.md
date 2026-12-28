@@ -7,6 +7,22 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.47.1 - 2026-12-28
+
+[Visual gains report](docs/releases/v0.47.1.html): quieter `code-dead` and `trace --cut` output, filters and pagination, safer Windows Git Bash lookup, and the `#1108` benchmark study (!865, !873, !879).
+
+### Added
+
+- **`code-dead` filters and pagination:** filter by `--path`, `--confidence`, `--status`, `--limit`, and `--offset` in CLI and MCP (`tools/list` 3,958 B) (#1165, !879).
+- **Second-hop study and harness:** adds the `#1108` held-out receipt and `scripts/session_bench.py` with immutable provenance receipts and timeouts (!873).
+
+### Fixed
+
+- **Fewer `code-dead` false positives:** recognize serde/clap callbacks, PyO3, Next.js App Router, Pydantic, `#[cfg]` siblings, traits, and `mock.patch` (#1164, !879).
+- **Cleaner `trace --cut` and dedup:** skip blank-name `kind="other"` and module-marker SCIP noise in `trace --cut` and deduplicate dead-symbol rows (#1166, !879).
+- **Accurate MCP status counts:** classify `footnote_code` validation and `no code graph` errors as client errors instead of step failures (#1167, !879).
+- **Safer Windows Git Bash discovery:** find Git Bash from recognized Git-for-Windows layouts on `PATH` and exclude WSL `System32\bash.exe` (!865).
+
 ## 0.47.0 - 2026-12-28
 
 [Visual gains report](docs/releases/v0.47.0.html): cleaner `code-audit` and `code-dead` results, Rust unbuilt-variant detection, Footnote self-cleanup, and the `audit-agent-context` skill (!866–!877).
