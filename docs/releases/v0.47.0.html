@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.47.0 release gains</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label { font-size: 11px; font-weight: 600; color: var(--foreground); }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    line-height: 1.25;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .pipes { display: flex; flex-direction: column; gap: 7px; }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 128px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.6px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label { font-weight: 700; font-size: 10.5px; color: var(--foreground); }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.5px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.1px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow { text-align: center; color: var(--success); font-weight: 700; font-size: 13px; }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.1px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.5px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">0</div>
+      <div class="kpi-label">Import cycles</div>
+      <div class="kpi-sub">down from 6 (Footnote)</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-success">0</div>
+      <div class="kpi-label">Pass-through wrappers</div>
+      <div class="kpi-sub">down from 4 (Footnote)</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">-76%</div>
+      <div class="kpi-label">Duplicate functions</div>
+      <div class="kpi-sub">21 → 5 groups (Footnote)</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">-59%</div>
+      <div class="kpi-label">Likely-dead noise</div>
+      <div class="kpi-sub">1,445 → 595 (Footnote)</div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">What changed for you (since v0.46.0)</h2>
+      <span class="section-meta">measured on Footnote · !866–!877</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Unbuilt enum variants<span>#1153 !871 !876</span></div>
+        <div class="pipe-box before">7 flagged on Footnote, including <code>#[cfg(test)]</code> variants and <code>let ... else</code> branches</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after"><code>1</code> flagged (<code>0 likely</code>, 1 macro-caveated <code>perhaps</code>); skips test-only modules cleanly</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Trustworthy cycles<span>#1161 !866 !876</span></div>
+        <div class="pipe-box before">Parent/child imports looked like cycles, and <code>src/hook ↔ src/mcp</code> looped</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Parent-child edges filtered and internal cycle broken: <code>6 → 0</code> import cycles on Footnote</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Less noisy scans<span>#1158–#1162 !867–!874</span></div>
+        <div class="pipe-box before">Types, JSX components, minified bundles, <code>bindgen_*.rs</code>, and DOM <code>on*</code> polluted reports</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Top-level <code>counts</code> added, C/C++ names unwrapped, bundles skipped, dead-likely <code>−59%</code></div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Shared helpers<span>!875 !876</span></div>
+        <div class="pipe-box before">IP/SSRF, URL, redaction, AST depth, and path helpers were copied across crates</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">Unified across <code>core</code>, <code>library</code>, <code>code</code>, and <code>memory</code>; <code>21 → 5</code> duplicate groups</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Lean agent rules<span>#1163 !877</span></div>
+        <div class="pipe-box before">No script to measure always-injected vs on-demand instruction bytes before editing</div>
+        <div class="pipe-arrow" aria-hidden="true">→</div>
+        <div class="pipe-box after">New <code>audit-agent-context</code> skill (27 total) requires a failing violation check before trimming</div>
+      </div>
+    </div>
+  </div>
+  <div class="card footer-card">
+    <span><strong>Next:</strong> re-index existing JS/Python repos (e.g. <code>design-bank</code>, <code>Arkea</code>) to clear cached pre-<code>0.47.0</code> entries.</span>
+    <span><strong>Status:</strong> Release <code>v0.47.0</code> · Windows + Linux · signed locally.</span>
+  </div>
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--destructive':'#f85149','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--destructive':'#cf22e2','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
