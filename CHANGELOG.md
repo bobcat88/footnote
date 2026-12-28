@@ -10,6 +10,8 @@ section is also its GitHub release notes.
 ### Changed
 
 - **Unused search prototypes removed:** deleted the unshipped `shadow` and `SnapshotCache` prototypes while keeping the live cache byte-estimate helpers (#1193).
+- **Benchmark comparisons:** session and performance comparisons refuse runs with different data, profiles, or models; `perf_bench.py compare --allow-mismatch` overrides the performance check (#1236).
+- **Curated skills:** skills no longer depend on Footnote-only paths or tools (#1237).
 
 ### Fixed
 
@@ -21,6 +23,15 @@ section is also its GitHub release notes.
 - **Uninstall cleanup:** uninstall removes logon tasks registered with forward slashes (#1228).
 - **Release safety:** GitLab releases go public only after every file is verified, valid v2 signatures are reused on `--resume`, and overwrites of differing public binaries are refused (#1229).
 - **Backlog & gate tooling:** backlog reports respect issue visibility (#1234), and `check.sh` creates `apps/launcher/dist` before clippy in fresh worktrees plus tightens stamp, hygiene, and opt-in feature checks (#1233).
+- **Launcher notifications:** each toast stays for its full time and stacked toasts no longer overlap (#1221).
+- **Inbox badge:** the count refreshes after status-only updates (#1222).
+- **Launcher layout:** the day log, repository list, and library rows no longer overlap in narrow windows (#1224).
+- **Launcher actions:** text typed while a memory saves is kept, each row stays locked until its own action ends, and switching projects clears the previous symbol (#1226).
+- **Benchmark tools:** Parquet datasets convert again, and `compare.py` rejects partial, mismatched, or altered receipts (#1235).
+- **Code map:** packages in folders named `app` or `lib` stay separate (#1206).
+- **Symbol lookup:** `Owner::name` is found beyond the first 100 matches, and `path::Owner::name` matches the owner precisely (#1204).
+- **Usage totals:** savings subtract retrieved output and count commands that grew, `cache-diagnose` uses synced prices, and Claude logs take the faster reader (#1217).
+- **Missed commands:** `gain --missed` counts `footnote run` as covered, reads subcommands after options such as `kubectl -n`, keeps `pnpm -w` subcommands, and refreshes when rules change (#1216).
 
 ## 0.47.1 - 2026-12-28
 
