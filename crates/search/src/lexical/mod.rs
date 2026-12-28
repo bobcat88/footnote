@@ -550,6 +550,8 @@ pub enum IndexState {
     Missing,
     /// Another thread or process holds its lock (a build or an extension).
     Building,
+    /// Its metadata could not be read or parsed (e.g. a corrupt `footnote.json`).
+    Unreadable,
 }
 
 impl IndexState {
@@ -560,6 +562,7 @@ impl IndexState {
             Self::Stale => "stale",
             Self::Missing => "missing",
             Self::Building => "building",
+            Self::Unreadable => "unreadable",
         }
     }
 }
@@ -603,8 +606,9 @@ pub fn index_state(c: &Connection) -> Result<Option<IndexState>> {
         match read_built_with(&dir, leaf_no_link, db_identity(c)?) {
             Ok(MetaState::Ready(built)) if built >= seq => IndexState::Built,
             Ok(MetaState::Ready(_) | MetaState::Stale) => IndexState::Stale,
-            // A corrupt index is rebuilt by the next build, like an absent one.
-            Ok(MetaState::Absent | MetaState::Incomplete) | Err(_) => IndexState::Missing,
+            Ok(MetaState::Absent | MetaState::Incomplete) => IndexState::Missing,
+            // A corrupt or unreadable `footnote.json` is reported as unreadable, not missing.
+            Err(_) => IndexState::Unreadable,
         },
     ))
 }

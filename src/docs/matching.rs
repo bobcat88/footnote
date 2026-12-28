@@ -385,8 +385,9 @@ fn read_corpus(db: &Path) -> (CorpusMeta, bool) {
     let keep = pages.is_ok()
         && counts.is_ok()
         && match &index {
-            Ok(Some(crate::lexical::IndexState::Building)) => false,
-            // Also what an unreadable `footnote.json` reads as, which may pass.
+            Ok(Some(
+                crate::lexical::IndexState::Building | crate::lexical::IndexState::Unreadable,
+            )) => false,
             Ok(Some(crate::lexical::IndexState::Missing)) => {
                 !suffixed(db, ".tantivy").join("footnote.json").exists()
             }
@@ -757,5 +758,22 @@ mod tests {
         assert_eq!(out["docs"][0]["quarantined"], 0);
         assert!(out["docs"][0].get("quarantined_pages").is_none());
         remove_dir_link(&pages);
+    }
+
+    #[test]
+    fn corrupt_index_meta_lists_as_unreadable_and_is_not_cached() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let db = corpus(state, "one");
+        let meta = suffixed(&db, ".tantivy").join("footnote.json");
+        std::fs::write(&meta, b"{not json").unwrap();
+        settle();
+        assert_eq!(row(&list(state).unwrap(), "one")["index"], "unreadable");
+        let after_first = opens(&db);
+        assert_eq!(row(&list(state).unwrap(), "one")["index"], "unreadable");
+        assert!(
+            opens(&db) > after_first,
+            "unreadable index state must not be cached"
+        );
     }
 }

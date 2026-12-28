@@ -390,6 +390,21 @@ fn index_state_reads_without_building() {
     let mem = Connection::open_in_memory().unwrap();
     assert_eq!(index_state(&mem).unwrap(), None, "in-memory: no index");
 }
+/// #1191: a corrupt `footnote.json` reports `IndexState::Unreadable` instead of `Missing`.
+#[test]
+fn corrupt_meta_reports_unreadable_index_state() {
+    let t = tempfile::tempdir().unwrap();
+    let c = db(t.path());
+    let dir = t.path().join("k.db.tantivy");
+    c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+        .unwrap();
+    sync(&c).unwrap();
+    assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+    fs::write(dir.join(META), b"{not json").unwrap();
+    let state = index_state(&c).unwrap();
+    assert_eq!(state, Some(IndexState::Unreadable));
+    assert_eq!(state.unwrap().as_str(), "unreadable");
+}
 /// #425: an orphan index at the `.part` name goes only under its lock, and only while `<db>.part` is gone.
 #[test]
 fn orphans_are_removed_only_under_their_lock() {

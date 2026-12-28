@@ -508,7 +508,6 @@ fn ranked_hits(
         let ids: Vec<_> = ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
         let mut rest_start = 0usize;
         if !agg_done && agg_source {
-            agg_done = true;
             let mut live: Vec<(i64, String, f64)> = Vec::with_capacity(crate::lexical::K_RERANK);
             while rest_start < ids.len() && live.len() < crate::lexical::K_RERANK {
                 let need = crate::lexical::K_RERANK - live.len();
@@ -530,6 +529,7 @@ fn ranked_hits(
                 }
                 rest_start += consumed;
             }
+            agg_done = !live.is_empty();
             let beta = crate::lexical::SECONDARY_CHUNK_BETA;
             let mut groups: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
             for (id, path, score) in live {
@@ -735,5 +735,44 @@ mod tests {
             .lexical_recall(&c, "aurora beacon", 2)
             .unwrap();
         assert_eq!(raw.hits[0].id, b_only);
+    }
+
+    /// #1191: when the first Tantivy window holds only deleted chunks, source aggregation still runs
+    /// on the wider window that finds live chunks.
+    #[test]
+    fn per_source_aggregation_survives_empty_first_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&dir.path().join("empty_win.db"), true).unwrap();
+        let dead = source(&c, "dead.md");
+        let tx = c.unchecked_transaction().unwrap();
+        for _ in 0..120 {
+            chunk(&tx, dead, "aurora beacon aurora beacon aurora beacon");
+        }
+        tx.commit().unwrap();
+        let src_a = source(&c, "multi.md");
+        let a_best = chunk(&c, src_a, "aurora beacon aurora beacon signal notes");
+        let _a_second = chunk(&c, src_a, "aurora beacon context summary");
+        let _a_third = chunk(&c, src_a, "aurora beacon follow up detail");
+        let src_b = source(&c, "single.md");
+        let b_only = chunk(&c, src_b, "aurora beacon aurora beacon aurora");
+        assert!(crate::lexical::sync(&c).unwrap().is_some());
+        c.execute("DELETE FROM chunks WHERE source_id=?1", [dead])
+            .unwrap();
+
+        WINDOWS.take();
+        let per_src = Filters {
+            per_source: Some(1),
+            ..Filters::default()
+        }
+        .lexical_recall(&c, "aurora beacon", 2)
+        .unwrap();
+        let windows = WINDOWS.take();
+        assert!(
+            windows.len() >= 2,
+            "expected widening past first window, got {windows:?}"
+        );
+        assert_eq!(per_src.mode, "lexical_bm25");
+        let per_src_ids: Vec<i64> = per_src.hits.iter().map(|h| h.id).collect();
+        assert_eq!(per_src_ids, vec![a_best, b_only]);
     }
 }
