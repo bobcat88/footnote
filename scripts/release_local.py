@@ -1309,6 +1309,44 @@ def verify_gguf_runtime_versions(
     return verified
 
 
+def _sig_is_reusable_v2(
+    sign_script: Path,
+    version: str,
+    artifact: Path,
+    *,
+    root: Path,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Return True if `<artifact>.sig` is a valid footnote-sig-v2 signature for `artifact` and `version`."""
+    sig_path = artifact.with_name(artifact.name + ".sig")
+    if not sig_path.is_file():
+        return False
+    try:
+        first_line = sig_path.read_bytes().splitlines()[0]
+    except (OSError, IndexError):
+        return False
+    if first_line != b"footnote-sig-v2":
+        return False
+    proc = _run(
+        [
+            sys.executable,
+            str(sign_script),
+            "--verify",
+            "--pubkey",
+            RELEASE_PUBLIC_KEY,
+            "--version",
+            version,
+            "--file",
+            str(artifact),
+        ],
+        cwd=root,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+    return proc.returncode == 0
+
+
 def package_and_sign(
     root: Path,
     version: str,
@@ -1316,6 +1354,7 @@ def package_and_sign(
     key_file: Path,
     *,
     dry_run: bool,
+    resume: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     gguf_probe_fn: Callable[[Path, Path], str] | None = None,
 ) -> list[Path]:
@@ -1362,20 +1401,38 @@ def package_and_sign(
         all_assets.append(manifest_path)
         to_sign.append(manifest_path)
 
-    file_args: list[str] = []
-    for artifact in to_sign:
-        file_args.extend(["--file", str(artifact)])
-
-    _run(
-        [sys.executable, str(sign_script), "--key-file", str(resolved_key), "--version", version, *file_args],
-        cwd=root,
-        runner=runner,
+    need_sign = (
+        [
+            artifact
+            for artifact in to_sign
+            if not _sig_is_reusable_v2(sign_script, version, artifact, root=root, runner=runner)
+        ]
+        if resume
+        else list(to_sign)
     )
-    _run(
-        [sys.executable, str(sign_script), "--verify", "--pubkey", RELEASE_PUBLIC_KEY, "--version", version, *file_args],
-        cwd=root,
-        runner=runner,
-    )
+    if need_sign:
+        file_args: list[str] = []
+        for artifact in need_sign:
+            file_args.extend(["--file", str(artifact)])
+        _run(
+            [sys.executable, str(sign_script), "--key-file", str(resolved_key), "--version", version, *file_args],
+            cwd=root,
+            runner=runner,
+        )
+        _run(
+            [
+                sys.executable,
+                str(sign_script),
+                "--verify",
+                "--pubkey",
+                RELEASE_PUBLIC_KEY,
+                "--version",
+                version,
+                *file_args,
+            ],
+            cwd=root,
+            runner=runner,
+        )
 
     for artifact in to_sign:
         sig_path = artifact.with_name(artifact.name + ".sig")
@@ -1512,6 +1569,16 @@ def claim_publisher(
         raise ReleaseError(f"cannot claim {tag}: {(put.stderr or put.stdout).strip()}")
 
 
+def _gitlab_asset_link(version: str, name: str) -> dict[str, str]:
+    kind = "other" if name.endswith((".sha256", ".sig", ".sum", ".json")) else "package"
+    return {
+        "name": name,
+        "url": f"{GENERIC_PACKAGE_URL}/{version}/{name}",
+        "direct_asset_path": f"/{name}",
+        "link_type": kind,
+    }
+
+
 def _publish_gitlab_release(
     root: Path,
     tag: str,
@@ -1523,22 +1590,28 @@ def _publish_gitlab_release(
     max_attempts: int = GITLAB_UPLOAD_ATTEMPTS,
     max_workers: int = GITLAB_UPLOAD_WORKERS,
 ) -> None:
-    """Upload each file to the generic package and link it from the release, as the CI `publish` job does and
-    github_bridge_release.py requires. A file is skipped only when GitLab already records its SHA-256."""
+    """Upload and verify all generic package files first, then create the GitLab release with all asset links
+    in one request (matching `.gitlab-ci.yml`). On an already-existing release, refuse to overwrite non-signature
+    assets with a different SHA-256 and repair any missing links."""
     version = tag.removeprefix("v")
     view = _run(["glab", "release", "view", tag], cwd=root, capture=True, check=False, runner=runner)
-    if view.returncode != 0:
-        _run(
-            ["glab", "release", "create", tag, "--name", tag, "--notes-file", str(notes_file)],
-            cwd=root,
-            runner=runner,
-        )
+    release_exists = view.returncode == 0
 
     def names_of(links: list[dict[str, object]]) -> set[str]:
         return {str(link.get("name")) for link in links if isinstance(link, dict)}
 
     remote = _gitlab_package_digests(root, version, runner=runner)
-    linked = names_of(_gitlab_release_links(root, tag, runner=runner))
+    if release_exists:
+        for asset in assets:
+            name = asset.name
+            if name.endswith(".sig") or name not in remote:
+                continue
+            local_digest = file_sha256(asset)
+            if remote[name] != local_digest:
+                raise ReleaseError(
+                    f"refusing to overwrite already-published asset {name} for GitLab release {tag}: "
+                    f"remote sha256 {remote[name]} != local {local_digest}"
+                )
 
     def attempt_until(what: str, send: Callable[[], subprocess.CompletedProcess[str]], done: Callable[[], bool]) -> None:
         for attempt in range(1, max_attempts + 1):
@@ -1558,7 +1631,7 @@ def _publish_gitlab_release(
                 )
             sleep_fn(2 * attempt)
 
-    def publish_one(asset: Path) -> None:
+    def upload_one(asset: Path) -> None:
         name = asset.name
         digest = file_sha256(asset)
         if remote.get(name) != digest:
@@ -1567,33 +1640,78 @@ def _publish_gitlab_release(
                 lambda: _put_package_file(root, version, asset, name, runner=runner),
                 lambda: _gitlab_package_digests(root, version, runner=runner).get(name) == digest,
             )
-        if name in linked:
-            return
-        kind = "other" if name.endswith((".sha256", ".sig", ".sum", ".json")) else "package"
-        link_cmd = [
-            "glab", "api", "--method", "POST",
-            f"projects/{GITLAB_PROJECT_ID}/releases/{tag}/assets/links",
-            "-f", f"name={name}",
-            "-f", f"url={GENERIC_PACKAGE_URL}/{version}/{name}",
-            "-f", f"direct_asset_path=/{name}",
-            "-f", f"link_type={kind}",
-        ]
-        attempt_until(
-            f"linking {name}",
-            lambda: _run(link_cmd, cwd=root, capture=True, check=False, runner=runner),
-            lambda: name in names_of(_gitlab_release_links(root, tag, runner=runner)),
-        )
+
+    if assets:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(assets)))) as pool:
+            for fut in concurrent.futures.as_completed([pool.submit(upload_one, asset) for asset in assets]):
+                fut.result()
+
+        remote = _gitlab_package_digests(root, version, runner=runner)
+        wrong = sorted(a.name for a in assets if remote.get(a.name) != file_sha256(a))
+        if wrong:
+            raise ReleaseError(f"GitLab package {version} digest mismatch: {wrong}")
+
+    if not release_exists:
+        payload = {
+            "tag_name": tag,
+            "name": tag,
+            "description": notes_file.read_text(encoding="utf-8"),
+            "assets": {"links": [_gitlab_asset_link(version, asset.name) for asset in assets]},
+        }
+        with tempfile.TemporaryDirectory(prefix="footnote-gitlab-release-") as tmp:
+            payload_file = Path(tmp) / "release.json"
+            payload_file.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+            attempt_until(
+                "creating release",
+                lambda: _run(
+                    [
+                        "glab",
+                        "api",
+                        "--method",
+                        "POST",
+                        f"projects/{GITLAB_PROJECT_ID}/releases",
+                        "--header",
+                        "Content-Type: application/json",
+                        "--input",
+                        str(payload_file),
+                    ],
+                    cwd=root,
+                    capture=True,
+                    check=False,
+                    runner=runner,
+                ),
+                lambda: _run(["glab", "release", "view", tag], cwd=root, capture=True, check=False, runner=runner).returncode
+                == 0,
+            )
+    elif assets:
+        linked = names_of(_gitlab_release_links(root, tag, runner=runner))
+
+        def link_one(asset: Path) -> None:
+            name = asset.name
+            if name in linked:
+                return
+            link = _gitlab_asset_link(version, name)
+            link_cmd = [
+                "glab", "api", "--method", "POST",
+                f"projects/{GITLAB_PROJECT_ID}/releases/{tag}/assets/links",
+                "-f", f"name={link['name']}",
+                "-f", f"url={link['url']}",
+                "-f", f"direct_asset_path={link['direct_asset_path']}",
+                "-f", f"link_type={link['link_type']}",
+            ]
+            attempt_until(
+                f"linking {name}",
+                lambda: _run(link_cmd, cwd=root, capture=True, check=False, runner=runner),
+                lambda: name in names_of(_gitlab_release_links(root, tag, runner=runner)),
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(assets)))) as pool:
+            for fut in concurrent.futures.as_completed([pool.submit(link_one, asset) for asset in assets]):
+                fut.result()
 
     if not assets:
         return
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(assets)))) as pool:
-        for fut in concurrent.futures.as_completed([pool.submit(publish_one, asset) for asset in assets]):
-            fut.result()
 
-    remote = _gitlab_package_digests(root, version, runner=runner)
-    wrong = sorted(a.name for a in assets if remote.get(a.name) != file_sha256(a))
-    if wrong:
-        raise ReleaseError(f"GitLab package {version} digest mismatch: {wrong}")
     links = _gitlab_release_links(root, tag, runner=runner)
     expected = {asset.name for asset in assets}
     names = [link.get("name") for link in links if isinstance(link, dict)]
@@ -1905,7 +2023,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not reuse:
                 write_build_manifest(out_dir, version, head_commit(ROOT))
 
-        assets = package_and_sign(ROOT, version, out_dir, args.key_file, dry_run=args.dry_run)
+        assets = package_and_sign(ROOT, version, out_dir, args.key_file, dry_run=args.dry_run, resume=args.resume)
 
         if args.install_local and not args.dry_run:
             installed_engine = install_local.default_install_dir() / install_local.exe_name_for_platform()
