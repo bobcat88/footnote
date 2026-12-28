@@ -267,7 +267,7 @@ python scripts/eval_fr_en_memory.py --mode both
 # L1 / L2: Library test-split benchmark and paired bootstrap comparison (requires local models)
 python bench/run.py syntec shipped-ensemble-mcp
 python bench/run.py alloprof shipped-ensemble-mcp
-python bench/compare.py <receipt-a.json> <receipt-b.json>
+python bench/compare.py <dataset> <receipt-a.rankings.json.gz> <receipt-b.rankings.json.gz>
 
 # LIB-46: Dynamic pdfium-render digital PDF extraction vs Python fallback (#109)
 FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-library bench_pdf_extraction -- --ignored --nocapture

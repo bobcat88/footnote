@@ -123,6 +123,32 @@ def load_syntec(name: str) -> tuple[dict, dict, dict]:
     return corpus, queries, qrels
 
 
+def convert_parquet(src: Path, out: Path) -> dict[str, int]:
+    """Convert an MTEB-style parquet retrieval dataset (corpus/queries/qrels) to BEIR-style JSONL/TSV."""
+    import pyarrow.parquet as pq
+
+    def rows(sub: str):
+        return pq.read_table(next((src / sub).glob("*.parquet"))).to_pylist()
+
+    out.mkdir(parents=True, exist_ok=True)
+    corpus_rows = rows("corpus")
+    query_rows = rows("queries")
+    qrel_rows = rows("qrels")
+    with (out / "corpus.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+        for r in corpus_rows:
+            f.write(json.dumps({"_id": r["_id"], "title": r.get("title") or "", "text": r.get("text") or ""}, ensure_ascii=False) + "\n")
+    with (out / "queries.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+        for r in query_rows:
+            f.write(json.dumps({"_id": r["_id"], "text": r["text"]}, ensure_ascii=False) + "\n")
+    with (out / "qrels.tsv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f, delimiter="\t", lineterminator="\n")
+        for r in qrel_rows:
+            w.writerow([r["query-id"], r["corpus-id"], int(r["score"])])
+    counts = {"corpus": len(corpus_rows), "queries": len(query_rows), "qrels": len(qrel_rows)}
+    print("converted", counts)
+    return counts
+
+
 def load_mteb_parquet(name: str) -> tuple[dict, dict, dict]:
     """BEIR-style parquet (corpus/queries/qrels). Converted once with pyarrow in a throw-away uv environment."""
     import subprocess
@@ -131,8 +157,8 @@ def load_mteb_parquet(name: str) -> tuple[dict, dict, dict]:
     marker = out / ".done"
     if not marker.exists():
         out.mkdir(exist_ok=True)
-        subprocess.run(["uv", "run", "--no-project", "--with", "pyarrow", "python", "-I", str(HERE / "convert_parquet.py"),
-                        str(folder), str(out)], check=True)
+        subprocess.run(["uv", "run", "--no-project", "--with", "pyarrow", "python", "-I", str(Path(__file__).resolve()),
+                        "--convert-parquet", str(folder), str(out)], check=True)
         marker.write_text("ok")
     lock = read_lock()
     lock[name].setdefault("converted_sha256", {})
@@ -234,11 +260,14 @@ def _load_flat(name: str) -> tuple[dict, dict, dict]:
     if kind == "mteb_parquet":
         return load_mteb_parquet(name)
     if kind == "longmemeval":
-        raise SystemExit("longmemeval has per-question haystacks: use run_lme.py (it calls load_longmemeval)")
+        raise SystemExit("longmemeval has per-question haystacks: use scripts/session_bench.py (it calls load_longmemeval)")
     raise SystemExit(f"unknown dataset kind {kind}")
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--convert-parquet":
+        convert_parquet(Path(sys.argv[2]), Path(sys.argv[3]))
+        raise SystemExit(0)
     for dataset in sys.argv[1:] or DATASETS:
         if DATASETS[dataset]["kind"] == "longmemeval":
             questions = load_longmemeval(dataset)

@@ -40,6 +40,8 @@ site/node_modules/
 
 # Local review evidence: QLoop passes, critic screenshots, mockups. Never committed.
 /review/
+# Local benchmark receipts (immutable, never committed)
+/bench/receipts/
 # Agent worktrees
 /.claude/worktrees/
 
