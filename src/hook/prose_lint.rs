@@ -218,7 +218,13 @@ pub(super) fn handle_post_tool_edit(
         return Ok(None);
     }
     let mut alloc = TurnAllocator::new(event_cap);
-    alloc.push_block(TurnSection::ProseLint, PROSE_LINT_SCORE, 0, text.clone());
+    alloc.push_keyed_block(
+        TurnSection::ProseLint,
+        PROSE_LINT_SCORE,
+        0,
+        Some(key.clone()),
+        text.clone(),
+    );
     let allocated = if e.has_session_id {
         crate::state::ensure_private_dir(&dir)?;
         let project = project_of_repo(&e.cwd, e.repo());
@@ -804,7 +810,7 @@ fn mask_inline_code_and_urls(line: &str) -> String {
             let (marker, body) = rest.split_at(ticks);
             let span_len = body.find(marker).map_or(ticks, |e| e + 2 * ticks);
             let (span, after) = rest.split_at_checked(span_len).unwrap_or((rest, ""));
-            out.extend(span.chars().map(|_| ' '));
+            out.extend(std::iter::repeat_n(' ', span.len()));
             rest = after;
             continue;
         }
@@ -813,7 +819,7 @@ fn mask_inline_code_and_urls(line: &str) -> String {
                 .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | '>' | '"' | ']'))
                 .unwrap_or(rest.len());
             let (span, after) = rest.split_at_checked(end).unwrap_or((rest, ""));
-            out.extend(span.chars().map(|_| ' '));
+            out.extend(std::iter::repeat_n(' ', span.len()));
             rest = after;
             continue;
         }

@@ -14,7 +14,7 @@ use super::{
     context,
     delivery::{
         SharedDeliverySync, TurnIntent, load_session, resolve_turn_state, safe_session_id,
-        save_session_preserving_delivery, session_path,
+        save_session_branch_if_unset, save_session_recording_branch, session_path,
     },
     git::{
         HeadState, Repo, RepoFacts, git_run_raw, is_valid_oid, project_of_repo, quick_git_timeout,
@@ -490,12 +490,10 @@ pub(super) fn handle_post_tool_branch_switch(
         .is_some_and(|prev| prev != current_hash);
     if !switched {
         if st.branch_hash.is_none() {
-            st.branch_hash = Some(current_hash);
-            save_session_preserving_delivery(&dir, &path, &mut st)?;
+            save_session_branch_if_unset(&dir, &path, &mut st, current_hash)?;
         }
         return Ok(None);
     }
-    st.branch_hash = Some(current_hash);
     let ceiling = s.host_turn_budget();
     let cue_budget = if s.turn_budget_chars > 0 {
         s.turn_budget_chars
@@ -507,7 +505,7 @@ pub(super) fn handle_post_tool_branch_switch(
     .min(ceiling);
     let intent = TurnIntent::from_tool_event(e, &st);
     if resolve_turn_state(Some(&st), &intent, ceiling, cue_budget).effective_budget == 0 {
-        save_session_preserving_delivery(&dir, &path, &mut st)?;
+        save_session_recording_branch(&dir, &path, &mut st, current_hash)?;
         note_recall_outcome(
             s,
             &dir,
@@ -524,7 +522,7 @@ pub(super) fn handle_post_tool_branch_switch(
     let Some((title, hits)) =
         collect_branch_cue_candidates(&dir, s, &db, None, &project, &session_id, facts, &st.shown)?
     else {
-        save_session_preserving_delivery(&dir, &path, &mut st)?;
+        save_session_recording_branch(&dir, &path, &mut st, current_hash)?;
         return Ok(None);
     };
     let mut alloc = TurnAllocator::new(cue_budget);
@@ -560,7 +558,9 @@ pub(super) fn handle_post_tool_branch_switch(
         alloc,
         &[],
         true,
-        |_, _| {},
+        |st, _| {
+            st.branch_hash = Some(current_hash);
+        },
     )?;
     if allocated.memories.is_empty() {
         note_recall_outcome(

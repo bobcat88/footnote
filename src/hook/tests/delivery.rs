@@ -2958,3 +2958,371 @@ fn process_reset_failure_is_returned() {
     );
     assert_eq!(fs::read(session).unwrap(), before);
 }
+
+#[test]
+fn turn_event_starts_from_disk_and_skips_duplicate_keyed_blocks() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("memory-hook");
+    fs::create_dir_all(&dir).unwrap();
+    let path = session_path(&dir, "s-turn-event-merge");
+    let db = t.path().join("memory.db");
+
+    let capture: crate::fix_capture::Capture = serde_json::from_value(json!({
+        "source": "transcript",
+        "offset": 42,
+        "failed": []
+    }))
+    .unwrap();
+    let disk_st = Session {
+        turns: 3,
+        steps: 8,
+        asked_at: 1234,
+        handoff_asked: true,
+        skill_edit_asked: true,
+        scan_from: 777,
+        fix_capture: Some(capture),
+        branch_hash: Some("newer-branch".into()),
+        impact_shown: vec!["already-emitted".into()],
+        turn_key: Some("turn-1".into()),
+        turn_epoch: 1,
+        reset_epoch: 1,
+        ..Session::default()
+    };
+    write_session_unlocked(&dir, &path, &disk_st).unwrap();
+
+    // An overlapping tool hook loaded an older snapshot before Stop wrote the fields above.
+    let mut stale_st = Session {
+        turns: 3,
+        steps: 8,
+        asked_at: 0,
+        handoff_asked: false,
+        skill_edit_asked: false,
+        scan_from: 0,
+        fix_capture: None,
+        branch_hash: Some("older-branch".into()),
+        impact_shown: Vec::new(),
+        turn_key: Some("turn-1".into()),
+        turn_epoch: 1,
+        reset_epoch: 1,
+        ..Session::default()
+    };
+    let intent = TurnIntent::TurnEvent {
+        key: Some("turn-1".into()),
+        observed_reset_epoch: 1,
+        observed_turn_epoch: 1,
+        observed_turns: 3,
+    };
+    let mut alloc = TurnAllocator::new(2048);
+    alloc.push_keyed_block(
+        TurnSection::CodeDependents,
+        0.90,
+        0,
+        Some("already-emitted".into()),
+        "duplicate impact line".into(),
+    );
+    alloc.push_keyed_block(
+        TurnSection::CodeDependents,
+        0.80,
+        1,
+        Some("new-block".into()),
+        "fresh impact line".into(),
+    );
+    let sync = SharedDeliverySync::deferred("s-turn-event-merge");
+    let allocated = sync
+        .allocate_and_commit(
+            &dir,
+            &path,
+            &mut stale_st,
+            &db,
+            &intent,
+            2048,
+            2048,
+            alloc,
+            &[],
+            false,
+            |st, allocated| {
+                if allocated.text.contains("fresh impact line") {
+                    merge_impact_shown(&mut st.impact_shown, &["new-block".to_string()]);
+                }
+            },
+        )
+        .unwrap();
+
+    assert!(
+        !allocated.text.contains("duplicate impact line"),
+        "block already in disk.impact_shown must be skipped: {:?}",
+        allocated.text
+    );
+    assert!(
+        allocated.text.contains("fresh impact line"),
+        "new block must be emitted: {:?}",
+        allocated.text
+    );
+
+    let after = load_session(&path);
+    assert!(after.handoff_asked, "lost handoff_asked");
+    assert_eq!(after.asked_at, 1234, "lost asked_at");
+    assert!(after.skill_edit_asked, "lost skill_edit_asked");
+    assert_eq!(after.scan_from, 777, "lost scan_from");
+    assert!(after.fix_capture.is_some(), "lost fix_capture");
+    assert_eq!(
+        after.branch_hash.as_deref(),
+        Some("newer-branch"),
+        "overwrote newer branch_hash"
+    );
+    assert!(after.impact_shown.contains(&"already-emitted".to_string()));
+    assert!(after.impact_shown.contains(&"new-block".to_string()));
+    assert_eq!(after.turn_emitted_bytes, allocated.text.len() as u64);
+}
+
+#[test]
+fn save_session_preserving_and_recording_branch_hash() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("memory-hook");
+    fs::create_dir_all(&dir).unwrap();
+    let path = session_path(&dir, "s-branch-race");
+
+    let make_capture = || -> crate::fix_capture::Capture {
+        serde_json::from_value(json!({
+            "source": "transcript",
+            "offset": 42,
+            "failed": []
+        }))
+        .unwrap()
+    };
+    let disk_st = Session {
+        branch_hash: Some("newer".into()),
+        turns: 2,
+        reset_epoch: 1,
+        turn_epoch: 1,
+        handoff_asked: true,
+        asked_at: 1234,
+        skill_edit_asked: true,
+        scan_from: 777,
+        fix_capture: Some(make_capture()),
+        ..Session::default()
+    };
+    write_session_unlocked(&dir, &path, &disk_st).unwrap();
+
+    // Non-switching branch-init helper must keep disk's newer branch_hash and Stop's 5 fields.
+    let mut stale_init = Session {
+        branch_hash: None,
+        turns: 2,
+        reset_epoch: 1,
+        turn_epoch: 1,
+        ..Session::default()
+    };
+    save_session_branch_if_unset(&dir, &path, &mut stale_init, "initial".into()).unwrap();
+    let after_init = load_session(&path);
+    assert_eq!(after_init.branch_hash.as_deref(), Some("newer"));
+    assert!(after_init.handoff_asked, "lost handoff_asked");
+    assert_eq!(after_init.asked_at, 1234, "lost asked_at");
+    assert!(after_init.skill_edit_asked, "lost skill_edit_asked");
+    assert_eq!(after_init.scan_from, 777, "lost scan_from");
+    assert!(after_init.fix_capture.is_some(), "lost fix_capture");
+
+    // Non-branch-switch preserving save must keep disk's newer branch_hash.
+    let mut stale_st = Session {
+        branch_hash: Some("older".into()),
+        turns: 2,
+        reset_epoch: 1,
+        turn_epoch: 1,
+        handoff_asked: true,
+        asked_at: 1234,
+        skill_edit_asked: true,
+        scan_from: 777,
+        fix_capture: Some(make_capture()),
+        ..Session::default()
+    };
+    save_session_preserving_delivery(&dir, &path, &mut stale_st).unwrap();
+    let after_preserve = load_session(&path);
+    assert_eq!(after_preserve.branch_hash.as_deref(), Some("newer"));
+    assert!(after_preserve.handoff_asked, "lost handoff_asked");
+    assert_eq!(after_preserve.asked_at, 1234, "lost asked_at");
+    assert!(after_preserve.skill_edit_asked, "lost skill_edit_asked");
+    assert_eq!(after_preserve.scan_from, 777, "lost scan_from");
+    assert!(after_preserve.fix_capture.is_some(), "lost fix_capture");
+
+    // Explicit branch-switch save records the new branch_hash and preserves Stop's 5 fields.
+    let mut switch_st = Session {
+        branch_hash: Some("older".into()),
+        turns: 2,
+        reset_epoch: 1,
+        turn_epoch: 1,
+        ..Session::default()
+    };
+    save_session_recording_branch(&dir, &path, &mut switch_st, "switched".into()).unwrap();
+    let after_switch = load_session(&path);
+    assert_eq!(after_switch.branch_hash.as_deref(), Some("switched"));
+    assert!(after_switch.handoff_asked, "lost handoff_asked");
+    assert_eq!(after_switch.asked_at, 1234, "lost asked_at");
+    assert!(after_switch.skill_edit_asked, "lost skill_edit_asked");
+    assert_eq!(after_switch.scan_from, 777, "lost scan_from");
+    assert!(after_switch.fix_capture.is_some(), "lost fix_capture");
+
+    // Branch-init helper sets branch_hash when disk has None and preserves Stop's 5 fields.
+    let mut unset_disk = after_switch;
+    unset_disk.branch_hash = None;
+    write_session_unlocked(&dir, &path, &unset_disk).unwrap();
+    let mut stale_unset = Session {
+        branch_hash: None,
+        turns: 2,
+        reset_epoch: 1,
+        turn_epoch: 1,
+        ..Session::default()
+    };
+    save_session_branch_if_unset(&dir, &path, &mut stale_unset, "recorded".into()).unwrap();
+    let after_unset = load_session(&path);
+    assert_eq!(after_unset.branch_hash.as_deref(), Some("recorded"));
+    assert!(after_unset.handoff_asked, "lost handoff_asked");
+    assert_eq!(after_unset.asked_at, 1234, "lost asked_at");
+    assert!(after_unset.skill_edit_asked, "lost skill_edit_asked");
+    assert_eq!(after_unset.scan_from, 777, "lost scan_from");
+    assert!(after_unset.fix_capture.is_some(), "lost fix_capture");
+
+    // Stop ending the turn with a stale branch_hash must not revert the recorded branch_hash.
+    let mut stop_st = Session {
+        branch_hash: Some("older".into()),
+        turns: 2,
+        reset_epoch: 1,
+        turn_epoch: 1,
+        ..Session::default()
+    };
+    save_session_ending_turn(&dir, &path, &mut stop_st, 1, 1, 2).unwrap();
+    assert_eq!(load_session(&path).branch_hash.as_deref(), Some("recorded"));
+}
+
+#[test]
+fn adopt_post_reset_prefers_disk_branch_hash() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("memory-hook");
+    fs::create_dir_all(&dir).unwrap();
+    let path = session_path(&dir, "s-post-reset-branch");
+
+    let disk = Session {
+        branch_hash: Some("disk-new".into()),
+        reset_epoch: 2,
+        ..Session::default()
+    };
+    write_session_unlocked(&dir, &path, &disk).unwrap();
+
+    let mut stale = Session {
+        branch_hash: Some("stale".into()),
+        reset_epoch: 1,
+        ..Session::default()
+    };
+    save_session_preserving_delivery(&dir, &path, &mut stale).unwrap();
+    assert_eq!(stale.branch_hash.as_deref(), Some("disk-new"));
+    assert_eq!(load_session(&path).branch_hash.as_deref(), Some("disk-new"));
+}
+
+#[test]
+fn same_turn_pre_invocation_records_branch_hash_and_skips_repeat() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("agy-switch-repo");
+    let hooks = t.path().join("empty-hooks");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&hooks).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.display()))
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+
+    run_git(&["init", "-q", "-b", "main"]);
+    fs::write(repo.join("src/engine.rs"), "pub fn engine() {}\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "--no-gpg-sign", "-qm", "init"]);
+    run_git(&["checkout", "--no-guess", "-qb", "feat/agy-switch"]);
+    fs::write(
+        repo.join("src/engine.rs"),
+        "pub fn engine() { /* switched */ }\n",
+    )
+    .unwrap();
+    run_git(&["commit", "--no-gpg-sign", "-qam", "switch branch commit"]);
+    run_git(&["checkout", "-q", "main"]);
+
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "Branch feat/agy-switch rule: keep engine switch safe.",
+                    "kind": "fact",
+                    "scope": "agy-switch-repo",
+                    "observed_at": "2026-11-26",
+                    "code": ["src/engine.rs"],
+                    "tags": ["locked"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+
+    let settings = Settings {
+        resident: false,
+        clean_days: 0,
+        ..Default::default()
+    };
+    let prompt = "Check quartz unrelated topic";
+    let ev = || {
+        json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "s-agy-switch",
+            "cwd": repo.to_string_lossy(),
+            "lastUserInput": prompt
+        })
+    };
+
+    // First invocation on main records main's branch_hash and the prompt hash.
+    let _ = handle(&state, &settings, &ev()).unwrap();
+    let path = session_path(&state.join("memory-hook"), "s-agy-switch");
+    let main_hash = load_session(&path).branch_hash.expect("main branch_hash");
+
+    // Switch branch and send a same-turn PreInvocation.
+    run_git(&["checkout", "-q", "feat/agy-switch"]);
+    let switched_resp = handle(&state, &settings, &ev()).unwrap();
+    let switched_ctx = switched_resp
+        .as_ref()
+        .and_then(|v| v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str())
+        .unwrap_or("");
+    assert!(
+        switched_ctx.contains("feat/agy-switch"),
+        "expected branch cue on same-turn PreInvocation after switch: {switched_resp:?}"
+    );
+    let new_hash = load_session(&path)
+        .branch_hash
+        .expect("switched branch_hash");
+    assert_ne!(new_hash, main_hash, "branch_hash must update to new branch");
+
+    // Next same-turn PreInvocation on the same branch must not repeat the cue.
+    let repeat_resp = handle(&state, &settings, &ev()).unwrap();
+    assert!(
+        repeat_resp.is_none(),
+        "next same-turn PreInvocation must not repeat branch cue: {repeat_resp:?}"
+    );
+    assert_eq!(
+        load_session(&path).branch_hash.as_deref(),
+        Some(new_hash.as_str())
+    );
+}

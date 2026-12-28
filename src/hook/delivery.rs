@@ -515,15 +515,36 @@ impl SharedDeliverySync {
             let skip_doc_hints = false;
             let skip_guardrail = !st.guardrail_shown.is_empty()
                 || disk.as_ref().is_some_and(|d| !d.guardrail_shown.is_empty());
+            let mut exclude_block_keys: Vec<String> = st.impact_shown.clone();
+            if let Some(d) = disk.as_ref() {
+                for key in &d.impact_shown {
+                    if !exclude_block_keys.contains(key) {
+                        exclude_block_keys.push(key.clone());
+                    }
+                }
+            }
 
-            let allocated = alloc.allocate_with_budget_excluding(
+            let allocated = alloc.allocate_with_budget_excluding_blocks(
                 resolved.effective_budget,
                 &exclude_ids,
                 skip_doc_hints,
                 skip_guardrail,
+                &exclude_block_keys,
             );
             if allocated.text.is_empty() && !save_on_empty {
                 return Ok(allocated);
+            }
+
+            let is_turn_event = matches!(intent, TurnIntent::TurnEvent { .. });
+            let preserved_delivery = disk.as_mut().and_then(|d| d.delivery.take());
+            if is_turn_event && let Some(disk_st) = disk.take() {
+                let prev_turns = st.turns;
+                let prev_steps = st.steps;
+                let prev_subagent = st.subagent;
+                *st = disk_st;
+                st.turns = st.turns.max(prev_turns);
+                st.steps = st.steps.max(prev_steps);
+                st.subagent |= prev_subagent;
             }
 
             for (_, m, delivered) in &allocated.memories {
@@ -560,20 +581,18 @@ impl SharedDeliverySync {
                 .already_emitted
                 .saturating_add(allocated.text.len() as u64);
 
-            if let Some(ref disk_st) = disk {
+            if !is_turn_event && let Some(ref disk_st) = disk {
                 merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
                 merge_concurrent_session_fields(st, disk_st);
-                st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
-            } else {
-                st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
             }
+            st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
 
             match primary {
                 None => {
                     st.delivery = if self.clear_delivery {
                         None
                     } else {
-                        disk.and_then(|d| d.delivery)
+                        preserved_delivery
                     };
                 }
                 Some((b, _)) if !b.is_process() => {
@@ -596,7 +615,7 @@ impl SharedDeliverySync {
                     st.delivery = merged_delivery;
                 }
                 Some(_) => {
-                    st.delivery = disk.and_then(|d| d.delivery);
+                    st.delivery = preserved_delivery;
                 }
             }
             write_session_unlocked(dir, path, st)?;
@@ -817,7 +836,7 @@ fn adopt_post_reset_session_fields(st: &mut Session, disk: &Session) {
     st.turn_emitted_bytes = disk.turn_emitted_bytes;
     st.turn_epoch = disk.turn_epoch;
     st.reset_epoch = disk.reset_epoch;
-    if st.branch_hash.is_none() {
+    if disk.branch_hash.is_some() {
         st.branch_hash = disk.branch_hash.clone();
     }
 }
@@ -864,9 +883,50 @@ pub(super) fn save_session_preserving_delivery(
             st.turn_key = disk.turn_key.clone();
             st.turn_emitted_bytes = disk.turn_emitted_bytes;
             st.turn_epoch = disk.turn_epoch;
+            if disk.branch_hash.is_some() {
+                st.branch_hash = disk.branch_hash.clone();
+            }
         },
         |_| {},
     )
+}
+
+fn save_session_branch_only(
+    dir: &Path,
+    path: &Path,
+    st: &mut Session,
+    branch_hash: String,
+    overwrite: bool,
+) -> Result<()> {
+    let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+    if path.try_exists()? {
+        let mut disk = load_session_unlocked(path)?;
+        if overwrite || disk.branch_hash.is_none() {
+            disk.branch_hash = Some(branch_hash);
+        }
+        *st = disk;
+    } else {
+        st.branch_hash = Some(branch_hash);
+    }
+    write_session_unlocked(dir, path, st)
+}
+
+pub(super) fn save_session_recording_branch(
+    dir: &Path,
+    path: &Path,
+    st: &mut Session,
+    branch_hash: String,
+) -> Result<()> {
+    save_session_branch_only(dir, path, st, branch_hash, true)
+}
+
+pub(super) fn save_session_branch_if_unset(
+    dir: &Path,
+    path: &Path,
+    st: &mut Session,
+    branch_hash: String,
+) -> Result<()> {
+    save_session_branch_only(dir, path, st, branch_hash, false)
 }
 
 pub(super) fn save_session_ending_turn(
@@ -883,6 +943,9 @@ pub(super) fn save_session_ending_turn(
         st,
         Some(observed_reset_epoch),
         |st, disk| {
+            if disk.branch_hash.is_some() {
+                st.branch_hash = disk.branch_hash.clone();
+            }
             if observed_turns < disk.turns || observed_turn_epoch < disk.turn_epoch {
                 st.turn_prompt_hash = disk.turn_prompt_hash.clone();
                 st.turn_key = disk.turn_key.clone();

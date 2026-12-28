@@ -739,3 +739,36 @@ fn prose_lint_does_not_repeat_identical_findings_within_a_turn() {
     );
     assert_eq!(next, first);
 }
+
+#[test]
+fn prose_lint_compute_column_tracks_multibyte_utf8_in_code_and_urls() {
+    // Multibyte inline code at start before finding.
+    let line_start = "`é` delve here";
+    let expected_start = line_start[..line_start.find("delve").unwrap()]
+        .chars()
+        .count()
+        + 1;
+    assert_eq!(
+        compute_column("P2-ai-word", "replace delve", line_start),
+        expected_start
+    );
+
+    // Multibyte inline code in middle before em-dash.
+    let line_mid = "See `café` — done";
+    let expected_mid = line_mid[..line_mid.find('\u{2014}').unwrap()]
+        .chars()
+        .count()
+        + 1;
+    assert_eq!(compute_column("P6-dash", "em dash", line_mid), expected_mid);
+
+    // URL with accented UTF-8 characters before finding, plus multibyte inline code at end.
+    let line_url = "Read https://example.com/café/résumé to leverage `日本語`";
+    let expected_url = line_url[..line_url.find("leverage").unwrap()]
+        .chars()
+        .count()
+        + 1;
+    assert_eq!(
+        compute_column("P2-ai-word", "replace leverage", line_url),
+        expected_url
+    );
+}

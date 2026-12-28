@@ -1126,14 +1126,21 @@ fn handle_pre_tool_edit(
             fit,
         );
     }
-    if let Some((line, _)) = &dependents_line {
-        alloc.push_block(TurnSection::CodeDependents, 0.85, 0, line.clone());
+    if let Some((line, key)) = &dependents_line {
+        alloc.push_keyed_block(
+            TurnSection::CodeDependents,
+            0.85,
+            0,
+            Some(key.clone()),
+            line.clone(),
+        );
     }
-    for (rank, (line, _)) in impact_lines.iter().enumerate() {
-        alloc.push_block(
+    for (rank, (line, key)) in impact_lines.iter().enumerate() {
+        alloc.push_keyed_block(
             TurnSection::CodeDependents,
             0.85 - (rank as f64) * 0.01,
             rank,
+            Some(key.clone()),
             line.clone(),
         );
     }

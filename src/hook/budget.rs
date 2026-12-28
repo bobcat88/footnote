@@ -800,6 +800,7 @@ pub(super) enum CandidatePayload {
         value: Value,
     },
     Block {
+        key: Option<String>,
         text: String,
     },
 }
@@ -965,6 +966,17 @@ impl TurnAllocator {
         tie_rank: usize,
         text: String,
     ) {
+        self.push_keyed_block(section, score, tie_rank, None, text);
+    }
+
+    pub(super) fn push_keyed_block(
+        &mut self,
+        section: TurnSection,
+        score: f64,
+        tie_rank: usize,
+        key: Option<String>,
+        text: String,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -972,7 +984,7 @@ impl TurnAllocator {
             section,
             score,
             tie_rank,
-            payload: CandidatePayload::Block { text },
+            payload: CandidatePayload::Block { key, text },
         });
     }
 
@@ -1042,11 +1054,30 @@ impl TurnAllocator {
     #[cfg_attr(not(feature = "library"), allow(unused_variables))]
     #[must_use]
     pub(super) fn allocate_with_budget_excluding(
+        self,
+        budget_bytes: usize,
+        exclude_memory_ids: &[i64],
+        skip_doc_hints: bool,
+        skip_guardrail: bool,
+    ) -> AllocatedTurn {
+        self.allocate_with_budget_excluding_blocks(
+            budget_bytes,
+            exclude_memory_ids,
+            skip_doc_hints,
+            skip_guardrail,
+            &[],
+        )
+    }
+
+    #[cfg_attr(not(feature = "library"), allow(unused_variables))]
+    #[must_use]
+    pub(super) fn allocate_with_budget_excluding_blocks(
         mut self,
         budget_bytes: usize,
         exclude_memory_ids: &[i64],
         skip_doc_hints: bool,
         skip_guardrail: bool,
+        exclude_block_keys: &[String],
     ) -> AllocatedTurn {
         if budget_bytes == 0 {
             return AllocatedTurn::empty();
@@ -1169,7 +1200,12 @@ impl TurnAllocator {
                         list.pop();
                     }
                 }
-                CandidatePayload::Block { text } => {
+                CandidatePayload::Block { key, text } => {
+                    if let Some(k) = key.as_deref()
+                        && exclude_block_keys.iter().any(|seen| seen == k)
+                    {
+                        continue;
+                    }
                     let entry = selected.entry(cand.section).or_default();
                     entry.push(SelectedItem::Block {
                         tie_rank: cand.tie_rank,

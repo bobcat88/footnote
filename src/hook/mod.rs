@@ -1605,7 +1605,7 @@ fn handle_prompt_submit_with_model(
         }
     };
     let mut alloc = TurnAllocator::new(ceiling);
-    let (had_branch_candidates, branch_candidate_ids) =
+    let (had_branch_candidates, branch_candidate_ids, observed_branch_hash) =
         push_switched_branch_cue(env, st, &mut alloc)?;
     let mut recall_reason: Option<&'static str> = None;
     let mut recall_candidates_present = false;
@@ -1685,6 +1685,9 @@ fn handle_prompt_submit_with_model(
         );
     }
     let prompt_on_alloc = |st: &mut Session, allocated: &AllocatedTurn| {
+        if let Some(hash) = observed_branch_hash.as_deref() {
+            st.branch_hash = Some(hash.to_string());
+        }
         if allocated.diff_slice_selected {
             st.diff_slice_shown = true;
         }
@@ -1777,12 +1780,13 @@ fn prompt_same_turn(e: &Event, st: &mut Session, db: &Path) -> bool {
 }
 
 /// On a prompt after a branch switch, pushes the new branch's cue and records the branch hash. Returns whether the
-/// cue had candidates and their ids, which recall then leaves out.
+/// cue had candidates, their ids (which recall then leaves out), and the observed branch hash when the repo was
+/// inspected (`None` on slash prompts, missing db, or non-repo cwd).
 fn push_switched_branch_cue(
     env: HookEnv<'_>,
     st: &mut Session,
     alloc: &mut TurnAllocator,
-) -> Result<(bool, Vec<i64>)> {
+) -> Result<(bool, Vec<i64>, Option<String>)> {
     let HookEnv {
         s,
         e,
@@ -1795,6 +1799,7 @@ fn push_switched_branch_cue(
     } = env;
     let mut had_branch_candidates = false;
     let mut branch_candidate_ids: Vec<i64> = Vec::new();
+    let mut observed_branch_hash = None;
     if db.exists()
         && !e.prompt.trim().starts_with('/')
         && let Repo::Read(facts) = repo
@@ -1804,6 +1809,7 @@ fn push_switched_branch_cue(
             .branch_hash
             .as_deref()
             .is_some_and(|prev| prev != current_hash);
+        observed_branch_hash = Some(current_hash.clone());
         st.branch_hash = Some(current_hash);
         if switched
             && let Some((title, branch_hits)) = collect_branch_cue_candidates(
@@ -1837,7 +1843,11 @@ fn push_switched_branch_cue(
             }
         }
     }
-    Ok((had_branch_candidates, branch_candidate_ids))
+    Ok((
+        had_branch_candidates,
+        branch_candidate_ids,
+        observed_branch_hash,
+    ))
 }
 
 /// What the recall step leaves for the prompt's outcome notes and skill suggestions.
