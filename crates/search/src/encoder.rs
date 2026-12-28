@@ -268,6 +268,25 @@ fn load_verified_gpu(
     Ok(g)
 }
 
+#[cfg(any(feature = "llama", test))]
+fn rocm_policy_refusal_for_slot(
+    device_name: &str,
+    check_policy: impl FnOnce() -> Result<(), footnote_core::plugin_verify::PolicyRefusal>,
+) -> Option<&'static str> {
+    if !device_name.ends_with("(ROCm)") {
+        return None;
+    }
+    match check_policy() {
+        Ok(()) => None,
+        Err(footnote_core::plugin_verify::PolicyRefusal::Unreadable(_)) => {
+            Some("ROCm disabled by company policy (unreadable)")
+        }
+        Err(footnote_core::plugin_verify::PolicyRefusal::Forbidden { .. }) => {
+            Some("ROCm disabled by company policy")
+        }
+    }
+}
+
 #[cfg(feature = "llama")]
 impl LlamaSlots {
     /// Why documents are on the CPU, for the status line.
@@ -298,6 +317,16 @@ impl LlamaSlots {
             || crate::llama::gpu_candidates().map_err(|e| format!("{e:#}")),
             |d| load_verified_gpu(model_dir, file, m, d.index),
         );
+        if let crate::device::Slot::On(_, name) = &self.gpu
+            && let Some(why) = rocm_policy_refusal_for_slot(name, || {
+                footnote_core::plugin_verify::check_plugin_policy("gpu-rocm")
+            })
+        {
+            eprintln!("footnote: GPU embedding unavailable ({why}); embedding on the CPU");
+            self.gpu = crate::device::Slot::Off(why.into());
+            self.gpu_last_used = None;
+            return None;
+        }
         let done = self.gpu.run(|g| {
             g.embed_many_into_vectors(texts)
                 .map_err(|e| format!("{e:#}"))
@@ -1543,5 +1572,41 @@ mod tests {
 
         std::fs::write(&lib, b"tampered-ort-dylib").unwrap();
         run_child("refused", &plugins);
+    }
+
+    #[test]
+    fn rocm_policy_refusal_only_gates_rocm_slots() {
+        use footnote_core::plugin_verify::PolicyRefusal;
+        assert_eq!(
+            rocm_policy_refusal_for_slot("AMD Radeon (Vulkan)", || {
+                panic!("Vulkan slot must not query gpu-rocm policy")
+            }),
+            None
+        );
+        assert_eq!(
+            rocm_policy_refusal_for_slot("Apple M4 (Metal)", || {
+                panic!("Metal slot must not query gpu-rocm policy")
+            }),
+            None
+        );
+        assert_eq!(
+            rocm_policy_refusal_for_slot("AMD Radeon RX 7900 (ROCm)", || Ok(())),
+            None
+        );
+        assert_eq!(
+            rocm_policy_refusal_for_slot("AMD Radeon RX 7900 (ROCm)", || {
+                Err(PolicyRefusal::Forbidden {
+                    plugin_id: "gpu-rocm".into(),
+                    reason: "policy".into(),
+                })
+            }),
+            Some("ROCm disabled by company policy")
+        );
+        assert_eq!(
+            rocm_policy_refusal_for_slot("AMD Radeon RX 7900 (ROCm)", || {
+                Err(PolicyRefusal::Unreadable("bad json".into()))
+            }),
+            Some("ROCm disabled by company policy (unreadable)")
+        );
     }
 }

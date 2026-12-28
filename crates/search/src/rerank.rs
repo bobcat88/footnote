@@ -278,29 +278,50 @@ impl OnnxReranker {
                 .session
                 .run(inputs)
                 .map_err(|e| anyhow!("run ONNX reranker: {e}"))?;
-            let (shape, raw) = out[0]
+            let first = out
+                .values()
+                .next()
+                .context("ONNX reranker returned no output tensors")?;
+            let (shape, raw) = first
                 .try_extract_tensor::<f32>()
                 .map_err(|e| anyhow!("extract ONNX logits: {e}"))?;
-            if shape.is_empty() || shape[0] as usize != rows {
-                bail!("unexpected logit output shape: {shape:?} for rows={rows}");
-            }
-            let cols = if shape.len() >= 2 {
-                shape[1] as usize
-            } else {
-                1
-            };
-            for (r, &orig_idx) in chunk.iter().enumerate() {
-                let score = match cols {
-                    1 => raw[r],
-                    2 => raw[r * 2 + 1] - raw[r * 2],
-                    _ => bail!("unsupported cross-encoder num_labels={cols}"),
-                };
-                ensure!(score.is_finite(), "non-finite logit from ONNX reranker");
+            let batch_logits = extract_rerank_logits(shape, raw, rows)?;
+            for (&orig_idx, score) in chunk.iter().zip(batch_logits) {
                 logits[orig_idx] = score;
             }
         }
         Ok((logits, cut))
     }
+}
+
+fn extract_rerank_logits(shape: &[i64], raw: &[f32], rows: usize) -> Result<Vec<f32>> {
+    let cols = match shape {
+        [r] if *r >= 0 && *r as usize == rows => 1usize,
+        [r, c] if *r >= 0 && *r as usize == rows && (*c == 1 || *c == 2) => *c as usize,
+        [r, c] if *r >= 0 && *r as usize == rows && *c >= 0 => {
+            bail!("unsupported cross-encoder num_labels={c}")
+        }
+        _ => bail!("unexpected logit output shape: {shape:?} for rows={rows}"),
+    };
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow!("logit output size overflow for shape {shape:?}"))?;
+    ensure!(
+        raw.len() == expected,
+        "unexpected logit element count: got {} for shape {shape:?} (expected {expected})",
+        raw.len()
+    );
+    let mut scores = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let score = match cols {
+            1 => raw[r],
+            2 => raw[r * 2 + 1] - raw[r * 2],
+            _ => unreachable!("cols validated to 1 or 2"),
+        };
+        ensure!(score.is_finite(), "non-finite logit from ONNX reranker");
+        scores.push(score);
+    }
+    Ok(scores)
 }
 
 enum Backend {
@@ -321,6 +342,43 @@ struct CachedReranker {
     device: String,
     weight: f64,
     backend: Backend,
+}
+
+impl CachedReranker {
+    fn is_on_gpu(&self) -> bool {
+        match &self.backend {
+            Backend::Onnx(_) => false,
+            #[cfg(feature = "llama")]
+            Backend::Gguf { on_gpu, .. } => *on_gpu,
+        }
+    }
+}
+
+#[cfg(any(feature = "llama", test))]
+fn reranker_gpu_allowed(
+    disabled_by_setting: bool,
+    is_macos: bool,
+    has_gpu_backend: impl FnOnce() -> bool,
+) -> bool {
+    !disabled_by_setting && (is_macos || has_gpu_backend())
+}
+
+fn warm_entry_is_reusable(
+    cached_manifest_sha: &str,
+    requested_manifest_sha: &str,
+    on_gpu: bool,
+    gpu_disabled: impl FnOnce() -> bool,
+) -> bool {
+    cached_manifest_sha == requested_manifest_sha && !(on_gpu && gpu_disabled())
+}
+
+#[cfg(feature = "llama")]
+fn reranker_gpu_enabled() -> bool {
+    reranker_gpu_allowed(
+        crate::device::gpu_disabled_by_setting(),
+        cfg!(target_os = "macos"),
+        || crate::device::gpu_backend().is_some(),
+    )
 }
 
 static RERANKERS: Mutex<Option<HashMap<PathBuf, CachedReranker>>> = Mutex::new(None);
@@ -362,14 +420,13 @@ fn load_gguf_backend(model_dir: &Path, m: &ModelManifest) -> Result<(Backend, St
         .to_ascii_lowercase();
     crate::encoder::verify_file_hash(&model_path, &expected, "model.gguf")?;
 
-    let gpu_choice =
-        if !crate::device::gpu_disabled_by_setting() && crate::device::gpu_backend().is_some() {
-            crate::llama::probe_gpu_candidates()
-                .ok()
-                .and_then(|devs| crate::device::pick(&devs).ok().cloned())
-        } else {
-            None
-        };
+    let gpu_choice = if reranker_gpu_enabled() {
+        crate::llama::probe_gpu_candidates()
+            .ok()
+            .and_then(|devs| crate::device::pick(&devs).ok().cloned())
+    } else {
+        None
+    };
 
     if let Some(dev) = gpu_choice {
         match crate::llama::Gguf::load_rank_placed(
@@ -486,6 +543,93 @@ pub fn z_blend_order(base_scores: &[f64], logits: &[f64], weight: f64) -> Vec<us
     order
 }
 
+#[cfg(any(feature = "llama", test))]
+fn recover_entry_on_cpu<T, M, R>(
+    map: &mut HashMap<PathBuf, T>,
+    key: &Path,
+    extract: impl FnOnce(T) -> Result<M>,
+    load_and_run: impl FnOnce(M) -> Result<(T, R)>,
+) -> Result<R> {
+    let Some(removed) = map.remove(key) else {
+        bail!("cached reranker missing during CPU recovery");
+    };
+    let meta = extract(removed)?;
+    let (replacement, out) = load_and_run(meta)?;
+    map.insert(key.to_path_buf(), replacement);
+    Ok(out)
+}
+
+#[cfg(feature = "llama")]
+fn recover_gguf_on_cpu(
+    map: &mut HashMap<PathBuf, CachedReranker>,
+    canon_dir: &Path,
+    query: &str,
+    docs: &[&str],
+    gpu_err: anyhow::Error,
+) -> Result<(Vec<f32>, Vec<u8>)> {
+    eprintln!("footnote: reranker GPU run failed ({gpu_err:#}); falling back to CPU");
+    recover_entry_on_cpu(
+        map,
+        canon_dir,
+        |removed| {
+            let CachedReranker {
+                manifest_sha,
+                model_name,
+                weight,
+                backend:
+                    Backend::Gguf {
+                        model: broken_gpu,
+                        model_path,
+                        expected_sha256,
+                        max_length,
+                        ..
+                    },
+                ..
+            } = removed
+            else {
+                return Err(gpu_err);
+            };
+            // Drop the broken GPU model before loading CPU weights so no broken GPU entry stays cached.
+            drop(broken_gpu);
+            Ok((
+                manifest_sha,
+                model_name,
+                weight,
+                model_path,
+                expected_sha256,
+                max_length,
+            ))
+        },
+        |(manifest_sha, model_name, weight, model_path, expected_sha256, max_length)| {
+            footnote_core::no_links(&model_path)?;
+            crate::encoder::verify_file_hash(&model_path, &expected_sha256, "model.gguf")?;
+            let mut cpu = crate::llama::Gguf::load_rank_placed(
+                &model_path,
+                max_length,
+                crate::llama::Tuning::default(),
+                crate::llama::Place::Cpu,
+            )?;
+            let done = cpu.rank_many(query, docs)?;
+            Ok((
+                CachedReranker {
+                    manifest_sha,
+                    model_name,
+                    device: "cpu".into(),
+                    weight,
+                    backend: Backend::Gguf {
+                        model: cpu,
+                        on_gpu: false,
+                        model_path,
+                        expected_sha256,
+                        max_length,
+                    },
+                },
+                done,
+            ))
+        },
+    )
+}
+
 /// Score `(query, doc)` pairs with the configured reranker and return raw logits, truncation flags,
 /// and timing/device metadata.
 pub fn score_pairs(
@@ -508,59 +652,72 @@ pub fn score_pairs(
 
     let mut guard = RERANKERS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    let cold_load = match map.get(&canon_dir) {
-        Some(entry) if entry.manifest_sha == manifest_sha => false,
-        _ => {
-            let loaded = load_reranker(&canon_dir, manifest_sha, &manifest)?;
-            map.insert(canon_dir.clone(), loaded);
-            true
-        }
+    let warm = map.get(&canon_dir).is_some_and(|entry| {
+        warm_entry_is_reusable(
+            &entry.manifest_sha,
+            &manifest_sha,
+            entry.is_on_gpu(),
+            crate::device::gpu_disabled_by_setting,
+        )
+    });
+    let cold_load = if warm {
+        false
+    } else {
+        // Remove and drop any stale or GPU-disabled entry before loading its replacement so
+        // it cannot stay cached if reloading fails.
+        map.remove(&canon_dir);
+        let loaded = load_reranker(&canon_dir, manifest_sha, &manifest)?;
+        map.insert(canon_dir.clone(), loaded);
+        true
     };
-    let entry = map
-        .get_mut(&canon_dir)
-        .context("cached reranker missing after load")?;
-    let weight = cfg.weight.unwrap_or(entry.weight);
+    let (model_name, weight) = {
+        let entry = map
+            .get(&canon_dir)
+            .context("cached reranker missing after load")?;
+        (entry.model_name.clone(), cfg.weight.unwrap_or(entry.weight))
+    };
 
     let t0 = Instant::now();
-    let (logits, cut) = if docs.is_empty() {
-        (Vec::new(), Vec::new())
+    let (logits, cut, device) = if docs.is_empty() {
+        let entry = map
+            .get(&canon_dir)
+            .context("cached reranker missing after load")?;
+        (Vec::new(), Vec::new(), entry.device.clone())
     } else {
-        match &mut entry.backend {
-            Backend::Onnx(onnx) => onnx.score_pairs(query, docs)?,
+        let run: Result<(Vec<f32>, Vec<u8>, String), Option<anyhow::Error>> = {
+            let entry = map
+                .get_mut(&canon_dir)
+                .context("cached reranker missing after load")?;
+            match &mut entry.backend {
+                Backend::Onnx(onnx) => match onnx.score_pairs(query, docs) {
+                    Ok((l, c)) => Ok((l, c, entry.device.clone())),
+                    Err(e) => return Err(e),
+                },
+                #[cfg(feature = "llama")]
+                Backend::Gguf { model, on_gpu, .. } => match model.rank_many(query, docs) {
+                    Ok((l, c)) => Ok((l, c, entry.device.clone())),
+                    Err(e) if *on_gpu => Err(Some(e)),
+                    Err(e) => return Err(e),
+                },
+            }
+        };
+        match run {
+            Ok(done) => done,
             #[cfg(feature = "llama")]
-            Backend::Gguf {
-                model,
-                on_gpu,
-                model_path,
-                expected_sha256,
-                max_length,
-            } => match model.rank_many(query, docs) {
-                Ok(done) => done,
-                Err(e) if *on_gpu => {
-                    eprintln!("footnote: reranker GPU run failed ({e:#}); falling back to CPU");
-                    footnote_core::no_links(model_path)?;
-                    crate::encoder::verify_file_hash(model_path, expected_sha256, "model.gguf")?;
-                    let mut cpu = crate::llama::Gguf::load_rank_placed(
-                        model_path,
-                        *max_length,
-                        crate::llama::Tuning::default(),
-                        crate::llama::Place::Cpu,
-                    )?;
-                    let done = cpu.rank_many(query, docs)?;
-                    *model = cpu;
-                    *on_gpu = false;
-                    entry.device = "cpu".into();
-                    done
-                }
-                Err(e) => return Err(e),
-            },
+            Err(Some(e)) => {
+                let (l, c) = recover_gguf_on_cpu(map, &canon_dir, query, docs, e)?;
+                (l, c, "cpu".into())
+            }
+            #[cfg(not(feature = "llama"))]
+            Err(Some(e)) => return Err(e),
+            Err(None) => unreachable!("non-recoverable errors returned early"),
         }
     };
     let rerank_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let truncated = cut.iter().filter(|&&c| c != 0).count();
     let outcome = RerankOutcome {
-        model: entry.model_name.clone(),
-        device: entry.device.clone(),
+        model: model_name,
+        device,
         pool: docs.len(),
         weight,
         rerank_ms,
@@ -732,5 +889,116 @@ mod tests {
         assert!(bge.source.contains("optin-reranker-1101.json"));
 
         assert!(calibrated_abstention_preset("unknown-model").is_none());
+    }
+
+    #[test]
+    fn reranker_gpu_allowed_checks_setting_macos_and_backend() {
+        assert!(!reranker_gpu_allowed(true, true, || panic!(
+            "must short-circuit when disabled"
+        )));
+        assert!(!reranker_gpu_allowed(true, false, || panic!(
+            "must short-circuit when disabled"
+        )));
+        assert!(reranker_gpu_allowed(false, true, || false));
+        assert!(reranker_gpu_allowed(false, true, || true));
+        assert!(reranker_gpu_allowed(false, false, || true));
+        assert!(!reranker_gpu_allowed(false, false, || false));
+    }
+
+    #[test]
+    fn warm_entry_reuses_only_matching_and_permitted_gpu() {
+        assert!(warm_entry_is_reusable("sha1", "sha1", true, || false));
+        assert!(!warm_entry_is_reusable("sha1", "sha1", true, || true));
+        assert!(warm_entry_is_reusable("sha1", "sha1", false, || panic!(
+            "CPU entry should not query GPU setting"
+        )));
+        assert!(!warm_entry_is_reusable("sha1", "sha2", true, || false));
+        assert!(!warm_entry_is_reusable("sha1", "sha2", false, || false));
+    }
+
+    #[test]
+    fn extract_rerank_logits_validates_shape_and_length() {
+        assert_eq!(
+            extract_rerank_logits(&[2], &[1.5, -0.5], 2).unwrap(),
+            vec![1.5, -0.5]
+        );
+        assert_eq!(
+            extract_rerank_logits(&[2, 1], &[1.5, -0.5], 2).unwrap(),
+            vec![1.5, -0.5]
+        );
+        assert_eq!(
+            extract_rerank_logits(&[2, 2], &[0.5, 2.0, 3.0, 1.0], 2).unwrap(),
+            vec![1.5, -2.0]
+        );
+
+        assert!(extract_rerank_logits(&[], &[], 1).is_err());
+        assert!(extract_rerank_logits(&[2, 1, 1], &[1.0, 2.0], 2).is_err());
+        assert!(extract_rerank_logits(&[2, 2, 1], &[1.0, 2.0, 3.0, 4.0], 2).is_err());
+        assert!(extract_rerank_logits(&[2, 3], &[0.0; 6], 2).is_err());
+        assert!(extract_rerank_logits(&[3], &[1.0, 2.0, 3.0], 2).is_err());
+        assert!(extract_rerank_logits(&[-1], &[1.0], 1).is_err());
+        assert!(extract_rerank_logits(&[2, -1], &[1.0, 2.0], 2).is_err());
+        assert!(extract_rerank_logits(&[2], &[1.0], 2).is_err());
+        assert!(extract_rerank_logits(&[2, 2], &[1.0, 2.0, 3.0], 2).is_err());
+        assert!(extract_rerank_logits(&[2, 1], &[1.0, 2.0, 3.0], 2).is_err());
+        assert!(extract_rerank_logits(&[1, 1], &[f32::NAN], 1).is_err());
+        assert!(extract_rerank_logits(&[1, 2], &[0.0, f32::INFINITY], 1).is_err());
+    }
+
+    #[test]
+    fn recover_entry_on_cpu_removes_failed_gpu_entry_and_inserts_only_on_success() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let key = PathBuf::from("reranker");
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let mut map = HashMap::new();
+        map.insert(key.clone(), ("gpu", Some(Guard(dropped.clone()))));
+        let err = recover_entry_on_cpu(
+            &mut map,
+            &key,
+            |(_dev, guard)| {
+                drop(guard);
+                Ok(())
+            },
+            |()| -> Result<((&str, Option<Guard>), ())> {
+                assert!(
+                    dropped.load(Ordering::SeqCst),
+                    "broken GPU entry must be dropped before loading CPU"
+                );
+                bail!("cpu load failed")
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("cpu load failed"));
+        assert!(
+            !map.contains_key(&key),
+            "broken GPU entry must not remain cached"
+        );
+
+        let dropped_ok = Arc::new(AtomicBool::new(false));
+        map.insert(key.clone(), ("gpu", Some(Guard(dropped_ok.clone()))));
+        let out = recover_entry_on_cpu(
+            &mut map,
+            &key,
+            |(_dev, guard)| {
+                drop(guard);
+                Ok(())
+            },
+            |()| {
+                assert!(dropped_ok.load(Ordering::SeqCst));
+                Ok((("cpu", None), 42))
+            },
+        )
+        .unwrap();
+        assert_eq!(out, 42);
+        assert_eq!(map.get(&key).map(|(dev, _)| *dev), Some("cpu"));
     }
 }
