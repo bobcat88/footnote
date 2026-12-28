@@ -4,9 +4,10 @@ use super::*;
 fn llms_txt_links_may_be_relative() {
     let base = Url::parse("https://example.com/docs/llms.txt").unwrap();
     let text = "- [Guide](guide.md)\n- [Up](../api/x.md)\n- [Abs](/root.md)\n- [Mail](mailto:a@b.c)\n- [Top](#top)\n";
-    let got: Vec<String> = urls::links(text, &base)
-        .iter()
-        .map(Url::to_string)
+    let got: Vec<String> = urls::markdown_links(&base, text)
+        .into_iter()
+        .map(urls::normalize)
+        .map(|u| u.to_string())
         .collect();
     assert_eq!(
         got,
@@ -15,6 +16,62 @@ fn llms_txt_links_may_be_relative() {
             "https://example.com/api/x.md",
             "https://example.com/root.md"
         ]
+    );
+}
+
+#[test]
+fn llms_txt_markdown_links_handle_titles_angles_parens_and_linear_scan() {
+    let base = Url::parse("https://example.com/docs/llms.txt").unwrap();
+    let text = concat!(
+        "- [Dbl](a.md \"title\")\n",
+        "- [Sgl](b.md 'title')\n",
+        "- [Par](c.md (title))\n",
+        "- [Ang](<d.md>)\n",
+        "- [AngTitle](<e.md> \"t\")\n",
+        "- [Balanced](/x_(y))\n",
+        "- [Esc](f.md \"a \\\"q\\\" title\")\n",
+        "- [Skip](#frag)\n",
+    );
+    let got: Vec<String> = urls::markdown_links(&base, text)
+        .into_iter()
+        .map(urls::normalize)
+        .map(|u| u.to_string())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "https://example.com/docs/a.md",
+            "https://example.com/docs/b.md",
+            "https://example.com/docs/c.md",
+            "https://example.com/docs/d.md",
+            "https://example.com/docs/e.md",
+            "https://example.com/x_(y)",
+            "https://example.com/docs/f.md",
+        ]
+    );
+
+    // Pathological single line with many unclosed brackets/parens must finish in linear time.
+    let pathological = format!("{}[ok](ok.md)", "](".repeat(20_000));
+    let start = std::time::Instant::now();
+    let found = urls::markdown_links(&base, &pathological);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert!(found.is_empty());
+
+    let pathological_angles = format!("{}[ok](ok.md)", "](<".repeat(20_000));
+    let start = std::time::Instant::now();
+    let found = urls::markdown_links(&base, &pathological_angles);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        found.iter().map(Url::as_str).collect::<Vec<_>>(),
+        ["https://example.com/docs/ok.md"]
     );
 }
 
@@ -497,9 +554,13 @@ fn page_forms_share_one_key() {
 #[test]
 fn links_from_html_and_llms_txt() {
     let base = Url::parse("https://vite.dev/guide/").unwrap();
-    let found = links(
-        r#"<a href="features#x">a</a> [b](/config/) [c](https://vite.dev/guide/cli.md)"#,
-        &base,
+    let (_, html_found, _) =
+        html::extract_page_text(r#"<a href="features#x">a</a>"#, &base, "text/html");
+    let mut found: Vec<Url> = html_found.into_iter().map(normalize).collect();
+    found.extend(
+        markdown_links(&base, r#"[b](/config/) [c](https://vite.dev/guide/cli.md)"#)
+            .into_iter()
+            .map(normalize),
     );
     let found: Vec<_> = found.iter().map(Url::as_str).collect();
     assert_eq!(
@@ -2853,6 +2914,179 @@ fn discover_seeds_respects_robots_for_llms_txt() {
     );
     assert_eq!(found.via_llms, 0);
     assert_eq!(llms_hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn discover_seeds_probes_nested_llms_txt_without_trailing_slash() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_srv = Arc::clone(&hits);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let path = String::from_utf8_lossy(&buf[..n])
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            hits_srv.lock().unwrap().push(path.clone());
+            let reply = if path.ends_with("llms.txt") {
+                let body = "- [Page](/docs/a.md)\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = c.write_all(reply.as_bytes());
+        }
+    });
+    let agent = agent_for(true);
+    let start = Url::parse(&format!("http://127.0.0.1:{port}/docs")).unwrap();
+    let _ = discovery::discover_seeds(
+        &agent,
+        &start,
+        None,
+        true,
+        None,
+        discovery::SeedLimits {
+            delay: None,
+            concurrency: 1,
+            max_pages: 5,
+        },
+        None,
+    );
+    let llms_probes: Vec<_> = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.ends_with("llms.txt"))
+        .cloned()
+        .collect();
+    assert_eq!(llms_probes, ["/docs/llms.txt", "/llms.txt"]);
+
+    // Root URL must not probe /llms.txt twice.
+    hits.lock().unwrap().clear();
+    let root = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let _ = discovery::discover_seeds(
+        &agent,
+        &root,
+        None,
+        true,
+        None,
+        discovery::SeedLimits {
+            delay: None,
+            concurrency: 1,
+            max_pages: 5,
+        },
+        None,
+    );
+    let root_probes: Vec<_> = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.ends_with("llms.txt"))
+        .cloned()
+        .collect();
+    assert_eq!(root_probes, ["/llms.txt"]);
+}
+
+#[test]
+fn sitemap_reads_query_paginated_subs_and_fetches_root_once() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_srv = Arc::clone(&hits);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let mut buf = [0u8; 2048];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let path = String::from_utf8_lossy(&buf[..n])
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            hits_srv.lock().unwrap().push(path.clone());
+            let body = match path.as_str() {
+                "/sitemap.xml" => format!(
+                    "<?xml version=\"1.0\"?><sitemapindex>\
+                    <sitemap><loc>http://127.0.0.1:{port}/sitemap.xml</loc></sitemap>\
+                    <sitemap><loc>http://127.0.0.1:{port}/sitemap.xml?page=1</loc></sitemap>\
+                    <sitemap><loc>http://127.0.0.1:{port}/sitemap.xml?page=1#dup</loc></sitemap>\
+                    <sitemap><loc>http://127.0.0.1:{port}/sitemap.xml?page=2</loc></sitemap>\
+                    </sitemapindex>"
+                ),
+                "/sitemap.xml?page=1" => format!(
+                    "<urlset><url><loc>http://127.0.0.1:{port}/docs/p1</loc></url></urlset>"
+                ),
+                "/sitemap.xml?page=2" => format!(
+                    "<urlset><url><loc>http://127.0.0.1:{port}/docs/p2</loc></url></urlset>"
+                ),
+                _ => String::new(),
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = c.write_all(reply.as_bytes());
+        }
+    });
+    let agent = agent_for(true);
+    let root = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
+    let urls = sitemap(
+        &agent,
+        &root,
+        true,
+        None,
+        1,
+        None,
+        Guard {
+            robots: None,
+            scope: Some(&root),
+        },
+    );
+    let got: Vec<_> = urls.iter().map(Url::as_str).collect();
+    assert_eq!(
+        got,
+        [
+            format!("http://127.0.0.1:{port}/docs/p1"),
+            format!("http://127.0.0.1:{port}/docs/p2"),
+        ]
+    );
+    let logged = hits.lock().unwrap().clone();
+    assert_eq!(
+        logged
+            .iter()
+            .filter(|p| p.as_str() == "/sitemap.xml")
+            .count(),
+        1,
+        "root sitemap.xml must be fetched once: {logged:?}"
+    );
+    assert_eq!(
+        logged
+            .iter()
+            .filter(|p| p.as_str() == "/sitemap.xml?page=1")
+            .count(),
+        1,
+        "page=1 sub-sitemap must be fetched once: {logged:?}"
+    );
+    assert_eq!(
+        logged
+            .iter()
+            .filter(|p| p.as_str() == "/sitemap.xml?page=2")
+            .count(),
+        1,
+        "page=2 sub-sitemap must be fetched once: {logged:?}"
+    );
 }
 
 #[test]

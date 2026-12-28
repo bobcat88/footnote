@@ -147,7 +147,7 @@ impl Robot {
 
 /// The first [`MAX_ROBOTS_BYTES`] of `body`, cut at a line boundary so a partial rule is never read.
 fn bounded(body: &str) -> &str {
-    if body.len() <= MAX_ROBOTS_BYTES {
+    if body.len() < MAX_ROBOTS_BYTES {
         return body;
     }
     let mut end = MAX_ROBOTS_BYTES;
@@ -649,6 +649,27 @@ Disallow: /pub*/private/secret$
             "FootnoteDocs",
             &format!("User-agent: *\n# {wide}\nDisallow: /x\n"),
         );
+    }
+
+    #[test]
+    fn exact_byte_cap_drops_potentially_truncated_final_line() {
+        let prefix = "User-agent: *\n";
+        let tail = "Disallow: /ab";
+        let pad = "#".repeat(MAX_ROBOTS_BYTES - prefix.len() - 1 - tail.len());
+        let exact = format!("{prefix}{pad}\n{tail}");
+        assert_eq!(exact.len(), MAX_ROBOTS_BYTES);
+        let r = Robot::parse("FootnoteDocs", &exact);
+        assert!(r.allowed("https://example.com/ab"));
+        assert!(r.allowed("https://example.com/abcdef"));
+        assert!(r.allowed("https://example.com/abx"));
+
+        // An exact-cap body ending with a newline still keeps the completed final line.
+        let tail_nl = "Disallow: /ab\n";
+        let pad_nl = "#".repeat(MAX_ROBOTS_BYTES - prefix.len() - 1 - tail_nl.len());
+        let exact_nl = format!("{prefix}{pad_nl}\n{tail_nl}");
+        assert_eq!(exact_nl.len(), MAX_ROBOTS_BYTES);
+        let r_nl = Robot::parse("FootnoteDocs", &exact_nl);
+        assert!(!r_nl.allowed("https://example.com/ab"));
     }
 
     #[test]

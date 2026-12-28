@@ -3,7 +3,7 @@ use super::transport::{
     Fetch, MAX_BYTES, MAX_SITEMAP_URLS, MAX_SUB_SITEMAPS, allows_redirect, call_validated,
     call_validated_hops, fetch, retry_after,
 };
-use super::urls::{in_scope, links, normalize, same_origin, scope_dir};
+use super::urls::{in_scope, markdown_links, normalize, same_origin, scope_dir};
 use super::{
     Duration, HashMap, HashSet, OnceLock, Path, QuarantinedPage, Result, Url, Value, fs, json,
     thread,
@@ -134,9 +134,15 @@ pub(super) fn sitemap(
         return out;
     };
     let is_index = is_sitemap_index(&xml);
+    let sitemap_key = |mut u: Url| {
+        u.set_fragment(None);
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
+        u
+    };
     let mut seen_subs = HashSet::new();
-    seen_subs.insert(normalize(root_sitemap));
-    seen_subs.insert(normalize(fetched_root));
+    seen_subs.insert(sitemap_key(root_sitemap));
+    seen_subs.insert(sitemap_key(fetched_root));
     enum SitemapEntry {
         Direct(Url),
         Sub(usize),
@@ -150,7 +156,7 @@ pub(super) fn sitemap(
             if !same_origin(&u, root) || sub_urls.len() >= MAX_SUB_SITEMAPS {
                 continue;
             }
-            if !seen_subs.insert(normalize(u.clone())) {
+            if !seen_subs.insert(sitemap_key(u.clone())) {
                 continue;
             }
             let idx = sub_urls.len();
@@ -479,8 +485,10 @@ pub(super) fn discover_seeds(
     } = limits;
     let mut quarantined: Vec<QuarantinedPage> = Vec::new();
     let mut seeds = Vec::new();
+    let mut llms_base = normalize(start.clone());
+    llms_base.set_path(&format!("{}/", scope_dir(start)));
     let mut llms_urls = HashSet::new();
-    let llms_urls: Vec<_> = [start.join("llms.txt"), start.join("/llms.txt")]
+    let llms_urls: Vec<_> = [llms_base.join("llms.txt"), llms_base.join("/llms.txt")]
         .into_iter()
         .flatten()
         .filter(|url| llms_urls.insert(url.clone()))
@@ -505,7 +513,13 @@ pub(super) fn discover_seeds(
                 Some(QuarantinedPage::new(&page.last, page.validators, reason)),
             ));
         }
-        Some((links(&clean_txt, &page.last), None))
+        Some((
+            markdown_links(&page.last, &clean_txt)
+                .into_iter()
+                .map(normalize)
+                .collect(),
+            None,
+        ))
     };
     let load_sitemap = |workers| {
         sitemap(

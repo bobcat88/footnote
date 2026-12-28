@@ -112,15 +112,14 @@ pub(super) fn page_key(u: &Url) -> String {
 }
 
 /// Markdown links `](target)` in `text`, resolved against `base` (`http`/`https` only).
+/// Supports `<destination>`, balanced parentheses in unbracketed destinations, and optional titles
+/// (`"..."`, `'...'`, `(...)`) in a single linear pass.
 pub fn markdown_links(base: &Url, text: &str) -> Vec<Url> {
     let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find("](") {
-        let after = &rest[open + 2..];
-        let Some(close) = after.find(')') else {
-            break;
-        };
-        let raw = after[..close].split_whitespace().next().unwrap_or("");
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    let push_if_valid = |out: &mut Vec<Url>, raw: &str| {
         if !raw.is_empty()
             && !raw.starts_with('#')
             && let Ok(u) = base.join(raw)
@@ -128,25 +127,118 @@ pub fn markdown_links(base: &Url, text: &str) -> Vec<Url> {
         {
             out.push(u);
         }
-        rest = &after[close + 1..];
+    };
+
+    while i + 1 < bytes.len() {
+        let Some(rel) = text[i..].find("](") else {
+            break;
+        };
+        let mut pos = i + rel + 2;
+
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+
+        let (raw, after_dest) = if bytes[pos] == b'<' {
+            let start = pos + 1;
+            let mut j = start;
+            let mut found_end = None;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' if j + 1 < bytes.len() && bytes[j + 1].is_ascii() => j += 2,
+                    b'>' => {
+                        found_end = Some(j);
+                        break;
+                    }
+                    b'\n' | b'\r' | b'<' => break,
+                    _ => j += 1,
+                }
+            }
+            let Some(end) = found_end else {
+                i = j;
+                continue;
+            };
+            (&text[start..end], end + 1)
+        } else {
+            let start = pos;
+            let mut j = start;
+            let mut depth = 0usize;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' if j + 1 < bytes.len() && bytes[j + 1].is_ascii() => j += 2,
+                    b'(' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b')' => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                        j += 1;
+                    }
+                    b' ' | b'\t' | b'\n' | b'\r' => break,
+                    _ => j += 1,
+                }
+            }
+            if depth != 0 {
+                i = j;
+                continue;
+            }
+            (&text[start..j], j)
+        };
+
+        let mut j = after_dest;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b')' {
+            push_if_valid(&mut out, raw);
+            i = j + 1;
+            continue;
+        }
+        if j > after_dest && j < bytes.len() && matches!(bytes[j], b'"' | b'\'' | b'(') {
+            let close = match bytes[j] {
+                b'"' => b'"',
+                b'\'' => b'\'',
+                _ => b')',
+            };
+            j += 1;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1].is_ascii() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == close {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                if matches!(bytes[j], b'\n' | b'\r') {
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                i = j;
+                continue;
+            }
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b')' {
+                push_if_valid(&mut out, raw);
+                i = j + 1;
+                continue;
+            }
+        }
+        i = j;
     }
     out
-}
-
-/// Links of an HTML page or of an llms.txt (Markdown links), resolved against `base`.
-#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
-pub(super) fn links(text: &str, base: &Url) -> Vec<Url> {
-    static HREF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = HREF.get_or_init(|| {
-        regex::Regex::new(r#"(?:href=["']([^"'#][^"']*)["']|\]\(([^)\s#][^)\s]*)\))"#)
-            .expect("valid pattern")
-    });
-    re.captures_iter(text)
-        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
-        .filter_map(|m| base.join(m.as_str()).ok())
-        .filter(|u| matches!(u.scheme(), "http" | "https"))
-        .map(normalize)
-        .collect()
 }
 
 /// Next page to fetch: the sitemap's order and the links found on fetched pages take turns, so a page cap is spent on both. The
