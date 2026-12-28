@@ -614,27 +614,33 @@ fn download_with_fallback(
     pinned_keys: &[&str],
     revoked_ids: &[&str],
 ) -> Result<Value> {
-    // The newest signature timestamp verified so far: a mirror may not offer less than the primary already proved exists.
-    let mut floor = 0;
-    let mut attempt = |url: &str| {
-        download_attempt(
-            state,
-            url,
-            current,
-            engine,
-            pinned_keys,
-            revoked_ids,
-            &mut floor,
-        )
-    };
-    match attempt(primary_url) {
+    let mut seen = AttemptSeen::default();
+    match download_attempt(
+        state,
+        primary_url,
+        current,
+        engine,
+        pinned_keys,
+        revoked_ids,
+        &mut seen,
+    ) {
         Ok(out) => Ok(out),
         Err(AttemptError::Fatal(err)) => Err(err),
         Err(AttemptError::Transport(primary_err)) => {
             let Some(fb) = fallback_url else {
                 return Err(primary_err);
             };
-            match attempt(fb) {
+            let primary_offered_newer = seen.version.is_some();
+            match download_attempt(
+                state,
+                fb,
+                current,
+                engine,
+                pinned_keys,
+                revoked_ids,
+                &mut seen,
+            ) {
+                Ok(out) if primary_offered_newer && out["up_to_date"] == true => Err(primary_err),
                 Ok(out) => Ok(out),
                 Err(AttemptError::Fatal(err)) => Err(err),
                 Err(AttemptError::Transport(fb_err)) => bail!(
@@ -643,6 +649,15 @@ fn download_with_fallback(
             }
         }
     }
+}
+
+#[derive(Default)]
+struct AttemptSeen {
+    /// The newest signature timestamp verified so far: a mirror may not offer less than the primary already proved exists.
+    floor: u64,
+    /// The version offered by an attempt that passed the `newer` check: if the primary proved a newer release exists and
+    /// failed, a lagging mirror answering `up_to_date` must not hide the primary's error (#1230).
+    version: Option<String>,
 }
 
 /// A timestamp is at most 20 digits; anything longer than this is not a floor file.
@@ -685,7 +700,7 @@ fn download_attempt(
     engine: &str,
     pinned_keys: &[&str],
     revoked_ids: &[&str],
-    seen_floor: &mut u64,
+    seen: &mut AttemptSeen,
 ) -> std::result::Result<Value, AttemptError> {
     use crate::signing::{fetch_small_text, valid_download_url, verify_detached};
     let (version, release, asset) = latest_from(release_api_url).map_err(|e| {
@@ -698,6 +713,7 @@ fn download_attempt(
     if !newer(&version, current) {
         return Ok(json!({"up_to_date": true, "installed": current, "latest": version}));
     }
+    seen.version = Some(version.clone());
     // current is the lower of engine and launcher (for the prompt); never install below the running engine (#1131).
     if newer(engine, &version) {
         return Err(AttemptError::Fatal(anyhow::anyhow!(
@@ -755,7 +771,7 @@ fn download_attempt(
     let floor_file = state.join("update-signature-floor");
     let floor = read_signature_floor(&floor_file)
         .map_err(AttemptError::Fatal)?
-        .max(*seen_floor);
+        .max(seen.floor);
     match early.timestamp {
         Some(ts) if ts < floor => {
             return Err(AttemptError::Fatal(anyhow::anyhow!(
@@ -769,7 +785,7 @@ fn download_attempt(
         }
         _ => {}
     }
-    *seen_floor = early.timestamp.unwrap_or(0).max(floor);
+    seen.floor = early.timestamp.unwrap_or(0).max(floor);
     let dir = state.join("updates");
     crate::state::ensure_private_dir(&dir).map_err(AttemptError::Fatal)?;
     footnote_core::no_links(&dir).map_err(AttemptError::Fatal)?;
@@ -1950,5 +1966,118 @@ mod tests {
             mirror.hits()
         );
         assert!(updates_is_clean(t2.path()));
+    }
+
+    #[test]
+    fn lagging_mirror_cannot_mask_primary_missing_assets() {
+        let (_, public) = keypair();
+        let mirror = Server::start(|_| {
+            let rel = serde_json::json!({"tag_name": "v0.1.0", "assets": {"links": []}});
+            vec![("/release".to_string(), rel.to_string().into_bytes())]
+        });
+        let mirror_url = format!("{}/release", mirror.base);
+
+        // Missing installer, missing checksum, and missing signature on a newer primary.
+        let cases: [(&str, serde_json::Value, &str); 3] = [
+            (
+                "missing installer",
+                serde_json::json!({"tag_name": "v9.9.9", "assets": {"links": []}}),
+                "no Windows installer",
+            ),
+            (
+                "missing checksum",
+                serde_json::json!({"tag_name": "v9.9.9", "assets": {"links": [
+                    {"name": NAME, "direct_asset_url": "https://example.com/exe"},
+                ]}}),
+                "no checksum",
+            ),
+            (
+                "missing signature",
+                serde_json::json!({"tag_name": "v9.9.9", "assets": {"links": [
+                    {"name": NAME, "direct_asset_url": "https://example.com/exe"},
+                    {"name": format!("{NAME}.sha256"), "direct_asset_url": "https://example.com/sha"},
+                ]}}),
+                "no signature",
+            ),
+        ];
+
+        for (label, rel, expected_err) in cases {
+            let t = tempfile::tempdir().unwrap();
+            let primary = Server::start(move |_| {
+                vec![("/release".to_string(), rel.to_string().into_bytes())]
+            });
+            let err = super::download_with_fallback(
+                t.path(),
+                &format!("{}/release", primary.base),
+                Some(&mirror_url),
+                "0.1.0",
+                "0.1.0",
+                &[public.as_str()],
+                &[],
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected_err),
+                "{label}: expected error containing {expected_err:?}, got: {err:#}"
+            );
+            assert!(updates_is_clean(t.path()), "{label}");
+        }
+    }
+
+    #[test]
+    fn lagging_mirror_cannot_mask_primary_failed_download() {
+        let (pkcs8, public) = keypair();
+        let sum = format!("{}  {NAME}\n", footnote_core::hash(GENUINE));
+        let sig = signed(&pkcs8, GENUINE, NAME, "9.9.9");
+        let primary = release_with(sum, sig, None);
+        let mirror = Server::start(|_| {
+            let rel = serde_json::json!({"tag_name": "v0.1.0", "assets": {"links": []}});
+            vec![("/release".to_string(), rel.to_string().into_bytes())]
+        });
+        let t = tempfile::tempdir().unwrap();
+        let err = super::download_with_fallback(
+            t.path(),
+            &format!("{}/release", primary.base),
+            Some(&format!("{}/release", mirror.base)),
+            "0.1.0",
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            primary.hits().contains(&"/exe".to_string()),
+            "primary /exe should have been attempted"
+        );
+        assert!(
+            format!("{err:#}").contains("download"),
+            "expected primary download error, got: {err:#}"
+        );
+        assert!(updates_is_clean(t.path()));
+    }
+
+    #[test]
+    fn unreachable_primary_still_accepts_up_to_date_mirror() {
+        let (_, public) = keypair();
+        let primary = Server::start(|_| vec![]);
+        let mirror = Server::start(|_| {
+            let rel = serde_json::json!({"tag_name": "v0.1.0", "assets": {"links": []}});
+            vec![("/release".to_string(), rel.to_string().into_bytes())]
+        });
+        let t = tempfile::tempdir().unwrap();
+        let out = super::download_with_fallback(
+            t.path(),
+            &format!("{}/release", primary.base),
+            Some(&format!("{}/release", mirror.base)),
+            "0.1.0",
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(out["up_to_date"], true);
+        assert_eq!(out["installed"], "0.1.0");
+        assert_eq!(out["latest"], "0.1.0");
+        assert!(updates_is_clean(t.path()));
     }
 }
