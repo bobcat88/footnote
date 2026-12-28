@@ -509,7 +509,7 @@ pub(crate) fn spawn_memory_backfill_if_needed(state: &Path) -> bool {
     if !db.exists() {
         return false;
     }
-    let loadable = crate::mcp::async_embed::loadable_models(state, &s.models);
+    let loadable = crate::async_embed::loadable_models(state, &s.models);
     if loadable.is_empty() {
         return false;
     }
@@ -565,7 +565,7 @@ pub(super) fn recall_local(
     } else {
         vec![]
     };
-    crate::mcp::recall_around_anchors(&c, query, project, limit, &[], &tags, anchors, None)
+    crate::mcp_shared::recall_around_anchors(&c, query, project, limit, &[], &tags, anchors, None)
 }
 
 pub(super) fn spawn_resident_daemon(s: &Settings, db: &Path) -> Result<()> {

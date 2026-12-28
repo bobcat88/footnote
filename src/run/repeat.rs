@@ -63,13 +63,6 @@ pub(super) fn failure_signature(filtered: &str) -> String {
     footnote_core::hash(norm.as_bytes())[..24].to_string()
 }
 
-pub(super) fn load_repeat_state(path: &Path) -> BTreeMap<String, RepeatEntry> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
 pub(super) fn save_repeat_state(path: &Path, mut map: BTreeMap<String, RepeatEntry>) {
     let now = footnote_core::now_secs();
     map.retain(|_, v| now.saturating_sub(v.updated_at_secs) <= REPEAT_WINDOW_SECS);
@@ -100,7 +93,7 @@ pub(super) fn clear_repeat_entry(cwd: &Path, cmd: &[String]) {
     if !path.is_file() {
         return;
     }
-    let mut map = load_repeat_state(&path);
+    let mut map: BTreeMap<String, RepeatEntry> = load_json_or_default(&path);
     if map.remove(&repeat_key(cwd, cmd)).is_some() {
         save_repeat_state(&path, map);
     }
@@ -114,7 +107,7 @@ pub(super) fn check_and_bump_repeat(
 ) -> Option<(String, u32)> {
     let path = repeat_state_path().ok()?;
     let _lock = super::hook::lock_run_state_file(&path)?;
-    let mut map = load_repeat_state(&path);
+    let mut map: BTreeMap<String, RepeatEntry> = load_json_or_default(&path);
     let key = repeat_key(cwd, cmd);
     let now = footnote_core::now_secs();
     let entry = map.get_mut(&key)?;
@@ -150,7 +143,7 @@ pub(super) fn record_repeat_entry(
     let Some(_lock) = super::hook::lock_run_state_file(&path) else {
         return;
     };
-    let mut map = load_repeat_state(&path);
+    let mut map: BTreeMap<String, RepeatEntry> = load_json_or_default(&path);
     map.insert(
         repeat_key(cwd, cmd),
         RepeatEntry {
@@ -214,7 +207,7 @@ pub(super) fn check_partial_delta(
         return None;
     }
     let path = repeat_state_path().ok()?;
-    let map = load_repeat_state(&path);
+    let map: BTreeMap<String, RepeatEntry> = load_json_or_default(&path);
     let entry = map.get(&repeat_key(cwd, cmd))?;
     let now = footnote_core::now_secs();
     if now.saturating_sub(entry.updated_at_secs) > REPEAT_WINDOW_SECS
@@ -370,7 +363,7 @@ mod w4a_repeat_tests {
                 let path = &path;
                 s.spawn(move || {
                     let _lock = super::hook::lock_run_state_file(path).unwrap();
-                    let mut map = load_repeat_state(path);
+                    let mut map: BTreeMap<String, RepeatEntry> = load_json_or_default(path);
                     map.insert(
                         format!("k-{idx}"),
                         RepeatEntry {
@@ -387,7 +380,7 @@ mod w4a_repeat_tests {
                 });
             }
         });
-        let final_map = load_repeat_state(&path);
+        let final_map: BTreeMap<String, RepeatEntry> = load_json_or_default(&path);
         assert_eq!(final_map.len(), 8);
     }
 }

@@ -1295,7 +1295,7 @@ fn embed_in_background_wakes_for_pending_async_queue_and_hook_embed_drains() {
     assert!(err.to_string().contains("nonexistent-footnote-binary") || !err.to_string().is_empty());
 
     let mut c = crate::app::open(&db_path, true).unwrap();
-    let drained = crate::mcp::async_embed::drain_conn_bounded(&mut c, &[fake_model]).unwrap();
+    let drained = crate::async_embed::drain_conn_bounded(&mut c, &[fake_model]).unwrap();
     assert_eq!(drained, 0);
     let last_error: Option<String> = c
         .query_row(
@@ -1422,8 +1422,7 @@ fn hook_embed_with_only_in_use_model_leaves_explicit_other_model_pending_untouch
 
     let mut c = crate::app::open(&db_path, true).unwrap();
     assert_eq!(
-        crate::mcp::async_embed::drain_conn_bounded(&mut c, std::slice::from_ref(&model_a))
-            .unwrap(),
+        crate::async_embed::drain_conn_bounded(&mut c, std::slice::from_ref(&model_a)).unwrap(),
         0
     );
     assert_eq!(

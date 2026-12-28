@@ -1,10 +1,7 @@
 use super::{has_word, head, owner_name};
+use crate::query::is_test_mod_segment;
 use crate::ts::{Base, Step};
 use tree_sitter::Node;
-
-pub(in crate::ts) fn is_rust_test_mod_name(name: &str) -> bool {
-    matches!(name, "test" | "tests") || name.ends_with("_test") || name.ends_with("_tests")
-}
 
 /// Nesting limit for `all(...)` in a `#[cfg]`: deeper input is treated as not requiring `test` (fail closed).
 pub(in crate::ts) const MAX_CFG_DEPTH: usize = 32;
@@ -157,7 +154,7 @@ pub(crate) fn rust_node_is_test_scope(node: Node, src: &[u8]) -> bool {
         "mod_item" => {
             node.child_by_field_name("name")
                 .and_then(|n| n.utf8_text(src).ok())
-                .is_some_and(is_rust_test_mod_name)
+                .is_some_and(is_test_mod_segment)
                 || rust_preceding_attr_matches(node, src, rust_attr_is_cfg_test)
         }
         "impl_item" => rust_preceding_attr_matches(node, src, rust_attr_is_cfg_test),
@@ -178,7 +175,7 @@ pub(in crate::ts) fn rust_is_test_def(node: Node, src: &[u8]) -> bool {
             "mod_item"
                 if x.child_by_field_name("name")
                     .and_then(|n| n.utf8_text(src).ok())
-                    .is_some_and(is_rust_test_mod_name)
+                    .is_some_and(is_test_mod_segment)
                     || rust_preceding_attr_matches(x, src, rust_attr_is_cfg_test) =>
             {
                 return true;

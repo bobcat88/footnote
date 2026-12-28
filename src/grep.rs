@@ -27,15 +27,9 @@ use std::{
 const MAX_INLINE_BYTES: usize = 10_000;
 const MAX_LINE_CHARS: usize = 200;
 
-fn is_git_segment(seg: &str) -> bool {
-    let name = seg.split(':').next().unwrap_or(seg);
-    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    name == ".git" || name == "git~1"
-}
-
 fn has_git_segment(path: &Path) -> bool {
     path.components()
-        .any(|c| is_git_segment(&c.as_os_str().to_string_lossy()))
+        .any(|c| footnote_core::is_git_segment(&c.as_os_str().to_string_lossy()))
 }
 
 /// `.footnoteignore` rules that apply under one directory, nearest first.

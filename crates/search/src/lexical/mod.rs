@@ -231,7 +231,7 @@ fn cipher_salt(c: &Connection) -> Result<Option<String>> {
     }
 }
 
-fn sequence(c: &Connection) -> Result<i64> {
+pub(crate) fn sequence(c: &Connection) -> Result<i64> {
     Ok(c.query_row(
         "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0)",
         [],

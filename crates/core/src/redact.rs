@@ -444,7 +444,7 @@ fn scan_url_credentials(text: &str, mut out: Option<&mut Vec<(usize, usize)>>) -
     found
 }
 
-fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+pub fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
         pos += 1;
     }

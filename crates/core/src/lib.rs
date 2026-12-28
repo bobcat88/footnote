@@ -35,6 +35,27 @@ pub fn is_valid_npm_part(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
+/// Whether a path segment names git metadata, including Windows spellings that resolve to it
+/// (case, trailing dots/spaces, `::$DATA`-style stream suffixes, and the `GIT~1` short name).
+pub fn is_git_segment(seg: &str) -> bool {
+    let name = seg.split(':').next().unwrap_or(seg);
+    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    name == ".git" || name == "git~1"
+}
+
+/// Collapses runs of Unicode whitespace into single ASCII spaces and trims leading/trailing whitespace.
+#[must_use]
+pub fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalizes a memory or project scope name (trimmed, lowercased, mapping `"user"` to `"global"`).
+#[must_use]
+pub fn normalize_scope(scope: &str) -> String {
+    let s = scope.trim().to_lowercase();
+    if s == "user" { "global".into() } else { s }
+}
+
 /// Resolve an executable by its path relative to the Windows system directory.
 #[cfg(windows)]
 pub fn windows_system_executable(executable: &str) -> std::io::Result<std::path::PathBuf> {

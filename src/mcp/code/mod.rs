@@ -519,19 +519,8 @@ fn graph_root_in(c: &Connection) -> Option<String> {
 }
 
 #[cfg(feature = "memory")]
-fn normalized_project(name: &str) -> String {
-    crate::memory::normalize_scope(name)
-}
-
-#[cfg(not(feature = "memory"))]
-fn normalized_project(name: &str) -> String {
-    let s = name.trim().to_lowercase();
-    if s == "user" { "global".into() } else { s }
-}
-
-#[cfg(feature = "memory")]
 fn project_of_graph_root(root: &str) -> String {
-    normalized_project(&crate::hook::project_of(root))
+    footnote_core::normalize_scope(&crate::hook::project_of(root))
 }
 
 #[cfg(not(feature = "memory"))]
@@ -540,7 +529,7 @@ fn project_of_graph_root(root: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    normalized_project(&name)
+    footnote_core::normalize_scope(&name)
 }
 
 fn graph_has_file_in(c: &Connection, norm_path: &str) -> bool {
@@ -621,7 +610,10 @@ pub(super) fn joined_code(
     limit: usize,
     project: Option<&str>,
 ) -> Result<Value> {
-    let Some(want) = project.map(normalized_project).filter(|p| !p.is_empty()) else {
+    let Some(want) = project
+        .map(footnote_core::normalize_scope)
+        .filter(|p| !p.is_empty())
+    else {
         return Ok(json!({"product": "code", "state": "empty", "results": []}));
     };
     let mut graphs: Vec<PathBuf> = std::fs::read_dir(state.join("code"))

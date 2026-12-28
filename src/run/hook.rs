@@ -545,13 +545,6 @@ pub(super) fn lock_reread_cache(dir: &Path, path: &Path) -> Option<RunFileLock> 
     lock_run_file_exclusive(&path.with_extension("lock"))
 }
 
-pub(super) fn load_reread_cache(path: &Path) -> AgyReadCache {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
-}
-
 pub(super) fn save_reread_cache(dir: &Path, path: &Path, cache: &mut AgyReadCache) {
     if cache.entries.len() > AGY_REREAD_MAX_ENTRIES {
         let mut by_step: Vec<(u64, String)> = cache
@@ -705,7 +698,7 @@ pub(super) fn agy_reread_check_and_record_in(
     let cache_path = reread_cache_file(state, conv_id);
     let cache_dir = cache_path.parent()?;
     let _lock = lock_reread_cache(cache_dir, &cache_path)?;
-    let mut cache = load_reread_cache(&cache_path);
+    let mut cache: AgyReadCache = load_json_or_default(&cache_path);
     // Reuse the stored hash only when the stamp matches and the mtime was already old when it was hashed (the racy-git
     // rule): a same-size edit inside the mtime's clock tick would otherwise be called unchanged (#731).
     let now_ns = SystemTime::now()
@@ -867,7 +860,7 @@ pub(super) fn agy_reread_invalidate_in(
     if !cache_path.exists() {
         return;
     }
-    let mut cache = load_reread_cache(&cache_path);
+    let mut cache: AgyReadCache = load_json_or_default(&cache_path);
     let removed = cache.entries.remove(&path_key).is_some();
     if let Some(step) = event["stepIdx"].as_u64() {
         cache.last_step = cache.last_step.max(step);
@@ -906,7 +899,7 @@ pub(super) fn agy_reread_note_step_in(state: Option<&Path>, event: &Value) {
     if !cache_path.exists() {
         return;
     }
-    let mut cache = load_reread_cache(&cache_path);
+    let mut cache: AgyReadCache = load_json_or_default(&cache_path);
     cache.last_step = cache.last_step.saturating_add(1);
     save_reread_cache(cache_dir, &cache_path, &mut cache);
 }
