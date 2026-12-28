@@ -1,6 +1,12 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import App, { Updater } from "./App.jsx";
+
+// Preload the lazy Projects screen so the first test does not pay the one-time
+// transform/import cost inside findByRole's timeout window under CPU load (#1246).
+beforeAll(async () => {
+  await import("./Projects.jsx");
+});
 
 const footnoteRecentMock = vi.fn();
 

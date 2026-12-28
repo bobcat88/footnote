@@ -1,7 +1,16 @@
 import { StrictMode, useState } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import CodeMap from "./CodeMap.jsx";
+
+// Preload elkjs and its 1.6 MB worker asset so the first test without a custom
+// layout engine does not pay the cold import cost inside findBy/waitFor (#1246).
+beforeAll(async () => {
+  await Promise.all([
+    import("elkjs/lib/elk-api.js"),
+    import("elkjs/lib/elk-worker.min.js?worker"),
+  ]);
+});
 
 afterEach(() => {
   cleanup();
