@@ -380,8 +380,26 @@ def anatomy(args: argparse.Namespace) -> None:
               f"| {1 - row['over5'] / row['n']:.4f} |")
 
 
+def _validate_receipt(label: str, receipt: dict) -> None:
+    if receipt.get("two_pass_identical") is not True:
+        raise SystemExit(
+            f"{label} receipt is not deterministic (two_pass_identical={receipt.get('two_pass_identical')!r})"
+        )
+    computed = digest(receipt["rankings"])
+    recorded = receipt.get("rankings_sha256")
+    if recorded != computed:
+        raise SystemExit(
+            f"{label} receipt rankings_sha256 mismatch (recorded={recorded!r}, computed={computed!r})"
+        )
+
+
 def compare(args: argparse.Namespace) -> None:
     a, b = (json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.base, args.candidate))
+    for field in ("protocol", "dataset", "split", "dataset_pin"):
+        if a.get(field) != b.get(field):
+            raise SystemExit(f"the two receipts differ in {field}: {a.get(field)!r} vs {b.get(field)!r}")
+    _validate_receipt("base", a)
+    _validate_receipt("candidate", b)
     if a["queries"] != b["queries"]:
         raise SystemExit("the two receipts do not cover the same queries")
     slices = {"ALL": list(a["queries"]), "one-gold": [q for q, v in a["queries"].items() if len(v["gold"]) == 1],

@@ -67,6 +67,7 @@ REAL_OPS = [*REAL_DEFAULT_OPS, "code-index", "memory-remember-embed"]
 PROFILES = ("small", "real")
 REAL_CORPORA_COUNT = 24
 REAL_EMBEDDED_CORPORA = 4
+REAL_MODEL_PAIR = ("bekko-a8m", "gte-small")
 REMEMBER_BENCH_ITEMS = [
     {
         "kind": "fact",
@@ -512,6 +513,23 @@ def _copy_model_dir(src: Path, dst: Path) -> None:
                 shutil.copy2(item, target)
 
 
+def select_real_models(available: list[Path], log=None) -> list[Path]:
+    """Pick the shipped embedding model pair for `--profile real`, or none if either is missing."""
+    by_name = {p.name: p for p in available}
+    missing = [name for name in REAL_MODEL_PAIR if name not in by_name]
+    if missing:
+        msg = (
+            f"warning: --profile real requires models {', '.join(REAL_MODEL_PAIR)}; "
+            f"missing {', '.join(missing)}; running without embeddings"
+        )
+        if log is not None:
+            log(msg)
+        else:
+            print(msg, file=sys.stderr)
+        return []
+    return [by_name[name] for name in REAL_MODEL_PAIR]
+
+
 def seed_real_state(sb: Sandbox, use_models: bool = True) -> tuple[Path, dict]:
     """Build a deterministic 24-corpus + memory sandbox state for `--profile real` (#384)."""
     s = sb.fresh_state()
@@ -520,7 +538,7 @@ def seed_real_state(sb: Sandbox, use_models: bool = True) -> tuple[Path, dict]:
     if not md_files:
         raise BenchError(f"no markdown files found under {docs_root}")
 
-    local_models = detect_local_models()[:2] if use_models else []
+    local_models = select_real_models(detect_local_models()) if use_models else []
     models_used: list[str] = []
     if local_models:
         models_dir = s / "models"
@@ -855,9 +873,23 @@ def evaluate_compare_gates(
     *,
     fail_on_parity: bool = False,
     max_regression_pct: float | None = None,
+    allow_mismatch: bool = False,
 ) -> list[str]:
-    """Return gate failure descriptions: coverage (always), then opt-in parity and regression checks."""
+    """Return gate failure descriptions: profile/embedding mismatch (unless allowed), coverage (always), then opt-in parity and regression checks."""
     failures: list[str] = []
+    if not allow_mismatch:
+        ma, mb = a.get("meta", {}), b.get("meta", {})
+        rpa, rpb = ma.get("real_profile") or {}, mb.get("real_profile") or {}
+        checks = (
+            ("profile", ma.get("profile", "small"), mb.get("profile", "small")),
+            ("embeddings_enabled", bool(rpa.get("embeddings_enabled", False)), bool(rpb.get("embeddings_enabled", False))),
+            ("models_used", list(rpa.get("models_used", [])), list(rpb.get("models_used", []))),
+        )
+        for field, va, vb in checks:
+            if va != vb:
+                failures.append(
+                    f"mismatch in {field}: A={va!r} vs B={vb!r} (pass --allow-mismatch to compare anyway)"
+                )
     missing = [name for name in a["ops"] if name not in b["ops"]]
     if missing:
         failures.append(f"B is missing expected op(s): {', '.join(missing)}")
@@ -909,6 +941,7 @@ def cmd_compare(args) -> int:
         b,
         fail_on_parity=args.fail_on_parity,
         max_regression_pct=args.max_regression_pct,
+        allow_mismatch=args.allow_mismatch,
     )
     if failures:
         for msg in failures:
@@ -934,6 +967,11 @@ def main(argv: list[str] | None = None) -> int:
             type=float,
             default=None,
             help="exit non-zero if any shared op median or p95 increases by more than this percentage",
+        )
+        p.add_argument(
+            "--allow-mismatch",
+            action="store_true",
+            help="allow comparing receipts with different profile, embeddings_enabled, or models_used",
         )
         return cmd_compare(p.parse_args(argv[1:]))
     p = argparse.ArgumentParser(
