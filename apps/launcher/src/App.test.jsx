@@ -300,3 +300,46 @@ describe("Updater active-download confirmation (#1223)", () => {
     expect(await screen.findByRole("button", { name: /Restart to update to 0\.48\.0/i })).toBeTruthy();
   });
 });
+
+describe("App update error banner (#1227)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    location.hash = "#/projects";
+    footnoteRecentMock.mockReset();
+    footnoteRecentMock.mockResolvedValue({});
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    location.hash = "";
+  });
+
+  it("renders a complete sentence when installer exit_code is null", async () => {
+    const loadScopes = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { data: SAMPLE_PROJECTS },
+      activity: { data: SAMPLE_ACTIVITY },
+    });
+    const readUpdateError = vi.fn().mockResolvedValue({ version: "0.48.0", exit_code: null });
+
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} readUpdateError={readUpdateError} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Footnote update 0.48.0 failed (the installer could not start). Please try the update again.");
+  });
+
+  it("includes installer exit code when exit_code is present", async () => {
+    const loadScopes = makeLoader({
+      status: { data: SAMPLE_STATUS },
+      projects: { data: SAMPLE_PROJECTS },
+      activity: { data: SAMPLE_ACTIVITY },
+    });
+    const readUpdateError = vi.fn().mockResolvedValue({ version: "0.48.0", exit_code: 17 });
+
+    render(<App loadScopes={loadScopes} readRecent={footnoteRecentMock} readUpdateError={readUpdateError} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Footnote update 0.48.0 failed (installer exit code 17). Please try the update again.");
+  });
+});

@@ -139,6 +139,8 @@ pub(crate) fn open_folder(folder: &std::path::Path) -> Result<(), String> {
 /// The `start` line that opens Codex: a quoted window title first, then the program.
 #[cfg(any(windows, test))]
 pub(crate) const CODEX_START: &str = r#"start "Codex" codex"#;
+#[cfg(any(windows, test))]
+pub(crate) const CODEX_CREATION_FLAGS: u32 = crate::updater::CREATE_NO_WINDOW;
 
 /// Open Codex in its own terminal window (#573): at start it lists the hooks that need review, so the user can trust
 /// Footnote's. Fixed program and folder; the page passes nothing.
@@ -153,9 +155,12 @@ pub(crate) async fn open_codex(window: tauri::WebviewWindow) -> Result<(), Strin
         let mut cmd = {
             // `start` gives Codex a new console window, in front. The title must be quoted verbatim: `Command::args` leaves
             // `Codex` bare, `start` then runs it as the program and `codex` becomes the first prompt (#631).
+            // `CREATE_NO_WINDOW` hides the transient `cmd.exe /c start` wrapper console.
             use std::os::windows::process::CommandExt;
             let mut c = Command::new(WindowsSystemTool::Cmd.resolve()?);
-            c.arg("/c").raw_arg(CODEX_START);
+            c.arg("/c")
+                .raw_arg(CODEX_START)
+                .creation_flags(CODEX_CREATION_FLAGS);
             c
         };
         #[cfg(not(windows))]
@@ -308,5 +313,15 @@ pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_launch_hides_wrapper_console() {
+        assert_eq!(CODEX_CREATION_FLAGS, crate::updater::CREATE_NO_WINDOW);
     }
 }

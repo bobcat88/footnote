@@ -529,6 +529,25 @@ where
     }
 }
 
+#[cfg(any(windows, test))]
+fn resolve_editor_program(
+    program: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext: &str,
+) -> std::io::Result<PathBuf> {
+    if program.contains(['/', '\\']) {
+        return Ok(PathBuf::from(program));
+    }
+    path_var
+        .and_then(|p| resolve_program_in(program, p, pathext))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("editor '{program}' not found on PATH"),
+            )
+        })
+}
+
 /// The process to run: on Windows a bare name is resolved through `PATHEXT` and `.cmd`/`.bat` shims run via
 /// `cmd.exe /d /s /c` with quoted arguments; elsewhere the program is run directly.
 fn editor_process(cmd: &EditorCommand) -> std::io::Result<Command> {
@@ -536,16 +555,14 @@ fn editor_process(cmd: &EditorCommand) -> std::io::Result<Command> {
     {
         use std::os::windows::process::CommandExt;
         let pathext = std::env::var("PATHEXT").unwrap_or_default();
-        let resolved = std::env::var_os("PATH")
-            .and_then(|p| resolve_program_in(&cmd.program, &p, &pathext))
-            .unwrap_or_else(|| PathBuf::from(&cmd.program));
+        let resolved =
+            resolve_editor_program(&cmd.program, std::env::var_os("PATH").as_deref(), &pathext)?;
         if is_cmd_shim(&resolved) {
             let tail = cmd_shim_command_line(&resolved, &cmd.args)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            let comspec = std::env::var_os("SystemRoot")
-                .map(|r| PathBuf::from(r).join("System32").join("cmd.exe"))
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+            let comspec = crate::external::WindowsSystemTool::Cmd
+                .resolve()
+                .map_err(std::io::Error::other)?;
             let mut c = Command::new(comspec);
             c.args(["/d", "/s", "/c"]).raw_arg(tail);
             return Ok(c);
@@ -900,6 +917,37 @@ mod tests {
         let path = std::env::join_paths([PathBuf::from("."), PathBuf::new()])
             .map_err(|e| e.to_string())?;
         assert_eq!(resolve_program_in("code", &path, ".EXE;.CMD"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_editor_program_rejects_bare_relative_path_and_keeps_explicit_path()
+    -> Result<(), String> {
+        let tmp = TempDir::new("editor-resolve")?;
+        let shim = tmp.write_file("bin/code.cmd", "@echo off\r\n")?;
+        let rel_path = std::env::join_paths([PathBuf::from("."), PathBuf::new()])
+            .map_err(|e| e.to_string())?;
+        let err = resolve_editor_program("code", Some(&rel_path), ".EXE;.CMD")
+            .expect_err("bare name on relative-only PATH must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let err_none = resolve_editor_program("code", None, ".EXE;.CMD")
+            .expect_err("bare name with missing PATH must fail");
+        assert_eq!(err_none.kind(), std::io::ErrorKind::NotFound);
+
+        let abs_path = std::env::join_paths([tmp.path.join("bin")]).map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_editor_program("code", Some(&abs_path), ".EXE;.CMD")
+                .map_err(|e| e.to_string())?,
+            shim
+        );
+
+        let explicit = shim.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_editor_program(&explicit, Some(&rel_path), ".EXE;.CMD")
+                .map_err(|e| e.to_string())?,
+            shim
+        );
         Ok(())
     }
 

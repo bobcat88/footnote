@@ -121,7 +121,7 @@ function onTitleDoubleClick(e) {
   getCurrentWindow().toggleMaximize().catch(() => {});
 }
 
-export default function App({ loadScopes = load, readRecent = footnoteRecent, SkillsView = Skills } = {}) {
+export default function App({ loadScopes = load, readRecent = footnoteRecent, SkillsView = Skills, readUpdateError = getUpdateError } = {}) {
   const [[screen, view], setScreen] = useState(() => resolveLauncherRoute(location.hash, loadLastRoute()));
   const [inboxTick, setInboxTick] = useState(0);
   const [inboxSummary, setInboxSummary] = useState(null);
@@ -135,9 +135,9 @@ export default function App({ loadScopes = load, readRecent = footnoteRecent, Sk
 
   useEffect(() => {
     let live = true;
-    getUpdateError().then((error) => { if (live) setUpdateError(error); }).catch(() => {});
+    readUpdateError().then((error) => { if (live) setUpdateError(error); }).catch(() => {});
     return () => { live = false; };
-  }, []);
+  }, [readUpdateError]);
 
   useEffect(() => {
     const r = formatRoute(screen, view);
@@ -330,7 +330,7 @@ export default function App({ loadScopes = load, readRecent = footnoteRecent, Sk
         <main className="viewport">
           <Scroll label={meta.title} key={screen}>
           {updateError && <div className="inbox-error card surface sq" role="alert">
-            <p>Footnote update {updateError.version} failed (installer exit code {updateError.exit_code}). Please try the update again.</p>
+            <p>Footnote update {updateError.version} failed ({updateError.exit_code == null ? "the installer could not start" : `installer exit code ${updateError.exit_code}`}). Please try the update again.</p>
             <button type="button" className="btn" onClick={() => dismissUpdateError().then(() => setUpdateError(null)).catch(() => toast("Could not dismiss update error"))}>Dismiss</button>
           </div>}
           <Suspense fallback={<div className="body"><span className="skel big" /><span className="skel" /></div>}>
