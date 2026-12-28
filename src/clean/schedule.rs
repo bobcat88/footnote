@@ -182,7 +182,7 @@ pub(crate) fn status(state: &Path) -> Value {
     json!({"next_due": st["next_due"], "last_success": st["last_success"], "failures": st["failures"], "warning": st["warning"],
         "retired_last_run": st["report"]["retired"].as_array().map(Vec::len),
         "stale_anchors_last_run": st["report"]["stale_anchors"]["counts"]["stale_memories"],
-        "merge_approval_pending": crate::clean::merge::proposal_file(state).is_file()})
+        "merge_approval_pending": crate::clean::merge::has_pending_proposal(state)})
 }
 
 #[cfg(test)]

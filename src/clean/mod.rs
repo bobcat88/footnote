@@ -193,11 +193,11 @@ fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
         scrub_sealed_state(state)?;
     }
     if !opts.approve.is_empty() {
-        return review_merges(state, &settings, opts.approve);
+        return review_merges(state, &db, &settings, opts.approve);
     }
-    let pending = merge::proposal_file(state).is_file();
+    let pending = merge::has_pending_proposal(state);
     if opts.merge && !opts.dry_run && pending {
-        return review_merges(state, &settings, &[]);
+        return review_merges(state, &db, &settings, &[]);
     }
     let passes = if opts.scheduled {
         Passes {

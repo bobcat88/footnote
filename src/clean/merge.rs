@@ -321,8 +321,39 @@ pub(super) fn proposal_file(state: &Path) -> std::path::PathBuf {
     state.join("memory-clean-merge.json")
 }
 
-/// Pending groups and the remaining allowance from the run that proposed them.
-pub(super) fn save_proposal(state: &Path, groups: &[Group], remaining_cap: usize) -> Result<()> {
+fn canonical_db(path: &Path) -> std::path::PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// True when a saved proposal exists and at least one group fits its remaining allowance.
+/// Legacy files without `remaining_cap` remain pending when they hold at least one group.
+pub(super) fn has_pending_proposal(state: &Path) -> bool {
+    let Ok(bytes) = footnote_core::bounded_read(&proposal_file(state)) else {
+        return false;
+    };
+    let Ok(saved) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(groups) = saved["groups"].as_array().filter(|g| !g.is_empty()) else {
+        return false;
+    };
+    match saved["remaining_cap"].as_u64() {
+        Some(remaining) => groups.iter().any(|g| {
+            g["ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty() && ids.len() as u64 <= remaining)
+        }),
+        None => true,
+    }
+}
+
+/// Pending groups, the canonical database path, and the remaining allowance from the run that proposed them.
+pub(super) fn save_proposal(
+    state: &Path,
+    db: &Path,
+    groups: &[Group],
+    remaining_cap: usize,
+) -> Result<()> {
     let path = proposal_file(state);
     if groups.is_empty() {
         let _ = std::fs::remove_file(path);
@@ -334,16 +365,24 @@ pub(super) fn save_proposal(state: &Path, groups: &[Group], remaining_cap: usize
         .collect();
     crate::atomic::write_bytes_atomic(
         &path,
-        &serde_json::to_vec_pretty(&json!({"groups": list, "remaining_cap": remaining_cap}))?,
+        &serde_json::to_vec_pretty(&json!({
+            "db": canonical_db(db),
+            "groups": list,
+            "remaining_cap": remaining_cap,
+        }))?,
     )
 }
 
 /// `--merge --approve all|1,3`: apply groups saved by the last `--merge --dry-run`. Every group is checked again against the
 /// database as it is now, and the 15% cap applies. No picks displays the proposal for review.
-pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) -> Result<Value> {
-    let db = crate::status::memory_db(state)?;
+pub(super) fn review_merges(
+    state: &Path,
+    db: &Path,
+    settings: &Value,
+    picks: &[String],
+) -> Result<Value> {
     anyhow::ensure!(
-        !crate::session_context::encrypted_store(&db),
+        !crate::session_context::encrypted_store(db),
         "no merge for an encrypted store: a proposal would hold its memories as plaintext"
     );
     let path = proposal_file(state);
@@ -361,6 +400,17 @@ pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) ->
     };
     let saved: Value = serde_json::from_slice(&bytes)
         .context("no saved merge proposal: run `footnote memory-clean --merge --dry-run` first")?;
+    let expected_db = match saved.get("db").and_then(Value::as_str) {
+        Some(p) => canonical_db(Path::new(p)),
+        None => canonical_db(&crate::status::memory_db(state)?),
+    };
+    let actual_db = canonical_db(db);
+    anyhow::ensure!(
+        actual_db == expected_db,
+        "saved merge proposal is for {}, not {}",
+        expected_db.display(),
+        actual_db.display()
+    );
     let all: Vec<Proposal> = saved["groups"]
         .as_array()
         .into_iter()
@@ -397,7 +447,7 @@ pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) ->
         }
         n
     };
-    let c = crate::app::open(&db, false)?;
+    let c = crate::app::open(db, false)?;
     let live = live(&c)?;
     let by_id: HashMap<i64, &Memory> = live.iter().map(|m| (m.id, m)).collect();
     let (mut groups, mut skipped, mut taken) = (Vec::new(), Vec::new(), HashSet::new());
@@ -463,13 +513,16 @@ pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) ->
     }
     if fit_groups.is_empty() {
         report["would_merge"] = json!(describe_groups(&deferred_groups));
+        report["note"] = json!(
+            "no proposed group fits the remaining merge cap; run `footnote memory-clean --merge --dry-run` to propose again with a fresh allowance"
+        );
         return Ok(report);
     }
     if !deferred_groups.is_empty() {
         // Reserve the allowance before applying a batch: SQLite merges can outlive a later rebuild error.
-        save_proposal(state, &deferred_groups, cap.saturating_sub(used))?;
+        save_proposal(state, db, &deferred_groups, cap.saturating_sub(used))?;
     }
-    let (done, failed) = apply_merges(&db, settings, &fit_groups)?;
+    let (done, failed) = apply_merges(db, settings, &fit_groups)?;
     report["merged"] = json!(done);
     report["failed"] = json!(failed);
     if !deferred_groups.is_empty() {
@@ -489,9 +542,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real-state");
         std::fs::create_dir_all(&real).unwrap();
+        let db = real.join("memory.db");
 
         // Missing proposal keeps the user-facing NotFound message.
-        let missing = review_merges(&real, &json!({}), &[])
+        let missing = review_merges(&real, &db, &json!({}), &[])
             .unwrap_err()
             .to_string();
         assert!(missing.contains("no saved merge proposal"), "{missing}");
@@ -501,7 +555,7 @@ mod tests {
         let f = std::fs::File::create(&prop).unwrap();
         f.set_len(footnote_core::MAX_FILE + 1).unwrap();
         drop(f);
-        let big = review_merges(&real, &json!({}), &[])
+        let big = review_merges(&real, &db, &json!({}), &[])
             .unwrap_err()
             .to_string();
         assert!(big.contains("exceeds 16 MiB"), "{big}");
@@ -526,7 +580,10 @@ mod tests {
             }
         };
         make_link(&real, &linked);
-        let link_err = format!("{:#}", review_merges(&linked, &json!({}), &[]).unwrap_err());
+        let link_err = format!(
+            "{:#}",
+            review_merges(&linked, &db, &json!({}), &[]).unwrap_err()
+        );
         assert!(link_err.contains("symlinks/reparse"), "{link_err}");
 
         // Replacing the proposal file itself with a link reaches bounded_read(&path) directly.
@@ -534,7 +591,10 @@ mod tests {
         let target_dir = dir.path().join("target-dir");
         std::fs::create_dir_all(&target_dir).unwrap();
         make_link(&target_dir, &prop);
-        let prop_link_err = format!("{:#}", review_merges(&real, &json!({}), &[]).unwrap_err());
+        let prop_link_err = format!(
+            "{:#}",
+            review_merges(&real, &db, &json!({}), &[]).unwrap_err()
+        );
         assert!(
             prop_link_err.contains("symlinks/reparse"),
             "{prop_link_err}"

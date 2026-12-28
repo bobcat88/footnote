@@ -187,14 +187,18 @@ pub(super) fn clean_with_inner(run: &Run<'_>, ask: Ask<'_>) -> Result<Value> {
     let review_cursor = prev_state["review_cursor"].as_i64().unwrap_or(0);
     let merge_cursor = prev_state["merge_cursor"].as_i64().unwrap_or(0);
     let review = retire_pass(run, &live, review_cursor, ask)?;
-    let merging = if run.passes.merge {
+    let full_cap = (live.len() * CAP_PERCENT / 100).max(1);
+    let merge_skip = (full_cap < 2)
+        .then_some("skipped_cap_too_small")
+        .or(run.skip_model);
+    let mut merging = if run.passes.merge {
         let taken: HashSet<i64> = review.picks.iter().map(|r| r.id).collect();
         Some(merge_pass(
             &read,
             &live,
             &taken,
             merge_cursor,
-            run.skip_model,
+            merge_skip,
             ask,
         )?)
     } else {
@@ -209,15 +213,28 @@ pub(super) fn clean_with_inner(run: &Run<'_>, ask: Ask<'_>) -> Result<Value> {
         .flat_map(|m| &m.groups)
         .map(|g| g.proposal.ids.len())
         .sum();
-    let applied = apply_retirements(run, live.len(), &review.picks, merge_sources, next)?;
-    if let Some(m) = &merging
-        && !sealed
-    {
-        save_proposal(
-            run.state,
-            &m.groups,
-            applied.cap.saturating_sub(applied.retired.len()),
-        )?;
+    let merge_completed = merging.as_ref().is_some_and(|m| m.review == "completed");
+    let applied = apply_retirements(
+        run,
+        live.len(),
+        &review.picks,
+        merge_sources,
+        next,
+        merge_completed,
+    )?;
+    if let Some(m) = &mut merging {
+        m.groups.retain(|g| g.proposal.ids.len() <= applied.cap);
+        if !sealed {
+            let remaining_cap = applied.cap.saturating_sub(applied.retired.len());
+            let has_fit = m
+                .groups
+                .iter()
+                .any(|g| g.proposal.ids.len() <= remaining_cap);
+            if !run.dry_run && !has_fit {
+                m.groups.clear();
+            }
+            save_proposal(run.state, run.db, &m.groups, remaining_cap)?;
+        }
     }
     Ok(build_report(
         run,
@@ -309,6 +326,7 @@ pub(super) fn apply_retirements<'a>(
     picks: &'a [Retirement],
     merge_sources: usize,
     next: Cursors,
+    merge_completed: bool,
 ) -> Result<Applied<'a>> {
     let cap = (live_len * CAP_PERCENT / 100).max(1);
     let over_cap = picks.len() + merge_sources > cap;
@@ -353,14 +371,16 @@ pub(super) fn apply_retirements<'a>(
             }
         }
     }
-    if !run.dry_run && (run.passes.retire || run.passes.merge) {
+    let save_review = !run.dry_run && run.passes.retire;
+    let save_merge = run.passes.merge && (!run.dry_run || merge_completed);
+    if save_review || save_merge {
         let _lock = lock_clean_state(run.state)?;
         footnote_core::no_links(&file(run.state))?;
         let mut st = read_state(run.state);
-        if run.passes.retire {
+        if save_review {
             st["review_cursor"] = json!(next.review);
         }
-        if run.passes.merge {
+        if save_merge {
             st["merge_cursor"] = json!(next.merge);
         }
         write_state(run.state, &st)?;

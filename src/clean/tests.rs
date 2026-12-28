@@ -491,11 +491,11 @@ fn approving_applies_only_the_chosen_groups_and_restore_undoes_a_merge_whole() {
     )
     .unwrap();
     // Out of range, or not a number: nothing happens.
-    assert!(review_merges(dir.path(), &json!({}), &["3".into()]).is_err());
-    assert!(review_merges(dir.path(), &json!({}), &["x".into()]).is_err());
+    assert!(review_merges(dir.path(), &db, &json!({}), &["3".into()]).is_err());
+    assert!(review_merges(dir.path(), &db, &json!({}), &["x".into()]).is_err());
     assert_eq!(live_ids(&db), before);
 
-    let report = review_merges(dir.path(), &json!({}), &["2".into()]).unwrap();
+    let report = review_merges(dir.path(), &db, &json!({}), &["2".into()]).unwrap();
     assert_eq!(report["merged"].as_array().unwrap().len(), 1);
     assert_eq!(report["over_cap"], false);
     let now = live_ids(&db);
@@ -509,7 +509,7 @@ fn approving_applies_only_the_chosen_groups_and_restore_undoes_a_merge_whole() {
         !proposal_file(dir.path()).exists(),
         "a proposal is used once"
     );
-    assert!(review_merges(dir.path(), &json!({}), &["all".into()]).is_err());
+    assert!(review_merges(dir.path(), &db, &json!({}), &["all".into()]).is_err());
 
     // The merged memory keeps the union of tags and anchors.
     let merged = report["merged"][0]["merged"].as_i64().unwrap();
@@ -559,7 +559,7 @@ fn partial_approval_saves_only_deferred_groups_and_spends_the_cap() {
     )
     .unwrap();
 
-    let approve = || review_merges(dir.path(), &json!({}), &["all".into()]).unwrap();
+    let approve = || review_merges(dir.path(), &db, &json!({}), &["all".into()]).unwrap();
     let first = approve();
     assert_eq!(first["merged"][0]["source_ids"], json!(ids[0..2]));
     let saved: Value =
@@ -572,6 +572,16 @@ fn partial_approval_saves_only_deferred_groups_and_spends_the_cap() {
     let second = approve();
     assert_eq!(second["cap"], 1);
     assert_eq!(second["would_merge"][0]["source_ids"], json!(ids[2..4]));
+    assert!(
+        second["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("--merge --dry-run")),
+        "expected note naming --merge --dry-run, got {second}"
+    );
+    assert!(
+        !merge::has_pending_proposal(dir.path()),
+        "impossible remaining_cap must not block future runs"
+    );
     assert_eq!(live_ids(&db), after_first);
 }
 
@@ -591,7 +601,7 @@ fn approving_a_merge_ignores_a_stale_model_path() {
     )
     .unwrap();
     let settings = json!({"models": [dir.path().join("removed-model")]});
-    let report = review_merges(dir.path(), &settings, &["1".into()]).unwrap();
+    let report = review_merges(dir.path(), &db, &settings, &["1".into()]).unwrap();
     assert_eq!(report["merged"][0]["source_ids"], json!(ids[0..2]));
     assert_eq!(report["failed"], json!([]));
 }
@@ -777,11 +787,11 @@ fn retired_and_merged_memories_share_one_15_percent_cap() {
     assert_eq!(report["retired"].as_array().unwrap().len(), 1);
     assert_eq!(report["merge"]["pending_approval"], 1);
     assert_eq!(live_ids(&db).len(), before.len() - 1);
-    let saved = review_merges(dir.path(), &json!({}), &[]).unwrap();
+    let saved = review_merges(dir.path(), &db, &json!({}), &[]).unwrap();
     assert_eq!(saved["cap"], 2);
     assert_eq!(saved["proposed"].as_array().unwrap().len(), 1);
     assert_eq!(live_ids(&db).len(), before.len() - 1);
-    let applied = review_merges(dir.path(), &json!({}), &["1".into()]).unwrap();
+    let applied = review_merges(dir.path(), &db, &json!({}), &["1".into()]).unwrap();
     assert_eq!(applied["merged"].as_array().unwrap().len(), 1);
     assert_eq!(live_ids(&db).len(), before.len() - 2);
     // The same pair of passes with a second group is 5 sources (> cap 3):
@@ -865,7 +875,7 @@ fn the_merge_pass_never_touches_other_scopes_globals_or_personal_memories() {
         json!({"groups": [{"ids": [global, ids[1]], "text": "t"}, {"ids": [personal, ids[1]], "text": "t"}]}).to_string(),
     )
     .unwrap();
-    let report = review_merges(dir.path(), &json!({}), &["all".into()]).unwrap();
+    let report = review_merges(dir.path(), &db, &json!({}), &["all".into()]).unwrap();
     assert_eq!(report["merged"], json!([]));
     assert_eq!(report["skipped"].as_array().unwrap().len(), 2);
     assert_eq!(live_ids(&db), before);
@@ -1041,7 +1051,13 @@ fn write_state_and_save_proposal_use_unique_atomic_tempfiles_without_tmp_leftove
         handles.push(std::thread::spawn(move || {
             for iter in 0..5 {
                 write_state(&root, &json!({"thread": t, "iter": iter})).unwrap();
-                save_proposal(&root, std::slice::from_ref(&*grp), t * 10 + iter).unwrap();
+                save_proposal(
+                    &root,
+                    &root.join("memory.db"),
+                    std::slice::from_ref(&*grp),
+                    t * 10 + iter,
+                )
+                .unwrap();
             }
         }));
     }
@@ -1559,7 +1575,7 @@ fn an_encrypted_store_is_never_sent_to_an_agent_or_written_as_plaintext() {
     // A proposal left by an earlier release is refused, not applied.
     let left = json!({"groups": [{"ids": ids, "text": "Merged.", "reason": "old"}]}).to_string();
     std::fs::write(proposal_file(&state), &left).unwrap();
-    let err = review_merges(&state, &json!({}), &["all".to_string()]).unwrap_err();
+    let err = review_merges(&state, &store.db, &json!({}), &["all".to_string()]).unwrap_err();
     assert!(err.to_string().contains("encrypted store"), "{err:#}");
     assert_eq!(live_ids(&store.db), ids);
 }
@@ -1666,4 +1682,258 @@ fn an_encrypted_store_is_cleaned_without_a_registered_agent() {
     )
     .unwrap();
     assert_eq!(report["model_review"], "skipped_encrypted_store");
+}
+
+#[test]
+fn approval_applies_only_to_selected_db_and_refuses_mismatch() {
+    let (state_dir, default_db, default_ids) = merge_fixture();
+    let (other_dir, other_db, other_ids) = merge_fixture();
+    let default_before = live_ids(&default_db);
+    let other_before = live_ids(&other_db);
+
+    clean_with(
+        &other_db,
+        state_dir.path(),
+        true,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &|p| Ok(script(&other_ids, p)),
+    )
+    .unwrap();
+
+    // Proposal from X is refused against the default store.
+    let err = review_merges(state_dir.path(), &default_db, &json!({}), &["all".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("saved merge proposal is for"), "{err}");
+    assert_eq!(live_ids(&default_db), default_before);
+    assert_eq!(live_ids(&other_db), other_before);
+
+    // Approving with --db X changes only X.
+    let approve = ["all".to_string()];
+    let report = run_with_options_in(
+        state_dir.path(),
+        &Options {
+            db: Some(&other_db),
+            dry_run: false,
+            agent: None,
+            model: None,
+            scheduled: false,
+            merge: true,
+            approve: &approve,
+            stale_anchors: false,
+            root: None,
+            project: None,
+            code_db: None,
+            reanchor: None,
+            from: None,
+            to: None,
+            undo_reanchor: None,
+            supersede: None,
+            text: None,
+            anchors: &[],
+            archive: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(report["merged"].as_array().unwrap().len(), 1);
+    assert_eq!(live_ids(&default_db), default_before);
+    assert_eq!(live_ids(&other_db).len(), other_before.len() - 1);
+
+    // A legacy proposal without a `db` field means the default store, so X is refused.
+    std::fs::write(
+        proposal_file(state_dir.path()),
+        json!({"groups": [{"ids": [default_ids[0], default_ids[1]], "text": "Merged."}]})
+            .to_string(),
+    )
+    .unwrap();
+    let err = review_merges(state_dir.path(), &other_db, &json!({}), &["all".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("saved merge proposal is for"), "{err}");
+    drop(other_dir);
+}
+
+#[test]
+fn exhausted_cap_does_not_block_next_merge_and_tiny_store_skips_model() {
+    let (dir, db, ids) = merge_fixture();
+    // 23 live memories -> cap = 3. Three expired sessions consume the full cap on retire.
+    {
+        let mut w = crate::app::open(&db, true).unwrap();
+        let extra = json!([
+            {"text": "Old session one.", "kind": "session", "scope": "alpha", "observed_at": "2020-01-01", "tags": [], "code": []},
+            {"text": "Old session two.", "kind": "session", "scope": "alpha", "observed_at": "2020-01-01", "tags": [], "code": []}
+        ]);
+        crate::memory::remember(&mut w, &extra, &[], "cli").unwrap();
+    }
+    let report = clean_with(
+        &db,
+        dir.path(),
+        false,
+        "claude",
+        BOTH,
+        None,
+        None,
+        None,
+        &|p| Ok(script(&ids, p)),
+    )
+    .unwrap();
+    assert_eq!(report["retired"].as_array().unwrap().len(), 3);
+    assert_eq!(report["merge"]["pending_approval"], 0);
+    assert!(
+        !proposal_file(dir.path()).exists(),
+        "no stuck proposal should be written when remaining_cap is 0"
+    );
+    assert!(!merge::has_pending_proposal(dir.path()));
+
+    // On a store where full_cap < 2, the merge model call is skipped.
+    let (small_dir, small_db, _) = fixture(json!([
+        item("Pool size is 64 connections.", "alpha", "fact", &[], &[]),
+        item(
+            "Pool size is 64 connections in config.",
+            "alpha",
+            "fact",
+            &[],
+            &[]
+        )
+    ]));
+    let called = std::cell::Cell::new(false);
+    let report = clean_with(
+        &small_db,
+        small_dir.path(),
+        true,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &|_| {
+            called.set(true);
+            Ok((json!({"merge": []}).to_string(), Value::Null))
+        },
+    )
+    .unwrap();
+    assert!(!called.get(), "merge model must be skipped when cap < 2");
+    assert_eq!(report["merge"]["review"], "skipped_cap_too_small");
+}
+
+#[test]
+fn manual_merge_persists_cursor_across_runs_over_400_memories() {
+    let mut items = Vec::new();
+    for i in 0..420 {
+        items.push(item(
+            &format!("Memory item {i} records distinct token alpha{i} beta{i}."),
+            "alpha",
+            "fact",
+            &[],
+            &[],
+        ));
+    }
+    // Near-duplicate pair in the first window and another in the second window.
+    items[0] = item(
+        "The cache timeout is 30 seconds for worker requests.",
+        "alpha",
+        "fact",
+        &[],
+        &[],
+    );
+    items[1] = item(
+        "Cache timeout is 30 seconds for worker requests in prod.",
+        "alpha",
+        "fact",
+        &[],
+        &[],
+    );
+    items[405] = item(
+        "The retry budget is 5 attempts for queue jobs.",
+        "alpha",
+        "fact",
+        &[],
+        &[],
+    );
+    items[406] = item(
+        "Retry budget is 5 attempts for queue jobs on failure.",
+        "alpha",
+        "fact",
+        &[],
+        &[],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        for batch in items.chunks(50) {
+            crate::memory::remember(&mut c, &json!(batch), &[], "cli").unwrap();
+        }
+    }
+
+    let ask = |_: &str| Ok((json!({"merge": []}).to_string(), Value::Null));
+    let first = clean_with(
+        &db,
+        dir.path(),
+        true,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    let first_cursor = first["merge_cursor"].as_i64().unwrap();
+    assert_eq!(first["merge"]["review"], "completed");
+    assert_eq!(
+        read_state(dir.path())["merge_cursor"].as_i64(),
+        Some(first_cursor)
+    );
+    let first_candidates: HashSet<i64> = first["merge"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g.as_array().unwrap().iter().filter_map(Value::as_i64))
+        .collect();
+
+    let second = clean_with(
+        &db,
+        dir.path(),
+        true,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    let second_cursor = second["merge_cursor"].as_i64().unwrap();
+    assert_ne!(second_cursor, first_cursor);
+    assert_eq!(
+        read_state(dir.path())["merge_cursor"].as_i64(),
+        Some(second_cursor)
+    );
+    let second_candidates: HashSet<i64> = second["merge"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g.as_array().unwrap().iter().filter_map(Value::as_i64))
+        .collect();
+    assert!(
+        first_candidates.contains(&1) && first_candidates.contains(&2),
+        "first window should include the pair at ids 1..=2: {first_candidates:?}"
+    );
+    assert!(
+        !first_candidates.contains(&406) && !first_candidates.contains(&407),
+        "first window should stop at 400 and exclude ids 406..=407: {first_candidates:?}"
+    );
+    assert!(
+        second_candidates.contains(&406) && second_candidates.contains(&407),
+        "second window should advance past 400 and include ids 406..=407: {second_candidates:?}"
+    );
+    assert_ne!(
+        first_candidates, second_candidates,
+        "expected distinct candidate windows: {first_candidates:?} vs {second_candidates:?}"
+    );
 }
