@@ -7,6 +7,10 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **French NIR and RIB detection:** sensitive-content quarantine recognizes valid French NIR (including Corsican `2A`/`2B`) and RIB numbers with standard groupings and check digits (#1179).
+
 ### Changed
 
 - **Unused search prototypes removed:** deleted the unshipped `shadow` and `SnapshotCache` prototypes while keeping the live cache byte-estimate helpers (#1193).
@@ -59,6 +63,15 @@ section is also its GitHub release notes.
 - **Command output limits & encoding:** caps spool files at 64 MiB and total stored output at 512 MiB, reads handles and `--stdin` with lossy UTF-8, pages large handles under the 256,000-byte response limit with `truncated`/`next_lines`, verifies `prior_handle` exists on disk, and updates `HOW-TO.md` (#1213).
 - **Search test isolation:** `concurrent_helper_slots_never_exceed_process_cap` uses a local counter instead of the process-global one, and unused `SCAN_THREAD_BUDGET_OVERRIDE` was removed (#1250).
 - **HTML nesting limits:** `Emitter::table()` formats only the outermost `<pre>`, and chunked `html5ever` parsing bounds DOM nesting depth and depth-update visits (#1198).
+- **Launcher editors & Codex:** bare editor names no longer fall back to relative `PATH` entries, `.cmd`/`.bat` shims use `WindowsSystemTool::Cmd`, Codex launches with `CREATE_NO_WINDOW` on Windows, and a `null` installer exit code prints `"the installer could not start"` (#1227).
+- **Upgrade rollback & cleanup:** the installer retries renames, aborts and restores if the launcher is locked, and prunes only after success (keeping the exact engine copy set aside); the updater cleans staged files on error, prunes `.staged-*` older than a day, retries version probes on sharing errors, and keeps updates green if post-swap pruning fails (#1232).
+- **Unix command pipe drain:** Linux and macOS bound post-exit draining to 150 ms with `waitid`/`poll`/`FIONREAD`, and `--raw` treats stdout `BrokenPipe` as a clean end (#1214).
+- **Merge proposals:** proposals record and check their `--db`, deferred/low-cap proposals stop blocking scheduled merges, and manual `--merge` persists `merge_cursor` (#1181).
+- **CLI databases & error streams:** `remember` and `memory-tag` use the default memory database, `memory-review` and `activity` forward `--db`, and text/markdown commands print plain errors to stderr (#1218).
+- **Async embed job states:** completion, failure, and drop updates require matching `in_progress` status and `attempts`, savepoints check ownership and liveness before hints/recurrences, and `restore` clears terminal queue rows including undone merges (#1185).
+- **`apply_patch` code sync:** `PostToolUse` parses `Add`, `Update`, `Delete`, and `Move to` headers, resolves deleted/moved paths through their canonical ancestor, and syncs each matching tracked repo root once (#1183).
+- **Lock-file races & capped pruning:** idle lock files are removed while holding the guard, Windows verifies handle-vs-path identity and retries sharing/`DELETE_PENDING` opens, and `.proc-prune.stamp` is written only when pruning is uncapped (#1187).
+- **Code git queries:** `git_diff` runs with a 30 s timeout and 16 MiB stdout cap via `deep::run_limited`, `impact_diff` drops `.footnoteignore`-excluded paths with `counts.excluded_files`, and `git status` sets `LC_ALL=C` (#1172).
 
 ### Documentation
 
