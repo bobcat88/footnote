@@ -88,6 +88,7 @@ def compute_scores(raw_issues: list[dict]) -> tuple[list[ScoredIssue], list[Scor
                     conf=None,
                     lane=None,
                     status="epic",
+                    confidential=bool(row.get("confidential", False)),
                 )
             )
             continue
@@ -155,6 +156,7 @@ def compute_scores(raw_issues: list[dict]) -> tuple[list[ScoredIssue], list[Scor
                 score=score,
                 status=status,
                 body=row.get("body") or "",
+                confidential=bool(row.get("confidential", False)),
             )
         )
 
