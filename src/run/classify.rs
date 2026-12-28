@@ -124,50 +124,6 @@ pub fn classify_command(cmd: &[String]) -> CommandFamily {
     }
 }
 
-#[cfg(test)]
-mod subcommand_tests {
-    use super::*;
-
-    fn argv(s: &str) -> Vec<String> {
-        s.split_whitespace().map(String::from).collect()
-    }
-
-    #[test]
-    fn subcommand_of_skips_value_flags_and_python_inline_code() {
-        assert_eq!(
-            subcommand_of(&argv("kubectl -n billing_prod get pods")),
-            Some("get")
-        );
-        assert_eq!(
-            subcommand_of(&argv("kubectl --namespace billing --context prod logs api")),
-            Some("logs")
-        );
-        assert_eq!(subcommand_of(&argv("git -C x status")), Some("status"));
-        assert_eq!(
-            subcommand_of(&argv("aws --profile prod --region us-east-1 s3 ls")),
-            Some("s3")
-        );
-        assert_eq!(
-            subcommand_of(&argv("docker -H tcp://host:2375 --context remote ps")),
-            Some("ps")
-        );
-        assert_eq!(subcommand_of(&argv("gh -R org/repo pr list")), Some("pr"));
-        assert_eq!(subcommand_of(&argv("python -c secret_val")), None);
-        assert_eq!(subcommand_of(&argv("python3 -csecret_val")), None);
-        assert_eq!(
-            subcommand_of(&argv("python3 -W ignore -c secret_val")),
-            None
-        );
-        assert_eq!(subcommand_of(&argv("python -uc \"print(1)\"")), None);
-        assert_eq!(subcommand_of(&argv("python -m pytest")), Some("pytest"));
-        assert_eq!(subcommand_of(&argv("pnpm -w test")), Some("test"));
-        assert_eq!(subcommand_of(&argv("pnpm -w add left-pad")), Some("add"));
-        assert_eq!(subcommand_of(&argv("npm -w pkg test")), Some("test"));
-        assert_eq!(subcommand_of(&argv("make -j build")), Some("build"));
-        assert_eq!(subcommand_of(&argv("make -j 4 build")), Some("build"));
-    }
-}
-
 /// The subcommand of `cmd`: its first argument that is not an option, skipping the values of the global options that
 /// take one, so `git -C <dir> status` is `status`, `kubectl -n <ns> get` is `get`, and `cargo +nightly test` is `test`.
 /// Returns `None` for inline Python (`python -c ...`) so code is never treated as a subcommand.
@@ -469,4 +425,48 @@ pub(super) fn classify_uv_invocation(args: &[String]) -> CommandFamily {
         };
     }
     CommandFamily::Generic
+}
+
+#[cfg(test)]
+mod subcommand_tests {
+    use super::*;
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn subcommand_of_skips_value_flags_and_python_inline_code() {
+        assert_eq!(
+            subcommand_of(&argv("kubectl -n billing_prod get pods")),
+            Some("get")
+        );
+        assert_eq!(
+            subcommand_of(&argv("kubectl --namespace billing --context prod logs api")),
+            Some("logs")
+        );
+        assert_eq!(subcommand_of(&argv("git -C x status")), Some("status"));
+        assert_eq!(
+            subcommand_of(&argv("aws --profile prod --region us-east-1 s3 ls")),
+            Some("s3")
+        );
+        assert_eq!(
+            subcommand_of(&argv("docker -H tcp://host:2375 --context remote ps")),
+            Some("ps")
+        );
+        assert_eq!(subcommand_of(&argv("gh -R org/repo pr list")), Some("pr"));
+        assert_eq!(subcommand_of(&argv("python -c secret_val")), None);
+        assert_eq!(subcommand_of(&argv("python3 -csecret_val")), None);
+        assert_eq!(
+            subcommand_of(&argv("python3 -W ignore -c secret_val")),
+            None
+        );
+        assert_eq!(subcommand_of(&argv("python -uc \"print(1)\"")), None);
+        assert_eq!(subcommand_of(&argv("python -m pytest")), Some("pytest"));
+        assert_eq!(subcommand_of(&argv("pnpm -w test")), Some("test"));
+        assert_eq!(subcommand_of(&argv("pnpm -w add left-pad")), Some("add"));
+        assert_eq!(subcommand_of(&argv("npm -w pkg test")), Some("test"));
+        assert_eq!(subcommand_of(&argv("make -j build")), Some("build"));
+        assert_eq!(subcommand_of(&argv("make -j 4 build")), Some("build"));
+    }
 }
