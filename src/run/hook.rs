@@ -1234,42 +1234,6 @@ pub(super) fn log_hook_decision(
     program: Option<&str>,
     decision: &HookDecision,
 ) {
-    let dir = state.join("usage");
-    let path = dir.join(LEAN_HOOK_LOG);
-    let _lock = crate::state::ensure_private_dir(&dir)
-        .ok()
-        .and_then(|()| lock_run_file_exclusive(&dir.join("lean-hooks.lock")));
-    let open = || fs::OpenOptions::new().create(true).append(true).open(&path);
-    let mut file = match open() {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let Ok(file) = crate::state::ensure_private_dir(&dir).and_then(|()| Ok(open()?)) else {
-                return;
-            };
-            file
-        }
-        Err(_) => return,
-    };
-    if file
-        .metadata()
-        .is_ok_and(|m| m.len() >= footnote_core::state::LOG_CAP)
-    {
-        drop(file);
-        if fs::rename(&path, path.with_extension("jsonl.old")).is_err() {
-            // On Windows a held reader handle can block rename; truncate in place so the log stays capped.
-            if let Ok(trunc) = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&path)
-            {
-                drop(trunc);
-            } else {
-                return;
-            }
-        }
-        let Ok(next) = open() else { return };
-        file = next;
-    }
     // Tool names can come from plugins. Persist only the fixed vocabulary.
     let tool = SHELL_TOOLS
         .iter()
@@ -1294,13 +1258,12 @@ pub(super) fn log_hook_decision(
         "agent": agent, "tool": tool, "program": program,
         "decision": decision, "reason": reason,
     });
-    let mut line = row.to_string();
-    line.push('\n');
-    // One `write` for the whole row: on a file opened with `append`, another hook's row cannot land inside it, as it could
-    // between the calls of `write_all`. Telemetry never fails a hook, so the result is dropped. A short write happens only
-    // when the disk or quota is full, where the next write fails as well; the reader skips the partial line it leaves.
     // lint-ignore: let-underscore-write - best-effort telemetry row; hooks never fail or emit stderr for logging
-    let _ = file.write(line.as_bytes());
+    let _ = footnote_core::state::append_line_capped(
+        &state.join("usage").join(LEAN_HOOK_LOG),
+        &row.to_string(),
+        footnote_core::state::LOG_CAP,
+    );
 }
 
 #[cfg(test)]
@@ -1328,10 +1291,75 @@ mod w4a_hook_tests {
         );
 
         let len = fs::metadata(&log_path).unwrap().len();
-        assert!(
-            len < footnote_core::state::LOG_CAP,
-            "lean-hooks.jsonl should be capped below LOG_CAP even if rename fails, got {len}"
+        assert_eq!(
+            len,
+            initial.len() as u64,
+            "lean-hooks.jsonl should stop appending when rotation fails, got {len}"
         );
+    }
+
+    #[test]
+    fn log_hook_decision_refuses_links() {
+        let decision = HookDecision::Pass("not-covered");
+
+        // Linked `usage` directory: target directory must remain empty.
+        let t = tempfile::tempdir().unwrap();
+        let target_dir = t.path().join("target_dir");
+        fs::create_dir(&target_dir).unwrap();
+        let state_dir = t.path().join("state_dir");
+        fs::create_dir(&state_dir).unwrap();
+        let usage_link = state_dir.join("usage");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &usage_link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&usage_link)
+                .arg(&target_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+        log_hook_decision(&state_dir, "claude-code", "Bash", Some("cargo"), &decision);
+        assert!(!target_dir.join(LEAN_HOOK_LOG).exists());
+
+        // Linked `lean-hooks.jsonl` and linked `lean-hooks.jsonl.old`: target files must stay unchanged.
+        let link_file = |src: &Path, dst: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(src, dst).unwrap();
+                true
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(src, dst).is_ok()
+            }
+        };
+
+        let t2 = tempfile::tempdir().unwrap();
+        let usage = t2.path().join("usage");
+        fs::create_dir(&usage).unwrap();
+        let target_file = t2.path().join("target.jsonl");
+        fs::write(&target_file, "keep\n").unwrap();
+        if link_file(&target_file, &usage.join(LEAN_HOOK_LOG)) {
+            log_hook_decision(t2.path(), "claude-code", "Bash", Some("cargo"), &decision);
+            assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep\n");
+        }
+
+        let t3 = tempfile::tempdir().unwrap();
+        let usage3 = t3.path().join("usage");
+        fs::create_dir(&usage3).unwrap();
+        let target_old = t3.path().join("target_old.jsonl");
+        fs::write(&target_old, "keep-old\n").unwrap();
+        let log3 = usage3.join(LEAN_HOOK_LOG);
+        let initial = vec![b'x'; footnote_core::state::LOG_CAP as usize + 64];
+        fs::write(&log3, &initial).unwrap();
+        if link_file(&target_old, &log3.with_extension("jsonl.old")) {
+            log_hook_decision(t3.path(), "claude-code", "Bash", Some("cargo"), &decision);
+            assert_eq!(fs::read_to_string(&target_old).unwrap(), "keep-old\n");
+            assert_eq!(fs::metadata(&log3).unwrap().len(), initial.len() as u64);
+        }
     }
 
     /// #1070: an outline redirect is a deny on the wire, but Footnote's own telemetry tags it apart from errors.
