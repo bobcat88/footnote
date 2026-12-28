@@ -519,10 +519,25 @@ fn spec_of(e: Node, src: &[u8], cx: &Ctx, depth: u8) -> Option<Spec> {
             }
             Some((Base::Type(owner?), vec![Step::Field(name.into())]))
         }
-        "parenthesized_expression" | "pointer_expression" | "subscript_expression" => again(
+        "parenthesized_expression" | "pointer_expression" => again(
             e.child_by_field_name("argument")
                 .or_else(|| e.named_child(0))?,
         ),
+        "subscript_expression" => {
+            let (b, s) = again(
+                e.child_by_field_name("argument")
+                    .or_else(|| e.named_child(0))?,
+            )?;
+            if s.is_empty()
+                && let Base::Type(t) = &b
+            {
+                let q = super::strip_const(t).0.trim_start_matches("::");
+                if q == "std" || q.starts_with("std::") {
+                    return None;
+                }
+            }
+            Some((b, s))
+        }
         "unary_expression" => None,
         "field_expression" => {
             let (b, mut s) = again(e.child_by_field_name("argument")?)?;
@@ -847,6 +862,11 @@ pub(in crate::ts) fn extract(
                         Some(p) => format!("{p}::{name}"),
                         None => name.clone(),
                     };
+                    let ns_key = if cx.ns.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{}::{key}", cx.ns.join("::"))
+                    };
                     if let Some(id) = id {
                         let (owner, short_name) = match key.rsplit_once("::") {
                             Some((o, s)) => (Some(o.to_string()), s.to_string()),
@@ -866,7 +886,7 @@ pub(in crate::ts) fn extract(
                         bases.extend(k.named_children(&mut cc).filter_map(|b| type_name(b, src)));
                     }
                     if !bases.is_empty() {
-                        supers.entry(key.clone()).or_default().extend(bases);
+                        supers.entry(ns_key.clone()).or_default().extend(bases);
                     }
                     if let Some(body) = n.child_by_field_name("body") {
                         let mut c = body.walk();
@@ -890,14 +910,14 @@ pub(in crate::ts) fn extract(
                                     );
                                     def.ns = cx.ns.join("::");
                                     out.defs.push(def);
-                                    let key = (key.clone(), text(id, src).to_string());
-                                    field_names.insert(key.clone());
+                                    let fkey = (ns_key.clone(), text(id, src).to_string());
+                                    field_names.insert(fkey.clone());
                                     if let Some(rt) = compact_decl_type(f, Some(d), src) {
-                                        facts.raw_fields.insert(key.clone(), rt);
+                                        facts.raw_fields.insert(fkey.clone(), rt);
                                     }
                                     if let Some(t) = &ty {
                                         fields
-                                            .entry(key)
+                                            .entry(fkey)
                                             .or_default()
                                             .push(FieldSpec::Explicit(t.clone()));
                                     }
@@ -1344,7 +1364,12 @@ fn arg_type(
                 return Some(t.clone());
             }
             if let Some(o) = cx.func.as_ref().and_then(|f| f.owner.as_deref()) {
-                if let Some(t) = raw_fields.get(&(o.to_string(), name.to_string())) {
+                let key_o = if cx.ns.is_empty() {
+                    o.to_string()
+                } else {
+                    format!("{}::{o}", cx.ns.join("::"))
+                };
+                if let Some(t) = raw_fields.get(&(key_o, name.to_string())) {
                     return Some(t.clone());
                 }
                 return Some(format!("@field:{name}"));

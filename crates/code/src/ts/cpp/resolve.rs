@@ -475,11 +475,8 @@ impl<'a> Index<'a> {
         if a == p {
             return 4;
         }
-        let p_val = p
-            .strip_suffix('&')
-            .unwrap_or(p)
-            .strip_prefix("const")
-            .unwrap_or(p);
+        let p_no_ref = p.strip_suffix('&').unwrap_or(p);
+        let p_val = p_no_ref.strip_prefix("const").unwrap_or(p_no_ref);
         let a_val = a.strip_prefix("const").unwrap_or(a);
         if a_val == p_val {
             return 3;
@@ -502,6 +499,31 @@ impl<'a> Index<'a> {
         -10
     }
 
+    fn split_params(inner: &str) -> Vec<&str> {
+        if inner.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut angle = 0usize;
+        let mut paren = 0usize;
+        let mut start = 0usize;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '<' => angle += 1,
+                '>' => angle = angle.saturating_sub(1),
+                '(' => paren += 1,
+                ')' => paren = paren.saturating_sub(1),
+                ',' if angle == 0 && paren == 0 => {
+                    out.push(&inner[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&inner[start..]);
+        out
+    }
+
     /// Pick the unique best-matching overload from `cands` using recorded argument types at `c.range`.
     fn disambiguate_by_args(&self, cands: &[usize], c: &Call, scope: &str) -> Option<usize> {
         let arg_tys = self.facts.get(&c.file)?.call_args.get(&c.range)?;
@@ -512,11 +534,7 @@ impl<'a> Index<'a> {
             let inner = ov
                 .strip_prefix('(')
                 .and_then(|s| s.rsplit_once(')').map(|(a, _)| a))?;
-            let params: Vec<&str> = if inner.is_empty() {
-                Vec::new()
-            } else {
-                inner.split(',').collect()
-            };
+            let params = Self::split_params(inner);
             let mut score = 0i32;
             let mut any_scored = false;
             for (i, arg_opt) in arg_tys.iter().enumerate() {
@@ -978,9 +996,10 @@ impl<'a> Index<'a> {
     ///
     /// A declaration's own name goes to the definition when one exists. `new T(..)`, `T x(..)` and a base or
     /// field initialiser go to the class `T`. `a.f()` goes to the method `f` of the class `a` is declared as (or of its
-    /// nearest base: a virtual call lands on the declaration the type shows), narrowed by argument count and, between
-    /// overloads that differ in `const`, by the receiver; overloads of one arity abstain. A bare `f()` goes to the method
-    /// of the classes around the call, else the free function in the file, else the one external one.
+    /// nearest base: a virtual call lands on the declaration the type shows), narrowed by argument count, between
+    /// overloads that differ in `const` by the receiver, and otherwise by recorded argument types; tied or untyped
+    /// overloads of one arity abstain. A bare `f()` goes to the method of the classes around the call, else the free
+    /// function in the file, else the one external one.
     fn target(&self, c: &Call, seen: &FxHashSet<usize>) -> Option<(usize, &'static str)> {
         if !c.decl && is_std_qual(&c.qualifier) {
             return None;
@@ -1321,5 +1340,80 @@ mod tests {
         let env_hit = ix.targets(&env_call, &seen);
         assert_eq!(env_hit.len(), 1);
         assert_eq!(loaded.files[x.defs[env_hit[0].0].file].0, "env_posix.cc");
+    }
+
+    #[test]
+    fn score_arg_param_handles_non_const_and_const_lvalue_refs() {
+        assert_eq!(Index::score_arg_param("Foo", "Foo&"), 3);
+        assert_eq!(Index::score_arg_param("Foo", "constFoo&"), 3);
+        assert_eq!(Index::score_arg_param("constFoo", "constFoo&"), 3);
+        assert_eq!(Index::score_arg_param("Foo&", "Foo&"), 4);
+    }
+
+    #[test]
+    fn disambiguate_by_args_ignores_commas_inside_templates() {
+        let files = vec![("a.cpp".to_string(), Lang::Cpp, Vec::new())];
+        let mut d1 = mk_def(0, "take", None, false, "(std::map<int,int>,char*)");
+        d1.arity = Some(2);
+        d1.min_args = Some(2);
+        let mut d2 = mk_def(0, "take", None, false, "(std::map<int,int>,int)");
+        d2.arity = Some(2);
+        d2.min_args = Some(2);
+
+        let mut facts = Facts::default();
+        facts.call_args.insert(
+            [10, 0, 10, 4],
+            vec![Some("std::map<int,int>".into()), Some("int".into())],
+        );
+        facts.call_args.insert(
+            [11, 0, 11, 4],
+            vec![Some("std::map<int,int>".into()), Some("char*".into())],
+        );
+        let mut cpp = FxHashMap::default();
+        cpp.insert(0, facts);
+
+        let loaded = Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = Extracted {
+            defs: vec![d1, d2],
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+
+        let mut c_int = Call::new("take".into(), String::new(), [10, 0, 10, 4]);
+        c_int.file = 0;
+        c_int.args = Some(2);
+        let hit_int = ix.targets(&c_int, &seen);
+        assert_eq!(hit_int.len(), 1);
+        assert_eq!(x.defs[hit_int[0].0].overload, "(std::map<int,int>,int)");
+
+        let mut c_ptr = Call::new("take".into(), String::new(), [11, 0, 11, 4]);
+        c_ptr.file = 0;
+        c_ptr.args = Some(2);
+        let hit_ptr = ix.targets(&c_ptr, &seen);
+        assert_eq!(hit_ptr.len(), 1);
+        assert_eq!(x.defs[hit_ptr[0].0].overload, "(std::map<int,int>,char*)");
     }
 }

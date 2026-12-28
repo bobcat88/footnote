@@ -175,38 +175,6 @@ fn resolve_project_root(state: &Path, project: &str) -> Result<PathBuf> {
     bail!("unknown project `{project}` (pass an existing folder path or indexed project name)")
 }
 
-fn registry_base_with(eco: &str, npm_url: Option<&str>) -> String {
-    if eco == "npm"
-        && let Some(url) = npm_url.filter(|v| !v.trim().is_empty())
-    {
-        return url.trim_end_matches('/').to_string();
-    }
-    registry::registry_base(eco)
-}
-
-fn resolve_all_with(
-    agent: &ureq::Agent,
-    libs: Vec<&Lib>,
-    npm_url: Option<&str>,
-) -> Vec<std::result::Result<String, String>> {
-    let Some(npm_url) = npm_url else {
-        return registry::resolve_all(agent, libs);
-    };
-    libs.into_iter()
-        .map(|lib| {
-            if lib.eco != "npm" {
-                return registry::resolve_library_docs(agent, lib);
-            }
-            stack::validate_lib(lib)?;
-            let base_url = url::Url::parse(npm_url)
-                .map_err(|e| format!("invalid registry URL {npm_url}: {e}"))?;
-            let allow_loopback = footnote_library::http::is_loopback_url(&base_url);
-            let resolved = registry::resolve_npm(agent, &base_url, allow_loopback, lib)?;
-            registry::validate_resolved_docs_url(resolved, allow_loopback)
-        })
-        .collect()
-}
-
 /// Resolve documentation hosts for uncached libraries and combine them with registry hosts.
 #[expect(
     clippy::type_complexity,
@@ -225,7 +193,7 @@ fn resolve_hosts_for_libs(
     let mut uncached_indices = Vec::new();
     let mut uncached_libs = Vec::new();
     for (i, l) in libs.iter().enumerate() {
-        let base = registry_base_with(&l.eco, npm_url);
+        let base = registry::registry_base_with(&l.eco, npm_url);
         if let Some(h) = registry::host_of(&base) {
             hosts.insert(h);
         }
@@ -241,7 +209,7 @@ fn resolve_hosts_for_libs(
     let mut pre_resolved = BTreeMap::new();
     if !uncached_libs.is_empty() {
         let agent = registry::http_agent(false);
-        let outcomes = resolve_all_with(&agent, uncached_libs, npm_url);
+        let outcomes = registry::resolve_all(&agent, uncached_libs, npm_url);
         for (idx, outcome) in uncached_indices.into_iter().zip(outcomes) {
             if let Ok(url) = &outcome
                 && let Some(h) = registry::host_of(url)
@@ -263,7 +231,7 @@ fn hosts_for_libs(libs: &[Lib]) -> Vec<String> {
 fn hosts_for_libs_with(libs: &[Lib], npm_url: Option<&str>) -> Vec<String> {
     let mut hosts = BTreeSet::new();
     for l in libs {
-        let base = registry_base_with(&l.eco, npm_url);
+        let base = registry::registry_base_with(&l.eco, npm_url);
         if let Some(h) = registry::host_of(&base) {
             hosts.insert(h);
         }
@@ -562,7 +530,7 @@ fn run_with(
         }));
     }
 
-    let store_snapshot = load_store(state);
+    let store_snapshot = load_store_strict(state)?;
     #[cfg(windows)]
     let existing = store_snapshot.projects.get(&key).or_else(|| {
         legacy_project_key(&store_snapshot, &key).and_then(|old| store_snapshot.projects.get(old))
@@ -748,7 +716,7 @@ fn sync_approved_with(
     let mut discovered = BTreeSet::new();
     let mut resolvable = Vec::new();
     for (idx, l, site, version) in uncached {
-        let reg_host = registry::host_of(&registry_base_with(&l.eco, npm_url));
+        let reg_host = registry::host_of(&registry::registry_base_with(&l.eco, npm_url));
         if reg_host
             .as_ref()
             .is_some_and(|h| approved_hosts.contains(h))
@@ -783,7 +751,7 @@ fn sync_approved_with(
         let mut fetched: BTreeMap<usize, std::result::Result<String, String>> = BTreeMap::new();
         if !need_resolve.is_empty() {
             let agent = registry::http_agent(false);
-            let outcomes = resolve_all_with(
+            let outcomes = registry::resolve_all(
                 &agent,
                 need_resolve.iter().map(|(_, l)| *l).collect(),
                 npm_url,
@@ -1172,7 +1140,7 @@ mod tests {
                 mk_lib("go", &name, None, false)
             })
             .collect();
-        let got = registry::resolve_all(&registry::http_agent(false), libs.iter().collect());
+        let got = registry::resolve_all(&registry::http_agent(false), libs.iter().collect(), None);
         assert_eq!(got.len(), libs.len());
         for (i, r) in got.iter().enumerate() {
             if i == 6 {
@@ -1184,7 +1152,7 @@ mod tests {
                 );
             }
         }
-        assert!(registry::resolve_all(&registry::http_agent(false), Vec::new()).is_empty());
+        assert!(registry::resolve_all(&registry::http_agent(false), Vec::new(), None).is_empty());
     }
 
     #[test]
@@ -1358,7 +1326,7 @@ mod tests {
             mk_lib("go", "github.com/gin-gonic/gin", Some("v1.9.1#frag"), true),
         ] {
             assert!(
-                registry::resolve_library_docs(&agent, &lib).is_err(),
+                registry::resolve_library_docs(&agent, &lib, None).is_err(),
                 "go lib should be rejected: {lib:?}"
             );
         }
@@ -1552,6 +1520,43 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read_to_string(store_path(&state)).unwrap(), raw);
+    }
+
+    #[test]
+    fn corrupt_auto_json_with_no_false_fails_before_hitting_registry() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        std::fs::create_dir_all(state.join("docs")).unwrap();
+        setup_npm_project(&proj, "demo-pkg");
+        let raw = "{not valid json";
+        std::fs::write(store_path(&state), raw).unwrap();
+
+        let packument = r#"{
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"homepage": "https://docs-host.example/demo"}}
+        }"#;
+        let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
+        let reg_url = format!("http://127.0.0.1:{reg_port}");
+
+        for yes in [false, true] {
+            let err = run_with(
+                &state,
+                Some(&proj.to_string_lossy()),
+                yes,
+                false,
+                &default_add(),
+                Some(&reg_url),
+            )
+            .unwrap_err();
+            assert!(!err.to_string().is_empty());
+        }
+        assert!(
+            reg_logged.lock().unwrap().is_empty(),
+            "corrupt auto.json must not fire registry requests, got: {:?}",
+            *reg_logged.lock().unwrap()
+        );
         assert_eq!(std::fs::read_to_string(store_path(&state)).unwrap(), raw);
     }
 

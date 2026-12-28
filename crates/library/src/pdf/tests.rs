@@ -2457,3 +2457,52 @@ fn precheck_stream_keyword_followed_by_space_returns_undecided() {
         );
     }
 }
+
+#[test]
+fn precheck_dedups_and_caps_indirect_content_owner_expansion() {
+    // Duplicate refs: 600 repeated owner refs x 600 repeated array refs deduplicate to 1 pair -> Safe.
+    let dup_objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /Contents [{}] >>",
+            "4 0 R ".repeat(600)
+        )
+        .into_bytes(),
+        format!("[{}]", "5 0 R ".repeat(600)).into_bytes(),
+        b"<< /Length 3 >>\nstream\nq Q\nendstream".to_vec(),
+    ];
+    let dup_pdf = build_pdf(&dup_objs);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&dup_pdf).unwrap(),
+        precheck::PrecheckOutcome::Safe
+    );
+
+    // Unique Cartesian product: 600 pages x 600 streams = 360_000 pairs (> 250_000 cap) -> Undecided.
+    let mut objs = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+    let mut kids = String::new();
+    for i in 0..600u32 {
+        kids.push_str(&format!("{} 0 R ", 3 + i));
+    }
+    objs.push(format!("<< /Type /Pages /Kids [{kids}] /Count 600 >>").into_bytes());
+    let array_obj = 3 + 600;
+    for _ in 0..600u32 {
+        objs.push(
+            format!("<< /Type /Page /Parent 2 0 R /Contents {array_obj} 0 R >>").into_bytes(),
+        );
+    }
+    let mut arr = String::from("[");
+    for i in 0..600u32 {
+        arr.push_str(&format!("{} 0 R ", array_obj + 1 + i));
+    }
+    arr.push(']');
+    objs.push(arr.into_bytes());
+    for _ in 0..600u32 {
+        objs.push(b"<< /Length 3 >>\nstream\nq Q\nendstream".to_vec());
+    }
+    let dense_pdf = build_pdf(&objs);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&dense_pdf).unwrap(),
+        precheck::PrecheckOutcome::Undecided
+    );
+}

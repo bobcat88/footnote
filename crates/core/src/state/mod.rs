@@ -124,10 +124,7 @@ where
         warn_invalid_override_once(var_name, &raw, "path must be absolute");
         return None;
     }
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if has_parent_dir(path) {
         warn_invalid_override_once(var_name, &raw, "path must not contain `..`");
         return None;
     }
@@ -332,32 +329,67 @@ fn row_time(row: &[u8]) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(row).ok()?["t"].as_u64()
 }
 
+fn rotated_log_exists(old: &Path) -> std::io::Result<bool> {
+    match crate::no_links_leaf_meta(old).map_err(std::io::Error::other)? {
+        Ok(m) => {
+            if crate::is_link_meta(&m) {
+                return Err(std::io::Error::other(
+                    "symlinks/reparse points are not allowed",
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Drop rows older than `retention_ms` from `<path>.old`, the rotated generation of a log written by
 /// [`append_line_capped`], and delete it once none are left. The active log is not touched. Rows are in time order, so
 /// the first one decides: nothing is rewritten until it is a day past retention.
 pub fn prune_rotated_log(path: &Path, now_ms: u64, retention_ms: u64) -> std::io::Result<()> {
-    use std::io::BufRead as _;
     let old = crate::with_suffix(path, ".old");
-    if !old.try_exists()? {
+    if !rotated_log_exists(&old)? {
         return Ok(());
     }
-    crate::no_links(&old).map_err(std::io::Error::other)?;
     let lock_file = open_lock_file(&crate::with_suffix(path, ".lock"))
         .map_err(|e| e.downcast().unwrap_or_else(std::io::Error::other))?;
     lock_file.lock()?;
     let _guard = FileUnlockGuard(lock_file);
-    let open = || {
-        open_regular_read(&old)
-            .map(std::io::BufReader::new)
-            .map_err(std::io::Error::other)
-    };
-    let cutoff = now_ms.saturating_sub(retention_ms);
-    let mut first = Vec::new();
-    open()?.read_until(b'\n', &mut first)?;
-    if row_time(&first).is_some_and(|t| t >= cutoff.saturating_sub(DAY_MS)) {
+    if !rotated_log_exists(&old)? {
         return Ok(());
     }
-    let mut reader = open()?;
+    let open = || -> std::io::Result<Option<std::io::BufReader<std::fs::File>>> {
+        match open_regular_read(&old) {
+            Ok(f) => Ok(Some(std::io::BufReader::new(f))),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(std::io::Error::other(e)),
+        }
+    };
+    let cutoff = now_ms.saturating_sub(retention_ms);
+    let Some(mut first_reader) = open()? else {
+        return Ok(());
+    };
+    let mut first = Vec::new();
+    let Some(consumed) = read_bounded_line(&mut first_reader, &mut first, MAX_PRUNE_ROW_BYTES)?
+    else {
+        drop(first_reader);
+        return std::fs::remove_file(&old);
+    };
+    if consumed == first.len() as u64
+        && row_time(&first).is_some_and(|t| t >= cutoff.saturating_sub(DAY_MS))
+    {
+        return Ok(());
+    }
+    drop(first_reader);
+    let Some(mut reader) = open()? else {
+        return Ok(());
+    };
     let (mut row, mut kept) = (Vec::new(), Vec::new());
     while read_bounded_line(&mut reader, &mut row, MAX_PRUNE_ROW_BYTES)?.is_some() {
         if row_time(&row).is_some_and(|t| t >= cutoff) {
@@ -492,11 +524,15 @@ pub(crate) fn append_record_locked<T: serde::Serialize>(
     Ok(())
 }
 
+pub(crate) fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(c, std::path::Component::ParentDir)
+            || matches!(c, std::path::Component::Normal(s) if s == "..")
+    })
+}
+
 fn reject_parent_dir(path: &Path) -> Result<()> {
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if has_parent_dir(path) {
         bail!("path cannot contain `..`: {}", path.display());
     }
     Ok(())

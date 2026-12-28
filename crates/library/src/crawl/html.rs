@@ -120,35 +120,90 @@ fn is_zero_clip_path(val: &str) -> bool {
     false
 }
 
+fn find_byte_monotonic(
+    bytes: &[u8],
+    needle: u8,
+    from: usize,
+    cache: &mut Option<usize>,
+    exhausted: &mut bool,
+) -> Option<usize> {
+    if *exhausted {
+        return None;
+    }
+    if cache.is_none_or(|pos| pos < from) {
+        *cache = bytes[from..]
+            .iter()
+            .position(|&b| b == needle)
+            .map(|rel| from + rel);
+        if cache.is_none() {
+            *exhausted = true;
+        }
+    }
+    *cache
+}
+
 fn is_zero_scale_transform(val: &str) -> bool {
     let compact = without_ascii_whitespace(val);
     let lower = compact.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     for (prefix, is_xy) in [("scalex(", false), ("scaley(", false), ("scale(", true)] {
-        let mut rest = lower.as_str();
-        while let Some(idx) = rest.find(prefix) {
-            let after = &rest[idx + prefix.len()..];
+        let mut search_from = 0;
+        let mut next_close = None;
+        let mut close_exhausted = false;
+        let mut next_comma = None;
+        let mut comma_exhausted = false;
+        let mut next_comma2 = None;
+        let mut comma2_exhausted = false;
+        while let Some(rel_idx) = lower[search_from..].find(prefix) {
+            let idx = search_from + rel_idx;
+            let after_start = idx + prefix.len();
             let boundary_ok = idx == 0
-                || (!rest.as_bytes()[idx - 1].is_ascii_alphanumeric()
-                    && rest.as_bytes()[idx - 1] != b'-'
-                    && rest.as_bytes()[idx - 1] != b'_');
-            if boundary_ok && let Some((args, _)) = after.split_once(')') {
+                || (!bytes[idx - 1].is_ascii_alphanumeric()
+                    && bytes[idx - 1] != b'-'
+                    && bytes[idx - 1] != b'_');
+            if boundary_ok {
+                let Some(close) = find_byte_monotonic(
+                    bytes,
+                    b')',
+                    after_start,
+                    &mut next_close,
+                    &mut close_exhausted,
+                ) else {
+                    break;
+                };
                 if is_xy {
-                    let mut parts = args.split(',');
-                    if let Some(x) = parts.next()
-                        && parse_zero_dim(x)
-                    {
+                    let first_comma = find_byte_monotonic(
+                        bytes,
+                        b',',
+                        after_start,
+                        &mut next_comma,
+                        &mut comma_exhausted,
+                    )
+                    .filter(|&c| c < close);
+                    if let Some(c1) = first_comma {
+                        if parse_zero_dim(&lower[after_start..c1]) {
+                            return true;
+                        }
+                        let y_end = find_byte_monotonic(
+                            bytes,
+                            b',',
+                            c1 + 1,
+                            &mut next_comma2,
+                            &mut comma2_exhausted,
+                        )
+                        .filter(|&c| c < close)
+                        .unwrap_or(close);
+                        if parse_zero_dim(&lower[c1 + 1..y_end]) {
+                            return true;
+                        }
+                    } else if parse_zero_dim(&lower[after_start..close]) {
                         return true;
                     }
-                    if let Some(y) = parts.next()
-                        && parse_zero_dim(y)
-                    {
-                        return true;
-                    }
-                } else if parse_zero_dim(args) {
+                } else if parse_zero_dim(&lower[after_start..close]) {
                     return true;
                 }
             }
-            rest = after;
+            search_from = after_start;
         }
     }
     false
@@ -1806,5 +1861,31 @@ mod tests {
         assert_eq!(page.nodes.len(), 1);
         assert!(page.hidden.is_empty());
         assert!(page.hrefs.is_empty());
+    }
+
+    #[test]
+    fn is_zero_scale_transform_handles_cases_and_scales_linearly() {
+        assert!(is_zero_scale_transform("scale(0)"));
+        assert!(is_zero_scale_transform("scale(1, 0)"));
+        assert!(is_zero_scale_transform("scaleX(0)"));
+        assert!(is_zero_scale_transform("scaleY(0.0)"));
+        assert!(is_zero_scale_transform("scale(scale(0))"));
+        assert!(!is_zero_scale_transform("scale(1, 2)"));
+        assert!(!is_zero_scale_transform("myscale(0)"));
+        assert!(!is_zero_scale_transform("scale-x(0)"));
+        assert!(!is_zero_scale_transform("scale(1, 2, 0)"));
+
+        let unclosed = "scale(".repeat(200_000);
+        let closed = format!("{unclosed})");
+        let comma = format!("{})", "scale(1,".repeat(200_000));
+        let start = std::time::Instant::now();
+        assert!(!is_zero_scale_transform(&unclosed));
+        assert!(!is_zero_scale_transform(&closed));
+        assert!(!is_zero_scale_transform(&comma));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "is_zero_scale_transform took {:?}",
+            start.elapsed()
+        );
     }
 }

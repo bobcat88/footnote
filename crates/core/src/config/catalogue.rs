@@ -401,9 +401,7 @@ pub fn validate_dir_option(key: &str, raw: &str) -> Result<String> {
         bail!("`{key}` must be a local directory path");
     }
     let p = Path::new(trimmed);
-    if p.components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if crate::state::has_parent_dir(p) {
         bail!("`{key}` cannot contain `..`");
     }
     if !p.is_absolute() {

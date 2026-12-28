@@ -3286,7 +3286,7 @@ fn cpp_overloads_narrow_by_arity_and_constness_and_abstain_otherwise() {
     let rules = cpp_links(&[(
         "a.cpp",
         "class A {\n public:\n  int get(int a) { return a; }\n  int get(int a, int b) { return a + b; }\n  int pick() { return 1; }\n  int pick() const { return 2; }\n  void put(int a) {}\n  void put(char* a) {}\n};\n\
-             void run(A& m, const A& c) {\n  m.get(1);\n  m.get(1, 2);\n  m.pick();\n  c.pick();\n  m.put(1);\n}\n",
+             void run(A& m, const A& c) {\n  m.get(1);\n  m.get(1, 2);\n  m.pick();\n  c.pick();\n  m.put(1);\n  m.put(x);\n}\n",
     )]);
     assert!(
         has(&rules, "a.cpp\t11\tget\ta.cpp\treceiver_type"),
@@ -3305,9 +3305,42 @@ fn cpp_overloads_narrow_by_arity_and_constness_and_abstain_otherwise() {
         has(&rules, "a.cpp\t14\tpick\ta.cpp\treceiver_type"),
         "{rules:?}"
     );
-    // Two `put` of one arity that differ only in a parameter's type: no link.
+    // Argument type disambiguates `m.put(1)` to `put(int)`; untyped `m.put(x)` abstains.
     assert!(
-        !rules.iter().any(|r| r.starts_with("a.cpp\t15\tput")),
+        has(&rules, "a.cpp\t15\tput\ta.cpp\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        !rules.iter().any(|r| r.starts_with("a.cpp\t16\tput")),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn cpp_same_named_classes_in_different_namespaces_keep_bases_and_fields() {
+    if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
+        return;
+    }
+    let rules = cpp_links(&[(
+        "a.cpp",
+        "namespace a {\nclass BaseA { public: void base_fn() {} };\nclass PartA { public: void part_fn() {} };\nclass Foo : public BaseA {\n public:\n  PartA p_;\n  void run() { base_fn(); p_.part_fn(); }\n};\n}\n\
+         namespace b {\nclass BaseB { public: void base_fn() {} };\nclass PartB { public: void part_fn() {} };\nclass Foo : public BaseB {\n public:\n  PartB p_;\n  void run() { base_fn(); p_.part_fn(); }\n};\n}\n",
+    )]);
+    assert!(
+        has(&rules, "a.cpp\t7\tbase_fn\ta.cpp\tthis_method"),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "a.cpp\t7\tpart_fn\ta.cpp\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "a.cpp\t16\tbase_fn\ta.cpp\tthis_method"),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "a.cpp\t16\tpart_fn\ta.cpp\treceiver_type"),
         "{rules:?}"
     );
 }

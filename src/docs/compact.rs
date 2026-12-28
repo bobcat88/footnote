@@ -513,10 +513,13 @@ mod tests {
         // A link below `.pages`, and a database path that is a link.
         let dir = pages(&db);
         link(&dir.join("sub"));
-        link(&cache_db_path(&state, "demo", "2.0"));
+        let linked_db = cache_db_path(&state, "demo", "2.0");
+        link(&linked_db);
 
+        assert!(refuse_linked_db(&linked_db).is_err());
         let out = compact(&state, true, true).unwrap();
-        assert_eq!(out["databases"][1]["status"], "refused", "{out}");
+        assert_eq!(out["databases"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(out["databases"][0]["version"], "1.0", "{out}");
         if cfg!(windows) {
             assert_eq!(out["pages"][0]["status"], "refused", "{out}");
         }

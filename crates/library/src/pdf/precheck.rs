@@ -11,6 +11,7 @@ pub(super) const MAX_PRECHECK_INFLATE_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_PRECHECK_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILTER_CHAIN_LEN: usize = 4;
 const MAX_OBJSTM_OBJECTS: usize = 100_000;
+const MAX_CONTENT_OWNER_PAIRS: usize = 250_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PrecheckOutcome {
@@ -1507,9 +1508,9 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
     let mut obj_xobjects: HashMap<u32, HashMap<Vec<u8>, u32>> = HashMap::new();
     let mut dict_maps: HashMap<u32, HashMap<Vec<u8>, u32>> = HashMap::new();
     let mut array_refs: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut indirect_xobj_refs: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut indirect_res_refs: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut content_owners: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut indirect_xobj_refs: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut indirect_res_refs: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut content_owners: HashMap<u32, HashSet<u32>> = HashMap::new();
     let mut streams: Vec<(u32, &[u8], &[u8])> = Vec::new();
     let mut do_calls: HashMap<u32, HashMap<Vec<u8>, usize>> = HashMap::new();
     let mut remaining_total_bytes = MAX_PRECHECK_TOTAL_BYTES;
@@ -1523,9 +1524,9 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
          obj_xobjects: &mut HashMap<u32, HashMap<Vec<u8>, u32>>,
          dict_maps: &mut HashMap<u32, HashMap<Vec<u8>, u32>>,
          array_refs: &mut HashMap<u32, Vec<u32>>,
-         indirect_xobj_refs: &mut HashMap<u32, Vec<u32>>,
-         indirect_res_refs: &mut HashMap<u32, Vec<u32>>,
-         content_owners: &mut HashMap<u32, Vec<u32>>| {
+         indirect_xobj_refs: &mut HashMap<u32, HashSet<u32>>,
+         indirect_res_refs: &mut HashMap<u32, HashSet<u32>>,
+         content_owners: &mut HashMap<u32, HashSet<u32>>| {
             let (inline, indirect) = parse_xobject_entries(header);
             if !inline.is_empty() {
                 let map = obj_xobjects.entry(obj_num).or_default();
@@ -1547,7 +1548,10 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                     .extend(res_refs);
             }
             for content_obj in parse_contents_refs(header) {
-                content_owners.entry(content_obj).or_default().push(obj_num);
+                content_owners
+                    .entry(content_obj)
+                    .or_default()
+                    .insert(obj_num);
             }
             if is_non_stream {
                 let top_refs = parse_dict_name_refs(header);
@@ -1557,8 +1561,10 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                         map.insert(name, target);
                     }
                 }
-                let arr = parse_indirect_ref_array_body(header);
+                let mut arr = parse_indirect_ref_array_body(header);
                 if !arr.is_empty() {
+                    arr.sort_unstable();
+                    arr.dedup();
                     array_refs.insert(obj_num, arr);
                 }
             }
@@ -1643,22 +1649,33 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
         }
     }
 
-    // Expand indirect `/Contents N 0 R` where N is an array of content stream references.
-    let indirect_content_expansions: Vec<(u32, Vec<u32>)> = content_owners
-        .iter()
-        .filter_map(|(&content_obj, owners)| {
-            array_refs
-                .get(&content_obj)
-                .map(|targets| (owners.clone(), targets.clone()))
-        })
-        .flat_map(|(owners, targets)| {
-            targets
-                .into_iter()
-                .map(move |target| (target, owners.clone()))
-        })
+    // Expand indirect `/Contents N 0 R` where N is an array of content stream references without
+    // materializing a Cartesian product or overflowing memory on dense fan-in/fan-out graphs.
+    let mut remaining_content_owner_pairs: usize = MAX_CONTENT_OWNER_PAIRS;
+    let array_content_objs: Vec<u32> = array_refs
+        .keys()
+        .filter(|k| content_owners.contains_key(*k))
+        .copied()
         .collect();
-    for (target, owners) in indirect_content_expansions {
-        content_owners.entry(target).or_default().extend(owners);
+    for content_obj in array_content_objs {
+        let Some(targets) = array_refs.get(&content_obj) else {
+            continue;
+        };
+        let Some(owners) = content_owners.get(&content_obj) else {
+            continue;
+        };
+        let pair_count = owners.len().saturating_mul(targets.len());
+        if pair_count > remaining_content_owner_pairs {
+            return Ok(PrecheckOutcome::Undecided);
+        }
+        remaining_content_owner_pairs = remaining_content_owner_pairs.saturating_sub(pair_count);
+        let owners_copy: Vec<u32> = owners.iter().copied().collect();
+        for &target in targets {
+            content_owners
+                .entry(target)
+                .or_default()
+                .extend(owners_copy.iter().copied());
+        }
     }
 
     for (obj_num, refs) in indirect_xobj_refs {
@@ -1674,6 +1691,9 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
 
     for (obj_num, res_refs) in indirect_res_refs {
         for res_obj in res_refs {
+            if res_obj == obj_num {
+                continue;
+            }
             if let Some(entries) = obj_xobjects.get(&res_obj).cloned() {
                 let map = obj_xobjects.entry(obj_num).or_default();
                 for (name, target) in entries {

@@ -17,6 +17,15 @@ pub(super) fn registry_base(eco: &str) -> String {
         .to_string()
 }
 
+pub(super) fn registry_base_with(eco: &str, npm_url: Option<&str>) -> String {
+    if eco == "npm"
+        && let Some(url) = npm_url.filter(|v| !v.trim().is_empty())
+    {
+        return url.trim_end_matches('/').to_string();
+    }
+    registry_base(eco)
+}
+
 fn registry_config(eco: &str) -> Option<(&'static str, &'static str)> {
     match eco {
         "cargo" => Some(("FOOTNOTE_CRATES_IO_URL", "https://crates.io")),
@@ -46,6 +55,7 @@ const RESOLVE_THREADS: usize = 4;
 pub(super) fn resolve_all(
     agent: &ureq::Agent,
     libs: Vec<&Lib>,
+    npm_url: Option<&str>,
 ) -> Vec<std::result::Result<String, String>> {
     use std::sync::{
         Mutex,
@@ -60,7 +70,7 @@ pub(super) fn resolve_all(
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(lib) = libs.get(i) else { break };
-                    let r = resolve_library_docs(agent, lib);
+                    let r = resolve_library_docs(agent, lib, npm_url);
                     out.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
                 }
             });
@@ -272,11 +282,17 @@ pub(super) fn validate_resolved_docs_url(
 pub(super) fn resolve_library_docs(
     agent: &ureq::Agent,
     lib: &Lib,
+    npm_url: Option<&str>,
 ) -> std::result::Result<String, String> {
     stack::validate_lib(lib)?;
-    let base = registry_base(&lib.eco);
+    let override_npm = lib.eco == "npm" && npm_url.is_some_and(|v| !v.trim().is_empty());
+    let base = registry_base_with(&lib.eco, npm_url);
     let base_url = Url::parse(&base).map_err(|e| format!("invalid registry URL {base}: {e}"))?;
-    let allow_loopback = registry_allows_loopback(&lib.eco, &base_url);
+    let allow_loopback = if override_npm {
+        footnote_library::http::is_loopback_url(&base_url)
+    } else {
+        registry_allows_loopback(&lib.eco, &base_url)
+    };
     let resolved = match lib.eco.as_str() {
         "cargo" => resolve_crates_io(agent, &base_url, allow_loopback, lib)?,
         "pypi" => resolve_pypi(agent, &base_url, allow_loopback, lib)?,

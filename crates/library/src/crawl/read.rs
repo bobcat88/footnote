@@ -12,6 +12,8 @@ use url::Url;
 pub const TTL_SECS: u64 = 3600;
 /// Most bytes of text one answer carries inline (the outline, and each follow-up separately).
 pub const MAX_INLINE_BYTES: usize = 8_800;
+/// Most bytes read from one cached page file on disk.
+const MAX_CACHE_BYTES: u64 = 2 * super::transport::MAX_BYTES;
 /// Longest outline label or single line of text, in bytes; longer ones are cut.
 const MAX_ROW_BYTES: usize = 2_000;
 
@@ -64,7 +66,7 @@ pub fn fetch_cached(
     let path = cache_file(cache_dir, &parsed);
     footnote_core::no_links(&path)?;
     if !fresh
-        && let Ok(bytes) = fs::read(&path)
+        && let Some(bytes) = read_capped(&path, MAX_CACHE_BYTES)
         && let Ok(hit) = serde_json::from_slice::<Cached>(&bytes)
         && now >= hit.fetched_at
         && now - hit.fetched_at < TTL_SECS
@@ -92,12 +94,66 @@ pub fn fetch_cached(
     Ok(cached)
 }
 
-/// JSON one value per line, so the outline and line ranges work on it; text that is not JSON is kept as it is.
+/// Read `path` only when its size is at most `max` bytes, rejecting oversized cache entries before
+/// allocating for the full file.
+fn read_capped(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(max.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= max).then_some(buf)
+}
+
+/// A `Write` adapter that stops accepting bytes once `limit` would be exceeded.
+struct CappedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.limit.saturating_sub(self.buf.len()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "pretty-printed JSON exceeded cap",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pretty_json_limit(len: usize) -> usize {
+    len.max(1024)
+        .saturating_mul(2)
+        .min(super::transport::MAX_BYTES as usize)
+}
+
+fn pretty_json_capped(text: &str, limit: usize) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return text.to_string();
+    };
+    let mut out = CappedWriter {
+        buf: Vec::with_capacity(text.len().min(limit)),
+        limit,
+    };
+    if serde_json::to_writer_pretty(&mut out, &value).is_err() {
+        return text.to_string();
+    }
+    String::from_utf8(out.buf).unwrap_or_else(|_| text.to_string())
+}
+
+/// JSON one value per line, so the outline and line ranges work on it; text that is not JSON or
+/// whose pretty-printed form exceeds the cap is kept as it is.
 fn pretty_json(text: &str) -> String {
-    serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|v| serde_json::to_string_pretty(&v).ok())
-        .unwrap_or_else(|| text.to_string())
+    pretty_json_capped(text, pretty_json_limit(text.len()))
 }
 
 /// The Markdown heading level of `line` (1 to 6), or `None` when it is not a heading.
@@ -628,5 +684,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pretty_json_falls_back_to_raw_text_when_amplified_past_cap() {
+        // Deeply nested arrays expand massively when pretty-printed (2 spaces per level per item).
+        let nested = format!("{}1,2,3{}", "[".repeat(60), "]".repeat(60));
+        let amplified = format!(
+            "[{}]",
+            std::iter::repeat_n(nested, 50)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let cap = pretty_json_limit(amplified.len());
+        let out = pretty_json_capped(&amplified, cap);
+        assert_eq!(out, amplified, "amplified JSON must fall back to raw text");
+        assert!(pretty_json(r#"{"a":1,"b":2}"#).contains("\n  \"a\": 1"));
+    }
+
+    #[test]
+    fn oversized_cache_entry_is_rejected_and_refetched() {
+        let html = format!("<main><p>{}</p></main>", filler(3));
+        let (port, hits) = serve(vec![("/doc", "text/html", html)]);
+        let dir = cache_dir("oversized-cache");
+        fs::create_dir_all(&dir).unwrap();
+        let url = format!("http://127.0.0.1:{port}/doc");
+        let parsed = Url::parse(&url).unwrap();
+        let path = cache_file(&dir, &parsed);
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_CACHE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert!(read_capped(&path, MAX_CACHE_BYTES).is_none());
+        let page = fetch_cached(&Client::default(), &url, &dir, false, 1_000).unwrap();
+        assert!(
+            !page.from_cache,
+            "oversized cache entry must be treated as a miss"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
