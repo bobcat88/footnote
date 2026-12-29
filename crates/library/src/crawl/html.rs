@@ -47,6 +47,13 @@ pub(super) fn without_ascii_whitespace(val: &str) -> Cow<'_, str> {
     Cow::Owned(val.chars().filter(|c| !c.is_ascii_whitespace()).collect())
 }
 
+fn without_whitespace(val: &str) -> Cow<'_, str> {
+    if !val.chars().any(char::is_whitespace) {
+        return Cow::Borrowed(val);
+    }
+    Cow::Owned(val.chars().filter(|c| !c.is_whitespace()).collect())
+}
+
 fn strip_css_comments(val: &str) -> Cow<'_, str> {
     if !val.contains("/*") {
         return Cow::Borrowed(val);
@@ -143,7 +150,7 @@ fn find_byte_monotonic(
 }
 
 fn is_zero_scale_transform(val: &str) -> bool {
-    let compact = without_ascii_whitespace(val);
+    let compact = without_whitespace(val);
     let lower = compact.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     for (prefix, is_xy) in [("scalex(", false), ("scaley(", false), ("scale(", true)] {
@@ -1891,11 +1898,25 @@ mod tests {
         let shared_nonzero = format!("{}1,1.{})", "scale(".repeat(50_000), "0".repeat(50_000));
         let shared_zero = format!("{}1,0.{})", "scale(".repeat(50_000), "0".repeat(50_000));
         let shared_comma2 = format!("{}1,1.{},0)", "scale(".repeat(50_000), "0".repeat(50_000));
+        let shared_unicode_arg = format!(
+            "{}1.{})",
+            "scale(".repeat(50_000),
+            "\u{00a0}".repeat(50_000)
+        );
+        let shared_unicode_comma = format!(
+            "{}1.{},1)",
+            "scale(".repeat(50_000),
+            "\u{2003}".repeat(50_000)
+        );
+        assert!(is_zero_scale_transform("scale(\u{00a0}0\u{2003})"));
+        assert!(is_zero_scale_transform("scale(1,\u{00a0}0\u{2003})"));
         assert!(!is_zero_scale_transform(&unclosed));
         assert!(!is_zero_scale_transform(&closed));
         assert!(!is_zero_scale_transform(&comma));
         assert!(!is_zero_scale_transform(&shared_nonzero));
         assert!(is_zero_scale_transform(&shared_zero));
         assert!(!is_zero_scale_transform(&shared_comma2));
+        assert!(!is_zero_scale_transform(&shared_unicode_arg));
+        assert!(!is_zero_scale_transform(&shared_unicode_comma));
     }
 }

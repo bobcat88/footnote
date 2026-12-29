@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
 
-use crate::engine::{INSTALL, run_footnote, stop_install_in};
+use crate::engine::{INSTALL, InstallState, run_footnote, stop_install_in};
 use crate::external::{WindowsSystemTool, paths_match};
 use crate::hotkey::{HOTKEY_OPERATION_LOCK, disable_global_hotkey};
 use crate::memory_capture::{ensure_no_symlinks, launcher_state_dir, read_json_object_bounded};
@@ -28,6 +28,19 @@ fn update_preflight(confirmed: bool, download_active: bool) -> Option<Value> {
     (download_active && !confirmed).then(|| json!({"download_active": true}))
 }
 
+/// Under `INSTALL`, check preflight, stop any active download when confirmed, and latch `update_launching`
+/// so no new download can start before `run_installer` exits (or fails and clears the latch).
+fn begin_update_launch(state: &mut InstallState, confirmed: bool) -> Option<Value> {
+    if let Some(reply) = update_preflight(confirmed, state.child.is_some()) {
+        return Some(reply);
+    }
+    if confirmed {
+        stop_install_in(&mut state.child);
+    }
+    state.update_launching = true;
+    None
+}
+
 /// Restart to update (22 Nov 2026): the page has already had the engine download and verify the installer
 /// (`update --download`), so asking again returns the same verified file at once. This runs it with no window at all,
 /// closes Footnote so its files can be replaced (the installer also stops the launcher and sets aside a `footnote.exe` an
@@ -47,7 +60,7 @@ pub(crate) async fn install_update(
             .try_lock()
             .map_err(|_| "an update is already in progress")?;
         let confirmed = confirmed == Some(true);
-        if let Some(reply) = update_preflight(confirmed, lock_unpoison(&INSTALL).is_some()) {
+        if let Some(reply) = update_preflight(confirmed, lock_unpoison(&INSTALL).child.is_some()) {
             return Ok(reply);
         }
         if !cfg!(windows) {
@@ -78,17 +91,17 @@ pub(crate) async fn install_update(
             return Err(format!("not a Footnote installer: {}", installer.display()));
         }
         // Re-check after `update --download` in case a download started while the engine replied,
-        // and stop any active download before launching the installer when confirmed.
+        // stop any active download when confirmed, and latch download admission before launching the installer.
         {
             let mut slot = lock_unpoison(&INSTALL);
-            if let Some(reply) = update_preflight(confirmed, slot.is_some()) {
+            if let Some(reply) = begin_update_launch(&mut slot, confirmed) {
                 return Ok(reply);
             }
-            if confirmed {
-                stop_install_in(&mut slot);
-            }
         }
-        run_installer(&installer, got["version"].as_str().unwrap_or("unknown"))?;
+        if let Err(e) = run_installer(&installer, got["version"].as_str().unwrap_or("unknown")) {
+            lock_unpoison(&INSTALL).update_launching = false;
+            return Err(e);
+        }
         std::mem::forget(guard);
         // Leave a moment for the reply to reach the page, then free the launcher's files for the installer.
         std::thread::spawn(move || {
@@ -325,7 +338,7 @@ pub(crate) async fn restart_app(
         let confirmed = confirmed == Some(true);
         let (proceed, got) = restart_preflight(
             confirmed,
-            || lock_unpoison(&INSTALL).is_some(),
+            || lock_unpoison(&INSTALL).child.is_some(),
             || run_footnote(vec!["gpu".into(), "restart".into()]),
         )?;
         if !proceed {
@@ -333,10 +346,10 @@ pub(crate) async fn restart_app(
         }
         {
             let mut slot = lock_unpoison(&INSTALL);
-            if !confirmed && slot.is_some() {
+            if !confirmed && slot.child.is_some() {
                 return Ok(json!({"download_active": true}));
             }
-            stop_install_in(&mut slot);
+            stop_install_in(&mut slot.child);
         }
         {
             let _guard = lock_unpoison(&HOTKEY_OPERATION_LOCK);
@@ -464,5 +477,50 @@ mod restart_tests {
         );
         assert_eq!(update_preflight(true, true), None);
         assert_eq!(update_preflight(false, false), None);
+    }
+
+    #[test]
+    fn begin_update_launch_latches_admission_and_blocks_new_downloads() {
+        let mut state = InstallState::default();
+        assert_eq!(begin_update_launch(&mut state, false), None);
+        assert!(state.update_launching);
+        assert_eq!(
+            crate::engine::admit_install(&state)
+                .unwrap_err()
+                .to_string(),
+            "an update is in progress"
+        );
+        // Simulate run_installer failure resetting the latch.
+        state.update_launching = false;
+        assert!(crate::engine::admit_install(&state).is_ok());
+
+        // Confirmed launch stops an active child and still latches admission.
+        #[cfg(windows)]
+        let child = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .expect("spawn sleep");
+        #[cfg(not(windows))]
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        state.child = Some(child);
+        assert_eq!(
+            begin_update_launch(&mut state, false),
+            Some(json!({"download_active": true}))
+        );
+        assert!(!state.update_launching);
+        assert!(state.child.is_some());
+
+        assert_eq!(begin_update_launch(&mut state, true), None);
+        assert!(state.child.is_none());
+        assert!(state.update_launching);
+        assert_eq!(
+            crate::engine::admit_install(&state)
+                .unwrap_err()
+                .to_string(),
+            "an update is in progress"
+        );
     }
 }

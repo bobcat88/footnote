@@ -1762,7 +1762,21 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                 continue;
             }
             if let Some(target) = local_map.and_then(|m| m.get(name)).copied() {
-                add_weighted_edge(&mut weighted, obj_num, target, count);
+                let mut added_self = false;
+                if let Some(owner_list) = owners {
+                    for (&owner, &owner_count) in owner_list {
+                        let total_count = count.saturating_mul(owner_count);
+                        add_weighted_edge(&mut weighted, owner, target, total_count);
+                        added_self |= owner == obj_num;
+                    }
+                }
+                if !added_self
+                    && (owners.is_none()
+                        || target == obj_num
+                        || xobject_parents.contains_key(&obj_num))
+                {
+                    add_weighted_edge(&mut weighted, obj_num, target, count);
+                }
                 continue;
             }
             if let Some(owner_list) = owners {

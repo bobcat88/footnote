@@ -711,12 +711,29 @@ mod llms_cap_tests {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_stop = std::sync::Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let _ = listener.set_nonblocking(true);
+            while !server_stop.load(std::sync::atomic::Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
                 if server_stop.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
                 let path = String::from_utf8_lossy(&buf[..n])
                     .split_whitespace()
                     .nth(1)
@@ -757,7 +774,6 @@ mod llms_cap_tests {
             None,
         );
         stop.store(true, std::sync::atomic::Ordering::Release);
-        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         server.join().unwrap();
         assert_eq!(found.via_llms, expected_cap);
         assert!(

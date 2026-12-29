@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "memory")]
 use super::io::{
-    add_hooks, add_server, append_block, append_once, backup, codex_server, edit_text, file_stamp,
-    merge_json, replace_atomically, try_edit_text,
+    add_hooks, add_server, append_block, append_once, backup, backup_fresh, changed_while_updating,
+    codex_server, edit_text, file_stamp, merge_json, replace_atomically, try_edit_text,
 };
 #[cfg(feature = "memory")]
 use super::lean::{
@@ -74,27 +74,132 @@ fn has_dsh_marker(text: &str, marker: &str) -> bool {
 pub(super) fn find_dsh_block(text: &str, marker: &str, tail: &str) -> Option<(usize, usize)> {
     let m = marker.trim_end_matches(['\r', '\n']);
     let t = tail.trim_end_matches(['\r', '\n']);
+    let hooks_id = format!("- id: {MEMORY_SERVER}-hooks");
+    let mcp_id = format!("- id: {MEMORY_SERVER}-mcp");
+    let mcp_server = format!("serverName: {MEMORY_SERVER}");
+    const HOOKS_NAME: &str = "name: \"@deepseek-ai/dsh-hooks-claude-code\"";
+    const MCP_NAME: &str = "name: \"@deepseek-ai/dsh-mcp-client\"";
+    const MCP_CONFIG_KEYS: [&str; 7] = [
+        "command: ",
+        "args: ",
+        "env: ",
+        "cwd: ",
+        "toolCallTimeoutMs: ",
+        "closeTimeoutMs: ",
+        "expandTemplates: ",
+    ];
+    fn split_indent(line: &str) -> (&str, &str) {
+        let len = line.len() - line.trim_start_matches([' ', '\t']).len();
+        (&line[..len], line[len..].trim_end_matches([' ', '\t']))
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Before,
+        Insert,
+        HooksId,
+        HooksName,
+        HooksConfig,
+        HooksConfigPath,
+        McpId,
+        McpName,
+        McpConfig,
+        McpFields,
+    }
     let mut offset = 0usize;
-    let mut start: Option<usize> = None;
-    let mut saw_insert = false;
+    let mut start = 0usize;
+    let mut state = State::Before;
+    let (mut item_indent, mut field_indent, mut cfg_indent) = ("", "", "");
+    let mut saw_transport = false;
+    let mut saw_server = false;
+    let mut seen_keys = [false; MCP_CONFIG_KEYS.len()];
     for raw in text.split_inclusive('\n') {
         let line = raw.strip_suffix('\n').unwrap_or(raw);
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(block_start) = start {
-            if line.trim_start_matches([' ', '\t']) == t {
-                return Some((block_start, offset + raw.len()));
+        let (indent, rest) = split_indent(line);
+        match state {
+            State::Before => {
+                if line == m {
+                    start = offset;
+                    state = State::Insert;
+                }
             }
-            if line.trim_end_matches([' ', '\t']) == "- insert:" {
-                if saw_insert {
+            State::Insert => {
+                if indent.is_empty() && rest == "- insert:" {
+                    state = State::HooksId;
+                } else {
                     return None;
                 }
-                saw_insert = true;
-            } else if !line.is_empty() && !line.starts_with([' ', '\t']) {
-                return None;
             }
-        } else if line == m {
-            start = Some(offset);
-            saw_insert = false;
+            State::HooksId => {
+                if indent.is_empty() || rest != hooks_id {
+                    return None;
+                }
+                item_indent = indent;
+                state = State::HooksName;
+            }
+            State::HooksName => {
+                if indent.len() <= item_indent.len()
+                    || !indent.starts_with(item_indent)
+                    || rest != HOOKS_NAME
+                {
+                    return None;
+                }
+                field_indent = indent;
+                state = State::HooksConfig;
+            }
+            State::HooksConfig => {
+                if indent != field_indent || rest != "config:" {
+                    return None;
+                }
+                state = State::HooksConfigPath;
+            }
+            State::HooksConfigPath => {
+                if indent.len() <= field_indent.len()
+                    || !indent.starts_with(field_indent)
+                    || !rest.starts_with("configPath: ")
+                {
+                    return None;
+                }
+                cfg_indent = indent;
+                state = State::McpId;
+            }
+            State::McpId => {
+                if indent != item_indent || rest != mcp_id {
+                    return None;
+                }
+                state = State::McpName;
+            }
+            State::McpName => {
+                if indent != field_indent || rest != MCP_NAME {
+                    return None;
+                }
+                state = State::McpConfig;
+            }
+            State::McpConfig => {
+                if indent != field_indent || rest != "config:" {
+                    return None;
+                }
+                state = State::McpFields;
+            }
+            State::McpFields => {
+                if indent != cfg_indent {
+                    return None;
+                }
+                if rest == t {
+                    return (saw_transport && saw_server).then_some((start, offset + raw.len()));
+                }
+                if rest == "transport: stdio" && !saw_transport {
+                    saw_transport = true;
+                } else if rest == mcp_server && !saw_server {
+                    saw_server = true;
+                } else if let Some(i) = MCP_CONFIG_KEYS.iter().position(|k| rest.starts_with(k))
+                    && !seen_keys[i]
+                {
+                    seen_keys[i] = true;
+                } else {
+                    return None;
+                }
+            }
         }
         offset += raw.len();
     }
@@ -834,19 +939,25 @@ pub(super) fn uninstall_memory_agent(
                     .collect();
                 (kept.len() != text.len()).then_some(kept)
             }),
-            RememberFile::AntigravitySkill => match std::fs::read_to_string(path) {
-                Ok(text) if text.contains(REMEMBER_PREFIX) => {
-                    if !dry_run {
-                        backup(path)?;
-                        std::fs::remove_file(path)
-                            .with_context(|| format!("remove {}", path.display()))?;
+            RememberFile::AntigravitySkill => {
+                let stamp = file_stamp(path);
+                match std::fs::read_to_string(path) {
+                    Ok(text) if text.contains(REMEMBER_PREFIX) => {
+                        if !dry_run {
+                            backup_fresh(path, &stamp)?;
+                            if file_stamp(path) != stamp {
+                                return Err(changed_while_updating(path));
+                            }
+                            std::fs::remove_file(path)
+                                .with_context(|| format!("remove {}", path.display()))?;
+                        }
+                        Ok(if dry_run { "would remove" } else { "removed" })
                     }
-                    Ok(if dry_run { "would remove" } else { "removed" })
+                    Ok(_) => Ok("not found"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("not present"),
+                    Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
                 }
-                Ok(_) => Ok("not found"),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("not present"),
-                Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-            },
+            }
         };
         add(label, "/remember", path, status)?;
     }

@@ -95,8 +95,80 @@ fn normalized_index_key(path: &Path) -> Result<(PathBuf, std::ffi::OsString)> {
     Ok((parent, name))
 }
 
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(windows)]
+type FileId = (u32, u32, u32);
+
+/// Underlying filesystem identity of an existing file or directory without following symlinks.
+fn file_id(path: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_SHARE_ALL: u32 = 1 | 2 | 4;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        #[repr(C)]
+        struct FileInfo {
+            attributes: u32,
+            creation_time: [u32; 2],
+            access_time: [u32; 2],
+            write_time: [u32; 2],
+            volume: u32,
+            size_high: u32,
+            size_low: u32,
+            links: u32,
+            index_high: u32,
+            index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                info: *mut FileInfo,
+            ) -> i32;
+        }
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let mut info = std::mem::MaybeUninit::<FileInfo>::uninit();
+        // SAFETY: `file` is a live handle and `info` points to writable `FileInfo` storage.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: a non-zero return initializes every field of `FileInfo`.
+        let info = unsafe { info.assume_init() };
+        Some((info.volume, info.index_high, info.index_low))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(super) fn same_existing_file(a: &Path, b: &Path) -> bool {
+    matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
+}
+
 fn same_index_path(a: &Path, b: &Path) -> Result<bool> {
-    Ok(normalized_index_key(a)? == normalized_index_key(b)?)
+    if normalized_index_key(a)? == normalized_index_key(b)? {
+        return Ok(true);
+    }
+    // Catch case-insensitive Unix volumes (APFS, ext4 casefold), bind mounts, and hardlinked lock files.
+    Ok(same_existing_file(a, b) || same_existing_file(&lock_path_of(a), &lock_path_of(b)))
 }
 
 pub(super) fn swap_in_with(
@@ -113,6 +185,13 @@ pub(super) fn swap_in_with(
         dst.display()
     );
     let _dst_lock = acquire_dir_lock(&dst, i64::MAX, None)?;
+    // Re-check after `dst`'s lock file exists so differently cased names on case-insensitive
+    // filesystems cannot pass the pre-check (both missing) and then self-deadlock on the second lock.
+    anyhow::ensure!(
+        !same_existing_file(&lock_path_of(&src), &lock_path_of(&dst)),
+        "cannot swap lexical index onto itself: {}",
+        dst.display()
+    );
     let src_lock = acquire_dir_lock(&src, i64::MAX, None)?;
     for dir in [&src, &dst] {
         evict_all_cached(dir);

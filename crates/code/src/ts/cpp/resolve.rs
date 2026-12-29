@@ -458,6 +458,12 @@ impl<'a> Index<'a> {
             }
             return None;
         }
+        if let Some(t) = raw
+            .strip_prefix("@lval:")
+            .or_else(|| raw.strip_prefix("@rval:"))
+        {
+            return Some(t.to_string());
+        }
         Some(raw.to_string())
     }
 
@@ -508,6 +514,10 @@ impl<'a> Index<'a> {
         let p_val = p_base.strip_prefix("const").unwrap_or(p_base);
         let a_val = a_base.strip_prefix("const").unwrap_or(a_base);
         if a_val == p_val {
+            // A known mutable lvalue prefers `T&` over `const T&` ([over.ics.rank]/3.2.6).
+            if is_const_ref && !a_is_const && lvalue == Some(true) {
+                return 2;
+            }
             return 3;
         }
         // `char*` -> `constchar*` or `T*` -> `constT*`
@@ -574,9 +584,9 @@ impl<'a> Index<'a> {
                 let Some(&param) = params.get(i) else {
                     continue;
                 };
-                let lvalue = if raw.starts_with("@field:") {
+                let lvalue = if raw.starts_with("@field:") || raw.starts_with("@lval:") {
                     Some(true)
-                } else if raw.starts_with("@addr:") {
+                } else if raw.starts_with("@addr:") || raw.starts_with("@rval:") {
                     Some(false)
                 } else if raw.starts_with("@mcall:") {
                     Some(arg.ends_with('&') && !arg.ends_with("&&"))
@@ -1388,6 +1398,7 @@ mod tests {
         assert_eq!(Index::score_arg_param("int", "int&", None), -10);
         assert_eq!(Index::score_arg_param("int", "int&", Some(false)), -10);
         assert_eq!(Index::score_arg_param("int", "constint&", None), 3);
+        assert_eq!(Index::score_arg_param("int", "constint&", Some(true)), 2);
         assert_eq!(Index::score_arg_param("constFoo", "Foo&", Some(true)), -10);
         assert_eq!(Index::score_arg_param("Foo", "constFoo&", None), 3);
         assert_eq!(Index::score_arg_param("constFoo", "constFoo&", None), 3);
@@ -1422,10 +1433,19 @@ mod tests {
         let mut facts = Facts::default();
         facts
             .call_args
-            .insert([10, 0, 10, 1], vec![Some("int".into())]);
+            .insert([10, 0, 10, 1], vec![Some("@rval:int".into())]);
         facts
             .call_args
-            .insert([11, 0, 11, 1], vec![Some("int".into())]);
+            .insert([11, 0, 11, 1], vec![Some("@rval:int".into())]);
+        facts
+            .call_args
+            .insert([12, 0, 12, 1], vec![Some("@lval:int".into())]);
+        facts
+            .call_args
+            .insert([13, 0, 13, 1], vec![Some("@lval:constint".into())]);
+        facts
+            .call_args
+            .insert([14, 0, 14, 1], vec![Some("int".into())]);
         let mut cpp = FxHashMap::default();
         cpp.insert(0, facts);
 
@@ -1472,6 +1492,28 @@ mod tests {
         let hit = ix.targets(&c_g, &seen);
         assert_eq!(hit.len(), 1);
         assert_eq!(x.defs[hit[0].0].overload, "(constint&)");
+
+        // int x; g(x) with g(int&) and g(const int&): must pick g(int&).
+        let mut c_lval = Call::new("g".into(), String::new(), [12, 0, 12, 1]);
+        c_lval.file = 0;
+        c_lval.args = Some(1);
+        let hit = ix.targets(&c_lval, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(int&)");
+
+        // const int cx; g(cx) with g(int&) and g(const int&): must pick g(const int&).
+        let mut c_const = Call::new("g".into(), String::new(), [13, 0, 13, 1]);
+        c_const.file = 0;
+        c_const.args = Some(1);
+        let hit = ix.targets(&c_const, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(constint&)");
+
+        // Unknown value category against f(int&) and f(double): must abstain cleanly.
+        let mut c_unknown = Call::new("f".into(), String::new(), [14, 0, 14, 1]);
+        c_unknown.file = 0;
+        c_unknown.args = Some(1);
+        assert!(ix.targets(&c_unknown, &seen).is_empty());
     }
 
     #[test]

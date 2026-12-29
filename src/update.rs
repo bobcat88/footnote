@@ -804,6 +804,9 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+/// Orphan `.part` / `.staged` downloads older than this are removed under the floor lock.
+const ORPHAN_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Verify the signature floor, advance it, publish `staged` to `to` (or re-verify cache hit), and clean up old
 /// installers — all under the signature floor lock so losing attempts never clobber or delete a winner's file.
 fn publish_verified_installer(
@@ -841,7 +844,7 @@ fn publish_verified_installer(
         );
     }
     // Older downloads are not needed once a newer one is verified (even on cache hit).
-    // Preserve in-flight temp files belonging to concurrent attempts.
+    // Preserve fresh in-flight temp files belonging to concurrent attempts, but reap stale orphans.
     for old in std::fs::read_dir(dir)?.flatten() {
         let p = old.path();
         if p == to {
@@ -850,7 +853,15 @@ fn publish_verified_installer(
         let fname = old.file_name();
         let fname = fname.to_string_lossy();
         if fname.ends_with(".part") || fname.ends_with(".staged") {
-            continue;
+            let is_orphan = old
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > ORPHAN_TEMP_MAX_AGE);
+            if !is_orphan {
+                continue;
+            }
         }
         let _ = std::fs::remove_file(p);
     }
@@ -2435,13 +2446,27 @@ mod tests {
         assert_eq!(std::fs::read(&winner_to).unwrap(), winner_bytes);
         assert_eq!(std::fs::read_to_string(&floor_file).unwrap(), "200");
 
-        // A winning attempt also preserves an unrelated in-flight .part / .staged file.
+        // A winning attempt also preserves fresh in-flight .part / .staged files, while reaping stale orphans.
         let inflight_part = dir.join("other.exe.2.0.part");
         let inflight_staged = dir.join("other.exe.2.0.staged");
+        let orphan_part = dir.join("crashed.exe.1.0.part");
+        let orphan_staged = dir.join("crashed.exe.1.0.staged");
         let stale_old = dir.join("old.exe");
         std::fs::write(&inflight_part, b"part").unwrap();
         std::fs::write(&inflight_staged, b"staged").unwrap();
+        std::fs::write(&orphan_part, b"orphan-part").unwrap();
+        std::fs::write(&orphan_staged, b"orphan-staged").unwrap();
         std::fs::write(&stale_old, b"old").unwrap();
+        let expired = std::time::SystemTime::now()
+            - (super::ORPHAN_TEMP_MAX_AGE + std::time::Duration::from_secs(60));
+        for orphan in [&orphan_part, &orphan_staged] {
+            std::fs::File::options()
+                .write(true)
+                .open(orphan)
+                .unwrap()
+                .set_modified(expired)
+                .unwrap();
+        }
         let next_staged_path = dir.join("winner2.exe.3.0.staged");
         std::fs::write(&next_staged_path, b"winner-250").unwrap();
         let mut next_staged = super::RemoveOnDrop(Some(next_staged_path));
@@ -2460,6 +2485,8 @@ mod tests {
         );
         assert!(!winner_to.exists(), "previous published installer removed");
         assert!(!stale_old.exists(), "stale installer removed");
+        assert!(!orphan_part.exists(), "orphan .part removed");
+        assert!(!orphan_staged.exists(), "orphan .staged removed");
         assert!(inflight_part.exists(), "in-flight .part preserved");
         assert!(inflight_staged.exists(), "in-flight .staged preserved");
     }

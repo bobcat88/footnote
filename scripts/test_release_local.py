@@ -1989,6 +1989,101 @@ class TestReleaseProvenance(unittest.TestCase):
         with self.assertRaisesRegex(release_local.ReleaseError, "failed to inspect"):
             release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=runner)
 
+    def test_github_publish_rejects_arbitrary_404_substring_and_accepts_explicit_not_found(self) -> None:
+        asset = self.put("a.bin", b"content")
+        asset_digest = "sha256:" + release_local.file_sha256(asset)
+
+        for err in (
+            "failed connecting to repo-404: timeout",
+            "HTTP 500: error after 404ms",
+            "https://github.com/org/repo/issues/404: 502 Bad Gateway",
+        ):
+            with self.subTest(err=err):
+                def bad_runner(cmd, _err=err, **kwargs):
+                    if cmd[:3] == ["gh", "release", "view"]:
+                        return _ok(cmd, code=1, stderr=_err)
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+
+                with self.assertRaisesRegex(release_local.ReleaseError, "failed to inspect"):
+                    release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=bad_runner)
+
+        for err in (
+            "release not found",
+            "gh: Not Found (HTTP 404)",
+            '{"message":"Not Found","status":"404"}',
+            '{"message":"Not Found","status": 404}',
+        ):
+            with self.subTest(not_found=err):
+                created = False
+
+                def ok_runner(cmd, _err=err, **kwargs):
+                    nonlocal created
+                    if cmd[:3] == ["gh", "release", "view"]:
+                        if "assets,isDraft" in cmd:
+                            return _ok(cmd, code=1, stderr=_err)
+                        payload = {"assets": [{"name": "a.bin", "state": "uploaded", "size": len(b"content"), "digest": asset_digest}]}
+                        return _ok(cmd, json.dumps(payload))
+                    if cmd[:3] == ["gh", "release", "create"]:
+                        created = True
+                    return _ok(cmd)
+
+                release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=ok_runner)
+                self.assertTrue(created)
+
+    def test_github_publish_partial_upload_retries_only_missing_assets(self) -> None:
+        a = self.put("a.bin", b"alpha")
+        b = self.put("b.bin", b"beta")
+        digests = {
+            "a.bin": "sha256:" + release_local.file_sha256(a),
+            "b.bin": "sha256:" + release_local.file_sha256(b),
+        }
+        remote_assets: dict[str, dict] = {}
+        upload_batches: list[list[str]] = []
+        sleeps: list[float] = []
+
+        def runner(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, json.dumps({"isDraft": False, "assets": list(remote_assets.values())}))
+            if cmd[:3] == ["gh", "release", "upload"]:
+                self.assertNotIn("--clobber", cmd)
+                files = [Path(arg).name for arg in cmd[cmd.index(release_local.GITHUB_REPO) + 1:]]
+                upload_batches.append(files)
+                if len(upload_batches) == 1:
+                    # First asset lands; second fails partway through the batch.
+                    remote_assets["a.bin"] = {"name": "a.bin", "state": "uploaded", "size": len(b"alpha"), "digest": digests["a.bin"]}
+                    return _ok(cmd, code=1, stderr="connection reset")
+                for name in files:
+                    data = b"alpha" if name == "a.bin" else b"beta"
+                    remote_assets[name] = {"name": name, "state": "uploaded", "size": len(data), "digest": digests[name]}
+                return _ok(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        release_local._publish_github_release(
+            self.tmp, "v1", [a, b], a, runner=runner, sleep_fn=sleeps.append, batch_size=2, max_attempts=3
+        )
+        self.assertEqual(upload_batches, [["a.bin", "b.bin"], ["b.bin"]])
+        self.assertEqual(sleeps, [2])
+
+        # If the asset that appeared during the failed upload has a bad digest, refuse immediately.
+        bad_remote: dict[str, dict] = {}
+        bad_uploads = 0
+
+        def bad_runner(cmd, **kwargs):
+            nonlocal bad_uploads
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, json.dumps({"isDraft": False, "assets": list(bad_remote.values())}))
+            if cmd[:3] == ["gh", "release", "upload"]:
+                bad_uploads += 1
+                bad_remote["a.bin"] = {"name": "a.bin", "state": "uploaded", "size": len(b"alpha"), "digest": "sha256:bad"}
+                return _ok(cmd, code=1, stderr="connection reset")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "invalid state/size/digest"):
+            release_local._publish_github_release(
+                self.tmp, "v1", [a, b], a, runner=bad_runner, sleep_fn=lambda _: None, batch_size=2, max_attempts=3
+            )
+        self.assertEqual(bad_uploads, 1)
+
     def test_github_publish_refuses_overwrite_on_published_non_sig_and_missing_digest(self) -> None:
         asset = self.put("a.bin", b"content")
         sig = self.put("a.bin.sig", b"sig")

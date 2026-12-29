@@ -1868,6 +1868,53 @@ pub(crate) fn parse_mcp_root(args: &Value, session_root: Option<&Path>) -> Resul
     parse_mcp_root_with(args, session_root, footnote_core::path_map::map_host_path)
 }
 
+#[cfg(windows)]
+fn is_local_drive_type(drive_type: u32) -> bool {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+    matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+#[cfg(windows)]
+fn windows_drive_root(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    let abs = std::path::absolute(path).ok()?;
+    match abs.components().next()? {
+        Component::Prefix(pr) => match pr.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                Some(format!("{}:\\", (letter as char).to_ascii_uppercase()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn drive_type_for_root(root: &str) -> u32 {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 drive root string (`X:\`).
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn verify_local_drive(path: &Path) -> Result<()> {
+    let Some(root) = windows_drive_root(path) else {
+        bail!("`root` must be a local folder; UNC and device paths are refused");
+    };
+    if !is_local_drive_type(drive_type_for_root(&root)) {
+        bail!(
+            "`root` must be a local folder; remote, unknown, or non-local drive paths are refused"
+        );
+    }
+    Ok(())
+}
+
 fn parse_mcp_root_with(
     args: &Value,
     session_root: Option<&Path>,
@@ -1886,10 +1933,16 @@ fn parse_mcp_root_with(
         bail!("`root` must be a local folder; UNC and device paths are refused");
     }
     footnote_core::no_links(&raw_root)?;
-    if let Ok(canon) = std::fs::canonicalize(&raw_root)
-        && crate::records::is_remote_or_device(&canon)
-    {
-        bail!("`root` must be a local folder; UNC and device paths are refused");
+    match std::fs::canonicalize(&raw_root) {
+        Ok(canon) => {
+            if crate::records::is_remote_or_device(&canon) {
+                bail!("`root` must be a local folder; UNC and device paths are refused");
+            }
+        }
+        Err(_) => {
+            #[cfg(windows)]
+            verify_local_drive(&raw_root)?;
+        }
     }
     Ok(raw_root)
 }
@@ -4170,6 +4223,43 @@ mod batch_read_tests {
         assert!(
             pool_err.contains("`rerank_pool` requires `reranker`"),
             "{pool_err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_mcp_root_checks_drive_locality_when_canonicalize_fails() {
+        assert!(!is_local_drive_type(0)); // DRIVE_UNKNOWN
+        assert!(!is_local_drive_type(1)); // DRIVE_NO_ROOT_DIR
+        assert!(is_local_drive_type(2)); // DRIVE_REMOVABLE
+        assert!(is_local_drive_type(3)); // DRIVE_FIXED
+        assert!(!is_local_drive_type(4)); // DRIVE_REMOTE
+        assert!(!is_local_drive_type(5)); // DRIVE_CDROM
+        assert!(is_local_drive_type(6)); // DRIVE_RAMDISK
+
+        // Missing path on verified local drive stays accepted.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_local = dir.path().join("does-not-exist-yet");
+        assert!(!missing_local.exists());
+        assert_eq!(
+            parse_mcp_root(&json!({ "root": missing_local }), None).unwrap(),
+            missing_local
+        );
+
+        // Unmapped / non-local drive letter must be refused when canonicalize fails.
+        let unmapped = (b'D'..=b'Z').rev().find(|&letter| {
+            !is_local_drive_type(drive_type_for_root(&format!("{}:\\", letter as char)))
+        });
+        let Some(letter) = unmapped else {
+            return;
+        };
+        let remote_like = format!("{}:\\repo", letter as char);
+        let err = parse_mcp_root(&json!({ "root": remote_like }), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("remote, unknown, or non-local drive paths are refused"),
+            "{err}"
         );
     }
 }

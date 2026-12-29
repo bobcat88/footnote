@@ -734,7 +734,13 @@ pub(super) fn unshown_impact_lines(
         .collect()
 }
 
-pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ShellToken {
+    pub(super) text: String,
+    pub(super) is_operator: bool,
+}
+
+pub(super) fn shell_tokens_tagged(cmd: &str) -> Vec<ShellToken> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -755,7 +761,10 @@ pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
             quote = Some(c);
         } else if c.is_whitespace() {
             if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+                out.push(ShellToken {
+                    text: std::mem::take(&mut cur),
+                    is_operator: false,
+                });
             }
         } else if c == '\\'
             && matches!(chars.peek(), Some(';' | '|' | '&' | '\\'))
@@ -765,66 +774,102 @@ pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
             cur.push(escaped);
         } else if c == ';' {
             if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+                out.push(ShellToken {
+                    text: std::mem::take(&mut cur),
+                    is_operator: false,
+                });
             }
-            out.push(";".to_string());
+            out.push(ShellToken {
+                text: ";".to_string(),
+                is_operator: true,
+            });
         } else if c == '|' {
             if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+                out.push(ShellToken {
+                    text: std::mem::take(&mut cur),
+                    is_operator: false,
+                });
             }
             if chars.peek() == Some(&'|') {
                 chars.next();
-                out.push("||".to_string());
+                out.push(ShellToken {
+                    text: "||".to_string(),
+                    is_operator: true,
+                });
             } else {
-                out.push("|".to_string());
+                out.push(ShellToken {
+                    text: "|".to_string(),
+                    is_operator: true,
+                });
             }
         } else if c == '&' && chars.peek() == Some(&'&') {
             if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+                out.push(ShellToken {
+                    text: std::mem::take(&mut cur),
+                    is_operator: false,
+                });
             }
             chars.next();
-            out.push("&&".to_string());
+            out.push(ShellToken {
+                text: "&&".to_string(),
+                is_operator: true,
+            });
         } else {
             cur.push(c);
         }
     }
     if !cur.is_empty() {
-        out.push(cur);
+        out.push(ShellToken {
+            text: cur,
+            is_operator: false,
+        });
     }
     out
 }
 
+pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
+    shell_tokens_tagged(cmd)
+        .into_iter()
+        .map(|t| t.text)
+        .collect()
+}
+
 pub(super) fn extract_gh_issue_create_query(cmd: &str) -> Option<String> {
-    let tokens = shell_tokens(cmd);
+    let tokens = shell_tokens_tagged(cmd);
     let pos = tokens.windows(3).position(|w| {
+        if w.iter().any(|t| t.is_operator) {
+            return false;
+        }
         let bin = w[0]
+            .text
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        (bin == "gh" || bin == "gh.exe") && w[1] == "issue" && w[2] == "create"
+        (bin == "gh" || bin == "gh.exe") && w[1].text == "issue" && w[2].text == "create"
     })?;
     let rest = &tokens[pos + 3..];
     let mut parts = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let t = &rest[i];
-        if matches!(t.as_str(), "&&" | "||" | ";" | "|") {
+        if t.is_operator {
             break;
         }
-        if matches!(t.as_str(), "-t" | "--title" | "-b" | "--body") {
+        if matches!(t.text.as_str(), "-t" | "--title" | "-b" | "--body") {
             if let Some(val) = rest.get(i + 1) {
-                parts.push(val.clone());
+                parts.push(val.text.clone());
                 i += 2;
                 continue;
             }
         } else if let Some(val) = t
+            .text
             .strip_prefix("--title=")
-            .or_else(|| t.strip_prefix("--body="))
+            .or_else(|| t.text.strip_prefix("--body="))
         {
             parts.push(val.to_string());
-        } else if !t.starts_with('-') && parts.is_empty() {
-            parts.push(t.clone());
+        } else if !t.text.starts_with('-') && parts.is_empty() {
+            parts.push(t.text.clone());
         }
         i += 1;
     }
@@ -1727,6 +1772,48 @@ mod pre_tool_regression_tests {
         assert_eq!(
             extract_gh_issue_create_query(r"C:\tools\gh.exe issue create -t bug").as_deref(),
             Some("bug")
+        );
+        // Standalone escaped separators remain literal text and do not truncate arguments.
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \; -b details").as_deref(),
+            Some("bug details")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \| -b details").as_deref(),
+            Some("bug details")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \&& -b details").as_deref(),
+            Some("bug details")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \&\& -b details").as_deref(),
+            Some("bug details")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug ; -b details").as_deref(),
+            Some("bug")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \\; -b details").as_deref(),
+            Some("bug")
+        );
+        assert_eq!(
+            shell_tokens_tagged(r"echo \; ;"),
+            [
+                ShellToken {
+                    text: "echo".to_string(),
+                    is_operator: false,
+                },
+                ShellToken {
+                    text: ";".to_string(),
+                    is_operator: false,
+                },
+                ShellToken {
+                    text: ";".to_string(),
+                    is_operator: true,
+                },
+            ]
         );
     }
 

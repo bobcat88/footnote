@@ -965,24 +965,55 @@ x = 1
         #[cfg(feature = "memory")]
         v.push((
             "upsert_dsh_block",
-            "a
-# start
-- insert:
-    old
-# end
-b
-",
+            concat!(
+                "a\n",
+                "# Footnote agent memory (footnote install --memory)\n",
+                "- insert:\n",
+                "    - id: footnote-memory-hooks\n",
+                "      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n",
+                "      config:\n",
+                "        configPath: \"/old/hooks.json\"\n",
+                "    - id: footnote-memory-mcp\n",
+                "      name: \"@deepseek-ai/dsh-mcp-client\"\n",
+                "      config:\n",
+                "        transport: stdio\n",
+                "        serverName: footnote-memory\n",
+                "        command: \"/old/footnote\"\n",
+                "        args: [\"--db\", \"/old/memory.db\", \"mcp\"]\n",
+                "        env: {}\n",
+                "        cwd: \"/old\"\n",
+                "        toolCallTimeoutMs: 60000\n",
+                "        closeTimeoutMs: 5000\n",
+                "        expandTemplates: false\n",
+                "        failOnStartupError: false\n",
+                "b\n",
+            ),
             Box::new(|p| {
                 super::upsert_dsh_block(
                     p,
-                    "# start",
-                    "# end
-",
-                    "# start
-- insert:
-    new
-# end
-",
+                    super::DSH_MARKER,
+                    super::DSH_TAIL,
+                    concat!(
+                        "# Footnote agent memory (footnote install --memory)\n",
+                        "- insert:\n",
+                        "    - id: footnote-memory-hooks\n",
+                        "      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n",
+                        "      config:\n",
+                        "        configPath: \"/new/hooks.json\"\n",
+                        "    - id: footnote-memory-mcp\n",
+                        "      name: \"@deepseek-ai/dsh-mcp-client\"\n",
+                        "      config:\n",
+                        "        transport: stdio\n",
+                        "        serverName: footnote-memory\n",
+                        "        command: \"/new/footnote\"\n",
+                        "        args: [\"--db\", \"/new/memory.db\", \"mcp\"]\n",
+                        "        env: {}\n",
+                        "        cwd: \"/new\"\n",
+                        "        toolCallTimeoutMs: 60000\n",
+                        "        closeTimeoutMs: 5000\n",
+                        "        expandTemplates: false\n",
+                        "        failOnStartupError: false\n",
+                    ),
                     false,
                 )
             }),
@@ -1788,19 +1819,37 @@ trust = true
     fn upsert_dsh_block_handles_crlf() {
         let dir = tempfile::tempdir().unwrap();
         let patch = dir.path().join("cordis.patch.yml");
-        let old = "# Footnote agent memory (footnote install --memory)\r\n- insert:\r\n    - id: old\r\n      failOnStartupError: false\r\n";
+        let old = super::dsh_block(
+            Path::new("C:/old/.dsh/footnote-memory-hooks.json"),
+            Path::new("C:/old/footnote.exe"),
+            Path::new("C:/old/memory.db"),
+            Path::new("C:/old"),
+        )
+        .unwrap()
+        .replace('\n', "\r\n");
         std::fs::write(&patch, old).unwrap();
-        let new_block = "# Footnote agent memory (footnote install --memory)\n- insert:\n    - id: new\n      failOnStartupError: false\n";
-        let status =
-            super::upsert_dsh_block(&patch, super::DSH_MARKER, super::DSH_TAIL, new_block, false)
-                .unwrap();
+        let new_block = super::dsh_block(
+            Path::new("C:/new/.dsh/footnote-memory-hooks.json"),
+            Path::new("C:/new/footnote.exe"),
+            Path::new("C:/new/memory.db"),
+            Path::new("C:/new"),
+        )
+        .unwrap();
+        let status = super::upsert_dsh_block(
+            &patch,
+            super::DSH_MARKER,
+            super::DSH_TAIL,
+            &new_block,
+            false,
+        )
+        .unwrap();
         assert_eq!(status, "registered");
         let content = std::fs::read_to_string(&patch).unwrap();
         assert!(
-            !content.contains("id: old"),
+            !content.contains("C:/old/memory.db"),
             "old CRLF block must be replaced: {content}"
         );
-        assert!(content.contains("id: new"));
+        assert!(content.contains("C:/new/memory.db"));
     }
 
     #[test]
@@ -2154,6 +2203,37 @@ fn find_dsh_block_refuses_modified_block_followed_by_other_plugin() {
     );
     assert_eq!(find_dsh_block(embedded_marker, DSH_MARKER, DSH_TAIL), None);
 
+    // Indented sibling plugin inside the same `- insert:` list must not be swallowed.
+    let sibling_block = concat!(
+        "# Footnote agent memory (footnote install --memory)\n",
+        "- insert:\n",
+        "    - id: footnote-memory-hooks\n",
+        "      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n",
+        "      config:\n",
+        "        configPath: \"/home/u/.dsh/footnote-memory-hooks.json\"\n",
+        "    - id: footnote-memory-mcp\n",
+        "      name: \"@deepseek-ai/dsh-mcp-client\"\n",
+        "      config:\n",
+        "        transport: stdio\n",
+        "        serverName: footnote-memory\n",
+        "        command: \"/usr/bin/footnote\"\n",
+        "        args: [\"--db\", \"/home/u/memory.db\", \"mcp\"]\n",
+        "        env: {}\n",
+        "        cwd: \"/home/u\"\n",
+        "        toolCallTimeoutMs: 60000\n",
+        "        closeTimeoutMs: 5000\n",
+        "        expandTemplates: false\n",
+        "    - id: user-sibling-plugin\n",
+        "      name: \"@example/user-plugin\"\n",
+        "      config:\n",
+        "        failOnStartupError: false\n",
+    );
+    assert_eq!(find_dsh_block(sibling_block, DSH_MARKER, DSH_TAIL), None);
+
+    // Unexpected plugin ID or config key inside the block is also rejected.
+    let renamed_plugin = sibling_block.replace("footnote-memory-mcp", "user-mcp");
+    assert_eq!(find_dsh_block(&renamed_plugin, DSH_MARKER, DSH_TAIL), None);
+
     let dir = tempfile::tempdir().unwrap();
     let patch = dir.path().join(".dsh/profiles/desktop/cordis.patch.yml");
     std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
@@ -2171,6 +2251,21 @@ fn find_dsh_block_refuses_modified_block_followed_by_other_plugin() {
         "{err}"
     );
     assert_eq!(std::fs::read_to_string(&patch).unwrap(), content);
+
+    std::fs::write(&patch, sibling_block).unwrap();
+    let err = upsert_dsh_block(&patch, DSH_MARKER, DSH_TAIL, "replacement\n", false).unwrap_err();
+    assert!(
+        err.to_string().contains("incomplete Footnote block"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&patch).unwrap(), sibling_block);
+
+    let err = uninstall_memory_in(dir.path(), false).unwrap_err();
+    assert!(
+        err.to_string().contains("incomplete Footnote block"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&patch).unwrap(), sibling_block);
 }
 
 #[test]
@@ -2344,4 +2439,29 @@ fn uninstall_memory_cleans_case_insensitive_gemini_corpus_and_backs_up_agy_skill
     assert!(!skill.exists(), "SKILL.md should be removed");
     let backup_path = skill.with_file_name("SKILL.md.footnote-backup");
     assert_eq!(std::fs::read_to_string(&backup_path).unwrap(), custom_skill);
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn uninstall_memory_preserves_edited_agy_skill_when_backup_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill = dir.path().join(".gemini/config/skills/remember/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    let stale_backup = skill.with_file_name("SKILL.md.footnote-backup");
+    std::fs::write(&stale_backup, "stale prior backup\n").unwrap();
+    let edited_skill = format!("{REMEMBER_PREFIX}\nUser additions after install.\n");
+    std::fs::write(&skill, &edited_skill).unwrap();
+
+    uninstall_memory_in(dir.path(), false).unwrap();
+
+    assert!(!skill.exists(), "SKILL.md should be removed");
+    assert_eq!(
+        std::fs::read_to_string(&stale_backup).unwrap(),
+        "stale prior backup\n"
+    );
+    let fresh_backup = skill.with_file_name("SKILL.md.footnote-backup.1");
+    assert_eq!(
+        std::fs::read_to_string(&fresh_backup).unwrap(),
+        edited_skill
+    );
 }

@@ -1855,6 +1855,15 @@ def _github_release_assets(
     return _parse_github_release(proc.stdout, tag)[0]
 
 
+_GH_NOT_FOUND_RE = re.compile(
+    r"\brelease not found\b|\bhttp\s+404\b|\"status\"\s*:\s*\"?404\"?(?=\s*[,}\n]|$)"
+)
+
+
+def _is_github_release_not_found(combined_lower: str) -> bool:
+    return bool(_GH_NOT_FOUND_RE.search(combined_lower))
+
+
 def _publish_github_release(
     root: Path,
     tag: str,
@@ -1878,7 +1887,7 @@ def _publish_github_release(
     if view.returncode != 0:
         detail = (view.stderr or view.stdout or "").strip()
         combined = f"{view.stderr or ''}\n{view.stdout or ''}".lower()
-        if "release not found" not in combined and "404" not in combined:
+        if not _is_github_release_not_found(combined):
             suffix = f": {detail}" if detail else ""
             raise ReleaseError(
                 f"failed to inspect GitHub release {tag} on {GITHUB_REPO} (exit {view.returncode}){suffix}"
@@ -1929,18 +1938,18 @@ def _publish_github_release(
         batches = [(new_assets[start : start + batch_size], False) for start in range(0, len(new_assets), batch_size)]
         batches += [(replace_sigs[start : start + batch_size], True) for start in range(0, len(replace_sigs), batch_size)]
     for batch, clobber in batches:
-        batch_names = [asset.name for asset in batch]
-        upload_cmd = [
-            "gh",
-            "release",
-            "upload",
-            tag,
-            "--repo",
-            GITHUB_REPO,
-            *(["--clobber"] if clobber else []),
-            *[str(asset) for asset in batch],
-        ]
+        remaining = list(batch)
         for attempt in range(1, max_attempts + 1):
+            upload_cmd = [
+                "gh",
+                "release",
+                "upload",
+                tag,
+                "--repo",
+                GITHUB_REPO,
+                *(["--clobber"] if clobber else []),
+                *[str(asset) for asset in remaining],
+            ]
             proc = _run(
                 upload_cmd,
                 cwd=root,
@@ -1951,12 +1960,35 @@ def _publish_github_release(
             if proc.returncode == 0:
                 break
             if attempt == max_attempts:
+                remaining_names = [asset.name for asset in remaining]
                 detail = (proc.stderr or proc.stdout or "").strip()
                 suffix = f": {detail}" if detail else ""
                 raise ReleaseError(
-                    f"failed uploading GitHub batch {batch_names} to {GITHUB_REPO} {tag} after {max_attempts} attempts "
+                    f"failed uploading GitHub batch {remaining_names} to {GITHUB_REPO} {tag} after {max_attempts} attempts "
                     f"(exit {proc.returncode}){suffix}"
                 )
+            if not created_draft and not is_draft and not clobber:
+                refreshed = _github_release_assets(root, tag, runner=runner)
+                next_remaining: list[Path] = []
+                for asset in remaining:
+                    remote = refreshed.get(asset.name)
+                    if remote is None:
+                        next_remaining.append(asset)
+                        continue
+                    digest = str(remote.get("digest") or "")
+                    if (
+                        remote.get("state") != "uploaded"
+                        or remote.get("size") != asset.stat().st_size
+                        or not digest.startswith("sha256:")
+                        or digest[7:] != file_sha256(asset)
+                    ):
+                        raise ReleaseError(
+                            f"GitHub release {tag} on {GITHUB_REPO} asset {asset.name} appeared during failed upload "
+                            f"with invalid state/size/digest; refusing to overwrite"
+                        )
+                if not next_remaining:
+                    break
+                remaining = next_remaining
             sleep_fn(2 * attempt)
 
     if assets:

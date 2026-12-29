@@ -66,6 +66,59 @@ pub(super) fn resolve_write_target(path: &Path) -> Result<PathBuf> {
     bail!("too many symlink levels resolving {}", path.display());
 }
 
+fn open_backup_opts() -> std::fs::OpenOptions {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts
+}
+
+fn backup_base_path(path: &Path) -> PathBuf {
+    let mut backup_path = path.to_path_buf();
+    let name = format!(
+        "{}.{SERVER}-backup",
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    );
+    backup_path.set_file_name(name);
+    backup_path
+}
+
+fn write_backup(
+    src: &mut std::fs::File,
+    backup_path: &Path,
+    mut dst: std::fs::File,
+    is_private: bool,
+    #[cfg(unix)] src_meta: &std::fs::Metadata,
+) -> Result<()> {
+    // Lock down Windows ACL while the file is still empty, before writing any bytes (#558).
+    #[cfg(windows)]
+    if is_private && let Err(e) = footnote_core::state::make_file_private(backup_path) {
+        drop(dst);
+        let _ = std::fs::remove_file(backup_path);
+        return Err(e);
+    }
+    if let Err(e) = std::io::copy(src, &mut dst).and_then(|_| std::io::Write::flush(&mut dst)) {
+        drop(dst);
+        let _ = std::fs::remove_file(backup_path);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    if !is_private && let Err(e) = dst.set_permissions(src_meta.permissions()) {
+        drop(dst);
+        let _ = std::fs::remove_file(backup_path);
+        return Err(e.into());
+    }
+    #[cfg(not(unix))]
+    let _ = is_private;
+    Ok(())
+}
+
 pub(super) fn backup(path: &Path) -> Result<()> {
     let mut src = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -78,23 +131,9 @@ pub(super) fn backup(path: &Path) -> Result<()> {
         || resolve_write_target(path)
             .ok()
             .is_some_and(|t| is_private_config(&t));
-    let mut backup_path = path.to_path_buf();
-    let name = format!(
-        "{}.{SERVER}-backup",
-        path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default()
-    );
-    backup_path.set_file_name(name);
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut dst = match opts.open(&backup_path) {
+    let backup_path = backup_base_path(path);
+    let opts = open_backup_opts();
+    let dst = match opts.open(&backup_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // A crash can leave an empty, half-made backup that would block every later one. Keep a real backup, clear a stale one.
@@ -113,27 +152,69 @@ pub(super) fn backup(path: &Path) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    // Lock down Windows ACL while the file is still empty, before writing any bytes (#558).
-    #[cfg(windows)]
-    if is_private && let Err(e) = footnote_core::state::make_file_private(&backup_path) {
-        drop(dst);
-        let _ = std::fs::remove_file(&backup_path);
-        return Err(e);
-    }
-    if let Err(e) = std::io::copy(&mut src, &mut dst).and_then(|_| std::io::Write::flush(&mut dst))
-    {
-        drop(dst);
-        let _ = std::fs::remove_file(&backup_path);
-        return Err(e.into());
+    write_backup(
+        &mut src,
+        &backup_path,
+        dst,
+        is_private,
+        #[cfg(unix)]
+        &src_meta,
+    )
+}
+
+/// Write a fresh unique backup of `path`'s current bytes without clobbering any existing backup or symlink.
+#[cfg(feature = "memory")]
+pub(super) fn backup_fresh(
+    path: &Path,
+    read_stamp: &Option<(std::time::SystemTime, u64)>,
+) -> Result<()> {
+    let mut src = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    if &file_stamp(path) != read_stamp {
+        return Err(changed_while_updating(path));
     }
     #[cfg(unix)]
-    if !is_private && let Err(e) = dst.set_permissions(src_meta.permissions()) {
-        drop(dst);
-        let _ = std::fs::remove_file(&backup_path);
-        return Err(e.into());
+    let src_meta = src.metadata()?;
+    let is_private = is_private_config(path)
+        || resolve_write_target(path)
+            .ok()
+            .is_some_and(|t| is_private_config(&t));
+    let base = backup_base_path(path);
+    let base_name = base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let opts = open_backup_opts();
+    let mut created = None;
+    for suffix in 0..=10_000u64 {
+        let candidate = if suffix == 0 {
+            base.clone()
+        } else {
+            base.with_file_name(format!("{base_name}.{suffix}"))
+        };
+        match opts.open(&candidate) {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", candidate.display())),
+        }
     }
-    #[cfg(not(unix))]
-    let _ = is_private;
+    let Some((backup_path, dst)) = created else {
+        bail!("too many backups for {}", path.display());
+    };
+    write_backup(
+        &mut src,
+        &backup_path,
+        dst,
+        is_private,
+        #[cfg(unix)]
+        &src_meta,
+    )?;
+    if &file_stamp(path) != read_stamp {
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(changed_while_updating(path));
+    }
     Ok(())
 }
 
@@ -200,7 +281,7 @@ pub(super) fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-fn changed_while_updating(path: &Path) -> anyhow::Error {
+pub(super) fn changed_while_updating(path: &Path) -> anyhow::Error {
     anyhow::anyhow!(
         "{} changed while it was being updated (the agent is probably running); close it and re-run install",
         path.display()

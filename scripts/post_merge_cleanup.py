@@ -102,7 +102,14 @@ def main() -> int:
     a = ap.parse_args()
 
     worktree = a.worktree or find_worktree(ROOT, a.branch)
-    dirty = bool(worktree and Path(worktree).exists() and git(worktree, "status", "--porcelain")[1])
+    dirty = False
+    if worktree and Path(worktree).exists():
+        wt_status_rc, wt_status_out = git(worktree, "status", "--porcelain")
+        if wt_status_rc != 0:
+            detail = f": {wt_status_out}" if wt_status_out else ""
+            print(f"refused: failed to check worktree {worktree} status (exit {wt_status_rc}){detail}", file=sys.stderr)
+            return 1
+        dirty = bool(wt_status_out)
     local_rc, local_sha = git(ROOT, "rev-parse", "--verify", "--quiet", f"refs/heads/{a.branch}")
     local_exists = local_rc == 0
     remote_ref = f"refs/heads/{a.branch}"
@@ -145,11 +152,13 @@ def main() -> int:
     if local_exists:
         cmds.append(("local branch", ["branch", "-D", "--", a.branch]))
     if remote_exists:
-        cmds.append(("remote branch", ["push", "origin", "--delete", "--", a.branch]))
+        cmds.append(
+            ("remote branch", ["push", f"--force-with-lease={remote_ref}:{remote_sha}", "origin", f":{remote_ref}"])
+        )
     cmds += [("prune", ["fetch", "--prune", "origin"]), ("worktree prune", ["worktree", "prune"])]
     for label, args in cmds:
         code, out = git(ROOT, *args)
-        if label == "remote branch" and code and "remote ref does not exist" in out:
+        if label == "remote branch" and code and ("remote ref does not exist" in out or "(stale info)" in out):
             check_code, check_out = git(ROOT, "ls-remote", "--heads", "origin", "--", remote_ref)
             if check_code == 0 and not check_out:
                 print("remote branch: ok (already deleted)")

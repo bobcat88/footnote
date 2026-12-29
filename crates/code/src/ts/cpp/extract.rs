@@ -1277,7 +1277,25 @@ fn record_call_args(facts: &mut Facts, call: &Call, args_node: Node<'_>, src: &[
     }
 }
 
-/// Compact type string for an argument expression, used to disambiguate overloaded calls.
+/// Strip `@lval:`/`@rval:` tags, returning `None` for symbolic deferred tags (`@field:`, `@addr:`, `@mcall:`).
+fn plain_type(raw: &str) -> Option<&str> {
+    let t = raw
+        .strip_prefix("@lval:")
+        .or_else(|| raw.strip_prefix("@rval:"))
+        .unwrap_or(raw);
+    (!t.starts_with('@')).then_some(t)
+}
+
+fn tag_cast_type(t: String) -> String {
+    if t.ends_with('&') && !t.ends_with("&&") {
+        format!("@lval:{t}")
+    } else {
+        format!("@rval:{t}")
+    }
+}
+
+/// Compact type string for an argument expression, prefixed with `@lval:` or `@rval:` when known,
+/// used to disambiguate overloaded calls.
 fn arg_type(
     arg: Node,
     src: &[u8],
@@ -1295,38 +1313,76 @@ fn arg_type(
             .map(super::last_segment)
     };
     match arg.kind() {
-        "string_literal" | "concatenated_string" => Some("constchar*".into()),
-        "char_literal" => Some("char".into()),
-        "true" | "false" => Some("bool".into()),
-        "null" => Some("nullptr".into()),
+        "string_literal" | "concatenated_string" => Some("@rval:constchar*".into()),
+        "char_literal" => Some("@rval:char".into()),
+        "true" | "false" => Some("@rval:bool".into()),
+        "null" => Some("@rval:nullptr".into()),
         "number_literal" => {
             let s = text(arg, src);
-            if !s.starts_with("0x")
+            let ty = if !s.starts_with("0x")
                 && !s.starts_with("0X")
                 && (s.contains('.') || s.contains('e') || s.contains('E'))
             {
-                Some(if s.ends_with('f') || s.ends_with('F') {
-                    "float".into()
+                if s.ends_with('f') || s.ends_with('F') {
+                    "float"
                 } else {
-                    "double".into()
-                })
+                    "double"
+                }
             } else if s.ends_with("ull")
                 || s.ends_with("ULL")
                 || s.ends_with("llu")
                 || s.ends_with("LLU")
             {
-                Some("uint64_t".into())
+                "uint64_t"
             } else if s.ends_with("ll") || s.ends_with("LL") {
-                Some("int64_t".into())
+                "int64_t"
             } else if s.ends_with('u') || s.ends_with('U') || s.ends_with("ul") || s.ends_with("UL")
             {
-                Some("unsigned".into())
+                "unsigned"
             } else {
-                Some("int".into())
-            }
+                "int"
+            };
+            Some(format!("@rval:{ty}"))
         }
-        "this" => owner_last().map(|o| format!("{o}*")),
+        "this" => owner_last().map(|o| format!("@rval:{o}*")),
         "parenthesized_expression" => arg_type(arg.named_child(0)?, src, cx, raw_fields, depth + 1),
+        "subscript_expression" => {
+            let arr = arg.child_by_field_name("argument")?;
+            let raw = arg_type(arr, src, cx, raw_fields, depth + 1)?;
+            let elem = plain_type(&raw)?.strip_suffix('*')?;
+            Some(format!("@lval:{elem}"))
+        }
+        "field_expression" => {
+            let obj = arg.child_by_field_name("argument")?;
+            let field = text(last_name(arg.child_by_field_name("field")?)?, src);
+            let obj_raw = arg_type(obj, src, cx, raw_fields, depth + 1)?;
+            let obj_inner = plain_type(&obj_raw)?;
+            let obj_is_const = obj_inner.starts_with("const")
+                || obj_inner
+                    .trim_end_matches('*')
+                    .trim_end_matches('&')
+                    .ends_with("const");
+            let obj_ty = obj_inner
+                .trim_end_matches('*')
+                .trim_end_matches('&')
+                .trim_end_matches("const")
+                .trim_start_matches("const");
+            let key_o = if cx.ns.is_empty() {
+                obj_ty.to_string()
+            } else {
+                format!("{}::{obj_ty}", cx.ns.join("::"))
+            };
+            raw_fields
+                .get(&(key_o, field.to_string()))
+                .or_else(|| raw_fields.get(&(obj_ty.to_string(), field.to_string())))
+                .map(|t| {
+                    if obj_is_const && !t.starts_with("const") {
+                        format!("@lval:const{t}")
+                    } else {
+                        format!("@lval:{t}")
+                    }
+                })
+        }
         "pointer_expression" => {
             let op = arg
                 .child_by_field_name("operator")
@@ -1337,23 +1393,25 @@ fn arg_type(
                 .or_else(|| arg.named_child(0))?;
             if op == "*" {
                 if inner.kind() == "this" {
-                    return owner_last().map(String::from);
+                    return owner_last().map(|o| format!("@lval:{o}"));
                 }
-                let t = arg_type(inner, src, cx, raw_fields, depth + 1)?;
-                t.strip_suffix('*').map(String::from)
+                let raw = arg_type(inner, src, cx, raw_fields, depth + 1)?;
+                plain_type(&raw)?
+                    .strip_suffix('*')
+                    .map(|t| format!("@lval:{t}"))
             } else if op == "&" {
                 if inner.kind() == "identifier" {
                     let name = text(inner, src);
                     if let Some(t) = cx.func.as_ref().and_then(|f| f.raw_locals.get(name)) {
-                        return Some(format!("{t}*"));
+                        return Some(format!("@rval:{t}*"));
                     }
                     if cx.func.as_ref().and_then(|f| f.owner.as_ref()).is_some() {
                         return Some(format!("@addr:{name}"));
                     }
                     return None;
                 }
-                let t = arg_type(inner, src, cx, raw_fields, depth + 1)?;
-                Some(format!("{t}*"))
+                let raw = arg_type(inner, src, cx, raw_fields, depth + 1)?;
+                Some(format!("@rval:{}*", plain_type(&raw)?))
             } else {
                 None
             }
@@ -1361,7 +1419,7 @@ fn arg_type(
         "identifier" => {
             let name = text(arg, src);
             if let Some(t) = cx.func.as_ref().and_then(|f| f.raw_locals.get(name)) {
-                return Some(t.clone());
+                return Some(format!("@lval:{t}"));
             }
             if let Some(o) = cx.func.as_ref().and_then(|f| f.owner.as_deref()) {
                 let key_o = if cx.ns.is_empty() {
@@ -1370,13 +1428,22 @@ fn arg_type(
                     format!("{}::{o}", cx.ns.join("::"))
                 };
                 if let Some(t) = raw_fields.get(&(key_o, name.to_string())) {
-                    return Some(t.clone());
+                    return Some(
+                        if cx.func.as_ref().is_some_and(|f| f.konst) && !t.starts_with("const") {
+                            format!("@lval:const{t}")
+                        } else {
+                            format!("@lval:{t}")
+                        },
+                    );
                 }
                 return Some(format!("@field:{name}"));
             }
             None
         }
-        "cast_expression" => compact_decl_type(arg.child_by_field_name("type")?, None, src),
+        "cast_expression" => {
+            let t = compact_decl_type(arg.child_by_field_name("type")?, None, src)?;
+            Some(tag_cast_type(t))
+        }
         "call_expression" => {
             let f = arg.child_by_field_name("function")?;
             match f.kind() {
@@ -1390,16 +1457,18 @@ fn arg_type(
                             .child_by_field_name("arguments")?
                             .named_child(0)
                             .filter(|a| a.kind() == "type_descriptor")?;
-                        return compact_decl_type(td, td.child_by_field_name("declarator"), src);
+                        let t = compact_decl_type(td, td.child_by_field_name("declarator"), src)?;
+                        return Some(tag_cast_type(t));
                     }
                     None
                 }
-                "primitive_type" | "sized_type_specifier" => Some(
+                "primitive_type" | "sized_type_specifier" => Some(format!(
+                    "@rval:{}",
                     text(f, src)
                         .chars()
                         .filter(|c| !c.is_whitespace())
-                        .collect(),
-                ),
+                        .collect::<String>()
+                )),
                 "identifier" | "type_identifier" => {
                     let t = text(f, src);
                     matches!(
@@ -1414,7 +1483,7 @@ fn arg_type(
                             | "uint64_t"
                             | "size_t"
                     )
-                    .then(|| t.to_string())
+                    .then(|| format!("@rval:{t}"))
                 }
                 "field_expression" => {
                     let m = last_name(f.child_by_field_name("field")?)?;
@@ -1549,5 +1618,58 @@ mod tests {
         let _ = function_declarator(decl);
         let _ = last_name(decl);
         let _ = type_name(decl, src.as_bytes());
+    }
+
+    #[test]
+    fn arg_type_tags_value_categories_for_locals_literals_deref_subscript_and_addr() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_c::LANGUAGE.into())
+            .unwrap();
+        let src = "void g(int x, int *p, const int *cp) { f(x, 1, \"hi\", *p, *cp, p[0], &x, (x), (int)x); }";
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let body = tree
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .child_by_field_name("body")
+            .unwrap();
+        let call = body.named_child(0).unwrap().named_child(0).unwrap();
+        let args = call.child_by_field_name("arguments").unwrap();
+        let mut raw_locals = FxHashMap::default();
+        raw_locals.insert("x".into(), "int".into());
+        raw_locals.insert("p".into(), "int*".into());
+        raw_locals.insert("cp".into(), "constint*".into());
+        let cx = Ctx {
+            classes: Vec::new(),
+            func: Some(Rc::new(Func {
+                owner: None,
+                konst: false,
+                locals: FxHashMap::default(),
+                raw_locals,
+            })),
+            anon: false,
+            ns: Vec::new(),
+        };
+        let raw_fields = FxHashMap::default();
+        let mut ac = args.walk();
+        let got: Vec<Option<String>> = args
+            .named_children(&mut ac)
+            .map(|a| arg_type(a, src.as_bytes(), &cx, &raw_fields, 0))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Some("@lval:int".into()),
+                Some("@rval:int".into()),
+                Some("@rval:constchar*".into()),
+                Some("@lval:int".into()),
+                Some("@lval:constint".into()),
+                Some("@lval:int".into()),
+                Some("@rval:int*".into()),
+                Some("@lval:int".into()),
+                Some("@rval:int".into()),
+            ]
+        );
     }
 }

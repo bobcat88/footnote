@@ -2547,6 +2547,34 @@ fn swap_in_with_rejects_same_source_and_destination() {
         let upper = t.path().join("SAME.DB");
         assert_same(&upper, &db_path);
     }
+
+    // Distinct filenames sharing the same lock-file inode/file-index (as on case-insensitive
+    // APFS/ext4-casefold volumes or hardlinked locks) must also be rejected before taking the second lock.
+    let a_db = t.path().join("alias_a.db");
+    let b_db = t.path().join("alias_b.db");
+    fs::write(&a_db, b"a").unwrap();
+    fs::write(&b_db, b"b").unwrap();
+    let a_lock = lock_path_of(&PathBuf::from(format!("{}.tantivy", a_db.display())));
+    let b_lock = lock_path_of(&PathBuf::from(format!("{}.tantivy", b_db.display())));
+    fs::write(&a_lock, b"").unwrap();
+    fs::hard_link(&a_lock, &b_lock).unwrap();
+    assert!(lifecycle::same_existing_file(&a_lock, &b_lock));
+    assert!(!lifecycle::same_existing_file(&a_db, &b_db));
+    assert!(!lifecycle::same_existing_file(
+        &a_lock,
+        &t.path().join("missing.lock")
+    ));
+    {
+        // Identity lookup must succeed while the lock file is actively locked.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&a_lock)
+            .unwrap();
+        held.lock().unwrap();
+        assert!(lifecycle::same_existing_file(&a_lock, &b_lock));
+    }
+    assert_same(&a_db, &b_db);
 }
 
 #[test]
