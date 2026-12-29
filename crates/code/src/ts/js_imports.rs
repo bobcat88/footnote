@@ -272,10 +272,11 @@ pub(crate) fn load_tsconfigs_with_guard(
         }
     }
     let mut by_dir = FxHashMap::default();
+    let mut memo = FxHashMap::default();
     for (dir, rel) in files_by_dir {
         let mut visited = FxHashSet::default();
         // A config with no `baseUrl` or `paths` still ends the search: files under it do not use a parent's aliases.
-        let cfg = parse_tsconfig_file(guard, rel, 0, &mut visited).unwrap_or(TsConfig {
+        let cfg = parse_tsconfig_file(guard, rel, 0, &mut visited, &mut memo).unwrap_or(TsConfig {
             base_url: None,
             paths: Vec::new(),
             incomplete: true,
@@ -299,15 +300,54 @@ pub(super) fn resolve_extends_path(
         .find(|cand| guard.read(cand).is_ok())
 }
 
+const MAX_TSCONFIG_MEMO: usize = 256;
+
 pub(super) fn parse_tsconfig_file(
     guard: &crate::read::GuardCtx<'_>,
     rel: &str,
     depth: usize,
     visited: &mut FxHashSet<String>,
+    memo: &mut FxHashMap<String, Option<TsConfig>>,
 ) -> Option<TsConfig> {
-    if depth >= MAX_TSCONFIG_EXTENDS_DEPTH || !visited.insert(rel.to_string()) {
+    let mut cacheable = true;
+    parse_tsconfig_cached(guard, rel, depth, visited, memo, &mut cacheable)
+}
+
+fn parse_tsconfig_cached(
+    guard: &crate::read::GuardCtx<'_>,
+    rel: &str,
+    depth: usize,
+    visited: &mut FxHashSet<String>,
+    memo: &mut FxHashMap<String, Option<TsConfig>>,
+    cacheable: &mut bool,
+) -> Option<TsConfig> {
+    if depth >= MAX_TSCONFIG_EXTENDS_DEPTH || visited.contains(rel) {
+        *cacheable = false;
         return None;
     }
+    if let Some(cached) = memo.get(rel) {
+        return cached.clone();
+    }
+    visited.insert(rel.to_string());
+    let mut node_cacheable = true;
+    let res = parse_tsconfig_inner(guard, rel, depth, visited, memo, &mut node_cacheable);
+    visited.remove(rel);
+    if node_cacheable && memo.len() < MAX_TSCONFIG_MEMO {
+        memo.insert(rel.to_string(), res.clone());
+    } else if !node_cacheable {
+        *cacheable = false;
+    }
+    res
+}
+
+fn parse_tsconfig_inner(
+    guard: &crate::read::GuardCtx<'_>,
+    rel: &str,
+    depth: usize,
+    visited: &mut FxHashSet<String>,
+    memo: &mut FxHashMap<String, Option<TsConfig>>,
+    cacheable: &mut bool,
+) -> Option<TsConfig> {
     let guarded = guard.read(rel).ok()?;
     if guarded.bytes > MAX_TSCONFIG_BYTES {
         return None;
@@ -330,7 +370,7 @@ pub(super) fn parse_tsconfig_file(
         for p in parents {
             if let Some(parent_rel) = resolve_extends_path(guard, cfg_dir, p)
                 && let Some(parent_cfg) =
-                    parse_tsconfig_file(guard, &parent_rel, depth + 1, visited)
+                    parse_tsconfig_cached(guard, &parent_rel, depth + 1, visited, memo, cacheable)
             {
                 if parent_cfg.base_url.is_some() {
                     cfg.base_url = parent_cfg.base_url;
@@ -1547,5 +1587,42 @@ mod tests {
             bindings(Lang::Js, r#"import fromFoo from "./m""#),
             vec![pair("fromFoo", "./m")]
         );
+    }
+
+    #[test]
+    fn load_tsconfigs_diamond_extends_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("base.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("a.json"), r#"{"extends":"./base.json"}"#).unwrap();
+        std::fs::write(root.join("b.json"), r#"{"extends":"./base.json"}"#).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends":["./a.json","./b.json"]}"#,
+        )
+        .unwrap();
+
+        let guard = crate::read::GuardCtx::new(root);
+        let map = load_tsconfigs_with_guard(&guard, &["tsconfig.json".to_string()]);
+        let cfg = &map.by_dir[""];
+        assert!(!cfg.incomplete, "diamond extends must not set incomplete");
+        assert_eq!(cfg.base_url.as_deref(), Some(""));
+        assert_eq!(cfg.paths.len(), 1);
+
+        // True cycles must still mark incomplete.
+        std::fs::write(root.join("cycle-a.json"), r#"{"extends":"./cycle-b.json"}"#).unwrap();
+        std::fs::write(root.join("cycle-b.json"), r#"{"extends":"./cycle-a.json"}"#).unwrap();
+        std::fs::create_dir_all(root.join("cyclic")).unwrap();
+        std::fs::write(
+            root.join("cyclic/tsconfig.json"),
+            r#"{"extends":"../cycle-a.json"}"#,
+        )
+        .unwrap();
+        let map2 = load_tsconfigs_with_guard(&guard, &["cyclic/tsconfig.json".to_string()]);
+        assert!(map2.by_dir["cyclic"].incomplete);
     }
 }

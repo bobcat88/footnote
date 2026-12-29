@@ -502,8 +502,12 @@ impl<'a> RustResolver<'a> {
             if matches!(first_seg, "crate" | "self" | "super") || t.crates.contains_key(first_seg) {
                 return self.import_type(type_name, file, mod_path);
             }
+            let rest = mod_path.strip_prefix(first_seg).unwrap_or("");
+            if let Some((orig, imp_mod)) = self.use_aliases.get(&(file, first_seg.to_string())) {
+                let full_mod = format!("{imp_mod}::{orig}{rest}");
+                return self.import_type(type_name, file, &full_mod);
+            }
             if let Some(imp_mod) = t.imports[file].get(first_seg) {
-                let rest = mod_path.strip_prefix(first_seg).unwrap_or("");
                 let full_mod = format!("{imp_mod}::{first_seg}{rest}");
                 return self.import_type(type_name, file, &full_mod);
             }
@@ -1729,5 +1733,77 @@ mod tests {
         let tables = Tables::new(&loaded, &extracted);
         let resolver = JsResolver::new(&tables);
         assert_eq!(resolver.cls("X", 0), None);
+    }
+
+    #[test]
+    fn rust_resolver_rtype_follows_use_alias_module_prefix() {
+        let mut bar_foo = Def::new(
+            "Bar".into(),
+            "type",
+            [0, 0, 0, 1],
+            [0, 0, 0, 1],
+            "pub struct Bar;".into(),
+        );
+        bar_foo.file = 1;
+        let mut bar_other = Def::new(
+            "Bar".into(),
+            "type",
+            [0, 0, 0, 1],
+            [0, 0, 0, 1],
+            "pub struct Bar;".into(),
+        );
+        bar_other.file = 2;
+
+        let mut crates = FxHashMap::default();
+        crates.insert("app".into(), "app/".into());
+        let loaded = Loaded {
+            files: vec![
+                ("app/src/main.rs".into(), Lang::Rust, Vec::new()),
+                ("app/src/foo.rs".into(), Lang::Rust, Vec::new()),
+                ("app/src/other.rs".into(), Lang::Rust, Vec::new()),
+            ],
+            crates,
+            tsconfigs: TsConfigMap::default(),
+            js_stems: FxHashSet::default(),
+            seen: Vec::new(),
+            truncated: None,
+        };
+        let rust_links = vec![(0, "\0alias\0f".into(), "crate::foo".into())];
+        let extracted = Extracted {
+            cpp: FxHashMap::default(),
+            defs: vec![bar_foo, bar_other],
+            calls: Vec::new(),
+            imports: vec![
+                FxHashMap::default(),
+                FxHashMap::default(),
+                FxHashMap::default(),
+            ],
+            top_imports: vec![
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+            ],
+            conflicting: vec![
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+            ],
+            reexports: vec![Vec::new(), Vec::new(), Vec::new()],
+            namespaces: vec![
+                FxHashSet::default(),
+                FxHashSet::default(),
+                FxHashSet::default(),
+            ],
+            py_imports: vec![Vec::new(), Vec::new(), Vec::new()],
+            py_all: vec![PyAll::Absent, PyAll::Absent, PyAll::Absent],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links,
+            cobol_field_refs: Vec::new(),
+        };
+        let tables = Tables::new(&loaded, &extracted);
+        let resolver = RustResolver::new(&tables, &extracted.rust_links);
+        assert_eq!(resolver.rtype("f::Bar", 0, false), Some(0));
     }
 }

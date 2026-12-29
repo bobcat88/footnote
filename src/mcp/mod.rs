@@ -3522,15 +3522,43 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
         )
     };
     // An encoder that cannot load or run would fail every call of a burst (#1066): answer by keyword and say so.
-    // A failure that is not the encoder's fails the keyword ranking too, and is returned.
+    // Never silently drop `min_rerank_logit`, reranker errors, or DB/storage errors.
     match models {
         Ok(models) if models.is_empty() => return recall(&models),
-        Ok(models) => {
-            if let Ok(v) = recall(&models) {
-                return Ok(v);
+        Ok(models) => match recall(&models) {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                if min_rerank_logit.is_some() || !is_encoder_fallback_error(&err) {
+                    return Err(err);
+                }
+                if reranker.is_some() {
+                    match recall_around_anchors_resolved(
+                        &c,
+                        &query,
+                        &project,
+                        limit,
+                        &models,
+                        &tags,
+                        &anchors,
+                        per_session,
+                        None,
+                        None,
+                    ) {
+                        // Encoder and DB succeeded, so the failure came from the reranker.
+                        Ok(_) => return Err(err),
+                        Err(probe_err) if !is_encoder_fallback_error(&probe_err) => {
+                            return Err(err);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        },
+        Err(err) => {
+            if min_rerank_logit.is_some() {
+                return Err(err);
             }
         }
-        Err(_) => {}
     }
     let mut v = recall_around_anchors_resolved(
         &c,
@@ -3546,6 +3574,41 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     )?;
     v["lexical_fallback"] = true.into();
     Ok(v)
+}
+
+#[cfg(feature = "memory")]
+fn is_encoder_fallback_error(err: &anyhow::Error) -> bool {
+    if err.chain().any(|e| e.is::<rusqlite::Error>()) {
+        return false;
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("rerank")
+        || msg.contains("cross-encoder")
+        || msg.contains("logit")
+        || msg.contains("corrupt derived vector")
+        || msg.contains("rebuild embeddings")
+        || msg.contains("rebuild-embeddings")
+        || msg.contains("not indexed")
+        || msg.contains("embedding recipe changed")
+        || msg.contains("stored vectors do not match")
+    {
+        return false;
+    }
+    msg.contains("model load failed")
+        || msg.contains("encoder")
+        || msg.contains("embedding")
+        || msg.contains("model artifact hash mismatch")
+        || msg.contains("manifest lists no hash")
+        || msg.contains("ort_dylib")
+        || msg.contains("onnx")
+        || msg.contains("tokenizer")
+        || msg.contains("llama")
+        || msg.contains("gguf")
+        || msg.contains("query vector")
+        || msg.contains("query encoding")
+        || msg.contains("model session")
+        || msg.contains("pad token not in vocabulary")
+        || msg.contains("unexpected model input")
 }
 
 #[cfg(all(feature = "memory", feature = "library"))]

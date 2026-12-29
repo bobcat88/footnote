@@ -215,6 +215,10 @@ pub(super) fn take_quoted_token(s: &str) -> Option<(&str, &str)> {
 
 pub(super) fn expand_git_rename(spec: &str) -> Vec<String> {
     let s = spec.trim();
+    let owned = take_quoted_token(s)
+        .filter(|(_, rest)| rest.is_empty())
+        .map(|(tok, _)| unquote_git_path(tok));
+    let s = owned.as_deref().unwrap_or(s);
     if let Some(open) = s.find('{')
         && let Some(rel_close) = s[open + 1..].find('}')
     {
@@ -223,6 +227,8 @@ pub(super) fn expand_git_rename(spec: &str) -> Vec<String> {
         if let Some((old, new)) = inner.split_once(" => ") {
             let prefix = &s[..open];
             let suffix = &s[close + 1..];
+            let old = unquote_git_path(old);
+            let new = unquote_git_path(new);
             let clean = |p: String| p.replace("//", "/");
             return vec![
                 clean(format!("{prefix}{old}{suffix}")),
@@ -992,7 +998,15 @@ pub(super) fn git_command_for(canon_root: &Path, sub: &str) -> Result<std::proce
     Ok(cmd)
 }
 
+#[cfg(test)]
 pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
+    run_git_readonly_bounded(canon_root, raw_args).map(|(out, _)| out)
+}
+
+pub(super) fn run_git_readonly_bounded(
+    canon_root: &Path,
+    raw_args: &str,
+) -> Result<(String, bool)> {
     const ALLOWED_SUBCOMMANDS: &[&str] = &[
         "status",
         "branch",
@@ -1194,16 +1208,47 @@ pub(super) fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<Stri
     }
     git_args.extend(args.iter().map(String::as_str));
     let cmd = git_command_for(canon_root, sub)?;
-    let Some((_code, text)) =
+    let Some((code, text)) =
         crate::git_query::run_git_command(cmd, &git_args, std::time::Duration::from_secs(3))
     else {
         bail!("git:{sub} failed or timed out after 3s");
     };
-    Ok(filter_git_output(
-        canon_root,
-        sub,
-        &tokens[1..],
-        &text,
-        &mut ignore,
+    let (body, truncated) = match code {
+        Some(0) => (text.as_str(), false),
+        Some(n) => bail!("git:{sub} exited with status {n}"),
+        None => {
+            // Output hit the 512 KiB cap; drop any partial trailing line before ignore filtering.
+            let complete = text.rfind('\n').map_or("", |idx| &text[..=idx]);
+            (complete, true)
+        }
+    };
+    Ok((
+        filter_git_output(canon_root, sub, &tokens[1..], body, &mut ignore),
+        truncated,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_git_rename_unquotes_whole_and_brace_sides() {
+        assert_eq!(
+            expand_git_rename("\"dir/{a\\303\\251 => b\\303\\251}.rs\""),
+            vec!["dir/aé.rs", "dir/bé.rs"]
+        );
+        assert_eq!(
+            expand_git_rename("dir/{\"a\\t1.rs\" => \"b\\t2.rs\"}"),
+            vec!["dir/a\t1.rs", "dir/b\t2.rs"]
+        );
+        assert_eq!(
+            expand_git_rename("\"old name\" => \"new name\""),
+            vec!["old name", "new name"]
+        );
+        assert_eq!(
+            expand_git_rename("src/{ => sub}/file.rs"),
+            vec!["src/file.rs", "src/sub/file.rs"]
+        );
+    }
 }

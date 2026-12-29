@@ -72,10 +72,8 @@ pub(crate) fn startup_memory_pack(
 /// an encrypted store the same way, with the key from the operating system's store (#128).
 pub(crate) fn personal_dir(path: &Path) -> Option<&Path> {
     let dir = path.parent()?;
-    (path.file_name().is_some_and(|n| n == "memory.db")
-        && dir.join("ready").is_file()
-        && dir.join("key.id").is_file())
-    .then_some(dir)
+    (is_memory_db_name(path) && dir.join("ready").is_file() && dir.join("key.id").is_file())
+        .then_some(dir)
 }
 
 /// A process that opens an encrypted store holds decrypted memory in its heap: Windows Error Reporting must leave the heap out of
@@ -143,10 +141,26 @@ const PERSONAL_READY: &[u8] = b"footnote-personal-v1\n";
 /// there (#1135, #1176). Unmarked paths and unrelated `ready` files are untouched.
 fn refuse_plain_open_of_marked_store(path: &Path) -> Result<()> {
     let here = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let marked = crate::state::state_dir()
-        .and_then(|state| footnote_core::config::product_settings_arc(&state, "memory"))
-        .ok()
-        .and_then(|s| s["encrypted_store"].as_str().map(PathBuf::from));
+    let marked = match crate::state::state_dir() {
+        Ok(state) => match footnote_core::config::product_settings_arc(&state, "memory") {
+            Ok(s) => s["encrypted_store"].as_str().map(PathBuf::from),
+            Err(err) => {
+                if is_memory_db_name(&here)
+                    && !matches!(
+                        std::fs::symlink_metadata(state.join("memory.json")),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    )
+                {
+                    bail!(
+                        "{}: cannot read memory settings to verify whether it is an encrypted personal store ({err:#}); refusing to open it as a plaintext database",
+                        here.display()
+                    );
+                }
+                None
+            }
+        },
+        Err(_) => None,
+    };
     let same_as_marked = marked.is_some_and(|marked| same_store_path(&here, &marked));
     if same_as_marked {
         let ready_missing = here
@@ -2389,7 +2403,9 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                clean.pop();
+                if matches!(clean.components().next_back(), Some(Component::Normal(_))) {
+                    clean.pop();
+                }
             }
             part => clean.push(part),
         }
@@ -2586,7 +2602,7 @@ fn diff_anchored_memories(
     let Ok(conn) = open(&db, false) else {
         return (vec![], vec![], vec![]);
     };
-    let fetch_limit = (limit.max(1) * 4).clamp(50, 200);
+    let fetch_limit = limit.max(1).saturating_mul(4).clamp(50, 200);
     let mut hits = crate::memory::anchored_in_scope(&conn, anchors, Some(&project), fetch_limit)
         .unwrap_or_default();
     // Defense in depth: never leak personal or foreign-project memories.
@@ -4405,6 +4421,45 @@ mod cli_db_and_stderr_tests {
                 json!({"error": "boom"})
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod store_and_path_tests {
+    use super::*;
+
+    #[test]
+    fn personal_dir_uses_platform_memory_db_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ready"), "").unwrap();
+        std::fs::write(dir.path().join("key.id"), "").unwrap();
+
+        let lower = dir.path().join("memory.db");
+        assert_eq!(personal_dir(&lower), Some(dir.path()));
+
+        let mixed = dir.path().join("Memory.db");
+        assert_eq!(personal_dir(&mixed).is_some(), cfg!(windows));
+
+        let other = dir.path().join("other.db");
+        assert_eq!(personal_dir(&other), None);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn normalize_lexical_preserves_root_and_prefix() {
+        assert_eq!(normalize_lexical(Path::new("/../proj")), Path::new("/proj"));
+        assert_eq!(normalize_lexical(Path::new("/a/b/../c")), Path::new("/a/c"));
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_lexical(Path::new(r"C:\..\..\proj")),
+                Path::new(r"C:\proj")
+            );
+            assert_eq!(
+                normalize_lexical(Path::new(r"C:..\proj")),
+                Path::new(r"C:proj")
+            );
+        }
     }
 }
 

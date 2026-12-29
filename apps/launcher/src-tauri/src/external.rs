@@ -207,10 +207,24 @@ pub(crate) async fn open_codex(window: tauri::WebviewWindow) -> Result<(), Strin
             c.args(args).raw_arg(raw).creation_flags(flags);
             c
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let mut cmd = {
-            let mut c = std::process::Command::new("x-terminal-emulator");
-            c.args(["-e", "codex"]);
+            let mut c = Command::new("/usr/bin/osascript");
+            c.args([
+                "-e",
+                r#"tell application "Terminal" to do script "codex""#,
+                "-e",
+                r#"tell application "Terminal" to activate"#,
+            ]);
+            c
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut cmd = {
+            let path_var = std::env::var_os("PATH").unwrap_or_default();
+            let (term, args) = pick_linux_terminal(&path_var)
+                .ok_or("could not find a terminal emulator on PATH")?;
+            let mut c = Command::new(term);
+            c.args(args);
             c
         };
         cmd.current_dir(home)
@@ -294,10 +308,46 @@ pub(crate) async fn open_skill_folder(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_linux_terminal(path_var: &std::ffi::OsStr) -> Option<(PathBuf, &'static [&'static str])> {
+    use std::os::unix::fs::PermissionsExt;
+    const TERMINALS: &[(&str, &[&str])] = &[
+        ("x-terminal-emulator", &["-e", "codex"]),
+        ("gnome-terminal", &["--", "codex"]),
+        ("konsole", &["-e", "codex"]),
+        ("xfce4-terminal", &["-e", "codex"]),
+        ("kitty", &["codex"]),
+        ("alacritty", &["-e", "codex"]),
+        ("wezterm", &["start", "--", "codex"]),
+        ("xterm", &["-e", "codex"]),
+    ];
+    for &(name, args) in TERMINALS {
+        for dir in std::env::split_paths(path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if candidate
+                .metadata()
+                .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            {
+                return Some((candidate, args));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn resolve_known_project_path(projects: &Value, candidate: &Path) -> Option<PathBuf> {
+    if !candidate.to_str().is_some_and(crate::allowlist::local_path) {
+        return None;
+    }
     let candidate = candidate.canonicalize().ok()?;
     projects["projects"].as_array()?.iter().find_map(|p| {
         let known = p["path"].as_str()?;
+        if !crate::allowlist::local_path(known) {
+            return None;
+        }
         let known_canon = Path::new(known).canonicalize().ok()?;
         (known_canon == candidate).then_some(known_canon)
     })
@@ -317,6 +367,9 @@ pub(crate) async fn open_project_folder(
 ) -> Result<(), String> {
     require_window(&window, MAIN_ONLY)?;
     tauri::async_runtime::spawn_blocking(move || {
+        if !crate::allowlist::local_path(&path) {
+            return Err("not a Footnote project".into());
+        }
         // Names and folders only: the full list reads git in every project, which the click does not need.
         let projects = run_footnote(vec!["projects".into(), "--quick".into()])?;
         let Some(known_path) = resolve_known_project_path(&projects, Path::new(&path)) else {
@@ -340,6 +393,9 @@ pub(crate) async fn open_source_location(
 ) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
     tauri::async_runtime::spawn_blocking(move || {
+        if !crate::allowlist::local_path(&root) {
+            return Err("not a Footnote project".into());
+        }
         let projects = run_footnote(vec!["projects".into(), "--quick".into()])?;
         let Some(known_root) = resolve_known_project_path(&projects, Path::new(&root)) else {
             return Err("not a Footnote project".into());
@@ -407,5 +463,27 @@ mod tests {
         );
         assert_eq!(resolve_known_project_path(&projects, &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_known_project_path_rejects_unc_and_device_paths() {
+        for special in [
+            r"\\server\share\repo",
+            "//server/share/repo",
+            r"\\.\pipe\footnote",
+            r"\\?\C:\repo",
+            r"\??\C:\repo",
+            "C:repo",
+            "-flag",
+        ] {
+            let projects = serde_json::json!({
+                "projects": [{ "path": special }]
+            });
+            assert_eq!(
+                resolve_known_project_path(&projects, Path::new(special)),
+                None,
+                "must reject {special}"
+            );
+        }
     }
 }

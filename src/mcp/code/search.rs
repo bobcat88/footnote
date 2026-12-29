@@ -1,7 +1,7 @@
 //! `footnote_code(op="search")`: regex, `glob:` and `git:` patterns over one project.
 
 use super::batch::{compute_water_fill_budgets, json_inner_len, truncate_utf8_for_json};
-use super::git::run_git_readonly;
+use super::git::run_git_readonly_bounded;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -117,14 +117,15 @@ pub(super) fn scan_file_hits_into(
     use std::io::Read as _;
     const SCAN_NONE: Vec<(usize, String)> = Vec::new();
     let mut hits = vec![SCAN_NONE; res.len()];
-    if !std::fs::symlink_metadata(path).is_ok_and(|m| {
-        !footnote_core::is_link_meta(&m) && m.is_file() && m.len() <= MAX_SEARCH_FILE_BYTES
-    }) {
-        return hits;
-    }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = footnote_core::state::open_regular_read(path) else {
         return hits;
     };
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.len() <= MAX_SEARCH_FILE_BYTES)
+    {
+        return hits;
+    }
     bytes.clear();
     if file
         .take(MAX_SEARCH_FILE_BYTES + 1)
@@ -234,9 +235,12 @@ pub(super) fn code_search_with_limits(
         };
     let mut per_pat_git: Vec<Option<String>> = vec![None; kinds.len()];
 
+    let mut git_truncated = false;
     for (idx, kind) in kinds.iter().enumerate() {
         if let SearchKind::Git(_, args) = kind {
-            per_pat_git[idx] = Some(run_git_readonly(&canon_root, args)?);
+            let (out, truncated) = run_git_readonly_bounded(&canon_root, args)?;
+            per_pat_git[idx] = Some(out);
+            git_truncated |= truncated;
         }
     }
 
@@ -250,6 +254,7 @@ pub(super) fn code_search_with_limits(
         let walk_timed_out = std::sync::Arc::clone(&timed_out);
         let walk_ignore =
             std::sync::Mutex::new(crate::grep::FootnoteIgnore::with_root(canon_root.clone()));
+        let filter_root = canon_root.clone();
         let walker = ignore::WalkBuilder::new(&canon_root)
             .follow_links(false)
             .hidden(false)
@@ -266,7 +271,11 @@ pub(super) fn code_search_with_limits(
                     return true;
                 }
                 let p = e.path();
-                if p.components().any(|c| is_git_component(c.as_os_str())) {
+                if p.strip_prefix(&filter_root)
+                    .unwrap_or(p)
+                    .components()
+                    .any(|c| is_git_component(c.as_os_str()))
+                {
                     return false;
                 }
                 if walked_link(e) {
@@ -434,7 +443,7 @@ pub(super) fn code_search_with_limits(
     }
 
     let mut value = pack_search_sections(sections, SEARCH_MAX_BYTES);
-    if walk_truncated {
+    if walk_truncated || git_truncated {
         value["truncated"] = json!(true);
     }
     Ok((value, files_read.load(std::sync::atomic::Ordering::Relaxed)))
@@ -467,4 +476,36 @@ pub(super) fn pack_search_sections(sections: Vec<String>, max_bytes: usize) -> V
         "text": out,
         "truncated": truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_search_allows_repo_under_dot_git_parent_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join(".git").join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn needle_git_parent() {}\n").unwrap();
+        std::fs::write(repo.join(".git/config"), "needle_git_parent\n").unwrap();
+
+        let (res, _) = code_search_with_limits(
+            &repo,
+            &["needle_git_parent".to_string()],
+            10,
+            1,
+            4,
+            100,
+            std::time::Instant::now() + MAX_SEARCH_DURATION,
+        )
+        .unwrap();
+        let text = res["text"].as_str().unwrap();
+        assert!(text.contains("src/lib.rs"), "expected src/lib.rs in {text}");
+        assert!(
+            !text.contains(".git/config"),
+            "must skip repo .git/: {text}"
+        );
+    }
 }

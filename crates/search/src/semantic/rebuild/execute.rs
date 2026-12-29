@@ -188,6 +188,25 @@ pub(super) fn apply_removals(
     Ok(())
 }
 
+/// Verify `embedding_generation` still matches `expected` inside `write_tx`.
+/// On mismatch, deletes the journal cursor, marks `embedding_state` dirty, and returns `Ok(false)`.
+fn check_expected_emb_gen(tx: &Connection, identity: &str, expected: Option<i64>) -> Result<bool> {
+    let Some(expected) = expected else {
+        return Ok(true);
+    };
+    if super::super::journal::current_emb_gen(tx, identity)? == expected {
+        return Ok(true);
+    }
+    super::super::journal::delete_cursor(tx, identity)?;
+    if has_embedding_state_table(tx) {
+        tx.execute(
+            "UPDATE embedding_state SET dirty=dirty+1 WHERE model=?1",
+            [identity],
+        )?;
+    }
+    Ok(false)
+}
+
 /// Stage 2, when nothing needs encoding: check the model, then write the header, the removals and the clean state when any of
 /// them is due.
 #[allow(clippy::too_many_arguments)]
@@ -202,6 +221,13 @@ pub(super) fn finish_without_encoding(
     full_scan_high_water: Option<i64>,
 ) -> Result<()> {
     let identity = plan.identity.as_str();
+    let expected_emb_gen = if let Some(meta) = journal_meta {
+        Some(meta.expected_emb_gen)
+    } else if full_scan_high_water.is_some() && super::super::journal::schema_ready(c) {
+        Some(super::super::journal::current_emb_gen(c, identity)?)
+    } else {
+        None
+    };
     // Verify model manifest compatibility and artifact hashes without allocating an ONNX/GGUF session (#77, #687).
     verify_model_files(model, &plan.manifest)?;
     let header_written = plan.header_clean();
@@ -230,6 +256,10 @@ pub(super) fn finish_without_encoding(
         || cursor_missing
     {
         write_tx(c, |tx| {
+            if !check_expected_emb_gen(tx, identity, expected_emb_gen)? {
+                marked_clean = false;
+                return Ok(());
+            }
             if !header_written {
                 plan.write_header(tx, helper)?;
             }
@@ -311,6 +341,13 @@ pub(super) fn embed_pending(
     let mut journal_header_and_removals_done = false;
     let mut full_scan_cursor_cleared = false;
     let mut committed_live = journal_meta.map_or(0, |m| m.start_tracked_live);
+    let mut expected_emb_gen = if let Some(meta) = journal_meta {
+        Some(meta.expected_emb_gen)
+    } else if full_scan_high_water.is_some() && super::super::journal::schema_ready(c) {
+        Some(super::super::journal::current_emb_gen(c, identity)?)
+    } else {
+        None
+    };
     if !keep_going(first, total) {
         return Ok(Embedded::Paused {
             embedded: 0,
@@ -378,7 +415,11 @@ pub(super) fn embed_pending(
         );
         let next_group_idx = (n + 1) * BATCH;
         let is_last_batch = next_group_idx >= groups.len();
-        write_tx(c, |tx| {
+        let next_emb_gen = write_tx(c, |tx| {
+            if !check_expected_emb_gen(tx, identity, expected_emb_gen)? {
+                marked_clean = false;
+                return Ok(None);
+            }
             if !header_written {
                 plan.write_header(tx, helper)?;
             }
@@ -454,8 +495,22 @@ pub(super) fn embed_pending(
                     )?;
                 }
             }
-            Ok(())
+            // Advance only for this transaction's own embedding writes.
+            let next_gen = if expected_emb_gen.is_some() {
+                Some(super::super::journal::current_emb_gen(tx, identity)?)
+            } else {
+                None
+            };
+            Ok(Some(next_gen))
         })?;
+        let Some(next_gen) = next_emb_gen else {
+            invalidate_needs_rebuild_clean(db_path, identity);
+            return Ok(Embedded::Done {
+                embedded,
+                truncated,
+            });
+        };
+        expected_emb_gen = next_gen;
         if let Some(cache) = cache {
             let to_cache: Vec<(&str, &[u8])> = batch
                 .iter()
@@ -490,7 +545,13 @@ pub(super) fn embed_pending(
         }
     }
     if journal_meta.is_none() {
+        let mut emb_gen_mismatch = false;
         write_tx(c, |tx| {
+            if !check_expected_emb_gen(tx, identity, expected_emb_gen)? {
+                emb_gen_mismatch = true;
+                marked_clean = false;
+                return Ok(());
+            }
             apply_removals(tx, identity, &plan.removals)?;
             if let Some(hw) = full_scan_high_water {
                 super::super::journal::ensure_embedding_journal(tx)?;
@@ -507,6 +568,9 @@ pub(super) fn embed_pending(
             }
             Ok(())
         })?;
+        if emb_gen_mismatch {
+            invalidate_needs_rebuild_clean(db_path, identity);
+        }
     }
     if marked_clean {
         record_needs_rebuild_clean(c, db_path, identity);
@@ -541,4 +605,169 @@ pub(super) fn pause_model(
         })?;
     }
     mark_dirty_embedding_state(c, db_path, &plan.identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic::embed_cache_tests::{
+        make_fake_encoder, make_synthetic_model, seed_doc_chunks,
+    };
+    use crate::semantic::journal;
+    use crate::semantic::rebuild::state::read_embedding_state;
+    use crate::semantic::rebuild::{CacheTarget, needs_rebuild, rebuild_batches_with_encoder};
+    use crate::semantic::{helper_hash, identity};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn finish_without_encoding_drops_cursor_on_emb_gen_mismatch() {
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m", 8);
+        let (model_id, manifest) = identity(&model).unwrap();
+        let helper = helper_hash().unwrap();
+        let db = t.path().join("fin_gen.db");
+        let db_path = db.to_str().unwrap().to_string();
+        let mut c = seed_doc_chunks(&db, &[("A", "alpha")]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Default,
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        // Trigger a journal entry whose chunk signature is unchanged so `plan.pending` is empty.
+        c.execute("UPDATE chunks SET heading=heading WHERE id=1", [])
+            .unwrap();
+        let mut personal_ids = None;
+        let (mut plan, unmatched, mut meta) = journal::try_plan_model_from_journal(
+            &c,
+            &model,
+            &model_id,
+            &manifest,
+            &helper,
+            false,
+            &mut personal_ids,
+        )
+        .unwrap()
+        .unwrap();
+        plan.take_unmatched(unmatched, None, &helper, Some(&mut meta));
+        assert!(plan.pending.is_empty());
+        assert!(meta.had_entries);
+
+        // Simulate an out-of-band embedding deletion/corruption after planning.
+        c.execute("DELETE FROM embeddings WHERE model=?1", [&model_id])
+            .unwrap();
+
+        finish_without_encoding(
+            &c,
+            &model,
+            &plan,
+            &helper,
+            &db_path,
+            &mut |_, _| true,
+            Some(&meta),
+            None,
+        )
+        .unwrap();
+        assert!(
+            journal::read_cursor(&c, &model_id).unwrap().is_none(),
+            "cursor must be deleted on emb_gen mismatch"
+        );
+        assert!(
+            read_embedding_state(&c, &model_id).is_some_and(|(_, _, dirty)| dirty > 0),
+            "embedding_state must remain dirty on emb_gen mismatch"
+        );
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+    }
+
+    #[test]
+    fn embed_pending_drops_cursor_on_emb_gen_mismatch() {
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m", 8);
+        let (model_id, manifest) = identity(&model).unwrap();
+        let helper = helper_hash().unwrap();
+        let db = t.path().join("emb_gen.db");
+        let db_path = db.to_str().unwrap().to_string();
+        let mut c = seed_doc_chunks(&db, &[("A", "alpha")]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Default,
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        // Add a new chunk so `plan.pending` has one entry.
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,'r','r/b.md','h2',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&c, 2, "B", None, 1, "beta", "").unwrap();
+        let mut personal_ids = None;
+        let (mut plan, unmatched, mut meta) = journal::try_plan_model_from_journal(
+            &c,
+            &model,
+            &model_id,
+            &manifest,
+            &helper,
+            false,
+            &mut personal_ids,
+        )
+        .unwrap()
+        .unwrap();
+        plan.take_unmatched(unmatched, None, &helper, Some(&mut meta));
+        assert_eq!(plan.pending.len(), 1);
+
+        // Simulate an out-of-band embedding deletion/corruption after planning.
+        c.execute("DELETE FROM embeddings WHERE model=?1", [&model_id])
+            .unwrap();
+
+        let mut batches = 0usize;
+        embed_pending(
+            &c,
+            &model,
+            &plan,
+            &helper,
+            &db_path,
+            None,
+            &mut |_, _| true,
+            &mut fake,
+            &mut batches,
+            usize::MAX,
+            Some(&meta),
+            None,
+        )
+        .unwrap();
+        assert!(
+            journal::read_cursor(&c, &model_id).unwrap().is_none(),
+            "cursor must be deleted on emb_gen mismatch"
+        );
+        let new_vec_exists: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1 AND kind='chunk' AND id=2)",
+                [&model_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !new_vec_exists,
+            "embed_pending must abort before writing stale batch"
+        );
+        assert!(
+            read_embedding_state(&c, &model_id).is_some_and(|(_, _, dirty)| dirty > 0),
+            "embedding_state must remain dirty on emb_gen mismatch"
+        );
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+    }
 }

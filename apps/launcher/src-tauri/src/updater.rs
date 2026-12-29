@@ -353,6 +353,7 @@ pub(crate) async fn restart_app(
                 return Ok(json!({"download_active": true}));
             }
             stop_install_in(&mut slot.child);
+            slot.update_launching = true;
         }
         {
             let _guard = lock_unpoison(&HOTKEY_OPERATION_LOCK);

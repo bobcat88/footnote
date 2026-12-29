@@ -35,7 +35,7 @@ pub fn remove_orphan(part_db: &Path) -> Result<bool> {
     }
     evict_cached(&dir, &None);
     if fs::symlink_metadata(&dir).is_ok() {
-        fs::remove_dir_all(&dir)
+        filesystem::remove_index(&dir)
             .with_context(|| format!("remove the orphan lexical index {}", dir.display()))?;
     }
     let _ = fs::remove_file(&lock_path);
@@ -76,7 +76,7 @@ fn fold_case(s: &std::ffi::OsStr) -> std::ffi::OsString {
     }
 }
 
-fn normalized_index_key(path: &Path) -> Result<(PathBuf, std::ffi::OsString)> {
+pub(super) fn normalized_index_key(path: &Path) -> Result<(PathBuf, std::ffi::OsString)> {
     let abs = std::path::absolute(path)?;
     let name = abs.file_name().map(ToOwned::to_owned).unwrap_or_default();
     let parent = match abs.parent() {
@@ -163,12 +163,13 @@ pub(super) fn same_existing_file(a: &Path, b: &Path) -> bool {
     matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
 }
 
-fn same_index_path(a: &Path, b: &Path) -> Result<bool> {
-    if normalized_index_key(a)? == normalized_index_key(b)? {
-        return Ok(true);
+fn remove_sidecar_if_exists(path: &Path) -> Result<()> {
+    footnote_core::no_links(path)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
     }
-    // Catch case-insensitive Unix volumes (APFS, ext4 casefold), bind mounts, and hardlinked lock files.
-    Ok(same_existing_file(a, b) || same_existing_file(&lock_path_of(a), &lock_path_of(b)))
 }
 
 pub(super) fn swap_in_with(
@@ -179,22 +180,54 @@ pub(super) fn swap_in_with(
     let (src, dst) = (sidecar(from, ".tantivy"), sidecar(to, ".tantivy"));
     footnote_core::no_links(&src)?;
     footnote_core::no_links(&dst)?;
+    let src_key = normalized_index_key(&src)?;
+    let dst_key = normalized_index_key(&dst)?;
     anyhow::ensure!(
-        !same_index_path(&src, &dst)?,
+        src_key != dst_key
+            && !same_existing_file(&src, &dst)
+            && !same_existing_file(&lock_path_of(&src), &lock_path_of(&dst)),
         "cannot swap lexical index onto itself: {}",
         dst.display()
     );
-    let _dst_lock = acquire_dir_lock(&dst, i64::MAX, None)?;
-    // Re-check after `dst`'s lock file exists so differently cased names on case-insensitive
+    let (first, second, first_is_src) = if src_key < dst_key {
+        (&src, &dst, true)
+    } else {
+        (&dst, &src, false)
+    };
+    let first_lock = acquire_dir_lock(first, i64::MAX, None)?;
+    // Re-check after the first lock file exists so differently cased names on case-insensitive
     // filesystems cannot pass the pre-check (both missing) and then self-deadlock on the second lock.
     anyhow::ensure!(
         !same_existing_file(&lock_path_of(&src), &lock_path_of(&dst)),
         "cannot swap lexical index onto itself: {}",
         dst.display()
     );
-    let src_lock = acquire_dir_lock(&src, i64::MAX, None)?;
+    let second_lock = acquire_dir_lock(second, i64::MAX, None)?;
+    let (src_lock, _dst_lock) = if first_is_src {
+        (first_lock, second_lock)
+    } else {
+        (second_lock, first_lock)
+    };
     for dir in [&src, &dst] {
         evict_all_cached(dir);
+    }
+    // Verify `from-wal` is absent or empty before replacing `to` so uncheckpointed WAL frames
+    // cannot be dropped or mismatched with the renamed main database file.
+    let from_wal = sidecar(from, "-wal");
+    footnote_core::no_links(&from_wal)?;
+    match fs::symlink_metadata(&from_wal) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+        Ok(meta) => anyhow::bail!(
+            "refusing to swap {}: source WAL is not empty ({} bytes)",
+            from.display(),
+            meta.len()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", from_wal.display())),
+    }
+    // Remove `to`'s WAL/SHM sidecars before swapping so old frames can never replay onto the new DB.
+    for suffix in ["-wal", "-shm"] {
+        remove_sidecar_if_exists(&sidecar(to, suffix))?;
     }
     // If the database rename fails after partial cleanup, the old index must also read as stale.
     if fs::symlink_metadata(&dst).is_ok() && filesystem::mark_stale(&dst).is_ok() {
@@ -202,10 +235,8 @@ pub(super) fn swap_in_with(
     }
     footnote_core::state::rename_retrying(from, to, std::time::Duration::from_millis(250))
         .with_context(|| format!("move {} to {}", from.display(), to.display()))?;
-    for db in [to, from] {
-        for suffix in ["-wal", "-shm"] {
-            let _ = fs::remove_file(sidecar(db, suffix));
-        }
+    for suffix in ["-wal", "-shm"] {
+        remove_sidecar_if_exists(&sidecar(from, suffix))?;
     }
     if fs::symlink_metadata(&dst).is_err() {
         if src.is_dir() {

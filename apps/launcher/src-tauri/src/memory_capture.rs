@@ -167,7 +167,11 @@ pub(crate) fn launcher_policy_path() -> Option<PathBuf> {
     {
         windows_program_data().map(|d| d.join("footnote").join("policy.json"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Some(PathBuf::from("/private/etc/footnote/policy.json"))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         Some(PathBuf::from("/etc/footnote/policy.json"))
     }

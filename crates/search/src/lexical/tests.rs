@@ -1401,11 +1401,11 @@ fn swap_in_removes_stale_wal_and_shm_sidecars() {
     for p in [
         format!("{}-wal", to.display()),
         format!("{}-shm", to.display()),
-        format!("{}-wal", from.display()),
         format!("{}-shm", from.display()),
     ] {
         fs::write(p, b"stale").unwrap();
     }
+    fs::write(format!("{}-wal", from.display()), b"").unwrap();
     swap_in(&from, &to).unwrap();
     assert!(!from.exists());
     assert_eq!(fs::read(&to).unwrap(), b"new");
@@ -2138,7 +2138,12 @@ fn sidecars_of_an_unpaired_surrogate_name_are_handled_without_lossy_conversion()
     for name in [".db", ".db.part"] {
         fs::write(wide(name), name).unwrap();
         for side in ["-wal", "-shm"] {
-            fs::write(wide(&format!("{name}{side}")), b"stale").unwrap();
+            let bytes = if name == ".db.part" && side == "-wal" {
+                b"".as_slice()
+            } else {
+                b"stale".as_slice()
+            };
+            fs::write(wide(&format!("{name}{side}")), bytes).unwrap();
             fs::write(lossy(&format!("{name}{side}")), b"keep").unwrap();
         }
     }
