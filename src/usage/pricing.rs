@@ -522,18 +522,18 @@ pub(crate) struct Tokens {
 
 impl Tokens {
     pub(super) fn add(&mut self, o: &Tokens) {
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_read += o.cache_read;
-        self.cache_write_5m += o.cache_write_5m;
-        self.cache_write_1h += o.cache_write_1h;
-        self.requests += o.requests;
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(o.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
+        self.requests = self.requests.saturating_add(o.requests);
         self.api_price_usd += o.api_price_usd;
         self.cost_cache_read += o.cost_cache_read;
         self.cost_cache_write += o.cost_cache_write;
         self.cost_input += o.cost_input;
         self.cost_output += o.cost_output;
-        self.unpriced_requests += o.unpriced_requests;
+        self.unpriced_requests = self.unpriced_requests.saturating_add(o.unpriced_requests);
     }
 }
 
@@ -549,7 +549,11 @@ pub(super) fn price(model: &str) -> Option<&'static Row> {
 /// passes the threshold.
 pub(super) fn request(model: &str, mut t: Tokens) -> Tokens {
     t.requests = 1;
-    let prompt = t.input + t.cache_read + t.cache_write_5m + t.cache_write_1h;
+    let prompt = t
+        .input
+        .saturating_add(t.cache_read)
+        .saturating_add(t.cache_write_5m)
+        .saturating_add(t.cache_write_1h);
     let p = if let Some((_, base, long)) = price(model) {
         match long {
             Some((above, long)) if prompt > *above => *long,
@@ -748,5 +752,32 @@ mod tests {
             assert!(!is_valid_price(&p(1.0, 1.0, 1.0, bad, 1.0)));
             assert!(!is_valid_price(&p(1.0, 1.0, 1.0, 1.0, bad)));
         }
+    }
+
+    #[test]
+    fn tokens_add_and_request_saturate_on_u64_max() {
+        let max_tok = Tokens {
+            input: u64::MAX,
+            output: u64::MAX,
+            cache_read: u64::MAX,
+            cache_write_5m: u64::MAX,
+            cache_write_1h: u64::MAX,
+            requests: u64::MAX,
+            unpriced_requests: u64::MAX,
+            ..Default::default()
+        };
+        let mut acc = max_tok;
+        acc.add(&max_tok);
+        assert_eq!(acc.input, u64::MAX);
+        assert_eq!(acc.output, u64::MAX);
+        assert_eq!(acc.cache_read, u64::MAX);
+        assert_eq!(acc.cache_write_5m, u64::MAX);
+        assert_eq!(acc.cache_write_1h, u64::MAX);
+        assert_eq!(acc.requests, u64::MAX);
+        assert_eq!(acc.unpriced_requests, u64::MAX);
+
+        let priced = request("unknown-model-for-saturation-test", max_tok);
+        assert_eq!(priced.requests, 1);
+        assert_eq!(priced.unpriced_requests, 1);
     }
 }

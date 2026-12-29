@@ -1,8 +1,8 @@
 use super::activity::load_activity_rules;
 use super::delta::{
-    self, Entry, FORMAT, FileState, Index, LAYOUT, Limit, Manifest, RETENTION_DAYS,
-    RETENTION_SLACK_DAYS, ShardRef, file_mtime, read_file_delta, read_shard, shard_filename,
-    shard_path, sweep_orphan_shards,
+    self, Entry, FORMAT, FileState, Index, LAYOUT, Limit, MAX_SHARD_BYTES, Manifest,
+    RETENTION_DAYS, RETENTION_SLACK_DAYS, ShardWrite, file_mtime, read_file_delta, read_shard,
+    shard_filename, shard_path, sweep_orphan_shards, write_shard,
 };
 use super::gain::{hook_decisions, lean_ledger, missed_commands};
 use super::parsers::{Parse, antigravity_line, claude_line, codex_line, dsh_line};
@@ -12,7 +12,7 @@ use super::pricing::{
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 /// Largest `usage/index.json` read back; a bigger file is ignored and rebuilt.
 pub(super) const INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -79,7 +79,11 @@ pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
             if let Some(st) = states[idx].as_mut()
                 && let Some((date, model, t)) = parse(line, st)
             {
-                let first_prompt = t.input + t.cache_read + t.cache_write_5m + t.cache_write_1h;
+                let first_prompt = t
+                    .input
+                    .saturating_add(t.cache_read)
+                    .saturating_add(t.cache_write_5m)
+                    .saturating_add(t.cache_write_1h);
                 st.rows
                     .entry(format!("{date}|{agent}|{model}"))
                     .or_default()
@@ -148,8 +152,9 @@ pub(super) fn fixed_overhead_from_first(
     requests: u64,
     cache_read: u64,
 ) -> (Option<u64>, Option<f64>) {
-    let floor = (cache_read > 0)
-        .then(|| ((prompt * requests.saturating_sub(1)) as f64 / cache_read as f64).min(1.0));
+    let floor = (cache_read > 0).then(|| {
+        ((prompt as f64 * requests.saturating_sub(1) as f64) / cache_read as f64).min(1.0)
+    });
     (Some(prompt), floor.map(|f| (f * 1000.0).round() / 1000.0))
 }
 
@@ -384,10 +389,11 @@ pub(super) fn usage_with_ledger(
         },
         Read {
             key: String,
-            entry: Entry,
+            entry: Option<Entry>,
             state: Box<FileState>,
             bytes: u64,
             shard_written: bool,
+            shard_oversized: bool,
             entry_changed: bool,
         },
         Aged {
@@ -403,6 +409,8 @@ pub(super) fn usage_with_ledger(
     }
 
     let (mut files, mut new_bytes, mut shards_written) = (0usize, 0u64, 0usize);
+    let mut oversized_keys: HashSet<String> = HashSet::new();
+    let mut live_limits: Vec<(String, Limit)> = Vec::new();
     let rules = load_activity_rules(state);
     let mut rows: BTreeMap<(String, String, String), Tokens> = BTreeMap::new();
     let mut by_activity: HashMap<String, Tokens> = HashMap::new();
@@ -466,7 +474,7 @@ pub(super) fn usage_with_ledger(
             } else {
                 (FileState::default(), None)
             };
-            let (bytes, changed) = match read_file_delta(&file, agent, parse, &mut st) {
+            let (mut bytes, changed) = match read_file_delta(&file, agent, parse, &mut st) {
                 Ok(r) => r,
                 Err(_) => {
                     let prior = existing.as_ref().and_then(|_| {
@@ -483,32 +491,47 @@ pub(super) fn usage_with_ledger(
                 }
             };
             let mut shard_written = false;
+            let mut shard_oversized = false;
             if changed || (prev_hash.is_none() && !unchanged) {
-                let shard_ref = ShardRef {
-                    key: &key,
-                    prices: &price_version,
-                    format: FORMAT,
-                    state: &st,
-                };
-                let serialized = match serde_json::to_vec(&shard_ref) {
-                    Ok(v) => v,
-                    Err(e) => return WorkerOutcome::Fatal(e.into()),
-                };
-                if prev_hash.as_deref() != Some(footnote_core::hash(&serialized).as_str()) {
-                    if let Err(e) = crate::atomic::write_bytes_atomic(&sp, &serialized) {
-                        return WorkerOutcome::Fatal(e);
+                match write_shard(&sp, &key, &price_version, &st, prev_hash.as_deref()) {
+                    Ok(ShardWrite::Written) => shard_written = true,
+                    Ok(ShardWrite::Unchanged) => {}
+                    Ok(ShardWrite::Oversized) => {
+                        shard_oversized = true;
+                        if std::fs::symlink_metadata(&sp)
+                            .is_ok_and(|m| m.is_file() && m.len() > MAX_SHARD_BYTES)
+                        {
+                            let _ = std::fs::remove_file(&sp);
+                        }
+                        bytes = bytes.saturating_add(drain_remaining_delta(
+                            &file,
+                            agent,
+                            parse,
+                            &mut st,
+                            len,
+                            delta::MAX_DELTA_BYTES,
+                        ));
                     }
-                    shard_written = true;
+                    Err(e) => return WorkerOutcome::Fatal(e),
                 }
             }
-            let entry = Entry::of(&st);
-            let entry_changed = existing.as_ref() != Some(&entry);
+            let entry = if shard_oversized {
+                if prev_hash.is_some() {
+                    existing.clone()
+                } else {
+                    None
+                }
+            } else {
+                Some(Entry::of(&st))
+            };
+            let entry_changed = existing != entry;
             WorkerOutcome::Read {
                 key,
                 entry,
                 state: Box::new(st),
                 bytes,
                 shard_written,
+                shard_oversized,
                 entry_changed,
             }
         });
@@ -525,6 +548,7 @@ pub(super) fn usage_with_ledger(
                     state: st,
                     bytes,
                     shard_written,
+                    shard_oversized,
                     entry_changed,
                 } => {
                     new_bytes += bytes;
@@ -533,7 +557,13 @@ pub(super) fn usage_with_ledger(
                     }
                     entries_changed |= entry_changed;
                     files += 1;
-                    manifest.entries.insert(key, entry);
+                    if shard_oversized {
+                        oversized_keys.insert(key.clone());
+                        live_limits.extend(st.limits.iter().map(|(k, l)| (k.clone(), *l)));
+                    }
+                    if let Some(entry) = entry {
+                        manifest.entries.insert(key, entry);
+                    }
                     Some(st)
                 }
                 WorkerOutcome::Aged { key, had_entry } => {
@@ -654,8 +684,10 @@ pub(super) fn usage_with_ledger(
         "by_model": list(&by[2], "model"),
         "by_activity": list(&by_activity, "activity"),
         "unpriced_models": unpriced,
-        "limits": current_limits(
-            manifest.entries.values().flat_map(|e| &e.limits),
+        "limits": current_limits_with_live(
+            &manifest.entries,
+            &oversized_keys,
+            &live_limits,
             time::OffsetDateTime::now_utc().unix_timestamp(),
         ),
         "measured_savings": ledger.map_or_else(
@@ -669,6 +701,105 @@ pub(super) fn usage_with_ledger(
         payload["fix_recall_helpfulness"] = crate::fix_help::report(state, &first);
     }
     Ok((payload, dirty))
+}
+
+/// When a shard cannot be persisted (`ShardWrite::Oversized`), keep reading remaining chunks in
+/// memory up to `target_len` so bytes beyond `offset + max_delta` are not silently dropped.
+fn drain_remaining_delta(
+    file: &Path,
+    agent: &str,
+    parse: Parse,
+    st: &mut FileState,
+    target_len: u64,
+    max_delta: u64,
+) -> u64 {
+    if file.extension().is_some_and(|x| x == "zstd") {
+        return 0;
+    }
+    let mut extra = 0u64;
+    while st.offset < target_len {
+        let prev_offset = st.offset;
+        match delta::read_file_delta_with_limit(
+            file,
+            agent,
+            parse,
+            st,
+            max_delta,
+            delta::MAX_LINE_BYTES,
+        ) {
+            Ok((more, _)) => {
+                extra = extra.saturating_add(more);
+                if more == 0 || st.offset <= prev_offset {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    extra
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn drain_remaining_delta_reads_all_chunks_until_eof_or_partial_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oversized.jsonl");
+        let lines = [
+            "{\"n\":1}\n",
+            "{\"n\":2}\n",
+            "{\"n\":3}\n",
+            "{\"n\":4}\n",
+            "{\"partial\"",
+        ]
+        .concat();
+        std::fs::write(&file, &lines).unwrap();
+        let len = lines.len() as u64;
+
+        let parse: Parse = |line, _st| {
+            let v: Value = serde_json::from_slice(line).ok()?;
+            let n = v["n"].as_u64()?;
+            Some((
+                "2026-12-28".to_string(),
+                format!("m{n}"),
+                Tokens {
+                    requests: 1,
+                    ..Tokens::default()
+                },
+            ))
+        };
+
+        let mut st = FileState::default();
+        let (first, changed) =
+            delta::read_file_delta_with_limit(&file, "codex", parse, &mut st, 10, 64).unwrap();
+        assert_eq!(first, 8);
+        assert!(changed);
+        assert_eq!(st.rows.len(), 1);
+
+        let extra = drain_remaining_delta(&file, "codex", parse, &mut st, len, 10);
+        assert_eq!(extra, 24);
+        assert_eq!(st.offset, 32);
+        assert_eq!(st.rows.len(), 4);
+        assert!(st.rows.contains_key("2026-12-28|codex|m4"));
+    }
+}
+
+/// Like [`current_limits`], but ignores stale manifest entries for keys whose fresh shard was oversized
+/// and includes their live in-memory limits instead.
+pub(super) fn current_limits_with_live(
+    entries: &BTreeMap<String, Entry>,
+    oversized_keys: &HashSet<String>,
+    live_limits: &[(String, Limit)],
+    now: i64,
+) -> Value {
+    let manifest_iter = entries
+        .iter()
+        .filter(|(k, _)| !oversized_keys.contains(k.as_str()))
+        .flat_map(|(_, e)| e.limits.iter());
+    let live_iter = live_limits.iter().map(|(k, l)| (k, l));
+    current_limits(manifest_iter.chain(live_iter), now)
 }
 
 /// The newest limit per agent and window across all files, for windows that have not reset yet (a past reset means the
@@ -690,7 +821,7 @@ pub(super) fn current_limits<'a>(
         .map(|(k, l)| {
             let (agent, window) = k.split_once('|').unwrap_or((k, ""));
             json!({"agent": agent, "window": window, "used_percent": l.used_percent, "resets_at": l.resets_at,
-                   "resets_in_minutes": (l.resets_at - now + 59) / 60, "seen_at": l.seen})
+                   "resets_in_minutes": l.resets_at.saturating_sub(now).saturating_add(59) / 60, "seen_at": l.seen})
         })
         .collect();
     json!({"current": current,
@@ -721,6 +852,19 @@ fn measured_savings_from(ledger: &Value) -> Value {
     })
 }
 
+fn cache_hit_share_of(totals: &Value) -> f64 {
+    let input = u128::from(totals["input"].as_u64().unwrap_or(0));
+    let cache_read = u128::from(totals["cache_read"].as_u64().unwrap_or(0));
+    let cache_write = u128::from(totals["cache_write_5m"].as_u64().unwrap_or(0))
+        + u128::from(totals["cache_write_1h"].as_u64().unwrap_or(0));
+    let prompt_total = input + cache_read + cache_write;
+    if prompt_total > 0 {
+        ((cache_read as f64 / prompt_total as f64) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
 /// `footnote gain [--days N] [--attrib] [--missed]`: Footnote Lean savings ledger (shell output filters, handle
 /// re-retrieval miss rate, trimmed MCP search results), optional token/cache-bucket attribution, and uncovered
 /// shell command discovery (#351, #381).
@@ -742,17 +886,7 @@ pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
     });
     if attrib {
         let (u, _) = usage_with_ledger(&state, &sources(), days, Some(&ledger))?;
-        let t = &u["totals"];
-        let input = t["input"].as_u64().unwrap_or(0);
-        let cache_read = t["cache_read"].as_u64().unwrap_or(0);
-        let cache_write =
-            t["cache_write_5m"].as_u64().unwrap_or(0) + t["cache_write_1h"].as_u64().unwrap_or(0);
-        let prompt_total = input + cache_read + cache_write;
-        let cache_hit_share = if prompt_total > 0 {
-            ((cache_read as f64 / prompt_total as f64) * 1000.0).round() / 1000.0
-        } else {
-            0.0
-        };
+        let cache_hit_share = cache_hit_share_of(&u["totals"]);
         out["attribution"] = json!({
             "prices": u["prices"],
             "totals": u["totals"],
@@ -986,5 +1120,132 @@ mod tests {
         let rebuilt_len = std::fs::metadata(&index_path).unwrap().len();
         assert!(rebuilt_len < INDEX_MAX_BYTES);
         assert!(read_usage_index_bytes(&index_path, INDEX_MAX_BYTES).is_some());
+    }
+
+    #[test]
+    fn extreme_overhead_and_limit_arithmetic_saturates() {
+        assert_eq!(
+            fixed_overhead_from_first(u64::MAX, u64::MAX, u64::MAX),
+            (Some(u64::MAX), Some(1.0))
+        );
+        assert_eq!(
+            fixed_overhead_from_first(u64::MAX, 1, 100),
+            (Some(u64::MAX), Some(0.0))
+        );
+
+        let key = "codex|5h".to_string();
+        let lim = Limit {
+            seen: 1,
+            used_percent: 50.0,
+            resets_at: i64::MAX,
+        };
+        let out = current_limits([(&key, &lim)], -100);
+        assert_eq!(out["current"][0]["resets_in_minutes"], i64::MAX / 60);
+    }
+
+    #[test]
+    fn cache_hit_share_handles_multiple_u64_max_buckets() {
+        let all_max = json!({
+            "input": u64::MAX,
+            "cache_read": u64::MAX,
+            "cache_write_5m": u64::MAX,
+            "cache_write_1h": u64::MAX,
+        });
+        assert_eq!(cache_hit_share_of(&all_max), 0.25);
+
+        let writes_max = json!({
+            "input": 0,
+            "cache_read": 0,
+            "cache_write_5m": u64::MAX,
+            "cache_write_1h": u64::MAX,
+        });
+        assert_eq!(cache_hit_share_of(&writes_max), 0.0);
+
+        let zero = json!({
+            "input": 0,
+            "cache_read": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+        });
+        assert_eq!(cache_hit_share_of(&zero), 0.0);
+    }
+
+    #[test]
+    fn current_limits_with_live_covers_new_and_stale_oversized_shards() {
+        let now = 1_000;
+        let mut stale_state = FileState::default();
+        stale_state.limits.insert(
+            "codex|5h".to_string(),
+            Limit {
+                seen: 100,
+                used_percent: 25.0,
+                resets_at: now + 3_600,
+            },
+        );
+        stale_state.limits.insert(
+            "codex|7d".to_string(),
+            Limit {
+                seen: 200,
+                used_percent: 80.0,
+                resets_at: now + 7_200,
+            },
+        );
+        let mut normal_state = FileState::default();
+        normal_state.limits.insert(
+            "claude-code|5h".to_string(),
+            Limit {
+                seen: 150,
+                used_percent: 100.0,
+                resets_at: now + 1_800,
+            },
+        );
+
+        let mut entries = BTreeMap::new();
+        entries.insert("stale-oversized".to_string(), Entry::of(&stale_state));
+        entries.insert("normal".to_string(), Entry::of(&normal_state));
+
+        let mut oversized_keys = HashSet::new();
+        oversized_keys.insert("stale-oversized".to_string());
+        oversized_keys.insert("new-oversized".to_string());
+
+        let live_limits = vec![
+            (
+                "codex|5h".to_string(),
+                Limit {
+                    seen: 50, // lower than stale manifest entry; stale entry must be excluded
+                    used_percent: 90.0,
+                    resets_at: now + 3_600,
+                },
+            ),
+            (
+                "codex|new".to_string(),
+                Limit {
+                    seen: 300,
+                    used_percent: 42.0,
+                    resets_at: now + 5_400,
+                },
+            ),
+        ];
+
+        let out = current_limits_with_live(&entries, &oversized_keys, &live_limits, now);
+        let current = out["current"].as_array().unwrap();
+        let by_key: BTreeMap<String, f64> = current
+            .iter()
+            .map(|item| {
+                (
+                    format!(
+                        "{}|{}",
+                        item["agent"].as_str().unwrap(),
+                        item["window"].as_str().unwrap()
+                    ),
+                    item["used_percent"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(by_key.len(), 3);
+        assert_eq!(by_key["claude-code|5h"], 100.0);
+        assert_eq!(by_key["codex|5h"], 90.0);
+        assert_eq!(by_key["codex|new"], 42.0);
+        assert!(!by_key.contains_key("codex|7d"));
     }
 }

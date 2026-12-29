@@ -570,10 +570,7 @@ pub fn dead_symbols_with(c: &Connection, opts: &DeadSymbolsOptions) -> Result<Va
     let mut perhaps_seen: HashSet<i64> = perhaps_queue.iter().copied().collect();
     while let Some(caller) = perhaps_queue.pop_front() {
         for &callee in links.calls.get(&caller).into_iter().flatten() {
-            if !why_map.contains_key(&callee)
-                || test_reach.contains(&callee)
-                || !links.referenced.contains(&callee)
-            {
+            if !why_map.contains_key(&callee) || !links.referenced.contains(&callee) {
                 continue;
             }
             if let Some(why) = why_map.get_mut(&callee)
@@ -706,15 +703,18 @@ pub fn trace_cut(
              JOIN files f ON f.id = u.file_id LEFT JOIN symbols s ON s.id = u.caller_id
              WHERE u.name = ?1 ORDER BY f.path, u.line LIMIT ?2",
         )?
-        .query_map(params![sym_name, limit as i64], |r| {
-            Ok(json!({
-                "name": r.get::<_, String>(2)?,
-                "path": r.get::<_, String>(0)?.replace('\\', "/"),
-                "line": r.get::<_, i64>(1)?,
-                "confidence": "perhaps",
-                "why": format!("unresolved call named `{sym_name}`"),
-            }))
-        })?
+        .query_map(
+            params![sym_name, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
+                Ok(json!({
+                    "name": r.get::<_, String>(2)?,
+                    "path": r.get::<_, String>(0)?.replace('\\', "/"),
+                    "line": r.get::<_, i64>(1)?,
+                    "confidence": "perhaps",
+                    "why": format!("unresolved call named `{sym_name}`"),
+                }))
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
     for &id in &seeds {
         for mut guess in edges_rule(c, id, limit) {
@@ -725,11 +725,12 @@ pub fn trace_cut(
     }
     possible.truncate(limit);
 
-    // Walk the callees of what goes: a callee with no caller left once the removed set is gone is orphaned too.
-    let mut removed: HashSet<i64> = seeds.iter().copied().collect();
+    // Walk callees of the cut to find the maximal closed orphan set (handles visit order and cycles).
+    let seeds_set: HashSet<i64> = seeds.iter().copied().collect();
+    let mut candidate: HashSet<i64> = HashSet::new();
+    let mut via_map: HashMap<i64, i64> = HashMap::new();
+    let mut callees_of: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut queue: VecDeque<i64> = seeds.iter().copied().collect();
-    let mut seen_orphans: HashSet<(&str, i64, &str, &str)> = HashSet::new();
-    let mut orphaned = Vec::new();
     while let Some(id) = queue.pop_front() {
         let callees: Vec<i64> = c
             .prepare_cached(
@@ -737,11 +738,12 @@ pub fn trace_cut(
             )?
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        let mut next_callees = Vec::new();
         for d_id in callees {
             let Some(d) = defs.get(&d_id) else { continue };
-            // Skip already-removed symbols, SCIP metadata noise, roots (public/exported, `main`, test definitions),
+            // Skip seeds, SCIP metadata noise, roots (public/exported, `main`, test definitions),
             // and implicit lifecycle hooks so they are neither reported as orphaned nor cascaded into their callees.
-            if removed.contains(&d_id)
+            if seeds_set.contains(&d_id)
                 || is_scip_noise(d)
                 || d.test
                 || is_entry_point(d)
@@ -749,25 +751,54 @@ pub fn trace_cut(
             {
                 continue;
             }
-            let callers: Vec<Option<i64>> = c
-                .prepare_cached("SELECT DISTINCT caller_id FROM refs WHERE symbol_id = ?1")?
-                .query_map([d_id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            // A file-level use, or a caller that stays, keeps it.
-            let only_removed = callers
-                .iter()
-                .all(|caller| matches!(caller, Some(x) if *x == d_id || removed.contains(x)));
-            if !only_removed {
-                continue;
+            next_callees.push(d_id);
+            if candidate.insert(d_id) {
+                via_map.insert(d_id, id);
+                queue.push_back(d_id);
             }
-            if seen_orphans.insert((d.path.as_str(), d.line, d.name.as_str(), d.kind.as_str())) {
-                let why = possible_use(d, &name_only, guessed.contains(&d_id));
-                let mut item = finding(d, "orphaned", &why);
-                item["via"] = json!(defs[&id].name);
-                orphaned.push((d.path.clone(), d.line, item));
+        }
+        callees_of.insert(id, next_callees);
+    }
+
+    // Any candidate with a file-level use or a caller outside `seeds ∪ candidate` stays alive,
+    // along with every candidate reachable from it.
+    let mut kept: HashSet<i64> = HashSet::new();
+    let mut kept_queue: VecDeque<i64> = VecDeque::new();
+    for &d_id in &candidate {
+        let callers: Vec<Option<i64>> = c
+            .prepare_cached("SELECT DISTINCT caller_id FROM refs WHERE symbol_id = ?1")?
+            .query_map([d_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let has_external = callers.iter().any(|caller| {
+            !matches!(caller, Some(x) if *x == d_id || seeds_set.contains(x) || candidate.contains(x))
+        });
+        if has_external && kept.insert(d_id) {
+            kept_queue.push_back(d_id);
+        }
+    }
+    while let Some(id) = kept_queue.pop_front() {
+        for &d_id in callees_of.get(&id).into_iter().flatten() {
+            if kept.insert(d_id) {
+                kept_queue.push_back(d_id);
             }
-            removed.insert(d_id);
-            queue.push_back(d_id);
+        }
+    }
+
+    let mut seen_orphans: HashSet<(&str, i64, &str, &str)> = HashSet::new();
+    let mut orphaned = Vec::new();
+    let mut orphan_ids: Vec<i64> = candidate.difference(&kept).copied().collect();
+    orphan_ids.sort_unstable();
+    for d_id in orphan_ids {
+        let Some(d) = defs.get(&d_id) else { continue };
+        if seen_orphans.insert((d.path.as_str(), d.line, d.name.as_str(), d.kind.as_str())) {
+            let why = possible_use(d, &name_only, guessed.contains(&d_id));
+            let mut item = finding(d, "orphaned", &why);
+            if let Some(via_id) = via_map.get(&d_id)
+                && let Some(via_def) = defs.get(via_id)
+            {
+                item["via"] = json!(via_def.name);
+            }
+            orphaned.push((d.path.clone(), d.line, item));
         }
     }
     orphaned.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -2573,5 +2604,82 @@ const secondDead = foo(), mono = MonoFont({ subsets: ['latin'] });
             let f = finding_by(&v, name, line).unwrap();
             assert_eq!(f["confidence"], "likely", "{name}: {v}");
         }
+    }
+
+    #[test]
+    fn test_only_helper_called_by_possibly_live_prod_inherits_perhaps() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/app.py', 'h1'), (2, 'tests/test_app.py', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_prod', 'maybe_live', 'function', 'def maybe_live():', 1, 1, 2),
+                (2, 's_shared', '_shared', 'function', 'def _shared():', 1, 4, 5),
+                (3, 's_test', 'test_shared', 'function', 'def test_shared():', 2, 1, 2);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 2, 1, 'resolved'),
+                (2, 2, 2, 3, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        let shared = finding_by(&v, "_shared", 4).unwrap();
+        assert_eq!(shared["status"], "test-only", "{v}");
+        assert_eq!(shared["confidence"], "perhaps", "{v}");
+        assert!(
+            has_why(shared, "called only from possibly-live code"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn trace_cut_finds_orphans_in_diamond_and_cycle_regardless_of_order() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/app.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_live', 'live', 'function', 'fn live()', 1, 1, 3),
+                (2, 's_a', 'node_a', 'function', 'fn node_a()', 1, 5, 7),
+                (3, 's_b', 'node_b', 'function', 'fn node_b()', 1, 9, 11),
+                (4, 's_cyc_x', 'cyc_x', 'function', 'fn cyc_x()', 1, 13, 15),
+                (5, 's_cyc_y', 'cyc_y', 'function', 'fn cyc_y()', 1, 17, 19),
+                (6, 's_kept_x', 'kept_x', 'function', 'fn kept_x()', 1, 21, 23),
+                (7, 's_kept_y', 'kept_y', 'function', 'fn kept_y()', 1, 25, 27),
+                (8, 's_other', 'other', 'function', 'pub fn other()', 1, 29, 31);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                -- Diamond: live -> node_a, live -> node_b, node_b -> node_a
+                (2, 1, 2, 1, 'resolved'),
+                (3, 1, 3, 1, 'resolved'),
+                (2, 1, 10, 3, 'resolved'),
+                -- Cycle reachable only from live: live -> cyc_x <-> cyc_y <- live
+                (4, 1, 2, 1, 'resolved'),
+                (5, 1, 3, 1, 'resolved'),
+                (5, 1, 14, 4, 'resolved'),
+                (4, 1, 18, 5, 'resolved'),
+                -- Cycle kept alive by external caller `other`: live -> kept_x <-> kept_y <- other
+                (6, 1, 2, 1, 'resolved'),
+                (7, 1, 22, 6, 'resolved'),
+                (6, 1, 26, 7, 'resolved'),
+                (7, 1, 30, 8, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = trace_cut(&c, Path::new("unused.db"), "live", 5, 50).unwrap();
+        let names: Vec<&str> = v["orphaned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["node_a", "node_b", "cyc_x", "cyc_y"], "{v}");
+        assert_eq!(v["counts"]["orphaned"], 4, "{v}");
     }
 }

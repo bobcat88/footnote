@@ -33,7 +33,8 @@ export function Overview({ status, projects, activity, refresh, go }) {
   const memory = p?.memory;
   const code = p?.code;
   const sw = (key, title) => ({ product: key, title, built: p?.[key]?.built, enabled: p?.[key]?.enabled !== false, refresh });
-  const recent = (projects?.projects ?? []).filter((x) => x.exists).slice(0, 6);
+  const projectList = Array.isArray(projects?.projects) ? projects.projects : [];
+  const recent = projectList.filter((x) => x.exists).slice(0, 6);
   return (
     <div className="body overview-grid">
       <div className="overview-main">
@@ -47,9 +48,9 @@ export function Overview({ status, projects, activity, refresh, go }) {
         </div>
         <div className="bar">
           <h2 className="section">Projects agents worked in</h2>
-          {projects?.projects?.length > recent.length && (
+          {projectList.length > recent.length && (
             <button type="button" className="help-link" style={{ marginLeft: "auto" }} onClick={() => go("projects")}>
-              All {num(projects.projects.length)} projects
+              All {num(projectList.length)} projects
             </button>
           )}
         </div>
@@ -142,6 +143,7 @@ function Agents({ list, loading, refresh }) {
         const name = AGENTS[a.agent] ?? a.agent;
         const missing = [!a.hooks && "hooks", !a.mcp_server && "MCP server"].filter(Boolean);
         const cov = a.hook_coverage;
+        const missed = cov?.missed ?? 0;
         const silentDrop = Boolean(a.hooks && cov?.silent_drop);
         const health = missing.length === 0 ? (a.hooks_untrusted || silentDrop ? "part" : "ok") : missing.length === 1 ? "part" : "off";
         return (
@@ -155,9 +157,9 @@ function Agents({ list, loading, refresh }) {
                 </button>
               </Tip>
             ) : silentDrop ? (
-              <Tip tip={`No hook runs recorded across ${cov.missed} recent ${name} ${cov.missed === 1 ? "session" : "sessions"} (last ${cov.window_days ?? 7} days). Run footnote install --memory or check ${name}'s hook settings.`}>
+              <Tip tip={`No hook runs recorded across ${missed} recent ${name} ${missed === 1 ? "session" : "sessions"} (last ${cov.window_days ?? 7} days). Run footnote install --memory or check ${name}'s hook settings.`}>
                 <span className="stat idle warn" role="img"
-                  aria-label={`Memory hooks missed ${cov.missed} recent ${name} ${cov.missed === 1 ? "session" : "sessions"}`} tabIndex={0}>
+                  aria-label={`Memory hooks missed ${missed} recent ${name} ${missed === 1 ? "session" : "sessions"}`} tabIndex={0}>
                   <span className="stat-ic"><Webhook size={13} strokeWidth={1.9} aria-hidden="true" /></span>
                 </span>
               </Tip>

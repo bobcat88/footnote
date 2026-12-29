@@ -499,6 +499,9 @@ fn stop_linux_pid_if(pid: u32, expected_start: u64, accept: impl FnOnce(u32) -> 
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
+    if pid <= 0 {
+        return false;
+    }
     // SAFETY: pidfd_open only observes a positive PID; the descriptor pins that process object.
     let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     let Ok(fd) = i32::try_from(raw_fd) else {

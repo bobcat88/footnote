@@ -1933,16 +1933,15 @@ fn parse_mcp_root_with(
         bail!("`root` must be a local folder; UNC and device paths are refused");
     }
     footnote_core::no_links(&raw_root)?;
-    match std::fs::canonicalize(&raw_root) {
-        Ok(canon) => {
-            if crate::records::is_remote_or_device(&canon) {
-                bail!("`root` must be a local folder; UNC and device paths are refused");
-            }
-        }
-        Err(_) => {
-            #[cfg(windows)]
-            verify_local_drive(&raw_root)?;
-        }
+    let canon = std::fs::canonicalize(&raw_root);
+    if let Ok(canon) = &canon
+        && crate::records::is_remote_or_device(canon)
+    {
+        bail!("`root` must be a local folder; UNC and device paths are refused");
+    }
+    #[cfg(windows)]
+    if canon.is_err() {
+        verify_local_drive(&raw_root)?;
     }
     Ok(raw_root)
 }

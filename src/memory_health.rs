@@ -93,10 +93,14 @@ pub(crate) fn run(
     }
     let now = footnote_memory::now_secs();
     let report = check(&state, db, handoff_ttl, dry_run);
-    match &report {
-        Ok(r) if !dry_run => record(&state, r, now, "cli")?,
-        Err(e) if !dry_run => record_error(&state, now, "cli", e),
-        _ => {}
+    let persist = !dry_run
+        && db.is_none_or(|p| crate::activity::is_state_db(&state, p))
+        && handoff_ttl.is_none();
+    if persist {
+        match &report {
+            Ok(r) => record(&state, r, now, "cli")?,
+            Err(e) => record_error(&state, now, "cli", e),
+        }
     }
     report
 }

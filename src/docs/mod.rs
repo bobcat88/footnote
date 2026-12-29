@@ -697,7 +697,18 @@ mod tests {
         remove(state, "site", None).unwrap();
         assert!(!t2.exists(), "remove leaked tantivy dir");
         assert!(!l2.exists(), "remove leaked tantivy lock");
-        // The `<version>.lock` files stay (removing one races a holder of the lock), nothing else may.\r\n        let left: Vec<_> = std::fs::read_dir(&site_dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();\r\n        assert!(left.iter().all(\|n\| n.ends_with(".lock")), "site dir kept {left:?}");
+        // The `<version>.lock` files stay (removing one races a holder of the lock), nothing else may.
+        let left: Vec<_> = std::fs::read_dir(&site_dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            left.iter().all(|n| n.ends_with(".lock")),
+            "site dir kept {left:?}"
+        );
     }
 
     #[test]

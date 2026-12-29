@@ -353,7 +353,7 @@ pub(crate) enum Action {
         #[arg(long)]
         model: Option<String>,
         /// Started by the hook on schedule: records the outcome and the next run.
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, conflicts_with = "dry_run")]
         scheduled: bool,
     },
     #[cfg(feature = "memory")]
@@ -1263,3 +1263,24 @@ pub(crate) use subcommands::*;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
+
+#[cfg(all(test, feature = "memory"))]
+#[allow(clippy::unwrap_used)]
+mod memory_clean_cli_tests {
+    use super::*;
+
+    #[test]
+    fn memory_clean_scheduled_conflicts_with_dry_run() {
+        let res = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    Cli::try_parse_from(["footnote", "memory-clean", "--scheduled", "--dry-run"])
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        assert!(res.is_err(), "--scheduled must conflict with --dry-run");
+    }
+}

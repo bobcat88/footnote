@@ -312,7 +312,10 @@ pub(super) fn rewrite(from: Option<&Path>, changes: &Map<String, Value>) -> Opti
         .filter(|(k, _)| is_markdown(k))
         .filter_map(|(k, v)| {
             let rel = inside(k).ok()?;
-            let old = fs::read_to_string(from.join(&rel)).unwrap_or_default();
+            let old = footnote_core::bounded_read(&from.join(&rel))
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default();
             let (n, limit) = (
                 changed_lines(&old, v.as_str().unwrap_or_default()),
                 rewrite_limit(old.lines().count()),
@@ -331,7 +334,14 @@ pub(super) fn rewrite(from: Option<&Path>, changes: &Map<String, Value>) -> Opti
         .into_iter()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file() && is_markdown(&e.path().to_string_lossy()))
-        .filter_map(|e| fs::read_to_string(e.path()).ok())
+        .filter(|e| {
+            footnote_core::no_links_leaf_meta(e.path()).is_ok_and(|r| r.is_ok_and(|m| m.is_file()))
+        })
+        .filter_map(|e| {
+            footnote_core::bounded_read(e.path())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+        })
         .map(|text| text.lines().count())
         .sum();
     let limit = rewrite_limit(live_lines);

@@ -31,7 +31,7 @@ fn parse(set: &[String]) -> Result<Vec<(&'static str, String)>> {
                 bail!("--set takes goal, users, constraints or tests as key=value, not {s:?}");
             };
             let v = v.trim();
-            if v.is_empty() || v.len() > 500 {
+            if v.is_empty() || v.chars().count() > 500 {
                 bail!("--set {key}=... needs an answer of 1 to 500 characters");
             }
             Ok((*key, v.to_string()))
@@ -687,5 +687,20 @@ mod progress_tests {
         let after = super::stored_in(&c, root_s, scope).unwrap();
         assert_eq!(after["goal"].0, vec![original_id]);
         assert_eq!(after["goal"].1, "unchanged goal");
+    }
+
+    #[test]
+    fn parse_counts_utf8_characters_not_bytes() {
+        let four_hundred = format!("goal={}", "é".repeat(400));
+        assert!(four_hundred.len() > 500);
+        let parsed = super::parse(&[four_hundred]).unwrap();
+        assert_eq!(parsed[0].0, "goal");
+        assert_eq!(parsed[0].1.chars().count(), 400);
+
+        let five_hundred = format!("goal={}", "é".repeat(500));
+        assert!(super::parse(&[five_hundred]).is_ok());
+
+        let five_hundred_one = format!("goal={}", "é".repeat(501));
+        assert!(super::parse(&[five_hundred_one]).is_err());
     }
 }

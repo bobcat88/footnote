@@ -287,22 +287,15 @@ pub(super) fn parse_fixed_width_table(lines: &[&str]) -> Option<(&'static str, V
     let keys = normalize_table_keys(&headers)?;
 
     let mut parsed = Vec::with_capacity(lines.len() - 1);
-    let mut mismatches = 0usize;
     for &line in &lines[1..] {
         let runs = split_ws_runs(line);
         if runs.len() == keys.len() {
             parsed.push(runs.into_iter().map(|(_, v)| v.to_string()).collect());
-        } else if let Some(sliced) = slice_fixed_width_by_starts(line, &starts) {
-            parsed.push(sliced);
         } else {
-            mismatches += 1;
-            if mismatches * 10 > lines.len() {
-                return None;
-            }
+            parsed.push(slice_fixed_width_by_starts(line, &starts)?);
         }
     }
-    (parsed.len() >= 12 && mismatches * 10 <= parsed.len())
-        .then(|| ("fixed-width", build_tabular_rows(&keys, parsed)))
+    (parsed.len() >= 12).then(|| ("fixed-width", build_tabular_rows(&keys, parsed)))
 }
 
 #[cfg(test)]
@@ -374,5 +367,30 @@ mod tests {
 
         let sec_csv = csv.replace("eu-west-1", "token=ghp_1234567890abcdef1234567890abcdef");
         assert!(filter_tabular(&sec_csv).is_none());
+    }
+
+    #[test]
+    fn fixed_width_table_fails_closed_on_interleaved_error_line() {
+        let mut lines = vec![
+            "NAME                            READY   STATUS             RESTARTS   AGE".to_string(),
+        ];
+        for i in 0..40 {
+            if i == 20 {
+                lines.push(
+                    "Error from server (Forbidden): pods \"secret\" is forbidden".to_string(),
+                );
+            }
+            lines.push(format!(
+                "{:<32}1/1     Running            0          14d",
+                format!("api-pod-{i}")
+            ));
+        }
+        let raw = lines.join("\n");
+        assert!(filter_tabular(&raw).is_none());
+        let out = filter_output(CommandFamily::Generic, None, &raw);
+        assert!(
+            out.contains("Error from server (Forbidden): pods \"secret\" is forbidden"),
+            "{out}"
+        );
     }
 }

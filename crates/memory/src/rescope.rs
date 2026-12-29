@@ -15,17 +15,33 @@ struct RescopeRow {
     text: String,
 }
 
+struct RescopeTables {
+    handoff: bool,
+    feedback: bool,
+    suggestions: bool,
+}
+
+impl RescopeTables {
+    fn load(tx: &rusqlite::Transaction<'_>) -> Result<Self> {
+        Ok(Self {
+            handoff: crate::has_handoff_context(tx)?,
+            feedback: crate::has_table(tx, crate::merge::USEFULNESS_FEEDBACK_TABLE)?,
+            suggestions: crate::has_table(tx, crate::merge::CONSOLIDATION_SUGGESTIONS_TABLE)?,
+        })
+    }
+}
+
 fn move_memory_scope(
     tx: &rusqlite::Transaction<'_>,
     row: &RescopeRow,
     to: &str,
-    has_handoff: bool,
+    tables: &RescopeTables,
 ) -> Result<bool> {
     anyhow::ensure!(
         row.kind != "session" || to != "global",
         "session memories require a project scope"
     );
-    let context: Option<String> = if has_handoff {
+    let context: Option<String> = if tables.handoff {
         tx.prepare_cached("SELECT context FROM memory_handoff_context WHERE source_id=?1")?
             .query_row([row.source_id], |r| r.get(0))
             .optional()?
@@ -47,6 +63,20 @@ fn move_memory_scope(
         .execute(params![row.source_id, to])?;
     tx.prepare_cached("UPDATE chunks SET heading=?2 WHERE id=?1")?
         .execute(params![row.chunk_id, heading])?;
+    if tables.feedback {
+        tx.prepare_cached(&format!(
+            "UPDATE {} SET project_scope=?2 WHERE source_id=?1",
+            crate::merge::USEFULNESS_FEEDBACK_TABLE
+        ))?
+        .execute(params![row.source_id, to])?;
+    }
+    if tables.suggestions {
+        tx.prepare_cached(&format!(
+            "UPDATE {} SET project_scope=?2 WHERE source_id=?1",
+            crate::merge::CONSOLIDATION_SUGGESTIONS_TABLE
+        ))?
+        .execute(params![row.source_id, to])?;
+    }
     Ok(true)
 }
 
@@ -105,12 +135,12 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
         })?
         .collect::<rusqlite::Result<_>>()?
     };
-    let has_handoff = crate::has_handoff_context(&tx)?;
+    let tables = RescopeTables::load(&tx)?;
     let (mut moved, mut kept, mut kept_sessions) = (0, Vec::new(), Vec::new());
     for row in &rows {
         if row.kind == "session" && to == "global" {
             kept_sessions.push(row.source_id);
-        } else if move_memory_scope(&tx, row, &to, has_handoff)? {
+        } else if move_memory_scope(&tx, row, &to, &tables)? {
             moved += 1;
         } else {
             kept.push(row.source_id);
@@ -141,7 +171,7 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
     );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::metadata::ensure_candidate_generation(&tx)?;
-    let has_handoff = crate::has_handoff_context(&tx)?;
+    let tables = RescopeTables::load(&tx)?;
     let (mut moved, mut unchanged, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     let mut lookup = tx.prepare_cached(
         "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text
@@ -174,7 +204,7 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
             unchanged.push(chunk_id);
             continue;
         }
-        if move_memory_scope(&tx, &row, &to, has_handoff)? {
+        if move_memory_scope(&tx, &row, &to, &tables)? {
             moved.push(json!({"id": chunk_id, "from": row.scope, "to": to}));
         } else {
             kept.push(chunk_id);
@@ -536,5 +566,85 @@ mod tests {
         let out2 = rescope_ids(&mut c, &ids, "gamma").unwrap();
         assert_eq!(out2["moved"], 2);
         assert_eq!(list(&c, Some("gamma"), None, 10, 0).unwrap()["total"], 2);
+    }
+
+    #[test]
+    fn rescope_updates_feedback_and_suggestion_project_scope() {
+        let (_dir, mut c) = test_db();
+        let saved = crate::write::remember(
+            &mut c,
+            &json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "memory with feedback and suggestion",
+                "observed_at": "2026-12-01"
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let mem_id = saved["stored"][0]["id"].as_i64().unwrap();
+        let src_id: i64 = c
+            .query_row("SELECT source_id FROM chunks WHERE id=?1", [mem_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        for ev in ["ev-1", "ev-2"] {
+            crate::merge::record_usefulness_feedback(
+                &mut c,
+                &crate::merge::FeedbackInput {
+                    memory_id: mem_id,
+                    project_scope: "alpha",
+                    recall_event_id: ev,
+                    signal: crate::merge::FeedbackSignal::Stale,
+                    origin: "cli",
+                    reviewer: None,
+                    reason_code: None,
+                    evidence_memory_id: None,
+                    evidence_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        crate::merge::propose_consolidation_suggestions(&mut c, "alpha").unwrap();
+
+        let out = rescope(&mut c, "alpha", "beta").unwrap();
+        assert_eq!(out["moved"], 1);
+        let fb_scopes: Vec<String> = c
+            .prepare(&format!(
+                "SELECT project_scope FROM {} WHERE source_id=?1",
+                crate::merge::USEFULNESS_FEEDBACK_TABLE
+            ))
+            .unwrap()
+            .query_map([src_id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(fb_scopes, vec!["beta", "beta"]);
+        let sug_scopes: Vec<String> = c
+            .prepare(&format!(
+                "SELECT project_scope FROM {} WHERE source_id=?1",
+                crate::merge::CONSOLIDATION_SUGGESTIONS_TABLE
+            ))
+            .unwrap()
+            .query_map([src_id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(sug_scopes, vec!["beta"]);
+
+        let out2 = rescope_ids(&mut c, &[mem_id], "gamma").unwrap();
+        assert_eq!(out2["moved"], 1);
+        let sug_scope_after: String = c
+            .query_row(
+                &format!(
+                    "SELECT project_scope FROM {} WHERE source_id=?1",
+                    crate::merge::CONSOLIDATION_SUGGESTIONS_TABLE
+                ),
+                [src_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sug_scope_after, "gamma");
     }
 }

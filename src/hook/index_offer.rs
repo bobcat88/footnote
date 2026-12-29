@@ -85,24 +85,38 @@ pub(crate) fn canonical_root(root: &Path) -> Result<PathBuf> {
 /// Stable 16-hex key derived from the canonical root path.
 #[must_use]
 pub(crate) fn root_key(canonical: &Path) -> String {
+    let hex = footnote_core::hash(footnote_core::path_hash_key(canonical).as_bytes());
+    hex.get(..16).unwrap_or(&hex).to_string()
+}
+
+#[cfg(windows)]
+fn legacy_root_key(canonical: &Path) -> String {
     let hex = footnote_core::hash(canonical.to_string_lossy().as_bytes());
     hex.get(..16).unwrap_or(&hex).to_string()
+}
+
+fn pref_path_for_key(state: &Path, key: &str) -> PathBuf {
+    state
+        .join("code")
+        .join("index-offers")
+        .join(format!("{key}.json"))
 }
 
 /// Path to the persisted per-canonical-root preference JSON file in `state`.
 pub(crate) fn pref_path(state: &Path, root: &Path) -> Result<PathBuf> {
     let canon = canonical_root(root)?;
-    Ok(state
-        .join("code")
-        .join("index-offers")
-        .join(format!("{}.json", root_key(&canon))))
+    Ok(pref_path_for_key(state, &root_key(&canon)))
 }
 
-/// Read the persisted preference for `root`, returning `None` when absent.
-pub(crate) fn read_pref(state: &Path, root: &Path) -> Result<Option<IndexOfferPref>> {
-    let path = pref_path(state, root)?;
-    footnote_core::no_links(&path)?;
-    let bytes = match std::fs::read(&path) {
+#[cfg(windows)]
+fn legacy_pref_path(state: &Path, canon: &Path, primary: &Path) -> Option<PathBuf> {
+    let legacy = pref_path_for_key(state, &legacy_root_key(canon));
+    (legacy != primary).then_some(legacy)
+}
+
+fn read_pref_file(path: &Path) -> Result<Option<IndexOfferPref>> {
+    footnote_core::no_links(path)?;
+    let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
@@ -116,6 +130,20 @@ pub(crate) fn read_pref(state: &Path, root: &Path) -> Result<Option<IndexOfferPr
         );
     }
     Ok(Some(pref))
+}
+
+/// Read the persisted preference for `root`, returning `None` when absent.
+pub(crate) fn read_pref(state: &Path, root: &Path) -> Result<Option<IndexOfferPref>> {
+    let canon = canonical_root(root)?;
+    let path = pref_path_for_key(state, &root_key(&canon));
+    if let Some(pref) = read_pref_file(&path)? {
+        return Ok(Some(pref));
+    }
+    #[cfg(windows)]
+    if let Some(legacy) = legacy_pref_path(state, &canon, &path) {
+        return read_pref_file(&legacy);
+    }
+    Ok(None)
 }
 
 fn write_pref(state: &Path, root: &Path, pref: &IndexOfferPref) -> Result<()> {
@@ -162,15 +190,25 @@ pub(crate) fn set_ignore(state: &Path, root: &Path, now_unix: u64) -> Result<Ind
     Ok(pref)
 }
 
-/// Remove any persisted indexing offer preference for `root`. Returns `true` if a file was removed.
-pub(crate) fn revoke_pref(state: &Path, root: &Path) -> Result<bool> {
-    let path = pref_path(state, root)?;
-    footnote_core::no_links(&path)?;
-    match std::fs::remove_file(&path) {
+fn remove_pref_file(path: &Path) -> Result<bool> {
+    footnote_core::no_links(path)?;
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
     }
+}
+
+/// Remove any persisted indexing offer preference for `root`. Returns `true` if a file was removed.
+pub(crate) fn revoke_pref(state: &Path, root: &Path) -> Result<bool> {
+    let canon = canonical_root(root)?;
+    let path = pref_path_for_key(state, &root_key(&canon));
+    let removed = remove_pref_file(&path)?;
+    #[cfg(windows)]
+    if let Some(legacy) = legacy_pref_path(state, &canon, &path) {
+        return Ok(remove_pref_file(&legacy)? || removed);
+    }
+    Ok(removed)
 }
 
 /// Whether `pref` suppresses the indexing offer at `now_unix`.
@@ -331,21 +369,24 @@ fn probe_single_code_db(db_path: &Path) -> CodeGraphStatus {
             .as_deref()
             .and_then(|s| s.trim().parse::<usize>().ok())
     {
-        if let Err(e) = conn
+        match conn
             .query_row("SELECT 1 FROM files LIMIT 1", [], |_| Ok(()))
             .optional()
         {
-            return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string());
+            Ok(None) => return CodeGraphStatus::Empty,
+            Ok(Some(())) if files > 0 => {
+                return CodeGraphStatus::Present(CodeGraphSummary {
+                    origin: normalize_origin(origin_raw),
+                    files,
+                    blocks,
+                    symbols,
+                });
+            }
+            Ok(Some(())) => {
+                // Stale cached summary reports 0 files while `files` has rows; fall through to full scan.
+            }
+            Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
         }
-        if files == 0 {
-            return CodeGraphStatus::Empty;
-        }
-        return CodeGraphStatus::Present(CodeGraphSummary {
-            origin: normalize_origin(origin_raw),
-            files,
-            blocks,
-            symbols,
-        });
     }
     let mut stmt = match conn.prepare("SELECT path FROM files") {
         Ok(s) => s,
@@ -613,4 +654,147 @@ pub(crate) fn preview_index_with_limits(
         large_repo,
         elapsed_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_summary_db(
+        db_path: &Path,
+        summary_files: &str,
+        summary_blocks: &str,
+        summary_symbols: &str,
+        file_rows: &[&str],
+        symbol_rows: &[(&str, &str)],
+    ) {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE files (path TEXT PRIMARY KEY);
+             CREATE TABLE symbols (name TEXT, kind TEXT);",
+        )
+        .unwrap();
+        for (k, v) in [
+            ("origin", "compiler"),
+            ("summary_version", "1"),
+            ("summary_files", summary_files),
+            ("summary_blocks", summary_blocks),
+            ("summary_symbols", summary_symbols),
+        ] {
+            conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", [k, v])
+                .unwrap();
+        }
+        for path in file_rows {
+            conn.execute("INSERT INTO files (path) VALUES (?1)", [path])
+                .unwrap();
+        }
+        for (name, kind) in symbol_rows {
+            conn.execute(
+                "INSERT INTO symbols (name, kind) VALUES (?1, ?2)",
+                [name, kind],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn root_key_uses_path_hash_key_normalization() {
+        let sample = Path::new("/tmp/ExampleRepo");
+        let expected = footnote_core::hash(footnote_core::path_hash_key(sample).as_bytes());
+        assert_eq!(root_key(sample), &expected[..16]);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                root_key(Path::new(r"C:\Foo\Bar")),
+                root_key(Path::new("c:/foo/bar/"))
+            );
+            assert_eq!(
+                root_key(Path::new(r"C:\Foo\Bar")),
+                root_key(Path::new(r"\\?\C:\Foo\Bar"))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_and_revoke_pref_support_legacy_raw_windows_key() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("MixedCaseRepo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let canon = canonical_root(&repo).unwrap();
+        let norm_key = root_key(&canon);
+        let legacy_key = legacy_root_key(&canon);
+        assert_ne!(norm_key, legacy_key);
+
+        let legacy_path = pref_path_for_key(&state, &legacy_key);
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let pref = IndexOfferPref {
+            version: PREF_SCHEMA_VERSION,
+            canonical_root: canon.to_string_lossy().into_owned(),
+            choice: OfferChoice::Ignore,
+            updated_at_unix: 1_700_000_000,
+            expires_at_unix: None,
+        };
+        std::fs::write(&legacy_path, serde_json::to_vec(&pref).unwrap()).unwrap();
+
+        assert_eq!(read_pref(&state, &repo).unwrap(), Some(pref.clone()));
+        assert!(revoke_pref(&state, &repo).unwrap());
+        assert!(!legacy_path.exists());
+        assert!(read_pref(&state, &repo).unwrap().is_none());
+
+        // When both primary and legacy exist, revoke_pref removes both.
+        let primary_path = pref_path_for_key(&state, &norm_key);
+        std::fs::write(&primary_path, serde_json::to_vec(&pref).unwrap()).unwrap();
+        std::fs::write(&legacy_path, serde_json::to_vec(&pref).unwrap()).unwrap();
+        assert!(revoke_pref(&state, &repo).unwrap());
+        assert!(!primary_path.exists());
+        assert!(!legacy_path.exists());
+    }
+
+    #[test]
+    fn probe_single_code_db_reconciles_summary_with_files_table() {
+        let t = tempfile::tempdir().unwrap();
+
+        // Stale summary claims files > 0, but `files` table is empty -> Empty.
+        let empty_db = t.path().join("empty.db");
+        create_summary_db(&empty_db, "5", "2", "10", &[], &[]);
+        assert!(matches!(
+            probe_single_code_db(&empty_db),
+            CodeGraphStatus::Empty
+        ));
+
+        // Stale summary claims 0 files, but `files` table has a row -> falls through to full scan.
+        let stale_zero_db = t.path().join("stale_zero.db");
+        create_summary_db(
+            &stale_zero_db,
+            "0",
+            "0",
+            "0",
+            &["src/lib.rs"],
+            &[("hi", "function")],
+        );
+        match probe_single_code_db(&stale_zero_db) {
+            CodeGraphStatus::Present(summary) => {
+                assert_eq!(summary.files, 1);
+                assert_eq!(summary.blocks, 1);
+                assert_eq!(summary.symbols, 1);
+            }
+            _ => panic!("expected Present from full scan fallback"),
+        }
+
+        // Consistent summary with existing row returns the cached summary counts.
+        let cached_db = t.path().join("cached.db");
+        create_summary_db(&cached_db, "3", "2", "7", &["src/lib.rs"], &[]);
+        match probe_single_code_db(&cached_db) {
+            CodeGraphStatus::Present(summary) => {
+                assert_eq!(summary.files, 3);
+                assert_eq!(summary.blocks, 2);
+                assert_eq!(summary.symbols, 7);
+            }
+            _ => panic!("expected Present from cached summary"),
+        }
+    }
 }
