@@ -145,6 +145,45 @@ def parse_retry_after(value: str | None, default: float) -> float:
     return max(0.0, delta)
 
 
+_AUTH_HEADERS = ("private-token", "job-token", "authorization")
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9_.\-+/=~]+")
+_GITLAB_TOKEN_RE = re.compile(r"\bgl(?:pat|oas|rt|ptt|dt|ft|soat|cbt|agent|imt|ffct)-[A-Za-z0-9_.\-]+")
+_SECRET_FIELD_RE = re.compile(
+    r"""(?i)(\b(?:oauth_refresh_token|refresh_token|access_token|oauth_token|id_token|private[_-]token|job[_-]token|client_secret)["']?\s*[:=]\s*["']?)(?:bearer\s+)?([^"'\s,&;}]+)"""
+)
+
+
+def _secret_values(token: tuple[str, str] | None, req: urllib.request.Request) -> list[str]:
+    candidates: set[str] = set()
+    values: list[str] = []
+    if token:
+        values.append(token[1])
+    for name, value in req.header_items():
+        if name.lower() in _AUTH_HEADERS:
+            values.append(value)
+    for raw in values:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        candidates.add(stripped)
+        if stripped.lower().startswith("bearer "):
+            bare = stripped[7:].strip()
+            if bare:
+                candidates.add(bare)
+    return sorted(candidates, key=len, reverse=True)
+
+
+def redact_tokens(text: str, secrets: list[str] | tuple[str, ...] = ()) -> str:
+    """Redact active token values and bearer/OAuth/GitLab token patterns."""
+    redacted = text
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        redacted = redacted.replace(secret, "[REDACTED]")
+    redacted = _BEARER_RE.sub(r"\1 [REDACTED]", redacted)
+    redacted = _GITLAB_TOKEN_RE.sub("[REDACTED]", redacted)
+    redacted = _SECRET_FIELD_RE.sub(r"\1[REDACTED]", redacted)
+    return redacted
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip GitLab auth headers when a 30x redirect leaves https://gitlab.com."""
 
@@ -152,7 +191,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None and not is_gitlab_url(new_req.full_url):
             for store in (new_req.headers, new_req.unredirected_hdrs):
-                for key in [k for k in store if k.lower() in ("private-token", "job-token", "authorization")]:
+                for key in [k for k in store if k.lower() in _AUTH_HEADERS]:
                     del store[key]
         return new_req
 
@@ -195,7 +234,8 @@ class GitLab:
                     print(f"rate limited; retrying in {wait:.0f}s", file=sys.stderr)
                     time.sleep(min(wait, 120))
                     continue
-                detail = exc.read().decode("utf-8", "replace")[:300]
+                raw_detail = exc.read().decode("utf-8", "replace")
+                detail = redact_tokens(raw_detail, _secret_values(self._token, req))[:300]
                 raise RuntimeError(f"{req.get_method()} {req.full_url} -> HTTP {exc.code}: {detail}") from exc
             except urllib.error.URLError as exc:
                 raise RuntimeError(f"{req.full_url}: {exc.reason}") from exc
