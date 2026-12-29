@@ -1365,6 +1365,8 @@ fn deterministic_keeps_symbols_in_dedup_key() {
     );
 }
 
+// `\\?\UNC\...` is only an absolute verbatim path on Windows; on Unix `\` is a literal filename character.
+#[cfg(windows)]
 #[test]
 fn find_code_db_handles_unc_key_and_rejects_symlinks() {
     let unc = super::norm_path_key(Path::new(r"\\?\UNC\server\share\repo"));

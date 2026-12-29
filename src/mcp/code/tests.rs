@@ -994,16 +994,54 @@ other
             assert!(read <= ref_read + chunk, "read {read} vs {ref_read}");
         }
         if limit == 3 {
-            let text = reference["text"].as_str().unwrap();
-            assert!(
-                text.contains(
-                    "d0/f00.txt
-  1 hit_qq 0-0-0"
+            // Compare against the streaming sequential walk order without requiring NTFS sorting.
+            let canon = std::fs::canonicalize(dir.path()).unwrap();
+            let first_three_txt: Vec<String> = ignore::WalkBuilder::new(&canon)
+                .follow_links(false)
+                .hidden(false)
+                .build()
+                .flatten()
+                .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
+                .filter_map(|e| {
+                    let rel = e
+                        .path()
+                        .strip_prefix(&canon)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    rel.ends_with(".txt").then_some(rel)
+                })
+                .take(3)
+                .collect();
+            assert_eq!(first_three_txt.len(), 3);
+            let first = &first_three_txt[0];
+            let stem = first.strip_suffix(".txt").unwrap();
+            let (dir_name, file_name) = stem.split_once('/').unwrap();
+            let d = dir_name.strip_prefix('d').unwrap();
+            let i: usize = file_name.strip_prefix('f').unwrap().parse().unwrap();
+            let expected = format!(
+                concat!(
+                    "=== hit_qq ===\n",
+                    "{first}\n",
+                    "  1 hit_qq {d}-{i}-0\n",
+                    "  3 hit_qq {d}-{i}-1\n",
+                    "  5 hit_qq {d}-{i}-2\n",
+                    "=== other\\z ===\n",
+                    "{first}\n",
+                    "  2 other\n",
+                    "  4 other\n",
+                    "  6 other\n",
+                    "=== glob:**/*.txt ===\n",
+                    "{globs}\n",
                 ),
-                "{text}"
+                first = first,
+                d = d,
+                i = i,
+                globs = first_three_txt.join("\n")
             );
+            let text = reference["text"].as_str().unwrap();
+            assert_eq!(text, expected, "unexpected sequential reference output");
             assert!(ref_read <= 4, "sequential stops early, read {ref_read}");
-            assert!(!text.contains("d1/"), "{text}");
         }
     }
 }
