@@ -469,12 +469,12 @@ fn extract_all(state: &mut LoadState, cache: &mut dyn FactsCache) -> Extracted {
     let loaded = &mut state.loaded;
     let rust_fields = rust_fields_query();
     // Rust macros defined in the project that turn `m!(name, |..| body)` into a function (#413), name -> is a test wrapper.
-    let (closure_macros, pre_trees) = {
+    let (closure_macros, mut pre_trees) = {
         let shas: Vec<&str> = loaded.seen.iter().map(|f| f.sha.as_str()).collect();
         project_closure_macros(&loaded.files, &shas, &state.lazy, cache)
     };
     let macro_fp = macro_fingerprint(&closure_macros);
-    let fps: Vec<&str> = loaded
+    let mut fps: Vec<&str> = loaded
         .files
         .iter()
         .map(|f| {
@@ -502,13 +502,14 @@ fn extract_all(state: &mut LoadState, cache: &mut dyn FactsCache) -> Extracted {
         .enumerate()
         .map(|(i, f)| cache.facts(&f.0, &loaded.seen[i].sha, fps[i]))
         .collect();
-    let missing: Vec<usize> = (0..loaded.files.len())
+    let mut missing: Vec<usize> = (0..loaded.files.len())
         .filter(|&i| cached[i].is_none())
         .collect();
     // Materialize bytes lazily only for verified-unchanged files that missed the facts cache.
     if missing.iter().any(|&i| state.lazy[i]) {
         let mut clean_dirs = FxHashSet::default();
         let mut bad_dirs = FxHashSet::default();
+        let mut unread = FxHashSet::default();
         for &i in &missing {
             if !state.lazy[i] {
                 continue;
@@ -528,8 +529,52 @@ fn extract_all(state: &mut LoadState, cache: &mut dyn FactsCache) -> Extracted {
                     loaded.seen[i].sha = sha;
                 }
                 loaded.files[i].2 = b;
+            } else {
+                unread.insert(i);
             }
             state.lazy[i] = false;
+        }
+        if !unread.is_empty() {
+            let mut remap: Vec<Option<usize>> = Vec::with_capacity(loaded.files.len());
+            let mut removed_js = false;
+            let mut next = 0usize;
+            for (i, file) in loaded.files.iter().enumerate() {
+                if unread.contains(&i) {
+                    if matches!(file.1, Lang::Ts | Lang::Tsx | Lang::Js) {
+                        removed_js = true;
+                    }
+                    remap.push(None);
+                } else {
+                    remap.push(Some(next));
+                    next += 1;
+                }
+            }
+            fn retain_keep<T>(v: &mut Vec<T>, remap: &[Option<usize>]) {
+                let mut i = 0usize;
+                v.retain(|_| {
+                    let keep = remap[i].is_some();
+                    i += 1;
+                    keep
+                });
+            }
+            retain_keep(&mut loaded.files, &remap);
+            retain_keep(&mut loaded.seen, &remap);
+            retain_keep(&mut state.lazy, &remap);
+            retain_keep(&mut cached, &remap);
+            retain_keep(&mut fps, &remap);
+            missing = missing.into_iter().filter_map(|i| remap[i]).collect();
+            pre_trees = pre_trees
+                .into_iter()
+                .filter_map(|(i, t)| remap[i].map(|ni| (ni, t)))
+                .collect();
+            if removed_js {
+                loaded.js_stems = loaded
+                    .files
+                    .iter()
+                    .filter(|(_, l, _)| matches!(l, Lang::Ts | Lang::Tsx | Lang::Js))
+                    .map(|(p, ..)| strip_js_ext(p).to_string())
+                    .collect();
+            }
         }
     }
     let extracted = extract_files_with_trees(
@@ -1075,5 +1120,125 @@ const bar = () => 2;
             facts.calls.iter().any(|c| c.name == "reportErr"),
             "calls inside DOM handler body should still be extracted"
         );
+    }
+
+    #[test]
+    fn unreadable_lazy_entry_is_skipped_and_does_not_poison_facts_cache() {
+        struct RecordingCache {
+            puts: Vec<(String, String)>,
+        }
+        impl FactsCache for RecordingCache {
+            fn facts(&mut self, _: &str, _: &str, _: &str) -> Option<FileFacts> {
+                None
+            }
+            fn put_facts(&mut self, path: &str, sha: &str, _: &str, _: &FileFacts) {
+                self.puts.push((path.to_string(), sha.to_string()));
+            }
+            fn macros(&mut self, _: &str, _: &str) -> Option<Vec<(String, Option<bool>)>> {
+                None
+            }
+            fn put_macros(&mut self, _: &str, _: &str, _: &[(String, Option<bool>)]) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("live.rs"), "pub fn live() {}\n").unwrap();
+        let canon = std::fs::canonicalize(root).ok();
+        let mut js_stems = FxHashSet::default();
+        js_stems.insert("gone_js".to_string());
+        let mut state = LoadState {
+            loaded: Loaded {
+                files: vec![
+                    ("gone.rs".to_string(), Lang::Rust, Vec::new()),
+                    ("gone_js.js".to_string(), Lang::Js, Vec::new()),
+                    ("live.rs".to_string(), Lang::Rust, Vec::new()),
+                ],
+                seen: vec![
+                    Seen {
+                        path: "gone.rs".to_string(),
+                        size: 16,
+                        mtime: 1,
+                        sha: "real-sha-of-gone".to_string(),
+                    },
+                    Seen {
+                        path: "gone_js.js".to_string(),
+                        size: 10,
+                        mtime: 1,
+                        sha: "real-sha-of-gone-js".to_string(),
+                    },
+                    Seen {
+                        path: "live.rs".to_string(),
+                        size: 17,
+                        mtime: 1,
+                        sha: "sha-of-live".to_string(),
+                    },
+                ],
+                tsconfigs: TsConfigMap::default(),
+                crates: FxHashMap::default(),
+                js_stems,
+                truncated: None,
+            },
+            skipped: Vec::new(),
+            root: root.to_path_buf(),
+            canon_root: canon,
+            lazy: vec![true, true, true],
+        };
+        let mut cache = RecordingCache { puts: Vec::new() };
+        let extracted = extract_all(&mut state, &mut cache);
+        assert!(
+            !cache
+                .puts
+                .iter()
+                .any(|(p, _)| p == "gone.rs" || p == "gone_js.js"),
+            "unreadable lazy entry must not poison facts cache: {:?}",
+            cache.puts
+        );
+        assert!(
+            !state
+                .loaded
+                .seen
+                .iter()
+                .any(|s| s.path == "gone.rs" || s.path == "gone_js.js"),
+            "unreadable lazy entry must be dropped from seen: {:?}",
+            state.loaded.seen
+        );
+        assert!(
+            !state
+                .loaded
+                .files
+                .iter()
+                .any(|(p, ..)| p == "gone.rs" || p == "gone_js.js"),
+            "unreadable lazy entry must be dropped from loaded.files"
+        );
+        assert!(
+            !state.loaded.js_stems.contains("gone_js"),
+            "unreadable lazy JS entry must be dropped from js_stems: {:?}",
+            state.loaded.js_stems
+        );
+        assert_eq!(state.loaded.seen.len(), state.loaded.files.len());
+        assert_eq!(state.lazy.len(), state.loaded.files.len());
+        assert_eq!(extracted.imports.len(), state.loaded.files.len());
+        assert!(
+            cache.puts.iter().any(|(p, _)| p == "live.rs"),
+            "readable lazy entry should still be cached: {:?}",
+            cache.puts
+        );
+        let live_def = extracted
+            .defs
+            .iter()
+            .find(|d| d.name == "live")
+            .expect("readable lazy entry should still be extracted");
+        assert_eq!(state.loaded.files[live_def.file].0, "live.rs");
+        let tables = resolve::Tables::new(&state.loaded, &extracted);
+        let resolver = resolve::Resolver::new(&tables, &extracted.rust_links);
+        let linked = link::link_calls("proj", &resolver, &extracted.calls, &[], false, false);
+        assert!(
+            !linked
+                .docs
+                .iter()
+                .any(|d| d.path == "gone.rs" || d.path == "gone_js.js"),
+            "unreadable lazy entry must not emit an empty document"
+        );
+        assert!(linked.docs.iter().any(|d| d.path == "live.rs"));
     }
 }

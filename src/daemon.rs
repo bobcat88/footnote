@@ -118,6 +118,15 @@ fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Opti
         bg_last,
         started_at,
     );
+    trim_idle_caches_with_state(idle, last, in_flight, unloaded);
+}
+
+fn trim_idle_caches_with_state(
+    idle: Option<Duration>,
+    last: u64,
+    in_flight: usize,
+    unloaded: &mut Option<u64>,
+) {
     if unload_due(idle, footnote_core::now_secs(), last, in_flight, unloaded) {
         footnote_search::lexical::flush_idle_tails();
         footnote_search::semantic::unload();
@@ -326,12 +335,7 @@ fn live_instance_records_inner(
 // so an older daemon cannot remove a newer daemon's discovery files.
 fn records_lock(state: &Path) -> Result<FileUnlockGuard> {
     let path = state.join("daemon.records.lock");
-    footnote_core::no_links(&path)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)?;
+    let lock = footnote_core::state::open_lock_file(&path)?;
     lock.lock()?;
     Ok(FileUnlockGuard(lock))
 }
@@ -578,6 +582,49 @@ impl Drop for DeadlineReader<'_> {
     }
 }
 
+#[cfg(any(windows, test))]
+struct DeadlineWriter<W> {
+    inner: W,
+    deadline: Instant,
+}
+
+#[cfg(any(windows, test))]
+impl<W: Write> Write for DeadlineWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut pause = Duration::from_millis(1);
+        loop {
+            DeadlineReader::remaining(self.deadline)?;
+            match self.inner.write(buf) {
+                // On Windows, a PIPE_NOWAIT byte-mode named pipe can complete with Ok(0) when the
+                // buffer is full instead of WouldBlock; retry both until the deadline.
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                other => return other,
+            }
+            let remaining = DeadlineReader::remaining(self.deadline)?;
+            std::thread::sleep(pause.min(remaining));
+            pause = (pause * 2).min(Duration::from_millis(16));
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut pause = Duration::from_millis(1);
+        loop {
+            match self.inner.flush() {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let remaining = DeadlineReader::remaining(self.deadline)?;
+                    std::thread::sleep(pause.min(remaining));
+                    pause = (pause * 2).min(Duration::from_millis(16));
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
 /// Longest sleep between two looks at an empty pipe, after `waited` without data.
 #[cfg(windows)]
 fn peek_pause_cap(waited: Duration) -> Duration {
@@ -646,15 +693,15 @@ fn spawn_session<F>(
 pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     crate::metrics::keep_fresh();
     let endpoint = endpoint_name(&shared.db);
+    let state = crate::state::state_dir()?;
+    crate::state::fix_private_dir(&state)?;
     // One daemon per corpus: several MCP servers may start one at the same moment. The loser leaves quietly (on Unix its
     // listener would otherwise replace the winner's socket file and strand the winner's models).
-    let Some(_single_instance) = lock_single_instance(&endpoint)? else {
+    let Some(single_instance) = lock_single_instance(&state, &endpoint)? else {
         eprintln!("footnote daemon: another daemon already serves this corpus; exiting");
         return Ok(());
     };
     let owner = current_owner()?;
-    let state = crate::state::state_dir()?;
-    crate::state::fix_private_dir(&state)?;
     let options = ListenerOptions::new().name(name_of(&endpoint)?);
     // A crashed daemon leaves its socket file behind; replace it (the client connects first, so a live daemon is found).
     #[cfg(not(windows))]
@@ -708,7 +755,7 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     #[cfg(feature = "memory")]
     let shared_for_watcher = Arc::clone(&shared);
     let watched_exe = exe.clone();
-    let (listener_closed, wait_closed) = channel();
+    let (listener_closed, wait_closed) = channel::<FileUnlockGuard>();
     let stop_accepting = Arc::new(AtomicBool::new(false));
     let stop_for_watcher = Arc::clone(&stop_accepting);
     let watcher = std::thread::spawn(move || {
@@ -753,16 +800,22 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         // Wake a blocking accept. Keep the stream open until the listener closes:
         // a Windows pipe client that disconnects early can be skipped by accept.
         let wake = connect_endpoint(&endpoint);
-        if wait_closed.recv_timeout(Duration::from_secs(2)).is_err() {
-            eprintln!("footnote daemon: listener did not confirm shutdown");
-            if let Err(e) = &wake {
-                eprintln!("footnote daemon: could not wake the listener: {e:#}");
+        let single_instance = match wait_closed.recv_timeout(Duration::from_secs(2)) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                eprintln!("footnote daemon: listener did not confirm shutdown");
+                if let Err(e) = &wake {
+                    eprintln!("footnote daemon: could not wake the listener: {e:#}");
+                }
+                None
             }
-        }
+        };
         drop(wake);
         if let Err(e) = remove_startup_record(&state) {
             eprintln!("footnote daemon: could not clear discovery files: {e:#}");
         }
+        // Release the corpus lock before slow drains so a new daemon can start immediately.
+        drop(single_instance);
         #[cfg(feature = "code")]
         if !crate::code_pool::shutdown_background_sync(Duration::from_secs(2)) {
             eprintln!("footnote daemon: background code sync did not drain before shutdown");
@@ -776,15 +829,21 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         }
         std::process::exit(0);
     });
+    let mut accept_backoff = Duration::from_millis(10);
     while !stop_accepting.load(Ordering::Acquire) {
         let connection = listener.accept();
         if stop_accepting.load(Ordering::Acquire) {
             break;
         }
         let stream = match connection {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                accept_backoff = Duration::from_millis(10);
+                stream
+            }
             Err(e) => {
                 eprintln!("footnote daemon: accept failed: {e}");
+                std::thread::sleep(accept_backoff);
+                accept_backoff = (accept_backoff * 2).min(Duration::from_millis(100));
                 continue;
             }
         };
@@ -824,7 +883,7 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         );
     }
     drop(listener);
-    let _ = listener_closed.send(());
+    let _ = listener_closed.send(single_instance);
     let _ = watcher.join();
     Ok(())
 }
@@ -874,14 +933,9 @@ fn check_startup_backfill(shared: &Shared, state: &Path) {
 
 /// Hold the corpus's daemon lock for the life of the process: `None` when another daemon holds it. The OS drops the lock
 /// when the process ends, however it ends.
-fn lock_single_instance(endpoint: &str) -> Result<Option<FileUnlockGuard>> {
-    let state = crate::state::state_dir()?;
-    crate::state::ensure_private_dir(&state)?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(state.join(format!("{endpoint}.lock")))?;
+fn lock_single_instance(state: &Path, endpoint: &str) -> Result<Option<FileUnlockGuard>> {
+    crate::state::ensure_private_dir(state)?;
+    let file = footnote_core::state::open_lock_file(&state.join(format!("{endpoint}.lock")))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(FileUnlockGuard(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -957,7 +1011,10 @@ fn connect_endpoint(endpoint: &str) -> Result<Stream> {
 #[cfg(any(feature = "memory", test))]
 pub fn is_running(state: &Path, db: &Path) -> bool {
     let lock_path = state.join(format!("{}.lock", endpoint_name(db)));
-    let Ok(file) = std::fs::File::open(lock_path) else {
+    if footnote_core::no_links(&lock_path).is_err() {
+        return false;
+    }
+    let Ok(file) = footnote_core::state::open_regular_read(&lock_path) else {
         return false;
     };
     match file.try_lock_shared() {
@@ -1133,6 +1190,23 @@ pub(crate) fn probe_many_with_token(
     #[cfg(not(windows))]
     stream.set_send_timeout(Some(DeadlineReader::remaining(deadline)?))?;
 
+    #[cfg(windows)]
+    let result = {
+        let mut reader = BufReader::new(DeadlineReader::until(stream, deadline));
+        let mut writer = DeadlineWriter {
+            inner: stream,
+            deadline,
+        };
+        call_each_over_rw(
+            &mut reader,
+            &mut writer,
+            token,
+            &crate::state::random_hex(32)?,
+            calls,
+            on_reply,
+        )
+    };
+    #[cfg(not(windows))]
     let result = call_many_until(stream, calls, token, deadline, on_reply);
     #[cfg(windows)]
     {
@@ -3962,13 +4036,23 @@ mod tests {
         )
         .unwrap();
         let _ = footnote_memory::candidate_pool(&db, Some("alpha"), &[]).unwrap();
-        assert!(footnote_memory::candidate_cache_len_for_test() > 0);
-        let prev_in_flight = crate::mcp::IN_FLIGHT.swap(0, Ordering::SeqCst);
+        assert!(
+            !footnote_memory::candidate_cache_conn_checks_for_test(&db, Some("alpha"), &[])
+                .unwrap()
+                .is_empty(),
+            "expected fixture candidate cache entry before trim"
+        );
         let mut unloaded = None;
-        trim_idle_caches(Some(Duration::from_secs(0)), 0, &mut unloaded);
-        crate::mcp::IN_FLIGHT.store(prev_in_flight, Ordering::SeqCst);
+        // Pass idle state directly so concurrent tests using `mcp::IN_FLIGHT` or
+        // `async_embed::ACTIVE_DRAINS` cannot race with this check.
+        trim_idle_caches_with_state(Some(Duration::from_secs(0)), 0, 0, &mut unloaded);
         assert!(unloaded.is_some());
-        assert_eq!(footnote_memory::candidate_cache_len_for_test(), 0);
+        assert!(
+            footnote_memory::candidate_cache_conn_checks_for_test(&db, Some("alpha"), &[])
+                .unwrap()
+                .is_empty(),
+            "expected fixture candidate cache entry to be cleared by trim"
+        );
     }
 
     #[cfg(feature = "mimalloc")]
@@ -3984,5 +4068,216 @@ mod tests {
         drop(vec![1u8; 32 << 20]);
         trim_rust_allocator();
         assert!(block.iter().all(|b| *b == 7), "live memory survives a trim");
+    }
+
+    #[test]
+    fn deadline_writer_retries_would_block_and_times_out_at_deadline() {
+        struct FlakyWriter {
+            calls: usize,
+            flushes: usize,
+            out: Vec<u8>,
+            always_block: bool,
+        }
+        impl Write for FlakyWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.always_block {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                if self.calls == 2 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                if self.calls == 4 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(3);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if self.always_block || self.flushes == 1 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                Ok(())
+            }
+        }
+
+        let mut writer = DeadlineWriter {
+            inner: FlakyWriter {
+                calls: 0,
+                flushes: 0,
+                out: Vec::new(),
+                always_block: false,
+            },
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        writer.write_all(b"abcdefgh").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writer.inner.out, b"abcdefgh");
+        assert!(writer.inner.calls > 3);
+        assert_eq!(writer.inner.flushes, 2);
+
+        let mut stalled = DeadlineWriter {
+            inner: FlakyWriter {
+                calls: 0,
+                flushes: 0,
+                out: Vec::new(),
+                always_block: true,
+            },
+            deadline: Instant::now() + Duration::from_millis(25),
+        };
+        let err = stalled.write_all(b"x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn deadline_writer_handles_permanent_zero_broken_pipe_and_expired_deadline() {
+        struct ScriptedWriter {
+            calls: usize,
+            mode: std::io::ErrorKind,
+            always_zero: bool,
+        }
+        impl Write for ScriptedWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.always_zero {
+                    return Ok(0);
+                }
+                Err(std::io::Error::from(self.mode))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Permanent Ok(0) terminates with TimedOut at the deadline.
+        let mut zero_writer = DeadlineWriter {
+            inner: ScriptedWriter {
+                calls: 0,
+                mode: std::io::ErrorKind::Other,
+                always_zero: true,
+            },
+            deadline: Instant::now() + Duration::from_millis(25),
+        };
+        let err = zero_writer.write(b"abc").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(zero_writer.inner.calls >= 1);
+
+        // BrokenPipe propagates immediately on the first attempt.
+        let mut broken = DeadlineWriter {
+            inner: ScriptedWriter {
+                calls: 0,
+                mode: std::io::ErrorKind::BrokenPipe,
+                always_zero: false,
+            },
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let err = broken.write(b"abc").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(broken.inner.calls, 1);
+
+        // Already-expired deadline returns TimedOut without calling inner write.
+        let mut expired = DeadlineWriter {
+            inner: ScriptedWriter {
+                calls: 0,
+                mode: std::io::ErrorKind::BrokenPipe,
+                always_zero: false,
+            },
+            deadline: Instant::now(),
+        };
+        let err = expired.write(b"abc").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(expired.inner.calls, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_many_with_token_sends_payload_larger_than_pipe_buffer() {
+        let (client, server) = connected_pair("probe-large-payload");
+        let token = "a".repeat(64);
+        let secret = token.clone();
+        let big = "x".repeat(260 * 1024);
+        let expected_len = big.len();
+        let worker = std::thread::spawn(move || {
+            let mut reader = BufReader::new(&server);
+            server_handshake(&mut reader, &mut &server, &secret, SN).unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let got_len = req["params"]["arguments"]["blob"].as_str().unwrap().len();
+            let reply = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": { "content": [{ "type": "text", "text": format!("{{\"len\":{got_len}}}") }] }
+            });
+            writeln!(&server, "{reply}").unwrap();
+            (&server).flush().unwrap();
+        });
+
+        let args = serde_json::json!({ "blob": big });
+        let mut got = None;
+        probe_many_with_token(
+            &client,
+            &[("test", &args)],
+            &token,
+            Instant::now() + Duration::from_secs(5),
+            &mut |_, r| got = Some(r),
+        )
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(got.unwrap().unwrap()["len"], expected_len);
+    }
+
+    #[test]
+    fn lock_files_and_is_running_reject_links() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let db = state.join("memory.db");
+        let endpoint = endpoint_name(&db);
+
+        let link_dir = |link: &Path, target: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, link).unwrap();
+            #[cfg(windows)]
+            {
+                let out = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "mklink /J failed: {out:?}");
+            }
+        };
+
+        // Linked state dir is rejected by lock_single_instance, records_lock, and is_running.
+        link_dir(&state, &outside);
+        let outside_lock = outside.join(format!("{endpoint}.lock"));
+        let held = footnote_core::state::open_lock_file(&outside_lock).unwrap();
+        held.try_lock().unwrap();
+        let _guard = FileUnlockGuard(held);
+        assert!(lock_single_instance(&state, &endpoint).is_err());
+        assert!(records_lock(&state).is_err());
+        assert!(!is_running(&state, &db));
+
+        // Direct file symlink (when supported by OS privileges) is also rejected.
+        let real_state = t.path().join("real-state");
+        std::fs::create_dir_all(&real_state).unwrap();
+        let sym_lock = real_state.join(format!("{endpoint}.lock"));
+        let sym_records = real_state.join("daemon.records.lock");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside_lock, &sym_lock).is_ok()
+            && std::os::unix::fs::symlink(outside.join("r.lock"), &sym_records).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside_lock, &sym_lock).is_ok()
+            && std::os::windows::fs::symlink_file(outside.join("r.lock"), &sym_records).is_ok();
+        if linked {
+            assert!(lock_single_instance(&real_state, &endpoint).is_err());
+            assert!(records_lock(&real_state).is_err());
+            assert!(!is_running(&real_state, &db));
+        }
     }
 }

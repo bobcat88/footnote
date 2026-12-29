@@ -6,6 +6,7 @@
 
 use crate::query::is_test_caller;
 use crate::read::GuardCtx;
+use crate::unbuilt_variants::skip_rust_string_at;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -103,6 +104,8 @@ pub(crate) struct CachedFile {
     serde_clap_fns: Option<HashSet<String>>,
     /// Rust function names referenced in `wrap_pyfunction!(...)`.
     wrap_pyfns: Option<HashSet<String>>,
+    /// Local identifiers imported from `next/font/*`.
+    next_font_loaders: Option<HashSet<String>>,
 }
 
 impl CachedFile {
@@ -118,6 +121,7 @@ impl CachedFile {
             line_starts,
             serde_clap_fns: None,
             wrap_pyfns: None,
+            next_font_loaders: None,
         }
     }
 
@@ -146,6 +150,28 @@ impl CachedFile {
     pub(crate) fn wrap_pyfunction_names(&mut self) -> &HashSet<String> {
         self.wrap_pyfns
             .get_or_insert_with(|| extract_wrap_pyfunctions(&self.text))
+    }
+
+    /// Whether `line_1based` declares `name` initialized by calling a `next/font/*` loader
+    /// (e.g. `const inter = Inter({ subsets: ["latin"] });`).
+    pub(crate) fn is_next_font_decl(&mut self, line_1based: i64, name: &str) -> bool {
+        let loaders = self
+            .next_font_loaders
+            .get_or_insert_with(|| extract_next_font_loaders(&self.text));
+        if loaders.is_empty() || line_1based < 1 || !is_ident_str(name) {
+            return false;
+        }
+        let idx = (line_1based - 1) as usize;
+        let Some(&start) = self.line_starts.get(idx) else {
+            return false;
+        };
+        let end = self
+            .line_starts
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        let line = self.text[start..end].trim_end_matches(['\r', '\n']);
+        line_declares_font_loader(line, name, loaders)
     }
 }
 
@@ -215,26 +241,6 @@ fn last_rust_path_segment(raw: &str) -> Option<&str> {
     is_ident_str(seg).then_some(seg)
 }
 
-/// If `src[i]` starts a double-quoted Rust string literal, return the byte index just past its
-/// closing `"`.
-fn skip_double_quoted(src: &[u8], i: usize) -> Option<usize> {
-    if src[i] != b'"' {
-        return None;
-    }
-    let mut j = i + 1;
-    while j < src.len() {
-        if src[j] == b'\\' {
-            j += 2;
-            continue;
-        }
-        if src[j] == b'"' {
-            return Some(j + 1);
-        }
-        j += 1;
-    }
-    Some(src.len())
-}
-
 /// If `src[i]` starts a single-character Rust literal (`'x'` or `'\x'`), return the byte index
 /// just past its closing quote. Leaves lifetimes like `'a` returning `None`.
 fn skip_char_literal(src: &[u8], i: usize) -> Option<usize> {
@@ -261,7 +267,7 @@ fn rust_code_bytes(line: &str) -> Vec<u8> {
         if b == b'/' && i + 1 < src.len() && src[i + 1] == b'/' {
             break;
         }
-        if let Some(next) = skip_double_quoted(src, i) {
+        if let Some(next) = skip_rust_string_at(src, i) {
             i = next;
             continue;
         }
@@ -380,14 +386,18 @@ fn line_has_pyo3_attr(line: &str, names: &[&str]) -> bool {
     })
 }
 
-/// Whether `#[pymodule]` or `#[pyfunction]` appears immediately above `line_1based`.
+/// Whether `#[pymodule]`, `#[pymodule_init]`, or `#[pyfunction]` appears immediately above `line_1based`.
 pub(crate) fn has_pyo3_fn_attr(file: &CachedFile, line_1based: i64) -> bool {
     rust_attr_lines_above(file, line_1based, MAX_ATTR_LINES)
         .iter()
-        .any(|l| line_has_pyo3_attr(l, &["pymodule", "pyfunction"]))
+        .any(|l| line_has_pyo3_attr(l, &["pymodule", "pymodule_init", "pyfunction"]))
 }
 
 struct EnclosingBlock {
+    /// 1-based line of the block's opening `{`.
+    open_line: i64,
+    /// Byte offset of the block's opening `{` within `open_line`.
+    open_col: usize,
     /// 1-based line where the block's declaration starts (used to inspect attributes above it).
     header_line: i64,
     /// Normalized header text preceding `{`.
@@ -396,13 +406,34 @@ struct EnclosingBlock {
 
 /// Locate the immediate enclosing Rust `{ ... }` block above `line_1based`.
 fn enclosing_block(file: &CachedFile, line_1based: i64) -> Option<EnclosingBlock> {
-    let mut cur = line_1based - 1;
+    enclosing_block_before(file, line_1based, None)
+}
+
+/// Locate the immediate enclosing Rust `{ ... }` block strictly before `line_1based` (or before
+/// byte offset `col_limit` on `line_1based` when given).
+fn enclosing_block_before(
+    file: &CachedFile,
+    line_1based: i64,
+    col_limit: Option<usize>,
+) -> Option<EnclosingBlock> {
+    let mut cur = if col_limit.is_some() {
+        line_1based
+    } else {
+        line_1based - 1
+    };
     let min_line = (cur - MAX_ENCLOSING_SCAN_LINES).max(1);
     let mut depth = 0i32;
     let mut open_pos: Option<(i64, usize)> = None;
     while cur >= min_line {
         let raw = file.line(cur)?;
-        let code = rust_code_bytes(raw);
+        let slice = if cur == line_1based
+            && let Some(limit) = col_limit
+        {
+            &raw[..limit.min(raw.len())]
+        } else {
+            raw
+        };
+        let code = rust_code_bytes(slice);
         for (idx, &b) in code.iter().enumerate().rev() {
             if b == b'}' {
                 depth += 1;
@@ -449,7 +480,7 @@ fn enclosing_block(file: &CachedFile, line_1based: i64) -> Option<EnclosingBlock
             .find(|b| !b.is_ascii_whitespace())
             .copied();
         if trimmed.starts_with("#[")
-            || matches!(last_code, Some(b';' | b'}'))
+            || matches!(last_code, Some(b';' | b'}' | b'{'))
             || line_closes_attribute(file, hcur)
         {
             break;
@@ -461,6 +492,8 @@ fn enclosing_block(file: &CachedFile, line_1based: i64) -> Option<EnclosingBlock
     parts.reverse();
     let header = parts.join(" ");
     Some(EnclosingBlock {
+        open_line,
+        open_col,
         header_line,
         header,
     })
@@ -606,9 +639,18 @@ pub(crate) fn enclosing_derived_field_trait(
     file: &CachedFile,
     line_1based: i64,
 ) -> Option<&'static str> {
-    let block = enclosing_block(file, line_1based)?;
+    let mut block = enclosing_block(file, line_1based)?;
     if !matches!(header_keyword(&block.header), Some("struct" | "enum")) {
-        return None;
+        // Climb from an enum struct variant `Variant { ... }` to its enclosing `enum` header.
+        let (climb_line, climb_col) = if block.header_line < block.open_line {
+            (block.header_line, None)
+        } else {
+            (block.open_line, Some(block.open_col))
+        };
+        block = enclosing_block_before(file, climb_line, climb_col)?;
+        if header_keyword(&block.header) != Some("enum") {
+            return None;
+        }
     }
     let attrs = rust_attr_lines_above(file, block.header_line, MAX_ATTR_LINES).join(" ");
     let mut rest = attrs.as_str();
@@ -626,7 +668,7 @@ pub(crate) fn enclosing_derived_field_trait(
     None
 }
 
-/// Advance past a `//` comment, char literal, or `"..."` string while iterating attribute text.
+/// Advance past a `//` comment, char literal, or Rust string literal while iterating attribute text.
 fn skip_rust_comments_to_attr(src: &[u8], start: usize) -> Option<(usize, usize)> {
     let mut i = start;
     while i < src.len() {
@@ -640,7 +682,7 @@ fn skip_rust_comments_to_attr(src: &[u8], start: usize) -> Option<(usize, usize)
             i = next;
             continue;
         }
-        if let Some(next) = skip_double_quoted(src, i) {
+        if let Some(next) = skip_rust_string_at(src, i) {
             i = next;
             continue;
         }
@@ -653,7 +695,7 @@ fn skip_rust_comments_to_attr(src: &[u8], start: usize) -> Option<(usize, usize)
                     j = next;
                     continue;
                 }
-                if let Some(next) = skip_double_quoted(src, j) {
+                if let Some(next) = skip_rust_string_at(src, j) {
                     j = next;
                     continue;
                 }
@@ -674,8 +716,56 @@ fn skip_rust_comments_to_attr(src: &[u8], start: usize) -> Option<(usize, usize)
     None
 }
 
+/// Extract the inner text of a regular (`"..."`) or raw (`r"..."`, `r#"..."#`) Rust string literal
+/// at the start of `s`.
+fn parse_rust_str_literal(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'"' {
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some(&s[1..i]);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    if bytes[0] == b'r' {
+        let mut hashes = 0usize;
+        let mut i = 1;
+        while i < bytes.len() && bytes[i] == b'#' {
+            hashes += 1;
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            return None;
+        }
+        let content_start = i + 1;
+        i = content_start;
+        while i < bytes.len() {
+            if bytes[i] == b'"'
+                && i + hashes < bytes.len()
+                && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+            {
+                return Some(&s[content_start..i]);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    None
+}
+
 /// Extract quoted function names from `default = "..."`, `serialize_with = "..."`,
-/// `deserialize_with = "..."`, and `with = "..."` inside `#[serde(...)]`, plus unquoted
+/// `deserialize_with = "..."`, `with = "..."`, and `skip_serializing_if = "..."` inside
+/// `#[serde(...)]` (including raw strings like `r"..."` and `r#"..."#`), plus unquoted
 /// `value_parser = <fn>` inside Rust attributes.
 fn extract_serde_clap_callbacks(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -694,7 +784,13 @@ fn extract_serde_clap_callbacks(text: &str) -> HashSet<String> {
             continue;
         }
         if body.contains("serde(") {
-            for key in ["default", "serialize_with", "deserialize_with", "with"] {
+            for key in [
+                "default",
+                "serialize_with",
+                "deserialize_with",
+                "with",
+                "skip_serializing_if",
+            ] {
                 let mut search = body;
                 while let Some(idx) = search.find(key) {
                     let prev_ok = idx == 0 || !is_ident_byte(search.as_bytes()[idx - 1]);
@@ -706,13 +802,10 @@ fn extract_serde_clap_callbacks(text: &str) -> HashSet<String> {
                     let Some(after_eq) = after_key.trim_start().strip_prefix('=') else {
                         continue;
                     };
-                    let Some(quoted) = after_eq.trim_start().strip_prefix('"') else {
+                    let Some(val) = parse_rust_str_literal(after_eq.trim_start()) else {
                         continue;
                     };
-                    let Some(end_q) = quoted.find('"') else {
-                        continue;
-                    };
-                    if let Some(name) = last_rust_path_segment(&quoted[..end_q]) {
+                    if let Some(name) = last_rust_path_segment(val) {
                         out.insert(name.to_string());
                     }
                 }
@@ -760,7 +853,7 @@ fn extract_wrap_pyfunctions(text: &str) -> HashSet<String> {
             i = next;
             continue;
         }
-        if let Some(next) = skip_double_quoted(src, i) {
+        if let Some(next) = skip_rust_string_at(src, i) {
             i = next;
             continue;
         }
@@ -1058,42 +1151,848 @@ fn extract_patch_targets(text: &str, out: &mut HashSet<String>) {
     }
 }
 
-/// Scan indexed Python test files (bounded by count and total bytes) for `unittest.mock.patch`
-/// string targets. Returns an empty set immediately when `cache` has no root.
-pub(crate) fn scan_python_mock_patches(c: &Connection, cache: &SourceCache<'_>) -> HashSet<String> {
-    let mut targets = HashSet::new();
+/// Strip `//` and `/* ... */` JS/TS comments from a single line while tracking multi-line
+/// block comment state.
+fn strip_js_comments_line(line: &str, in_block: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if *in_block {
+            if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                *in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i + 1] == b'*' {
+                *in_block = true;
+                i += 2;
+                continue;
+            }
+        }
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Find the module specifier after `from` in a normalized JS/TS import statement, returning
+/// `(import_clause, module_path)`.
+fn split_import_from(stmt: &str) -> Option<(&str, &str)> {
+    let bytes = stmt.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            b'f' if depth == 0 && &bytes[i..i + 4] == b"from" => {
+                let prev_ok = i > 0 && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'}');
+                let after = stmt[i + 4..].trim_start();
+                let next_ok = bytes[i + 4..].len() > after.len()
+                    && matches!(after.as_bytes().first(), Some(b'"' | b'\''));
+                if prev_ok && next_ok {
+                    let quote = after.as_bytes()[0];
+                    let rest = &after[1..];
+                    let end = rest.find(quote as char)?;
+                    return Some((stmt[..i].trim(), &rest[..end]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse one normalized `import ... from "next/font/..."` statement (without leading `import`).
+fn record_next_font_import(stmt: &str, out: &mut HashSet<String>) {
+    let Some((clause, mod_path)) = split_import_from(stmt) else {
+        return;
+    };
+    if !mod_path.starts_with("next/font/") {
+        return;
+    }
+    let clause = clause.trim();
+    if let Some(after_type) = clause.strip_prefix("type")
+        && after_type
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+    {
+        return;
+    }
+    if let Some(open) = clause.find('{') {
+        let default_part = clause[..open].trim().trim_end_matches(',').trim();
+        if is_ident_str(default_part) {
+            out.insert(default_part.to_string());
+        }
+        let inside = clause[open + 1..].split('}').next().unwrap_or("");
+        for item in inside.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if let Some(after_type) = item.strip_prefix("type")
+                && after_type
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace())
+            {
+                continue;
+            }
+            let local = item
+                .split_once(" as ")
+                .map_or(item, |(_, alias)| alias)
+                .trim();
+            if is_ident_str(local) {
+                out.insert(local.to_string());
+            }
+        }
+    } else {
+        let default_part = clause.split(',').next().unwrap_or("").trim();
+        if is_ident_str(default_part) {
+            out.insert(default_part.to_string());
+        }
+    }
+}
+
+/// Extract local loader names imported from `"next/font/..."` or `'next/font/...'`,
+/// including single-line and multi-line import clauses.
+fn extract_next_font_loaders(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if !text.contains("next/font/") {
+        return out;
+    }
+    const MAX_PENDING_IMPORT_LINES: usize = 16;
+    const MAX_PENDING_IMPORT_BYTES: usize = 4096;
+    let mut in_block = false;
+    let mut pending: Option<(String, usize)> = None;
+    for raw in text.lines() {
+        let clean = strip_js_comments_line(raw, &mut in_block);
+        let t = clean.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((ref mut buf, ref mut lines)) = pending {
+            *lines += 1;
+            if *lines > MAX_PENDING_IMPORT_LINES
+                || buf.len() + t.len() + 1 > MAX_PENDING_IMPORT_BYTES
+            {
+                pending = None;
+                continue;
+            }
+            buf.push(' ');
+            buf.push_str(t);
+            if split_import_from(buf).is_some()
+                && let Some((stmt, _)) = pending.take()
+            {
+                record_next_font_import(&stmt, &mut out);
+            } else if t.contains(';') {
+                pending = None;
+            }
+            continue;
+        }
+        let Some(after_import) = t
+            .strip_prefix("import")
+            .filter(|rest| rest.starts_with([' ', '\t', '{']))
+            .map(str::trim_start)
+        else {
+            continue;
+        };
+        // Completed side-effect import (`import "./foo"` / `import './foo'`) has no `from` clause.
+        if after_import.starts_with(['"', '\'']) {
+            continue;
+        }
+        if split_import_from(after_import).is_some() {
+            record_next_font_import(after_import, &mut out);
+        } else if !after_import.contains(';') && after_import.len() <= MAX_PENDING_IMPORT_BYTES {
+            pending = Some((after_import.to_string(), 1));
+        }
+    }
+    out
+}
+
+/// Advance past an optional TypeScript `: <type>` annotation starting at `s[pos]`, stopping at
+/// the top-level `=` initializer (rejecting `==`, `=>`, `,`, or `;`).
+fn skip_ts_annotation_to_eq(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b':' {
+        i += 1;
+        let (mut paren, mut brace, mut bracket, mut angle) = (0i32, 0i32, 0i32, 0i32);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => paren += 1,
+                b')' if paren > 0 => paren -= 1,
+                b'{' => brace += 1,
+                b'}' if brace > 0 => brace -= 1,
+                b'[' => bracket += 1,
+                b']' if bracket > 0 => bracket -= 1,
+                b'<' => angle += 1,
+                b'>' if angle > 0 && !(i > 0 && matches!(bytes[i - 1], b'-' | b'=')) => angle -= 1,
+                b'=' if paren == 0 && brace == 0 && bracket == 0 && angle == 0 => break,
+                b';' | b',' if paren == 0 && brace == 0 && bracket == 0 && angle == 0 => {
+                    return None;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    if i >= bytes.len() || bytes[i] != b'=' {
+        return None;
+    }
+    if i + 1 < bytes.len() && matches!(bytes[i + 1], b'=' | b'>') {
+        return None;
+    }
+    Some(i + 1)
+}
+
+/// Whether `line` specifically initializes `name` via `= <loader>(` for a `next/font/*` loader
+/// (so multiple declarations on the same line do not share evidence).
+fn line_declares_font_loader(line: &str, name: &str, loaders: &HashSet<String>) -> bool {
+    let bytes = line.as_bytes();
+    let (mut paren, mut brace, mut bracket) = (0i32, 0i32, 0i32);
+    let mut last_sig_byte: Option<u8> = None;
+    let mut prev_word: Option<&str> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            last_sig_byte = Some(quote);
+            prev_word = None;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if is_ident_byte(b) {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &line[start..i];
+            let ctx_ok = matches!(last_sig_byte, None | Some(b';' | b','))
+                || matches!(prev_word, Some("const" | "let" | "var"));
+            if paren == 0
+                && brace == 0
+                && bracket == 0
+                && word == name
+                && ctx_ok
+                && let Some(rhs_start) = skip_ts_annotation_to_eq(bytes, i)
+            {
+                let rhs = line[rhs_start..].trim_start();
+                let end = rhs
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rhs.len());
+                let callee = &rhs[..end];
+                if loaders.contains(callee) && rhs[end..].trim_start().starts_with('(') {
+                    return true;
+                }
+            }
+            last_sig_byte = Some(bytes[i - 1]);
+            prev_word = Some(word);
+            continue;
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' if paren > 0 => paren -= 1,
+            b'{' => brace += 1,
+            b'}' if brace > 0 => brace -= 1,
+            b'[' => bracket += 1,
+            b']' if bracket > 0 => bracket -= 1,
+            _ => {}
+        }
+        last_sig_byte = Some(b);
+        prev_word = None;
+        i += 1;
+    }
+    false
+}
+
+/// Leading indentation width in a Python line (spaces = 1, tabs = 4).
+fn py_leading_indent(line: &str) -> usize {
+    let mut width = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => width += 1,
+            b'\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+/// Whether `line_1based` sits directly inside a Python `class` body (indented under `class ...`
+/// without an intervening `def` / `async def` at a smaller indent).
+pub(crate) fn is_in_python_class(file: &CachedFile, line_1based: i64) -> bool {
+    let Some(cur_line) = file.line(line_1based) else {
+        return false;
+    };
+    let cur_indent = py_leading_indent(cur_line);
+    if cur_indent == 0 {
+        return false;
+    }
+    let mut target_indent = cur_indent;
+    let mut cur = line_1based - 1;
+    while cur >= 1 {
+        let Some(raw) = file.line(cur) else {
+            break;
+        };
+        let t = raw.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            cur -= 1;
+            continue;
+        }
+        let ind = py_leading_indent(raw);
+        if ind < target_indent {
+            if let Some(after) = t.strip_prefix("class")
+                && after
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| matches!(b, b' ' | b'\t' | b':' | b'('))
+            {
+                return true;
+            }
+            if t.starts_with("def ")
+                || t.starts_with("def\t")
+                || t.starts_with("async def ")
+                || t.starts_with("async def\t")
+            {
+                return false;
+            }
+            if ind == 0 {
+                return false;
+            }
+            target_indent = ind;
+        }
+        cur -= 1;
+    }
+    false
+}
+
+/// Python implicit references gathered in one bounded scan across indexed `.py` files.
+#[derive(Default)]
+pub(crate) struct PythonImplicitRefs {
+    /// Targets named in `unittest.mock.patch(...)` / `patch.object(...)` in test files.
+    pub(crate) mock_patched: HashSet<String>,
+    /// Function/method leaf names passed as `target=<name>` keyword arguments in prod files.
+    pub(crate) callback_targets: HashSet<String>,
+    /// Method names called via `self.<name>(` or `cls.<name>(` in prod files.
+    pub(crate) self_method_calls: HashSet<String>,
+}
+
+/// Mask `#` comments and single/triple-quoted string literals on a Python line, tracking
+/// multi-line triple-quote state across lines.
+fn py_code_bytes_multiline(line: &str, in_triple: &mut Option<u8>) -> Vec<u8> {
+    let src = line.as_bytes();
+    let mut out = vec![b' '; src.len()];
+    let mut i = 0;
+    while i < src.len() {
+        if let Some(q) = *in_triple {
+            if i + 2 < src.len() && src[i] == q && src[i + 1] == q && src[i + 2] == q {
+                *in_triple = None;
+                i += 3;
+            } else if src[i] == b'\\' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let b = src[i];
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            if i + 2 < src.len() && src[i + 1] == b && src[i + 2] == b {
+                *in_triple = Some(b);
+                i += 3;
+                continue;
+            }
+            let quote = b;
+            i += 1;
+            while i < src.len() {
+                if src[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if src[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out[i] = b;
+        i += 1;
+    }
+    out
+}
+
+/// Extract `target=<callback>` keyword arguments (only inside a call context) and
+/// `self.<method>(` / `cls.<method>(` calls from non-test Python source text.
+fn extract_py_callbacks_and_self_calls(
+    text: &str,
+    callback_targets: &mut HashSet<String>,
+    self_method_calls: &mut HashSet<String>,
+) {
+    let mut in_triple = None;
+    let mut paren_depth = 0usize;
+    let mut last_sig_byte: Option<u8> = None;
+    for line in text.lines() {
+        let has_target = line.contains("target");
+        let has_recv = line.contains("self.") || line.contains("cls.");
+        let has_paren = line.contains('(') || line.contains(')');
+        if in_triple.is_none()
+            && paren_depth == 0
+            && !has_target
+            && !has_recv
+            && !has_paren
+            && !line.contains("\"\"\"")
+            && !line.contains("'''")
+        {
+            continue;
+        }
+        let code = py_code_bytes_multiline(line, &mut in_triple);
+        let len = code.len();
+        let mut i = 0;
+        while i < len {
+            let prev_ident = i > 0 && is_ident_byte(code[i - 1]);
+            // `target=<ident>` or `target=<obj>.<ident>` only as a keyword arg inside parens
+            // (preceded by `(` or `,`, not `==`/`!=`/`<=`/`>=`, not followed by `(`).
+            if paren_depth > 0
+                && matches!(last_sig_byte, Some(b'(' | b','))
+                && !prev_ident
+                && code[i..].starts_with(b"target")
+                && (i + 6 == len || !is_ident_byte(code[i + 6]))
+            {
+                let mut j = i + 6;
+                while j < len && matches!(code[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < len && code[j] == b'=' && !(j + 1 < len && code[j + 1] == b'=') {
+                    j += 1;
+                    while j < len && matches!(code[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    let expr_start = j;
+                    while j < len && (is_ident_byte(code[j]) || code[j] == b'.') {
+                        j += 1;
+                    }
+                    if j > expr_start {
+                        let mut k = j;
+                        while k < len && matches!(code[k], b' ' | b'\t') {
+                            k += 1;
+                        }
+                        if !(k < len && code[k] == b'(') {
+                            let expr = &line[expr_start..j];
+                            if let Some(leaf) = expr.rsplit('.').next()
+                                && is_ident_str(leaf)
+                                && !matches!(leaf, "None" | "True" | "False" | "lambda")
+                            {
+                                callback_targets.insert(leaf.to_string());
+                            }
+                        }
+                    }
+                    for &b in &code[i..j] {
+                        if !b.is_ascii_whitespace() {
+                            last_sig_byte = Some(b);
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            // `self.<method>(` or `cls.<method>(`
+            let recv_len = if !prev_ident && (i == 0 || code[i - 1] != b'.') {
+                if code[i..].starts_with(b"self.") {
+                    5
+                } else if code[i..].starts_with(b"cls.") {
+                    4
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if recv_len > 0 {
+                let name_start = i + recv_len;
+                let mut j = name_start;
+                while j < len && is_ident_byte(code[j]) {
+                    j += 1;
+                }
+                if j > name_start {
+                    let mut k = j;
+                    while k < len && matches!(code[k], b' ' | b'\t') {
+                        k += 1;
+                    }
+                    if k < len && code[k] == b'(' {
+                        self_method_calls.insert(line[name_start..j].to_string());
+                    }
+                }
+                for &b in &code[i..j] {
+                    if !b.is_ascii_whitespace() {
+                        last_sig_byte = Some(b);
+                    }
+                }
+                i = j;
+                continue;
+            }
+            let b = code[i];
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            if !b.is_ascii_whitespace() {
+                last_sig_byte = Some(b);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Scan indexed Python files (bounded by independent count and byte budgets for test vs. prod)
+/// for `unittest.mock.patch` targets in test files, and `target=` callbacks plus
+/// `self`/`cls.<method>()` calls in prod files. Returns empty sets immediately when `cache` has
+/// no root.
+pub(crate) fn scan_python_implicit_refs(
+    c: &Connection,
+    cache: &SourceCache<'_>,
+) -> PythonImplicitRefs {
+    scan_python_implicit_refs_with_budget(c, cache, MAX_MOCK_SCAN_FILES, MAX_MOCK_SCAN_BYTES)
+}
+
+fn scan_python_implicit_refs_with_budget(
+    c: &Connection,
+    cache: &SourceCache<'_>,
+    max_files: usize,
+    max_bytes: usize,
+) -> PythonImplicitRefs {
+    let mut refs = PythonImplicitRefs::default();
     if !cache.has_root() {
-        return targets;
+        return refs;
     }
     let Ok(mut stmt) = c.prepare("SELECT path FROM files WHERE path LIKE '%.py' ORDER BY path")
     else {
-        return targets;
+        return refs;
     };
     let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-        return targets;
+        return refs;
     };
-    let mut scanned_files = 0usize;
-    let mut scanned_bytes = 0usize;
+    let mut scanned_test_files = 0usize;
+    let mut scanned_prod_files = 0usize;
+    let mut scanned_test_bytes = 0usize;
+    let mut scanned_prod_bytes = 0usize;
     for row in rows.flatten() {
-        if scanned_files >= MAX_MOCK_SCAN_FILES {
+        let test_done = scanned_test_files >= max_files || scanned_test_bytes >= max_bytes;
+        let prod_done = scanned_prod_files >= max_files || scanned_prod_bytes >= max_bytes;
+        if test_done && prod_done {
             break;
         }
         let path = row.replace('\\', "/");
-        if !is_test_caller(&path, "<top-level>", "file", None) {
+        let is_test = is_test_caller(&path, "<top-level>", "file", None);
+        if is_test {
+            if test_done {
+                continue;
+            }
+        } else if prod_done {
             continue;
         }
         let Some((text, bytes)) = cache.read_uncached(&path) else {
             continue;
         };
-        scanned_files += 1;
-        scanned_bytes = scanned_bytes.saturating_add(bytes);
-        if scanned_bytes > MAX_MOCK_SCAN_BYTES {
-            break;
+        if is_test {
+            scanned_test_bytes = scanned_test_bytes.saturating_add(bytes);
+            if scanned_test_bytes > max_bytes {
+                continue;
+            }
+            scanned_test_files += 1;
+            if text.contains("patch") {
+                extract_patch_targets(&text, &mut refs.mock_patched);
+            }
+        } else {
+            scanned_prod_bytes = scanned_prod_bytes.saturating_add(bytes);
+            if scanned_prod_bytes > max_bytes {
+                continue;
+            }
+            scanned_prod_files += 1;
+            if text.contains("target") || text.contains("self.") || text.contains("cls.") {
+                extract_py_callbacks_and_self_calls(
+                    &text,
+                    &mut refs.callback_targets,
+                    &mut refs.self_method_calls,
+                );
+            }
         }
-        if !text.contains("patch") {
-            continue;
-        }
-        extract_patch_targets(&text, &mut targets);
     }
-    targets
+    refs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_strings_do_not_hide_serde_clap_or_pyo3_callbacks() {
+        let src = r##"
+const WIN: &str = r"C:\";
+const QUOTE: &str = r#"say "hi""#;
+
+#[derive(Deserialize)]
+struct Cfg {
+    #[serde(default = "after_raw_default")]
+    a: u32,
+}
+
+#[derive(Parser)]
+struct Cli {
+    #[arg(value_parser = after_raw_parser)]
+    b: u32,
+}
+
+fn reg(m: &Bound<'_, PyModule>) {
+    let _ = r"C:\";
+    m.add_function(wrap_pyfunction!(after_raw_pyfn, m));
+}
+"##;
+        let serde_clap = extract_serde_clap_callbacks(src);
+        assert!(
+            serde_clap.contains("after_raw_default"),
+            "missing serde callback: {serde_clap:?}"
+        );
+        assert!(
+            serde_clap.contains("after_raw_parser"),
+            "missing clap callback: {serde_clap:?}"
+        );
+
+        let pyfns = extract_wrap_pyfunctions(src);
+        assert!(
+            pyfns.contains("after_raw_pyfn"),
+            "missing wrap_pyfunction callback: {pyfns:?}"
+        );
+
+        // Raw string ending in `\` containing `}` must not leak brace characters.
+        let masked = rust_code_bytes(r#"let p = r"}\";"#);
+        assert!(!masked.contains(&b'}'), "{:?}", String::from_utf8(masked));
+    }
+
+    #[test]
+    fn enclosing_derived_field_trait_climbs_from_struct_variant_to_enum() {
+        let src = r#"
+#[derive(Debug, Deserialize)]
+enum Event {
+    Unit,
+    Tuple(u8),
+    First {
+        one: u8,
+    },
+    Filler1,
+    Filler2,
+    Filler3,
+    Filler4,
+    Filler5,
+    Filler6,
+
+    #[serde(rename = "big")]
+    Big {
+        alpha: u32,
+        beta: u32,
+    },
+}
+
+enum Plain {
+    #[doc = "plain"]
+    Variant {
+        plain_field: u32,
+    },
+}
+
+fn helper() {
+    let local = 1;
+}
+"#;
+        let file = CachedFile::from_text(src.to_string());
+        let line_of = |needle: &str| -> i64 {
+            src.lines().position(|l| l.contains(needle)).expect(needle) as i64 + 1
+        };
+
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("one: u8")),
+            Some("Deserialize")
+        );
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("alpha: u32")),
+            Some("Deserialize")
+        );
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("beta: u32")),
+            Some("Deserialize")
+        );
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("plain_field: u32")),
+            None
+        );
+        assert_eq!(
+            enclosing_derived_field_trait(&file, line_of("let local = 1")),
+            None
+        );
+    }
+
+    #[test]
+    fn serde_raw_string_callbacks_are_extracted() {
+        let src = r###"
+#[derive(Deserialize)]
+struct Cfg {
+    #[serde(default = r"default_fn")]
+    a: u32,
+    #[serde(deserialize_with = r#"some_mod::parse_val"#)]
+    b: u32,
+    #[serde(skip_serializing_if = r##"nested::is_zero"##)]
+    c: u32,
+}
+"###;
+        let found = extract_serde_clap_callbacks(src);
+        assert!(found.contains("default_fn"), "{found:?}");
+        assert!(found.contains("parse_val"), "{found:?}");
+        assert!(found.contains("is_zero"), "{found:?}");
+    }
+
+    #[test]
+    fn prod_python_byte_budget_does_not_starve_test_mock_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        // Alphabetically earlier prod file exceeds the byte budget on its own.
+        std::fs::write(dir.path().join("src/aaa_big.py"), "x = 1\n".repeat(40)).unwrap();
+        std::fs::write(
+            dir.path().join("tests/test_mock.py"),
+            "patch('pkg.mocked_fn')\n",
+        )
+        .unwrap();
+
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "
+            CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL);
+            INSERT INTO files(id, path) VALUES
+                (1, 'src/aaa_big.py'),
+                (2, 'tests/test_mock.py');
+            ",
+        )
+        .unwrap();
+
+        let cache = SourceCache::new(Some(dir.path()));
+        let refs = scan_python_implicit_refs_with_budget(&c, &cache, 10, 64);
+        assert!(
+            refs.mock_patched.contains("mocked_fn"),
+            "test mock scan was starved by prod budget: {:?}",
+            refs.mock_patched
+        );
+    }
+
+    #[test]
+    fn next_font_multiline_import_and_same_line_binding() {
+        let src = r#"
+/*
+import { FakeFont } from "next/font/google";
+*/
+import {
+  Inter,
+  // aliased font
+  Roboto_Mono as MonoFont,
+  type NextFont,
+} from "next/font/google";
+import localFont, {
+  type NextFontWithVariable,
+} from 'next/font/local';
+const inter = Inter({ subsets: ['latin'] }), other = makeOther();
+const typed: { className: string } = MonoFont({ subsets: ['latin'] });
+const custom = localFont({ src: './f.woff2' });
+"#;
+        let loaders = extract_next_font_loaders(src);
+        assert!(loaders.contains("Inter"), "{loaders:?}");
+        assert!(loaders.contains("MonoFont"), "{loaders:?}");
+        assert!(loaders.contains("localFont"), "{loaders:?}");
+        assert!(!loaders.contains("FakeFont"), "{loaders:?}");
+        assert!(!loaders.contains("NextFont"), "{loaders:?}");
+        assert!(!loaders.contains("NextFontWithVariable"), "{loaders:?}");
+
+        let same_line = "const inter = Inter({ subsets: ['latin'] }), other = makeOther();";
+        assert!(line_declares_font_loader(same_line, "inter", &loaders));
+        assert!(!line_declares_font_loader(same_line, "other", &loaders));
+
+        let typed = "const typed: { className: string } = MonoFont({ subsets: ['latin'] });";
+        assert!(line_declares_font_loader(typed, "typed", &loaders));
+
+        let nested = "const dead = wrap(inter = Inter({}));";
+        assert!(!line_declares_font_loader(nested, "dead", &loaders));
+        assert!(!line_declares_font_loader(nested, "inter", &loaders));
+    }
+
+    #[test]
+    fn python_callback_target_requires_call_context() {
+        let src = r#"
+target = _assigned
+if target == _compared:
+    pass
+if target != _neq:
+    pass
+threading.Thread(target=_single_arg).start()
+threading.Thread(
+    name="w",
+    # comment keeps paren context
+    target=_multi_arg,
+).start()
+"#;
+        let mut callbacks = HashSet::new();
+        let mut self_calls = HashSet::new();
+        extract_py_callbacks_and_self_calls(src, &mut callbacks, &mut self_calls);
+        assert!(callbacks.contains("_single_arg"), "{callbacks:?}");
+        assert!(callbacks.contains("_multi_arg"), "{callbacks:?}");
+        assert!(!callbacks.contains("_assigned"), "{callbacks:?}");
+        assert!(!callbacks.contains("_compared"), "{callbacks:?}");
+        assert!(!callbacks.contains("_neq"), "{callbacks:?}");
+    }
 }

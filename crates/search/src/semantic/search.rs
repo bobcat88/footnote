@@ -1324,9 +1324,9 @@ fn build_answer(
         }
         let cand = &cands[*i];
         if cand.kind == 1 {
-            let mut v = record_map
-                .remove(&cand.id)
-                .ok_or_else(|| anyhow::Error::from(rusqlite::Error::QueryReturnedNoRows))?;
+            let Some(mut v) = record_map.remove(&cand.id) else {
+                continue;
+            };
             v["fusion_score"] = json!(score);
             if let Some(c) = cand.dense_cos
                 && c.is_finite()
@@ -3376,5 +3376,38 @@ mod tests {
         )
         .unwrap();
         println!("WROTE {}", out_path.display());
+    }
+
+    #[test]
+    fn build_answer_skips_deleted_records_and_fills_remaining_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&dir.path().join("mem.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(10,'fp10','{\"root_cause\":\"alive\"}','sha10','validated',1)",
+            [],
+        )
+        .unwrap();
+        let cands = vec![
+            Cand {
+                kind: 1,
+                id: 999, // concurrently deleted before get_batch
+                lex: None,
+                dense: None,
+                dense_cos: Some(0.9),
+            },
+            Cand {
+                kind: 1,
+                id: 10,
+                lex: None,
+                dense: None,
+                dense_cos: Some(0.8),
+            },
+        ];
+        let ranked = vec![(0, 2.0), (1, 1.0)];
+        let (hits, records) =
+            build_answer(&c, &ranked, &cands, &crate::records::Filters::default(), 2).unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["id"], json!(10));
     }
 }

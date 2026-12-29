@@ -1878,6 +1878,7 @@ fn path_map_translates_windows_host_paths_for_hook_and_mcp_code() {
     fs::create_dir(&state).unwrap();
     let repo = t.path().join("demo");
     fs::create_dir(&repo).unwrap();
+    common::init_git_repo(&repo);
     fs::write(repo.join("app.py"), "def greet():\n    return 42\n").unwrap();
 
     let map_spec = format!(r"C:\work\repos={}", t.path().display());

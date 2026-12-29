@@ -302,7 +302,12 @@ fn parse_toml_table_header(trimmed: &str, line_no: usize) -> Result<TomlTableHea
     Ok(TomlTableHeader { keys, is_array })
 }
 
-fn scan_toml_line_strings(line: &str, state: &mut TomlStringState, line_no: usize) -> Result<()> {
+fn scan_toml_line_strings(
+    line: &str,
+    state: &mut TomlStringState,
+    bracket_depth: &mut usize,
+    line_no: usize,
+) -> Result<()> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -401,6 +406,17 @@ fn scan_toml_line_strings(line: &str, state: &mut TomlStringState, line_no: usiz
                         i += rel_end + 1;
                     }
                 }
+                b'[' => {
+                    *bracket_depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    if *bracket_depth == 0 {
+                        bail!("TOML line {line_no}: unexpected ']'");
+                    }
+                    *bracket_depth -= 1;
+                    i += 1;
+                }
                 _ => {
                     if let Some(ch) = line[i..].chars().next() {
                         i += ch.len_utf8();
@@ -415,21 +431,22 @@ fn scan_toml_line_strings(line: &str, state: &mut TomlStringState, line_no: usiz
 fn scan_toml_lines(text: &str) -> Result<Vec<TomlLine<'_>>> {
     let mut lines = Vec::new();
     let mut state = TomlStringState::None;
+    let mut bracket_depth = 0usize;
     let mut offset = 0;
     for (idx, raw) in text.split_inclusive('\n').enumerate() {
         let line_no = idx + 1;
         let no_lf = raw.strip_suffix('\n').unwrap_or(raw);
         let content = no_lf.strip_suffix('\r').unwrap_or(no_lf);
-        let table_header = if state == TomlStringState::None {
+        let table_header = if state == TomlStringState::None && bracket_depth == 0 {
             let trimmed = content.trim_start_matches([' ', '\t']);
             if trimmed.starts_with('[') {
                 Some(parse_toml_table_header(trimmed, line_no)?)
             } else {
-                scan_toml_line_strings(content, &mut state, line_no)?;
+                scan_toml_line_strings(content, &mut state, &mut bracket_depth, line_no)?;
                 None
             }
         } else {
-            scan_toml_line_strings(content, &mut state, line_no)?;
+            scan_toml_line_strings(content, &mut state, &mut bracket_depth, line_no)?;
             None
         };
         lines.push(TomlLine {
@@ -440,7 +457,12 @@ fn scan_toml_lines(text: &str) -> Result<Vec<TomlLine<'_>>> {
         offset += raw.len();
     }
     match state {
-        TomlStringState::None => Ok(lines),
+        TomlStringState::None => {
+            if bracket_depth != 0 {
+                bail!("unterminated array in TOML config");
+            }
+            Ok(lines)
+        }
         TomlStringState::BasicMultiline => {
             bail!("unterminated multiline basic string in TOML config")
         }

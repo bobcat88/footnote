@@ -86,6 +86,64 @@ pub(super) struct Ctx {
     graph: OnceCell<(&'static str, Finding)>,
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SYSTEM_ALIASES: &[(&str, &str)] = &[
+    ("/var", "/private/var"),
+    ("/tmp", "/private/tmp"),
+    ("/etc", "/private/etc"),
+];
+
+#[cfg(any(target_os = "macos", test))]
+fn is_expected_alias_target(link_target: &Path, expected_canonical: &Path) -> bool {
+    link_target == expected_canonical
+        || expected_canonical
+            .strip_prefix("/")
+            .is_ok_and(|rel| link_target == rel)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_system_alias(
+    abs: &Path,
+    is_verified_alias: impl Fn(&Path, &Path) -> bool,
+) -> Option<PathBuf> {
+    for &(alias, canonical) in MACOS_SYSTEM_ALIASES {
+        let alias_path = Path::new(alias);
+        let canonical_path = Path::new(canonical);
+        if let Ok(rest) = abs.strip_prefix(alias_path)
+            && is_verified_alias(alias_path, canonical_path)
+        {
+            return Some(if rest.as_os_str().is_empty() {
+                canonical_path.to_path_buf()
+            } else {
+                canonical_path.join(rest)
+            });
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn is_verified_macos_alias(alias: &Path, expected_canonical: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(alias) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(link_target) = std::fs::read_link(alias) else {
+        return false;
+    };
+    is_expected_alias_target(&link_target, expected_canonical)
+}
+
+fn check_target_no_links(abs: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(resolved) = resolve_macos_system_alias(abs, is_verified_macos_alias) {
+        return footnote_core::no_links(&resolved);
+    }
+    footnote_core::no_links(abs)
+}
+
 impl Ctx {
     pub(super) fn open(target: &Path) -> Result<Self> {
         let abs: PathBuf = std::path::absolute(target)?.components().collect();
@@ -95,6 +153,7 @@ impl Ctx {
                 target.display()
             );
         }
+        check_target_no_links(&abs)?;
         if !abs.is_dir() {
             bail!("not a directory: {}", target.display());
         }
@@ -1154,5 +1213,61 @@ mod tests {
         assert_eq!(ctx.read_text("ok.txt").as_deref(), Some("hello world"));
         assert_eq!(ctx.read_text("subdir"), None);
         assert_eq!(ctx.read_text("linked/secret.txt"), None);
+    }
+
+    #[test]
+    fn resolve_macos_system_alias_only_rewrites_verified_prefixes() {
+        let always_verified = |_alias: &Path, _canonical: &Path| true;
+        let never_verified = |_alias: &Path, _canonical: &Path| false;
+
+        assert_eq!(
+            resolve_macos_system_alias(Path::new("/var/folders/x/repo"), always_verified),
+            Some(PathBuf::from("/private/var/folders/x/repo"))
+        );
+        assert_eq!(
+            resolve_macos_system_alias(Path::new("/tmp/repo"), always_verified),
+            Some(PathBuf::from("/private/tmp/repo"))
+        );
+        assert_eq!(
+            resolve_macos_system_alias(Path::new("/etc/app"), always_verified),
+            Some(PathBuf::from("/private/etc/app"))
+        );
+        assert_eq!(
+            resolve_macos_system_alias(Path::new("/var"), always_verified),
+            Some(PathBuf::from("/private/var"))
+        );
+        assert_eq!(
+            resolve_macos_system_alias(Path::new("/varnish/repo"), always_verified),
+            None
+        );
+        assert_eq!(
+            resolve_macos_system_alias(Path::new("/Users/dev/repo"), always_verified),
+            None
+        );
+        assert_eq!(
+            resolve_macos_system_alias(Path::new("/var/folders/x/repo"), never_verified),
+            None
+        );
+
+        assert!(is_expected_alias_target(
+            Path::new("private/var"),
+            Path::new("/private/var")
+        ));
+        assert!(is_expected_alias_target(
+            Path::new("/private/var"),
+            Path::new("/private/var")
+        ));
+        assert!(!is_expected_alias_target(
+            Path::new("/evil/var"),
+            Path::new("/private/var")
+        ));
+        assert!(!is_expected_alias_target(
+            Path::new("../private/var"),
+            Path::new("/private/var")
+        ));
+        assert!(!is_expected_alias_target(
+            Path::new("/private/tmp"),
+            Path::new("/private/var")
+        ));
     }
 }

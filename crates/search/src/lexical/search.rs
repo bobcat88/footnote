@@ -374,8 +374,15 @@ pub(super) fn tail_hits(
         tail.push((id, tokens(&indexed), tokens(&slug)));
     }
     let docs = searcher.total_num_docs()? + tail.len() as u64;
+    let has_url_terms =
+        open.segments.has_url_terms || tail.iter().any(|(_, _, url)| !url.is_empty());
+    let fields: &[(Field, bool)] = if has_url_terms {
+        &[(open.body, false), (open.url, true)]
+    } else {
+        &[(open.body, false)]
+    };
     let mut stats = Vec::new();
-    for (field, url_field) in [(open.body, false), (open.url, true)] {
+    for &(field, url_field) in fields {
         let count = searcher.total_num_tokens(field)?
             + tail
                 .iter()
@@ -880,6 +887,79 @@ mod tests {
         assert!(
             actual.iter().position(|(id, _)| *id == 3).unwrap()
                 < actual.iter().position(|(id, _)| *id == 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn tail_hits_scores_url_only_match_before_and_after_flush_on_url_free_index() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("pages");
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(
+            pages.join("urls.json"),
+            r#"{"2.md":"https://example.com/docs/guides/urlonlytoken/"}"#,
+        )
+        .unwrap();
+        let c = crate::store::open(&dir.path().join("tail_urls.db"), true).unwrap();
+        let index_dir = crate::lexical::dir_of(&c).unwrap();
+        let db_id = crate::lexical::db_identity(&c).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','memory:1','h1',1,'indexed','memory')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H1','1','alpha memory body')",
+            [],
+        )
+        .unwrap();
+        assert!(crate::lexical::sync(&c).unwrap().is_some());
+        let cached_before =
+            crate::lexical::find_cached(&index_dir, &None, db_id).expect("cached Open after sync");
+        assert_eq!(cached_before.built_seq, 1);
+        assert!(!cached_before.segments.has_url_terms);
+
+        // Source 2 introduces a URL slug while remaining in the un-flushed tail.
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,?1,?2,'h2',1,'indexed','utf8-v3')",
+            rusqlite::params![pages.to_str().unwrap(), pages.join("2.md").to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(2,'H2','1','plain guide text')",
+            [],
+        )
+        .unwrap();
+
+        let searcher = cached_before.reader.searcher();
+        let before = tail_hits(
+            &c,
+            (&cached_before, &searcher),
+            2,
+            "urlonlytoken",
+            10,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![2],
+            "first URL-bearing doc appended to populated URL-free index must match before flush"
+        );
+        drop(searcher);
+        drop(cached_before);
+
+        assert!(crate::lexical::sync(&c).unwrap().is_some());
+        let cached_after =
+            crate::lexical::find_cached(&index_dir, &None, db_id).expect("cached Open after flush");
+        assert!(cached_after.segments.has_url_terms);
+        let after = query_hits(&cached_after, "urlonlytoken", 10, None, None).unwrap();
+        assert_eq!(after.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![2]);
+        assert!(
+            (before[0].1 - after[0].1).abs() < 1e-4,
+            "score mismatch before={before:?} after={after:?}"
         );
     }
 }

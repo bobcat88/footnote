@@ -3,7 +3,7 @@
 use super::is_encrypted_conn;
 use anyhow::Result;
 use footnote_core::no_links;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use rusqlite::Connection;
 use std::{fs, path::Path};
 
@@ -103,13 +103,16 @@ fn try_clonefile(src: &Path, dst: &Path) -> Result<bool> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
+    // Defined in macOS <sys/clonefile.h>; not exported by the `libc` crate.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+
     let src_c = CString::new(src.as_os_str().as_bytes())
         .map_err(|_| anyhow::anyhow!("source path contains NUL byte: {}", src.display()))?;
     let dst_c = CString::new(dst.as_os_str().as_bytes())
         .map_err(|_| anyhow::anyhow!("destination path contains NUL byte: {}", dst.display()))?;
     // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings alive for the duration of
-    // the call, and `flags` is 0 (default clonefile semantics).
-    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    // the call, and `CLONE_NOFOLLOW` prevents cloning through a symlink at `src`.
+    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
     if rc == 0 {
         return Ok(true);
     }
@@ -136,18 +139,63 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+const fn wal_checkpoint_is_flushed(busy: i64, log: i64, checkpointed: i64) -> bool {
+    busy == 0 && log >= 0 && log == checkpointed
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn wal_is_empty_or_absent(src: &Path) -> bool {
+    let mut wal = src.as_os_str().to_os_string();
+    wal.push("-wal");
+    match fs::symlink_metadata(wal) {
+        Ok(meta) => meta.is_file() && meta.len() == 0,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn output_is_regular_file(output: &Path) -> bool {
+    fs::symlink_metadata(output).is_ok_and(|m| m.file_type().is_file())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn rollback_and_check_with(
+    c: &Connection,
+    rollback: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> Result<()> {
+    if c.is_autocommit() {
+        return Ok(());
+    }
+    let res = rollback(c);
+    if c.is_autocommit() {
+        return Ok(());
+    }
+    match res {
+        Ok(()) => anyhow::bail!("APFS backup rollback did not restore autocommit mode"),
+        Err(e) => Err(anyhow::Error::new(e)
+            .context("APFS backup rollback failed; connection remains in transaction")),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn rollback_and_check(c: &Connection) -> Result<()> {
+    rollback_and_check_with(c, |conn| conn.execute_batch("ROLLBACK"))
+}
+
 #[cfg(target_os = "macos")]
-pub(super) fn try_apfs_backup(c: &Connection, output: &Path) -> bool {
+fn try_apfs_backup_inner(c: &Connection, output: &Path) -> Result<bool> {
     if is_encrypted_conn(c) || !c.is_autocommit() {
-        return false;
+        return Ok(false);
     }
     let Some(src) = c.path().filter(|p| !p.is_empty()).map(Path::new) else {
-        return false;
+        return Ok(false);
     };
     if no_links(src).is_err() || no_links(output).is_err() {
-        return false;
+        return Ok(false);
     }
     // Flush WAL frames into the main DB file so a file-level clone is a complete snapshot.
+    // `wal_checkpoint(TRUNCATE)` returns (0, -1, -1) outside WAL mode, which must not pass.
     let checkpoint_ok = c
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
             Ok((
@@ -156,9 +204,130 @@ pub(super) fn try_apfs_backup(c: &Connection, output: &Path) -> bool {
                 r.get::<_, i64>(2)?,
             ))
         })
-        .is_ok_and(|(busy, log, checkpointed)| busy == 0 && log == checkpointed);
+        .is_ok_and(|(busy, log, checkpointed)| wal_checkpoint_is_flushed(busy, log, checkpointed));
     if !checkpoint_ok {
-        return false;
+        return Ok(false);
     }
-    clone_or_copy_file(src, output).is_ok()
+    // Hold an exclusive transaction across the empty-WAL check and clonefile so no writer
+    // can append WAL frames or modify main DB pages mid-clone.
+    if c.execute_batch("BEGIN EXCLUSIVE").is_err() {
+        return Ok(false);
+    }
+    // Call `try_clonefile` directly (never `clone_or_copy_file`'s `fs::copy` fallback) so
+    // non-APFS errors fall through to `store::backup`'s `create_new(true)` + online backup.
+    let cloned = wal_is_empty_or_absent(src) && matches!(try_clonefile(src, output), Ok(true));
+    if !cloned {
+        rollback_and_check(c)?;
+        return Ok(false);
+    }
+    if !output_is_regular_file(output) {
+        let _ = fs::remove_file(output);
+        rollback_and_check(c)?;
+        return Ok(false);
+    }
+    if c.execute_batch("COMMIT").is_err() {
+        let rollback = rollback_and_check(c);
+        let _ = fs::remove_file(output);
+        rollback?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn try_apfs_backup(c: &Connection, output: &Path) -> Result<bool> {
+    try_apfs_backup_inner(c, output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_checkpoint_is_flushed_rejects_rollback_busy_and_partial() {
+        assert!(wal_checkpoint_is_flushed(0, 0, 0));
+        assert!(wal_checkpoint_is_flushed(0, 4, 4));
+        assert!(!wal_checkpoint_is_flushed(0, -1, -1));
+        assert!(!wal_checkpoint_is_flushed(0, -1, 0));
+        assert!(!wal_checkpoint_is_flushed(1, 0, 0));
+        assert!(!wal_checkpoint_is_flushed(0, 4, 3));
+    }
+
+    #[test]
+    fn wal_is_empty_or_absent_checks_sidecar_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let wal = dir.path().join("store.db-wal");
+        assert!(wal_is_empty_or_absent(&db));
+
+        fs::write(&wal, []).unwrap();
+        assert!(wal_is_empty_or_absent(&db));
+
+        fs::write(&wal, [1_u8]).unwrap();
+        assert!(!wal_is_empty_or_absent(&db));
+    }
+
+    #[test]
+    fn output_is_regular_file_requires_existing_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("backup.db");
+        assert!(!output_is_regular_file(&file));
+
+        fs::write(&file, b"ok").unwrap();
+        assert!(output_is_regular_file(&file));
+
+        let sub = dir.path().join("dir");
+        fs::create_dir(&sub).unwrap();
+        assert!(!output_is_regular_file(&sub));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.db");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(!output_is_regular_file(&link));
+        }
+        #[cfg(windows)]
+        {
+            let link = dir.path().join("link.db");
+            if std::os::windows::fs::symlink_file(&file, &link).is_ok() {
+                assert!(!output_is_regular_file(&link));
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_and_check_restores_autocommit_and_reports_stuck_tx() {
+        let c = Connection::open_in_memory().unwrap();
+        assert!(c.is_autocommit());
+        rollback_and_check(&c).unwrap();
+        assert!(c.is_autocommit());
+
+        c.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .unwrap();
+        c.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(!c.is_autocommit());
+        rollback_and_check(&c).unwrap();
+        assert!(c.is_autocommit());
+
+        c.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let err = rollback_and_check_with(&c, |_| {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("simulated busy".into()),
+            ))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("rollback"), "unexpected error: {err}");
+        assert!(!c.is_autocommit());
+
+        let err = rollback_and_check_with(&c, |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("autocommit"), "unexpected error: {err}");
+        assert!(!c.is_autocommit());
+
+        rollback_and_check(&c).unwrap();
+        assert!(c.is_autocommit());
+    }
 }

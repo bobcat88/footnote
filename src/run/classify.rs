@@ -272,14 +272,12 @@ pub fn subcommand_of(cmd: &[String]) -> Option<&str> {
     };
     let mut args = cmd.iter().skip(1).peekable();
     while let Some(a) = args.next() {
-        if is_python
-            && a.starts_with('-')
-            && !a.starts_with("--")
-            && !a.starts_with("-W")
-            && !a.starts_with("-X")
-            && a[1..].contains('c')
-        {
-            return None;
+        if is_python && let Some(flag) = parse_python_short_flag(a) {
+            return match flag {
+                PythonShortFlag::Module(rest) if !rest.is_empty() => Some(rest),
+                PythonShortFlag::Module(_) => args.next().map(String::as_str),
+                PythonShortFlag::Code => None,
+            };
         }
         if bin == "make" && a == "-j" {
             if args
@@ -338,21 +336,41 @@ pub(super) fn classify_python_module(module: &str) -> CommandFamily {
     }
 }
 
+enum PythonShortFlag<'a> {
+    Module(&'a str),
+    Code,
+}
+
+fn parse_python_short_flag(arg: &str) -> Option<PythonShortFlag<'_>> {
+    let flags = arg.strip_prefix('-')?;
+    if flags.is_empty() || flags.starts_with('-') {
+        return None;
+    }
+    for (idx, ch) in flags.char_indices() {
+        match ch {
+            'W' | 'X' => return None,
+            'm' => return Some(PythonShortFlag::Module(&flags[idx + 1..])),
+            'c' => return Some(PythonShortFlag::Code),
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(super) fn classify_python_args(args: &[String]) -> CommandFamily {
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "-m" {
-            return args
-                .get(i + 1)
-                .map_or(CommandFamily::Generic, |m| classify_python_module(m));
+        if let Some(flag) = parse_python_short_flag(arg) {
+            return match flag {
+                PythonShortFlag::Module(rest) if !rest.is_empty() => classify_python_module(rest),
+                PythonShortFlag::Module(_) => args
+                    .get(i + 1)
+                    .map_or(CommandFamily::Generic, |m| classify_python_module(m)),
+                PythonShortFlag::Code => CommandFamily::Generic,
+            };
         }
-        if let Some(module) = arg.strip_prefix("-m")
-            && !module.is_empty()
-        {
-            return classify_python_module(module);
-        }
-        if arg == "-c" || arg.starts_with("-c") || arg == "-" {
+        if arg == "-" {
             return CommandFamily::Generic;
         }
         if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
@@ -462,11 +480,59 @@ mod subcommand_tests {
             None
         );
         assert_eq!(subcommand_of(&argv("python -uc \"print(1)\"")), None);
+        assert_eq!(subcommand_of(&argv("python -mc")), Some("c"));
+        assert_eq!(subcommand_of(&argv("python -um pytest")), Some("pytest"));
+        assert_eq!(subcommand_of(&argv("python -Bc test.py")), None);
+        assert_eq!(subcommand_of(&argv("python -cm")), None);
         assert_eq!(subcommand_of(&argv("python -m pytest")), Some("pytest"));
         assert_eq!(subcommand_of(&argv("pnpm -w test")), Some("test"));
         assert_eq!(subcommand_of(&argv("pnpm -w add left-pad")), Some("add"));
         assert_eq!(subcommand_of(&argv("npm -w pkg test")), Some("test"));
         assert_eq!(subcommand_of(&argv("make -j build")), Some("build"));
         assert_eq!(subcommand_of(&argv("make -j 4 build")), Some("build"));
+    }
+
+    #[test]
+    fn classify_python_args_handles_combined_short_flags() {
+        assert_eq!(
+            classify_command(&argv("python -uc test.py")),
+            CommandFamily::Generic
+        );
+        assert_eq!(
+            classify_command(&argv("python -Bc test.py")),
+            CommandFamily::Generic
+        );
+        assert_eq!(
+            classify_command(&argv("python -cm test.py")),
+            CommandFamily::Generic
+        );
+        assert_eq!(
+            classify_command(&argv("python -mc test.py")),
+            CommandFamily::Generic
+        );
+        assert_eq!(
+            classify_command(&argv("python -um pytest")),
+            CommandFamily::TestRunner
+        );
+        assert_eq!(
+            classify_command(&argv("python -um ruff")),
+            CommandFamily::Linter
+        );
+        assert_eq!(
+            classify_command(&argv("python -umpytest")),
+            CommandFamily::TestRunner
+        );
+        assert_eq!(
+            classify_command(&argv("python -W ignore -m pytest")),
+            CommandFamily::TestRunner
+        );
+        assert_eq!(
+            classify_command(&argv("python -Wmodule test.py")),
+            CommandFamily::TestRunner
+        );
+        assert_eq!(
+            classify_command(&argv("python -Xcheck test.py")),
+            CommandFamily::TestRunner
+        );
     }
 }

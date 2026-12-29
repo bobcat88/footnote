@@ -125,10 +125,25 @@ on_exit() {
       rm -f "${!log_var}" "${!log_var}.skipped" "${!log_var}.optional"
     fi
   done
+  if [[ -n ${FOOTNOTE_SKIP_LOG:-} ]]; then
+    rm -f "$FOOTNOTE_SKIP_LOG"
+  fi
   print_timings "$status"
   return "$status"
 }
 trap on_exit EXIT
+
+abs_native_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -aw "$1"
+  else
+    printf '%s/%s\n' "$(cd "$(dirname "$1")" && pwd)" "$(basename "$1")"
+  fi
+}
+
+FOOTNOTE_SKIP_LOG="$(mktemp)"
+FOOTNOTE_SKIP_LOG="$(abs_native_path "$FOOTNOTE_SKIP_LOG")"
+export FOOTNOTE_SKIP_LOG
 
 pick_python() {
   for cand in "$@"; do
@@ -208,10 +223,36 @@ stamp_passed() {
     printf '%s %s\n' "$GATE_TREE" "$MODE" >>"$(git rev-parse --git-common-dir)/footnote-gate-passed"
   fi
 }
+print_test_skips() {
+  [[ -n ${FOOTNOTE_SKIP_LOG:-} ]] || return 0
+  if [[ ! -f $FOOTNOTE_SKIP_LOG ]]; then
+    GATE_OPTIONAL=1
+    printf 'check.sh: skip log missing or not a regular file: %s\n' "$FOOTNOTE_SKIP_LOG" >&2
+    return 0
+  fi
+  if [[ ! -r $FOOTNOTE_SKIP_LOG ]]; then
+    GATE_OPTIONAL=1
+    printf 'check.sh: skip log unreadable: %s\n' "$FOOTNOTE_SKIP_LOG" >&2
+    return 0
+  fi
+  [[ -s $FOOTNOTE_SKIP_LOG ]] || return 0
+  if grep -q '^SKIP: ' "$FOOTNOTE_SKIP_LOG"; then
+    GATE_OPTIONAL=1
+  fi
+  if [[ $MODE == "full" && -n ${FOOTNOTE_LANG_CPP_PATH:-} ]] && grep -q 'lang-cpp plugin unavailable' "$FOOTNOTE_SKIP_LOG"; then
+    printf 'check.sh: --full built/configured lang-cpp plugin failed to load from %s\n' "$FOOTNOTE_LANG_CPP_PATH" >&2
+    record_failure lang-cpp 1
+  fi
+  local count
+  count="$(sort -u "$FOOTNOTE_SKIP_LOG" | wc -l | tr -d '[:space:]')"
+  printf 'check.sh: skipped tests / missing fixtures (%s):\n' "$count" >&2
+  sort -u "$FOOTNOTE_SKIP_LOG" | sed 's/^/  - /' >&2
+}
 finish_gate() {
   if [[ -n $GATE_TREE && $(git rev-parse 'HEAD^{tree}' 2>/dev/null || true) != "$GATE_TREE" ]]; then
     skip_mandatory "HEAD changed during the run, so the tree it started on was not what every step tested"
   fi
+  print_test_skips
   if [[ ${#FAILED_STEPS[@]} -gt 0 ]]; then
     print_failures
     return "${FAILED_CODES[0]}"
@@ -695,7 +736,52 @@ if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
   aux_pid=$!
 fi
 
+lang_cpp_lib_name() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) printf 'footnote_lang_cpp.dll\n' ;;
+    Darwin*) printf 'libfootnote_lang_cpp.dylib\n' ;;
+    *) printf 'libfootnote_lang_cpp.so\n' ;;
+  esac
+}
+
+# Build the standalone C++ grammar plugin for --full runs and expose it to tests via FOOTNOTE_LANG_CPP_PATH.
+export_lang_cpp_path() {
+  [[ -f crates/lang-cpp/Cargo.toml ]] || return 0
+  if [[ -n ${FOOTNOTE_LANG_CPP_PATH:-} ]]; then
+    if [[ -f $FOOTNOTE_LANG_CPP_PATH ]]; then
+      FOOTNOTE_LANG_CPP_PATH="$(abs_native_path "$FOOTNOTE_LANG_CPP_PATH")"
+      export FOOTNOTE_LANG_CPP_PATH
+      return 0
+    fi
+    printf 'check.sh: FOOTNOTE_LANG_CPP_PATH does not exist: %s\n' "$FOOTNOTE_LANG_CPP_PATH" >&2
+    record_failure lang-cpp 1
+    return 0
+  fi
+  local tdir lib_name candidate
+  lib_name="$(lang_cpp_lib_name)"
+  if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+    tdir="${CARGO_TARGET_DIR%/}"
+    tdir="${tdir%\\}"
+    candidate="${tdir}-ffi/release/$lib_name"
+  else
+    candidate="crates/lang-cpp/target/release/$lib_name"
+  fi
+  step lang-cpp
+  side_cargo ffi cargo_retry cargo build --locked --release --manifest-path crates/lang-cpp/Cargo.toml
+  if [[ -f $candidate ]]; then
+    FOOTNOTE_LANG_CPP_PATH="$(abs_native_path "$candidate")"
+    export FOOTNOTE_LANG_CPP_PATH
+  else
+    printf 'check.sh: crates/lang-cpp built library not found at %s\n' "$candidate" >&2
+    record_failure lang-cpp 1
+  fi
+}
+
 step tests
+if [[ $MODE == "full" ]]; then
+  export_lang_cpp_path
+  step tests
+fi
 if [[ $USE_NEXTEST -eq 1 ]]; then
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
     run_step tests cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all

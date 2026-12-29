@@ -153,14 +153,16 @@ export function Sidebar({ status, projects, inboxCounts, screen, go, collapsed, 
         );
       case "plugins":
         return item("plugins", Plug, entry.label);
-      case "projects":
+      case "projects": {
+        const projectList = Array.isArray(projects?.projects) ? projects.projects : null;
         return item(
           "projects",
           FolderGit2,
           entry.label,
-          <span className="n">{projects ? num(projects.projects.length) : ""}</span>,
-          projects ? `Projects · ${num(projects.projects.length)}` : "Projects",
+          <span className="n">{projectList ? num(projectList.length) : ""}</span>,
+          projectList ? `Projects · ${num(projectList.length)}` : "Projects",
         );
+      }
       default:
         return null;
     }

@@ -11,6 +11,7 @@ pub(super) const MAX_PRECHECK_INFLATE_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_PRECHECK_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILTER_CHAIN_LEN: usize = 4;
 const MAX_OBJSTM_OBJECTS: usize = 100_000;
+const MAX_CONTENT_OWNER_PAIRS: usize = 250_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PrecheckOutcome {
@@ -1442,9 +1443,15 @@ fn add_weighted_edge(
     from: u32,
     to: u32,
     count: usize,
-) {
+    remaining_edges: &mut usize,
+) -> bool {
+    if *remaining_edges == 0 {
+        return false;
+    }
+    *remaining_edges = remaining_edges.saturating_sub(1);
     let entry = weighted.entry(from).or_default().entry(to).or_insert(0);
     *entry = entry.saturating_add(count);
+    true
 }
 
 /// Resolve a `/XObject` name for `start` by checking `start`'s own `/XObject` map (when
@@ -1506,10 +1513,10 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
     let (objects, ambiguous_endobj) = scan_indirect_objects_checked(bytes);
     let mut obj_xobjects: HashMap<u32, HashMap<Vec<u8>, u32>> = HashMap::new();
     let mut dict_maps: HashMap<u32, HashMap<Vec<u8>, u32>> = HashMap::new();
-    let mut array_refs: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut indirect_xobj_refs: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut indirect_res_refs: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut content_owners: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut array_refs: HashMap<u32, Vec<(u32, usize)>> = HashMap::new();
+    let mut indirect_xobj_refs: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut indirect_res_refs: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut content_owners: HashMap<u32, HashMap<u32, usize>> = HashMap::new();
     let mut streams: Vec<(u32, &[u8], &[u8])> = Vec::new();
     let mut do_calls: HashMap<u32, HashMap<Vec<u8>, usize>> = HashMap::new();
     let mut remaining_total_bytes = MAX_PRECHECK_TOTAL_BYTES;
@@ -1522,10 +1529,10 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
          is_non_stream: bool,
          obj_xobjects: &mut HashMap<u32, HashMap<Vec<u8>, u32>>,
          dict_maps: &mut HashMap<u32, HashMap<Vec<u8>, u32>>,
-         array_refs: &mut HashMap<u32, Vec<u32>>,
-         indirect_xobj_refs: &mut HashMap<u32, Vec<u32>>,
-         indirect_res_refs: &mut HashMap<u32, Vec<u32>>,
-         content_owners: &mut HashMap<u32, Vec<u32>>| {
+         array_refs: &mut HashMap<u32, Vec<(u32, usize)>>,
+         indirect_xobj_refs: &mut HashMap<u32, HashSet<u32>>,
+         indirect_res_refs: &mut HashMap<u32, HashSet<u32>>,
+         content_owners: &mut HashMap<u32, HashMap<u32, usize>>| {
             let (inline, indirect) = parse_xobject_entries(header);
             if !inline.is_empty() {
                 let map = obj_xobjects.entry(obj_num).or_default();
@@ -1547,7 +1554,12 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                     .extend(res_refs);
             }
             for content_obj in parse_contents_refs(header) {
-                content_owners.entry(content_obj).or_default().push(obj_num);
+                let entry = content_owners
+                    .entry(content_obj)
+                    .or_default()
+                    .entry(obj_num)
+                    .or_insert(0);
+                *entry = entry.saturating_add(1);
             }
             if is_non_stream {
                 let top_refs = parse_dict_name_refs(header);
@@ -1557,9 +1569,20 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                         map.insert(name, target);
                     }
                 }
-                let arr = parse_indirect_ref_array_body(header);
+                let mut arr = parse_indirect_ref_array_body(header);
                 if !arr.is_empty() {
-                    array_refs.insert(obj_num, arr);
+                    arr.sort_unstable();
+                    let mut merged: Vec<(u32, usize)> = Vec::new();
+                    for id in arr {
+                        if let Some((last_id, count)) = merged.last_mut()
+                            && *last_id == id
+                        {
+                            *count = count.saturating_add(1);
+                        } else {
+                            merged.push((id, 1));
+                        }
+                    }
+                    array_refs.insert(obj_num, merged);
                 }
             }
         };
@@ -1643,22 +1666,34 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
         }
     }
 
-    // Expand indirect `/Contents N 0 R` where N is an array of content stream references.
-    let indirect_content_expansions: Vec<(u32, Vec<u32>)> = content_owners
-        .iter()
-        .filter_map(|(&content_obj, owners)| {
-            array_refs
-                .get(&content_obj)
-                .map(|targets| (owners.clone(), targets.clone()))
-        })
-        .flat_map(|(owners, targets)| {
-            targets
-                .into_iter()
-                .map(move |target| (target, owners.clone()))
-        })
+    // Expand indirect `/Contents N 0 R` where N is an array of content stream references without
+    // materializing a Cartesian product or overflowing memory on dense fan-in/fan-out graphs.
+    let mut remaining_edges: usize = MAX_CONTENT_OWNER_PAIRS;
+    let array_content_objs: Vec<u32> = array_refs
+        .keys()
+        .filter(|k| content_owners.contains_key(*k))
+        .copied()
         .collect();
-    for (target, owners) in indirect_content_expansions {
-        content_owners.entry(target).or_default().extend(owners);
+    for content_obj in array_content_objs {
+        let Some(targets) = array_refs.get(&content_obj) else {
+            continue;
+        };
+        let Some(owners) = content_owners.get(&content_obj) else {
+            continue;
+        };
+        let pair_count = owners.len().saturating_mul(targets.len());
+        if pair_count > remaining_edges {
+            return Ok(PrecheckOutcome::Undecided);
+        }
+        remaining_edges = remaining_edges.saturating_sub(pair_count);
+        let owners_copy: Vec<(u32, usize)> = owners.iter().map(|(&o, &c)| (o, c)).collect();
+        for &(target, target_count) in targets {
+            let target_owners = content_owners.entry(target).or_default();
+            for &(owner, owner_count) in &owners_copy {
+                let entry = target_owners.entry(owner).or_insert(0);
+                *entry = entry.saturating_add(owner_count.saturating_mul(target_count));
+            }
+        }
     }
 
     for (obj_num, refs) in indirect_xobj_refs {
@@ -1674,6 +1709,9 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
 
     for (obj_num, res_refs) in indirect_res_refs {
         for res_obj in res_refs {
+            if res_obj == obj_num {
+                continue;
+            }
             if let Some(entries) = obj_xobjects.get(&res_obj).cloned() {
                 let map = obj_xobjects.entry(obj_num).or_default();
                 for (name, target) in entries {
@@ -1730,11 +1768,44 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                 continue;
             }
             if let Some(target) = local_map.and_then(|m| m.get(name)).copied() {
-                add_weighted_edge(&mut weighted, obj_num, target, count);
+                let mut added_self = false;
+                if let Some(owner_list) = owners {
+                    if owner_list.len() > remaining_edges {
+                        return Ok(PrecheckOutcome::Undecided);
+                    }
+                    for (&owner, &owner_count) in owner_list {
+                        let total_count = count.saturating_mul(owner_count);
+                        if !add_weighted_edge(
+                            &mut weighted,
+                            owner,
+                            target,
+                            total_count,
+                            &mut remaining_edges,
+                        ) {
+                            return Ok(PrecheckOutcome::Undecided);
+                        }
+                        added_self |= owner == obj_num;
+                    }
+                }
+                if !added_self
+                    && (owners.is_none()
+                        || target == obj_num
+                        || xobject_parents.contains_key(&obj_num))
+                    && !add_weighted_edge(
+                        &mut weighted,
+                        obj_num,
+                        target,
+                        count,
+                        &mut remaining_edges,
+                    )
+                {
+                    return Ok(PrecheckOutcome::Undecided);
+                }
                 continue;
             }
             if let Some(owner_list) = owners {
-                for &owner in owner_list {
+                for (&owner, &owner_count) in owner_list {
+                    let total_count = count.saturating_mul(owner_count);
                     for target in resolve_xobject_name_inherited(
                         owner,
                         name,
@@ -1743,7 +1814,15 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                         &xobject_parents,
                         &mut remaining_inherit_steps,
                     )? {
-                        add_weighted_edge(&mut weighted, owner, target, count);
+                        if !add_weighted_edge(
+                            &mut weighted,
+                            owner,
+                            target,
+                            total_count,
+                            &mut remaining_edges,
+                        ) {
+                            return Ok(PrecheckOutcome::Undecided);
+                        }
                     }
                 }
             }
@@ -1756,7 +1835,15 @@ pub(super) fn check_form_xobject_expansion_budget(bytes: &[u8]) -> Result<Preche
                     &xobject_parents,
                     &mut remaining_inherit_steps,
                 )? {
-                    add_weighted_edge(&mut weighted, obj_num, target, count);
+                    if !add_weighted_edge(
+                        &mut weighted,
+                        obj_num,
+                        target,
+                        count,
+                        &mut remaining_edges,
+                    ) {
+                        return Ok(PrecheckOutcome::Undecided);
+                    }
                 }
             }
         }

@@ -1581,4 +1581,175 @@ mod carry_overflow_tests {
         let v = sync(&root, &db).unwrap();
         assert_eq!(v["sync"], "incremental", "{v}");
     }
+
+    #[test]
+    fn compose_compiler_drops_ignored_and_marks_unparsed_edited_defs_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/secret.rs"), "pub const SECRET: i32 = 1;\n").unwrap();
+        std::fs::write(root.join("src/big.rs"), "pub const BIG_CONST: i32 = 2;\n").unwrap();
+        std::fs::write(root.join("src/user.rs"), "pub fn use_both() {}\n").unwrap();
+
+        let db = t.path().join("graph.db");
+        let mut store = Store::open(&db, true).unwrap();
+        let secret_sha = hash_file(&root, "src/secret.rs").unwrap();
+        let big_sha_old = "old-sha-big".to_string();
+        let user_sha = hash_file(&root, "src/user.rs").unwrap();
+
+        let make_doc = |path: &str, syms: Vec<(&str, &str, i32, i32)>| scip::Document {
+            path: path.to_string(),
+            symbols: syms
+                .iter()
+                .filter(|(.., r)| r & scip::DEFINITION != 0)
+                .map(|(s, n, ..)| scip::Symbol {
+                    symbol: (*s).to_string(),
+                    display_name: (*n).to_string(),
+                    signature: String::new(),
+                })
+                .collect(),
+            occurrences: syms
+                .into_iter()
+                .map(|(s, _, line, roles)| scip::Occurrence {
+                    range: [line, 0, line, 5],
+                    symbol: s.to_string(),
+                    roles,
+                    enclosing: None,
+                    rule: "",
+                })
+                .collect(),
+            unresolved: Vec::new(),
+        };
+
+        let secret_doc = make_doc(
+            "src/secret.rs",
+            vec![(
+                "rust-analyzer cargo app 0.1 SECRET.",
+                "SECRET",
+                0,
+                scip::DEFINITION,
+            )],
+        );
+        let big_doc = make_doc(
+            "src/big.rs",
+            vec![(
+                "rust-analyzer cargo app 0.1 BIG_CONST.",
+                "BIG_CONST",
+                0,
+                scip::DEFINITION,
+            )],
+        );
+        let user_doc = make_doc(
+            "src/user.rs",
+            vec![
+                (
+                    "rust-analyzer cargo app 0.1 use_both().",
+                    "use_both",
+                    0,
+                    scip::DEFINITION,
+                ),
+                ("rust-analyzer cargo app 0.1 SECRET.", "SECRET", 0, 0),
+                ("rust-analyzer cargo app 0.1 BIG_CONST.", "BIG_CONST", 0, 0),
+            ],
+        );
+        store
+            .put_compiler(&[
+                ("src/secret.rs".into(), secret_sha.clone(), &secret_doc),
+                ("src/big.rs".into(), big_sha_old.clone(), &big_doc),
+                ("src/user.rs".into(), user_sha.clone(), &user_doc),
+            ])
+            .unwrap();
+
+        let old = Old {
+            origin: "compiler".into(),
+            precise_at: None,
+            docs: vec![
+                (
+                    "src/secret.rs".into(),
+                    DocKind::Compiler,
+                    secret_sha,
+                    String::new(),
+                ),
+                (
+                    "src/big.rs".into(),
+                    DocKind::Compiler,
+                    big_sha_old,
+                    String::new(),
+                ),
+                (
+                    "src/user.rs".into(),
+                    DocKind::Compiler,
+                    user_sha.clone(),
+                    String::new(),
+                ),
+            ],
+            graph: std::cell::RefCell::new(None),
+        };
+        let big_sha_new = hash_file(&root, "src/big.rs").unwrap();
+        let sha_of: HashMap<&str, &str> = [
+            ("src/big.rs", big_sha_new.as_str()),
+            ("src/user.rs", user_sha.as_str()),
+        ]
+        .into_iter()
+        .collect();
+        // `src/secret.rs` still exists on disk but is absent from `snap_set` (ignored).
+        // `src/big.rs` is in `snap_set`, edited, and absent from `pdocs` (e.g. oversized).
+        let snap_set: HashSet<&str> = ["src/big.rs", "src/user.rs"].into_iter().collect();
+        let pdocs = vec![make_doc(
+            "src/user.rs",
+            vec![(
+                "scip-rust user use_both().",
+                "use_both",
+                0,
+                scip::DEFINITION,
+            )],
+        )];
+        let (docs, flags, rows) = compose_compiler(
+            &root,
+            &old,
+            pdocs,
+            &sha_of,
+            &snap_set,
+            &HashMap::new(),
+            &store,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(
+            !docs.iter().any(|d| d.path == "src/secret.rs"),
+            "ignored compiler doc must be dropped even when still on disk"
+        );
+        assert!(
+            !docs.iter().any(|d| d.path == "src/big.rs"),
+            "unparsed edited compiler doc must be dropped"
+        );
+        let user_idx = rows.iter().position(|r| r.path == "src/user.rs").unwrap();
+        assert!(
+            !flags[user_idx] && rows[user_idx].kind == DocKind::Reparsed,
+            "user.rs must be downgraded when referencing gone const from unparsed edited file"
+        );
+    }
+
+    #[test]
+    fn refresh_stamps_detects_new_folder_with_bare_x_or_negation_rules() {
+        for ignore_rule in ["x\n", "sub/*\n!sub/keep.rs\n"] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join("repo");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(".footnoteignore"), ignore_rule).unwrap();
+            std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+
+            let db = t.path().join("graph.db");
+            crate::index_parser(&root, &db).unwrap();
+
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join("sub/keep.rs"), "pub fn kept() {}\n").unwrap();
+
+            assert!(
+                !refresh_stamps(&root, &db).unwrap(),
+                "refresh_stamps must not skip new folder 'sub' for ignore rule {ignore_rule:?}"
+            );
+        }
+    }
 }

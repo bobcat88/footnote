@@ -229,12 +229,16 @@ pub(super) struct TranscriptTail {
     pub(super) last_ts_unix: Option<i64>,
 }
 
-/// Reads the `[min_from..len]` byte range of `path` once, returning `(len, from, bytes)`.
+/// Reads the `[from..len]` byte range of `path` once, clamped to the last `MAX_SCAN` bytes, returning `(len, from, bytes)`.
 pub(super) fn read_transcript_from(path: &Path, min_from: u64) -> Option<(u64, u64, Vec<u8>)> {
     use std::io::{Seek, SeekFrom};
     let mut f = fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let from = min_from.min(len);
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let from = min_from.min(len).max(len.saturating_sub(MAX_SCAN));
     let mut buf = Vec::with_capacity((len - from) as usize);
     f.seek(SeekFrom::Start(from)).ok()?;
     f.take(len - from).read_to_end(&mut buf).ok()?;
@@ -244,7 +248,7 @@ pub(super) fn read_transcript_from(path: &Path, min_from: u64) -> Option<(u64, u
 /// Computes the bounded scan start offset for a saved cursor (`saved`), clamped to `[len - MAX_SCAN, len]`.
 pub(super) fn bounded_scan_from(len: u64, saved: u64) -> u64 {
     if saved > len {
-        0
+        len.saturating_sub(MAX_SCAN)
     } else {
         saved.max(len.saturating_sub(MAX_SCAN))
     }
@@ -2181,5 +2185,36 @@ mod fetch_taint_tests {
         }
         assert!(src("footnote search fetch").is_none());
         assert!(src("footnote --db /tmp/x.db search fetch").is_none());
+    }
+}
+
+#[cfg(test)]
+mod transcript_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_scan_from_clamps_stale_cursor_to_max_scan_tail() {
+        let len = MAX_SCAN + 128;
+        assert_eq!(bounded_scan_from(len, len + 1), 128);
+        assert_eq!(bounded_scan_from(500, 900), 0);
+        assert_eq!(bounded_scan_from(len, 10), 128);
+        assert_eq!(bounded_scan_from(len, 500), 500);
+    }
+
+    #[test]
+    fn read_transcript_from_rejects_dir_and_caps_scan_to_max_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_transcript_from(dir.path(), 0).is_none());
+
+        let path = dir.path().join("transcript.jsonl");
+        let extra = 64u64;
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_SCAN + extra).unwrap();
+        drop(file);
+
+        let (len, from, buf) = read_transcript_from(&path, 0).unwrap();
+        assert_eq!(len, MAX_SCAN + extra);
+        assert_eq!(from, extra);
+        assert_eq!(buf.len() as u64, MAX_SCAN);
     }
 }

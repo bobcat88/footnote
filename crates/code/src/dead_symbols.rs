@@ -33,6 +33,8 @@ struct Def {
     importable: bool,
     /// The signature names `self` or `this`: dynamic dispatch can reach it without a call the graph shows.
     method: bool,
+    /// Python signature marks this symbol as a method (`(method)` prefix or leading `cls` receiver).
+    py_method_sig: bool,
 }
 
 fn is_public(signature: &str) -> bool {
@@ -48,6 +50,37 @@ fn is_method(signature: &str) -> bool {
     signature
         .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
         .any(|w| w == "self" || w == "this")
+}
+
+/// Whether a Python symbol signature indicates a method (`(method)` prefix or first param `cls`).
+fn is_python_method_signature(path: &str, signature: &str) -> bool {
+    if !path.ends_with(".py") {
+        return false;
+    }
+    let trimmed = signature.trim_start();
+    if trimmed.starts_with("(method)") {
+        return true;
+    }
+    let Some(open) = trimmed.find('(') else {
+        return false;
+    };
+    let after = &trimmed[open + 1..];
+    let first = after.split(',').next().unwrap_or(after);
+    let first = first.split(')').next().unwrap_or(first);
+    first.split(':').next().unwrap_or(first).trim() == "cls"
+}
+
+/// Whether a Python definition is plausibly a method rather than a module-level free function.
+fn is_python_method(d: &Def, cache: &mut SourceCache<'_>) -> bool {
+    if d.kind == "method" || d.method || d.py_method_sig {
+        return true;
+    }
+    if d.kind != "function" {
+        return false;
+    }
+    cache
+        .get(&d.path)
+        .is_some_and(|file| dead_heuristics::is_in_python_class(file, d.line))
 }
 
 fn load_defs(c: &Connection) -> Result<HashMap<i64, Def>> {
@@ -77,6 +110,7 @@ fn load_defs(c: &Connection) -> Result<HashMap<i64, Def>> {
                 public: is_public(&signature),
                 importable: is_python_export(&path, &name, &signature),
                 method: is_method(&signature),
+                py_method_sig: is_python_method_signature(&path, &signature),
                 test,
                 name,
                 kind,
@@ -108,8 +142,10 @@ fn name_only_evidence(c: &Connection) -> Result<(HashSet<String>, HashSet<i64>)>
 /// Python data-model lifecycle hooks invoked implicitly by the runtime rather than by explicit calls.
 const PYTHON_DUNDER_HOOKS: &[&str] = &[
     "__init__",
+    "__post_init__",
     "__new__",
     "__del__",
+    "__dir__",
     "__str__",
     "__repr__",
     "__enter__",
@@ -302,19 +338,37 @@ fn promote_source_root(d: &Def, cache: &mut SourceCache<'_>) -> bool {
     false
 }
 
-/// Extra source- and graph-based `perhaps` reasons beyond [`possible_use`] (#1164).
+/// Extra source- and graph-based `perhaps` reasons beyond [`possible_use`] (#1164, #1169).
 fn heuristic_reasons(
     d: &Def,
     live_siblings: &HashSet<(&str, &str, &str, bool)>,
-    mock_patched: &HashSet<String>,
+    py_refs: &dead_heuristics::PythonImplicitRefs,
     cache: &mut SourceCache<'_>,
 ) -> Vec<String> {
     let mut extra = Vec::new();
     if live_siblings.contains(&(d.path.as_str(), d.name.as_str(), d.kind.as_str(), d.method)) {
         extra.push("active sibling definition with same name is live".to_string());
     }
-    if d.path.ends_with(".py") && mock_patched.contains(&d.name) {
-        extra.push("referenced as a string in unittest.mock.patch".to_string());
+    if d.path.ends_with(".py") {
+        if py_refs.mock_patched.contains(&d.name) {
+            extra.push("referenced as a string in unittest.mock.patch".to_string());
+        }
+        if d.kind == "function" && py_refs.callback_targets.contains(&d.name) {
+            extra.push("passed as a target= callback in Python".to_string());
+        }
+        if (d.kind == "function" || d.kind == "method")
+            && py_refs.self_method_calls.contains(&d.name)
+            && is_python_method(d, cache)
+        {
+            extra.push("called via self/cls.<method>() in Python source".to_string());
+        }
+    }
+    if dead_heuristics::is_js_ts_path(&d.path)
+        && d.kind == "value"
+        && let Some(file) = cache.get(&d.path)
+        && file.is_next_font_decl(d.line, &d.name)
+    {
+        extra.push("next/font declaration (used via .className/.variable)".to_string());
     }
     if d.path.ends_with(".rs")
         && let Some(file) = cache.get(&d.path)
@@ -491,22 +545,17 @@ pub fn dead_symbols_with(c: &Connection, opts: &DeadSymbolsOptions) -> Result<Va
         .filter(|d| !d.test)
         .map(|d| (d.path.as_str(), d.name.as_str(), d.kind.as_str(), d.method))
         .collect();
-    let mock_patched = if cache.has_root() && ids.iter().any(|id| defs[id].path.ends_with(".py")) {
-        dead_heuristics::scan_python_mock_patches(c, &cache)
+    let py_refs = if cache.has_root() && ids.iter().any(|id| defs[id].path.ends_with(".py")) {
+        dead_heuristics::scan_python_implicit_refs(c, &cache)
     } else {
-        HashSet::new()
+        dead_heuristics::PythonImplicitRefs::default()
     };
 
     let mut why_map: HashMap<i64, Vec<String>> = HashMap::with_capacity(ids.len());
     for &id in &ids {
         let d = &defs[&id];
         let mut why = possible_use(d, &name_only, guessed.contains(&id));
-        why.extend(heuristic_reasons(
-            d,
-            &live_siblings,
-            &mock_patched,
-            &mut cache,
-        ));
+        why.extend(heuristic_reasons(d, &live_siblings, &py_refs, &mut cache));
         why_map.insert(id, why);
     }
 
@@ -521,10 +570,7 @@ pub fn dead_symbols_with(c: &Connection, opts: &DeadSymbolsOptions) -> Result<Va
     let mut perhaps_seen: HashSet<i64> = perhaps_queue.iter().copied().collect();
     while let Some(caller) = perhaps_queue.pop_front() {
         for &callee in links.calls.get(&caller).into_iter().flatten() {
-            if !why_map.contains_key(&callee)
-                || test_reach.contains(&callee)
-                || !links.referenced.contains(&callee)
-            {
+            if !why_map.contains_key(&callee) || !links.referenced.contains(&callee) {
                 continue;
             }
             if let Some(why) = why_map.get_mut(&callee)
@@ -657,15 +703,18 @@ pub fn trace_cut(
              JOIN files f ON f.id = u.file_id LEFT JOIN symbols s ON s.id = u.caller_id
              WHERE u.name = ?1 ORDER BY f.path, u.line LIMIT ?2",
         )?
-        .query_map(params![sym_name, limit as i64], |r| {
-            Ok(json!({
-                "name": r.get::<_, String>(2)?,
-                "path": r.get::<_, String>(0)?.replace('\\', "/"),
-                "line": r.get::<_, i64>(1)?,
-                "confidence": "perhaps",
-                "why": format!("unresolved call named `{sym_name}`"),
-            }))
-        })?
+        .query_map(
+            params![sym_name, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
+                Ok(json!({
+                    "name": r.get::<_, String>(2)?,
+                    "path": r.get::<_, String>(0)?.replace('\\', "/"),
+                    "line": r.get::<_, i64>(1)?,
+                    "confidence": "perhaps",
+                    "why": format!("unresolved call named `{sym_name}`"),
+                }))
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
     for &id in &seeds {
         for mut guess in edges_rule(c, id, limit) {
@@ -676,11 +725,12 @@ pub fn trace_cut(
     }
     possible.truncate(limit);
 
-    // Walk the callees of what goes: a callee with no caller left once the removed set is gone is orphaned too.
-    let mut removed: HashSet<i64> = seeds.iter().copied().collect();
+    // Walk callees of the cut to find the maximal closed orphan set (handles visit order and cycles).
+    let seeds_set: HashSet<i64> = seeds.iter().copied().collect();
+    let mut candidate: HashSet<i64> = HashSet::new();
+    let mut via_map: HashMap<i64, i64> = HashMap::new();
+    let mut callees_of: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut queue: VecDeque<i64> = seeds.iter().copied().collect();
-    let mut seen_orphans: HashSet<(&str, i64, &str, &str)> = HashSet::new();
-    let mut orphaned = Vec::new();
     while let Some(id) = queue.pop_front() {
         let callees: Vec<i64> = c
             .prepare_cached(
@@ -688,11 +738,12 @@ pub fn trace_cut(
             )?
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        let mut next_callees = Vec::new();
         for d_id in callees {
             let Some(d) = defs.get(&d_id) else { continue };
-            // Skip already-removed symbols, SCIP metadata noise, roots (public/exported, `main`, test definitions),
+            // Skip seeds, SCIP metadata noise, roots (public/exported, `main`, test definitions),
             // and implicit lifecycle hooks so they are neither reported as orphaned nor cascaded into their callees.
-            if removed.contains(&d_id)
+            if seeds_set.contains(&d_id)
                 || is_scip_noise(d)
                 || d.test
                 || is_entry_point(d)
@@ -700,25 +751,54 @@ pub fn trace_cut(
             {
                 continue;
             }
-            let callers: Vec<Option<i64>> = c
-                .prepare_cached("SELECT DISTINCT caller_id FROM refs WHERE symbol_id = ?1")?
-                .query_map([d_id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            // A file-level use, or a caller that stays, keeps it.
-            let only_removed = callers
-                .iter()
-                .all(|caller| matches!(caller, Some(x) if *x == d_id || removed.contains(x)));
-            if !only_removed {
-                continue;
+            next_callees.push(d_id);
+            if candidate.insert(d_id) {
+                via_map.insert(d_id, id);
+                queue.push_back(d_id);
             }
-            if seen_orphans.insert((d.path.as_str(), d.line, d.name.as_str(), d.kind.as_str())) {
-                let why = possible_use(d, &name_only, guessed.contains(&d_id));
-                let mut item = finding(d, "orphaned", &why);
-                item["via"] = json!(defs[&id].name);
-                orphaned.push((d.path.clone(), d.line, item));
+        }
+        callees_of.insert(id, next_callees);
+    }
+
+    // Any candidate with a file-level use or a caller outside `seeds ∪ candidate` stays alive,
+    // along with every candidate reachable from it.
+    let mut kept: HashSet<i64> = HashSet::new();
+    let mut kept_queue: VecDeque<i64> = VecDeque::new();
+    for &d_id in &candidate {
+        let callers: Vec<Option<i64>> = c
+            .prepare_cached("SELECT DISTINCT caller_id FROM refs WHERE symbol_id = ?1")?
+            .query_map([d_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let has_external = callers.iter().any(|caller| {
+            !matches!(caller, Some(x) if *x == d_id || seeds_set.contains(x) || candidate.contains(x))
+        });
+        if has_external && kept.insert(d_id) {
+            kept_queue.push_back(d_id);
+        }
+    }
+    while let Some(id) = kept_queue.pop_front() {
+        for &d_id in callees_of.get(&id).into_iter().flatten() {
+            if kept.insert(d_id) {
+                kept_queue.push_back(d_id);
             }
-            removed.insert(d_id);
-            queue.push_back(d_id);
+        }
+    }
+
+    let mut seen_orphans: HashSet<(&str, i64, &str, &str)> = HashSet::new();
+    let mut orphaned = Vec::new();
+    let mut orphan_ids: Vec<i64> = candidate.difference(&kept).copied().collect();
+    orphan_ids.sort_unstable();
+    for d_id in orphan_ids {
+        let Some(d) = defs.get(&d_id) else { continue };
+        if seen_orphans.insert((d.path.as_str(), d.line, d.name.as_str(), d.kind.as_str())) {
+            let why = possible_use(d, &name_only, guessed.contains(&d_id));
+            let mut item = finding(d, "orphaned", &why);
+            if let Some(via_id) = via_map.get(&d_id)
+                && let Some(via_def) = defs.get(via_id)
+            {
+                item["via"] = json!(via_def.name);
+            }
+            orphaned.push((d.path.clone(), d.line, item));
         }
     }
     orphaned.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -2220,5 +2300,386 @@ fn fake() {}
             "likely",
             "{v}"
         );
+    }
+
+    #[test]
+    fn python_post_init_dir_callbacks_and_mixin_self_calls_reduce_likely_fps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/worker.py"),
+            "import threading
+
+class Item:
+    def __post_init__(self):
+        self._after_init()
+    def __dir__(self):
+        return ['a']
+    def _after_init(self):
+        pass
+
+def _worker():
+    _worker_helper()
+
+def _worker_helper():
+    pass
+
+def _factory():
+    pass
+
+def _commented():
+    pass
+
+def _docstring():
+    pass
+
+def _eq():
+    pass
+
+class Mixin:
+    def _mixin_step():
+        _mixin_leaf()
+    def _mixin_leaf():
+        pass
+    def _cls_step(cls):
+        pass
+    def _attr_only():
+        pass
+    def _never_called():
+        pass
+
+def _start(obj):
+    threading.Thread(target=_worker).start()
+    threading.Thread(target=_factory()).start()
+    # threading.Thread(target=_commented)
+    \"\"\"
+    threading.Thread(target=_docstring)
+    \"\"\"
+    if target == _eq:
+        pass
+    obj._attr_only = 1
+    self._mixin_step()
+    cls._cls_step()
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/worker.py', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_pi', '__post_init__', 'function', 'def __post_init__(self):', 1, 4, 5),
+                (2, 's_dir', '__dir__', 'function', 'def __dir__(self):', 1, 6, 7),
+                (3, 's_ai', '_after_init', 'function', 'def _after_init(self):', 1, 8, 9),
+                (4, 's_w', '_worker', 'function', 'def _worker():', 1, 11, 12),
+                (5, 's_wh', '_worker_helper', 'function', 'def _worker_helper():', 1, 14, 15),
+                (6, 's_fac', '_factory', 'function', 'def _factory():', 1, 17, 18),
+                (7, 's_com', '_commented', 'function', 'def _commented():', 1, 20, 21),
+                (8, 's_doc', '_docstring', 'function', 'def _docstring():', 1, 23, 24),
+                (9, 's_eq', '_eq', 'function', 'def _eq():', 1, 26, 27),
+                (10, 's_ms', '_mixin_step', 'function', '(method) def _mixin_step()', 1, 30, 31),
+                (11, 's_ml', '_mixin_leaf', 'function', 'def _mixin_leaf():', 1, 32, 33),
+                (12, 's_cs', '_cls_step', 'function', 'def _cls_step(cls):', 1, 34, 35),
+                (13, 's_ao', '_attr_only', 'function', 'def _attr_only():', 1, 36, 37),
+                (14, 's_nc', '_never_called', 'function', 'def _never_called():', 1, 38, 39);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (3, 1, 5, 1, 'resolved'),
+                (5, 1, 12, 4, 'resolved'),
+                (11, 1, 31, 10, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        // Implicit hook roots (and their callees) are live and absent.
+        for (name, line) in [("__post_init__", 4), ("__dir__", 6), ("_after_init", 8)] {
+            assert!(
+                finding_by(&v, name, line).is_none(),
+                "{name} should be live: {v}"
+            );
+        }
+        // `target=` callback and its callee downgrade to `perhaps`.
+        let w = finding_by(&v, "_worker", 11).unwrap();
+        assert_eq!(w["confidence"], "perhaps", "{v}");
+        assert!(has_why(w, "target="), "{v}");
+        assert_eq!(
+            finding_by(&v, "_worker_helper", 14).unwrap()["confidence"],
+            "perhaps",
+            "{v}"
+        );
+        // `self.<method>()` / `cls.<method>()` and callee downgrade to `perhaps`.
+        let ms = finding_by(&v, "_mixin_step", 30).unwrap();
+        assert_eq!(ms["confidence"], "perhaps", "{v}");
+        assert!(has_why(ms, "self/cls.<method>()"), "{v}");
+        assert_eq!(
+            finding_by(&v, "_mixin_leaf", 32).unwrap()["confidence"],
+            "perhaps",
+            "{v}"
+        );
+        let cs = finding_by(&v, "_cls_step", 34).unwrap();
+        assert_eq!(cs["confidence"], "perhaps", "{v}");
+        assert!(has_why(cs, "self/cls.<method>()"), "{v}");
+        // Negative cases stay `likely`.
+        for (name, line) in [
+            ("_factory", 17),
+            ("_commented", 20),
+            ("_docstring", 23),
+            ("_eq", 26),
+            ("_attr_only", 36),
+            ("_never_called", 38),
+        ] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "likely", "{name} should stay likely: {v}");
+        }
+    }
+
+    #[test]
+    fn next_font_declarations_downgrade_to_perhaps_and_serde_skip_if_and_pymodule_init_promote() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dashboard/app")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("dashboard/app/layout.tsx"),
+            "import { Inter, Roboto_Mono as MonoFont } from \"next/font/google\";
+import localFont from 'next/font/local';
+const inter = Inter({ subsets: ['latin'] });
+const mono = MonoFont({ subsets: ['latin'] });
+const custom = localFont({ src: './c.woff2' });
+const deadVal = notAFont();
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/edge.rs"),
+            "struct S {
+    #[serde(skip_serializing_if = \"is_empty\")]
+    items: Vec<u8>,
+}
+fn is_empty(v: &[u8]) -> bool { v.is_empty() }
+#[pymodule_init]
+fn init_mod() {}
+fn truly_dead() {}
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'dashboard/app/layout.tsx', 'h1'),
+                (2, 'src/edge.rs', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_inter', 'inter', 'value', 'const inter', 1, 3, 3),
+                (2, 's_mono', 'mono', 'value', 'const mono', 1, 4, 4),
+                (3, 's_custom', 'custom', 'value', 'const custom', 1, 5, 5),
+                (4, 's_dead_v', 'deadVal', 'value', 'const deadVal', 1, 6, 6),
+                (5, 's_empty', 'is_empty', 'function', 'fn is_empty(v: &[u8]) -> bool', 2, 5, 5),
+                (6, 's_init', 'init_mod', 'function', 'fn init_mod()', 2, 7, 7),
+                (7, 's_dead', 'truly_dead', 'function', 'fn truly_dead()', 2, 8, 8);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        for (name, line) in [("inter", 3), ("mono", 4), ("custom", 5)] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "perhaps", "{name}: {v}");
+            assert!(has_why(f, "next/font"), "{name}: {v}");
+        }
+        assert_eq!(
+            finding_by(&v, "deadVal", 6).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+        assert!(finding_by(&v, "is_empty", 5).is_none(), "{v}");
+        assert!(finding_by(&v, "init_mod", 7).is_none(), "{v}");
+        assert_eq!(
+            finding_by(&v, "truly_dead", 8).unwrap()["confidence"],
+            "likely",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn python_self_call_and_target_assignment_do_not_downgrade_unrelated_free_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/mod.py"),
+            "import threading
+
+class Runner:
+    def _run(self):
+        pass
+    def start(self):
+        self._run()
+
+def _run():
+    pass
+
+def _assigned():
+    pass
+
+def _callback():
+    pass
+
+def _wire():
+    target = _assigned
+    threading.Thread(
+        name='w',
+        target=_callback,
+    ).start()
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/mod.py', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_cls_run', '_run', 'function', 'def _run(self):', 1, 4, 5),
+                (2, 's_free_run', '_run', 'function', 'def _run():', 1, 9, 10),
+                (3, 's_assigned', '_assigned', 'function', 'def _assigned():', 1, 12, 13),
+                (4, 's_callback', '_callback', 'function', 'def _callback():', 1, 15, 16);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        // Class method `_run` still downgrades on `self._run()`.
+        let cls_run = finding_by(&v, "_run", 4).unwrap();
+        assert_eq!(cls_run["confidence"], "perhaps", "{v}");
+        assert!(has_why(cls_run, "self/cls.<method>()"), "{v}");
+        // Unrelated module-level free function `_run` stays `likely`.
+        let free_run = finding_by(&v, "_run", 9).unwrap();
+        assert_eq!(free_run["confidence"], "likely", "{v}");
+        // Ordinary assignment `target = _assigned` stays `likely`.
+        let assigned = finding_by(&v, "_assigned", 12).unwrap();
+        assert_eq!(assigned["confidence"], "likely", "{v}");
+        // Call keyword arg `Thread(..., target=_callback)` downgrades to `perhaps`.
+        let cb = finding_by(&v, "_callback", 15).unwrap();
+        assert_eq!(cb["confidence"], "perhaps", "{v}");
+        assert!(has_why(cb, "target="), "{v}");
+    }
+
+    #[test]
+    fn next_font_multiline_import_and_same_line_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        std::fs::write(
+            dir.path().join("app/layout.tsx"),
+            "import {
+  Inter,
+  Roboto_Mono as MonoFont,
+} from \"next/font/google\";
+const inter = Inter({ subsets: ['latin'] }), dead = other();
+const secondDead = foo(), mono = MonoFont({ subsets: ['latin'] });
+",
+        )
+        .unwrap();
+
+        let c = db_with_root(dir.path());
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES (1, 'app/layout.tsx', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_inter', 'inter', 'value', 'const inter', 1, 5, 5),
+                (2, 's_dead', 'dead', 'value', 'const dead', 1, 5, 5),
+                (3, 's_dead2', 'secondDead', 'value', 'const secondDead', 1, 6, 6),
+                (4, 's_mono', 'mono', 'value', 'const mono', 1, 6, 6);
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        for (name, line) in [("inter", 5), ("mono", 6)] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "perhaps", "{name}: {v}");
+            assert!(has_why(f, "next/font"), "{name}: {v}");
+        }
+        for (name, line) in [("dead", 5), ("secondDead", 6)] {
+            let f = finding_by(&v, name, line).unwrap();
+            assert_eq!(f["confidence"], "likely", "{name}: {v}");
+        }
+    }
+
+    #[test]
+    fn test_only_helper_called_by_possibly_live_prod_inherits_perhaps() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/app.py', 'h1'), (2, 'tests/test_app.py', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_prod', 'maybe_live', 'function', 'def maybe_live():', 1, 1, 2),
+                (2, 's_shared', '_shared', 'function', 'def _shared():', 1, 4, 5),
+                (3, 's_test', 'test_shared', 'function', 'def test_shared():', 2, 1, 2);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 2, 1, 'resolved'),
+                (2, 2, 2, 3, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = dead_symbols(&c, 50).unwrap();
+        let shared = finding_by(&v, "_shared", 4).unwrap();
+        assert_eq!(shared["status"], "test-only", "{v}");
+        assert_eq!(shared["confidence"], "perhaps", "{v}");
+        assert!(
+            has_why(shared, "called only from possibly-live code"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn trace_cut_finds_orphans_in_diamond_and_cycle_regardless_of_order() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO meta VALUES ('origin', 'resolved');
+            INSERT INTO files(id, path, sha256) VALUES (1, 'src/app.rs', 'h1');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_live', 'live', 'function', 'fn live()', 1, 1, 3),
+                (2, 's_a', 'node_a', 'function', 'fn node_a()', 1, 5, 7),
+                (3, 's_b', 'node_b', 'function', 'fn node_b()', 1, 9, 11),
+                (4, 's_cyc_x', 'cyc_x', 'function', 'fn cyc_x()', 1, 13, 15),
+                (5, 's_cyc_y', 'cyc_y', 'function', 'fn cyc_y()', 1, 17, 19),
+                (6, 's_kept_x', 'kept_x', 'function', 'fn kept_x()', 1, 21, 23),
+                (7, 's_kept_y', 'kept_y', 'function', 'fn kept_y()', 1, 25, 27),
+                (8, 's_other', 'other', 'function', 'pub fn other()', 1, 29, 31);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                -- Diamond: live -> node_a, live -> node_b, node_b -> node_a
+                (2, 1, 2, 1, 'resolved'),
+                (3, 1, 3, 1, 'resolved'),
+                (2, 1, 10, 3, 'resolved'),
+                -- Cycle reachable only from live: live -> cyc_x <-> cyc_y <- live
+                (4, 1, 2, 1, 'resolved'),
+                (5, 1, 3, 1, 'resolved'),
+                (5, 1, 14, 4, 'resolved'),
+                (4, 1, 18, 5, 'resolved'),
+                -- Cycle kept alive by external caller `other`: live -> kept_x <-> kept_y <- other
+                (6, 1, 2, 1, 'resolved'),
+                (7, 1, 22, 6, 'resolved'),
+                (6, 1, 26, 7, 'resolved'),
+                (7, 1, 30, 8, 'resolved');
+            ",
+        )
+        .unwrap();
+
+        let v = trace_cut(&c, Path::new("unused.db"), "live", 5, 50).unwrap();
+        let names: Vec<&str> = v["orphaned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["node_a", "node_b", "cyc_x", "cyc_y"], "{v}");
+        assert_eq!(v["counts"]["orphaned"], 4, "{v}");
     }
 }

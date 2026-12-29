@@ -1198,7 +1198,7 @@ fn handle_session_start_with_handoff(
     // One read-only open and one look at the GGUF runtime serve the whole start.
     let mut ro = db.exists().then(|| crate::app::open(db, false));
     let gguf = s.models.iter().find(|m| m.join("model.gguf").exists());
-    let gguf_ready = gguf.is_some() && footnote_search::gguf_runtime_ready();
+    let gguf_ready = gguf.is_some() && footnote_search::gguf_runtime_ready_in(state);
     let loadable: Vec<std::path::PathBuf> = s
         .models
         .iter()
@@ -1927,7 +1927,15 @@ fn push_recalled_memories(
             out.prefetched_skills = Some(skills);
             return Ok(hits);
         }
-        recall(s, db, project, &query, &signals.anchors, recall_limit)
+        recall(
+            env.state,
+            s,
+            db,
+            project,
+            &query,
+            &signals.anchors,
+            recall_limit,
+        )
     })?;
     let (mut raw_total, mut after_floors) = (0usize, 0usize);
     if let Some(list) = hits["memories"].as_array_mut() {
@@ -2412,7 +2420,11 @@ fn log_hook_error(state: &Path, err: &anyhow::Error) {
     // Keep only the outer stage, never the error chain: SQLite/parser errors can quote user text or paths.
     let dir = state.join("memory-hook");
     if crate::state::ensure_private_dir(&dir).is_ok() {
-        let _ = crate::state::append_line(&dir.join("hook.log"), &log_line(err));
+        let _ = crate::state::append_line_capped(
+            &dir.join("hook.log"),
+            &log_line(err),
+            crate::state::LOG_CAP,
+        );
     }
 }
 
@@ -2744,5 +2756,53 @@ mod trim_tests {
         fs::write(&path, row.repeat(rows)).unwrap();
         trim_activity(&path);
         assert!(fs::metadata(&path).unwrap().len() <= footnote_core::MAX_FILE / 2);
+    }
+
+    #[test]
+    fn log_hook_error_rotates_hook_log_past_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let dir = state.join("memory-hook");
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("hook.log");
+        let old = dir.join("hook.log.old");
+        let initial = vec![b'x'; crate::state::LOG_CAP as usize + 1];
+        fs::write(&log, &initial).unwrap();
+
+        log_hook_error(&state, &anyhow::anyhow!("boom"));
+
+        assert_eq!(fs::read(&old).unwrap().len(), initial.len());
+        let active = fs::read_to_string(&log).unwrap();
+        assert!(active.contains("hook failed: boom"), "{active}");
+        assert!(active.len() < 256, "{active}");
+    }
+
+    #[test]
+    fn session_start_checks_gguf_runtime_in_passed_state() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("repo");
+        let model_dir = state.join("models/gguf-test");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(model_dir.join("model.gguf"), b"").unwrap();
+        fs::write(model_dir.join("manifest.json"), b"{}").unwrap();
+        let settings = Settings {
+            resident: false,
+            models: vec![model_dir.clone()],
+            ..Default::default()
+        };
+        let ev = json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "gguf-state-test",
+            "cwd": repo.to_string_lossy(),
+        });
+        let out = handle(&state, &settings, &ev).unwrap();
+        let expected_unloadable = unloadable_model(&state, &settings.models).is_some();
+        let text = out
+            .as_ref()
+            .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+            .unwrap_or("");
+        assert_eq!(text.contains("GGUF runtime"), expected_unloadable, "{text}");
     }
 }

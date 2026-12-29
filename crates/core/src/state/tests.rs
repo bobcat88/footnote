@@ -1109,6 +1109,107 @@ mod write_private_tests {
         prune();
         assert!(!old.exists(), "a fully expired archive is removed");
     }
+
+    #[test]
+    fn prune_rotated_log_rejects_linked_old_and_handles_overlong_first_line() {
+        use super::DAY_MS;
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("metrics.jsonl");
+        let old = t.path().join("metrics.jsonl.old");
+        let now = 1_000 * DAY_MS;
+
+        // Overlong first line followed by a fresh row: drops the overlong line and keeps the fresh row.
+        let overlong = "x".repeat(super::MAX_PRUNE_ROW_BYTES + 128) + "\n";
+        let fresh = format!("{{\"t\":{}}}\n", now - DAY_MS);
+        std::fs::write(&old, format!("{overlong}{fresh}")).unwrap();
+        super::prune_rotated_log(&log, now, 60 * DAY_MS).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), fresh);
+
+        // File with only an overlong line is removed.
+        std::fs::write(&old, &overlong).unwrap();
+        super::prune_rotated_log(&log, now, 60 * DAY_MS).unwrap();
+        assert!(
+            !old.exists(),
+            "archive with only an overlong row is removed"
+        );
+
+        // Linked parent directory for `.old` is rejected without following links.
+        let target = t.path().join("target_dir");
+        std::fs::create_dir_all(&target).unwrap();
+        let target_old = target.join("metrics.jsonl.old");
+        std::fs::write(&target_old, row_str(now - 90 * DAY_MS)).unwrap();
+        let link = t.path().join("link_dir");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        assert!(linked, "creating directory link failed");
+        let err =
+            super::prune_rotated_log(&link.join("metrics.jsonl"), now, 60 * DAY_MS).unwrap_err();
+        assert!(
+            err.to_string().contains("symlinks/reparse points"),
+            "unexpected link error: {err}"
+        );
+        assert!(target_old.exists(), "target archive must remain untouched");
+
+        // Leaf symlink (including dangling) is rejected where the OS allows creating one.
+        let leaf_log = t.path().join("leaf.jsonl");
+        let leaf_old = t.path().join("leaf.jsonl.old");
+        let missing_target = t.path().join("does-not-exist.old");
+        #[cfg(windows)]
+        let leaf_linked = std::os::windows::fs::symlink_file(&missing_target, &leaf_old).is_ok();
+        #[cfg(unix)]
+        let leaf_linked = std::os::unix::fs::symlink(&missing_target, &leaf_old).is_ok();
+        if leaf_linked {
+            let err = super::prune_rotated_log(&leaf_log, now, 60 * DAY_MS).unwrap_err();
+            assert!(
+                err.to_string().contains("symlinks/reparse points"),
+                "unexpected leaf link error: {err}"
+            );
+        }
+
+        // Concurrent prune calls on an expired archive both succeed without TOCTOU NotFound errors.
+        let race_log = t.path().join("race.jsonl");
+        let race_old = t.path().join("race.jsonl.old");
+        std::fs::write(&race_old, row_str(now - 90 * DAY_MS)).unwrap();
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let p = race_log.clone();
+                std::thread::spawn(move || super::prune_rotated_log(&p, now, 60 * DAY_MS))
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap().unwrap();
+        }
+        assert!(!race_old.exists());
+
+        fn row_str(t: u64) -> String {
+            format!("{{\"t\":{t}}}\n")
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reject_parent_dir_and_override_reject_verbatim_parent_dir() {
+        let verbatim = Path::new(r"\\?\C:\a\..\b");
+        assert!(super::has_parent_dir(verbatim));
+        assert!(super::reject_parent_dir(verbatim).is_err());
+        let env = |k: &str| match k {
+            ENV_PLUGINS_DIR | ENV_RUNTIME_DIR | ENV_MODELS_DIR => {
+                Some(std::ffi::OsString::from(r"\\?\C:\a\..\b"))
+            }
+            _ => None,
+        };
+        assert_eq!(runtime_dir_with(env), None);
+        assert_eq!(plugins_override_with(env), None);
+        assert_eq!(models_override_with(env), None);
+    }
 }
 
 mod open_hardening_tests {

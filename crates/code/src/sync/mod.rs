@@ -159,7 +159,7 @@ use std::time::{Duration, Instant};
 /// Shape of the sync tables and the facts store. A graph or store with another version is rebuilt, never read.
 pub(crate) const SYNC_VERSION: &str = "1";
 /// Facts depend on the extraction code, so a new Footnote build reads every file again once.
-const FACTS_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/1");
+const FACTS_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/3");
 /// Shape of the stored compiler documents (`scip::Document` as JSON). Separate from `FACTS_VERSION`: a new release re-reads
 /// parser facts but keeps the precise pass's documents, so its first sync does not re-parse every compiler file.
 const COMPILER_VERSION: &str = "1";
@@ -1334,7 +1334,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
     }
     let (docs, flags, rows) = if old.origin == "compiler" {
         let digests = digests(&pdocs);
-        match compose_compiler(root, &old, pdocs, &sha_of, &digests, &store)? {
+        match compose_compiler(root, &old, pdocs, &sha_of, &snap_set, &digests, &store)? {
             Some(c) => c,
             None if inline => {
                 return Ok(needs_full(
@@ -1599,7 +1599,8 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
                     && !name.starts_with('.')
                     && !ts::is_skipped_dir(&name)
                     && !ts::is_sibling_linked_worktree(&root.join(&rel), &canon_root)
-                    && !ts::is_ignored_rel(&ig, &format!("{rel}/x"))
+                    && !(ig.num_whitelists() == 0
+                        && ig.matched_path_or_any_parents(&rel, true).is_ignore())
                 {
                     return Ok(false); // a new folder: the caller syncs
                 }

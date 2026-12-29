@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../../tests/support/skip.rs"]
+mod test_skip;
+
 #[test]
 fn model_identity_changed_between_request_and_response_is_refused() {
     let encoded = Encoded {
@@ -24,6 +28,7 @@ fn query_vectors_encodes_multiple_models_in_parallel_and_uses_cache() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models");
     let models = [root.join("minilm"), root.join("e5-small")];
     if models.iter().any(|m| !m.join("manifest.json").is_file()) {
+        test_skip::skip("minilm or e5-small model fixture missing");
         return;
     }
     unload();

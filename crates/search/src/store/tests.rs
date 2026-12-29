@@ -1691,24 +1691,138 @@ mod apple_sqlite_apfs_tests {
     #[cfg(feature = "encryption")]
     #[test]
     fn keyed_connection_waits_for_busy_timeout_under_lock() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        type BusyWait = (mpsc::Sender<()>, mpsc::Receiver<()>);
+        thread_local! {
+            static BUSY_WAIT: RefCell<Option<BusyWait>> = const { RefCell::new(None) };
+        }
+        fn wait_for_writer_commit(retries: i32) -> bool {
+            if retries > 0 {
+                return false;
+            }
+            BUSY_WAIT.with(|slot| {
+                slot.borrow_mut().take().is_some_and(|(hit_tx, go_rx)| {
+                    let _ = hit_tx.send(());
+                    go_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+                })
+            })
+        }
+
+        fn open_keyed_with_timeout(
+            path: &Path,
+            key: &[u8; 32],
+            timeout: Duration,
+        ) -> anyhow::Result<Connection> {
+            encryption::keyed_connection_with_timeout(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+                key,
+                timeout,
+            )
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("enc_busy.db");
         let key = [0x42u8; 32];
         {
             let _c = open_encrypted(&db_path, true, &key).unwrap();
         }
-        let writer = open_encrypted_existing(&db_path, true, &key).unwrap();
-        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
-        let db_path_clone = db_path.clone();
-        let handle =
-            std::thread::spawn(move || open_encrypted_existing(&db_path_clone, false, &key));
-        std::thread::sleep(Duration::from_millis(120));
-        writer.execute_batch("COMMIT;").unwrap();
-        let reader = handle.join().unwrap();
+
+        // Phase 1: short-timeout negative control fails fast with SQLITE_BUSY,
+        // while a busy_handler retry proves SQLite genuinely blocks until COMMIT.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (contended_tx, contended_rx) = mpsc::channel();
+        let (committed_tx, committed_rx) = mpsc::channel();
+        let (release_short_tx, release_short_rx) = mpsc::channel();
+        let writer_path = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = open_encrypted_existing(&writer_path, true, &key).unwrap();
+            conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+            locked_tx.send(()).unwrap();
+            release_short_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            contended_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            conn.execute_batch("COMMIT;").unwrap();
+            committed_tx.send(()).unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for timeout in [Duration::ZERO, Duration::from_millis(40)] {
+            let started = Instant::now();
+            let err = open_keyed_with_timeout(&db_path, &key, timeout).unwrap_err();
+            let sql_code = err
+                .chain()
+                .find_map(|c| c.downcast_ref::<rusqlite::Error>())
+                .and_then(|e| e.sqlite_error_code());
+            assert_eq!(
+                sql_code,
+                Some(rusqlite::ErrorCode::DatabaseBusy),
+                "expected {timeout:?} timeout to fail with SQLITE_BUSY, got: {err:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "short timeout {timeout:?} waited too long: {:?}",
+                started.elapsed()
+            );
+        }
+        release_short_tx.send(()).unwrap();
+
+        let mut retry_conn =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let raw_key = encryption::sqlcipher_raw_key(&key);
+        retry_conn
+            .key(Some(rusqlite::MAIN_DB), raw_key.as_bytes(), false)
+            .unwrap();
+        BUSY_WAIT.with(|slot| *slot.borrow_mut() = Some((contended_tx, committed_rx)));
+        retry_conn
+            .busy_handler(Some(wait_for_writer_commit))
+            .unwrap();
+        let count: i64 = retry_conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .expect("reader must succeed once writer commits after SQLITE_BUSY");
+        assert!(count >= 0);
         assert!(
-            reader.is_ok(),
-            "keyed_connection must wait for busy_timeout instead of failing immediately: {reader:?}"
+            BUSY_WAIT.with(|slot| slot.borrow().is_none()),
+            "busy_handler must actually observe SQLITE_BUSY before commit"
         );
+        writer.join().unwrap();
+
+        // Phase 2: open_encrypted_existing succeeds under a held exclusive lock and sets BUSY.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer_path = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = open_encrypted_existing(&writer_path, true, &key).unwrap();
+            conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let reader_path = db_path.clone();
+        let reader = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            open_encrypted_existing(&reader_path, false, &key)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        release_tx.send(()).unwrap();
+
+        writer.join().unwrap();
+        let reader = reader
+            .join()
+            .unwrap()
+            .expect("open_encrypted_existing must wait for busy_timeout under lock");
+        let configured_ms: i64 = reader
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(configured_ms, i64::try_from(BUSY.as_millis()).unwrap());
     }
 
     fn explain_plan(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {

@@ -90,6 +90,9 @@ export function buildReviewInbox({
   const untrustedAgents = (status?.products?.memory?.agents ?? [])
     .filter((a) => Boolean(a?.hooks && a?.hooks_untrusted))
     .map((a) => ({ ...a, name: a.name || AGENTS[a.agent] || a.agent }));
+  const droppedHookAgents = (status?.products?.memory?.agents ?? [])
+    .filter((a) => Boolean(a?.hooks && a?.hook_coverage?.silent_drop))
+    .map((a) => ({ ...a, name: a.name || AGENTS[a.agent] || a.agent }));
   const skillPrereq = skillsPrereqState({ rewriteOpt, skillsOpt, skillsList });
 
   const approveAutoAllowed = canApprovePending({ autoEnabled, autoLocked, crawlerEnabled });
@@ -141,6 +144,7 @@ export function buildReviewInbox({
     skills,
     rewriteOpt,
     untrustedAgents,
+    droppedHookAgents,
     skillPrereq,
     autoPrompts,
     autoEnabled,

@@ -73,6 +73,21 @@ pub(super) struct Applied<'a> {
     deferred: &'a [Retirement],
 }
 
+fn select_clean_model<'a>(
+    agent: Option<&str>,
+    model: Option<&'a str>,
+    settings: &'a Value,
+) -> Option<&'a str> {
+    let saved_model = settings["clean_model"].as_str().filter(|m| !m.is_empty());
+    model.or_else(|| {
+        if agent.is_some() && agent != settings["clean_agent"].as_str() {
+            None
+        } else {
+            saved_model
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn clean(
     db: &Path,
@@ -98,7 +113,7 @@ pub(super) fn clean(
     } else {
         pick(
             agent.or(settings["clean_agent"].as_str()),
-            model.or(settings["clean_model"].as_str()),
+            select_clean_model(agent, model, settings),
         )?
     };
     let program = resolve_agent_on_path(
@@ -273,7 +288,7 @@ pub(super) fn retire_pass(
     let mut candidates: Vec<&Memory> = live
         .iter()
         // The rules above handle handoffs: the model cannot see which thread each one belongs to.
-        .filter(|m| m.scope != "global" && !m.handoff && !taken.contains(&m.id))
+        .filter(|m| super::is_project_scope(&m.scope) && !m.handoff && !taken.contains(&m.id))
         .collect();
     let next_cursor = if run.skip_model.is_none() {
         rotate_candidates(&mut candidates, after_id, MAX_CANDIDATES)
@@ -335,7 +350,7 @@ pub(super) fn apply_retirements<'a>(
     let mut retired = Vec::new();
     if !selected.is_empty() {
         let mut w = crate::app::open(run.db, true)?;
-        let project_scope = format!("{PUBLIC_MEMORY} AND {MEMORY_SCOPE}<>'global'");
+        let project_scope = format!("{PUBLIC_MEMORY} AND {MEMORY_SCOPE} NOT IN ('global','user')");
         // forget owns its write transaction. A connection-local trigger checks the source
         // it resolved from the chunk id in that same transaction, before changing status.
         const INELIGIBLE: &str = "memory is no longer eligible for cleaning";
@@ -439,4 +454,121 @@ pub(super) fn build_report(
         report["merge"] = out;
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_clean_model_ignores_empty_and_stale_agent_model() {
+        let empty = json!({"clean_agent": "claude", "clean_model": ""});
+        assert_eq!(select_clean_model(Some("claude"), None, &empty), None);
+        let sonnet = json!({"clean_agent": "claude", "clean_model": "sonnet"});
+        assert_eq!(select_clean_model(None, None, &sonnet), Some("sonnet"));
+        assert_eq!(
+            select_clean_model(Some("claude"), None, &sonnet),
+            Some("sonnet")
+        );
+        assert_eq!(select_clean_model(Some("codex"), None, &sonnet), None);
+        assert_eq!(
+            select_clean_model(Some("codex"), Some("gpt-5-codex"), &sonnet),
+            Some("gpt-5-codex")
+        );
+    }
+
+    #[test]
+    fn retire_pass_and_apply_retirements_exclude_legacy_user_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let mut c = crate::app::open(&db, true).unwrap();
+        let saved = crate::memory::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "user plain", "observed_at": "2026-12-01"},
+                {"kind": "fact", "scope": "alpha", "text": "user padded", "observed_at": "2026-12-01"},
+                {"kind": "fact", "scope": "alpha", "text": "project item", "observed_at": "2026-12-01"},
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let user_id = saved["stored"][0]["id"].as_i64().unwrap();
+        let padded_id = saved["stored"][1]["id"].as_i64().unwrap();
+        let proj_id = saved["stored"][2]["id"].as_i64().unwrap();
+        for (id, raw) in [(user_id, "user"), (padded_id, " User ")] {
+            c.execute(
+                "UPDATE memories SET scope=?2 WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1)",
+                rusqlite::params![id, raw],
+            )
+            .unwrap();
+        }
+        drop(c);
+
+        let run = Run {
+            db: &db,
+            state: dir.path(),
+            dry_run: false,
+            passes: Passes {
+                retire: true,
+                merge: false,
+            },
+            root: None,
+            project: None,
+            code_db: None,
+            skip_model: None,
+        };
+        let rows = live(&crate::app::open(&db, false).unwrap()).unwrap();
+        let seen = std::cell::RefCell::new(String::new());
+        let review = retire_pass(&run, &rows, 0, &|prompt| {
+            *seen.borrow_mut() = prompt.to_string();
+            Ok((json!({"retire": []}).to_string(), Value::Null))
+        })
+        .unwrap();
+        assert!(!seen.borrow().contains("user plain"));
+        assert!(!seen.borrow().contains("user padded"));
+        assert!(seen.borrow().contains("project item"));
+        assert_eq!(review.review, "completed");
+
+        // Even if picks try to target legacy user rows directly, apply_retirements refuses them.
+        let picks = [
+            Retirement {
+                id: user_id,
+                why: "test".into(),
+                by: "rule",
+            },
+            Retirement {
+                id: padded_id,
+                why: "test".into(),
+                by: "rule",
+            },
+            Retirement {
+                id: proj_id,
+                why: "test".into(),
+                by: "rule",
+            },
+        ];
+        let applied = apply_retirements(
+            &run,
+            100,
+            &picks,
+            0,
+            Cursors {
+                review: 0,
+                merge: 0,
+            },
+            false,
+        )
+        .unwrap();
+        let retired_ids: Vec<i64> = applied.retired.iter().map(|r| r.id).collect();
+        assert_eq!(retired_ids, [proj_id]);
+        let remaining: Vec<i64> = live(&crate::app::open(&db, false).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(remaining.contains(&user_id));
+        assert!(remaining.contains(&padded_id));
+        assert!(!remaining.contains(&proj_id));
+    }
 }

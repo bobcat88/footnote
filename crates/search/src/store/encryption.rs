@@ -38,9 +38,19 @@ pub fn open_encrypted_existing(path: &Path, write: bool, key: &[u8; 32]) -> Resu
 
 #[cfg(feature = "encryption")]
 fn keyed_connection(path: &Path, flags: OpenFlags, key: &[u8; 32]) -> Result<Connection> {
+    keyed_connection_with_timeout(path, flags, key, BUSY)
+}
+
+#[cfg(feature = "encryption")]
+pub(super) fn keyed_connection_with_timeout(
+    path: &Path,
+    flags: OpenFlags,
+    key: &[u8; 32],
+    timeout: std::time::Duration,
+) -> Result<Connection> {
     no_links(path)?;
     let c = Connection::open_with_flags(path, flags)?;
-    c.busy_timeout(BUSY)?;
+    c.busy_timeout(timeout)?;
     let cipher: String = c.pragma_query_value(None, "cipher_version", |r| r.get(0))?;
     if cipher.is_empty() {
         bail!("SQLCipher is unavailable");
@@ -110,11 +120,17 @@ pub(super) fn sqlcipher_raw_key(key: &[u8; 32]) -> zeroize::Zeroizing<String> {
     raw
 }
 
+#[cfg(feature = "encryption")]
+fn file_uri(path: &Path, label: &str) -> Result<url::Url> {
+    let abs = std::path::absolute(path)?;
+    url::Url::from_file_path(&abs)
+        .map_err(|_| anyhow::anyhow!("cannot represent {label} path as a file URI"))
+}
+
 /// Make an encrypted, verified snapshot at a new path. Also used to restore a backup to a new path.
 /// This experimental primitive does not register keys or protect derived indexes.
 #[cfg(feature = "encryption")]
 pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()> {
-    use anyhow::Context;
     no_links(output)?;
     let parent = output
         .parent()
@@ -123,14 +139,9 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
     let temp = tempfile::Builder::new()
         .prefix(".footnote-encrypted-")
         .tempfile_in(parent)?;
-    let temp_path = temp
-        .path()
-        .to_str()
-        .context("backup path is not valid UTF-8")?;
+    let temp_uri = file_uri(temp.path(), "backup")?;
     no_links(source)?;
-    let source_path = std::path::absolute(source)?;
-    let mut source_uri = url::Url::from_file_path(&source_path)
-        .map_err(|_| anyhow::anyhow!("cannot represent source path as a file URI"))?;
+    let mut source_uri = file_uri(source, "source")?;
     source_uri.query_pairs_mut().append_pair("mode", "ro");
     // A writable in-memory main permits a read-only source and a writable encrypted destination.
     let c = Connection::open_in_memory_with_flags(
@@ -161,7 +172,7 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
         [],
         |r| r.get::<_, i64>(0),
     )?;
-    c.execute("ATTACH DATABASE ?1 AS footnote_backup", [temp_path])?;
+    c.execute("ATTACH DATABASE ?1 AS footnote_backup", [temp_uri.as_str()])?;
     if c.is_readonly("footnote_backup")? {
         bail!("encrypted copy destination is read-only");
     }
@@ -248,6 +259,38 @@ mod tests {
 
         let ro = open_encrypted_existing(&path, false, &key)?;
         assert_keyed_security_pragmas(&ro)?;
+        Ok(())
+    }
+
+    #[test]
+    fn copy_encrypted_uses_file_uri_for_backup_destination() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("backup #1 %20");
+        std::fs::create_dir(&sub)?;
+        let src = sub.join("src.db");
+        let dst = sub.join("dst.db");
+        let key = [0x42u8; 32];
+
+        let init = open_encrypted(&src, true, &key)?;
+        init.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h1',1,'indexed','md')",
+            [],
+        )?;
+        drop(init);
+
+        super::copy_encrypted(&src, &dst, &key)?;
+        let copied = open_encrypted_existing(&dst, false, &key)?;
+        let count: i64 = copied.query_row("SELECT count(*) FROM sources", [], |r| r.get(0))?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_uri_escapes_leading_file_colon_dir() -> Result<()> {
+        let uri = super::file_uri(std::path::Path::new("file:weird/backup.db"), "backup")?;
+        assert_eq!(uri.scheme(), "file");
+        assert!(uri.as_str().contains("file:weird/backup.db"));
         Ok(())
     }
 }

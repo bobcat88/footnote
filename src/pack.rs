@@ -950,17 +950,17 @@ fn collect_memories(
         safe_scope
     };
 
-    if explicit_db.is_none()
-        && let Some(state) = state
-        && !footnote_core::config::policy_bool_switch(state, "memory.enabled", true)
-    {
+    let Some(state) = state else {
+        return ("off", Vec::new(), Vec::new());
+    };
+    if !footnote_core::config::policy_bool_switch(state, "memory.enabled", true) {
         return ("off", Vec::new(), Vec::new());
     }
 
     let db_path = if let Some(p) = explicit_db {
         Some(p.to_path_buf())
     } else {
-        state.and_then(|s| crate::status::memory_db(s).ok())
+        crate::status::memory_db(state).ok()
     };
     let Some(db_path) = db_path.filter(|p| p.is_file()) else {
         return ("empty", Vec::new(), Vec::new());
@@ -1776,8 +1776,14 @@ mod tests {
         drop(conn);
 
         let tokens = tokenize_words("unrelated task");
-        let (state, decisions, _memories) =
-            collect_memories(None, Some(&db), "myproj", "unrelated task", &[], &tokens);
+        let (state, decisions, _memories) = collect_memories(
+            Some(t.path()),
+            Some(&db),
+            "myproj",
+            "unrelated task",
+            &[],
+            &tokens,
+        );
         assert_eq!(state, "ok");
         assert!(
             decisions
@@ -2032,10 +2038,88 @@ mod tests {
                 "off"
             );
             #[cfg(feature = "memory")]
-            assert_eq!(
-                collect_memories(Some(&state), None, "proj", "task", &[], &tokens).0,
-                "off"
-            );
+            {
+                let explicit = t.path().join("explicit.db");
+                std::fs::write(&explicit, b"").unwrap();
+                assert_eq!(
+                    collect_memories(Some(&state), None, "proj", "task", &[], &tokens).0,
+                    "off"
+                );
+                assert_eq!(
+                    collect_memories(Some(&state), Some(&explicit), "proj", "task", &[], &tokens).0,
+                    "off",
+                    "--db must not bypass policy lock"
+                );
+                // User switch false with valid empty policy must also block --db.
+                std::fs::write(&policy, "{}").unwrap();
+                std::fs::write(state.join("memory.json"), r#"{"enabled":false}"#).unwrap();
+                assert_eq!(
+                    collect_memories(Some(&state), Some(&explicit), "proj", "task", &[], &tokens).0,
+                    "off",
+                    "--db must not bypass memory.enabled = false"
+                );
+                // Valid empty policy + enabled user switch does not report "off".
+                std::fs::write(state.join("memory.json"), r#"{"enabled":true}"#).unwrap();
+                assert_ne!(
+                    collect_memories(Some(&state), Some(&explicit), "proj", "task", &[], &tokens).0,
+                    "off"
+                );
+                // Missing state directory must fail closed even with --db and either policy state.
+                std::fs::write(&policy, r#"{"options":{"memory.enabled":{"value":false}}}"#)
+                    .unwrap();
+                assert_eq!(
+                    collect_memories(None, Some(&explicit), "proj", "task", &[], &tokens).0,
+                    "off",
+                    "unavailable state with disabled company policy must fail closed"
+                );
+                let real_db = t.path().join("real.db");
+                let mut conn = crate::app::open(&real_db, true).unwrap();
+                footnote_memory::remember(
+                    &mut conn,
+                    &json!([{
+                        "kind": "preference",
+                        "scope": "proj",
+                        "tags": ["locked"],
+                        "text": "must not leak when state_dir fails",
+                        "observed_at": "2026-12-01"
+                    }]),
+                    &[],
+                    "cli",
+                )
+                .unwrap();
+                drop(conn);
+                // SAFETY: isolated child process with no concurrent env readers.
+                unsafe {
+                    for var in [
+                        "FOOTNOTE_STATE_DIR",
+                        "LOCALAPPDATA",
+                        "XDG_STATE_HOME",
+                        "HOME",
+                    ] {
+                        std::env::remove_var(var);
+                    }
+                }
+                let built = build(&PackOptions {
+                    task: "check policy".into(),
+                    root: t.path().to_path_buf(),
+                    files: Vec::new(),
+                    project: Some("proj".into()),
+                    budget: DEFAULT_BUDGET_BYTES,
+                    db: Some(real_db),
+                    format: OutputFormat::Json,
+                    allow_fs_read: true,
+                })
+                .unwrap();
+                assert_eq!(built["memory_state"], "off");
+                assert_eq!(built["decisions"], json!([]));
+                assert_eq!(built["memories"], json!([]));
+                std::fs::write(&policy, "{}").unwrap();
+                assert_eq!(
+                    collect_memories(None, Some(&explicit), "proj", "task", &[], &tokens).0,
+                    "off",
+                    "unavailable state must fail closed even with empty policy"
+                );
+            }
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())

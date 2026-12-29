@@ -124,11 +124,16 @@ class TestReleaseLocal(unittest.TestCase):
                 return gitlab(cmd)
             if cmd[:3] == ["gh", "release", "view"]:
                 if not github_attached:
-                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="not found")
+                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="release not found")
                 return subprocess.CompletedProcess(
                     args=cmd,
                     returncode=0,
-                    stdout=json.dumps({"assets": [{"name": name} for name in github_attached]}),
+                    stdout=json.dumps({
+                        "assets": [
+                            {"name": name, "digest": "sha256:" + release_local.file_sha256(asset)}
+                            for name in github_attached
+                        ]
+                    }),
                     stderr="",
                 )
             if cmd[:3] == ["gh", "release", "upload"]:
@@ -694,11 +699,14 @@ class TestReleaseLocal(unittest.TestCase):
             nonlocal failed_once, is_draft
             if cmd[:3] == ["gh", "release", "view"]:
                 if not events:
-                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="not found")
+                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="release not found")
                 return subprocess.CompletedProcess(
                     args=cmd,
                     returncode=0,
-                    stdout=json.dumps({"assets": [{"name": n} for n in sorted(attached)], "isDraft": is_draft}),
+                    stdout=json.dumps({
+                        "assets": [{"name": n, "digest": asset_digests[n]} for n in sorted(attached)],
+                        "isDraft": is_draft,
+                    }),
                     stderr="",
                 )
             if cmd[:3] == ["gh", "release", "create"]:
@@ -732,6 +740,7 @@ class TestReleaseLocal(unittest.TestCase):
                 p = root / f"asset-{i:02d}.bin"
                 p.write_bytes(b"x")
                 assets.append(p)
+            asset_digests = {a.name: "sha256:" + release_local.file_sha256(a) for a in assets}
             release_local._publish_github_release(
                 root, tag, assets, notes, runner=fake_runner, sleep_fn=sleeps.append, batch_size=4
             )
@@ -760,7 +769,7 @@ class TestReleaseLocal(unittest.TestCase):
 
             def fake_runner(cmd, **kwargs):
                 if cmd[:3] == ["gh", "release", "view"]:
-                    payload = existing if "assets,isDraft" in cmd else [{"name": a.name} for a in assets]
+                    payload = existing if "assets,isDraft" in cmd else [{"name": a.name, "digest": good_digest} for a in assets]
                     return subprocess.CompletedProcess(cmd, 0, json.dumps({"assets": payload, "isDraft": True}), "")
                 if cmd[:3] == ["gh", "release", "upload"]:
                     self.assertIn("--clobber", cmd)
@@ -1560,6 +1569,8 @@ class TestReleaseLocal(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][:4], ["wsl", "-e", "bash", "-lc"])
             self.assertIn("libllama-common", calls[0][4])
+            self.assertIn("-print -quit", calls[0][4])
+            self.assertIn('dyn="$(readelf -d "$out_dir/libfootnote_gguf.so")"', calls[0][4])
             self.assertEqual(
                 sorted(p.name for p in produced),
                 [
@@ -1970,6 +1981,245 @@ class TestReleaseProvenance(unittest.TestCase):
 
         with self.assertRaisesRegex(release_local.ReleaseError, "digest"):
             release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=runner)
+
+    def test_github_publish_fails_on_non_not_found_view_error(self) -> None:
+        asset = self.put("a.bin", b"content")
+
+        def runner(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, code=1, stderr="HTTP 500: internal server error")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "failed to inspect"):
+            release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=runner)
+
+    def test_github_publish_rejects_arbitrary_404_substring_and_accepts_explicit_not_found(self) -> None:
+        asset = self.put("a.bin", b"content")
+        asset_digest = "sha256:" + release_local.file_sha256(asset)
+
+        for err in (
+            "failed connecting to repo-404: timeout",
+            "HTTP 500: error after 404ms",
+            "https://github.com/org/repo/issues/404: 502 Bad Gateway",
+        ):
+            with self.subTest(err=err):
+                def bad_runner(cmd, _err=err, **kwargs):
+                    if cmd[:3] == ["gh", "release", "view"]:
+                        return _ok(cmd, code=1, stderr=_err)
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+
+                with self.assertRaisesRegex(release_local.ReleaseError, "failed to inspect"):
+                    release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=bad_runner)
+
+        for err in (
+            "release not found",
+            "gh: Not Found (HTTP 404)",
+            '{"message":"Not Found","status":"404"}',
+            '{"message":"Not Found","status": 404}',
+        ):
+            with self.subTest(not_found=err):
+                created = False
+
+                def ok_runner(cmd, _err=err, **kwargs):
+                    nonlocal created
+                    if cmd[:3] == ["gh", "release", "view"]:
+                        if "assets,isDraft" in cmd:
+                            return _ok(cmd, code=1, stderr=_err)
+                        payload = {"assets": [{"name": "a.bin", "state": "uploaded", "size": len(b"content"), "digest": asset_digest}]}
+                        return _ok(cmd, json.dumps(payload))
+                    if cmd[:3] == ["gh", "release", "create"]:
+                        created = True
+                    return _ok(cmd)
+
+                release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=ok_runner)
+                self.assertTrue(created)
+
+    def test_github_publish_partial_upload_retries_only_missing_assets(self) -> None:
+        a = self.put("a.bin", b"alpha")
+        b = self.put("b.bin", b"beta")
+        digests = {
+            "a.bin": "sha256:" + release_local.file_sha256(a),
+            "b.bin": "sha256:" + release_local.file_sha256(b),
+        }
+        remote_assets: dict[str, dict] = {}
+        upload_batches: list[list[str]] = []
+        sleeps: list[float] = []
+
+        def runner(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, json.dumps({"isDraft": False, "assets": list(remote_assets.values())}))
+            if cmd[:3] == ["gh", "release", "upload"]:
+                self.assertNotIn("--clobber", cmd)
+                files = [Path(arg).name for arg in cmd[cmd.index(release_local.GITHUB_REPO) + 1:]]
+                upload_batches.append(files)
+                if len(upload_batches) == 1:
+                    # First asset lands; second fails partway through the batch.
+                    remote_assets["a.bin"] = {"name": "a.bin", "state": "uploaded", "size": len(b"alpha"), "digest": digests["a.bin"]}
+                    return _ok(cmd, code=1, stderr="connection reset")
+                for name in files:
+                    data = b"alpha" if name == "a.bin" else b"beta"
+                    remote_assets[name] = {"name": name, "state": "uploaded", "size": len(data), "digest": digests[name]}
+                return _ok(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        release_local._publish_github_release(
+            self.tmp, "v1", [a, b], a, runner=runner, sleep_fn=sleeps.append, batch_size=2, max_attempts=3
+        )
+        self.assertEqual(upload_batches, [["a.bin", "b.bin"], ["b.bin"]])
+        self.assertEqual(sleeps, [2])
+
+        # If the asset that appeared during the failed upload has a bad digest, refuse immediately.
+        bad_remote: dict[str, dict] = {}
+        bad_uploads = 0
+
+        def bad_runner(cmd, **kwargs):
+            nonlocal bad_uploads
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, json.dumps({"isDraft": False, "assets": list(bad_remote.values())}))
+            if cmd[:3] == ["gh", "release", "upload"]:
+                bad_uploads += 1
+                bad_remote["a.bin"] = {"name": "a.bin", "state": "uploaded", "size": len(b"alpha"), "digest": "sha256:bad"}
+                return _ok(cmd, code=1, stderr="connection reset")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "invalid state/size/digest"):
+            release_local._publish_github_release(
+                self.tmp, "v1", [a, b], a, runner=bad_runner, sleep_fn=lambda _: None, batch_size=2, max_attempts=3
+            )
+        self.assertEqual(bad_uploads, 1)
+
+    def test_github_publish_partial_sig_replacement_retries_only_outstanding_sigs(self) -> None:
+        a = self.put("a.sig", b"new-alpha-sig")
+        b = self.put("b.sig", b"new-beta-sig")
+        digests = {
+            "a.sig": "sha256:" + release_local.file_sha256(a),
+            "b.sig": "sha256:" + release_local.file_sha256(b),
+        }
+        remote_assets: dict[str, dict] = {
+            "a.sig": {"name": "a.sig", "state": "uploaded", "size": 3, "digest": "sha256:old-a"},
+            "b.sig": {"name": "b.sig", "state": "uploaded", "size": 3, "digest": "sha256:old-b"},
+        }
+        upload_batches: list[tuple[bool, list[str]]] = []
+        sleeps: list[float] = []
+
+        def runner(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, json.dumps({"isDraft": False, "assets": list(remote_assets.values())}))
+            if cmd[:3] == ["gh", "release", "upload"]:
+                has_clobber = "--clobber" in cmd
+                start = cmd.index("--clobber") + 1 if has_clobber else cmd.index(release_local.GITHUB_REPO) + 1
+                files = [Path(arg).name for arg in cmd[start:]]
+                upload_batches.append((has_clobber, files))
+                if len(upload_batches) == 1:
+                    # First replacement lands; second fails still holding the old digest.
+                    remote_assets["a.sig"] = {
+                        "name": "a.sig",
+                        "state": "uploaded",
+                        "size": len(b"new-alpha-sig"),
+                        "digest": digests["a.sig"],
+                    }
+                    return _ok(cmd, code=1, stderr="connection reset")
+                for name in files:
+                    data = b"new-alpha-sig" if name == "a.sig" else b"new-beta-sig"
+                    remote_assets[name] = {"name": name, "state": "uploaded", "size": len(data), "digest": digests[name]}
+                return _ok(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        release_local._publish_github_release(
+            self.tmp, "v1", [a, b], a, runner=runner, sleep_fn=sleeps.append, batch_size=2, max_attempts=3
+        )
+        self.assertEqual(upload_batches, [(True, ["a.sig", "b.sig"]), (True, ["b.sig"])])
+        self.assertEqual(sleeps, [2])
+
+        # Non-uploaded state or mismatched size must not be skipped as completed.
+        partial_remote: dict[str, dict] = {
+            "a.sig": {"name": "a.sig", "state": "uploaded", "size": 3, "digest": "sha256:old-a"},
+            "b.sig": {"name": "b.sig", "state": "uploaded", "size": 3, "digest": "sha256:old-b"},
+        }
+        partial_batches: list[tuple[bool, list[str]]] = []
+
+        def incomplete_runner(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, json.dumps({"isDraft": False, "assets": list(partial_remote.values())}))
+            if cmd[:3] == ["gh", "release", "upload"]:
+                has_clobber = "--clobber" in cmd
+                start = cmd.index("--clobber") + 1 if has_clobber else cmd.index(release_local.GITHUB_REPO) + 1
+                files = [Path(arg).name for arg in cmd[start:]]
+                partial_batches.append((has_clobber, files))
+                if len(partial_batches) == 1:
+                    partial_remote["a.sig"] = {
+                        "name": "a.sig",
+                        "state": "starter",
+                        "size": len(b"new-alpha-sig"),
+                        "digest": digests["a.sig"],
+                    }
+                    partial_remote["b.sig"] = {
+                        "name": "b.sig",
+                        "state": "uploaded",
+                        "size": 1,
+                        "digest": digests["b.sig"],
+                    }
+                    return _ok(cmd, code=1, stderr="connection reset")
+                for name in files:
+                    data = b"new-alpha-sig" if name == "a.sig" else b"new-beta-sig"
+                    partial_remote[name] = {"name": name, "state": "uploaded", "size": len(data), "digest": digests[name]}
+                return _ok(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        release_local._publish_github_release(
+            self.tmp, "v1", [a, b], a, runner=incomplete_runner, sleep_fn=lambda _: None, batch_size=2, max_attempts=3
+        )
+        self.assertEqual(partial_batches, [(True, ["a.sig", "b.sig"]), (True, ["a.sig", "b.sig"])])
+
+    def test_github_publish_refuses_overwrite_on_published_non_sig_and_missing_digest(self) -> None:
+        asset = self.put("a.bin", b"content")
+        sig = self.put("a.bin.sig", b"sig")
+
+        def runner_mismatch(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                payload = {
+                    "isDraft": False,
+                    "assets": [{"name": "a.bin", "state": "uploaded", "size": 1, "digest": "sha256:bad"}],
+                }
+                return _ok(cmd, json.dumps(payload))
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "refusing to overwrite"):
+            release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=runner_mismatch)
+
+        def runner_missing_digest(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                payload = {
+                    "isDraft": False,
+                    "assets": [{"name": "a.bin", "state": "uploaded", "size": len(b"content"), "digest": ""}],
+                }
+                return _ok(cmd, json.dumps(payload))
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with self.assertRaisesRegex(release_local.ReleaseError, "missing or mismatched digest"):
+            release_local._publish_github_release(self.tmp, "v1", [asset], asset, runner=runner_missing_digest)
+
+        cmds: list[list[str]] = []
+        sig_digest = "sha256:" + release_local.file_sha256(sig)
+
+        def runner_new_asset_no_clobber(cmd, **kwargs):
+            cmds.append(list(cmd))
+            if cmd[:3] == ["gh", "release", "view"]:
+                payload = {
+                    "isDraft": False,
+                    "assets": (
+                        []
+                        if "assets,isDraft" in cmd
+                        else [{"name": "a.bin.sig", "state": "uploaded", "size": 3, "digest": sig_digest}]
+                    ),
+                }
+                return _ok(cmd, json.dumps(payload))
+            return _ok(cmd)
+
+        release_local._publish_github_release(self.tmp, "v1", [sig], sig, runner=runner_new_asset_no_clobber)
+        upload_cmds = [c for c in cmds if c[:3] == ["gh", "release", "upload"]]
+        self.assertEqual(len(upload_cmds), 1)
+        self.assertNotIn("--clobber", upload_cmds[0])
 
     def _dist_runner(self, installer_url: str):
         dist_dir = self.tmp / "target" / "distrib"

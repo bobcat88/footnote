@@ -183,6 +183,7 @@ fn resolve_project_root(state: &Path, project: &str) -> Result<PathBuf> {
 fn resolve_hosts_for_libs(
     state: &Path,
     libs: &[Lib],
+    npm_url: Option<&str>,
 ) -> Result<(
     Vec<String>,
     Vec<Option<String>>,
@@ -192,7 +193,7 @@ fn resolve_hosts_for_libs(
     let mut uncached_indices = Vec::new();
     let mut uncached_libs = Vec::new();
     for (i, l) in libs.iter().enumerate() {
-        let base = registry::registry_base(&l.eco);
+        let base = registry::registry_base_with(&l.eco, npm_url);
         if let Some(h) = registry::host_of(&base) {
             hosts.insert(h);
         }
@@ -208,7 +209,7 @@ fn resolve_hosts_for_libs(
     let mut pre_resolved = BTreeMap::new();
     if !uncached_libs.is_empty() {
         let agent = registry::http_agent(false);
-        let outcomes = registry::resolve_all(&agent, uncached_libs);
+        let outcomes = registry::resolve_all(&agent, uncached_libs, npm_url);
         for (idx, outcome) in uncached_indices.into_iter().zip(outcomes) {
             if let Ok(url) = &outcome
                 && let Some(h) = registry::host_of(url)
@@ -224,9 +225,13 @@ fn resolve_hosts_for_libs(
 
 /// Offline: compute the registry/docs hosts that would be contacted for `libs`.
 fn hosts_for_libs(libs: &[Lib]) -> Vec<String> {
+    hosts_for_libs_with(libs, None)
+}
+
+fn hosts_for_libs_with(libs: &[Lib], npm_url: Option<&str>) -> Vec<String> {
     let mut hosts = BTreeSet::new();
     for l in libs {
-        let base = registry::registry_base(&l.eco);
+        let base = registry::registry_base_with(&l.eco, npm_url);
         if let Some(h) = registry::host_of(&base) {
             hosts.insert(h);
         }
@@ -435,6 +440,17 @@ pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
 
 /// `footnote docs auto` CLI entrypoint.
 pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) -> Result<Value> {
+    run_with(state, project, yes, no, a, None)
+}
+
+fn run_with(
+    state: &Path,
+    project: Option<&str>,
+    yes: bool,
+    no: bool,
+    a: &Add,
+    npm_url: Option<&str>,
+) -> Result<Value> {
     let enabled = docs::auto_enabled(state);
     let crawler_enabled = docs::crawler_enabled(state);
     let Some(project_arg) = project else {
@@ -467,7 +483,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     let libs = stack::detected_libs(&root)?;
 
     if no {
-        let hosts = hosts_for_libs(&libs);
+        let hosts = hosts_for_libs_with(&libs, npm_url);
         let lib_values: Vec<Value> = libs.iter().map(lib_json).collect();
         with_store_locked(state, |store| {
             fold_project_key(store, &key);
@@ -514,7 +530,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         }));
     }
 
-    let store_snapshot = load_store(state);
+    let store_snapshot = load_store_strict(state)?;
     #[cfg(windows)]
     let existing = store_snapshot.projects.get(&key).or_else(|| {
         legacy_project_key(&store_snapshot, &key).and_then(|old| store_snapshot.projects.get(old))
@@ -524,10 +540,10 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     let consent = existing.and_then(|p| p.consent);
 
     let (hosts, doc_hosts, pre_resolved) = if crawler_enabled && (yes || consent != Some(false)) {
-        resolve_hosts_for_libs(state, &libs)?
+        resolve_hosts_for_libs(state, &libs, npm_url)?
     } else {
         (
-            hosts_for_libs(&libs),
+            hosts_for_libs_with(&libs, npm_url),
             vec![None; libs.len()],
             BTreeMap::new(),
         )
@@ -547,7 +563,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
                 .collect()
         })
         .unwrap_or_else(|| {
-            hosts_for_libs(&libs)
+            hosts_for_libs_with(&libs, npm_url)
                 .iter()
                 .map(|h| normalize_host(h))
                 .collect()
@@ -584,7 +600,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         if !accepted {
             return Ok(json!({"status": "declined", "project": key}));
         }
-        return sync_approved_with(state, &root, &libs, a, Some(&pre_resolved));
+        return sync_approved_with(state, &root, &libs, a, Some(&pre_resolved), npm_url);
     }
 
     // Persist only hosts actually shown in this preview, without changing an approved list.
@@ -599,7 +615,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
                     name: project_name(&root),
                     consent: None,
                     libraries: lib_values.clone(),
-                    hosts: hosts_for_libs(&libs),
+                    hosts: hosts_for_libs_with(&libs, npm_url),
                     pending_hosts: Vec::new(),
                     updated_unix: footnote_core::now_secs(),
                     last_run: None,
@@ -651,7 +667,7 @@ fn normalize_host(host: &str) -> String {
 }
 
 fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Value> {
-    sync_approved_with(state, root, libs, a, None)
+    sync_approved_with(state, root, libs, a, None, None)
 }
 
 fn sync_approved_with(
@@ -660,6 +676,7 @@ fn sync_approved_with(
     libs: &[Lib],
     a: &Add,
     pre_resolved: Option<&BTreeMap<usize, std::result::Result<String, String>>>,
+    npm_url: Option<&str>,
 ) -> Result<Value> {
     let key = key_for(root);
     let preserved_hosts: Vec<String> = with_store_locked(state, |store| {
@@ -699,7 +716,7 @@ fn sync_approved_with(
     let mut discovered = BTreeSet::new();
     let mut resolvable = Vec::new();
     for (idx, l, site, version) in uncached {
-        let reg_host = registry::host_of(&registry::registry_base(&l.eco));
+        let reg_host = registry::host_of(&registry::registry_base_with(&l.eco, npm_url));
         if reg_host
             .as_ref()
             .is_some_and(|h| approved_hosts.contains(h))
@@ -734,8 +751,11 @@ fn sync_approved_with(
         let mut fetched: BTreeMap<usize, std::result::Result<String, String>> = BTreeMap::new();
         if !need_resolve.is_empty() {
             let agent = registry::http_agent(false);
-            let outcomes =
-                registry::resolve_all(&agent, need_resolve.iter().map(|(_, l)| *l).collect());
+            let outcomes = registry::resolve_all(
+                &agent,
+                need_resolve.iter().map(|(_, l)| *l).collect(),
+                npm_url,
+            );
             for ((pos, _), outcome) in need_resolve.into_iter().zip(outcomes) {
                 fetched.insert(pos, outcome);
             }
@@ -1120,7 +1140,7 @@ mod tests {
                 mk_lib("go", &name, None, false)
             })
             .collect();
-        let got = registry::resolve_all(&registry::http_agent(false), libs.iter().collect());
+        let got = registry::resolve_all(&registry::http_agent(false), libs.iter().collect(), None);
         assert_eq!(got.len(), libs.len());
         for (i, r) in got.iter().enumerate() {
             if i == 6 {
@@ -1132,7 +1152,7 @@ mod tests {
                 );
             }
         }
-        assert!(registry::resolve_all(&registry::http_agent(false), Vec::new()).is_empty());
+        assert!(registry::resolve_all(&registry::http_agent(false), Vec::new(), None).is_empty());
     }
 
     #[test]
@@ -1306,7 +1326,7 @@ mod tests {
             mk_lib("go", "github.com/gin-gonic/gin", Some("v1.9.1#frag"), true),
         ] {
             assert!(
-                registry::resolve_library_docs(&agent, &lib).is_err(),
+                registry::resolve_library_docs(&agent, &lib, None).is_err(),
                 "go lib should be rejected: {lib:?}"
             );
         }
@@ -1503,6 +1523,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(store_path(&state)).unwrap(), raw);
     }
 
+    #[test]
+    fn corrupt_auto_json_with_no_false_fails_before_hitting_registry() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        std::fs::create_dir_all(state.join("docs")).unwrap();
+        setup_npm_project(&proj, "demo-pkg");
+        let raw = "{not valid json";
+        std::fs::write(store_path(&state), raw).unwrap();
+
+        let packument = r#"{
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"homepage": "https://docs-host.example/demo"}}
+        }"#;
+        let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
+        let reg_url = format!("http://127.0.0.1:{reg_port}");
+
+        for yes in [false, true] {
+            let err = run_with(
+                &state,
+                Some(&proj.to_string_lossy()),
+                yes,
+                false,
+                &default_add(),
+                Some(&reg_url),
+            )
+            .unwrap_err();
+            assert!(!err.to_string().is_empty());
+        }
+        assert!(
+            reg_logged.lock().unwrap().is_empty(),
+            "corrupt auto.json must not fire registry requests, got: {:?}",
+            *reg_logged.lock().unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(store_path(&state)).unwrap(), raw);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_case_insensitive_key_lookup() {
@@ -1553,26 +1610,6 @@ mod tests {
         }
     }
 
-    static NPM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct ClearEnvOnDrop {
-        key: &'static str,
-        _guard: std::sync::MutexGuard<'static, ()>,
-    }
-    impl Drop for ClearEnvOnDrop {
-        fn drop(&mut self) {
-            // SAFETY: `_guard` holds `NPM_ENV_LOCK`, serializing env mutation across tests in this module.
-            unsafe { std::env::remove_var(self.key) };
-        }
-    }
-
-    fn set_env_locked(key: &'static str, val: &str) -> ClearEnvOnDrop {
-        let guard = NPM_ENV_LOCK.lock().unwrap();
-        // SAFETY: `guard` holds `NPM_ENV_LOCK`, serializing env mutation across tests in this module.
-        unsafe { std::env::set_var(key, val) };
-        ClearEnvOnDrop { key, _guard: guard }
-    }
-
     #[test]
     fn preview_lists_resolved_docs_host_for_uncached_library() {
         let t = tempfile::tempdir().unwrap();
@@ -1586,14 +1623,14 @@ mod tests {
         }"#;
         let (port, _logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{port}");
-        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
-        let out = run(
+        let out = run_with(
             &state,
             Some(&proj.to_string_lossy()),
             false,
             false,
             &default_add(),
+            Some(&reg_url),
         )
         .unwrap();
 
@@ -1630,7 +1667,6 @@ mod tests {
         );
         let (reg_port, _reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         // Pre-approve only the registry host (with port), NOT localhost (docs host).
         let root = crate::app::canonical(&proj).unwrap();
@@ -1652,7 +1688,8 @@ mod tests {
         save_store(&state, &store).unwrap();
 
         let libs = stack::detected_libs(&root).unwrap();
-        let skipped_out = sync_approved(&state, &root, &libs, &default_add()).unwrap();
+        let skipped_out =
+            sync_approved_with(&state, &root, &libs, &default_add(), None, Some(&reg_url)).unwrap();
         assert!(
             doc_logged.lock().unwrap().is_empty(),
             "unapproved host must not be crawled"
@@ -1668,13 +1705,14 @@ mod tests {
             skipped[0]
         );
 
-        // Now approve via `run(..., yes=true, ...)` and verify it crawls.
-        let approved_out = run(
+        // Now approve via `run_with(..., yes=true, ...)` and verify it crawls.
+        let approved_out = run_with(
             &state,
             Some(&proj.to_string_lossy()),
             true,
             false,
             &default_add(),
+            Some(&reg_url),
         )
         .unwrap();
 
@@ -1698,15 +1736,15 @@ mod tests {
         }"#;
         let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         footnote_core::config::set(&state, "library.crawler_enabled", "false").unwrap();
-        let disabled_out = run(
+        let disabled_out = run_with(
             &state,
             Some(&proj.to_string_lossy()),
             false,
             false,
             &default_add(),
+            Some(&reg_url),
         )
         .unwrap();
         assert_eq!(disabled_out["crawler_enabled"], false);
@@ -1717,20 +1755,22 @@ mod tests {
         );
 
         footnote_core::config::set(&state, "library.crawler_enabled", "true").unwrap();
-        run(
+        run_with(
             &state,
             Some(&proj.to_string_lossy()),
             false,
             true,
             &default_add(),
+            Some(&reg_url),
         )
         .unwrap();
-        let declined_out = run(
+        let declined_out = run_with(
             &state,
             Some(&proj.to_string_lossy()),
             false,
             false,
             &default_add(),
+            Some(&reg_url),
         )
         .unwrap();
         assert_eq!(declined_out["status"], "no");
@@ -1754,7 +1794,6 @@ mod tests {
         }"#;
         let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         let root = crate::app::canonical(&proj).unwrap();
         let key = key_for(&root);
@@ -1775,7 +1814,8 @@ mod tests {
         save_store(&state, &store).unwrap();
 
         let libs = stack::detected_libs(&root).unwrap();
-        let out = sync_approved(&state, &root, &libs, &default_add()).unwrap();
+        let out =
+            sync_approved_with(&state, &root, &libs, &default_add(), None, Some(&reg_url)).unwrap();
         assert!(
             reg_logged.lock().unwrap().is_empty(),
             "unapproved registry host must not be contacted: {:?}",
@@ -1815,14 +1855,14 @@ mod tests {
         );
         let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
-        let out = run(
+        let out = run_with(
             &state,
             Some(&proj.to_string_lossy()),
             true,
             false,
             &default_add(),
+            Some(&reg_url),
         )
         .unwrap();
         assert_eq!(out["status"], "up_to_date", "{out:?}");
@@ -1880,7 +1920,6 @@ mod tests {
         );
         let (reg_port, _) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         let root = crate::app::canonical(&proj).unwrap();
         let key = key_for(&root);
@@ -1905,13 +1944,23 @@ mod tests {
 
         let state_bg = state.clone();
         let proj_str = proj.to_string_lossy().into_owned();
+        let reg_url_bg = reg_url.clone();
         let no_handle = std::thread::spawn(move || {
             rx_started.recv().unwrap();
-            run(&state_bg, Some(&proj_str), false, true, &default_add()).unwrap()
+            run_with(
+                &state_bg,
+                Some(&proj_str),
+                false,
+                true,
+                &default_add(),
+                Some(&reg_url_bg),
+            )
+            .unwrap()
         });
 
         let libs = stack::detected_libs(&root).unwrap();
-        let _ = sync_approved(&state, &root, &libs, &default_add()).unwrap();
+        let _ =
+            sync_approved_with(&state, &root, &libs, &default_add(), None, Some(&reg_url)).unwrap();
         no_handle.join().unwrap();
 
         let final_store = load_store_strict(&state).unwrap();

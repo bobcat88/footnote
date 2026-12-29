@@ -17,10 +17,10 @@ fn transient_db_is_skipped_only_for_non_transient_state() {
 
     let temp_db = std::env::temp_dir().join("footnote-test-601").join("k.db");
     let temp_state = std::env::temp_dir().join("footnote-state-601");
-    let wt_db = PathBuf::from(r"C:\repo\.t3\worktrees\Footnote\wt1\target\tmp\k.db");
-    let wt_state = PathBuf::from(r"C:\repo\.t3\worktrees\Footnote\wt1\target\tmp\state");
-    let real_state = PathBuf::from(r"C:\Users\alice\AppData\Local\footnote");
-    let real_db = PathBuf::from(r"C:\Users\alice\notes\k.db");
+    let wt_db = PathBuf::from("C:/repo/.t3/worktrees/Footnote/wt1/target/tmp/k.db");
+    let wt_state = PathBuf::from("C:/repo/.t3/worktrees/Footnote/wt1/target/tmp/state");
+    let real_state = PathBuf::from("C:/Users/alice/AppData/Local/footnote");
+    let real_db = PathBuf::from("C:/Users/alice/notes/k.db");
 
     assert!(super::should_skip_auto_corpus(&temp_db, &real_state));
     assert!(super::should_skip_auto_corpus(&temp_db, &temp_state));

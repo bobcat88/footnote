@@ -423,6 +423,7 @@ const DEFAULT_SUMMARY_LIMITS: SummaryLimits = SummaryLimits {
 struct SpanStats {
     samples: Vec<f64>,
     count: u64,
+    valid_ms_count: usize,
     failed: usize,
     total_ms: f64,
     max_ms: f64,
@@ -434,6 +435,7 @@ impl Default for SpanStats {
         Self {
             samples: Vec::new(),
             count: 0,
+            valid_ms_count: 0,
             failed: 0,
             total_ms: 0.0,
             max_ms: f64::NEG_INFINITY,
@@ -444,12 +446,16 @@ impl Default for SpanStats {
 
 impl SpanStats {
     fn push(&mut self, ms: f64, ok: bool, max_samples: usize) {
-        if self.count == 0 || ms.total_cmp(&self.max_ms).is_gt() {
+        self.count += 1;
+        self.failed += usize::from(!ok);
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        self.valid_ms_count += 1;
+        if ms.total_cmp(&self.max_ms).is_gt() {
             self.max_ms = ms;
         }
-        self.count += 1;
         self.total_ms += ms;
-        self.failed += usize::from(!ok);
         if max_samples == 0 {
             return;
         }
@@ -462,7 +468,7 @@ impl SpanStats {
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^= z >> 31;
-            let j = z % self.count;
+            let j = z % (self.valid_ms_count as u64);
             if j < max_samples as u64 {
                 self.samples[j as usize] = ms;
             }
@@ -573,8 +579,18 @@ fn summarize_with_limits(path: &Path, top: usize, now: u64, limits: SummaryLimit
             } else {
                 (pct(&st.samples, 0.5), pct(&st.samples, 0.95))
             };
+            let max_ms = if st.max_ms.is_finite() {
+                st.max_ms
+            } else {
+                0.0
+            };
+            let total_s = if st.total_ms.is_finite() {
+                (st.total_ms / 10.0).round() / 100.0
+            } else {
+                0.0
+            };
             json!({"step": name, "count": st.count, "failed": st.failed, "p50_ms": p50,
-                "p95_ms": p95, "max_ms": st.max_ms, "total_s": (st.total_ms / 10.0).round() / 100.0})
+                "p95_ms": p95, "max_ms": max_ms, "total_s": total_s})
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -639,11 +655,11 @@ fn state_metrics(path: &Path) -> String {
     }
 }
 
-/// Per-step run and failure counts since a cutoff, filled one line at a time.
+/// Per-step run, internal failure, and client-error counts since a cutoff, filled one line at a time.
 struct Failing {
     since: u64,
-    // name -> (runs, failed, last failure)
-    steps: std::collections::BTreeMap<String, (usize, usize, u64)>,
+    // name -> (runs, failed, last failure, client_errors)
+    steps: std::collections::BTreeMap<String, (usize, usize, u64, usize)>,
 }
 impl Failing {
     fn new(now_ms: u64, window_ms: u64) -> Self {
@@ -664,22 +680,34 @@ impl Failing {
             None => self.steps.entry(name.to_string()).or_default(),
         };
         e.0 += 1;
-        if row.ok.b == Some(false) && !is_client_error(row.err_kind.s.as_deref()) {
-            e.1 += 1;
-            e.2 = e.2.max(t);
+        if row.ok.b == Some(false) {
+            if is_client_error(row.err_kind.s.as_deref()) {
+                e.3 += 1;
+            } else {
+                e.1 += 1;
+                e.2 = e.2.max(t);
+            }
         }
     }
+    fn finish_split(self, min: usize) -> (Vec<Value>, Vec<Value>) {
+        let mut failures: Vec<Value> = Vec::new();
+        let mut client_errors: Vec<Value> = Vec::new();
+        for (name, (runs, failed, last, client)) in self.steps {
+            if failed >= min {
+                failures.push(
+                    json!({"step": name, "failed": failed, "runs": runs, "last_failure": last}),
+                );
+            }
+            if client > 0 {
+                client_errors.push(json!({"step": name, "count": client, "runs": runs}));
+            }
+        }
+        failures.sort_by_key(|v| std::cmp::Reverse(v["failed"].as_u64().unwrap_or(0)));
+        client_errors.sort_by_key(|v| std::cmp::Reverse(v["count"].as_u64().unwrap_or(0)));
+        (failures, client_errors)
+    }
     fn finish(self, min: usize) -> Vec<Value> {
-        let mut out: Vec<Value> = self
-            .steps
-            .into_iter()
-            .filter(|(_, (_, failed, _))| *failed >= min)
-            .map(|(name, (runs, failed, last))| {
-                json!({"step": name, "failed": failed, "runs": runs, "last_failure": last})
-            })
-            .collect();
-        out.sort_by_key(|v| std::cmp::Reverse(v["failed"].as_u64().unwrap_or(0)));
-        out
+        self.finish_split(min).0
     }
 }
 
@@ -693,20 +721,37 @@ fn is_client_error(err_kind: Option<&str>) -> bool {
 /// Steps that failed at least `min` times since `now_ms - window_ms`: name, failures, runs, last failure. Most failures first.
 #[must_use]
 pub fn failing(text: &str, now_ms: u64, window_ms: u64, min: usize) -> Vec<Value> {
+    failing_split(text, now_ms, window_ms, min).0
+}
+
+/// Same scan as [`failing`], returning `(internal_failures, client_errors)` separately.
+#[must_use]
+pub fn failing_split(
+    text: &str,
+    now_ms: u64,
+    window_ms: u64,
+    min: usize,
+) -> (Vec<Value>, Vec<Value>) {
     let mut steps = Failing::new(now_ms, window_ms);
     for line in text.lines().filter(|l| l.contains("\"span\"")) {
         if let Ok(row) = serde_json::from_str::<Row>(line) {
             steps.add(&row);
         }
     }
-    steps.finish(min)
+    steps.finish_split(min)
 }
 
 /// Steps failing again and again in the last 24 hours, from `<state>/metrics.jsonl` (`footnote status`).
 #[must_use]
 pub fn recent_failures(state: &Path) -> Vec<Value> {
+    recent_failures_split(state).0
+}
+
+/// Recent internal failures (`>= FAILING_MIN`) and caller validation/not-found errors separately.
+#[must_use]
+pub fn recent_failures_split(state: &Path) -> (Vec<Value>, Vec<Value>) {
     prune_archive(state);
-    failing(
+    failing_split(
         &state_metrics(&state.join("metrics.jsonl")),
         unix_ms(),
         FAILING_WINDOW_MS,
@@ -791,12 +836,19 @@ mod tests {
         lines.extend((0..3).map(|i| row_kind("mcp.footnote_code", now - i, "internal")));
         // Legacy entries without err_kind must still count (backward compatible).
         lines.extend((0..3).map(|i| row("hook.embed", now - i, false)));
-        let out = failing(&lines.join("\n"), now, FAILING_WINDOW_MS, FAILING_MIN);
+        let (out, client) = failing_split(&lines.join("\n"), now, FAILING_WINDOW_MS, FAILING_MIN);
         let steps: Vec<&str> = out.iter().filter_map(|v| v["step"].as_str()).collect();
         assert!(steps.contains(&"mcp.footnote_code"), "{out:?}");
         assert!(steps.contains(&"hook.embed"), "{out:?}");
         assert!(!steps.contains(&"mcp.footnote_get"), "{out:?}");
         assert!(!steps.contains(&"mcp.footnote_remember"), "{out:?}");
+        assert_eq!(
+            client,
+            vec![
+                json!({"step": "mcp.footnote_get", "count": 4, "runs": 4}),
+                json!({"step": "mcp.footnote_remember", "count": 4, "runs": 4}),
+            ]
+        );
     }
 
     #[test]
@@ -1154,5 +1206,57 @@ mod tests {
         std::fs::write(&old, "{\"t\":1,\"span\":\"a\",\"ms\":1.0,\"ok\":true}\n").unwrap();
         let _ = recent_failures(dir.path());
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn summarize_guards_overflowing_and_non_finite_ms() {
+        let now = 10 * FAILING_WINDOW_MS;
+        let lines = [
+            format!(r#"{{"span":"huge","t":{now},"ok":true,"ms":1e308,"pid":1}}"#),
+            format!(r#"{{"span":"huge","t":{now},"ok":true,"ms":1e308,"pid":1}}"#),
+            format!(r#"{{"span":"neg","t":{now},"ok":false,"ms":-5.0,"pid":1}}"#),
+        ];
+        let out = summarize_text(lines.join("\n").as_bytes(), now);
+        let steps = out["steps"].as_array().unwrap();
+        let huge = steps.iter().find(|s| s["step"] == "huge").unwrap();
+        assert_eq!(huge["count"].as_u64(), Some(2));
+        assert_eq!(huge["max_ms"].as_f64(), Some(1e308));
+        assert!(
+            huge["total_s"].as_f64().is_some_and(f64::is_finite),
+            "total_s must stay a finite JSON number: {huge}"
+        );
+        let neg = steps.iter().find(|s| s["step"] == "neg").unwrap();
+        assert_eq!(neg["count"].as_u64(), Some(1));
+        assert_eq!(neg["failed"].as_u64(), Some(1));
+        assert_eq!(neg["max_ms"].as_f64(), Some(0.0));
+        assert_eq!(neg["total_s"].as_f64(), Some(0.0));
+
+        let mut st = SpanStats::default();
+        st.push(f64::NAN, true, 4);
+        st.push(f64::INFINITY, true, 4);
+        st.push(-1.0, false, 4);
+        assert_eq!(st.count, 3);
+        assert_eq!(st.valid_ms_count, 0);
+        assert_eq!(st.failed, 1);
+        assert_eq!(st.total_ms, 0.0);
+        assert!(st.samples.is_empty());
+    }
+
+    #[test]
+    fn invalid_durations_do_not_bias_reservoir_sampling() {
+        let mut clean = SpanStats::default();
+        let mut with_invalid = SpanStats::default();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, -0.1] {
+            with_invalid.push(bad, false, 4);
+        }
+        for i in 1..=100 {
+            clean.push(i as f64, true, 4);
+            with_invalid.push(i as f64, true, 4);
+        }
+        assert_eq!(clean.valid_ms_count, 100);
+        assert_eq!(with_invalid.valid_ms_count, 100);
+        assert_eq!(with_invalid.count, 105);
+        assert_eq!(with_invalid.failed, 5);
+        assert_eq!(with_invalid.samples, clean.samples);
     }
 }

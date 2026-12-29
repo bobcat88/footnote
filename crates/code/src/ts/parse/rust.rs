@@ -147,7 +147,7 @@ pub(in crate::ts) fn rust_has_inner_cfg_test(container: Node, src: &[u8]) -> boo
     })
 }
 
-/// Return true if `node` itself opens a Rust test scope (test module, `#[cfg(test)]` impl/mod,
+/// Return true if `node` itself opens a Rust test scope (test module, `#[cfg(test)]` impl/trait/mod,
 /// `#[test]`/`#[cfg(test)]` item, or container with `#![cfg(test)]`), without walking ancestors.
 pub(crate) fn rust_node_is_test_scope(node: Node, src: &[u8]) -> bool {
     match node.kind() {
@@ -157,7 +157,7 @@ pub(crate) fn rust_node_is_test_scope(node: Node, src: &[u8]) -> bool {
                 .is_some_and(is_test_mod_segment)
                 || rust_preceding_attr_matches(node, src, rust_attr_is_cfg_test)
         }
-        "impl_item" => rust_preceding_attr_matches(node, src, rust_attr_is_cfg_test),
+        "impl_item" | "trait_item" => rust_preceding_attr_matches(node, src, rust_attr_is_cfg_test),
         "function_item" | "const_item" | "static_item" | "enum_item" | "type_item"
         | "use_declaration" => rust_preceding_attr_matches(node, src, rust_attr_is_test_fn),
         "declaration_list" | "source_file" => rust_has_inner_cfg_test(node, src),
@@ -180,7 +180,9 @@ pub(in crate::ts) fn rust_is_test_def(node: Node, src: &[u8]) -> bool {
             {
                 return true;
             }
-            "impl_item" if rust_preceding_attr_matches(x, src, rust_attr_is_cfg_test) => {
+            "impl_item" | "trait_item"
+                if rust_preceding_attr_matches(x, src, rust_attr_is_cfg_test) =>
+            {
                 return true;
             }
             "function_item" if rust_preceding_attr_matches(x, src, rust_attr_is_test_fn) => {
@@ -538,4 +540,65 @@ fn rust_generic_bound(func: Node, raw_ty: &str, src: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_first<'a>(node: Node<'a>, src: &[u8], kind: &str, name: &str) -> Option<Node<'a>> {
+        if node.kind() == kind
+            && node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(src).ok())
+                == Some(name)
+        {
+            return Some(node);
+        }
+        let mut c = node.walk();
+        for child in node.named_children(&mut c) {
+            if let Some(found) = find_first(child, src, kind, name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn cfg_test_trait_and_its_methods_are_test_scope() {
+        let code = r#"
+#[cfg(test)]
+trait TestHelper {
+    fn sig_only(&self);
+    fn with_body(&self) {}
+}
+
+trait ProdTrait {
+    fn prod_sig(&self);
+    fn prod_body(&self) {}
+}
+"#;
+        let src = code.as_bytes();
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let root = tree.root_node();
+
+        let test_trait = find_first(root, src, "trait_item", "TestHelper").unwrap();
+        let prod_trait = find_first(root, src, "trait_item", "ProdTrait").unwrap();
+        assert!(rust_node_is_test_scope(test_trait, src));
+        assert!(!rust_node_is_test_scope(prod_trait, src));
+
+        let sig_only = find_first(root, src, "function_signature_item", "sig_only").unwrap();
+        let with_body = find_first(root, src, "function_item", "with_body").unwrap();
+        let prod_sig = find_first(root, src, "function_signature_item", "prod_sig").unwrap();
+        let prod_body = find_first(root, src, "function_item", "prod_body").unwrap();
+
+        assert!(rust_is_test_def(sig_only, src));
+        assert!(rust_is_test_def(with_body, src));
+        assert!(!rust_is_test_def(prod_sig, src));
+        assert!(!rust_is_test_def(prod_body, src));
+    }
 }

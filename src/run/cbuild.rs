@@ -78,6 +78,37 @@ fn is_c_progress_line(trimmed: &str) -> bool {
         || trimmed.starts_with("ninja: no work to do")
 }
 
+/// Whether a line is an indented, caret, or numbered (`10042 | ...`) GCC/Clang diagnostic snippet line.
+fn is_c_diag_snippet_line(line: &str, trimmed: &str) -> bool {
+    line.starts_with(char::is_whitespace)
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('^')
+        || trimmed.starts_with('~')
+        || trimmed.split_once('|').is_some_and(|(num, _)| {
+            let n = num.trim();
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Whether a line is a CTest passing result line (excluding `***` failure markers and names containing `Passed`).
+fn is_ctest_passed_line(trimmed: &str) -> bool {
+    let Some((_, rest)) = trimmed.split_once(" Test #") else {
+        return false;
+    };
+    if rest.contains("***") {
+        return false;
+    }
+    let after_colon = rest.split_once(": ").map_or(rest, |(_, tail)| tail);
+    let tokens: Vec<&str> = after_colon.split_whitespace().collect();
+    match tokens.as_slice() {
+        [_, .., "Passed", time, "sec"] => {
+            !time.is_empty() && time.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        }
+        [_, .., "Passed"] => true,
+        _ => false,
+    }
+}
+
 /// Compact `cmake`, `ninja`, `gcc`/`g++`, `clang`/`clang++`, `cl`, and `msbuild` build output.
 ///
 /// Folds progress lines and verbose C++ template instantiation / overload candidate cascades while
@@ -172,14 +203,7 @@ pub(super) fn filter_c_build(raw: &str, exit_code: Option<i32>) -> String {
 
         if in_cascade {
             // Indented source/caret lines under a folded template/candidate note are folded with it.
-            let is_snippet = line.starts_with(char::is_whitespace)
-                || trimmed.starts_with('|')
-                || trimmed.starts_with('^')
-                || trimmed.starts_with('~')
-                || trimmed
-                    .split_once('|')
-                    .is_some_and(|(num, _)| num.trim().bytes().all(|b| b.is_ascii_digit()));
-            if is_snippet {
+            if is_c_diag_snippet_line(line, trimmed) {
                 cascade_folded = cascade_folded.saturating_add(1);
                 continue;
             }
@@ -189,11 +213,7 @@ pub(super) fn filter_c_build(raw: &str, exit_code: Option<i32>) -> String {
 
         if in_primary_diag {
             // Preserve immediate source/caret lines for the primary error.
-            let is_snippet = line.starts_with(char::is_whitespace)
-                || trimmed.starts_with('|')
-                || trimmed.starts_with('^')
-                || trimmed.starts_with('~');
-            if is_snippet {
+            if is_c_diag_snippet_line(line, trimmed) {
                 kept.push(line.to_string());
                 continue;
             }
@@ -251,7 +271,7 @@ pub(super) fn filter_c_test(raw: &str, exit_code: Option<i32>) -> String {
             continue;
         }
 
-        if trimmed.contains(" Test #") && trimmed.contains("Passed") {
+        if is_ctest_passed_line(trimmed) {
             passed_count = passed_count.saturating_add(1);
             continue;
         }
@@ -471,5 +491,36 @@ Test project /tmp/build
         let cargo_out = filter_cargo_build(cargo_progress, Some(101));
         assert!(!cargo_out.contains(": ok"), "{cargo_out}");
         assert!(cargo_out.contains("Checking demo"), "{cargo_out}");
+    }
+
+    #[test]
+    fn ctest_failing_test_named_passed_is_not_dropped() {
+        let raw = "\
+Test project /tmp/build
+1/2 Test #1: AuthPassedToken ...............***Failed    0.05 sec
+2/2 Test #2: FailedCheck ...................   Passed    0.01 sec
+
+50% tests passed, 1 tests failed out of 2
+The following tests FAILED:
+\t  1 - AuthPassedToken (Failed)
+";
+        let out = filter_c_test(raw, Some(8));
+        assert!(
+            out.contains("1/2 Test #1: AuthPassedToken ...............***Failed"),
+            "{out}"
+        );
+        assert!(!out.contains("FailedCheck"), "{out}");
+    }
+
+    #[test]
+    fn c_build_keeps_primary_diag_source_line_at_10000_plus() {
+        let raw = "\
+src/big.cpp:10042:9: error: use of undeclared identifier 'nope'
+10042 |     nope();
+      |     ^~~~
+";
+        let out = filter_c_build(raw, Some(1));
+        assert!(out.contains("10042 |     nope();"), "{out}");
+        assert!(out.contains("|     ^~~~"), "{out}");
     }
 }

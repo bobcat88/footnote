@@ -12,7 +12,8 @@
 //! - `likely`: private or restricted (`pub(crate)`/`pub(super)`) enum with unique name, explicit production read(s),
 //!   zero production constructions, and no ambiguity signals.
 //! - `perhaps`: name-only or ambiguous evidence exists (multiple enums share the name, unknown `#[derive(...)]`,
-//!   `#[non_exhaustive]`, macro invocation mention, colliding glob import, or unresolved call matching the variant name).
+//!   `#[non_exhaustive]`, macro invocation mention, colliding glob import, unresolved call matching the variant name,
+//!   or truncated scan budget).
 //!
 //! False-positive guards:
 //! - Unrestricted `pub` enums and enums matching scoped unrestricted `pub use` re-exports in the same crate root
@@ -557,6 +558,11 @@ fn scan_unbuilt_variants_with_budget(
             if inputs.unresolved_names.contains(&v.name) {
                 why.push(format!("unresolved call named `{}`", v.name));
             }
+            if budget_exceeded {
+                why.push(
+                    "scan budget exceeded; unscanned files may construct this variant".to_string(),
+                );
+            }
 
             // Never emit `resolved` until SCIP reference edges are actually cross-checked against
             // construction sites; SCIP symbol definition presence alone stays `likely`.
@@ -1014,7 +1020,7 @@ impl<'a> WalkCtx<'a> {
                 self.scope_id = prev_scope;
                 return;
             }
-            "function_item" | "const_item" | "static_item" => {
+            "trait_item" | "function_item" | "const_item" | "static_item" => {
                 let prev_test = self.in_test;
                 self.in_test = prev_test || rust_node_is_test_scope(node, self.src);
                 self.walk_children(node);
@@ -1085,7 +1091,12 @@ impl<'a> WalkCtx<'a> {
             }
             "struct_expression" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    self.record_path_or_ident(name, MentionRole::Construct);
+                    let role = if self.in_pattern || is_equality_operand(node) {
+                        MentionRole::Read
+                    } else {
+                        MentionRole::Construct
+                    };
+                    self.record_path_or_ident(name, role);
                 }
                 if let Some(body) = node.child_by_field_name("body") {
                     self.walk(body);
@@ -1121,7 +1132,12 @@ impl<'a> WalkCtx<'a> {
                 if let Some(func) = node.child_by_field_name("function") {
                     match func.kind() {
                         "scoped_identifier" | "identifier" => {
-                            self.record_path_or_ident(func, MentionRole::Construct);
+                            let role = if self.in_pattern || is_equality_operand(node) {
+                                MentionRole::Read
+                            } else {
+                                MentionRole::Construct
+                            };
+                            self.record_path_or_ident(func, role);
                         }
                         _ => self.walk(func),
                     }
@@ -1670,9 +1686,12 @@ fn base_type_name(node: Node, src: &[u8], depth: usize) -> Option<String> {
 }
 
 fn is_equality_operand(mut node: Node) -> bool {
-    // Handle `&Enum::Variant` in `x == &Enum::Variant`.
-    if let Some(p) = node.parent()
-        && p.kind() == "reference_expression"
+    // Handle `&Enum::Variant`, `(Enum::Struct { .. })`, and `&(Enum::Struct { .. })`.
+    while let Some(p) = node.parent()
+        && matches!(
+            p.kind(),
+            "reference_expression" | "parenthesized_expression"
+        )
     {
         node = p;
     }
@@ -1870,7 +1889,7 @@ fn split_top_level(s: &str) -> Vec<&str> {
 
 /// If a Rust string literal (`"..."`, `b"..."`, `c"..."`, `r"..."`, `r#"..."#`, `br#"..."#`,
 /// `cr#"..."#`) starts at `start`, return the byte index immediately after its closing delimiter.
-fn skip_rust_string_at(b: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn skip_rust_string_at(b: &[u8], start: usize) -> Option<usize> {
     let is_ident_byte = |x: u8| x.is_ascii_alphanumeric() || x == b'_';
     let preceded_by_ident = start > 0 && is_ident_byte(b[start - 1]);
 
@@ -1934,14 +1953,98 @@ fn skip_rust_string_at(b: &[u8], start: usize) -> Option<usize> {
     Some(b.len())
 }
 
+fn skip_rust_trivia_or_literal(b: &[u8], i: usize) -> Option<usize> {
+    let ch = *b.get(i)?;
+    if ch == b'/' && b.get(i + 1) == Some(&b'/') {
+        let mut j = i + 2;
+        while j < b.len() && b[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if ch == b'/' && b.get(i + 1) == Some(&b'*') {
+        let mut j = i + 2;
+        while j + 1 < b.len() && !(b[j] == b'*' && b[j + 1] == b'/') {
+            j += 1;
+        }
+        return Some((j + 2).min(b.len()));
+    }
+    if let Some(end) = skip_rust_string_at(b, i) {
+        return Some(end);
+    }
+    if ch == b'\'' {
+        if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' {
+            return Some(i + 3);
+        }
+        if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
+            return Some(i + 4);
+        }
+    }
+    None
+}
+
+/// Map each balanced `<` byte offset to the byte offset just after its matching `>` in O(N) time
+/// (respecting nested `<...>`, `()`/`[]`/`{}`, `->`/`=>`, comments, strings, and char literals).
+fn find_balanced_angle_ends(b: &[u8]) -> HashMap<usize, usize> {
+    let mut ends = HashMap::new();
+    if !b.contains(&b'>') {
+        return ends;
+    }
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut delim = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if let Some(end) = skip_rust_trivia_or_literal(b, i) {
+            i = end;
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' | b'{' => delim += 1,
+            b')' | b']' | b'}' => {
+                delim = delim.saturating_sub(1);
+                while stack.last().is_some_and(|&(_, d)| d > delim) {
+                    stack.pop();
+                }
+            }
+            b'<' => stack.push((i, delim)),
+            b'>' if !(i > 0 && matches!(b[i - 1], b'-' | b'=')) => {
+                if let Some(&(open, d)) = stack.last()
+                    && d == delim
+                {
+                    stack.pop();
+                    ends.insert(open, i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ends
+}
+
 fn split_first_top_level_comma(s: &str) -> Option<(&str, &str)> {
     let b = s.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;
+    let mut angle_ends: Option<HashMap<usize, usize>> = None;
     while i < b.len() {
-        if let Some(end) = skip_rust_string_at(b, i) {
+        if let Some(end) = skip_rust_trivia_or_literal(b, i) {
             i = end;
             continue;
+        }
+        if b[i] == b':' && b.get(i + 1) == Some(&b':') {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'<')
+                && let Some(&after) = angle_ends
+                    .get_or_insert_with(|| find_balanced_angle_ends(b))
+                    .get(&j)
+            {
+                i = after;
+                continue;
+            }
         }
         match b[i] {
             b'(' | b'[' | b'{' => depth += 1,
@@ -2029,48 +2132,31 @@ fn flatten_use_tree(
 }
 
 /// Tokenize identifiers and `::` separators in macro token text, skipping comments, raw/normal
-/// strings, and char literals.
+/// strings, char literals, and balanced turbofish `::<...>` arguments in O(N) time.
 fn tokenize_rust_code_idents(s: &str) -> Vec<String> {
     let b = s.as_bytes();
     let mut out = Vec::new();
+    let mut angle_ends: Option<HashMap<usize, usize>> = None;
     let mut i = 0;
     while i < b.len() {
-        let ch = b[i];
-        // Line comment
-        if ch == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment
-        if ch == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            continue;
-        }
-        // Raw, byte, C, or normal string literal
-        if let Some(end) = skip_rust_string_at(b, i) {
+        if let Some(end) = skip_rust_trivia_or_literal(b, i) {
             i = end;
             continue;
         }
-        // Char literal (skip `'a'`, avoid lifetimes `'a`)
-        if ch == b'\'' {
-            if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-            if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
-                i += 4;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
+        let ch = b[i];
         if ch == b':' && i + 1 < b.len() && b[i + 1] == b':' {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'<')
+                && let Some(&after) = angle_ends
+                    .get_or_insert_with(|| find_balanced_angle_ends(b))
+                    .get(&j)
+            {
+                i = after;
+                continue;
+            }
             out.push("::".to_string());
             i += 2;
             continue;
@@ -2934,5 +3020,207 @@ fn read_prod(m: ProdMode) {
         assert_eq!(v["supported_languages"], json!(["rust"]));
         assert_eq!(v["counts"]["found"], 0);
         assert_eq!(v["findings"], json!([]));
+    }
+
+    #[test]
+    fn equality_comparisons_on_tuple_and_struct_variants_are_reads() {
+        let (_dir, v) = index_and_analyze(&[(
+            "src/eq.rs",
+            r#"
+#[derive(PartialEq)]
+enum Event {
+    Tuple(u8),
+    Struct { code: u8 },
+    BuiltTuple(u8),
+    BuiltStruct { code: u8 },
+}
+
+fn build() -> (Event, Event) {
+    (Event::BuiltTuple(1), Event::BuiltStruct { code: 2 })
+}
+
+fn check(e: &Event) -> bool {
+    let a = *e == Event::Tuple(1);
+    let b = *e != Event::Struct { code: 2 };
+    let c = e == &Event::Tuple(3);
+    let d = e == &(Event::Struct { code: 4 });
+    a || b || c || d
+}
+"#,
+        )]);
+
+        assert!(finding_by_name(&v, "Event::BuiltTuple").is_none(), "{v}");
+        assert!(finding_by_name(&v, "Event::BuiltStruct").is_none(), "{v}");
+        let tuple = finding_by_name(&v, "Event::Tuple").expect("Event::Tuple");
+        assert!(tuple["prod_reads"].as_u64().unwrap() >= 2, "{tuple}");
+        let st = finding_by_name(&v, "Event::Struct").expect("Event::Struct");
+        assert!(st["prod_reads"].as_u64().unwrap() >= 2, "{st}");
+    }
+
+    #[test]
+    fn macro_turbofish_resolves_enum_qualifier_instead_of_type_arg() {
+        assert_eq!(
+            tokenize_rust_code_idents("MyEnum::<u8>::Built(1)"),
+            vec!["MyEnum", "::", "Built"]
+        );
+        assert_eq!(
+            tokenize_rust_code_idents("MyEnum::<std::vec::Vec<u8>>::BuiltNested(vec![])"),
+            vec!["MyEnum", "::", "BuiltNested", "vec"]
+        );
+        assert_eq!(
+            tokenize_rust_code_idents("MyEnum::<fn(u8) -> u8>::FnVar"),
+            vec!["MyEnum", "::", "FnVar"]
+        );
+
+        let (_dir, v) = index_and_analyze(&[(
+            "src/mac_turbo.rs",
+            r#"
+enum MyEnum<T> {
+    Built(T),
+    Dead(T),
+}
+
+fn make() -> Vec<MyEnum<u8>> {
+    vec![MyEnum::<u8>::Built(1)]
+}
+
+fn inspect(e: MyEnum<u8>) -> bool {
+    matches!(e, MyEnum::<u8>::Built(_)) || matches!(e, MyEnum::<u8>::Dead(_))
+}
+"#,
+        )]);
+
+        assert!(finding_by_name(&v, "MyEnum::Built").is_none(), "{v}");
+        let dead = finding_by_name(&v, "MyEnum::Dead").expect("MyEnum::Dead");
+        assert!(dead["prod_reads"].as_u64().unwrap() >= 1, "{dead}");
+    }
+
+    #[test]
+    fn matches_turbofish_comma_and_repeated_unmatched_angles() {
+        assert_eq!(
+            split_first_top_level_comma("fetch::<A, B>(1, 2), Mode::Ready"),
+            Some(("fetch::<A, B>(1, 2)", " Mode::Ready"))
+        );
+        assert_eq!(
+            split_first_top_level_comma("fetch::<fn(u8, u16) -> u8, B>(x), Mode::Ready"),
+            Some(("fetch::<fn(u8, u16) -> u8, B>(x)", " Mode::Ready"))
+        );
+        assert_eq!(
+            split_first_top_level_comma("unclosed::<a + fetch::<A, B>(x), Mode::Ready"),
+            Some(("unclosed::<a + fetch::<A, B>(x)", " Mode::Ready"))
+        );
+
+        let (_dir, v) = index_and_analyze(&[(
+            "src/matches_turbo.rs",
+            r#"
+enum Mode {
+    Ready,
+}
+fn fetch<A, B>() -> Mode {
+    let _ = [Mode::Ready];
+    unreachable!()
+}
+fn check() -> bool {
+    matches!(fetch::<u8, u16>(), Mode::Ready)
+}
+"#,
+        )]);
+        assert!(finding_by_name(&v, "Mode::Ready").is_none(), "{v}");
+
+        let (_dir, v_dead) = index_and_analyze(&[(
+            "src/matches_turbo_read.rs",
+            r#"
+enum Mode {
+    Ready,
+}
+fn fetch<A, B>() -> Mode {
+    unreachable!()
+}
+fn check() -> bool {
+    matches!(fetch::<u8, u16>(), Mode::Ready)
+}
+"#,
+        )]);
+        let ready = finding_by_name(&v_dead, "Mode::Ready").expect("Mode::Ready");
+        assert!(ready["prod_reads"].as_u64().unwrap() >= 1, "{ready}");
+
+        // Pathological repeated unmatched `::<` prefixes (with and without a trailing `>`): must stay linear.
+        let unmatched_no_gt = "x::<".repeat(10_000);
+        let unmatched_with_gt = format!("{}>", "x::<".repeat(10_000));
+        let start = std::time::Instant::now();
+        let _ = tokenize_rust_code_idents(&unmatched_no_gt);
+        let _ = tokenize_rust_code_idents(&unmatched_with_gt);
+        let _ = split_first_top_level_comma(&unmatched_with_gt);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "turbofish scanning too slow: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn budget_exceeded_marks_findings_perhaps_with_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("proj");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/a.rs"),
+            "enum A { Dead }\nfn r(x: A) { match x { A::Dead => {} } }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/b.rs"),
+            "enum B { Dead }\nfn r(x: B) { match x { B::Dead => {} } }\n",
+        )
+        .unwrap();
+        let inputs = VariantInputs {
+            graph_origin: "tree-sitter".to_string(),
+            unresolved_names: HashSet::new(),
+            rs_files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+        };
+        let v =
+            scan_unbuilt_variants_with_budget(inputs, &repo, 200, 1, MAX_SCANNED_BYTES).unwrap();
+        assert_eq!(v["truncated"], true, "{v}");
+        let f = finding_by_name(&v, "A::Dead").expect("A::Dead");
+        assert_eq!(f["confidence"], "perhaps", "{f}");
+        assert!(
+            f["why"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("budget exceeded"))),
+            "{f}"
+        );
+        assert_eq!(v["counts"]["likely"], 0, "{v}");
+        assert_eq!(v["counts"]["perhaps"], 1, "{v}");
+    }
+
+    #[test]
+    fn cfg_test_trait_default_method_is_test_construction() {
+        let (_dir, v) = index_and_analyze(&[(
+            "src/tr.rs",
+            r#"
+enum Mode {
+    OnlyInTestTrait,
+}
+
+fn read(m: Mode) {
+    match m {
+        Mode::OnlyInTestTrait => {}
+    }
+}
+
+#[cfg(test)]
+trait TestFactory {
+    fn build(&self) -> Mode {
+        Mode::OnlyInTestTrait
+    }
+}
+"#,
+        )]);
+
+        let f = finding_by_name(&v, "Mode::OnlyInTestTrait").expect("Mode::OnlyInTestTrait");
+        assert_eq!(f["test_only_constructed"], true, "{f}");
+        assert_eq!(f["test_constructions"], 1, "{f}");
     }
 }

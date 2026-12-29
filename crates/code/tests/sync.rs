@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+#[path = "../../../tests/support/skip.rs"]
+mod test_skip;
+
 type Files = &'static [(&'static str, &'static str)];
 
 /// One language's small project: a helper, a caller in another file and an unused function to call later.
@@ -535,7 +538,7 @@ fn compiler_graph_reparses_only_what_changed() {
     let p = project(RS.files);
     let v = footnote_code::index(&p.root, &p.db).unwrap();
     if v["origin"] != "compiler" {
-        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        test_skip::skip(&format!("no compiler indexer ({})", v["upgrade"]));
         return;
     }
     let names = ["helper", "spare", "main_entry", "extra"];
@@ -619,7 +622,7 @@ fn compiler_graph_carries_what_the_parser_does_not_define() {
     ]);
     let v = footnote_code::index(&p.root, &p.db).unwrap();
     if v["origin"] != "compiler" {
-        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        test_skip::skip(&format!("no compiler indexer ({})", v["upgrade"]));
         return;
     }
     assert!(has_symbol(&p.db, "LIMIT") && has_symbol(&p.db, "Fast"));
@@ -694,7 +697,7 @@ fn git(root: &Path, args: &[&str]) -> bool {
 fn ignored_new_files_are_not_out_of_date() {
     let p = project(PY.files);
     if !git(&p.root, &["init", "-q"]) {
-        eprintln!("skipped: no git");
+        test_skip::skip("no git");
         return;
     }
     write_all(&p.root, &[(".gitignore", "_version.py\n")]);
@@ -955,7 +958,7 @@ fn rust_60_compiler_template() -> &'static RustCompilerTemplate {
 fn clone_rust_60_compiler_template() -> Option<Project> {
     let tpl = rust_60_compiler_template();
     if tpl.origin != "compiler" {
-        eprintln!("skipped: no compiler indexer ({})", tpl.upgrade);
+        test_skip::skip(&format!("no compiler indexer ({})", tpl.upgrade));
         return None;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -1142,7 +1145,7 @@ fn a_facts_reset_goes_to_the_background() {
 fn ignore_files_count_outside_git() {
     let p = project(PY.files);
     if git(&p.root, &["rev-parse", "--git-dir"]) {
-        eprintln!("skipped: the temporary folder is inside a git repository");
+        test_skip::skip("the temporary folder is inside a git repository");
         return;
     }
     write_all(&p.root, &[(".ignore", "gen.py\n")]);

@@ -191,6 +191,7 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
     let version = safe("version", a.version.unwrap_or("latest"))?;
     let db = cache_db_path(state, &site, &version);
     let _entry_lock = super::store::lock_entry(&db)?;
+    footnote_core::no_links(&db)?;
     if db.is_file() && !a.force {
         if let Some(u) = a.url {
             ensure_reuse_covers(&db, u, &site, &version)?;
@@ -213,6 +214,7 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
         };
         let report = swap_in_build(&db, &s, a.from)?;
         find::register(state, &db)?;
+        cleanup_stale_pages(&s, a.from)?;
         let mut out = json!({
             "site": site,
             "version": version,
@@ -429,12 +431,28 @@ impl Staging {
     }
 }
 
-/// Whether `path` is `dir` itself or lives inside it.
+/// Whether `path` is `dir` itself or lives inside it. Fails closed on canonicalization errors.
 fn is_same_or_inside(path: &Path, dir: &Path) -> bool {
     match (std::fs::canonicalize(path), std::fs::canonicalize(dir)) {
         (Ok(p), Ok(d)) => p.starts_with(&d),
-        _ => false,
+        _ => true,
     }
+}
+
+fn cleanup_stale_pages(s: &Staging, from: Option<&Path>) -> Result<()> {
+    if let Some(src) = from {
+        if s.pages.exists() && !is_same_or_inside(src, &s.pages) {
+            std::fs::remove_dir_all(&s.pages).map_err(|e| {
+                anyhow::anyhow!(
+                    "could not remove stale crawled pages at {}: {e}",
+                    s.pages.display()
+                )
+            })?;
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(&s.pages_old);
+    }
+    Ok(())
 }
 
 /// Put a finished crawl (`from` is `None`) or the folder `from` in place as `db`. Every undo of a failed build is here
@@ -470,21 +488,7 @@ fn swap_in_build(db: &Path, s: &Staging, from: Option<&Path>) -> Result<Value> {
         Ok(report)
     })();
     match built {
-        Ok(report) => {
-            if let Some(src) = from {
-                if s.pages.exists() && !is_same_or_inside(src, &s.pages) {
-                    std::fs::remove_dir_all(&s.pages).map_err(|e| {
-                        anyhow::anyhow!(
-                            "could not remove stale crawled pages at {}: {e}",
-                            s.pages.display()
-                        )
-                    })?;
-                }
-            } else {
-                let _ = std::fs::remove_dir_all(&s.pages_old);
-            }
-            Ok(report)
-        }
+        Ok(report) => Ok(report),
         Err(e) => {
             let restored =
                 rollback_part_and_pages(&s.part, &s.pages, &s.pages_old, pages_swapped, had_pages);
@@ -803,6 +807,7 @@ mod tests {
         let pages = t.path().join("latest.pages");
         let child = pages.join("sub");
         let sibling = t.path().join("latest.pages-other");
+        let missing = t.path().join("does-not-exist");
         std::fs::create_dir_all(&child).unwrap();
         std::fs::create_dir_all(&sibling).unwrap();
 
@@ -810,6 +815,102 @@ mod tests {
         assert!(is_same_or_inside(&child, &pages));
         assert!(!is_same_or_inside(&sibling, &pages));
         assert!(!is_same_or_inside(t.path(), &pages));
+        assert!(is_same_or_inside(&missing, &pages));
+        assert!(is_same_or_inside(&pages, &missing));
+    }
+
+    #[test]
+    fn add_keyword_refuses_linked_cached_db() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let outside = t.path().join("outside");
+        let src = t.path().join("src");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.md"), "# Doc\nHello world documentation.\n").unwrap();
+        let outside_db = outside.join("target.db");
+        std::fs::write(&outside_db, b"external").unwrap();
+
+        let db = cache_db_path(&state, "demo", "1.0");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let add_args = Add {
+            url: None,
+            from: Some(&src),
+            site: Some("demo"),
+            version: Some("1.0"),
+            max_pages: 5,
+            models: &[],
+            no_embed: true,
+            force: false,
+        };
+
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&outside_db, &db).is_ok();
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&outside_db, &db).is_ok();
+        if file_linked {
+            assert!(add_keyword_with_pin(&state, &add_args, false).is_err());
+            assert!(find::corpora(&state).is_empty());
+            std::fs::remove_file(&db).unwrap();
+        }
+
+        // Also verify a directory junction/symlink at the db path fails closed on every OS.
+        #[cfg(windows)]
+        let dir_linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&db)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let dir_linked = std::os::unix::fs::symlink(&outside, &db).is_ok();
+        assert!(dir_linked, "failed to create linked db path");
+        assert!(add_keyword_with_pin(&state, &add_args, false).is_err());
+        assert!(find::corpora(&state).is_empty());
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&db);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn stale_pages_cleanup_failure_still_registers_live_db() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let src = t.path().join("local-docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("new.md"),
+            "# New\nLiveDbRegisteredSentinel documentation paragraph.\n",
+        )
+        .unwrap();
+
+        let db = cache_db_path(&state, "demo", "1.0");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        // A regular file where a directory is expected makes `remove_dir_all` fail on every OS.
+        std::fs::write(db.with_extension("pages"), b"not a directory").unwrap();
+
+        let err = add_keyword(
+            &state,
+            &Add {
+                url: None,
+                from: Some(&src),
+                site: Some("demo"),
+                version: Some("1.0"),
+                max_pages: 5,
+                models: &[],
+                no_embed: true,
+                force: true,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not remove stale crawled pages"),
+            "unexpected error: {err:#}"
+        );
+        assert!(db.is_file(), "new db must be live");
+        assert_eq!(find::corpora(&state), [db], "live db must be registered");
     }
 
     #[test]

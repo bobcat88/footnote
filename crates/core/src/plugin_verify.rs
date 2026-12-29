@@ -9,7 +9,6 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::fmt;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -80,12 +79,13 @@ pub fn read_hash_sidecar(path: &Path) -> Option<String> {
     if !crate::no_links_leaf_meta(&sidecar).ok()?.ok()?.is_file() {
         return None;
     }
-    let mut raw = String::new();
-    crate::state::open_regular_read(&sidecar)
-        .ok()?
-        .take(MAX_HASH_SIDECAR_BYTES)
-        .read_to_string(&mut raw)
-        .ok()?;
+    let file = crate::state::open_regular_read(&sidecar).ok()?;
+    let mut bytes = Vec::new();
+    let whole = crate::read_capped(file, MAX_HASH_SIDECAR_BYTES, &mut bytes).ok()?;
+    if !whole {
+        return None;
+    }
+    let raw = std::str::from_utf8(&bytes).ok()?;
     let hex = raw.split_whitespace().next()?.to_ascii_lowercase();
     is_valid_sha256(&hex).then_some(hex)
 }
@@ -640,6 +640,19 @@ mod tests {
         let padded = format!("{} {sha}", " ".repeat(260));
         fs::write(&sidecar, padded).unwrap();
         assert_eq!(read_hash_sidecar(&lib), None);
+
+        // Oversized sidecar with valid leading hex followed by trailing bytes past the cap is rejected.
+        let trailing = format!("{sha} {}", "x".repeat(MAX_HASH_SIDECAR_BYTES as usize));
+        fs::write(&sidecar, trailing).unwrap();
+        assert_eq!(read_hash_sidecar(&lib), None);
+
+        // Sidecar of exactly MAX_HASH_SIDECAR_BYTES is still accepted.
+        let exact = format!(
+            "{sha}{}",
+            " ".repeat(MAX_HASH_SIDECAR_BYTES as usize - sha.len())
+        );
+        fs::write(&sidecar, exact).unwrap();
+        assert_eq!(read_hash_sidecar(&lib).as_deref(), Some(sha.as_str()));
 
         // Directory sidecar is rejected.
         fs::remove_file(&sidecar).unwrap();

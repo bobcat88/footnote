@@ -1287,14 +1287,14 @@ pub(super) fn passes_floors(m: &Value, cos_floor: Option<f64>, inject_floor: Opt
     true
 }
 
-/// The memory block with its data label. Cut memories (lines ending in `…`) get one `footnote_get` call for all (#511).
+/// The memory block with its data label. Cut memories (lines ending in `…`, or whose first line does when a cue follows) get one `footnote_get` call for all (#511).
 pub(super) fn framed(title: &str, lines: &[String]) -> String {
     if lines.is_empty() {
         return String::new();
     }
     let cut: Vec<&str> = lines
         .iter()
-        .filter(|l| l.ends_with('…'))
+        .filter(|l| l.ends_with('…') || l.lines().next().is_some_and(|first| first.ends_with('…')))
         .filter_map(|l| l.strip_prefix("- [id ")?.split(' ').next())
         .collect();
     let more = if cut.is_empty() {
@@ -1366,4 +1366,49 @@ Edit changed lines only; no recap of tool output/diff. Verify with ; not && (-v 
     format!(
         "{header}\n{core}{agy_note}\n## 4. Prose levels\nActive ({level}): {style}\n**Off, always, at any level:** docs, commits, PR/issue bodies, changelog, user-facing text, safety warnings.\n## 5. Routing\nBulk edits: cheap model."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn framed_detects_cut_short_recall_line_with_guardrail_cue() {
+        let lines = vec![
+            "- [id 42 · fix · 2026-01-01] clipped text…\n  Guardrail: fix #42 recurred across 3 sessions."
+                .to_string(),
+        ];
+        let out = framed("Tool memories", &lines);
+        assert!(
+            out.contains("footnote_get id=[42]"),
+            "expected truncation hint for cued line, got:\n{out}"
+        );
+
+        let mut alloc = TurnAllocator::new(2_000);
+        alloc.set_title(TurnSection::ToolMemories, "Tool memories");
+        let long_text = "x".repeat(600);
+        alloc.push_memory_with_guardrail(
+            TurnSection::ToolMemories,
+            0.95,
+            0,
+            json!({
+                "id": 99,
+                "kind": "fix",
+                "scope": "repo",
+                "observed_at": "2026-01-01",
+                "text": long_text,
+            }),
+            MemoryLineStyle::ShortRecall,
+            MemoryFitPolicy::PointerOnly,
+            Some("Guardrail: fix #99 recurred across 2 sessions.".to_string()),
+        );
+        let allocated = alloc.allocate_with_budget_excluding(2_000, &[], false, false);
+        assert_eq!(allocated.guardrail_cued_ids, vec![99]);
+        assert!(
+            allocated.text.contains("footnote_get id=[99]"),
+            "expected truncation hint from TurnAllocator, got:\n{}",
+            allocated.text
+        );
+    }
 }

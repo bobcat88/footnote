@@ -527,13 +527,11 @@ pub(crate) fn session_loop_with<R: BufRead, W: Write>(
         // One span per request (#517): `daemon.<method>` on the shared daemon, `serve.<method>` in-process. A tool call also
         // writes `mcp.<tool>`; this one adds the transport and the JSON-RPC envelope around it.
         let span = crate::metrics::Span::begin(|| {
-            let method = request["method"].as_str().unwrap_or("invalid");
-            let method = if method.starts_with("notifications/") {
-                "notification"
-            } else {
-                method
-            };
-            format!("{}.{method}", if authenticate { "daemon" } else { "serve" })
+            format!(
+                "{}.{}",
+                if authenticate { "daemon" } else { "serve" },
+                metric_method(&request)
+            )
         });
         let response = handle(shared, &request, &session, &mut session_meta);
         if let Some(span) = span {
@@ -550,6 +548,20 @@ pub(crate) fn session_loop_with<R: BufRead, W: Write>(
 /// classified on the `mcp.<tool>` span instead of double-counted on `daemon.tools/call`.
 fn response_ok(response: &Value) -> bool {
     response.get("error").is_none()
+}
+
+fn metric_method(request: &Value) -> &'static str {
+    match request["method"].as_str() {
+        Some("initialize") => "initialize",
+        Some("ping") => "ping",
+        Some("tools/list") => "tools/list",
+        Some("tools/call") => "tools/call",
+        Some("footnote/read") => "footnote/read",
+        Some("server/discover") => "server/discover",
+        Some(m) if m.starts_with("notifications/") => "notification",
+        None => "invalid",
+        Some(_) => "unknown",
+    }
 }
 
 /// Whether a request's span counts as a success. Clients of MCP 2026-07-28 that also speak the `initialize` protocol
@@ -1269,11 +1281,85 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
+fn is_internal_error_msg(lower: &str) -> bool {
+    [
+        "i/o error",
+        "io error",
+        "database",
+        "sqlite",
+        "malformed b-tree",
+        "corrupt",
+        "permission denied",
+        "panicked",
+        "timed out",
+        "failed to open",
+        "failed to read",
+        "failed to write",
+        "failed to load",
+        "failed to save",
+        "failed to persist",
+        "failed to create",
+        "failed to initialize",
+        "failed to connect",
+        "failed to migrate",
+        "config error",
+        "configuration error",
+        "loading config",
+        "reading config",
+        "parsing config",
+        "writing config",
+        "storage error",
+        "schema version",
+        "checksum mismatch",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+fn is_known_validation_msg(lower: &str) -> bool {
+    lower.starts_with("unknown tool:")
+        || lower.starts_with("unknown argument ")
+        || lower.contains("is an internal rpc and is not available to agent mcp sessions")
+}
+
+fn classify_tool_error_chain(err: &anyhow::Error) -> &'static str {
+    let top_lower = err.to_string().to_ascii_lowercase();
+    for cause in err.chain() {
+        if cause.is::<std::io::Error>() || cause.is::<rusqlite::Error>() {
+            return "internal";
+        }
+    }
+    if is_known_validation_msg(&top_lower) {
+        return "invalid_input";
+    }
+    for cause in err.chain() {
+        if is_internal_error_msg(&cause.to_string().to_ascii_lowercase()) {
+            return "internal";
+        }
+    }
+    classify_tool_error(&err.to_string())
+}
+
+fn metric_tool_name(name: &str) -> &str {
+    if tool_spec(name).is_some_and(|t| t.available) {
+        name
+    } else {
+        "unknown"
+    }
+}
+
 fn classify_tool_error(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
+    if is_known_validation_msg(&lower) {
+        return "invalid_input";
+    }
+    if is_internal_error_msg(&lower) {
+        return "internal";
+    }
     if lower.contains("not found")
         || lower.contains("no memory")
         || lower.contains("no code graph")
+        || lower.contains("no unresolved-call report")
         || lower.contains("unknown id")
         || lower.contains("does not exist")
     {
@@ -1291,12 +1377,19 @@ fn classify_tool_error(msg: &str) -> &'static str {
         || lower.contains("must be ")
         || lower.contains("must not be ")
         || lower.contains("cannot be empty")
+        || lower.contains("cannot be used with")
         || lower.contains("too long")
         || lower.contains("exceeds ")
         || lower.contains("use only one of")
         || lower.contains("disagrees with")
         || lower.contains("disallowed")
         || lower.contains("is not a project footnote knows")
+        || lower.contains("target is not a regular file")
+        || lower.contains("binary file refused")
+        || lower.contains("is not valid utf-8")
+        || lower.contains("excluded by .footnoteignore")
+        || lower.contains("custom git filter.")
+        || lower.contains("is an internal rpc")
         || lower.contains("duplicate")
         || lower.contains("switched off")
         || lower.contains("not allowed")
@@ -1311,15 +1404,12 @@ fn classify_tool_error(msg: &str) -> &'static str {
 
 fn run_tool(shared: &Shared, name: &str, args: &Value, session_meta: &SessionMeta) -> Value {
     footnote_search::store::take_lean_bytes(); // only this call's results count
-    let span = crate::metrics::Span::begin(|| format!("mcp.{name}"));
+    let span = crate::metrics::Span::begin(|| format!("mcp.{}", metric_tool_name(name)));
     let result = dispatch(shared, name, args, session_meta);
     if let Some(span) = span {
         match &result {
             Ok(_) => span.finish(true),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                span.finish_err(classify_tool_error(&msg));
-            }
+            Err(e) => span.finish_err(classify_tool_error_chain(e)),
         }
     }
     log_lean(name);
@@ -1778,6 +1868,53 @@ pub(crate) fn parse_mcp_root(args: &Value, session_root: Option<&Path>) -> Resul
     parse_mcp_root_with(args, session_root, footnote_core::path_map::map_host_path)
 }
 
+#[cfg(windows)]
+fn is_local_drive_type(drive_type: u32) -> bool {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+    matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+#[cfg(windows)]
+fn windows_drive_root(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    let abs = std::path::absolute(path).ok()?;
+    match abs.components().next()? {
+        Component::Prefix(pr) => match pr.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                Some(format!("{}:\\", (letter as char).to_ascii_uppercase()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn drive_type_for_root(root: &str) -> u32 {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 drive root string (`X:\`).
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn verify_local_drive(path: &Path) -> Result<()> {
+    let Some(root) = windows_drive_root(path) else {
+        bail!("`root` must be a local folder; UNC and device paths are refused");
+    };
+    if !is_local_drive_type(drive_type_for_root(&root)) {
+        bail!(
+            "`root` must be a local folder; remote, unknown, or non-local drive paths are refused"
+        );
+    }
+    Ok(())
+}
+
 fn parse_mcp_root_with(
     args: &Value,
     session_root: Option<&Path>,
@@ -1796,6 +1933,16 @@ fn parse_mcp_root_with(
         bail!("`root` must be a local folder; UNC and device paths are refused");
     }
     footnote_core::no_links(&raw_root)?;
+    let canon = std::fs::canonicalize(&raw_root);
+    if let Ok(canon) = &canon
+        && crate::records::is_remote_or_device(canon)
+    {
+        bail!("`root` must be a local folder; UNC and device paths are refused");
+    }
+    #[cfg(windows)]
+    if canon.is_err() {
+        verify_local_drive(&raw_root)?;
+    }
     Ok(raw_root)
 }
 
@@ -1804,15 +1951,21 @@ fn parse_mcp_root_with(
 #[cfg(any(test, feature = "code"))]
 pub(crate) fn resolve_mcp_root(args: &Value, session_root: Option<&Path>) -> Result<PathBuf> {
     let raw_root = parse_mcp_root(args, session_root)?;
-    #[cfg(feature = "code")]
-    {
-        app::canonical(&raw_root)
+    let resolved = {
+        #[cfg(feature = "code")]
+        {
+            app::canonical(&raw_root)?
+        }
+        #[cfg(not(feature = "code"))]
+        {
+            std::path::absolute(&raw_root)
+                .map_err(|e| anyhow::anyhow!("project folder {}: {e}", raw_root.display()))?
+        }
+    };
+    if crate::records::is_remote_or_device(&resolved) {
+        bail!("`root` must be a local folder; UNC and device paths are refused");
     }
-    #[cfg(not(feature = "code"))]
-    {
-        std::path::absolute(&raw_root)
-            .map_err(|e| anyhow::anyhow!("project folder {}: {e}", raw_root.display()))
-    }
+    Ok(resolved)
 }
 
 /// A `footnote_remember` call that saves, shown after an argument error (#1068).
@@ -2340,6 +2493,9 @@ fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
     let Some(want) = canon(root) else {
         return false;
     };
+    if crate::records::is_remote_or_device(&want) {
+        return false;
+    }
     let in_projects = recorded_project_roots(state)
         .iter()
         .any(|p| want.starts_with(p));
@@ -4066,6 +4222,43 @@ mod batch_read_tests {
         assert!(
             pool_err.contains("`rerank_pool` requires `reranker`"),
             "{pool_err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_mcp_root_checks_drive_locality_when_canonicalize_fails() {
+        assert!(!is_local_drive_type(0)); // DRIVE_UNKNOWN
+        assert!(!is_local_drive_type(1)); // DRIVE_NO_ROOT_DIR
+        assert!(is_local_drive_type(2)); // DRIVE_REMOVABLE
+        assert!(is_local_drive_type(3)); // DRIVE_FIXED
+        assert!(!is_local_drive_type(4)); // DRIVE_REMOTE
+        assert!(!is_local_drive_type(5)); // DRIVE_CDROM
+        assert!(is_local_drive_type(6)); // DRIVE_RAMDISK
+
+        // Missing path on verified local drive stays accepted.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_local = dir.path().join("does-not-exist-yet");
+        assert!(!missing_local.exists());
+        assert_eq!(
+            parse_mcp_root(&json!({ "root": missing_local }), None).unwrap(),
+            missing_local
+        );
+
+        // Unmapped / non-local drive letter must be refused when canonicalize fails.
+        let unmapped = (b'D'..=b'Z').rev().find(|&letter| {
+            !is_local_drive_type(drive_type_for_root(&format!("{}:\\", letter as char)))
+        });
+        let Some(letter) = unmapped else {
+            return;
+        };
+        let remote_like = format!("{}:\\repo", letter as char);
+        let err = parse_mcp_root(&json!({ "root": remote_like }), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("remote, unknown, or non-local drive paths are refused"),
+            "{err}"
         );
     }
 }

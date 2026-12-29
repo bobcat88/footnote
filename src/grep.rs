@@ -17,6 +17,7 @@ use ignore::{
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -26,6 +27,7 @@ use std::{
 
 const MAX_INLINE_BYTES: usize = 10_000;
 const MAX_LINE_CHARS: usize = 200;
+const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
 
 fn has_git_segment(path: &Path) -> bool {
     path.components()
@@ -34,11 +36,12 @@ fn has_git_segment(path: &Path) -> bool {
 
 /// `.footnoteignore` rules that apply under one directory, nearest first.
 type IgnoreChain = Arc<[Arc<Gitignore>]>;
+type CachedChain = Result<IgnoreChain, Arc<str>>;
 
 #[derive(Default)]
 pub(crate) struct FootnoteIgnore {
     /// Per directory: its rules and those of every directory above it, up to the filesystem root.
-    chains: HashMap<PathBuf, IgnoreChain>,
+    chains: HashMap<PathBuf, CachedChain>,
 }
 
 impl FootnoteIgnore {
@@ -47,51 +50,135 @@ impl FootnoteIgnore {
     }
 
     // Apply these exclusions separately so an explicit path or --glob cannot override them.
+    #[cfg(any(test, feature = "code"))]
     pub(crate) fn ignores(&mut self, path: &Path, is_dir: bool) -> bool {
-        let Some(parent) = path.parent() else {
-            return false;
-        };
-        self.chain(parent)
-            .iter()
-            .any(|rules| rules.matched_path_or_any_parents(path, is_dir).is_ignore())
+        self.try_ignores(path, is_dir).unwrap_or(true)
     }
 
-    fn chain(&mut self, dir: &Path) -> IgnoreChain {
+    pub(crate) fn try_ignores(&mut self, path: &Path, is_dir: bool) -> Result<bool> {
+        let Some(parent) = path.parent() else {
+            return Ok(false);
+        };
+        let chain = self.chain(parent).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        Ok(chain
+            .iter()
+            .any(|rules| rules.matched_path_or_any_parents(path, is_dir).is_ignore()))
+    }
+
+    fn check_dir(&mut self, dir: &Path) -> Result<()> {
+        self.chain(dir)
+            .map(|_| ())
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    fn chain(&mut self, dir: &Path) -> CachedChain {
         if let Some(chain) = self.chains.get(dir) {
-            return Arc::clone(chain);
+            return chain.clone();
         }
         let mut missing = Vec::new();
-        let mut chain: IgnoreChain = Arc::from(Vec::new());
+        let mut state: CachedChain = Ok(Arc::from(Vec::new()));
         for ancestor in dir.ancestors() {
             if let Some(known) = self.chains.get(ancestor) {
-                chain = Arc::clone(known);
+                state = known.clone();
                 break;
             }
             missing.push(ancestor);
         }
         for dir in missing.into_iter().rev() {
-            if let Some(own) = load_footnote_ignore(dir) {
-                chain = std::iter::once(Arc::new(own))
-                    .chain(chain.iter().cloned())
-                    .collect();
+            if let Ok(chain) = &state {
+                match load_footnote_ignore(dir) {
+                    Ok(Some(own)) => {
+                        state = Ok(std::iter::once(Arc::new(own))
+                            .chain(chain.iter().cloned())
+                            .collect());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        state = Err(Arc::from(format!("{err:#}")));
+                    }
+                }
             }
-            self.chains.insert(dir.to_path_buf(), Arc::clone(&chain));
+            self.chains.insert(dir.to_path_buf(), state.clone());
         }
-        chain
+        state
     }
 }
 
-/// The rules of `dir/.footnoteignore`; a link or reparse point is never followed.
-fn load_footnote_ignore(dir: &Path) -> Option<Gitignore> {
-    let file = dir.join(".footnoteignore");
-    let meta = std::fs::symlink_metadata(&file).ok()?;
-    if footnote_core::is_link_meta(&meta) || !meta.is_file() {
-        return None;
+/// The rules of `dir/.footnoteignore`; missing returns `Ok(None)`, while links,
+/// non-regular files, unreadable files, oversized files, and parse failures return `Err`.
+fn load_footnote_ignore(dir: &Path) -> Result<Option<Gitignore>> {
+    let ignore_file = dir.join(".footnoteignore");
+    match footnote_core::no_links_leaf_meta(&ignore_file)? {
+        Ok(meta) => {
+            if !meta.is_file() {
+                bail!("{} is not a regular file", ignore_file.display());
+            }
+            if meta.len() > MAX_IGNORE_BYTES {
+                bail!(
+                    "{} exceeds maximum size of {MAX_IGNORE_BYTES} bytes",
+                    ignore_file.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("inspect {}", ignore_file.display())));
+        }
+    }
+    let file = match footnote_core::state::open_regular_read(&ignore_file) {
+        Ok(file) => file,
+        Err(err) => {
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
+    if file
+        .metadata()
+        .with_context(|| format!("inspect {}", ignore_file.display()))?
+        .len()
+        > MAX_IGNORE_BYTES
+    {
+        bail!(
+            "{} exceeds maximum size of {MAX_IGNORE_BYTES} bytes",
+            ignore_file.display()
+        );
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_IGNORE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read {}", ignore_file.display()))?;
+    if raw.len() as u64 > MAX_IGNORE_BYTES {
+        bail!(
+            "{} exceeds maximum size of {MAX_IGNORE_BYTES} bytes",
+            ignore_file.display()
+        );
     }
     let mut builder = GitignoreBuilder::new(dir);
     let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
-    builder.add(file);
-    Some(builder.build().unwrap_or_else(|_| Gitignore::empty()))
+    let source = Some(ignore_file.clone());
+    for (i, raw_line) in raw.split(|&b| b == b'\n').enumerate() {
+        let line_no = i + 1;
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let line = std::str::from_utf8(raw_line)
+            .with_context(|| format!("invalid UTF-8 in {}:{line_no}", ignore_file.display()))?;
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        builder
+            .add_line(source.clone(), line)
+            .with_context(|| format!("invalid rule in {}:{line_no}", ignore_file.display()))?;
+    }
+    builder
+        .build()
+        .map(Some)
+        .with_context(|| format!("parse {}", ignore_file.display()))
 }
 
 pub struct Options<'a> {
@@ -249,7 +336,10 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
     let is_file = opts.path.is_file();
     let mut errors = 0usize;
     if is_file {
-        if !FootnoteIgnore::default().ignores(&absolute, false) {
+        if !FootnoteIgnore::default()
+            .try_ignores(&absolute, false)
+            .map_err(|e| anyhow::anyhow!("refusing to search {}: {e}", opts.path.display()))?
+        {
             let rel = opts
                 .path
                 .file_name()
@@ -259,26 +349,34 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 .binary_detection(BinaryDetection::quit(b'\x00'))
                 .line_number(true)
                 .build();
-            if searcher
-                .search_path(
-                    &matcher,
-                    opts.path,
-                    Lossy(|line_num, line| {
-                        hits.push(MatchHit {
-                            file: rel.clone(),
-                            line: line_num,
-                            text: trim_line(line),
-                            symbol: None,
-                        });
-                        Ok(true)
-                    }),
-                )
-                .is_err()
-            {
+            if let Ok(file) = footnote_core::state::open_regular_read(&absolute) {
+                if searcher
+                    .search_file(
+                        &matcher,
+                        &file,
+                        Lossy(|line_num, line| {
+                            hits.push(MatchHit {
+                                file: rel.clone(),
+                                line: line_num,
+                                text: trim_line(line),
+                                symbol: None,
+                            });
+                            Ok(true)
+                        }),
+                    )
+                    .is_err()
+                {
+                    errors += 1;
+                }
+            } else {
                 errors += 1;
             }
         }
     } else {
+        FootnoteIgnore::with_root(absolute.to_path_buf())
+            .check_dir(&absolute)
+            .map_err(|e| anyhow::anyhow!("refusing to search {}: {e}", opts.path.display()))?;
+
         let mut builder = WalkBuilder::new(&absolute);
         builder
             .follow_links(false)
@@ -310,6 +408,8 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
         }
 
         let collected: Mutex<Vec<MatchHit>> = Mutex::new(Vec::new());
+        let ignore_error: Mutex<Option<String>> = Mutex::new(None);
+        let ignore_error_ref = &ignore_error;
         let walk_errors = AtomicUsize::new(0);
         let walk_errors_ref = &walk_errors;
         let matcher = &matcher;
@@ -327,40 +427,64 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
             Box::new(move |entry| {
                 match entry {
                     Ok(e) => {
-                        if footnote_core::is_link(e.path())
-                            || has_git_segment(e.path())
-                            || e.file_type()
-                                .is_some_and(|ft| ignored.ignores(e.path(), ft.is_dir()))
-                        {
+                        if footnote_core::is_link(e.path()) || has_git_segment(e.path()) {
                             return WalkState::Skip;
+                        }
+                        if let Some(ft) = e.file_type() {
+                            match ignored.try_ignores(e.path(), ft.is_dir()) {
+                                Ok(true) => return WalkState::Skip,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    if let Ok(mut guard) = ignore_error_ref.lock()
+                                        && guard.is_none()
+                                    {
+                                        *guard = Some(format!("{err:#}"));
+                                    }
+                                    return WalkState::Quit;
+                                }
+                            }
+                            if ft.is_dir()
+                                && let Err(err) = ignored.check_dir(e.path())
+                            {
+                                if let Ok(mut guard) = ignore_error_ref.lock()
+                                    && guard.is_none()
+                                {
+                                    *guard = Some(format!("{err:#}"));
+                                }
+                                return WalkState::Quit;
+                            }
                         }
                         if e.file_type().is_some_and(|ft| ft.is_file()) {
                             let mut rel: Option<String> = None;
-                            if searcher
-                                .search_path(
-                                    matcher,
-                                    e.path(),
-                                    Lossy(|line_num, line| {
-                                        let file = rel
-                                            .get_or_insert_with(|| {
-                                                e.path()
-                                                    .strip_prefix(absolute)
-                                                    .unwrap_or(e.path())
-                                                    .to_string_lossy()
-                                                    .replace('\\', "/")
-                                            })
-                                            .clone();
-                                        batch.local.push(MatchHit {
-                                            file,
-                                            line: line_num,
-                                            text: trim_line(line),
-                                            symbol: None,
-                                        });
-                                        Ok(true)
-                                    }),
-                                )
-                                .is_err()
-                            {
+                            if let Ok(file) = footnote_core::state::open_regular_read(e.path()) {
+                                if searcher
+                                    .search_file(
+                                        matcher,
+                                        &file,
+                                        Lossy(|line_num, line| {
+                                            let file = rel
+                                                .get_or_insert_with(|| {
+                                                    e.path()
+                                                        .strip_prefix(absolute)
+                                                        .unwrap_or(e.path())
+                                                        .to_string_lossy()
+                                                        .replace('\\', "/")
+                                                })
+                                                .clone();
+                                            batch.local.push(MatchHit {
+                                                file,
+                                                line: line_num,
+                                                text: trim_line(line),
+                                                symbol: None,
+                                            });
+                                            Ok(true)
+                                        }),
+                                    )
+                                    .is_err()
+                                {
+                                    walk_errors_ref.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else {
                                 walk_errors_ref.fetch_add(1, Ordering::Relaxed);
                             }
                             if batch.local.len() >= 128
@@ -377,6 +501,9 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 WalkState::Continue
             })
         });
+        if let Some(err) = ignore_error.into_inner().unwrap_or_default() {
+            bail!("refusing to search {}: {err}", opts.path.display());
+        }
         hits = collected.into_inner().unwrap_or_default();
         errors = walk_errors.into_inner();
     }
@@ -634,9 +761,104 @@ mod security_tests {
             let target = link_repo.join("main.rs");
             std::fs::write(&target, "fn main() {}\n").unwrap();
             assert!(
-                !FootnoteIgnore::default().ignores(&target, false),
-                "symlinked .footnoteignore must not be loaded"
+                FootnoteIgnore::default()
+                    .try_ignores(&target, false)
+                    .is_err(),
+                "symlinked .footnoteignore must fail closed"
+            );
+            assert!(
+                FootnoteIgnore::default().ignores(&target, false),
+                "symlinked .footnoteignore must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn oversized_footnoteignore_fails_closed_without_leaking() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let secret = repo.join("secret.txt");
+        let public = repo.join("public.txt");
+        std::fs::write(&secret, "top_secret_marker\n").unwrap();
+        std::fs::write(&public, "top_secret_marker\n").unwrap();
+
+        let mut ignore_contents = String::from("secret.txt\n");
+        let comment = "# padding comment line for oversized ignore file\n";
+        while ignore_contents.len() as u64 <= MAX_IGNORE_BYTES {
+            ignore_contents.push_str(comment);
+        }
+        std::fs::write(repo.join(".footnoteignore"), &ignore_contents).unwrap();
+
+        for (target, glob) in [
+            (repo.as_path(), None),
+            (repo.as_path(), Some("*.txt")),
+            (secret.as_path(), None),
+        ] {
+            let res = run(&Options {
+                pattern: "top_secret_marker",
+                path: target,
+                glob,
+                ignore_case: false,
+                fixed_strings: true,
+                limit: 10,
+                json: true,
+            });
+            let err = res.expect_err("oversized .footnoteignore must fail closed");
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains("top_secret_marker"),
+                "error leaked matched content: {msg}"
+            );
+        }
+        assert!(
+            FootnoteIgnore::default().ignores(&secret, false),
+            "oversized .footnoteignore must fail closed for bool callers"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_and_glob_in_footnoteignore_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let utf8_repo = dir.path().join("utf8_repo");
+        std::fs::create_dir_all(&utf8_repo).unwrap();
+        let utf8_ignore = utf8_repo.join(".footnoteignore");
+        std::fs::write(&utf8_ignore, b"secret.txt\n\xff\xfe\n").unwrap();
+        let utf8_target = utf8_repo.join("secret.txt");
+        std::fs::write(&utf8_target, "top_secret_marker\n").unwrap();
+
+        let err = FootnoteIgnore::default()
+            .try_ignores(&utf8_target, false)
+            .expect_err("invalid UTF-8 .footnoteignore must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".footnoteignore") && msg.contains(":2"),
+            "expected file path and line number in error: {msg}"
+        );
+        assert!(
+            FootnoteIgnore::default().ignores(&utf8_target, false),
+            "invalid UTF-8 .footnoteignore must fail closed for bool callers"
+        );
+
+        let glob_repo = dir.path().join("glob_repo");
+        std::fs::create_dir_all(&glob_repo).unwrap();
+        let glob_ignore = glob_repo.join(".footnoteignore");
+        std::fs::write(&glob_ignore, "ok.txt\n[z-a]\n").unwrap();
+        let glob_target = glob_repo.join("ok.txt");
+        std::fs::write(&glob_target, "top_secret_marker\n").unwrap();
+
+        let err = FootnoteIgnore::default()
+            .try_ignores(&glob_target, false)
+            .expect_err("invalid glob in .footnoteignore must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".footnoteignore"),
+            "expected file path in error: {msg}"
+        );
+        assert!(
+            FootnoteIgnore::default().ignores(&glob_target, false),
+            "invalid glob in .footnoteignore must fail closed for bool callers"
+        );
     }
 }

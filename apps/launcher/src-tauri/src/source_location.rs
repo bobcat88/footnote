@@ -185,11 +185,12 @@ fn program_stem(program: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| program.to_string());
-    let lower = file_name.to_ascii_lowercase();
+    let lower = file_name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
     lower
         .strip_suffix(".exe")
         .or_else(|| lower.strip_suffix(".cmd"))
         .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".com"))
         .unwrap_or(&lower)
         .to_string()
 }
@@ -371,7 +372,7 @@ fn is_terminal_editor(program: &str) -> bool {
     )
 }
 
-fn is_cmd_shim(path: &Path) -> bool {
+pub(crate) fn is_cmd_shim(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
@@ -535,6 +536,12 @@ fn resolve_editor_program(
     path_var: Option<&std::ffi::OsStr>,
     pathext: &str,
 ) -> std::io::Result<PathBuf> {
+    if program.ends_with(['.', ' ']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing editor path with trailing '.' or space: '{program}'"),
+        ));
+    }
     if program.contains(['/', '\\']) {
         return Ok(PathBuf::from(program));
     }
@@ -840,7 +847,19 @@ mod tests {
             assert!(res.is_err(), "expected flag refusal for {bad}");
         }
 
-        for shell in ["sh -c", "bash", "cmd /C", "powershell.exe", "pwsh"] {
+        for shell in [
+            "sh -c",
+            "bash",
+            "cmd /C",
+            "cmd.com /C",
+            "cmd.exe. /C",
+            "cmd.exe ",
+            "cmd. ",
+            "powershell.exe",
+            "powershell.com",
+            "pwsh",
+            "pwsh.exe..",
+        ] {
             let res = parse_editor_tokens(shell);
             assert!(res.is_err(), "expected shell refusal for {shell}");
         }
@@ -948,6 +967,16 @@ mod tests {
                 .map_err(|e| e.to_string())?,
             shim
         );
+        for bad in [
+            format!("{explicit}."),
+            format!("{explicit} "),
+            "code.".to_string(),
+            "code ".to_string(),
+        ] {
+            let err = resolve_editor_program(&bad, Some(&abs_path), ".EXE;.CMD")
+                .expect_err("trailing dot or space must be refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
         Ok(())
     }
 

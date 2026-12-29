@@ -598,7 +598,7 @@ fn an_indexer_blocked_in_one_root_is_not_run_again_in_the_next() {
     fs::write(
         &fake,
         format!(
-            "#!/bin/sh\necho run >> '{}'\necho 'An Application Control policy has blocked this file. (os error 4551)' >&2\nexit 1\n",
+            "#!/bin/sh\nif [ \"$1\" = scip ]; then\n  echo run >> '{}'\nfi\necho 'An Application Control policy has blocked this file. (os error 4551)' >&2\nexit 1\n",
             runs.display()
         ),
     )

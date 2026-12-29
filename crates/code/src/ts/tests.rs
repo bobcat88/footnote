@@ -1,6 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[path = "../../../../tests/support/skip.rs"]
+mod test_skip;
+
 /// A full parser build of `root` without the facts cache.
 fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Vec<String>)> {
     let built = super::parse(
@@ -786,6 +789,7 @@ fn in_git_dot_folders_and_footnoteignore_paths_are_left_out() {
         .current_dir(t.path())
         .status();
     if !git.is_ok_and(|s| s.success()) {
+        test_skip::skip("git is not available");
         return; // no git on this machine: the walk path is covered above
     }
     let mut files = candidates(t.path());
@@ -3161,6 +3165,7 @@ fn has(rules: &[String], want: &str) -> bool {
 #[test]
 fn cpp_header_language_follows_its_folder_then_the_project() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let (syms, _) = c_project(&[
@@ -3190,6 +3195,7 @@ fn cpp_header_language_follows_its_folder_then_the_project() {
 #[test]
 fn cpp_member_calls_follow_the_declared_type_of_the_receiver() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3245,6 +3251,7 @@ fn cpp_member_calls_follow_the_declared_type_of_the_receiver() {
 #[test]
 fn cpp_a_header_declaration_is_a_reference_to_the_one_definition() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3273,12 +3280,13 @@ fn cpp_a_header_declaration_is_a_reference_to_the_one_definition() {
 #[test]
 fn cpp_overloads_narrow_by_arity_and_constness_and_abstain_otherwise() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
         "a.cpp",
         "class A {\n public:\n  int get(int a) { return a; }\n  int get(int a, int b) { return a + b; }\n  int pick() { return 1; }\n  int pick() const { return 2; }\n  void put(int a) {}\n  void put(char* a) {}\n};\n\
-             void run(A& m, const A& c) {\n  m.get(1);\n  m.get(1, 2);\n  m.pick();\n  c.pick();\n  m.put(1);\n}\n",
+             void run(A& m, const A& c) {\n  m.get(1);\n  m.get(1, 2);\n  m.pick();\n  c.pick();\n  m.put(1);\n  m.put(x);\n}\n",
     )]);
     assert!(
         has(&rules, "a.cpp\t11\tget\ta.cpp\treceiver_type"),
@@ -3297,9 +3305,42 @@ fn cpp_overloads_narrow_by_arity_and_constness_and_abstain_otherwise() {
         has(&rules, "a.cpp\t14\tpick\ta.cpp\treceiver_type"),
         "{rules:?}"
     );
-    // Two `put` of one arity that differ only in a parameter's type: no link.
+    // Argument type disambiguates `m.put(1)` to `put(int)`; untyped `m.put(x)` abstains.
     assert!(
-        !rules.iter().any(|r| r.starts_with("a.cpp\t15\tput")),
+        has(&rules, "a.cpp\t15\tput\ta.cpp\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        !rules.iter().any(|r| r.starts_with("a.cpp\t16\tput")),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn cpp_same_named_classes_in_different_namespaces_keep_bases_and_fields() {
+    if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
+        return;
+    }
+    let rules = cpp_links(&[(
+        "a.cpp",
+        "namespace a {\nclass BaseA { public: void base_fn() {} };\nclass PartA { public: void part_fn() {} };\nclass Foo : public BaseA {\n public:\n  PartA p_;\n  void run() { base_fn(); p_.part_fn(); }\n};\n}\n\
+         namespace b {\nclass BaseB { public: void base_fn() {} };\nclass PartB { public: void part_fn() {} };\nclass Foo : public BaseB {\n public:\n  PartB p_;\n  void run() { base_fn(); p_.part_fn(); }\n};\n}\n",
+    )]);
+    assert!(
+        has(&rules, "a.cpp\t7\tbase_fn\ta.cpp\tthis_method"),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "a.cpp\t7\tpart_fn\ta.cpp\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "a.cpp\t16\tbase_fn\ta.cpp\tthis_method"),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "a.cpp\t16\tpart_fn\ta.cpp\treceiver_type"),
         "{rules:?}"
     );
 }
@@ -3307,6 +3348,7 @@ fn cpp_overloads_narrow_by_arity_and_constness_and_abstain_otherwise() {
 #[test]
 fn cpp_qualified_calls_namespaces_and_templates() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3337,6 +3379,7 @@ fn cpp_qualified_calls_namespaces_and_templates() {
 #[test]
 fn cpp_constructors_and_initialisers_reach_the_class_and_its_fields() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3360,6 +3403,7 @@ fn cpp_constructors_and_initialisers_reach_the_class_and_its_fields() {
 #[test]
 fn cpp_virtual_calls_land_on_the_declaration_the_type_shows() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3386,6 +3430,7 @@ fn cpp_virtual_calls_land_on_the_declaration_the_type_shows() {
 #[test]
 fn cpp_same_named_classes_are_told_apart_by_nesting() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3413,6 +3458,7 @@ fn cpp_same_named_classes_are_told_apart_by_nesting() {
 #[test]
 fn cpp_a_receiver_of_unknown_type_links_only_a_method_the_project_has_once() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -3432,6 +3478,7 @@ fn cpp_a_receiver_of_unknown_type_links_only_a_method_the_project_has_once() {
 #[test]
 fn cpp_export_and_annotation_macros_and_asserts_do_not_hide_code() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3464,6 +3511,7 @@ fn cpp_export_and_annotation_macros_and_asserts_do_not_hide_code() {
 #[test]
 fn cpp_namespaces_inline_using_and_std_filtering() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3498,6 +3546,7 @@ fn cpp_namespaces_inline_using_and_std_filtering() {
 #[test]
 fn cpp_type_aliases_trailing_returns_and_brace_init() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3523,6 +3572,7 @@ fn cpp_type_aliases_trailing_returns_and_brace_init() {
 #[test]
 fn cpp_template_overload_sets_narrow_by_include_and_namespace() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3552,6 +3602,7 @@ fn cpp_template_overload_sets_narrow_by_include_and_namespace() {
 #[test]
 fn cpp_dependent_lookup_keeps_only_visible_overload_signatures() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3587,6 +3638,7 @@ fn cpp_dependent_lookup_keeps_only_visible_overload_signatures() {
 #[test]
 fn cpp_nested_macro_assignment_follows_visible_wrappers_only() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[
@@ -3615,6 +3667,7 @@ fn cpp_nested_macro_assignment_follows_visible_wrappers_only() {
 #[test]
 fn cpp_no_plugin_keeps_c_and_skips_cpp() {
     if cpp_plugin::language().is_some() {
+        test_skip::skip_when_present("lang-cpp plugin is loaded");
         return;
     }
     let (syms, _) = c_project(&[
@@ -3628,6 +3681,7 @@ fn cpp_no_plugin_keeps_c_and_skips_cpp() {
 #[test]
 fn cpp_macro_field_declarations_and_self_loops_are_ignored() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -4821,6 +4875,7 @@ fn cpp_mask_ignores_comments_strings_enumerators_and_variables_758() {
 #[test]
 fn cpp_class_name_namespaces_nested_and_specializations_758() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -4871,6 +4926,7 @@ fn cpp_class_name_namespaces_nested_and_specializations_758() {
 #[test]
 fn cpp_classes_resolve_global_and_unknown_ns_758() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -4895,6 +4951,7 @@ fn cpp_classes_resolve_global_and_unknown_ns_758() {
 #[test]
 fn cpp_smart_ptr_const_fnptr_and_template_overload_758() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -4936,6 +4993,7 @@ fn cpp_smart_ptr_const_fnptr_and_template_overload_758() {
 #[test]
 fn cpp_inline_ns_keyed_and_free_fn_isolated_758() {
     if cpp_plugin::language().is_none() {
+        test_skip::skip("lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
         return;
     }
     let rules = cpp_links(&[(
@@ -5209,5 +5267,218 @@ fn sibling_worktree_predicate_checks_gitdir_shape_and_containment() {
     ] {
         std::fs::write(fake.join(".git"), format!("{line}\n")).unwrap();
         assert_eq!(is_sibling_linked_worktree(&fake, &canon), want, "{line}");
+    }
+}
+
+#[test]
+fn js_ts_import_attributes_and_import_require_end_to_end() {
+    let extract_facts = |l: Lang, src: &str| {
+        let compiled: Compiled = compile(l).map(|c| (l, c)).into_iter().collect();
+        let mut w = Worker::new();
+        extract(
+            &l,
+            src.as_bytes(),
+            &mut w,
+            &compiled,
+            None,
+            &FxHashMap::default(),
+        )
+    };
+
+    // Import attributes (`with` / `assert`) and attribute re-exports across JS, TS, TSX.
+    for (l, lang_str) in [
+        (Lang::Js, "javascript"),
+        (Lang::Ts, "typescript"),
+        (Lang::Tsx, "tsx"),
+    ] {
+        for kw in ["with", "assert"] {
+            let src = format!("import cfg from \"./config.json\" {kw} {{ type: \"json\" }};\n");
+            let facts = extract_facts(l, &src);
+            assert_eq!(
+                facts.imports.get("cfg").map(String::as_str),
+                Some("./config.json"),
+                "{lang_str} {kw} imports"
+            );
+            assert!(
+                facts.top_imports.contains("cfg"),
+                "{lang_str} {kw} top_imports"
+            );
+            let pkg_src =
+                format!("import cfg from \"my-pkg/data.json\" {kw} {{ type: \"json\" }};\n");
+            assert_eq!(
+                imports_in_source(lang_str, &pkg_src),
+                vec![("javascript", "my-pkg".to_string())],
+                "{lang_str} {kw} imports_in_source"
+            );
+
+            // `imports_in_source` extracts package deps from attribute re-exports across JS/TS/TSX,
+            // including multiline and star forms recovered via `labeled_statement` + `ERROR`.
+            for reexp in [
+                format!("export {{ a, b as c }} from \"reexp-pkg\" {kw} {{ type: \"json\" }};\n"),
+                format!("export * from \"reexp-pkg\" {kw} {{\n  type: \"json\"\n}}\n"),
+                format!("export * as ns from \"reexp-pkg\" {kw} {{ type: \"json\" }};\n"),
+            ] {
+                assert_eq!(
+                    imports_in_source(lang_str, &reexp),
+                    vec![("javascript", "reexp-pkg".to_string())],
+                    "{lang_str} {kw} reexport imports_in_source: {reexp:?}"
+                );
+            }
+        }
+
+        // JS `assert` error recovery must not corrupt subsequent statements.
+        let multi = "import cfg from \"./config.json\" assert { type: \"json\" };\nimport other from \"./other\";\nexport function f() { return other(); }\n";
+        let mf = extract_facts(l, multi);
+        assert_eq!(
+            mf.imports.get("cfg").map(String::as_str),
+            Some("./config.json")
+        );
+        assert_eq!(mf.imports.get("other").map(String::as_str), Some("./other"));
+        assert!(mf.top_imports.contains("cfg") && mf.top_imports.contains("other"));
+        assert!(mf.defs.iter().any(|d| d.name == "f"));
+
+        // Normal `labeled_statement` with a `source` property must never match the error-recovery query.
+        let fp = "lbl: { const o = { source: \"./fake\" }; }\n";
+        assert!(extract_facts(l, fp).reexports.is_empty());
+        assert!(imports_in_source(lang_str, fp).is_empty());
+
+        // Empty attribute object `with {}` still parses as `export_statement`, so `JS_REEXPORTS` handles it.
+        let empty_attr = "export { a } from \"./x\" with {};\n";
+        let ef = extract_facts(l, empty_attr);
+        assert_eq!(ef.reexports.len(), 1);
+        assert_eq!(ef.reexports[0].module, "./x");
+    }
+
+    // TypeScript `export type { T } from "./x" with { type: "json" }` also stays an `export_statement`.
+    for l in [Lang::Ts, Lang::Tsx] {
+        let tf = extract_facts(
+            l,
+            "export type { T } from \"./x\" with { type: \"json\" };\n",
+        );
+        assert_eq!(tf.reexports.len(), 1);
+        assert_eq!(tf.reexports[0].module, "./x");
+    }
+
+    // TypeScript `import fs = require("./x")` and `import type x = require("./y")`:
+    // both are wrapped in `import_statement` by `tree-sitter-typescript` and `tree-sitter-tsx`.
+    for (l, lang_str) in [(Lang::Ts, "typescript"), (Lang::Tsx, "tsx")] {
+        for (src, bound, target) in [
+            ("import fs = require(\"./x\");\n", "fs", "./x"),
+            ("import type x = require(\"./y\");\n", "x", "./y"),
+        ] {
+            let facts = extract_facts(l, src);
+            assert_eq!(
+                facts.imports.get(bound).map(String::as_str),
+                Some(target),
+                "{lang_str}: {src}"
+            );
+            assert!(facts.top_imports.contains(bound), "{lang_str} top: {src}");
+        }
+        assert_eq!(
+            imports_in_source(lang_str, "import fs = require(\"chalk\");\n"),
+            vec![("javascript", "chalk".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(lang_str, "import type x = require(\"zod\");\n"),
+            vec![("javascript", "zod".to_string())]
+        );
+    }
+
+    // `import_counts()` captures `with`, `assert`, `import = require`, and `import type = require`.
+    let cdir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cdir.path().join("a.ts"),
+        "import cfg from \"pkg-with\" with { type: \"json\" };\n\
+         import cfg2 from \"pkg-assert\" assert { type: \"json\" };\n\
+         import fs = require(\"pkg-req\");\n\
+         import type t = require(\"pkg-type-req\");\n",
+    )
+    .unwrap();
+    let counts = import_counts(cdir.path());
+    for pkg in ["pkg_with", "pkg_assert", "pkg_req", "pkg_type_req"] {
+        assert!(
+            counts
+                .iter()
+                .any(|((lang, name), n)| *lang == "javascript" && name == pkg && *n == 1),
+            "missing {pkg} in {counts:?}"
+        );
+    }
+}
+
+#[test]
+fn attribute_reexports_link_calls_through_barrels() {
+    for (ext, lang_str, lang) in [
+        ("js", "javascript", Lang::Js),
+        ("ts", "typescript", Lang::Ts),
+        ("tsx", "tsx", Lang::Tsx),
+    ] {
+        let compiled: Compiled = compile(lang).map(|c| (lang, c)).into_iter().collect();
+        let mut w = Worker::new();
+        for kw in ["with", "assert"] {
+            let def_file = format!("x.{ext}");
+            let barrel_named = format!("barrel_named.{ext}");
+            let barrel_star = format!("barrel_star.{ext}");
+            let barrel_ns = format!("barrel_ns.{ext}");
+            let barrel_multi = format!("barrel_multi.{ext}");
+            let main_named = format!("main_named.{ext}");
+            let main_star = format!("main_star.{ext}");
+            let main_multi = format!("main_multi.{ext}");
+            let named_src =
+                format!("export {{ a, b as c }} from \"./x\" {kw} {{ type: \"json\" }};\n");
+            let star_src = format!("export * from \"./x\" {kw} {{ type: \"json\" }};\n");
+            let ns_src = format!("export * as ns from \"./x\" {kw} {{ type: \"json\" }};\n");
+            let multi_src =
+                format!("export {{ a, b as c }} from \"./x\" {kw} {{\n  type: \"json\"\n}}\n");
+            let (docs, mut rules) = reexport_project(&[
+                (
+                    &def_file,
+                    "export function a() {}\nexport function b() {}\n",
+                ),
+                (&barrel_named, &named_src),
+                (&barrel_star, &star_src),
+                (&barrel_ns, &ns_src),
+                (&barrel_multi, &multi_src),
+                (
+                    &main_named,
+                    "import { a, c } from \"./barrel_named\";\nexport function run() { a(); c(); }\n",
+                ),
+                (
+                    &main_star,
+                    "import { a } from \"./barrel_star\";\nexport function run() { a(); }\n",
+                ),
+                (
+                    &main_multi,
+                    "import { a } from \"./barrel_multi\";\nexport function run() { a(); }\n",
+                ),
+            ]);
+            rules.sort();
+            let expected = vec![
+                format!("{main_multi}\t2\ta\t{def_file}\timport"),
+                format!("{main_named}\t2\ta\t{def_file}\timport"),
+                format!("{main_named}\t2\tc\t{def_file}\timport"),
+                format!("{main_star}\t2\ta\t{def_file}\timport"),
+            ];
+            assert_eq!(rules, expected, "{lang_str} {kw}");
+            assert!(
+                unresolved_names(&docs).is_empty(),
+                "{lang_str} {kw} unexpected unresolved: {:?}",
+                unresolved_names(&docs)
+            );
+            // `export * as ns from "./x" with/assert { ... }` preserves namespace-export semantics:
+            // skipped from `reexports` (no call-graph forwarding).
+            let ns_facts = extract(
+                &lang,
+                ns_src.as_bytes(),
+                &mut w,
+                &compiled,
+                None,
+                &FxHashMap::default(),
+            );
+            assert!(
+                ns_facts.reexports.is_empty(),
+                "{lang_str} {kw} namespace reexport should not enter reexports: len={}",
+                ns_facts.reexports.len()
+            );
+        }
     }
 }

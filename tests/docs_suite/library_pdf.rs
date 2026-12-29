@@ -1,3 +1,4 @@
+use crate::support;
 use serde_json::Value;
 use std::{
     ffi::OsStr,
@@ -261,7 +262,7 @@ fn query_extractors(db: &Path) -> Vec<(String, String, String)> {
 #[test]
 fn native_pdfium_indexes_digital_french_rotated_and_small_logo_without_python() {
     let Some(pdfium_lib) = discover_test_pdfium() else {
-        eprintln!("dynamic pdfium shared library unavailable: skipped");
+        support::skip("dynamic pdfium shared library unavailable");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -352,7 +353,7 @@ fn native_pdfium_indexes_digital_french_rotated_and_small_logo_without_python() 
 #[test]
 fn state_modules_pdfium_discovery_loads_without_env_override() {
     let Some(pdfium_lib) = discover_test_pdfium() else {
-        eprintln!("dynamic pdfium shared library unavailable: skipped");
+        support::skip("dynamic pdfium shared library unavailable");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -386,7 +387,7 @@ fn state_modules_pdfium_discovery_loads_without_env_override() {
 #[test]
 fn encrypted_and_malformed_pdfs_fail_closed_with_zero_panics() {
     let Some(pdfium_lib) = discover_test_pdfium() else {
-        eprintln!("dynamic pdfium shared library unavailable: skipped");
+        support::skip("dynamic pdfium shared library unavailable");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -414,9 +415,9 @@ fn encrypted_and_malformed_pdfs_fail_closed_with_zero_panics() {
 }
 
 #[test]
-fn falls_back_to_python_helper_when_pdfium_disabled_or_ocr_needed() {
+fn falls_back_to_python_helper_when_pdfium_disabled() {
     let Some(python) = discover_test_python() else {
-        eprintln!("Python extraction venv unavailable: skipped");
+        support::skip("Python extraction venv unavailable");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -431,7 +432,7 @@ fn falls_back_to_python_helper_when_pdfium_disabled_or_ocr_needed() {
     let db = tmp.path().join("fallback.db");
     let r = root.to_str().unwrap();
 
-    // 1. Explicitly disable dynamic pdfium -> transparently delegates to tools/extract.py.
+    // Explicitly disable dynamic pdfium -> transparently delegates to tools/extract.py.
     let report = run_footnote(
         &db,
         &state,
@@ -446,12 +447,23 @@ fn falls_back_to_python_helper_when_pdfium_disabled_or_ocr_needed() {
         "expected Python fallback without OCR on pure digital PDF: {:?}",
         rows[0]
     );
+}
 
-    // 2. With native PDFium enabled, a 23-char watermarked scan escalates to tools/extract.py (OCR).
-    let Some(pdfium_lib) = discover_test_pdfium() else {
+#[test]
+fn watermarked_scan_escalates_to_python_ocr_and_caches_result() {
+    let Some(python) = discover_test_python() else {
+        support::skip("Python extraction venv unavailable");
         return;
     };
+    // With native PDFium enabled, a 23-char watermarked scan escalates to tools/extract.py (OCR).
+    let Some(pdfium_lib) = discover_test_pdfium() else {
+        support::skip("dynamic pdfium shared library unavailable");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
     let ocr_root = tmp.path().join("ocr_docs");
+    fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&ocr_root).unwrap();
     fs::write(
         ocr_root.join("watermarked_scan.pdf"),
@@ -476,7 +488,7 @@ fn falls_back_to_python_helper_when_pdfium_disabled_or_ocr_needed() {
         ocr_rows[0]
     );
 
-    // 3. Second index run keeps OCR-indexed PDF unchanged (no redundant OCR).
+    // Second index run keeps OCR-indexed PDF unchanged (no redundant OCR).
     let repeat = run_footnote(
         &ocr_db,
         &state,

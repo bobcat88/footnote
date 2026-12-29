@@ -2251,17 +2251,26 @@ fn no_daemon_fixture() -> (tempfile::TempDir, PathBuf, Settings) {
 #[test]
 fn a_failed_daemon_spawn_does_not_drop_the_local_recall() {
     use std::cell::Cell;
-    let (_dir, db, s) = no_daemon_fixture();
+    let (dir, db, s) = no_daemon_fixture();
     let logged = Cell::new(0);
-    let v = recall_with(&s, &db, "proj", "zzspawnfallback", &[], 4, || {
-        best_effort_spawn(
-            || Err(anyhow::anyhow!("CreateProcessW failed")),
-            |e| {
-                assert_eq!(e.to_string(), "CreateProcessW failed");
-                logged.set(logged.get() + 1);
-            },
-        );
-    })
+    let v = recall_with(
+        dir.path(),
+        &s,
+        &db,
+        "proj",
+        "zzspawnfallback",
+        &[],
+        4,
+        || {
+            best_effort_spawn(
+                || Err(anyhow::anyhow!("CreateProcessW failed")),
+                |e| {
+                    assert_eq!(e.to_string(), "CreateProcessW failed");
+                    logged.set(logged.get() + 1);
+                },
+            );
+        },
+    )
     .expect("a failed spawn must not fail the recall");
     assert_eq!(logged.get(), 1, "the spawn failure is logged once");
     assert!(
@@ -2857,7 +2866,7 @@ fn session_saves_preserve_concurrent_fields_and_do_not_resurrect_pre_reset_flags
 #[test]
 fn stalled_daemon_probe_coalesces_consecutive_probes_without_waiting() {
     use std::sync::atomic::{AtomicU64, Ordering};
-    let (_dir, db, s) = no_daemon_fixture();
+    let (dir, db, s) = no_daemon_fixture();
     let skip_until_ms = AtomicU64::new(0);
     let probe_calls = std::sync::Arc::new(AtomicU64::new(0));
 
@@ -2879,6 +2888,7 @@ fn stalled_daemon_probe_coalesces_consecutive_probes_without_waiting() {
     // This local backoff must remain armed even in a long-lived libtest process.
     skip_until_ms.store(u64::MAX, Ordering::Relaxed);
     let res = crate::hook::daemon::recall_with_skip(
+        dir.path(),
         &s,
         &db,
         "proj",

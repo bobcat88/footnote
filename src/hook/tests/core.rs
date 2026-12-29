@@ -3,6 +3,10 @@ use super::*;
 use crate::hook::untrusted::transcript_tail;
 use std::process::Command;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../tests/support/skip.rs"]
+mod test_skip;
+
 /// A `git status` larger than the pipe's buffer used to block git until the 5-second timeout and come back empty: a
 /// project with many changes showed "everything committed", and each Stop in it waited 5 s.
 #[test]
@@ -828,6 +832,9 @@ fn hook_embed_skips_model_load_and_write_lock_when_current() {
                 .filter(|p| p.join("manifest.json").is_file())
         });
     let Some(fixture) = fixture else {
+        test_skip::skip(
+            "embedding model fixture missing (FOOTNOTE_TEST_MODEL, minilm, or bekko-a8m)",
+        );
         return;
     };
 

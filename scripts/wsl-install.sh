@@ -69,18 +69,18 @@ if [ -e "${WRAPPER}" ] && ! grep -qs -e '^# Written by scripts/wsl-install.sh' -
   echo "[2/4] Kept ${WRAPPER}: it was not written by this script"
 else
 echo "[2/4] Writing ${WRAPPER} and the path map"
-cat >"${WRAPPER}.tmp" <<EOF
-#!/usr/bin/env bash
-# Written by scripts/wsl-install.sh: Footnote for agents that run on Windows (WSL.md).
-export PATH="${PATH}"
-export FOOTNOTE_STATE_DIR="${STATE_DIR}"
-if [ -f "${PATH_MAP_ENV}" ]; then
-  # shellcheck disable=SC1091
-  . "${PATH_MAP_ENV}"
-  export FOOTNOTE_PATH_MAP
-fi
-exec "${FOOTNOTE}" "\$@"
-EOF
+{
+  printf '%s\n' '#!/usr/bin/env bash'
+  printf '%s\n' '# Written by scripts/wsl-install.sh: Footnote for agents that run on Windows (WSL.md).'
+  printf 'export PATH=%q\n' "${PATH}"
+  printf 'export FOOTNOTE_STATE_DIR=%q\n' "${STATE_DIR}"
+  printf 'if [ -f %q ]; then\n' "${PATH_MAP_ENV}"
+  printf '%s\n' '  # shellcheck disable=SC1091'
+  printf '  . %q\n' "${PATH_MAP_ENV}"
+  printf '%s\n' '  export FOOTNOTE_PATH_MAP'
+  printf '%s\n' 'fi'
+  printf 'exec %q "$@"\n' "${FOOTNOTE}"
+} >"${WRAPPER}.tmp"
 chmod 755 "${WRAPPER}.tmp"
 mv -f "${WRAPPER}.tmp" "${WRAPPER}"
 fi
@@ -99,7 +99,7 @@ else
   {
     echo "# Written by scripts/wsl-install.sh: Windows path prefixes and the WSL paths they stand for, \`;\`-separated."
     echo "# Edit it freely; the script keeps it once it holds a mapping. Restart the agents after a change."
-    printf "FOOTNOTE_PATH_MAP='%s'\n" "${map}"
+    printf "FOOTNOTE_PATH_MAP='%s'\n" "${map//\'/\'\\\'\'}"
   } >"${PATH_MAP_ENV}"
   chmod 600 "${PATH_MAP_ENV}"
   echo "      ${map}"

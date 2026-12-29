@@ -374,7 +374,7 @@ pub(super) fn joined_memory(
 }
 
 pub(super) struct JoinedOutcome {
-    value: Value,
+    pub(super) value: Value,
     #[cfg(feature = "memory")]
     mem_opened: Option<(PathBuf, app::reader_pool::Reader)>,
     #[cfg(feature = "memory")]
@@ -471,7 +471,16 @@ pub(super) fn joined_find(
     let state = crate::state::state_dir()?;
 
     #[cfg(feature = "memory")]
-    let mem_opened = open_memory_ro(&state, db)?;
+    let memory_on = base["products"]
+        .as_array()
+        .and_then(|p| p.first())
+        .is_some_and(|p| !matches!(p["state"].as_str(), Some("off" | "not_built")));
+    #[cfg(feature = "memory")]
+    let mem_opened = if memory_on {
+        open_memory_ro(&state, db)?
+    } else {
+        None
+    };
     #[cfg(feature = "memory")]
     let mem_conn = mem_opened.as_ref().map(|(_, c)| &**c);
     #[cfg(not(feature = "memory"))]
@@ -494,10 +503,7 @@ pub(super) fn joined_find(
     #[cfg(feature = "memory")]
     let mut complete_delivered = Vec::new();
     #[cfg(feature = "memory")]
-    if let Some(products) = base["products"].as_array_mut()
-        && !products.is_empty()
-        && !matches!(products[0]["state"].as_str(), Some("off" | "not_built"))
-    {
+    if memory_on && let Some(products) = base["products"].as_array_mut() {
         let (mem_product, delivered) = joined_memory(
             mem_conn,
             query,

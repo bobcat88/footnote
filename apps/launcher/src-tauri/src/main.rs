@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn codex_start_quotes_the_window_title() {
         // Unquoted, `start Codex codex` runs `Codex` with the argument `codex`, a first prompt (#631).
-        assert_eq!(CODEX_START, "start \"Codex\" codex");
+        assert_eq!(CODEX_START, "start \"Codex\"");
     }
 
     #[test]

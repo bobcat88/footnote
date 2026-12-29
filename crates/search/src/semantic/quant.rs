@@ -14,12 +14,15 @@ pub(super) fn quantize_into(v: &[f32], out: &mut Vec<u8>) {
 
 fn quantize_values(v: &[impl Into<f64> + Copy], out: &mut Vec<u8>) {
     let max = v.iter().fold(0f64, |m, &x| m.max(x.into().abs()));
-    let (scale, inv_scale) = if max > 0.0 {
-        (max / 127.0, 127.0 / max)
-    } else {
-        (1.0, 1.0)
-    };
-    out.extend_from_slice(&(scale as f32).to_le_bytes());
+    // `f64::max` skips NaN, so an infinite or too large value is what can leave `max` or the scale non-finite.
+    let scale = (max / 127.0) as f32;
+    if max == 0.0 || !scale.is_finite() {
+        out.extend_from_slice(&1.0_f32.to_le_bytes());
+        out.extend(std::iter::repeat_n(0u8, v.len()));
+        return;
+    }
+    let inv_scale = 127.0 / max;
+    out.extend_from_slice(&scale.to_le_bytes());
     out.extend(
         v.iter()
             .map(|&x| (x.into() * inv_scale).round().clamp(-127.0, 127.0) as i8 as u8),
@@ -844,6 +847,24 @@ mod tests {
         assert_eq!((qi, scale), (vec![127, 0], (1.0f64 / 127.0) as f32));
         assert_eq!(quantize_query_values(&[f64::NAN]), (vec![0], 0.0));
         assert_eq!(quantize_query(&[f32::INFINITY, 1.0]), (vec![0, 0], 0.0));
+    }
+
+    #[test]
+    fn non_finite_vectors_emit_finite_zeroed_blobs() {
+        let expected = {
+            let mut b = Vec::with_capacity(7);
+            b.extend_from_slice(&1.0_f32.to_le_bytes());
+            b.extend_from_slice(&[0u8; 3]);
+            b
+        };
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, 1e41, 1e300] {
+            assert_eq!(quantize(&[0.5, bad, -0.5]), expected, "{bad}");
+        }
+        assert_eq!(quantize(&[0.5_f32, f32::INFINITY, -0.5_f32]), expected);
+        assert_eq!(quantize(&[0.0_f64, 0.0, 0.0]), expected);
+        let mut buf = Vec::new();
+        quantize_into(&[f32::INFINITY, 1.0, -1.0], &mut buf);
+        assert_eq!(buf, expected);
     }
 
     #[test]

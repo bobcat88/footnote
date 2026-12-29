@@ -3,6 +3,10 @@
 #![allow(dead_code)] // each test crate uses only some of these
 use std::path::Path;
 
+#[path = "skip.rs"]
+mod skip;
+pub use skip::skip;
+
 const SETUP: &str = "run `python scripts/setup_tests.py` to prepare it";
 
 /// A local embedding model under `artifacts/models/<name>`.
@@ -13,7 +17,7 @@ pub fn model(name: &str) -> bool {
         .join("manifest.json")
         .exists();
     if !ok {
-        eprintln!("model {name} not installed: skipped ({SETUP})");
+        skip(&format!("model {name} not installed ({SETUP})"));
     }
     ok
 }
@@ -24,7 +28,7 @@ pub fn extraction() -> bool {
     let ok =
         root.join(".venv/Scripts/python.exe").exists() || root.join(".venv/bin/python").exists();
     if !ok {
-        eprintln!("extraction environment (.venv) missing: skipped ({SETUP})");
+        skip(&format!("extraction environment (.venv) missing ({SETUP})"));
     }
     ok
 }

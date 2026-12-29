@@ -2457,3 +2457,190 @@ fn precheck_stream_keyword_followed_by_space_returns_undecided() {
         );
     }
 }
+
+#[test]
+fn precheck_dedups_and_caps_indirect_content_owner_expansion() {
+    // Duplicate refs: 600 repeated owner refs x 600 repeated array refs deduplicate to 1 pair -> Safe.
+    let dup_objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /Contents [{}] >>",
+            "4 0 R ".repeat(600)
+        )
+        .into_bytes(),
+        format!("[{}]", "5 0 R ".repeat(600)).into_bytes(),
+        b"<< /Length 3 >>\nstream\nq Q\nendstream".to_vec(),
+    ];
+    let dup_pdf = build_pdf(&dup_objs);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&dup_pdf).unwrap(),
+        precheck::PrecheckOutcome::Safe
+    );
+
+    // Unique Cartesian product: 600 pages x 600 streams = 360_000 pairs (> 250_000 cap) -> Undecided.
+    let mut objs = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+    let mut kids = String::new();
+    for i in 0..600u32 {
+        kids.push_str(&format!("{} 0 R ", 3 + i));
+    }
+    objs.push(format!("<< /Type /Pages /Kids [{kids}] /Count 600 >>").into_bytes());
+    let array_obj = 3 + 600;
+    for _ in 0..600u32 {
+        objs.push(
+            format!("<< /Type /Page /Parent 2 0 R /Contents {array_obj} 0 R >>").into_bytes(),
+        );
+    }
+    let mut arr = String::from("[");
+    for i in 0..600u32 {
+        arr.push_str(&format!("{} 0 R ", array_obj + 1 + i));
+    }
+    arr.push(']');
+    objs.push(arr.into_bytes());
+    for _ in 0..600u32 {
+        objs.push(b"<< /Length 3 >>\nstream\nq Q\nendstream".to_vec());
+    }
+    let dense_pdf = build_pdf(&objs);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&dense_pdf).unwrap(),
+        precheck::PrecheckOutcome::Undecided
+    );
+}
+
+#[test]
+fn precheck_preserves_repeated_contents_multiplicity_for_form_xobjects() {
+    let build_repeated_form_pdf = |outer_repeats: usize, inner_repeats: usize| {
+        let content_stream = b"/Fm0 Do";
+        let form_stream = b"q Q";
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 6 0 R >> >> /Contents [{}] >>",
+                "4 0 R ".repeat(outer_repeats)
+            )
+            .into_bytes(),
+            format!("[{}]", "5 0 R ".repeat(inner_repeats)).into_bytes(),
+            format!(
+                "<< /Length {} >>\nstream\n/Fm0 Do\nendstream",
+                content_stream.len()
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {} >>\nstream\nq Q\nendstream",
+                form_stream.len()
+            )
+            .into_bytes(),
+        ])
+    };
+
+    // 50 x 50 = 2_500 Form invocations (+ 1 root) <= MAX_PAGE_OBJECT_VISITS -> Safe.
+    let under_budget = build_repeated_form_pdf(50, 50);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&under_budget).unwrap(),
+        precheck::PrecheckOutcome::Safe
+    );
+
+    // 120 x 120 = 14_400 Form invocations (> MAX_PAGE_OBJECT_VISITS) -> Err.
+    let over_budget = build_repeated_form_pdf(120, 120);
+    let err = precheck::check_form_xobject_expansion_budget(&over_budget)
+        .expect_err("repeated /Contents invoking Form XObject past visit budget must fail");
+    assert!(
+        err.to_string().contains("exceeds visit budget"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn precheck_preserves_repeated_contents_multiplicity_with_local_xobject_map() {
+    let build_local_map_pdf = |outer_repeats: usize, inner_repeats: usize| {
+        let content_stream = b"/Fm0 Do";
+        let form_stream = b"q Q";
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Contents [{}] >>",
+                "4 0 R ".repeat(outer_repeats)
+            )
+            .into_bytes(),
+            format!("[{}]", "5 0 R ".repeat(inner_repeats)).into_bytes(),
+            format!(
+                "<< /Resources << /XObject << /Fm0 6 0 R >> >> /Length {} >>\nstream\n/Fm0 Do\nendstream",
+                content_stream.len()
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {} >>\nstream\nq Q\nendstream",
+                form_stream.len()
+            )
+            .into_bytes(),
+        ])
+    };
+
+    // 50 x 50 = 2_500 Form invocations (+ 1 root) <= MAX_PAGE_OBJECT_VISITS -> Safe.
+    let under_budget = build_local_map_pdf(50, 50);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&under_budget).unwrap(),
+        precheck::PrecheckOutcome::Safe
+    );
+
+    // 120 x 120 = 14_400 Form invocations (> MAX_PAGE_OBJECT_VISITS) -> Err.
+    let over_budget = build_local_map_pdf(120, 120);
+    let err = precheck::check_form_xobject_expansion_budget(&over_budget).expect_err(
+        "repeated /Contents with local /XObject map invoking Form XObject past visit budget must fail",
+    );
+    assert!(
+        err.to_string().contains("exceeds visit budget"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn precheck_caps_direct_local_xobject_edge_expansion() {
+    // 600 pages sharing a content stream with 450 distinct local XObjects = 270_000 edges
+    // (> 250_000 MAX_CONTENT_OWNER_PAIRS) without using indirect /Contents arrays -> Undecided.
+    const OWNER_COUNT: u32 = 600;
+    const TARGET_COUNT: u32 = 450;
+
+    let mut objs = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+    let mut kids = String::new();
+    for i in 0..OWNER_COUNT {
+        kids.push_str(&format!("{} 0 R ", 3 + i));
+    }
+    objs.push(format!("<< /Type /Pages /Kids [{kids}] /Count {OWNER_COUNT} >>").into_bytes());
+
+    let content_obj = 3 + OWNER_COUNT;
+    for _ in 0..OWNER_COUNT {
+        objs.push(
+            format!("<< /Type /Page /Parent 2 0 R /Contents {content_obj} 0 R >>").into_bytes(),
+        );
+    }
+
+    let mut xobj_dict = String::new();
+    let mut body = String::new();
+    for i in 0..TARGET_COUNT {
+        xobj_dict.push_str(&format!("/F{i} {} 0 R ", content_obj + 1 + i));
+        body.push_str(&format!("/F{i} Do "));
+    }
+    objs.push(
+        format!(
+            "<< /Resources << /XObject << {xobj_dict}>> >> /Length {} >>\nstream\n{body}\nendstream",
+            body.len()
+        )
+        .into_bytes(),
+    );
+
+    for _ in 0..TARGET_COUNT {
+        objs.push(
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 3 >>\nstream\nq Q\nendstream"
+                .to_vec(),
+        );
+    }
+
+    let pdf = build_pdf(&objs);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&pdf).unwrap(),
+        precheck::PrecheckOutcome::Undecided
+    );
+}

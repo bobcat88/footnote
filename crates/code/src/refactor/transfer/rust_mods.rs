@@ -127,7 +127,9 @@ pub(super) fn check_rust_cross_boundary_visibility(
             None => private_items.push((item_name, line)),
             Some(v) => {
                 let vt = node_text(v, from_live.bytes());
-                if vt.starts_with("pub(super)") || vt.starts_with("pub(in ") {
+                if vt.starts_with("pub(self)") {
+                    private_items.push((item_name, line));
+                } else if vt.starts_with("pub(super)") || vt.starts_with("pub(in ") {
                     pub_super_items.push((item_name, line));
                 }
             }
@@ -815,4 +817,83 @@ pub(super) fn expand_to_full_line(bytes: &[u8], mut sb: usize, mut eb: usize) ->
         eb += 1;
     }
     (sb, eb)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::refactor::tests::write_file;
+    use crate::refactor::{RefactorKind, plan_refactor};
+    use rusqlite::Connection;
+
+    #[test]
+    fn move_rust_mod_flags_pub_self_item_referenced_externally() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(t.path(), "src/lib.rs", "mod a;\nmod b;\npub mod sub;\n");
+        write_file(t.path(), "src/sub/mod.rs", "");
+        write_file(
+            t.path(),
+            "src/a.rs",
+            "pub(self) fn restricted_helper() {}\n",
+        );
+        write_file(
+            t.path(),
+            "src/b.rs",
+            "pub fn caller() { crate::a::restricted_helper(); }\n",
+        );
+        let db = t.path().join("code.db");
+        crate::index(t.path(), &db).unwrap();
+        // Ensure a cross-file ref row exists even if the linker skips invalid `pub(self)` access.
+        {
+            let c = Connection::open(&db).unwrap();
+            let sym_id: i64 = c
+                .query_row(
+                    "SELECT id FROM symbols WHERE name = 'restricted_helper'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let b_file_id: i64 = c
+                .query_row("SELECT id FROM files WHERE path = 'src/b.rs'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let has_ref: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM refs WHERE symbol_id = ?1 AND file_id = ?2",
+                    rusqlite::params![sym_id, b_file_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if has_ref == 0 {
+                c.execute(
+                    "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (?1, ?2, 1, NULL, 'resolved')",
+                    rusqlite::params![sym_id, b_file_id],
+                )
+                .unwrap();
+            }
+        }
+
+        let plan = plan_refactor(
+            Some(&db),
+            t.path(),
+            RefactorKind::Move,
+            "src/a.rs",
+            "src/sub/a.rs",
+        )
+        .unwrap();
+        assert!(
+            plan.conflicts
+                .iter()
+                .any(|c| c.kind == "visibility_conflict"
+                    && c.path.as_deref() == Some("src/a.rs")
+                    && c.detail.contains("restricted_helper")),
+            "expected visibility_conflict for pub(self) item: {:?}",
+            plan.conflicts
+        );
+    }
 }

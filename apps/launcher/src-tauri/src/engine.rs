@@ -10,8 +10,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
+/// Download slot and update-launch admission flag guarded by one mutex so an in-app update
+/// cannot race with a new model, GPU add-on or plugin download before process exit.
+#[derive(Default)]
+pub(crate) struct InstallState {
+    pub(crate) child: Option<Child>,
+    pub(crate) update_launching: bool,
+}
+
 /// The model, GPU add-on or plugin download in progress, so `cancel_install` can stop it.
-pub(crate) static INSTALL: Mutex<Option<Child>> = Mutex::new(None);
+pub(crate) static INSTALL: Mutex<InstallState> = Mutex::new(InstallState {
+    child: None,
+    update_launching: false,
+});
+
+/// Check whether a new download may start under `INSTALL`.
+pub(crate) fn admit_install(state: &InstallState) -> std::io::Result<()> {
+    if state.update_launching {
+        return Err(std::io::Error::other("an update is in progress"));
+    }
+    if state.child.is_some() {
+        return Err(std::io::Error::other("another download is in progress"));
+    }
+    Ok(())
+}
 /// Cached non-override path to the `footnote` engine binary (#232).
 pub(crate) static ENGINE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -200,9 +222,7 @@ pub(crate) fn cancellable(args: &[String]) -> bool {
 /// files renamed only when complete and hash-checked, so a cancelled install leaves no model half-installed.
 pub(crate) fn install(mut cmd: Command) -> std::io::Result<std::process::Output> {
     let mut slot = crate::windows::lock_unpoison(&INSTALL);
-    if slot.is_some() {
-        return Err(std::io::Error::other("another download is in progress"));
-    }
+    admit_install(&slot)?;
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let pid = child.id();
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
@@ -218,23 +238,24 @@ pub(crate) fn install(mut cmd: Command) -> std::io::Result<std::process::Output>
         })
     };
     let (read_out, read_err) = (read(Box::new(out)), read(Box::new(err)));
-    *slot = Some(child);
+    slot.child = Some(child);
     drop(slot);
     let mut delay_ms = 25;
     let status = loop {
         let mut slot = crate::windows::lock_unpoison(&INSTALL);
         match slot
+            .child
             .as_mut()
             .filter(|child| child.id() == pid)
             .map(Child::try_wait)
         {
             Some(Ok(Some(status))) => {
-                *slot = None;
+                slot.child = None;
                 break status;
             }
             Some(Ok(None)) => {}
             Some(Err(e)) => {
-                if let Some(mut c) = slot.take() {
+                if let Some(mut c) = slot.child.take() {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
@@ -267,7 +288,7 @@ pub(crate) async fn cancel_install(window: tauri::WebviewWindow) -> bool {
 /// Stop the download in `INSTALL`, if any. Returns whether one was running.
 pub(crate) fn stop_install() -> bool {
     let mut slot = crate::windows::lock_unpoison(&INSTALL);
-    stop_install_in(&mut slot)
+    stop_install_in(&mut slot.child)
 }
 
 /// Stop the download in `slot` only if it is still running. An already-exited child stays in the slot so `install`
@@ -351,5 +372,31 @@ mod tests {
     fn stop_install_on_empty_slot_returns_false() {
         let mut slot = None;
         assert!(!stop_install_in(&mut slot));
+    }
+
+    #[test]
+    fn admit_install_rejects_while_update_launching_or_download_active() {
+        let idle = InstallState::default();
+        assert!(admit_install(&idle).is_ok());
+
+        let launching = InstallState {
+            child: None,
+            update_launching: true,
+        };
+        assert_eq!(
+            admit_install(&launching).unwrap_err().to_string(),
+            "an update is in progress"
+        );
+
+        let busy = InstallState {
+            child: Some(spawn_sleep_command()),
+            update_launching: false,
+        };
+        assert_eq!(
+            admit_install(&busy).unwrap_err().to_string(),
+            "another download is in progress"
+        );
+        let mut child = busy.child;
+        assert!(stop_install_in(&mut child));
     }
 }

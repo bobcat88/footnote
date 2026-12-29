@@ -912,7 +912,14 @@ pub(crate) fn remove_stale_pair(
         let _ = fs::remove_file(lock_path);
         drop(guard);
     } else if remove_json && is_stale_regular_file(json_path, now) {
-        let _ = fs::remove_file(json_path);
+        let Ok(guard) = lock_file_exclusive(lock_path) else {
+            return;
+        };
+        if is_stale_regular_file(json_path, now) {
+            let _ = fs::remove_file(json_path);
+            let _ = fs::remove_file(lock_path);
+        }
+        drop(guard);
     }
 }
 
@@ -1571,12 +1578,7 @@ pub(crate) fn note_agent_session(
     if matches!(read_agent_session(&path, process), Some(Ok(record)) if settled(&record)) {
         return Ok(());
     }
-    let written = write_agent_session(state, process, session, replaces);
-    if written.is_err() {
-        // What is left may name a session that is over: no record is safer than that one.
-        let _ = fs::remove_file(&path);
-    }
-    written
+    write_agent_session(state, process, session, replaces)
 }
 
 fn write_agent_session(
@@ -1604,9 +1606,17 @@ fn write_agent_session(
         session: session.to_string(),
         shared,
     };
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(&mut temp, &record)?;
-    persist_temp(temp, &path)?;
+    let result = (|| -> Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(&mut temp, &record)?;
+        persist_temp(temp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // What is left may name a session that is over: no record is safer than that one.
+        let _ = fs::remove_file(&path);
+    }
+    result?;
     if new {
         prune_agent_sessions(&dir, &path);
     }
@@ -2762,5 +2772,42 @@ mod prune_race_tests {
             stamp.exists(),
             "cooldown stamp should be written once prune finishes uncapped"
         );
+    }
+
+    #[test]
+    fn remove_stale_pair_without_lock_locks_before_removing_and_keeps_fresh_or_locked() {
+        let t = tempfile::tempdir().unwrap();
+        let stale_time = SystemTime::now() - PROCESS_FILE_TTL - Duration::from_secs(60);
+
+        // Stale json with no lock file: removed under lock and no orphan lock remains.
+        let stale_json = t.path().join("proc-nolock-stale.json");
+        let stale_lock = t.path().join("proc-nolock-stale.lock");
+        fs::File::create(&stale_json)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        remove_stale_pair(&stale_json, &stale_lock, true, SystemTime::now());
+        assert!(!stale_json.exists());
+        assert!(!stale_lock.exists());
+
+        // Fresh json with no lock file: untouched and no lock file created.
+        let fresh_json = t.path().join("proc-nolock-fresh.json");
+        let fresh_lock = t.path().join("proc-nolock-fresh.lock");
+        fs::write(&fresh_json, b"fresh").unwrap();
+        remove_stale_pair(&fresh_json, &fresh_lock, true, SystemTime::now());
+        assert!(fresh_json.exists());
+        assert!(!fresh_lock.exists());
+
+        // Stale json while lock is held: survives.
+        let held_json = t.path().join("proc-held.json");
+        let held_lock = t.path().join("proc-held.lock");
+        fs::File::create(&held_json)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        let guard = lock_file_exclusive(&held_lock).unwrap();
+        remove_stale_pair(&held_json, &held_lock, true, SystemTime::now());
+        drop(guard);
+        assert!(held_json.exists());
     }
 }

@@ -7,6 +7,9 @@
 //! test says so and passes; the engine gate builds no llama.cpp.
 #![cfg(feature = "llama")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../tests/support/skip.rs"]
+mod test_skip;
 use footnote_search::llama;
 use std::path::{Path, PathBuf};
 
@@ -197,6 +200,19 @@ fn tiny_bert() -> Vec<u8> {
 /// Place the built runtime as `footnote plugins install gguf-runtime` does: the files and the receipt.
 fn install_runtime(built: &Path, state: &Path) {
     let dir = llama::runtime_dir(state);
+    assert!(
+        dir.starts_with(state),
+        "runtime dir escapes test state: {} not under {}",
+        dir.display(),
+        state.display()
+    );
+    let receipt_path = llama::runtime_receipt_path(state);
+    assert!(
+        receipt_path.starts_with(state),
+        "runtime receipt path escapes test state: {} not under {}",
+        receipt_path.display(),
+        state.display()
+    );
     std::fs::create_dir_all(&dir).unwrap();
     let variant = llama::host_cpu_variant().expect("a CPU module for this processor");
     let mut companions = llama::runtime_dependency_files();
@@ -217,45 +233,44 @@ fn install_runtime(built: &Path, state: &Path) {
         "source": "test", "path": dir.join(&library), "installed_at": 0, "verified_at": 0,
         "signature_key_id": null, "manifest_verified": false, "files": files,
     });
-    std::fs::write(llama::runtime_receipt_path(state), receipt.to_string()).unwrap();
-}
-
-struct EnvRestoreGuard {
-    key: &'static str,
-    prev: Option<std::ffi::OsString>,
-}
-
-impl EnvRestoreGuard {
-    fn set(key: &'static str, val: &std::path::Path) -> Self {
-        let prev = std::env::var_os(key);
-        // SAFETY: this integration test binary runs a single test; no other thread reads or mutates the environment concurrently.
-        unsafe { std::env::set_var(key, val) };
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvRestoreGuard {
-    fn drop(&mut self) {
-        // SAFETY: this integration test binary runs a single test; restoring the previous environment value on drop is sound.
-        unsafe {
-            match &self.prev {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
+    std::fs::write(&receipt_path, receipt.to_string()).unwrap();
 }
 
 #[test]
 fn a_gguf_model_loads_and_embeds_through_the_installed_runtime() {
+    const CHILD: &str = "FOOTNOTE_GGUF_RUNTIME_TEST_CHILD";
     let Some(built) = std::env::var_os("FOOTNOTE_GGUF_RUNTIME_DIR").map(PathBuf::from) else {
-        eprintln!("skipped: FOOTNOTE_GGUF_RUNTIME_DIR names no runtime build");
+        test_skip::skip("FOOTNOTE_GGUF_RUNTIME_DIR names no runtime build");
         return;
     };
+    if std::env::var_os(CHILD).is_none() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gguf_runtime::a_gguf_model_loads_and_embeds_through_the_installed_runtime",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env_remove("FOOTNOTE_RUNTIME_DIR")
+            .env_remove("FOOTNOTE_PLUGINS_DIR")
+            .env_remove("FOOTNOTE_MODELS_DIR")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+    let state = PathBuf::from(std::env::var_os("FOOTNOTE_STATE_DIR").unwrap());
     let t = tempfile::tempdir().unwrap();
-    let state = t.path().join("state");
-    std::fs::create_dir_all(&state).unwrap();
-    let _state_guard = EnvRestoreGuard::set("FOOTNOTE_STATE_DIR", &state);
     let model = t.path().join("tiny.gguf");
     std::fs::write(&model, tiny_bert()).unwrap();
 

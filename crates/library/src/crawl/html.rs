@@ -47,6 +47,13 @@ pub(super) fn without_ascii_whitespace(val: &str) -> Cow<'_, str> {
     Cow::Owned(val.chars().filter(|c| !c.is_ascii_whitespace()).collect())
 }
 
+fn without_whitespace(val: &str) -> Cow<'_, str> {
+    if !val.chars().any(char::is_whitespace) {
+        return Cow::Borrowed(val);
+    }
+    Cow::Owned(val.chars().filter(|c| !c.is_whitespace()).collect())
+}
+
 fn strip_css_comments(val: &str) -> Cow<'_, str> {
     if !val.contains("/*") {
         return Cow::Borrowed(val);
@@ -120,35 +127,100 @@ fn is_zero_clip_path(val: &str) -> bool {
     false
 }
 
+fn find_byte_monotonic(
+    bytes: &[u8],
+    needle: u8,
+    from: usize,
+    cache: &mut Option<usize>,
+    exhausted: &mut bool,
+) -> Option<usize> {
+    if *exhausted {
+        return None;
+    }
+    if cache.is_none_or(|pos| pos < from) {
+        *cache = bytes[from..]
+            .iter()
+            .position(|&b| b == needle)
+            .map(|rel| from + rel);
+        if cache.is_none() {
+            *exhausted = true;
+        }
+    }
+    *cache
+}
+
 fn is_zero_scale_transform(val: &str) -> bool {
-    let compact = without_ascii_whitespace(val);
+    let compact = without_whitespace(val);
     let lower = compact.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     for (prefix, is_xy) in [("scalex(", false), ("scaley(", false), ("scale(", true)] {
-        let mut rest = lower.as_str();
-        while let Some(idx) = rest.find(prefix) {
-            let after = &rest[idx + prefix.len()..];
+        let mut search_from = 0;
+        let mut next_close = None;
+        let mut close_exhausted = false;
+        let mut next_comma = None;
+        let mut comma_exhausted = false;
+        let mut next_comma2 = None;
+        let mut comma2_exhausted = false;
+        let mut cached_y: Option<(usize, usize, bool)> = None;
+        while let Some(rel_idx) = lower[search_from..].find(prefix) {
+            let idx = search_from + rel_idx;
+            let after_start = idx + prefix.len();
             let boundary_ok = idx == 0
-                || (!rest.as_bytes()[idx - 1].is_ascii_alphanumeric()
-                    && rest.as_bytes()[idx - 1] != b'-'
-                    && rest.as_bytes()[idx - 1] != b'_');
-            if boundary_ok && let Some((args, _)) = after.split_once(')') {
+                || (!bytes[idx - 1].is_ascii_alphanumeric()
+                    && bytes[idx - 1] != b'-'
+                    && bytes[idx - 1] != b'_');
+            if boundary_ok {
+                let Some(close) = find_byte_monotonic(
+                    bytes,
+                    b')',
+                    after_start,
+                    &mut next_close,
+                    &mut close_exhausted,
+                ) else {
+                    break;
+                };
                 if is_xy {
-                    let mut parts = args.split(',');
-                    if let Some(x) = parts.next()
-                        && parse_zero_dim(x)
-                    {
+                    let first_comma = find_byte_monotonic(
+                        bytes,
+                        b',',
+                        after_start,
+                        &mut next_comma,
+                        &mut comma_exhausted,
+                    )
+                    .filter(|&c| c < close);
+                    if let Some(c1) = first_comma {
+                        if parse_zero_dim(&lower[after_start..c1]) {
+                            return true;
+                        }
+                        let y_start = c1 + 1;
+                        let y_end = find_byte_monotonic(
+                            bytes,
+                            b',',
+                            y_start,
+                            &mut next_comma2,
+                            &mut comma2_exhausted,
+                        )
+                        .filter(|&c| c < close)
+                        .unwrap_or(close);
+                        let is_zero_y = match cached_y {
+                            Some((s, e, res)) if s == y_start && e == y_end => res,
+                            _ => {
+                                let res = parse_zero_dim(&lower[y_start..y_end]);
+                                cached_y = Some((y_start, y_end, res));
+                                res
+                            }
+                        };
+                        if is_zero_y {
+                            return true;
+                        }
+                    } else if parse_zero_dim(&lower[after_start..close]) {
                         return true;
                     }
-                    if let Some(y) = parts.next()
-                        && parse_zero_dim(y)
-                    {
-                        return true;
-                    }
-                } else if parse_zero_dim(args) {
+                } else if parse_zero_dim(&lower[after_start..close]) {
                     return true;
                 }
             }
-            rest = after;
+            search_from = after_start;
         }
     }
     false
@@ -1806,5 +1878,45 @@ mod tests {
         assert_eq!(page.nodes.len(), 1);
         assert!(page.hidden.is_empty());
         assert!(page.hrefs.is_empty());
+    }
+
+    #[test]
+    fn is_zero_scale_transform_handles_cases_and_scales_linearly() {
+        assert!(is_zero_scale_transform("scale(0)"));
+        assert!(is_zero_scale_transform("scale(1, 0)"));
+        assert!(is_zero_scale_transform("scaleX(0)"));
+        assert!(is_zero_scale_transform("scaleY(0.0)"));
+        assert!(is_zero_scale_transform("scale(scale(0))"));
+        assert!(!is_zero_scale_transform("scale(1, 2)"));
+        assert!(!is_zero_scale_transform("myscale(0)"));
+        assert!(!is_zero_scale_transform("scale-x(0)"));
+        assert!(!is_zero_scale_transform("scale(1, 2, 0)"));
+
+        let unclosed = "scale(".repeat(200_000);
+        let closed = format!("{unclosed})");
+        let comma = format!("{})", "scale(1,".repeat(200_000));
+        let shared_nonzero = format!("{}1,1.{})", "scale(".repeat(50_000), "0".repeat(50_000));
+        let shared_zero = format!("{}1,0.{})", "scale(".repeat(50_000), "0".repeat(50_000));
+        let shared_comma2 = format!("{}1,1.{},0)", "scale(".repeat(50_000), "0".repeat(50_000));
+        let shared_unicode_arg = format!(
+            "{}1.{})",
+            "scale(".repeat(50_000),
+            "\u{00a0}".repeat(50_000)
+        );
+        let shared_unicode_comma = format!(
+            "{}1.{},1)",
+            "scale(".repeat(50_000),
+            "\u{2003}".repeat(50_000)
+        );
+        assert!(is_zero_scale_transform("scale(\u{00a0}0\u{2003})"));
+        assert!(is_zero_scale_transform("scale(1,\u{00a0}0\u{2003})"));
+        assert!(!is_zero_scale_transform(&unclosed));
+        assert!(!is_zero_scale_transform(&closed));
+        assert!(!is_zero_scale_transform(&comma));
+        assert!(!is_zero_scale_transform(&shared_nonzero));
+        assert!(is_zero_scale_transform(&shared_zero));
+        assert!(!is_zero_scale_transform(&shared_comma2));
+        assert!(!is_zero_scale_transform(&shared_unicode_arg));
+        assert!(!is_zero_scale_transform(&shared_unicode_comma));
     }
 }

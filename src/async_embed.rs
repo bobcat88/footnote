@@ -62,6 +62,15 @@ struct DrainPass {
     next_wake_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackfillPhase {
+    None,
+    /// Requeue terminal failed rows once and rebuild vectors once the queue drains.
+    Start,
+    /// Continuation of an active backfill: rebuild once the queue drains without requeuing again.
+    Continue,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DrainerRuntimeConfig {
     queue: crate::memory::AsyncEmbedConfig,
@@ -267,17 +276,24 @@ fn worker_loop_with_runner<F>(
     config: DrainerRuntimeConfig,
     mut drain_pass: F,
 ) where
-    F: FnMut(&Path, &[PathBuf], bool, crate::memory::AsyncEmbedConfig) -> DrainPass,
+    F: FnMut(&Path, &[PathBuf], BackfillPhase, crate::memory::AsyncEmbedConfig) -> DrainPass,
 {
     let (lock, cvar) = &*shared;
     let mut last_pass = DrainPass::default();
     let mut has_run = false;
+    let mut pending_backfill = false;
+    let mut pending_requeue = false;
     loop {
-        let (models, backfill) = {
+        let models = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.dirty {
-                    break take_dirty(&mut state);
+                    let (models, backfill) = take_dirty(&mut state);
+                    if backfill {
+                        pending_backfill = true;
+                        pending_requeue = true;
+                    }
+                    break models;
                 }
                 if state.shutdown {
                     return;
@@ -287,6 +303,8 @@ fn worker_loop_with_runner<F>(
                 } else {
                     None
                 }) else {
+                    pending_backfill = false;
+                    pending_requeue = false;
                     state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
                     continue;
                 };
@@ -297,12 +315,17 @@ fn worker_loop_with_runner<F>(
                         std::thread::yield_now();
                         state = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if state.dirty {
-                            break take_dirty(&mut state);
+                            let (models, backfill) = take_dirty(&mut state);
+                            if backfill {
+                                pending_backfill = true;
+                                pending_requeue = true;
+                            }
+                            break models;
                         }
                         if state.shutdown {
                             return;
                         }
-                        break (state.models.clone(), false);
+                        break state.models.clone();
                     }
                     config.idle_retry_wait
                 } else {
@@ -322,12 +345,23 @@ fn worker_loop_with_runner<F>(
                     return;
                 }
                 if wait_res.timed_out() {
-                    break (state.models.clone(), false);
+                    break state.models.clone();
                 }
             }
         };
-        last_pass = drain_pass(&db, &models, backfill, config.queue);
+        let phase = if pending_requeue {
+            BackfillPhase::Start
+        } else if pending_backfill {
+            BackfillPhase::Continue
+        } else {
+            BackfillPhase::None
+        };
+        pending_requeue = false;
+        last_pass = drain_pass(&db, &models, phase, config.queue);
         has_run = true;
+        if last_pass.next_wake_at.is_none() {
+            pending_backfill = false;
+        }
     }
 }
 
@@ -337,13 +371,14 @@ fn now_i64() -> i64 {
 }
 
 /// Reclaim stale in-flight rows and drain up to `MAX_DRAIN_BATCHES` batches from `async_embed_queue`.
-/// When `backfill` is true (startup recovery), terminal `failed` rows for active chunks matching
-/// `models` are requeued once before draining, and `semantic::rebuild` runs afterwards only if no
-/// queue rows remain `pending`, `in_progress`, or `failed` while `needs_rebuild` is still true.
+/// On `BackfillPhase::Start` (startup recovery), terminal `failed` rows for active chunks matching
+/// `models` are requeued once before draining; on `Start` and `Continue`, `semantic::rebuild` runs
+/// afterwards only if no queue rows remain `pending`, `in_progress`, or `failed` while
+/// `needs_rebuild` is still true.
 fn drain_db_once_with_config(
     db: &Path,
     models: &[PathBuf],
-    backfill: bool,
+    backfill: BackfillPhase,
     config: crate::memory::AsyncEmbedConfig,
 ) -> DrainPass {
     if models.is_empty() || !db.exists() {
@@ -361,7 +396,7 @@ fn drain_db_once_with_config(
             return DrainPass::default();
         }
     };
-    if backfill {
+    if backfill == BackfillPhase::Start {
         let now = now_i64();
         if let Err(err) = crate::memory::requeue_failed_for_models(&mut conn, models, now) {
             eprintln!("footnote: async embed failed-row requeue failed: {err}");
@@ -386,7 +421,7 @@ fn drain_db_once_with_config(
             }
         }
     };
-    if backfill
+    if backfill != BackfillPhase::None
         && matches!(
             crate::memory::has_pending_async_embeds_for_models(&conn, &model_ids),
             Ok(false)
@@ -1063,7 +1098,12 @@ mod tests {
 
         // Running the full db pass with only model A when only model B remains pending returns
         // claimed = 0 and next_wake_at = None, leaving model B completely untouched.
-        let pass = drain_db_once_with_config(&db, std::slice::from_ref(&model_a), false, cfg);
+        let pass = drain_db_once_with_config(
+            &db,
+            std::slice::from_ref(&model_a),
+            BackfillPhase::None,
+            cfg,
+        );
         assert_eq!(pass.claimed, 0);
         assert_eq!(pass.next_wake_at, None);
 
@@ -1258,5 +1298,85 @@ mod tests {
             before_in_flight
         );
         LAST_ACTIVITY.store(before_last, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn worker_loop_persists_backfill_across_continuation_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let model = write_fake_model(dir.path());
+        let shared = Arc::new((
+            Mutex::new(DrainerState {
+                models: vec![model],
+                dirty: true,
+                backfill: true,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let phases = Arc::new(Mutex::new(Vec::<BackfillPhase>::new()));
+        let phases_worker = Arc::clone(&phases);
+        let cfg = DrainerRuntimeConfig {
+            idle_retry_wait: Duration::from_millis(20),
+            ..DrainerRuntimeConfig::default()
+        };
+        let join = std::thread::spawn(move || {
+            worker_loop_with_runner(db, worker_shared, cfg, |_db, _models, phase, _qcfg| {
+                let mut seen = phases_worker.lock().unwrap();
+                seen.push(phase);
+                match seen.len() {
+                    // Simulate a full 1,024-row pass with immediate continuation.
+                    1 => DrainPass {
+                        claimed: 1_024,
+                        next_wake_at: Some(now_i64()),
+                    },
+                    // Simulate an idle backoff wait continuation.
+                    2 => DrainPass {
+                        claimed: 0,
+                        next_wake_at: Some(now_i64()),
+                    },
+                    // Final drain pass clears pending_backfill once next_wake_at is None.
+                    _ => DrainPass {
+                        claimed: 76,
+                        next_wake_at: None,
+                    },
+                }
+            });
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while phases.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A later non-backfill schedule after next_wake_at == None must see BackfillPhase::None.
+        {
+            let (lock, cvar) = &*shared;
+            let mut state = lock.lock().unwrap();
+            state.dirty = true;
+            state.backfill = false;
+            cvar.notify_one();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while phases.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let (lock, cvar) = &*shared;
+            let mut state = lock.lock().unwrap();
+            state.shutdown = true;
+            cvar.notify_one();
+        }
+        join.join().unwrap();
+
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![
+                BackfillPhase::Start,
+                BackfillPhase::Continue,
+                BackfillPhase::Continue,
+                BackfillPhase::None,
+            ]
+        );
     }
 }
