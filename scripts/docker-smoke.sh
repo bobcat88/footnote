@@ -107,10 +107,23 @@ size=$(($(printf '%s' "${tools_reply}" | LC_ALL=C wc -c | tr -d ' ') - ${#envelo
 echo "MCP tools/list OK: ${tools} tools, ${size} B <= 4000 B"
 
 echo "[5/10] Verify cross-container memory persistence (remember -> recall)"
-printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories":[{"kind":"fact","scope":"footnote","tags":["project-context"],"text":"Docker smoke persistence marker %s","observed_at":"%s"}]}}}\n' "${MARKER}" "${TODAY}" \
+remember_out="$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories":[{"kind":"fact","scope":"footnote","text":"Docker smoke persistence marker %s","observed_at":"%s"}]}}}\n' "${MARKER}" "${TODAY}" \
   | docker run --rm -i "${HARDENED_ARGS[@]}" \
       -v "${STATE_VOL}:${STATE_DIR}" \
-      "${IMAGE}" --db "${DB_PATH}" serve --mcp >/dev/null
+      "${IMAGE}" --db "${DB_PATH}" serve --mcp)"
+mem_id="$(printf '%s' "${remember_out}" | python3 -c '
+import json, sys
+reply = json.load(sys.stdin)
+res = reply["result"]
+assert res.get("isError") is False, res
+print(json.loads(res["content"][0]["text"])["stored"][0]["id"])
+')" || {
+  echo "Persistence remember failed: ${remember_out}" >&2
+  exit 1
+}
+docker run --rm "${HARDENED_ARGS[@]}" \
+  -v "${STATE_VOL}:${STATE_DIR}" \
+  "${IMAGE}" --db "${DB_PATH}" memory-tag "${mem_id}" --add project-context >/dev/null
 
 recall_out="$(printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"%s","project":"footnote","mode":"lexical"}}}\n' "${MARKER}" \
   | docker run --rm -i "${HARDENED_ARGS[@]}" \
