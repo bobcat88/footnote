@@ -915,6 +915,7 @@ mod tests {
         };
         let (closed_tx, closed_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut accept = accept;
             serve_test_reads(accept(), &token, 2);
             closed_tx.send(()).unwrap();
@@ -1008,6 +1009,7 @@ mod tests {
             move || listener.accept().unwrap().0
         };
         let server = std::thread::spawn(move || {
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut accept = accept;
             for _ in 0..3 {
                 serve_test_reads(accept(), &token, 1);

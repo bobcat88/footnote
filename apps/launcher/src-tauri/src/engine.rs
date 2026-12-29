@@ -3,10 +3,13 @@
 
 use crate::allowlist::{allowed, allowed_for_window};
 use crate::daemon;
+#[cfg(windows)]
 use crate::updater::CREATE_NO_WINDOW;
 use crate::windows::{MAIN_ONLY, window_allowed};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 

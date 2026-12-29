@@ -56,8 +56,9 @@ import IoSplitPane from "./IoSplitPane.jsx";
 // The architecture map by zoom level (#360; the mockup of 22 Nov 2026 approved in chat): the project's blocks, then the
 // files of one block. ELK lays it out left to right (callers left of what they call) with orthogonal routes. Selecting a
 // box lights what a change to it affects (amber) and what it relies on (teal). Drag pans, the wheel zooms, Fit shows all.
-// Cards are HTML in foreignObject so they can wrap a description; the SVG around them is built here, not by React, because
-// ELK's coordinates arrive after an async layout and every selection restyles every path.
+// Cards are HTML in an overlay layer transformed in lockstep with the SVG (not SVG foreignObject, which WebKitGTK on
+// Linux fails to scale/position under `<g transform="scale(...)">`). The SVG around them is built here, not by React,
+// because ELK's coordinates arrive after an async layout and every selection restyles every path.
 
 export const NS = "http://www.w3.org/2000/svg";
 const WIDTH = { block: 248, file: 236, outside: 224, actor: 204 };
@@ -240,10 +241,11 @@ function roundPath(pts, r = 9) {
   return `${d} L${l.x},${l.y}`;
 }
 
-/** Draw a laid-out level into `vp`; returns the cards and paths that selection restyles. */
-function render(vp, L, G, engine, zoneTitle) {
+/** Draw a laid-out level into `vp` (SVG) and `cardsLayer` (HTML overlay); returns the cards and paths that selection restyles. */
+function render(vp, cardsLayer, L, G, engine, zoneTitle) {
   vp.innerHTML = "";
-  const gGroups = el("g", {}, vp), gEdges = el("g", {}, vp), gFlow = el("g", {}, vp), gLabels = el("g", {}, vp), gNodes = el("g", {}, vp);
+  if (cardsLayer) cardsLayer.innerHTML = "";
+  const gGroups = el("g", {}, vp), gEdges = el("g", {}, vp), gFlow = el("g", {}, vp), gLabels = el("g", {}, vp);
   const ZONES = { in: ["Calls in", true], code: [zoneTitle, false], out: ["Calls out", true] };
   for (const g of G.groups) {
     if (g.meta?.kind === "lang") {
@@ -286,12 +288,22 @@ function render(vp, L, G, engine, zoneTitle) {
   const ez = G.edgeOut.ez?.sections?.[0];
   if (ez) el("path", { d: roundPath([ez.startPoint, ...(ez.bendPoints ?? []), ez.endPoint]), class: "edge outside", "stroke-width": 1.5, "marker-end": "url(#cm-outside)" }, gEdges);
   const cards = {};
-  for (const n of L.nodes) {
-    const b = G.boxes[n.id];
-    if (!b) continue;
-    const fo = el("foreignObject", { x: b.x, y: b.y, width: b.w, height: b.h + 2 }, gNodes);
-    fo.innerHTML = cardHTML(n, G.maxLines);
-    cards[n.id] = fo.firstElementChild;
+  if (cardsLayer) {
+    const frag = document.createDocumentFragment();
+    for (const n of L.nodes) {
+      const b = G.boxes[n.id];
+      if (!b) continue;
+      const slot = document.createElement("div");
+      slot.className = "card-slot";
+      slot.style.left = `${b.x}px`;
+      slot.style.top = `${b.y}px`;
+      slot.style.width = `${b.w}px`;
+      slot.style.height = `${b.h}px`;
+      slot.innerHTML = cardHTML(n, G.maxLines);
+      cards[n.id] = slot.firstElementChild;
+      frag.appendChild(slot);
+    }
+    cardsLayer.appendChild(frag);
   }
   return { cards, edges, flow: gFlow };
 }
@@ -381,7 +393,7 @@ export default function CodeMap({
           }),
     [createLayoutEngine, fastFlat],
   );
-  const stage = useRef(null), vp = useRef(null), coolVp = useRef(null), measure = useRef(null);
+  const stage = useRef(null), vp = useRef(null), cardsLayer = useRef(null), coolVp = useRef(null), measure = useRef(null);
   const drawn = useRef(null);
   const elkRef = useRef(null);
   const layoutCacheRef = useRef(new WeakMap());
@@ -498,6 +510,7 @@ export default function CodeMap({
     const { x, y, k } = view.current;
     const tr = `translate(${x},${y}) scale(${k})`;
     vp.current?.setAttribute("transform", tr);
+    if (cardsLayer.current) cardsLayer.current.style.transform = `translate(${x}px,${y}px) scale(${k})`;
     coolVp.current?.setAttribute("transform", tr);
     if (stage.current) {
       stage.current.style.backgroundSize = `${24 * k}px ${24 * k}px`;
@@ -576,7 +589,7 @@ export default function CodeMap({
     const byMode = layoutCacheRef.current.get(raw.L);
     const cachedG = byMode?.get(langLayout);
     if (cachedG) {
-      drawn.current = render(vp.current, raw.L, cachedG, engine, project);
+      drawn.current = render(vp.current, cardsLayer.current, raw.L, cachedG, engine, project);
       setLevel({ L: raw.L, G: cachedG, data: raw.data });
       setActiveEngine(cachedG.engine ?? "elkjs");
       if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
@@ -596,7 +609,7 @@ export default function CodeMap({
           layoutCacheRef.current.set(raw.L, modeMap);
         }
         modeMap.set(langLayout, G);
-        drawn.current = render(vp.current, raw.L, G, engine, project);
+        drawn.current = render(vp.current, cardsLayer.current, raw.L, G, engine, project);
         setLevel({ L: raw.L, G, data: raw.data });
         setActiveEngine(G.engine ?? "elkjs");
         if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
@@ -966,6 +979,7 @@ export default function CodeMap({
             </defs>
             <g ref={vp} className={level.loading && !reduced ? "swap" : ""} />
           </svg>}
+          {!coolView && <div ref={cardsLayer} className={`cards-layer${level.loading && !reduced ? " swap" : ""}`} />}
           {coolView && constellation && <Constellation constellation={constellation} edges={edges} sel={sel} setSel={setSel} go={go} coolVp={coolVp} reducedMotion={reducedMotion} />}
           <div className="overlay caption">
             <b>{engine ? project : at.slice(6)}</b>

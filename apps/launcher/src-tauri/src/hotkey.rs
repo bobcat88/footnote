@@ -2,7 +2,9 @@
 // Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
 
 use crate::engine::run_footnote;
-use crate::windows::{MAIN_ONLY, require_window, toggle_palette};
+#[cfg(windows)]
+use crate::windows::toggle_palette;
+use crate::windows::{MAIN_ONLY, require_window};
 use serde_json::Value;
 use std::sync::Mutex;
 

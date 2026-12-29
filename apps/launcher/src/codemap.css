@@ -33,6 +33,9 @@
 .cmap .stage svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .cmap .stage svg > g { transition: opacity 160ms ease-out; }
 .cmap .stage svg > g.swap { opacity: 0; }
+.cmap .cards-layer { position: absolute; inset: 0; transform-origin: 0 0; pointer-events: none; transition: opacity 160ms ease-out; }
+.cmap .cards-layer.swap { opacity: 0; }
+.cmap .card-slot { position: absolute; pointer-events: auto; }
 .cmap .overlay { position: absolute; pointer-events: none; }
 .cmap .caption { top: 13px; left: 17px; max-width: min(520px, calc(100% - 34px)); }
 .cmap .caption b { font: 600 21px var(--f-title); display: block; letter-spacing: -.01em; color: var(--text); }
