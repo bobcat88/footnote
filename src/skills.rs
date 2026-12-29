@@ -119,7 +119,7 @@ pub(crate) fn resolve_existing_dir(
 ) -> PathBuf {
     let stem = file_stem(name);
     let current = parent.join(&stem);
-    if current.exists() {
+    if current.exists() && matches(&current) {
         return current;
     }
     let legacy = legacy_file_stem(name);

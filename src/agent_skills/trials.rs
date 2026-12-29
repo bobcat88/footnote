@@ -191,7 +191,8 @@ pub(super) fn end_trials_inner(
             None
         };
         let still_on_trial = (!is_legacy
-            || resolve_skill_dir(state, name, scope) == (sdir, resolved_stem))
+            || (resolve_skill_dir(state, name, scope) == (sdir, resolved_stem)
+                && verified_front_matter(&live_dir.join("SKILL.md"), name).is_some()))
             && read_json(&meta_file).is_some_and(|cur| {
                 cur["name"].as_str() == Some(name)
                     && cur["scope"].as_str() == Some(scope)
@@ -383,6 +384,10 @@ fn restore_legacy_locked(
     let meta_file = hist.join("skill.json");
     let mut meta = read_json(&meta_file)
         .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
+    ensure!(
+        verified_front_matter(&live_dir.join("SKILL.md"), name).is_some(),
+        "live SKILL.md identity mismatch for `{name}` in scope {scope}"
+    );
     let files = hist.join(n.to_string()).join("files");
     ensure!(files.is_dir(), "`{name}` has no revision {n}");
     super::ensure_room(state, Some(&meta))?;
@@ -787,5 +792,156 @@ mod tests {
         assert_eq!(served_after.1, "Footnote");
         assert_eq!(served_after.2, 3);
         assert!(serving(state, "deploy", "footnote").is_none());
+    }
+
+    #[test]
+    fn end_trials_rolls_back_legacy_uppercase_trial_in_global_scope() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let agent_root = root(state);
+        let legacy_hist = agent_root.join(".history").join("global").join("Deploy");
+        let legacy_live = agent_root.join("global").join("Deploy");
+        let rev1_files = legacy_hist.join("1").join("files");
+        let rev2_files = legacy_hist.join("2").join("files");
+        fs::create_dir_all(&rev1_files).unwrap();
+        fs::create_dir_all(&rev2_files).unwrap();
+        fs::create_dir_all(&legacy_live).unwrap();
+
+        let v1 = "---\nname: Deploy\ndescription: Good global deploy skill.\n---\nrev 1\n";
+        let v2 = "---\nname: Deploy\ndescription: Worse global deploy skill.\n---\nrev 2\n";
+        fs::write(rev1_files.join("SKILL.md"), v1).unwrap();
+        fs::write(rev2_files.join("SKILL.md"), v2).unwrap();
+        fs::write(legacy_live.join("SKILL.md"), v2).unwrap();
+        write_json(
+            &legacy_hist.join("1").join("meta.json"),
+            &json!({"revision": 1, "reason": "initial", "by": "user", "status": "live", "changed": ["SKILL.md"]}),
+        )
+        .unwrap();
+        write_json(
+            &legacy_hist.join("2").join("meta.json"),
+            &json!({"revision": 2, "reason": "agent tweak", "by": "agent", "status": "live", "changed": ["SKILL.md"]}),
+        )
+        .unwrap();
+        write_json(
+            &legacy_hist.join("skill.json"),
+            &json!({
+                "name": "Deploy",
+                "scope": "global",
+                "revision": 2,
+                "dropped": false,
+                "trial": {"revision": 2, "previous": 1}
+            }),
+        )
+        .unwrap();
+
+        let row = |event: &str, rev: u64, ok: Option<bool>| crate::skill_outcomes::OutcomeRow {
+            project: "global".into(),
+            skill: "Deploy".into(),
+            event: event.into(),
+            ok,
+            scope: Some("global".into()),
+            rev: Some(rev),
+            ..Default::default()
+        };
+        let rows = vec![
+            row("suggested", 1, None),
+            row("read", 1, None),
+            row("run", 1, Some(true)),
+            row("suggested", 1, None),
+            row("read", 1, None),
+            row("run", 1, Some(true)),
+            row("suggested", 2, None),
+            row("read", 2, None),
+            row("run", 2, Some(false)),
+            row("suggested", 2, None),
+            row("read", 2, None),
+            row("run", 2, Some(false)),
+        ];
+
+        let decided = end_trials_with_rows(state, 2, &rows).unwrap();
+        assert_eq!(decided.len(), 1);
+        assert_eq!(decided[0]["trial"]["verdict"], "rolled back");
+        assert_eq!(
+            fs::read_to_string(legacy_live.join("SKILL.md")).unwrap(),
+            v1
+        );
+        let served_after = serving(state, "Deploy", "global").unwrap();
+        assert_eq!(served_after.0, legacy_live.join("SKILL.md"));
+        assert_eq!(served_after.2, 3);
+        assert!(trials(state).is_empty());
+    }
+
+    #[test]
+    fn end_trials_refuses_to_overwrite_collided_legacy_skill_md() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let agent_root = root(state);
+        let legacy_hist = agent_root.join(".history").join("global").join("Deploy");
+        let legacy_live = agent_root.join("global").join("Deploy");
+        let rev1_files = legacy_hist.join("1").join("files");
+        let rev2_files = legacy_hist.join("2").join("files");
+        fs::create_dir_all(&rev1_files).unwrap();
+        fs::create_dir_all(&rev2_files).unwrap();
+        fs::create_dir_all(&legacy_live).unwrap();
+
+        let v1 = "---\nname: Deploy\ndescription: Good global deploy skill.\n---\nrev 1\n";
+        let collided = "---\nname: deploy\ndescription: Different lowercase skill.\n---\nkeep me\n";
+        fs::write(rev1_files.join("SKILL.md"), v1).unwrap();
+        fs::write(rev2_files.join("SKILL.md"), v1).unwrap();
+        fs::write(legacy_live.join("SKILL.md"), collided).unwrap();
+        write_json(
+            &legacy_hist.join("1").join("meta.json"),
+            &json!({"revision": 1, "reason": "initial", "by": "user", "status": "live", "changed": ["SKILL.md"]}),
+        )
+        .unwrap();
+        write_json(
+            &legacy_hist.join("2").join("meta.json"),
+            &json!({"revision": 2, "reason": "agent tweak", "by": "agent", "status": "live", "changed": ["SKILL.md"]}),
+        )
+        .unwrap();
+        write_json(
+            &legacy_hist.join("skill.json"),
+            &json!({
+                "name": "Deploy",
+                "scope": "global",
+                "revision": 2,
+                "dropped": false,
+                "trial": {"revision": 2, "previous": 1}
+            }),
+        )
+        .unwrap();
+
+        let row = |event: &str, rev: u64, ok: Option<bool>| crate::skill_outcomes::OutcomeRow {
+            project: "global".into(),
+            skill: "Deploy".into(),
+            event: event.into(),
+            ok,
+            scope: Some("global".into()),
+            rev: Some(rev),
+            ..Default::default()
+        };
+        let rows = vec![
+            row("suggested", 1, None),
+            row("read", 1, None),
+            row("run", 1, Some(true)),
+            row("suggested", 1, None),
+            row("read", 1, None),
+            row("run", 1, Some(true)),
+            row("suggested", 2, None),
+            row("read", 2, None),
+            row("run", 2, Some(false)),
+            row("suggested", 2, None),
+            row("read", 2, None),
+            row("run", 2, Some(false)),
+        ];
+
+        let decided = end_trials_with_rows(state, 2, &rows).unwrap();
+        assert!(decided.is_empty());
+        assert_eq!(
+            fs::read_to_string(legacy_live.join("SKILL.md")).unwrap(),
+            collided
+        );
+        assert!(read_json(&legacy_hist.join("2").join("meta.json")).unwrap()["trial"].is_null());
+        assert!(read_json(&legacy_hist.join("skill.json")).unwrap()["trial"].is_object());
     }
 }
