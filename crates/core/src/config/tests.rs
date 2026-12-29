@@ -114,6 +114,29 @@ fn policy_fails_closed_when_policy_path_is_none() {
 
 #[cfg(windows)]
 #[test]
+fn windows_policy_path_child_probe() {
+    if std::env::var_os("FOOTNOTE_TEST_PROGRAM_DATA_CHILD").is_none() {
+        return;
+    }
+    let resolved = super::policy::resolve_windows_program_data()
+        .expect("SHGetKnownFolderPath(FOLDERID_ProgramData) must resolve on Windows");
+    let default =
+        super::policy::default_policy_path().expect("default_policy_path must resolve on Windows");
+    assert_eq!(default, resolved.join("footnote/policy.json"));
+    if let Some(bogus) = std::env::var_os("FOOTNOTE_TEST_BOGUS_PROGRAM_DATA") {
+        assert!(
+            !resolved.starts_with(&bogus),
+            "resolve_windows_program_data must not resolve from ProgramData env var: {}",
+            resolved.display()
+        );
+    }
+    if let Some(expected) = std::env::var_os("FOOTNOTE_TEST_EXPECTED_POLICY_PATH") {
+        assert_eq!(default, std::path::PathBuf::from(expected));
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_policy_path_ignores_program_data_env_var() {
     let expected = super::policy::windows_program_data()
         .expect("SHGetKnownFolderPath(FOLDERID_ProgramData) must resolve on Windows")
@@ -124,26 +147,32 @@ fn windows_policy_path_ignores_program_data_env_var() {
     );
 
     let bogus = tempfile::tempdir().unwrap();
-    let prev = std::env::var_os("ProgramData");
-    // SAFETY: `footnote-core` unit tests use pure-Rust dependencies with no concurrent `ProgramData` readers.
-    unsafe { std::env::set_var("ProgramData", bogus.path()) };
-    let with_bogus = super::policy::default_policy_path();
-    // SAFETY: see above.
-    unsafe { std::env::remove_var("ProgramData") };
-    let with_unset = super::policy::default_policy_path();
-    match prev {
-        // SAFETY: restoring previous process env var.
-        Some(v) => unsafe { std::env::set_var("ProgramData", v) },
-        // SAFETY: restoring previous process env var.
-        None => unsafe { std::env::remove_var("ProgramData") },
+    let exe = std::env::current_exe().unwrap();
+    for mode in ["bogus", "unset"] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "config::tests::windows_policy_path_child_probe",
+            "--quiet",
+        ])
+        .env("FOOTNOTE_TEST_PROGRAM_DATA_CHILD", "1")
+        .env("FOOTNOTE_TEST_EXPECTED_POLICY_PATH", &expected);
+        if mode == "bogus" {
+            cmd.env("ProgramData", bogus.path())
+                .env("FOOTNOTE_TEST_BOGUS_PROGRAM_DATA", bogus.path());
+        } else {
+            cmd.env_remove("ProgramData")
+                .env_remove("FOOTNOTE_TEST_BOGUS_PROGRAM_DATA");
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child probe failed for mode={mode}: status={} stdout={stdout} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
-
-    assert_eq!(with_bogus.as_ref(), Some(&expected));
-    assert_eq!(with_unset.as_ref(), Some(&expected));
-    assert!(
-        !expected.starts_with(bogus.path()),
-        "policy path must not resolve from ProgramData env var"
-    );
 }
 
 #[test]
@@ -467,10 +496,61 @@ fn missing_policy_and_user_files_through_linked_parent_are_rejected() {
     );
     assert!(super::product_settings_arc(&link, "memory").is_err());
 
-    // Legitimate missing files in a real directory remain accepted.
+    // Legitimate missing files in a real directory remain accepted and share the empty Arc.
     let real_policy = target.join("policy.json");
-    assert!(super::policy_arc_at(Some(real_policy)).unwrap().is_empty());
+    let p1 = super::policy_arc_at(Some(real_policy.clone())).unwrap();
+    let p2 = super::policy_arc_at(Some(real_policy)).unwrap();
+    assert!(p1.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&p1, &p2));
     assert!(super::read_user_arc(&target, "memory").unwrap().is_empty());
+}
+
+#[test]
+fn missing_policy_rejects_parent_swapped_for_link_after_warm_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let sub = temp.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let missing_policy = sub.join("policy.json");
+
+    let first = super::policy_arc_at(Some(missing_policy.clone())).unwrap();
+    let second = super::policy_arc_at(Some(missing_policy.clone())).unwrap();
+    assert!(first.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    let real_sub = temp.path().join("sub_real");
+    std::fs::rename(&sub, &real_sub).unwrap();
+    #[cfg(windows)]
+    let linked = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&sub)
+        .arg(&real_sub)
+        .status()
+        .unwrap()
+        .success();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&real_sub, &sub).is_ok();
+    assert!(linked, "creating directory link failed");
+
+    let err = super::policy_arc_at(Some(missing_policy.clone())).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("symlinks/reparse points"),
+        "expected link rejection after parent swap, got: {err:#}"
+    );
+    let plugin_err = super::plugin_policy_at(Some(missing_policy), "gpu-vulkan").unwrap_err();
+    assert!(
+        format!("{plugin_err:#}").contains("symlinks/reparse points"),
+        "expected link rejection for plugin policy after parent swap, got: {plugin_err:#}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn validate_dir_option_rejects_verbatim_parent_dir() {
+    let err = super::validate_dir_option("library.corpora_dir", r"\\?\C:\a\..\b").unwrap_err();
+    assert!(
+        format!("{err:#}").contains(".."),
+        "expected parent-dir rejection, got: {err:#}"
+    );
 }
 
 #[test]

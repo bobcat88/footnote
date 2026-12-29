@@ -641,18 +641,30 @@ fn memory(state: &Path) -> Result<Value> {
         serde_json::from_value(settings["models"].clone()).unwrap_or_default();
     out["recall"] = recall_state(state, &models);
     if db.exists() {
-        let c = crate::app::open(&db, false)?;
-        let live = "FROM memories m JOIN sources s ON s.id=m.source_id WHERE s.status='indexed'";
-        out["bytes"] = json!(std::fs::metadata(&db)?.len());
-        let (total, saved_7d): (i64, i64) = c.query_row(
-            &format!(
-                "SELECT count(*), count(CASE WHEN m.observed_at >= date('now','-7 days') THEN 1 END) {live}"
-            ),
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        out["memories"] = json!(total);
-        out["saved_last_7_days"] = json!(saved_7d);
+        let read_db = || -> Result<(u64, i64, i64)> {
+            let bytes = std::fs::metadata(&db)?.len();
+            let c = crate::app::open(&db, false)?;
+            let live =
+                "FROM memories m JOIN sources s ON s.id=m.source_id WHERE s.status='indexed'";
+            let (total, saved_7d): (i64, i64) = c.query_row(
+                &format!(
+                    "SELECT count(*), count(CASE WHEN m.observed_at >= date('now','-7 days') THEN 1 END) {live}"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((bytes, total, saved_7d))
+        };
+        match read_db() {
+            Ok((bytes, total, saved_7d)) => {
+                out["bytes"] = json!(bytes);
+                out["memories"] = json!(total);
+                out["saved_last_7_days"] = json!(saved_7d);
+            }
+            Err(err) => {
+                out["error"] = json!(format!("{err:#}"));
+            }
+        }
     }
     out["recalls_last_7_days"] = recalls_last_week(state);
     out["clean"] = crate::clean::status(state);
@@ -1382,6 +1394,21 @@ exit 1
         assert_eq!(
             res["products"]["memory"]["recall"],
             format!("keyword only: model folder {} is missing", model.display())
+        );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn corrupt_memory_db_reports_error_without_failing_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::write(state.join("memory.db"), b"not a sqlite database").unwrap();
+        let res = status_memory_in(state).unwrap();
+        assert!(
+            res["products"]["memory"]["error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty()),
+            "{res}"
         );
     }
 

@@ -75,9 +75,15 @@ pub(crate) fn report_with_transcripts(
     let mut max_recovery_t: HashMap<u32, i64> = HashMap::new();
 
     let activity_path = state.join("memory-hook").join("activity.jsonl");
-    if let Ok(bytes) = footnote_core::no_links(&activity_path)
-        .and_then(|()| footnote_core::bounded_read(&activity_path))
-    {
+    let mut read_error: Option<String> = None;
+    let activity_bytes = match footnote_core::bounded_read_optional(&activity_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            read_error = Some(format!("{err:#}"));
+            None
+        }
+    };
+    if let Some(bytes) = activity_bytes {
         for line in String::from_utf8_lossy(&bytes).lines() {
             if !line.contains("\"tool_moment\"") && !line.contains("\"fix_recovery\"") {
                 continue;
@@ -197,13 +203,17 @@ pub(crate) fn report_with_transcripts(
         })
         .collect();
 
-    json!({
+    let mut out = json!({
         "recalls": total,
         "helped": helped,
         "not_helped": not_helped,
         "help_rate": help_rate,
         "by_memory": by_memory_json,
-    })
+    });
+    if let Some(err) = read_error {
+        out["error"] = json!(err);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -239,6 +249,25 @@ mod tests {
         assert_eq!(res["not_helped"], 0);
         assert!(res["help_rate"].is_null());
         assert_eq!(res["by_memory"], json!([]));
+        assert!(res.get("error").is_none());
+    }
+
+    #[test]
+    fn non_not_found_activity_read_error_is_flagged_in_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook_dir = dir.path().join("memory-hook");
+        fs::create_dir_all(hook_dir.join("activity.jsonl")).unwrap();
+
+        let res = report(dir.path(), "2026-11-25");
+        assert_eq!(res["recalls"], 0);
+        assert_eq!(res["helped"], 0);
+        assert_eq!(res["not_helped"], 0);
+        assert!(res["help_rate"].is_null());
+        assert_eq!(res["by_memory"], json!([]));
+        let err = res["error"]
+            .as_str()
+            .expect("non-NotFound read error must be exposed");
+        assert!(!err.is_empty());
     }
 
     #[test]

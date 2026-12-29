@@ -729,6 +729,14 @@ pub(super) fn target(
         .filter(|&d| defs[d].owner.is_none() && defs[d].link != Link::Macro)
         .collect();
     if funcs.is_empty() {
+        let same_macros: Vec<usize> = mine
+            .iter()
+            .copied()
+            .filter(|&d| defs[d].owner.is_none() && defs[d].file == c.file)
+            .collect();
+        if !same_macros.is_empty() {
+            return only_file(&same_macros, "same_file");
+        }
         let macros: Vec<usize> = mine
             .iter()
             .copied()
@@ -819,6 +827,32 @@ mod tests {
         call.file = 0;
         call.args = Some(1);
         assert_eq!(target(&call, &[0, 1], &defs, &files, &seen), None);
+    }
+
+    #[test]
+    fn target_resolves_same_file_macro_over_included() {
+        let files = vec![
+            ("a.c".into(), Lang::C, Vec::new()),
+            ("h.h".into(), Lang::C, Vec::new()),
+        ];
+        let defs = vec![
+            def(1, "MAX", Link::Macro, Some(2)),
+            def(0, "MAX", Link::Macro, Some(2)),
+        ];
+        let mut seen = FxHashSet::default();
+        seen.insert(1);
+        let mut call = Call::new("MAX".into(), String::new(), [0; 4]);
+        call.file = 0;
+        call.args = Some(2);
+        assert_eq!(
+            target(&call, &[0, 1], &defs, &files, &seen),
+            Some((1, "same_file"))
+        );
+        // Without a same-file definition, an included macro still resolves.
+        assert_eq!(
+            target(&call, &[0], &defs, &files, &seen),
+            Some((0, "macro_included"))
+        );
     }
 
     #[test]

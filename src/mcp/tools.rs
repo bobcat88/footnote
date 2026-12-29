@@ -249,6 +249,7 @@ const TOOL_REGISTRY: &[ToolSpec] = &[
             "anchors",
             "infer_tags",
             "limit",
+            "min_rerank_logit",
             "model",
             "per_session",
             "project",

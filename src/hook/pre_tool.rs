@@ -151,6 +151,48 @@ fn anchored_memories_for_edit(
     Ok((conn, raw_count, list))
 }
 
+/// The edit anchor as a repo-relative path for JIT doc hints, rejecting files outside the project root.
+#[cfg(feature = "library")]
+fn doc_hint_anchor(anchor: &str) -> Option<String> {
+    #[cfg(feature = "code")]
+    {
+        code_graph_anchor(anchor)
+    }
+    #[cfg(not(feature = "code"))]
+    {
+        use std::path::Component;
+        let trimmed = anchor.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.chars().any(char::is_control)
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+        {
+            return None;
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return None;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        let mut parts = Vec::new();
+        for comp in Path::new(&normalized).components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let s = seg.to_str()?;
+                    if s.is_empty() || s.contains(':') {
+                        return None;
+                    }
+                    parts.push(s);
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+}
+
 #[cfg(feature = "library")]
 pub(super) fn probe_jit_doc_hints_with_text(
     state: &Path,
@@ -159,6 +201,9 @@ pub(super) fn probe_jit_doc_hints_with_text(
     already_shown: &[String],
     cached_text: Option<&str>,
 ) -> Vec<String> {
+    let Some(rel_anchor) = doc_hint_anchor(anchor) else {
+        return Vec::new();
+    };
     if !product_enabled(state, "library") {
         return Vec::new();
     }
@@ -166,12 +211,7 @@ pub(super) fn probe_jit_doc_hints_with_text(
     if entries.is_empty() {
         return Vec::new();
     }
-    let file_path = Path::new(anchor);
-    let target = if file_path.is_absolute() {
-        file_path.to_path_buf()
-    } else {
-        cwd.join(anchor)
-    };
+    let target = cwd.join(rel_anchor);
     let imports = if let Some(text) = cached_text {
         let ext = target
             .extension()
@@ -271,7 +311,20 @@ pub(super) fn merge_tool_context(
             v["injectSteps"] = json!([{"systemMessage": {"systemMessage": text}}]);
         }
     } else if let Some(out) = v["hookSpecificOutput"].as_object_mut() {
-        out.insert("additionalContext".to_string(), json!(text));
+        let merged = match out
+            .get("additionalContext")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(existing) => format!("{existing}\n{text}"),
+            None => text,
+        };
+        out.insert("additionalContext".to_string(), json!(merged));
+    } else if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "hookSpecificOutput".to_string(),
+            json!({"hookEventName": e.name, "additionalContext": text}),
+        );
     } else {
         return context(e, text);
     }
@@ -681,11 +734,17 @@ pub(super) fn unshown_impact_lines(
         .collect()
 }
 
-pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ShellToken {
+    pub(super) text: String,
+    pub(super) is_operator: bool,
+}
+
+pub(super) fn shell_tokens_tagged(cmd: &str) -> Vec<ShellToken> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = cmd.chars();
+    let mut chars = cmd.chars().peekable();
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
             if c == q {
@@ -702,49 +761,116 @@ pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
             quote = Some(c);
         } else if c.is_whitespace() {
             if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+                out.push(ShellToken {
+                    text: std::mem::take(&mut cur),
+                    is_operator: false,
+                });
             }
+        } else if c == '\\'
+            && matches!(chars.peek(), Some(';' | '|' | '&' | '\\'))
+            && let Some(escaped) = chars.next()
+        {
+            // Only unescape operator chars and '\\' outside quotes so Windows paths stay intact.
+            cur.push(escaped);
+        } else if c == ';' {
+            if !cur.is_empty() {
+                out.push(ShellToken {
+                    text: std::mem::take(&mut cur),
+                    is_operator: false,
+                });
+            }
+            out.push(ShellToken {
+                text: ";".to_string(),
+                is_operator: true,
+            });
+        } else if c == '|' {
+            if !cur.is_empty() {
+                out.push(ShellToken {
+                    text: std::mem::take(&mut cur),
+                    is_operator: false,
+                });
+            }
+            if chars.peek() == Some(&'|') {
+                chars.next();
+                out.push(ShellToken {
+                    text: "||".to_string(),
+                    is_operator: true,
+                });
+            } else {
+                out.push(ShellToken {
+                    text: "|".to_string(),
+                    is_operator: true,
+                });
+            }
+        } else if c == '&' && chars.peek() == Some(&'&') {
+            if !cur.is_empty() {
+                out.push(ShellToken {
+                    text: std::mem::take(&mut cur),
+                    is_operator: false,
+                });
+            }
+            chars.next();
+            out.push(ShellToken {
+                text: "&&".to_string(),
+                is_operator: true,
+            });
         } else {
             cur.push(c);
         }
     }
     if !cur.is_empty() {
-        out.push(cur);
+        out.push(ShellToken {
+            text: cur,
+            is_operator: false,
+        });
     }
     out
 }
 
+#[cfg(test)]
+pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
+    shell_tokens_tagged(cmd)
+        .into_iter()
+        .map(|t| t.text)
+        .collect()
+}
+
 pub(super) fn extract_gh_issue_create_query(cmd: &str) -> Option<String> {
-    let tokens = shell_tokens(cmd);
+    let tokens = shell_tokens_tagged(cmd);
     let pos = tokens.windows(3).position(|w| {
+        if w.iter().any(|t| t.is_operator) {
+            return false;
+        }
         let bin = w[0]
+            .text
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        (bin == "gh" || bin == "gh.exe") && w[1] == "issue" && w[2] == "create"
+        (bin == "gh" || bin == "gh.exe") && w[1].text == "issue" && w[2].text == "create"
     })?;
     let rest = &tokens[pos + 3..];
     let mut parts = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let t = &rest[i];
-        if matches!(t.as_str(), "&&" | "||" | ";" | "|") {
+        if t.is_operator {
             break;
         }
-        if matches!(t.as_str(), "-t" | "--title" | "-b" | "--body") {
+        if matches!(t.text.as_str(), "-t" | "--title" | "-b" | "--body") {
             if let Some(val) = rest.get(i + 1) {
-                parts.push(val.clone());
+                parts.push(val.text.clone());
                 i += 2;
                 continue;
             }
         } else if let Some(val) = t
+            .text
             .strip_prefix("--title=")
-            .or_else(|| t.strip_prefix("--body="))
+            .or_else(|| t.text.strip_prefix("--body="))
         {
             parts.push(val.to_string());
-        } else if !t.starts_with('-') && parts.is_empty() {
-            parts.push(t.clone());
+        } else if !t.text.starts_with('-') && parts.is_empty() {
+            parts.push(t.text.clone());
         }
         i += 1;
     }
@@ -786,6 +912,11 @@ fn canonical_cwd(cwd: &str) -> std::path::PathBuf {
     canon
 }
 
+fn is_deny_decision(v: &Value) -> bool {
+    v["decision"].as_str() == Some("deny")
+        || v["hookSpecificOutput"]["permissionDecision"].as_str() == Some("deny")
+}
+
 pub(super) fn handle_pre_tool_use(
     state: &Path,
     s: &Settings,
@@ -793,6 +924,9 @@ pub(super) fn handle_pre_tool_use(
     event: &Value,
 ) -> Result<Option<Value>> {
     let lean_out = crate::run::pre_tool_use_hook_in(state, event);
+    if lean_out.as_ref().is_some_and(is_deny_decision) {
+        return Ok(lean_out);
+    }
     let tool = hook_tool_name(event);
     let Some(input) = hook_tool_input(event) else {
         return Ok(lean_out);
@@ -840,9 +974,18 @@ fn handle_pre_tool_edit(
     let db = s.db(state);
 
     let plans = planned_edits(input, cwd_str);
-    let Some(anchor) =
-        extract_edit_path(input, cwd_str).or_else(|| plans.first().map(|p| p.anchor.clone()))
-    else {
+    #[cfg(feature = "code")]
+    let anchor = extract_edit_path(input, cwd_str).or_else(|| {
+        plans
+            .iter()
+            .find(|p| code_graph_anchor(&p.anchor).is_some())
+            .or_else(|| plans.first())
+            .map(|p| p.anchor.clone())
+    });
+    #[cfg(not(feature = "code"))]
+    let anchor =
+        extract_edit_path(input, cwd_str).or_else(|| plans.first().map(|p| p.anchor.clone()));
+    let Some(anchor) = anchor else {
         return Ok(lean_out);
     };
     let mut st = if e.has_session_id {
@@ -1444,5 +1587,325 @@ mod edit_impact_scope_tests {
         assert_eq!(owned.len(), 1);
         assert_eq!(owned[0].0, "src/lib.rs");
         assert_eq!(text.as_deref(), Some("fn a() {}\nfn b() {}\n"));
+    }
+
+    #[test]
+    fn apply_patch_with_out_of_repo_first_file_still_emits_in_repo_impact() {
+        let t = tempfile::tempdir().unwrap();
+        let (state, repo, _lib) = super::super::tests::impact_fixture(t.path());
+        let db = state.join("memory.db");
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": "Keep outside.rs untouched.",
+                        "kind": "fact",
+                        "scope": super::super::project_of(&repo.to_string_lossy()),
+                        "observed_at": "2026-11-25",
+                        "code": ["C:/other/outside.rs"]
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+        let settings = Settings {
+            resident: false,
+            ..Default::default()
+        };
+        let patch = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: C:/other/outside.rs\n",
+            "@@\n",
+            "-old\n",
+            "+new\n",
+            "*** Update File: src/lib.rs\n",
+            "@@\n",
+            "-pub fn helper() -> u32 {\n",
+            "+pub fn helper() -> u32 { // edited\n",
+            "*** End Patch\n",
+        );
+        let ev = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "patch-out-then-in",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "apply_patch",
+            "tool_input": {"command": patch}
+        });
+        let resp = super::super::handle(&state, &settings, &ev)
+            .unwrap()
+            .expect("in-repo impact should be emitted");
+        let ctx = resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains("helper"), "{ctx}");
+
+        // When every patched file is out of repo, anchored memories still use plans.first().
+        let only_out = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: C:/other/outside.rs\n",
+            "@@\n",
+            "-old\n",
+            "+new\n",
+            "*** End Patch\n",
+        );
+        let ev_out = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "patch-only-out",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "apply_patch",
+            "tool_input": {"command": only_out}
+        });
+        let resp_out = super::super::handle(&state, &settings, &ev_out)
+            .unwrap()
+            .expect("out-of-repo anchored memory should still be emitted");
+        let ctx_out = resp_out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx_out.contains("Keep outside.rs untouched"), "{ctx_out}");
+    }
+}
+
+#[cfg(test)]
+mod pre_tool_regression_tests {
+    use super::*;
+
+    #[test]
+    fn is_deny_decision_matches_both_hook_shapes() {
+        assert!(is_deny_decision(&json!({"decision": "deny"})));
+        assert!(is_deny_decision(&json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "blocked"
+            }
+        })));
+        assert!(!is_deny_decision(&json!({"decision": "allow"})));
+        assert!(!is_deny_decision(&json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow"
+            }
+        })));
+    }
+
+    #[test]
+    fn merge_tool_context_appends_and_preserves_non_agy_fields() {
+        let ev = Event::normalize(&json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "cwd": "/repo",
+            "tool_name": "Edit"
+        }));
+        let appended = merge_tool_context(
+            &ev,
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": "Existing"
+                }
+            })),
+            "Added".to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            appended["hookSpecificOutput"]["additionalContext"],
+            "Existing\nAdded"
+        );
+
+        let preserved = merge_tool_context(
+            &ev,
+            Some(json!({"systemMessage": "keep me"})),
+            "Added".to_string(),
+        )
+        .unwrap();
+        assert_eq!(preserved["systemMessage"], "keep me");
+        assert_eq!(
+            preserved["hookSpecificOutput"]["hookEventName"],
+            "PreToolUse"
+        );
+        assert_eq!(
+            preserved["hookSpecificOutput"]["additionalContext"],
+            "Added"
+        );
+    }
+
+    #[test]
+    fn shell_tokens_splits_unspaced_operators_outside_quotes() {
+        assert_eq!(
+            shell_tokens("git checkout main&&echo hi||echo no;ls|head"),
+            [
+                "git", "checkout", "main", "&&", "echo", "hi", "||", "echo", "no", ";", "ls", "|",
+                "head"
+            ]
+        );
+        assert_eq!(
+            shell_tokens(r#"gh issue create -t "a&&b;c|d||e" 2>&1"#),
+            ["gh", "issue", "create", "-t", "a&&b;c|d||e", "2>&1"]
+        );
+        assert_eq!(
+            extract_gh_issue_create_query("echo ok;gh issue create -t bug&&echo done").as_deref(),
+            Some("bug")
+        );
+        assert!(super::super::post_tool::is_branch_switch_command(
+            "echo ok&&git switch main"
+        ));
+        assert!(super::super::post_tool::is_branch_switch_command(
+            "echo ok;git checkout main"
+        ));
+    }
+
+    #[test]
+    fn shell_tokens_preserves_escaped_operators_outside_quotes() {
+        assert_eq!(shell_tokens(r"echo foo\;bar"), ["echo", "foo;bar"]);
+        assert_eq!(shell_tokens(r"echo a\|b"), ["echo", "a|b"]);
+        assert_eq!(shell_tokens(r"echo a\&&b"), ["echo", "a&&b"]);
+        assert_eq!(shell_tokens(r"echo a\&\&b"), ["echo", "a&&b"]);
+        assert_eq!(shell_tokens(r"echo a\|\|b"), ["echo", "a||b"]);
+        assert_eq!(shell_tokens(r"echo a\||b"), ["echo", "a|", "|", "b"]);
+        assert_eq!(
+            shell_tokens(r"echo foo\\;bar"),
+            ["echo", r"foo\", ";", "bar"]
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"C:\tools\gh.exe issue create -t bug").as_deref(),
+            Some("bug")
+        );
+        // Standalone escaped separators remain literal text and do not truncate arguments.
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \; -b details").as_deref(),
+            Some("bug details")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \| -b details").as_deref(),
+            Some("bug details")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \&& -b details").as_deref(),
+            Some("bug details")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \&\& -b details").as_deref(),
+            Some("bug details")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug ; -b details").as_deref(),
+            Some("bug")
+        );
+        assert_eq!(
+            extract_gh_issue_create_query(r"gh issue create -t bug \\; -b details").as_deref(),
+            Some("bug")
+        );
+        assert_eq!(
+            shell_tokens_tagged(r"echo \; ;"),
+            [
+                ShellToken {
+                    text: "echo".to_string(),
+                    is_operator: false,
+                },
+                ShellToken {
+                    text: ";".to_string(),
+                    is_operator: false,
+                },
+                ShellToken {
+                    text: ";".to_string(),
+                    is_operator: true,
+                },
+            ]
+        );
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn probe_jit_doc_hints_skips_out_of_repo_anchor() {
+        for raw in [
+            r"C:\other\foo.rs",
+            "C:/other/foo.rs",
+            "/tmp/foo.rs",
+            r"\tmp\foo.rs",
+            "../outside.rs",
+            r"..\outside.rs",
+            "src/../../outside.rs",
+        ] {
+            assert_eq!(doc_hint_anchor(raw), None, "{raw}");
+        }
+        assert_eq!(
+            doc_hint_anchor("src/main.rs").as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            doc_hint_anchor(r"./src\lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let db = state.join("docs/serde/1.0.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let c = crate::app::open(&db, true).unwrap();
+            c.execute(
+                "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('r', 'p.md', 's', 1, 'indexed', 'md')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO chunks(source_id, heading, page, line, text) VALUES (1, 'H', NULL, 1, 'doc body')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES ('m', '{}', 'h', 2)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embeddings(model, kind, id, signature, vector) VALUES ('m', 'chunk', 1, 'sig', '[1.0,0.0]')",
+                [],
+            )
+            .unwrap();
+        }
+        let outside = t.path().join("outside.rs");
+        fs::write(&outside, "use serde::Serialize;\n").unwrap();
+        assert!(
+            probe_jit_doc_hints_with_text(
+                &state,
+                &repo,
+                outside.to_str().unwrap(),
+                &[],
+                Some("use serde::Serialize;\n"),
+            )
+            .is_empty()
+        );
+        assert!(
+            probe_jit_doc_hints_with_text(
+                &state,
+                &repo,
+                "../outside.rs",
+                &[],
+                Some("use serde::Serialize;\n"),
+            )
+            .is_empty()
+        );
+        assert!(
+            probe_jit_doc_hints_with_text(&state, &repo, "../outside.rs", &[], None).is_empty()
+        );
+        #[cfg(feature = "code")]
+        assert_eq!(
+            probe_jit_doc_hints_with_text(
+                &state,
+                &repo,
+                "src/main.rs",
+                &[],
+                Some("use serde::Serialize;\n"),
+            ),
+            vec!["serde".to_string()]
+        );
     }
 }

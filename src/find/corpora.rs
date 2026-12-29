@@ -30,16 +30,42 @@ pub(super) fn searched_map(state: &Path) -> std::collections::BTreeMap<String, u
         .unwrap_or_default()
 }
 
+fn normalize_lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => parts.push(c),
+            },
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        PathBuf::from(".")
+    } else {
+        parts.into_iter().collect()
+    }
+}
+
 pub(super) fn searched_key(p: &Path) -> String {
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    let s = abs.to_string_lossy();
     #[cfg(windows)]
     {
-        s.to_ascii_lowercase()
+        let s = abs.to_string_lossy();
+        let stripped = footnote_core::path_map::strip_windows_verbatim_str(&s);
+        normalize_lexical(Path::new(stripped.as_ref()))
+            .to_string_lossy()
+            .to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {
-        s.into_owned()
+        normalize_lexical(&abs).to_string_lossy().into_owned()
     }
 }
 
@@ -301,6 +327,9 @@ pub(super) fn is_transient_corpus_path(path: &Path) -> bool {
 /// The Library corpora this machine knows: every database `footnote index` built or `footnote install` registered.
 pub fn corpora(state: &Path) -> Vec<PathBuf> {
     let path = state.join(LIST);
+    if footnote_core::no_links(&path).is_err() {
+        return Vec::new();
+    }
     footnote_core::stamped::get_or_load(&path, |watch| {
         watch.path(&path);
         match footnote_core::bounded_read(&path) {
@@ -1369,4 +1398,47 @@ fn corpora_index_preserves_excluded_entries_and_warning() {
         reply["warning"], "no files indexed; 3 entries excluded by name rules",
         "{reply}"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn searched_key_and_same_path_normalize_dot_segments_and_verbatim_prefixes() {
+    assert_eq!(
+        normalize_lexical(Path::new("/a/./b/../c/d.db")),
+        Path::new("/a/c/d.db")
+    );
+    assert_eq!(
+        normalize_lexical(Path::new("/../../a/b.db")),
+        Path::new("/a/b.db")
+    );
+    assert_eq!(
+        normalize_lexical(Path::new("../../a/b.db")),
+        Path::new("../../a/b.db")
+    );
+    #[cfg(unix)]
+    {
+        assert!(same_path(
+            Path::new("/nonexistent/alpha/./beta/../corpus.db"),
+            Path::new("/nonexistent/alpha/corpus.db"),
+        ));
+        assert_eq!(
+            searched_key(Path::new("/nonexistent/alpha/./beta/../corpus.db")),
+            "/nonexistent/alpha/corpus.db"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let plain = Path::new(r"C:\Nonexistent\Alpha\corpus.db");
+        let verbatim = Path::new(r"\\?\c:\nonexistent\alpha\.\beta\..\CORPUS.DB");
+        assert!(same_path(plain, verbatim));
+        assert_eq!(searched_key(verbatim), r"c:\nonexistent\alpha\corpus.db");
+        assert!(same_path(
+            Path::new(r"\\?\UNC\Srv\Share\docs\a.db"),
+            Path::new(r"\\srv\share\docs\sub\..\A.DB"),
+        ));
+        assert_eq!(
+            searched_key(Path::new(r"\\?\UNC\Srv\Share\docs\a.db")),
+            r"\\srv\share\docs\a.db"
+        );
+    }
 }

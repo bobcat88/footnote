@@ -389,9 +389,7 @@ pub(super) struct AgyReadCache {
     entries: BTreeMap<String, AgyReadEntry>,
 }
 
-const fn default_true() -> bool {
-    true
-}
+const AGY_READ_ENTRY_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgyReadSlice {
@@ -409,7 +407,10 @@ pub(super) struct AgyReadEntry {
     /// Wall clock when `content_hash` was computed (Unix ns); 0 in caches written before #731, which are never trusted.
     #[serde(default)]
     hashed_ns: u64,
-    #[serde(default = "default_true")]
+    /// Coverage schema version; entries written before truncation-aware default reads (< 2) are discarded on read.
+    #[serde(default)]
+    coverage_version: u8,
+    #[serde(default)]
     whole_read: bool,
     #[serde(default)]
     slices: Vec<AgyReadSlice>,
@@ -686,6 +687,13 @@ pub(super) fn agy_reread_check_and_record_in(
     if size > AGY_REREAD_MAX_BYTES {
         return None;
     }
+    // Antigravity's default `read_file` window truncates at 46,080 bytes or 800 lines.
+    // Skip caching byte-truncated default reads so unseen ranges are never blocked.
+    const AGY_DEFAULT_READ_MAX_LINES: usize = 800;
+    const AGY_DEFAULT_READ_MAX_BYTES: u64 = 46_080;
+    if slice_range.is_none() && size > AGY_DEFAULT_READ_MAX_BYTES {
+        return None;
+    }
     let mtime_ns = u64::try_from(
         meta.modified()
             .ok()?
@@ -699,6 +707,11 @@ pub(super) fn agy_reread_check_and_record_in(
     let cache_dir = cache_path.parent()?;
     let _lock = lock_reread_cache(cache_dir, &cache_path)?;
     let mut cache: AgyReadCache = load_json_or_default(&cache_path);
+    // Drop entries persisted under older coverage schemas so pre-upgrade `whole_read: true`
+    // flags (including truncated default reads) are never trusted.
+    cache
+        .entries
+        .retain(|_, entry| entry.coverage_version >= AGY_READ_ENTRY_VERSION);
     // Reuse the stored hash only when the stamp matches and the mtime was already old when it was hashed (the racy-git
     // rule): a same-size edit inside the mtime's clock tick would otherwise be called unchanged (#731).
     let now_ns = SystemTime::now()
@@ -710,15 +723,24 @@ pub(super) fn agy_reread_check_and_record_in(
         prev.size == size
             && prev.mtime_ns == mtime_ns
             && mtime_ns.saturating_add(AGY_REREAD_RACY_NS) < prev.hashed_ns
+            && (slice_range.is_some() || prev.whole_read)
     });
-    let (content_hash, hashed_ns) = match trusted {
-        Some(prev) => (prev.content_hash.clone(), prev.hashed_ns),
+    let (content_hash, hashed_ns, effective_slice) = match trusted {
+        Some(prev) => (prev.content_hash.clone(), prev.hashed_ns, slice_range),
         None => {
             let bytes = fs::read(&file).ok()?;
             if bytes[..bytes.len().min(8192)].contains(&0) {
                 return None;
             }
-            (footnote_core::hash(&bytes), now_ns)
+            let effective_slice = if slice_range.is_none() {
+                let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+                let truncated = newlines > AGY_DEFAULT_READ_MAX_LINES
+                    || (newlines == AGY_DEFAULT_READ_MAX_LINES && !bytes.ends_with(b"\n"));
+                truncated.then_some((1, AGY_DEFAULT_READ_MAX_LINES as u64))
+            } else {
+                slice_range
+            };
+            (footnote_core::hash(&bytes), now_ns, effective_slice)
         }
     };
     let current_step = event["stepIdx"]
@@ -731,7 +753,7 @@ pub(super) fn agy_reread_check_and_record_in(
         && prev.content_hash == content_hash
     {
         prev.hashed_ns = hashed_ns;
-        match slice_range {
+        match effective_slice {
             None => {
                 if prev.whole_read
                     && current_step >= prev.step
@@ -804,8 +826,9 @@ pub(super) fn agy_reread_check_and_record_in(
             mtime_ns,
             content_hash,
             hashed_ns,
-            whole_read: slice_range.is_none(),
-            slices: slice_range
+            coverage_version: AGY_READ_ENTRY_VERSION,
+            whole_read: effective_slice.is_none(),
+            slices: effective_slice
                 .map(|(start_line, end_line)| {
                     vec![AgyReadSlice {
                         step: current_step,
@@ -861,6 +884,11 @@ pub(super) fn agy_reread_invalidate_in(
         return;
     }
     let mut cache: AgyReadCache = load_json_or_default(&cache_path);
+    // Drop entries persisted under older coverage schemas so pre-upgrade `whole_read: true`
+    // flags (including truncated default reads) are never trusted.
+    cache
+        .entries
+        .retain(|_, entry| entry.coverage_version >= AGY_READ_ENTRY_VERSION);
     let removed = cache.entries.remove(&path_key).is_some();
     if let Some(step) = event["stepIdx"].as_u64() {
         cache.last_step = cache.last_step.max(step);
@@ -900,6 +928,11 @@ pub(super) fn agy_reread_note_step_in(state: Option<&Path>, event: &Value) {
         return;
     }
     let mut cache: AgyReadCache = load_json_or_default(&cache_path);
+    // Drop entries persisted under older coverage schemas so pre-upgrade `whole_read: true`
+    // flags (including truncated default reads) are never trusted.
+    cache
+        .entries
+        .retain(|_, entry| entry.coverage_version >= AGY_READ_ENTRY_VERSION);
     cache.last_step = cache.last_step.saturating_add(1);
     save_reread_cache(cache_dir, &cache_path, &mut cache);
 }
@@ -1612,5 +1645,158 @@ mod w4a_hook_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    fn agy_reread_does_not_mark_truncated_default_read_as_whole_file() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        // >800 lines, <= 46,080 bytes: default read covers lines 1..800 only.
+        let long_file = t.path().join("long.rs");
+        let content: String = (1..=900).map(|i| format!("let x{i} = {i};\n")).collect();
+        assert!(content.len() <= 46_080);
+        fs::write(&long_file, content).unwrap();
+
+        let call = |step: u64, start: Option<u64>, end: Option<u64>| {
+            let mut args = serde_json::Map::new();
+            args.insert("Path".into(), json!(long_file.to_string_lossy()));
+            if let Some(s) = start {
+                args.insert("StartLine".into(), json!(s));
+            }
+            if let Some(e) = end {
+                args.insert("EndLine".into(), json!(e));
+            }
+            let event = json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-truncated-default",
+                "stepIdx": step,
+                "toolCall": {"name": "read_file", "args": args}
+            });
+            let input = tool_input_object(&event).unwrap().clone();
+            agy_reread_check_and_record_in(&event, &input, &state)
+        };
+
+        assert!(
+            call(1, None, None).is_none(),
+            "initial default read allowed"
+        );
+        assert!(
+            call(2, Some(801), Some(900)).is_none(),
+            "unseen range past line 800 must stay allowed"
+        );
+        assert!(
+            call(3, Some(1), Some(800)).is_some(),
+            "already-read initial slice 1..800 still deduplicates"
+        );
+        assert!(
+            call(4, None, None).is_some(),
+            "repeating truncated default read still deduplicates"
+        );
+
+        // >46,080 bytes, <= 800 lines: default read is byte-truncated so caching is skipped.
+        let wide_file = t.path().join("wide.txt");
+        let wide_line = "a".repeat(200);
+        let wide_content: String = (0..250).map(|_| format!("{wide_line}\n")).collect();
+        assert!(wide_content.len() > 46_080);
+        fs::write(&wide_file, wide_content).unwrap();
+        let wide_ev = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-truncated-default",
+            "stepIdx": 5,
+            "toolCall": {"name": "read_file", "args": {"Path": wide_file.to_string_lossy()}}
+        });
+        let wide_input = tool_input_object(&wide_ev).unwrap().clone();
+        assert!(agy_reread_check_and_record_in(&wide_ev, &wide_input, &state).is_none());
+        let wide_slice = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-truncated-default",
+            "stepIdx": 6,
+            "toolCall": {"name": "read_file", "args": {"Path": wide_file.to_string_lossy(), "StartLine": 200, "EndLine": 250}}
+        });
+        let wide_slice_input = tool_input_object(&wide_slice).unwrap().clone();
+        assert!(agy_reread_check_and_record_in(&wide_slice, &wide_slice_input, &state).is_none());
+    }
+
+    #[test]
+    fn agy_reread_discards_legacy_persisted_whole_read_entries() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        let long_file = t.path().join("long.rs");
+        let content: String = (1..=900).map(|i| format!("let x{i} = {i};\n")).collect();
+        fs::write(&long_file, &content).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&long_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let meta = fs::metadata(&long_file).unwrap();
+        let mtime_ns = u64::try_from(
+            meta.modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let now_ns = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let path_key = canonical_path_hash(&long_file).unwrap();
+        let conv_id = "conv-legacy-whole-read";
+        let cache_path = reread_cache_file(&state, conv_id);
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        // Legacy persisted schema (no `coverage_version`) claiming `whole_read: true`.
+        let legacy = json!({
+            "last_step": 1,
+            "entries": {
+                path_key: {
+                    "step": 1,
+                    "size": meta.len(),
+                    "mtime_ns": mtime_ns,
+                    "content_hash": footnote_core::hash(content.as_bytes()),
+                    "hashed_ns": now_ns,
+                    "whole_read": true,
+                    "slices": []
+                }
+            }
+        });
+        fs::write(&cache_path, legacy.to_string()).unwrap();
+
+        let call = |step: u64, start: u64, end: u64| {
+            let event = json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": conv_id,
+                "stepIdx": step,
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {
+                        "Path": long_file.to_string_lossy(),
+                        "StartLine": start,
+                        "EndLine": end,
+                    }
+                }
+            });
+            let input = tool_input_object(&event).unwrap().clone();
+            agy_reread_check_and_record_in(&event, &input, &state)
+        };
+
+        assert!(
+            call(2, 801, 900).is_none(),
+            "legacy whole_read: true entry must not block unseen range 801..900"
+        );
+        assert!(
+            call(3, 801, 900).is_some(),
+            "new versioned slice entry still deduplicates repeats"
+        );
     }
 }

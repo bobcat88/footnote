@@ -406,7 +406,7 @@ fn replace_stack(
     today: &str,
 ) -> Result<()> {
     let mut c = crate::app::open(db, true)?;
-    let items = memory_items(root_s, scope, libs, today);
+    let items = memory_items(root_s, scope, libs, today)?;
     let (to_remember, to_forget) = partition_replacement(&c, old_ids, &items)?;
     let report = if to_remember.is_empty() {
         None
@@ -426,14 +426,41 @@ fn replace_stack(
     Ok(())
 }
 
-/// Memory texts of at most 2000 characters each: the header names the folder, one line per library.
 #[cfg(feature = "memory")]
-fn memory_items(root: &str, scope: &str, libs: &Libs, today: &str) -> Vec<Value> {
+const MAX_STACK_TEXT: usize = 2000;
+
+/// Truncates `line` to at most `budget` UTF-8 bytes, appending `…` when it fits.
+#[cfg(feature = "memory")]
+fn clamp_line(line: &str, budget: usize) -> String {
+    if line.len() <= budget {
+        return line.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    if budget < ELLIPSIS.len() {
+        let end = line.floor_char_boundary(budget);
+        return line[..end].to_string();
+    }
+    let end = line.floor_char_boundary(budget - ELLIPSIS.len());
+    format!("{}{ELLIPSIS}", &line[..end])
+}
+
+/// Memory texts of at most 2000 bytes each: the header names the folder, one line per library.
+#[cfg(feature = "memory")]
+fn memory_items(root: &str, scope: &str, libs: &Libs, today: &str) -> Result<Vec<Value>> {
     let lines: Vec<String> = libs.values().map(describe).collect();
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_parts = lines.len();
+    let header_len = format!("Detected stack of {root} (part {max_parts}/{max_parts})\n").len();
+    let Some(budget) = MAX_STACK_TEXT.checked_sub(header_len).filter(|&b| b > 0) else {
+        bail!("stack memory header exceeds {MAX_STACK_TEXT} bytes ({header_len} bytes)");
+    };
     let mut parts: Vec<String> = vec![];
     for line in lines {
+        let line = clamp_line(&line, budget);
         match parts.last_mut() {
-            Some(p) if p.len() + line.len() < 1800 => {
+            Some(p) if p.len().saturating_add(1).saturating_add(line.len()) <= budget => {
                 p.push('\n');
                 p.push_str(&line);
             }
@@ -441,13 +468,13 @@ fn memory_items(root: &str, scope: &str, libs: &Libs, today: &str) -> Vec<Value>
         }
     }
     let n = parts.len();
-    parts
+    Ok(parts
         .iter()
         .enumerate()
         .map(|(i, body)| {
             json!({"text": format!("Detected stack of {root} (part {}/{n})\n{body}", i + 1), "kind": "fact", "scope": scope, "observed_at": today})
         })
-        .collect()
+        .collect())
 }
 
 /// The version of an installed package, found on disk without the network: `node_modules/<name>/package.json`, or a
@@ -1239,7 +1266,7 @@ mod tests {
             let mut c = crate::app::open(&mem_db, true).unwrap();
             crate::memory::remember(
                 &mut c,
-                &json!(memory_items(&root_s, &scope, &initial, "2026-11-26")),
+                &json!(memory_items(&root_s, &scope, &initial, "2026-11-26").unwrap()),
                 &[],
                 "cli",
             )
@@ -1395,7 +1422,12 @@ mod tests {
                 Lib::new("cargo", &name, Some("1.0.0".into()), true, "manifest"),
             );
         }
-        assert!(memory_items(root_s, scope, &initial, "2026-11-26").len() >= 2);
+        assert!(
+            memory_items(root_s, scope, &initial, "2026-11-26")
+                .unwrap()
+                .len()
+                >= 2
+        );
         replace_stack(&mem_db, root_s, scope, &initial, &[], "2026-11-26").unwrap();
 
         let old_ids = {
@@ -1415,7 +1447,12 @@ mod tests {
                 "manifest",
             ),
         );
-        assert_eq!(memory_items(root_s, scope, &updated, "2026-11-26").len(), 2);
+        assert_eq!(
+            memory_items(root_s, scope, &updated, "2026-11-26")
+                .unwrap()
+                .len(),
+            2
+        );
         replace_stack(&mem_db, root_s, scope, &updated, &old_ids, "2026-11-26").unwrap();
 
         let c = crate::app::open(&mem_db, false).unwrap();
@@ -1431,6 +1468,62 @@ mod tests {
         );
         assert!(after_libs.contains_key(&("cargo".into(), "crate-00-with-padding".into())));
         assert!(after_libs.contains_key(&("cargo".into(), "zz-last-crate".into())));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn memory_items_respects_2000_byte_cap_with_long_root_path() {
+        let root_s = format!("/{}", "a".repeat(249));
+        assert_eq!(root_s.len(), 250);
+        let mut libs = Libs::new();
+        for i in 0..60 {
+            let name = format!("crate-{i:02}-with-padding");
+            libs.insert(
+                ("cargo".into(), name.clone()),
+                Lib::new("cargo", &name, Some("1.0.0".into()), true, "manifest"),
+            );
+        }
+        let items = memory_items(&root_s, "long", &libs, "2026-12-29").unwrap();
+        assert!(items.len() >= 2, "expected multiple parts");
+        for item in &items {
+            let text = item["text"].as_str().unwrap();
+            assert!(
+                text.len() <= 2000,
+                "part exceeded 2000 bytes: {} bytes",
+                text.len()
+            );
+        }
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn memory_items_truncates_oversized_single_line_and_rejects_oversized_header() {
+        let long_root = format!("/{}", "r".repeat(1800));
+        let long_pkg = format!("example.com/{}", "p".repeat(400));
+        let mut libs = Libs::new();
+        libs.insert(
+            ("go".into(), long_pkg.clone()),
+            Lib::new("go", &long_pkg, Some("v1.0.0".into()), true, "manifest"),
+        );
+        let items = memory_items(&long_root, "long", &libs, "2026-12-29").unwrap();
+        assert_eq!(items.len(), 1);
+        let text = items[0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= 2000,
+            "single oversized line exceeded 2000 bytes: {} bytes",
+            text.len()
+        );
+        assert!(text.ends_with('…'), "expected trailing ellipsis: {text}");
+
+        // Header alone exceeding 2000 bytes returns an error.
+        let too_long_root = format!("/{}", "r".repeat(2000));
+        assert!(memory_items(&too_long_root, "long", &libs, "2026-12-29").is_err());
+
+        // Multi-byte UTF-8 truncation stays on a valid char boundary.
+        let utf8 = "é".repeat(10);
+        let clamped = clamp_line(&utf8, 8);
+        assert!(clamped.len() <= 8);
+        assert_eq!(clamped, "éé…");
     }
 
     #[test]

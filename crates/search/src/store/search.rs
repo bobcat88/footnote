@@ -49,6 +49,15 @@ fn file_stamp(path: &str) -> Option<(u64, u128, bool)> {
 }
 
 pub(super) fn freshness(path: &str, sha: &str, status: &str) -> &'static str {
+    freshness_with_read(path, sha, status, bounded_read)
+}
+
+fn freshness_with_read(
+    path: &str,
+    sha: &str,
+    status: &str,
+    read: impl FnOnce(&Path) -> Result<Vec<u8>>,
+) -> &'static str {
     if status == "deleted" {
         return "deleted";
     }
@@ -65,12 +74,13 @@ pub(super) fn freshness(path: &str, sha: &str, status: &str) -> &'static str {
     }
     #[cfg(test)]
     FRESHNESS_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let answer = match bounded_read(Path::new(path)) {
+    let answer = match read(Path::new(path)) {
         Ok(b) if hash(&b) == sha => "current",
         Ok(_) => "stale",
         Err(_) => return "missing_or_unreadable",
     };
     if let Some((len, ns, true)) = stamp
+        && file_stamp(path) == stamp
         && let Ok(mut memo) = FRESHNESS_MEMO.lock()
     {
         let m = memo.get_or_insert_with(HashMap::new);
@@ -774,5 +784,38 @@ mod tests {
         assert_eq!(per_src.mode, "lexical_bm25");
         let per_src_ids: Vec<i64> = per_src.hits.iter().map(|h| h.id).collect();
         assert_eq!(per_src_ids, vec![a_best, b_only]);
+    }
+
+    #[test]
+    fn freshness_skips_memo_when_file_changes_during_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.md");
+        fs::write(&file, b"one").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(10);
+        let set_time = |t| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_time(old);
+        let path = file.to_string_lossy().to_string();
+        let sha = hash(b"one");
+
+        let first = freshness_with_read(&path, &sha, "active", |p| {
+            fs::write(p, b"two").unwrap();
+            set_time(old - Duration::from_secs(5));
+            Ok(b"one".to_vec())
+        });
+        assert_eq!(first, "current");
+        let cached = FRESHNESS_MEMO
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&path).cloned());
+        assert!(cached.is_none(), "changed file must not be memoized");
+        assert_eq!(freshness(&path, &sha, "active"), "stale");
     }
 }

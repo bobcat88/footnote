@@ -202,12 +202,16 @@ pub(super) fn compose_compiler(
     old: &Old,
     pdocs: Vec<scip::Document>,
     sha_of: &HashMap<&str, &str>,
+    snap_set: &HashSet<&str>,
     digests: &HashMap<String, String>,
     store: &Store,
 ) -> Result<Option<Composed>> {
     let parsed: HashMap<&str, &scip::Document> =
         pdocs.iter().map(|d| (d.path.as_str(), d)).collect();
     let current_sha = |p: &str| -> Option<String> {
+        if !snap_set.contains(p) {
+            return None;
+        }
         sha_of
             .get(p)
             .map(|s| (*s).to_string())
@@ -281,6 +285,7 @@ pub(super) fn compose_compiler(
                         n
                     });
                 let exists = now.is_some();
+                let has_parsed = parsed.contains_key(path.as_str());
                 // A name the parser defines now but could not pair with the compiler's (a function under two `cfg`s)
                 // is the parser's: the compiler's definition goes, and links into it with it.
                 let parser_now: HashSet<(String, &str)> = parsed
@@ -294,6 +299,7 @@ pub(super) fn compose_compiler(
                             continue;
                         }
                         let is_gone = !exists
+                            || !has_parsed
                             || parser_now.contains(&(name.clone(), kind))
                             || match &removed {
                                 Some(r) => r.get(&name).is_some_and(|&c| c > 0),

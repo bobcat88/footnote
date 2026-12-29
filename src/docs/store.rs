@@ -236,6 +236,13 @@ fn scan_entries(
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.strip_suffix(".db"))
             {
+                let Ok(ft) = f.file_type() else {
+                    watch.uncacheable();
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
                 out.push((name.clone(), v.to_string(), p));
             }
         }
@@ -277,7 +284,7 @@ fn ignore_missing(result: std::io::Result<()>, path: &Path) -> Result<()> {
 }
 
 pub(crate) fn remove_sqlite_files(db: &Path) -> Result<()> {
-    for ext in ["", "-wal", "-shm"] {
+    for ext in ["", "-wal", "-shm", "-journal"] {
         let mut path = db.as_os_str().to_os_string();
         path.push(ext);
         let path = PathBuf::from(path);
@@ -466,18 +473,29 @@ mod tests {
 
     #[test]
     fn unsuccessful_delete_keeps_the_corpus_registered() {
-        let t = tempfile::tempdir().unwrap();
-        let state = t.path();
-        let db = cache_db_path(state, "demo", "1");
-        // Deleting a directory with remove_file fails on every supported OS.
-        std::fs::create_dir_all(&db).unwrap();
-        find::register(state, &db).unwrap();
-        std::fs::write(cache_db_path(state, "demo", "2"), b"newer").unwrap();
+        for prune_old in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path();
+            let db = cache_db_path(state, "demo", "1");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            std::fs::write(&db, b"corpus").unwrap();
+            // Deleting a directory with remove_file fails on every supported OS.
+            let mut wal = db.as_os_str().to_os_string();
+            wal.push("-wal");
+            let wal = PathBuf::from(wal);
+            std::fs::create_dir_all(&wal).unwrap();
+            find::register(state, &db).unwrap();
+            std::fs::write(cache_db_path(state, "demo", "2"), b"newer").unwrap();
 
-        assert!(remove(state, "demo", Some("1")).is_err());
-        assert!(prune(state).is_err());
-        assert!(db.is_dir());
-        assert_eq!(find::corpora(state), [db]);
+            let err = if prune_old {
+                prune(state)
+            } else {
+                remove(state, "demo", Some("1"))
+            };
+            assert!(err.is_err(), "prune_old={prune_old}");
+            assert!(wal.is_dir());
+            assert_eq!(find::corpora(state), [db]);
+        }
     }
 
     #[test]
@@ -732,6 +750,55 @@ mod tests {
             versions,
             ["1.0.0-rc.1+b9", "1.0.0+build.1", "1.0.0+build.2"]
         );
+    }
+
+    #[test]
+    fn remove_sqlite_files_removes_journal_alongside_wal_and_shm() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("1.0.db");
+        let sidecars: Vec<PathBuf> = ["", "-wal", "-shm", "-journal"]
+            .into_iter()
+            .map(|ext| {
+                let mut p = db.as_os_str().to_os_string();
+                p.push(ext);
+                let p = PathBuf::from(p);
+                std::fs::write(&p, b"data").unwrap();
+                p
+            })
+            .collect();
+        remove_sqlite_files(&db).unwrap();
+        for p in sidecars {
+            assert!(!p.exists(), "{} must be removed", p.display());
+        }
+    }
+
+    #[test]
+    fn scan_entries_skips_symlinked_and_dir_db_entries() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let site = root(&state).join("real");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("1.0.db"), b"db").unwrap();
+        std::fs::create_dir_all(site.join("dir.db")).unwrap();
+
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_db = outside.join("outside.db");
+        std::fs::write(&outside_db, b"secret").unwrap();
+        let sym_db = site.join("sym.db");
+        #[cfg(windows)]
+        let sym_created = std::os::windows::fs::symlink_file(&outside_db, &sym_db).is_ok();
+        #[cfg(unix)]
+        let sym_created = std::os::unix::fs::symlink(&outside_db, &sym_db).is_ok();
+
+        let found: Vec<(String, String)> = entries(&state)
+            .into_iter()
+            .map(|(s, v, _)| (s, v))
+            .collect();
+        assert_eq!(found, vec![("real".to_string(), "1.0".to_string())]);
+        if sym_created {
+            let _ = std::fs::remove_file(&sym_db);
+        }
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "memory")]
 use super::io::{
-    add_hooks, add_server, append_block, append_once, backup, codex_server, edit_text, file_stamp,
-    merge_json, replace_atomically, try_edit_text,
+    add_hooks, add_server, append_block, append_once, backup, backup_fresh, changed_while_updating,
+    codex_server, edit_text, file_stamp, merge_json, replace_atomically, try_edit_text,
 };
 #[cfg(feature = "memory")]
 use super::lean::{
@@ -64,16 +64,113 @@ pub(super) fn is_memory_hook(command: &str) -> bool {
 }
 
 #[cfg(feature = "memory")]
+fn has_dsh_marker(text: &str, marker: &str) -> bool {
+    let m = marker.trim_end_matches(['\r', '\n']);
+    text.split('\n')
+        .any(|raw| raw.strip_suffix('\r').unwrap_or(raw) == m)
+}
+
+#[cfg(feature = "memory")]
 pub(super) fn find_dsh_block(text: &str, marker: &str, tail: &str) -> Option<(usize, usize)> {
+    fn strip_eol(raw: &str) -> &str {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        line.strip_suffix('\r').unwrap_or(line)
+    }
+    fn parse_quoted_prefix(s: &str) -> Option<&str> {
+        let mut chars = s.char_indices();
+        if chars.next()?.1 != '"' {
+            return None;
+        }
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => return Some(&s[i + 1..]),
+                '\\' => match chars.next()?.1 {
+                    '"' | '\\' | 'n' | 'r' | 't' => {}
+                    'u' => {
+                        for _ in 0..4 {
+                            if !chars.next()?.1.is_ascii_hexdigit() {
+                                return None;
+                            }
+                        }
+                    }
+                    _ => return None,
+                },
+                c if c.is_control()
+                    || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}') =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    fn is_quoted_scalar(s: &str) -> bool {
+        parse_quoted_prefix(s) == Some("")
+    }
+
     let m = marker.trim_end_matches(['\r', '\n']);
     let t = tail.trim_end_matches(['\r', '\n']);
-    let start = text.find(m)?;
-    let rel_end = text[start..].find(t)?;
-    let mut end = start + rel_end + t.len();
-    if text[end..].starts_with("\r\n") {
-        end += 2;
-    } else if text[end..].starts_with('\n') {
-        end += 1;
+    let hooks_id = format!("    - id: {MEMORY_SERVER}-hooks");
+    let mcp_id = format!("    - id: {MEMORY_SERVER}-mcp");
+    let mcp_server = format!("        serverName: {MEMORY_SERVER}");
+    let tail_line = format!("        {t}");
+    let mut lines = text.split_inclusive('\n');
+    let mut offset = 0usize;
+    let start = loop {
+        let raw = lines.next()?;
+        let line_start = offset;
+        offset += raw.len();
+        if strip_eol(raw) == m {
+            break line_start;
+        }
+    };
+    let mut next_line = || {
+        let raw = lines.next()?;
+        offset += raw.len();
+        Some(strip_eol(raw))
+    };
+    if next_line()? != "- insert:"
+        || next_line()? != hooks_id
+        || next_line()? != "      name: \"@deepseek-ai/dsh-hooks-claude-code\""
+        || next_line()? != "      config:"
+        || !next_line()?
+            .strip_prefix("        configPath: ")
+            .is_some_and(is_quoted_scalar)
+        || next_line()? != mcp_id
+        || next_line()? != "      name: \"@deepseek-ai/dsh-mcp-client\""
+        || next_line()? != "      config:"
+        || next_line()? != "        transport: stdio"
+        || next_line()? != mcp_server
+        || !next_line()?
+            .strip_prefix("        command: ")
+            .is_some_and(is_quoted_scalar)
+        || next_line()?
+            .strip_prefix("        args: [\"--db\", ")
+            .and_then(parse_quoted_prefix)
+            != Some(", \"mcp\"]")
+        || next_line()? != "        env: {}"
+        || !next_line()?
+            .strip_prefix("        cwd: ")
+            .is_some_and(is_quoted_scalar)
+        || next_line()? != "        toolCallTimeoutMs: 60000"
+        || next_line()? != "        closeTimeoutMs: 5000"
+        || next_line()? != "        expandTemplates: false"
+        || next_line()? != tail_line
+    {
+        return None;
+    }
+    let end = offset;
+    for next_raw in lines {
+        let next = strip_eol(next_raw);
+        let trimmed = next.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if next.len() > trimmed.len() {
+            return None;
+        }
+        break;
     }
     Some((start, end))
 }
@@ -105,8 +202,7 @@ pub(super) fn upsert_dsh_block(
         }
         return Ok("registered");
     }
-    let m = marker.trim_end_matches(['\r', '\n']);
-    if existing.contains(m) {
+    if has_dsh_marker(&existing, marker) {
         bail!(
             "{} has an incomplete Footnote block (missing `{}`); remove or repair it and re-run install",
             path.display(),
@@ -787,9 +883,18 @@ pub(super) fn uninstall_memory_agent(
     }
     if matches!(mcp_file, McpFile::DeepSeekPatch) {
         // The patch holds the one block install appended.
-        let status = edit_text(mcp, dry_run, |text| {
-            let (start, end) = find_dsh_block(text, DSH_MARKER, DSH_TAIL)?;
-            Some(format!("{}{}", &text[..start], &text[end..]))
+        let status = try_edit_text(mcp, dry_run, |text| {
+            if let Some((start, end)) = find_dsh_block(text, DSH_MARKER, DSH_TAIL) {
+                return Ok(Some(format!("{}{}", &text[..start], &text[end..])));
+            }
+            if has_dsh_marker(text, DSH_MARKER) {
+                bail!(
+                    "{} has an incomplete Footnote block (missing `{}`); remove or repair it and re-run uninstall",
+                    mcp.display(),
+                    DSH_TAIL.trim()
+                );
+            }
+            Ok(None)
         });
         add(label, "hooks bridge + mcp server", mcp, status)?;
     }
@@ -803,16 +908,25 @@ pub(super) fn uninstall_memory_agent(
                     .collect();
                 (kept.len() != text.len()).then_some(kept)
             }),
-            RememberFile::AntigravitySkill => match std::fs::read_to_string(path) {
-                Ok(text) if text.contains(REMEMBER_PREFIX) => {
-                    if !dry_run {
-                        let _ = std::fs::remove_file(path);
+            RememberFile::AntigravitySkill => {
+                let stamp = file_stamp(path);
+                match std::fs::read_to_string(path) {
+                    Ok(text) if text.contains(REMEMBER_PREFIX) => {
+                        if !dry_run {
+                            backup_fresh(path, &stamp)?;
+                            if file_stamp(path) != stamp {
+                                return Err(changed_while_updating(path));
+                            }
+                            std::fs::remove_file(path)
+                                .with_context(|| format!("remove {}", path.display()))?;
+                        }
+                        Ok(if dry_run { "would remove" } else { "removed" })
                     }
-                    Ok(if dry_run { "would remove" } else { "removed" })
+                    Ok(_) => Ok("not found"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("not present"),
+                    Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
                 }
-                Ok(_) => Ok("not found"),
-                Err(_) => Ok("not present"),
-            },
+            }
         };
         add(label, "/remember", path, status)?;
     }
@@ -873,13 +987,11 @@ pub(super) fn uninstall_memory_in(home: &Path, dry_run: bool) -> Result<Value> {
                 let executable = entry["command"]
                     .as_str()
                     .and_then(|command| command.rsplit(['/', '\\']).next());
-                matches!(executable, Some("footnote" | "footnote.exe"))
-                    && entry["args"].as_array().is_some_and(|args| {
-                        args.len() == 3
-                            && args[0] == "--db"
-                            && args[1].is_string()
-                            && args[2] == "mcp"
-                    })
+                executable.is_some_and(|n| {
+                    n.eq_ignore_ascii_case("footnote") || n.eq_ignore_ascii_case("footnote.exe")
+                }) && entry["args"].as_array().is_some_and(|args| {
+                    args.len() == 3 && args[0] == "--db" && args[1].is_string() && args[2] == "mcp"
+                })
             });
             Ok(ours && servers.remove(SERVER).is_some())
         })?

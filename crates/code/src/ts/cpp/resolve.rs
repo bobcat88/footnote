@@ -458,6 +458,12 @@ impl<'a> Index<'a> {
             }
             return None;
         }
+        if let Some(t) = raw
+            .strip_prefix("@lval:")
+            .or_else(|| raw.strip_prefix("@rval:"))
+        {
+            return Some(t.to_string());
+        }
         Some(raw.to_string())
     }
 
@@ -469,25 +475,86 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn score_arg_param(arg: &str, param: &str) -> i32 {
-        let a = Self::norm_ty(arg);
-        let p = Self::norm_ty(param);
+    fn is_const_ty(t: &str) -> bool {
+        if t.contains('*') {
+            t.ends_with("const")
+        } else {
+            t.starts_with("const") || t.ends_with("const")
+        }
+    }
+
+    fn score_arg_param(arg: &str, param: &str, lvalue: Option<bool>) -> i32 {
+        let a_raw = Self::norm_ty(arg);
+        let a_decayed: String;
+        let (a, eff_lvalue) =
+            if let Some(elem) = super::extract::strip_top_level_array_suffix(a_raw) {
+                a_decayed = format!("{elem}*");
+                // Array-to-pointer decay yields a prvalue pointer.
+                (a_decayed.as_str(), Some(false))
+            } else {
+                (a_raw, lvalue)
+            };
+        let p_raw = Self::norm_ty(param);
+        let p_decayed: String;
+        let p = if let Some(elem) = super::extract::strip_top_level_array_suffix(p_raw) {
+            p_decayed = format!("{elem}*");
+            // Array parameter adjusts to pointer parameter (sized or unsized).
+            p_decayed.as_str()
+        } else {
+            p_raw
+        };
+        let p_no_ref = p
+            .strip_suffix("&&")
+            .or_else(|| p.strip_suffix('&'))
+            .unwrap_or(p);
+        let a_no_ref = a
+            .strip_suffix("&&")
+            .or_else(|| a.strip_suffix('&'))
+            .unwrap_or(a);
+        let is_rvalue_ref = p.ends_with("&&");
+        let is_lvalue_ref = !is_rvalue_ref && p.ends_with('&');
+        let is_const_ref = is_lvalue_ref && Self::is_const_ty(p_no_ref);
+        let a_is_lvalue_ref = a.ends_with('&') && !a.ends_with("&&");
+        let a_is_const = Self::is_const_ty(a_no_ref);
+        let known_lvalue = if a_is_lvalue_ref {
+            Some(true)
+        } else {
+            eff_lvalue
+        };
+        if is_lvalue_ref && !is_const_ref && (a_is_const || known_lvalue != Some(true)) {
+            return -10;
+        }
+        if is_rvalue_ref && known_lvalue != Some(false) {
+            return -10;
+        }
         if a == p {
             return 4;
         }
-        let p_val = p
-            .strip_suffix('&')
-            .unwrap_or(p)
-            .strip_prefix("const")
-            .unwrap_or(p);
-        let a_val = a.strip_prefix("const").unwrap_or(a);
+        let p_base = Self::norm_ty(p_no_ref);
+        let a_base = Self::norm_ty(a_no_ref);
+        // Never allow dropping pointee constness (`const T*` -> `T*`).
+        if let (Some(ai), Some(pi)) = (a_base.strip_suffix('*'), p_base.strip_suffix('*'))
+            && ai.starts_with("const")
+            && !pi.starts_with("const")
+        {
+            return -10;
+        }
+        let p_val = p_base.strip_prefix("const").unwrap_or(p_base);
+        let a_val = a_base.strip_prefix("const").unwrap_or(a_base);
         if a_val == p_val {
+            // A known mutable lvalue prefers `T&` over `const T&` ([over.ics.rank]/3.2.6).
+            if is_const_ref && !a_is_const && eff_lvalue == Some(true) {
+                return 2;
+            }
             return 3;
         }
-        // `char*` -> `constchar*` or `T*` -> `constT*`
+        // `char*` -> `constchar*` or `T*` -> `constT*` / `void*` / `constvoid*`
         if let (Some(ai), Some(pi)) = (a.strip_suffix('*'), p.strip_suffix('*')) {
             if ai == pi || pi.strip_prefix("const") == Some(ai) {
                 return 2;
+            }
+            if pi == "constvoid" || (pi == "void" && !ai.starts_with("const")) {
+                return 1;
             }
             if a != "nullptr" {
                 return -10;
@@ -502,56 +569,135 @@ impl<'a> Index<'a> {
         -10
     }
 
-    /// Pick the unique best-matching overload from `cands` using recorded argument types at `c.range`.
-    fn disambiguate_by_args(&self, cands: &[usize], c: &Call, scope: &str) -> Option<usize> {
-        let arg_tys = self.facts.get(&c.file)?.call_args.get(&c.range)?;
-        let mut best: Option<(i32, usize)> = None;
-        let mut tied = false;
-        for &d in cands {
-            let ov = self.defs[d].overload.as_str();
-            let inner = ov
-                .strip_prefix('(')
-                .and_then(|s| s.rsplit_once(')').map(|(a, _)| a))?;
-            let params: Vec<&str> = if inner.is_empty() {
-                Vec::new()
-            } else {
-                inner.split(',').collect()
-            };
-            let mut score = 0i32;
-            let mut any_scored = false;
-            for (i, arg_opt) in arg_tys.iter().enumerate() {
-                let Some(raw) = arg_opt else { continue };
-                let Some(arg) = self.resolve_arg_ty(raw, scope) else {
-                    continue;
-                };
-                let Some(&param) = params.get(i) else {
-                    continue;
-                };
-                any_scored = true;
-                score += Self::score_arg_param(&arg, param);
-            }
-            if !any_scored {
-                continue;
-            }
-            match best {
-                None => {
-                    best = Some((score, d));
-                    tied = false;
-                }
-                Some((bs, _)) if score > bs => {
-                    best = Some((score, d));
-                    tied = false;
-                }
-                Some((bs, _)) if score == bs => {
-                    tied = true;
+    fn split_params(inner: &str) -> Vec<&str> {
+        if inner.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut angle = 0usize;
+        let mut paren = 0usize;
+        let mut start = 0usize;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '<' => angle += 1,
+                '>' => angle = angle.saturating_sub(1),
+                '(' => paren += 1,
+                ')' => paren = paren.saturating_sub(1),
+                ',' if angle == 0 && paren == 0 => {
+                    out.push(&inner[start..i]);
+                    start = i + 1;
                 }
                 _ => {}
             }
         }
-        match best {
-            Some((s, d)) if !tied && s > 0 => Some(d),
-            _ => None,
+        out.push(&inner[start..]);
+        out
+    }
+
+    /// Pick the unique best-matching overload from `cands` using recorded argument types at `c.range`.
+    fn disambiguate_by_args(&self, cands: &[usize], c: &Call, scope: &str) -> Option<usize> {
+        let arg_tys = self.facts.get(&c.file)?.call_args.get(&c.range)?;
+        let resolved: Vec<(usize, String, Option<bool>)> = arg_tys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg_opt)| {
+                let raw = arg_opt.as_deref()?;
+                let arg = self.resolve_arg_ty(raw, scope)?;
+                let lvalue = if raw.starts_with("@field:") || raw.starts_with("@lval:") {
+                    Some(true)
+                } else if raw.starts_with("@addr:") || raw.starts_with("@rval:") {
+                    Some(false)
+                } else if raw.starts_with("@mcall:") {
+                    Some(arg.ends_with('&') && !arg.ends_with("&&"))
+                } else {
+                    None
+                };
+                Some((i, arg, lvalue))
+            })
+            .collect();
+        let best_for = |overrides: &[Option<bool>]| -> Option<(i32, usize)> {
+            let mut best: Option<(i32, usize)> = None;
+            let mut tied = false;
+            for &d in cands {
+                let ov = self.defs[d].overload.as_str();
+                let Some(inner) = ov
+                    .strip_prefix('(')
+                    .and_then(|s| s.rsplit_once(')').map(|(a, _)| a))
+                else {
+                    continue;
+                };
+                let params = Self::split_params(inner);
+                let mut score = 0i32;
+                let mut any_scored = false;
+                for (i, arg, lvalue) in &resolved {
+                    let Some(&param) = params.get(*i) else {
+                        continue;
+                    };
+                    any_scored = true;
+                    let lv = lvalue.or_else(|| overrides.get(*i).copied().flatten());
+                    score += Self::score_arg_param(arg, param, lv);
+                }
+                if !any_scored {
+                    continue;
+                }
+                match best {
+                    None => {
+                        best = Some((score, d));
+                        tied = false;
+                    }
+                    Some((bs, _)) if score > bs => {
+                        best = Some((score, d));
+                        tied = false;
+                    }
+                    Some((bs, _)) if score == bs => {
+                        tied = true;
+                    }
+                    _ => {}
+                }
+            }
+            best.filter(|&(s, _)| !tied && s > 0)
+        };
+        let (_, winner) = best_for(&[])?;
+        let unknown_indices: Vec<usize> = resolved
+            .iter()
+            .filter_map(|(i, arg, lv)| {
+                (lv.is_none() && !Self::is_const_ty(arg) && !arg.ends_with('&')).then_some(*i)
+            })
+            .collect();
+        if !unknown_indices.is_empty() {
+            let affects_ref = cands.iter().any(|&d| {
+                let ov = self.defs[d].overload.as_str();
+                let Some(inner) = ov
+                    .strip_prefix('(')
+                    .and_then(|s| s.rsplit_once(')').map(|(a, _)| a))
+                else {
+                    return false;
+                };
+                let params = Self::split_params(inner);
+                unknown_indices
+                    .iter()
+                    .any(|&i| params.get(i).is_some_and(|p| p.ends_with('&')))
+            });
+            if affects_ref {
+                // Untagged legacy args have unknown value category; check all combinations (capped at 2^4)
+                // and abstain if any combination picks a different winner or ties.
+                if unknown_indices.len() > 4 {
+                    return None;
+                }
+                let mut overrides =
+                    vec![None; resolved.iter().map(|(i, _, _)| i + 1).max().unwrap_or(0)];
+                let combos = 1usize << unknown_indices.len();
+                for mask in 0..combos {
+                    for (bit, &idx) in unknown_indices.iter().enumerate() {
+                        overrides[idx] = Some((mask >> bit) & 1 == 0);
+                    }
+                    if best_for(&overrides).map(|(_, d)| d) != Some(winner) {
+                        return None;
+                    }
+                }
+            }
         }
+        Some(winner)
     }
 
     /// When platform-specific `.cc` files define the exact same `(owner, name, overload)` (e.g. `Env::Default` in
@@ -978,9 +1124,10 @@ impl<'a> Index<'a> {
     ///
     /// A declaration's own name goes to the definition when one exists. `new T(..)`, `T x(..)` and a base or
     /// field initialiser go to the class `T`. `a.f()` goes to the method `f` of the class `a` is declared as (or of its
-    /// nearest base: a virtual call lands on the declaration the type shows), narrowed by argument count and, between
-    /// overloads that differ in `const`, by the receiver; overloads of one arity abstain. A bare `f()` goes to the method
-    /// of the classes around the call, else the free function in the file, else the one external one.
+    /// nearest base: a virtual call lands on the declaration the type shows), narrowed by argument count, between
+    /// overloads that differ in `const` by the receiver, and otherwise by recorded argument types; tied or untyped
+    /// overloads of one arity abstain. A bare `f()` goes to the method of the classes around the call, else the free
+    /// function in the file, else the one external one.
     fn target(&self, c: &Call, seen: &FxHashSet<usize>) -> Option<(usize, &'static str)> {
         if !c.decl && is_std_qual(&c.qualifier) {
             return None;
@@ -1321,5 +1468,379 @@ mod tests {
         let env_hit = ix.targets(&env_call, &seen);
         assert_eq!(env_hit.len(), 1);
         assert_eq!(loaded.files[x.defs[env_hit[0].0].file].0, "env_posix.cc");
+    }
+
+    #[test]
+    fn score_arg_param_handles_non_const_and_const_lvalue_refs() {
+        assert_eq!(Index::score_arg_param("Foo", "Foo&", Some(true)), 3);
+        assert_eq!(Index::score_arg_param("Foo", "Foo&", Some(false)), -10);
+        assert_eq!(Index::score_arg_param("Foo", "Foo&", None), -10);
+        assert_eq!(Index::score_arg_param("int", "int&", None), -10);
+        assert_eq!(Index::score_arg_param("int", "int&", Some(false)), -10);
+        assert_eq!(Index::score_arg_param("int", "constint&", None), 3);
+        assert_eq!(Index::score_arg_param("int", "constint&", Some(true)), 2);
+        assert_eq!(Index::score_arg_param("constFoo", "Foo&", Some(true)), -10);
+        assert_eq!(Index::score_arg_param("Foo", "constFoo&", None), 3);
+        assert_eq!(Index::score_arg_param("constFoo", "constFoo&", None), 3);
+        assert_eq!(Index::score_arg_param("Foo&", "Foo&", None), 4);
+        assert_eq!(Index::score_arg_param("Foo&", "constFoo&", None), 3);
+        assert_eq!(
+            Index::score_arg_param("constchar*", "constchar*&", None),
+            -10
+        );
+        assert_eq!(
+            Index::score_arg_param("constchar*", "constchar*const&", None),
+            3
+        );
+    }
+
+    #[test]
+    fn literal_does_not_bind_non_const_lvalue_ref_overload() {
+        let files = vec![("a.cpp".to_string(), Lang::Cpp, Vec::new())];
+        let mut f_ref = mk_def(0, "f", None, false, "(int&)");
+        f_ref.arity = Some(1);
+        f_ref.min_args = Some(1);
+        let mut f_dbl = mk_def(0, "f", None, false, "(double)");
+        f_dbl.arity = Some(1);
+        f_dbl.min_args = Some(1);
+        let mut g_ref = mk_def(0, "g", None, false, "(int&)");
+        g_ref.arity = Some(1);
+        g_ref.min_args = Some(1);
+        let mut g_cref = mk_def(0, "g", None, false, "(constint&)");
+        g_cref.arity = Some(1);
+        g_cref.min_args = Some(1);
+
+        let mut facts = Facts::default();
+        facts
+            .call_args
+            .insert([10, 0, 10, 1], vec![Some("@rval:int".into())]);
+        facts
+            .call_args
+            .insert([11, 0, 11, 1], vec![Some("@rval:int".into())]);
+        facts
+            .call_args
+            .insert([12, 0, 12, 1], vec![Some("@lval:int".into())]);
+        facts
+            .call_args
+            .insert([13, 0, 13, 1], vec![Some("@lval:constint".into())]);
+        facts
+            .call_args
+            .insert([14, 0, 14, 1], vec![Some("int".into())]);
+        let mut cpp = FxHashMap::default();
+        cpp.insert(0, facts);
+
+        let loaded = Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = Extracted {
+            defs: vec![f_ref, f_dbl, g_ref, g_cref],
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+
+        // f(1) with f(int&) and f(double): must abstain rather than pick nonviable f(int&).
+        let mut c_f = Call::new("f".into(), String::new(), [10, 0, 10, 1]);
+        c_f.file = 0;
+        c_f.args = Some(1);
+        assert!(ix.targets(&c_f, &seen).is_empty());
+
+        // g(1) with g(int&) and g(const int&): must pick g(const int&).
+        let mut c_g = Call::new("g".into(), String::new(), [11, 0, 11, 1]);
+        c_g.file = 0;
+        c_g.args = Some(1);
+        let hit = ix.targets(&c_g, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(constint&)");
+
+        // int x; g(x) with g(int&) and g(const int&): must pick g(int&).
+        let mut c_lval = Call::new("g".into(), String::new(), [12, 0, 12, 1]);
+        c_lval.file = 0;
+        c_lval.args = Some(1);
+        let hit = ix.targets(&c_lval, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(int&)");
+
+        // const int cx; g(cx) with g(int&) and g(const int&): must pick g(const int&).
+        let mut c_const = Call::new("g".into(), String::new(), [13, 0, 13, 1]);
+        c_const.file = 0;
+        c_const.args = Some(1);
+        let hit = ix.targets(&c_const, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(constint&)");
+
+        // Unknown value category against f(int&) and f(double): must abstain cleanly.
+        let mut c_unknown = Call::new("f".into(), String::new(), [14, 0, 14, 1]);
+        c_unknown.file = 0;
+        c_unknown.args = Some(1);
+        assert!(ix.targets(&c_unknown, &seen).is_empty());
+    }
+
+    #[test]
+    fn disambiguate_by_args_ignores_commas_inside_templates() {
+        let files = vec![("a.cpp".to_string(), Lang::Cpp, Vec::new())];
+        let mut d1 = mk_def(0, "take", None, false, "(std::map<int,int>,char*)");
+        d1.arity = Some(2);
+        d1.min_args = Some(2);
+        let mut d2 = mk_def(0, "take", None, false, "(std::map<int,int>,int)");
+        d2.arity = Some(2);
+        d2.min_args = Some(2);
+
+        let mut facts = Facts::default();
+        facts.call_args.insert(
+            [10, 0, 10, 4],
+            vec![Some("std::map<int,int>".into()), Some("int".into())],
+        );
+        facts.call_args.insert(
+            [11, 0, 11, 4],
+            vec![Some("std::map<int,int>".into()), Some("char*".into())],
+        );
+        let mut cpp = FxHashMap::default();
+        cpp.insert(0, facts);
+
+        let loaded = Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = Extracted {
+            defs: vec![d1, d2],
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+
+        let mut c_int = Call::new("take".into(), String::new(), [10, 0, 10, 4]);
+        c_int.file = 0;
+        c_int.args = Some(2);
+        let hit_int = ix.targets(&c_int, &seen);
+        assert_eq!(hit_int.len(), 1);
+        assert_eq!(x.defs[hit_int[0].0].overload, "(std::map<int,int>,int)");
+
+        let mut c_ptr = Call::new("take".into(), String::new(), [11, 0, 11, 4]);
+        c_ptr.file = 0;
+        c_ptr.args = Some(2);
+        let hit_ptr = ix.targets(&c_ptr, &seen);
+        assert_eq!(hit_ptr.len(), 1);
+        assert_eq!(x.defs[hit_ptr[0].0].overload, "(std::map<int,int>,char*)");
+    }
+
+    #[test]
+    fn named_rvalue_ref_selects_lvalue_ref_and_untagged_arg_abstains_on_ref_competition() {
+        let files = vec![("a.cpp".to_string(), Lang::Cpp, Vec::new())];
+        let mut h_lref = mk_def(0, "h", None, false, "(int&)");
+        h_lref.arity = Some(1);
+        h_lref.min_args = Some(1);
+        let mut h_rref = mk_def(0, "h", None, false, "(int&&)");
+        h_rref.arity = Some(1);
+        h_rref.min_args = Some(1);
+        let mut g_ref = mk_def(0, "g", None, false, "(int&)");
+        g_ref.arity = Some(1);
+        g_ref.min_args = Some(1);
+        let mut g_cref = mk_def(0, "g", None, false, "(constint&)");
+        g_cref.arity = Some(1);
+        g_cref.min_args = Some(1);
+        let mut k_rref = mk_def(0, "k", None, false, "(int&&)");
+        k_rref.arity = Some(1);
+        k_rref.min_args = Some(1);
+        let mut k_cref = mk_def(0, "k", None, false, "(constint&)");
+        k_cref.arity = Some(1);
+        k_cref.min_args = Some(1);
+
+        let mut facts = Facts::default();
+        // Named `int&& x` is an lvalue.
+        facts
+            .call_args
+            .insert([10, 0, 10, 1], vec![Some("@lval:int&&".into())]);
+        // `static_cast<int&&>(x)` is an rvalue.
+        facts
+            .call_args
+            .insert([11, 0, 11, 1], vec![Some("@rval:int&&".into())]);
+        // Legacy untagged `"int"` has unknown value category.
+        facts
+            .call_args
+            .insert([12, 0, 12, 1], vec![Some("int".into())]);
+        facts
+            .call_args
+            .insert([13, 0, 13, 1], vec![Some("int".into())]);
+        let mut cpp = FxHashMap::default();
+        cpp.insert(0, facts);
+
+        let loaded = Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = Extracted {
+            defs: vec![h_lref, h_rref, g_ref, g_cref, k_rref, k_cref],
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+
+        // Named `int&& x` passed to h(int&) / h(int&&): selects h(int&).
+        let mut c_named_rref = Call::new("h".into(), String::new(), [10, 0, 10, 1]);
+        c_named_rref.file = 0;
+        c_named_rref.args = Some(1);
+        let hit = ix.targets(&c_named_rref, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(int&)");
+
+        // Rvalue `int&&` passed to h(int&) / h(int&&): selects h(int&&).
+        let mut c_rval_rref = Call::new("h".into(), String::new(), [11, 0, 11, 1]);
+        c_rval_rref.file = 0;
+        c_rval_rref.args = Some(1);
+        let hit = ix.targets(&c_rval_rref, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(int&&)");
+
+        // Score unit check: exact `int&&` parameter with lvalue=true must not take the exact-match shortcut.
+        assert_eq!(Index::score_arg_param("int&&", "int&&", Some(true)), -10);
+        assert_eq!(Index::score_arg_param("int&&", "int&&", Some(false)), 4);
+        assert_eq!(Index::score_arg_param("int&&", "int&", Some(true)), 3);
+
+        // Untagged `"int"` competing between g(int&) and g(const int&): must abstain.
+        let mut c_g = Call::new("g".into(), String::new(), [12, 0, 12, 1]);
+        c_g.file = 0;
+        c_g.args = Some(1);
+        assert!(ix.targets(&c_g, &seen).is_empty());
+
+        // Untagged `"int"` competing between k(int&&) and k(const int&): must abstain.
+        let mut c_k = Call::new("k".into(), String::new(), [13, 0, 13, 1]);
+        c_k.file = 0;
+        c_k.args = Some(1);
+        assert!(ix.targets(&c_k, &seen).is_empty());
+    }
+
+    #[test]
+    fn mixed_untagged_legacy_args_abstain_across_lvalue_rvalue_combinations() {
+        let mut m_cc = mk_def(0, "m", None, false, "(constint&,constint&)");
+        m_cc.arity = Some(2);
+        m_cc.min_args = Some(2);
+        let mut m_lr = mk_def(0, "m", None, false, "(int&,int&&)");
+        m_lr.arity = Some(2);
+        m_lr.min_args = Some(2);
+
+        let mut facts = Facts::default();
+        facts
+            .call_args
+            .insert([10, 0, 10, 1], vec![Some("int".into()), Some("int".into())]);
+        let mut cpp = FxHashMap::default();
+        cpp.insert(0, facts);
+        let loaded = Loaded {
+            files: vec![("a.cpp".into(), Lang::Cpp, Vec::new())],
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = Extracted {
+            defs: vec![m_cc, m_lr],
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+        let mut c = Call::new("m".into(), String::new(), [10, 0, 10, 1]);
+        c.file = 0;
+        c.args = Some(2);
+        // (lval, rval) chooses (int&,int&&) while uniform (lval,lval)/(rval,rval) choose (constint&,constint&).
+        assert!(ix.targets(&c, &seen).is_empty());
+    }
+
+    #[test]
+    fn array_decays_to_pointer_for_overload_scoring() {
+        assert_eq!(Index::score_arg_param("int[]", "int*", Some(true)), 4);
+        assert_eq!(Index::score_arg_param("int[]", "double*", Some(true)), -10);
+        assert_eq!(
+            Index::score_arg_param("constint[]", "constint*", Some(true)),
+            4
+        );
+        assert_eq!(
+            Index::score_arg_param("constint[]", "int*", Some(true)),
+            -10
+        );
+        // Decayed array is a prvalue pointer: prefers `int*&&` over `int*&`.
+        assert_eq!(Index::score_arg_param("int[]", "int*&", Some(true)), -10);
+        assert_eq!(Index::score_arg_param("int[]", "int*&&", Some(true)), 3);
+        // Array parameter adjusts to pointer: `int[]` beats `constint*`.
+        assert_eq!(Index::score_arg_param("int[]", "int[]", Some(true)), 4);
+        assert_eq!(Index::score_arg_param("int[]", "constint*", Some(true)), 3);
+        // `const int[3]` converts to `const void*` and never drops const to `int*`.
+        assert_eq!(
+            Index::score_arg_param("constint[]", "constvoid*", Some(true)),
+            1
+        );
     }
 }

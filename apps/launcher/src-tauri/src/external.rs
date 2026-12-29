@@ -136,11 +136,48 @@ pub(crate) fn open_folder(folder: &std::path::Path) -> Result<(), String> {
     return open_outside(folder.as_os_str());
 }
 
-/// The `start` line that opens Codex: a quoted window title first, then the program.
+/// The `start` line prefix that opens Codex: a quoted window title first, then the resolved program.
 #[cfg(any(windows, test))]
-pub(crate) const CODEX_START: &str = r#"start "Codex" codex"#;
+pub(crate) const CODEX_START: &str = r#"start "Codex""#;
 #[cfg(any(windows, test))]
 pub(crate) const CODEX_CREATION_FLAGS: u32 = crate::updater::CREATE_NO_WINDOW;
+#[cfg(any(windows, test))]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+#[cfg(any(windows, test))]
+fn quote_cmd_path(path: &Path) -> Result<String, String> {
+    let s = source_location::editor_path(path);
+    if s.chars()
+        .any(|c| matches!(c, '"' | '%' | '\r' | '\n' | '\0'))
+    {
+        return Err(format!(
+            "refusing Codex path with a quote, '%' or line break: {s}"
+        ));
+    }
+    Ok(format!("\"{s}\""))
+}
+
+#[cfg(any(windows, test))]
+fn codex_start_command(codex: &Path) -> Result<String, String> {
+    Ok(format!("{CODEX_START} {}", quote_cmd_path(codex)?))
+}
+
+#[cfg(any(windows, test))]
+fn codex_command(codex: &Path, comspec: &Path) -> Result<(Vec<&'static str>, String, u32), String> {
+    let _ = comspec;
+    if source_location::is_cmd_shim(codex) {
+        // `start` re-parses batch paths and splits on `&` even inside quotes, so launch the shim
+        // directly in a new console with `cmd.exe /d /s /c` and `cmd_shim_command_line`.
+        let tail = source_location::cmd_shim_command_line(codex, &[])?;
+        Ok((vec!["/d", "/s", "/c"], tail, CREATE_NEW_CONSOLE))
+    } else {
+        Ok((
+            vec!["/d", "/c"],
+            codex_start_command(codex)?,
+            CODEX_CREATION_FLAGS,
+        ))
+    }
+}
 
 /// Open Codex in its own terminal window (#573): at start it lists the hooks that need review, so the user can trust
 /// Footnote's. Fixed program and folder; the page passes nothing.
@@ -153,14 +190,18 @@ pub(crate) async fn open_codex(window: tauri::WebviewWindow) -> Result<(), Strin
             .ok_or("no home folder")?;
         #[cfg(windows)]
         let mut cmd = {
-            // `start` gives Codex a new console window, in front. The title must be quoted verbatim: `Command::args` leaves
-            // `Codex` bare, `start` then runs it as the program and `codex` becomes the first prompt (#631).
-            // `CREATE_NO_WINDOW` hides the transient `cmd.exe /c start` wrapper console.
+            // Resolve Codex through absolute `PATH` entries only so a binary in `home` never wins.
+            // Pass `/d` to `cmd.exe` so `AutoRun` does not execute, and quote the `start` title
+            // verbatim so `start` does not treat it as the program (#631).
             use std::os::windows::process::CommandExt;
-            let mut c = Command::new(WindowsSystemTool::Cmd.resolve()?);
-            c.arg("/c")
-                .raw_arg(CODEX_START)
-                .creation_flags(CODEX_CREATION_FLAGS);
+            let pathext = std::env::var("PATHEXT").unwrap_or_default();
+            let path_var = std::env::var_os("PATH").ok_or("could not find Codex on PATH")?;
+            let resolved = source_location::resolve_program_in("codex", &path_var, &pathext)
+                .ok_or("could not find Codex on PATH")?;
+            let comspec = WindowsSystemTool::Cmd.resolve()?;
+            let (args, raw, flags) = codex_command(&resolved, &comspec)?;
+            let mut c = Command::new(comspec);
+            c.args(args).raw_arg(raw).creation_flags(flags);
             c
         };
         #[cfg(not(windows))]
@@ -250,14 +291,18 @@ pub(crate) async fn open_skill_folder(
     .map_err(|e| e.to_string())?
 }
 
-pub(crate) fn is_known_project_path(projects: &Value, candidate: &Path) -> bool {
-    projects["projects"].as_array().is_some_and(|list| {
-        list.iter().any(|p| {
-            p["path"]
-                .as_str()
-                .is_some_and(|known_path| paths_match(Path::new(known_path), candidate))
-        })
+pub(crate) fn resolve_known_project_path(projects: &Value, candidate: &Path) -> Option<PathBuf> {
+    let candidate = candidate.canonicalize().ok()?;
+    projects["projects"].as_array()?.iter().find_map(|p| {
+        let known = p["path"].as_str()?;
+        let known_canon = Path::new(known).canonicalize().ok()?;
+        (known_canon == candidate).then_some(known_canon)
     })
+}
+
+#[cfg(test)]
+pub(crate) fn is_known_project_path(projects: &Value, candidate: &Path) -> bool {
+    resolve_known_project_path(projects, candidate).is_some()
 }
 
 /// Open a project's folder in the file manager (the Projects screen, 22 Nov 2026). Only a folder the engine's own project
@@ -271,10 +316,10 @@ pub(crate) async fn open_project_folder(
     tauri::async_runtime::spawn_blocking(move || {
         // Names and folders only: the full list reads git in every project, which the click does not need.
         let projects = run_footnote(vec!["projects".into(), "--quick".into()])?;
-        if !is_known_project_path(&projects, Path::new(&path)) {
+        let Some(known_path) = resolve_known_project_path(&projects, Path::new(&path)) else {
             return Err("not a Footnote project".into());
-        }
-        open_folder(std::path::Path::new(&path))
+        };
+        open_folder(&known_path)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -293,17 +338,10 @@ pub(crate) async fn open_source_location(
     require_window(&window, MAIN_ONLY)?;
     tauri::async_runtime::spawn_blocking(move || {
         let projects = run_footnote(vec!["projects".into(), "--quick".into()])?;
-        let known = projects["projects"].as_array().is_some_and(|list| {
-            list.iter().any(|p| {
-                p["path"]
-                    .as_str()
-                    .is_some_and(|known_path| paths_match(Path::new(known_path), Path::new(&root)))
-            })
-        });
-        if !known {
+        let Some(known_root) = resolve_known_project_path(&projects, Path::new(&root)) else {
             return Err("not a Footnote project".into());
-        }
-        source_location::open_source_location(Path::new(&root), &path, line).map(|o| o.to_json())
+        };
+        source_location::open_source_location(&known_root, &path, line).map(|o| o.to_json())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -323,5 +361,48 @@ mod tests {
     #[test]
     fn codex_launch_hides_wrapper_console() {
         assert_eq!(CODEX_CREATION_FLAGS, crate::updater::CREATE_NO_WINDOW);
+    }
+
+    #[test]
+    fn codex_command_passes_d_and_quotes_resolved_path() {
+        let comspec = Path::new(r"C:\Windows\System32\cmd.exe");
+        let (args, raw, flags) =
+            codex_command(Path::new(r"\\?\C:\Program Files\Codex\codex.exe"), comspec).unwrap();
+        assert_eq!(args, vec!["/d", "/c"]);
+        assert_eq!(raw, r#"start "Codex" "C:\Program Files\Codex\codex.exe""#);
+        assert_eq!(flags, CODEX_CREATION_FLAGS);
+
+        let (shim_args, shim_raw, shim_flags) = codex_command(
+            Path::new(r"\\?\C:\Users\me\AppData\Roaming\npm\codex.cmd"),
+            comspec,
+        )
+        .unwrap();
+        assert_eq!(shim_args, vec!["/d", "/s", "/c"]);
+        assert_eq!(
+            shim_raw,
+            format!("\"\"{}\"\"", r"C:\Users\me\AppData\Roaming\npm\codex.cmd")
+        );
+        assert_eq!(shim_flags, CREATE_NEW_CONSOLE);
+
+        assert!(codex_command(Path::new(r"C:\bad%path%\codex.exe"), comspec).is_err());
+        assert!(codex_command(Path::new(r#"C:\bad"path\codex.exe"#), comspec).is_err());
+    }
+
+    #[test]
+    fn resolve_known_project_path_returns_canonical_match() {
+        let dir = std::env::temp_dir().join(format!("footnote-ext-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let expected = repo.canonicalize().unwrap();
+        let projects = serde_json::json!({
+            "projects": [{ "path": repo.to_string_lossy() }]
+        });
+        assert_eq!(
+            resolve_known_project_path(&projects, &repo.join(".")),
+            Some(expected)
+        );
+        assert_eq!(resolve_known_project_path(&projects, &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

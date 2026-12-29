@@ -372,81 +372,45 @@ fn finish_session_tracker(tracker: SessionTracker, agg: &mut DiagnoseAgg) {
     }
 }
 
+fn parse_date_prefix(ts: &str) -> Option<String> {
+    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|dt| dt.to_offset(time::UtcOffset::UTC).date().to_string())
+        .or_else(|| {
+            ts.get(..10)
+                .filter(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-')
+                .map(str::to_string)
+        })
+}
+
 fn line_date_before(line: &[u8], first: &str) -> bool {
-    for needle in [b"\"timestamp\"".as_slice(), b"\"created_at\"".as_slice()] {
-        if let Some(pos) = line.windows(needle.len()).position(|w| w == needle) {
-            let mut rest = &line[pos + needle.len()..];
-            while let Some((&b, r)) = rest.split_first() {
-                if matches!(b, b' ' | b'\t') {
-                    rest = r;
-                } else {
-                    break;
-                }
-            }
-            if let Some(after_colon) = rest.strip_prefix(b":") {
-                let mut r = after_colon;
-                while let Some((&b, next)) = r.split_first() {
-                    if matches!(b, b' ' | b'\t') {
-                        r = next;
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(quoted) = r.strip_prefix(b"\"")
-                    && let Some(end) = quoted.iter().position(|&b| b == b'"')
-                    && let Ok(ts) = std::str::from_utf8(&quoted[..end])
-                {
-                    let date = time::OffsetDateTime::parse(
-                        ts,
-                        &time::format_description::well_known::Rfc3339,
-                    )
-                    .ok()
-                    .map(|dt| dt.to_offset(time::UtcOffset::UTC).date().to_string())
-                    .or_else(|| {
-                        ts.get(..10)
-                            .filter(|d| {
-                                d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-'
-                            })
-                            .map(str::to_string)
-                    });
-                    if let Some(date) = date {
-                        return date.as_str() < first;
-                    }
-                }
-            }
+    #[derive(serde::Deserialize)]
+    struct LineDates {
+        #[serde(default)]
+        timestamp: Option<Value>,
+        #[serde(default)]
+        created_at: Option<Value>,
+        #[serde(default)]
+        time: Option<Value>,
+    }
+    let Ok(dates) = serde_json::from_slice::<LineDates>(line) else {
+        return false;
+    };
+    for val in [dates.timestamp.as_ref(), dates.created_at.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(ts) = val.as_str()
+            && let Some(date) = parse_date_prefix(ts)
+        {
+            return date.as_str() < first;
         }
     }
-    const TIME_NEEDLE: &[u8] = b"\"time\"";
-    if let Some(pos) = line
-        .windows(TIME_NEEDLE.len())
-        .position(|w| w == TIME_NEEDLE)
+    if let Some(ms) = dates.time.as_ref().and_then(Value::as_i64)
+        && ms >= 0
+        && let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(ms / 1000)
     {
-        let mut rest = &line[pos + TIME_NEEDLE.len()..];
-        while let Some((&b, r)) = rest.split_first() {
-            if matches!(b, b' ' | b'\t') {
-                rest = r;
-            } else {
-                break;
-            }
-        }
-        if let Some(after_colon) = rest.strip_prefix(b":") {
-            let mut r = after_colon;
-            while let Some((&b, next)) = r.split_first() {
-                if matches!(b, b' ' | b'\t') {
-                    r = next;
-                } else {
-                    break;
-                }
-            }
-            let digits_end = r.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits_end > 0
-                && let Ok(ms_str) = std::str::from_utf8(&r[..digits_end])
-                && let Ok(ms) = ms_str.parse::<i64>()
-                && let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(ms / 1000)
-            {
-                return dt.date().to_string().as_str() < first;
-            }
-        }
+        return dt.date().to_string().as_str() < first;
     }
     false
 }
@@ -1050,5 +1014,32 @@ mod tests {
             (cost - 0.1).abs() < 1e-4,
             "expected ~$0.10 rebuild cost, got {cost}"
         );
+    }
+
+    #[test]
+    fn line_date_before_ignores_nested_timestamp_fields() {
+        let first = "2026-12-20";
+        assert!(!line_date_before(
+            br#"{"payload":{"time":42,"created_at":"2020-01-01T00:00:00Z"},"timestamp":"2026-12-25T10:00:00Z"}"#,
+            first,
+        ));
+        assert!(!line_date_before(
+            br#"{"payload":{"time":42,"created_at":"2020-01-01T00:00:00Z"}}"#,
+            first,
+        ));
+        assert!(line_date_before(br#"{"time":42}"#, first));
+        assert!(line_date_before(
+            br#"{"created_at":"2020-01-01T00:00:00Z"}"#,
+            first,
+        ));
+        assert!(line_date_before(
+            br#"{"timestamp":"2026-12-19T23:59:59Z"}"#,
+            first,
+        ));
+        assert!(!line_date_before(
+            br#"{"timestamp":"2026-12-20T00:00:00Z"}"#,
+            first,
+        ));
+        assert!(!line_date_before(br#"not json "time": 42"#, first));
     }
 }

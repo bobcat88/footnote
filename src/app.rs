@@ -588,10 +588,18 @@ fn install_command(
     flags: InstallFlags,
 ) -> Result<Value> {
     if let Some(name) = agent {
+        if flags.has_db {
+            bail!("--db cannot be combined with --agent; run them separately");
+        }
         #[cfg(feature = "memory")]
         return crate::install::memory(dry_run, Some(name));
         #[cfg(not(feature = "memory"))]
         bail!("this build has no Footnote Memory for {name}");
+    }
+    if flags.has_db && (flags.memory || flags.lean || flags.remove_rtk) {
+        bail!(
+            "--db cannot be combined with --memory, --lean, or --remove-rtk; run them separately"
+        );
     }
     let plan = install_plan(flags);
     let mut out = match plan {
@@ -4290,6 +4298,55 @@ mod cli_db_and_stderr_tests {
             let stats = Cli::try_parse_from(["footnote", "stats"]).unwrap();
             assert!(!uses_default_memory_db(&stats.command));
         });
+    }
+
+    #[test]
+    fn install_rejects_db_combined_with_other_targets() {
+        let db = Some(PathBuf::from("corpus.db"));
+        let err = install_command(
+            &db,
+            true,
+            Some("claude"),
+            InstallFlags {
+                memory: false,
+                lean: false,
+                remove_rtk: false,
+                add_to_path: false,
+                has_db: true,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--db"), "{err}");
+
+        for flags in [
+            InstallFlags {
+                memory: true,
+                lean: false,
+                remove_rtk: false,
+                add_to_path: false,
+                has_db: true,
+            },
+            InstallFlags {
+                memory: false,
+                lean: true,
+                remove_rtk: false,
+                add_to_path: false,
+                has_db: true,
+            },
+            InstallFlags {
+                memory: false,
+                lean: false,
+                remove_rtk: true,
+                add_to_path: false,
+                has_db: true,
+            },
+        ] {
+            let err = install_command(&db, true, None, flags)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--db"), "{err}");
+        }
     }
 
     #[test]

@@ -2510,3 +2510,126 @@ fn windows_long_path_above_max_path_builds_reopens_and_queries() {
     unload();
     filesystem::remove_index(&dir).unwrap();
 }
+
+#[test]
+fn swap_in_with_rejects_same_source_and_destination() {
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("same.db");
+    fs::write(&db_path, b"db").unwrap();
+    let sub = t.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let alias = sub.join("..").join("same.db");
+    let assert_same = |from: &Path, to: &Path| {
+        let err = swap_in_with(from, to, |_| Ok(())).unwrap_err().to_string();
+        assert!(
+            err.contains("cannot swap lexical index onto itself"),
+            "unexpected error for {} -> {}: {err}",
+            from.display(),
+            to.display()
+        );
+    };
+    assert_same(&db_path, &db_path);
+    assert_same(&alias, &db_path);
+    assert_same(&db_path, &alias);
+
+    // Fallback lexical normalization when the parent directory does not exist yet.
+    let missing_a = t
+        .path()
+        .join("missing")
+        .join("sub")
+        .join("..")
+        .join("same.db");
+    let missing_b = t.path().join("missing").join("same.db");
+    assert_same(&missing_a, &missing_b);
+
+    #[cfg(windows)]
+    {
+        let upper = t.path().join("SAME.DB");
+        assert_same(&upper, &db_path);
+    }
+
+    // Distinct filenames sharing the same lock-file inode/file-index (as on case-insensitive
+    // APFS/ext4-casefold volumes or hardlinked locks) must also be rejected before taking the second lock.
+    let a_db = t.path().join("alias_a.db");
+    let b_db = t.path().join("alias_b.db");
+    fs::write(&a_db, b"a").unwrap();
+    fs::write(&b_db, b"b").unwrap();
+    let a_lock = lock_path_of(&PathBuf::from(format!("{}.tantivy", a_db.display())));
+    let b_lock = lock_path_of(&PathBuf::from(format!("{}.tantivy", b_db.display())));
+    fs::write(&a_lock, b"").unwrap();
+    fs::hard_link(&a_lock, &b_lock).unwrap();
+    assert!(lifecycle::same_existing_file(&a_lock, &b_lock));
+    assert!(!lifecycle::same_existing_file(&a_db, &b_db));
+    assert!(!lifecycle::same_existing_file(
+        &a_lock,
+        &t.path().join("missing.lock")
+    ));
+    {
+        // Identity lookup must succeed while the lock file is actively locked.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&a_lock)
+            .unwrap();
+        held.lock().unwrap();
+        assert!(lifecycle::same_existing_file(&a_lock, &b_lock));
+    }
+    assert_same(&a_db, &b_db);
+}
+
+#[test]
+fn swap_in_with_evicts_encrypted_cached_entries() {
+    let t = tempfile::tempdir().unwrap();
+    let from = t.path().join("new.db");
+    let to = t.path().join("old.db");
+    fs::write(&from, b"new").unwrap();
+    fs::write(&to, b"old").unwrap();
+
+    let (schema, _id_field, body, url) = schema();
+    let index = Index::create_in_ram(schema);
+    index.tokenizers().register(ANALYZER, analyzer());
+    let mut writer: tantivy::IndexWriter = index.writer(15_000_000).unwrap();
+    writer.commit().unwrap();
+    let reader = index
+        .reader_builder()
+        .reload_policy(tantivy::ReloadPolicy::Manual)
+        .try_into()
+        .unwrap();
+    let segments = search::SegmentCache::from_reader(&reader, url);
+    let src_dir = PathBuf::from(format!("{}.tantivy", from.display()));
+    let dst_dir = PathBuf::from(format!("{}.tantivy", to.display()));
+    let salt = Some("deadbeef".to_string());
+    let cell = OPEN.get_or_init(|| Mutex::new(Vec::new()));
+    let make_open = |dir: PathBuf, reader: IndexReader, segments: search::SegmentCache| {
+        std::sync::Arc::new(Open {
+            dir,
+            db_path: None,
+            built_seq: 1,
+            db_id: None,
+            cipher_salt: salt.clone(),
+            reader,
+            body,
+            url,
+            meta_stamp: None,
+            segments,
+            has_sources: None,
+        })
+    };
+    let dst_entry = make_open(dst_dir.clone(), reader.clone(), segments.clone());
+    let src_entry = make_open(src_dir.clone(), reader, segments);
+    {
+        let mut cache = cell.lock().unwrap();
+        cache.push(dst_entry);
+        cache.push(src_entry);
+    }
+
+    swap_in_with(&from, &to, filesystem::remove_index).unwrap();
+    assert!(
+        find_cached(&dst_dir, &salt, None).is_none(),
+        "swap_in_with must evict encrypted destination cache entry"
+    );
+    assert!(
+        find_cached(&src_dir, &salt, None).is_none(),
+        "swap_in_with must evict encrypted source cache entry"
+    );
+}

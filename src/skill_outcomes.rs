@@ -128,7 +128,7 @@ fn norm(s: &str) -> String {
 struct Key {
     /// `<dir>/skill.md`
     skill_md: String,
-    /// `/<folder>/skill.md`
+    /// `<folder>/skill.md`
     folder_md: String,
     /// `<dir>/scripts/`
     scripts: String,
@@ -154,7 +154,7 @@ fn keys(w: &Watch) -> Key {
     let folder = dir.rsplit('/').next().unwrap_or_default().to_string();
     Key {
         skill_md: format!("{dir}/skill.md"),
-        folder_md: format!("/{folder}/skill.md"),
+        folder_md: format!("{folder}/skill.md"),
         scripts: format!("{dir}/scripts/"),
         folder_scripts: format!("{folder}/scripts/"),
         folder,
@@ -163,19 +163,29 @@ fn keys(w: &Watch) -> Key {
     }
 }
 
+fn is_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'/' | b'\\' | b' ' | b'\t' | b'"' | b'\'' | b'`' | b'=' | b';' | b'|' | b'&' | b'('
+    )
+}
+
+fn contains_delimited(haystack: &str, needle: &str) -> bool {
+    haystack
+        .match_indices(needle)
+        .any(|(i, _)| i == 0 || is_delim(haystack.as_bytes()[i - 1]))
+}
+
 fn reads_skill(path: &str, k: &Key) -> bool {
-    path == k.skill_md || path.ends_with(&k.folder_md)
+    path == k.skill_md
+        || path.strip_suffix(&k.folder_md).is_some_and(|prefix| {
+            prefix.is_empty() || is_delim(prefix.as_bytes()[prefix.len() - 1])
+        })
 }
 
 /// The script a (normalized) command runs from the skill, as the path after `scripts/`, in the command's own case when
 /// lowering kept the byte offsets (`slashed` is the command with `/` separators only).
 fn runs_script(cmd: &str, slashed: &str, k: &Key) -> Option<String> {
-    let is_delim = |b: u8| {
-        matches!(
-            b,
-            b'/' | b'\\' | b' ' | b'\t' | b'"' | b'\'' | b'`' | b'=' | b';' | b'|' | b'&' | b'('
-        )
-    };
     let start = cmd
         .match_indices(k.scripts.as_str())
         .map(|(i, _)| i + k.scripts.len())
@@ -214,7 +224,7 @@ fn touches(raw: &str, keys: &[Key]) -> Vec<Touch> {
     let cmd = slashed.to_lowercase();
     let mut out = vec![];
     for (i, k) in keys.iter().enumerate() {
-        if cmd.contains(&k.skill_md) || cmd.contains(&k.folder_md) {
+        if cmd.contains(&k.skill_md) || contains_delimited(&cmd, &k.folder_md) {
             out.push(Touch::Read(i));
         } else if let Some(script) = runs_script(&cmd, &slashed, k) {
             out.push(Touch::Script(i, script));
@@ -1240,5 +1250,49 @@ mod tests {
         assert!(!readable(
             br#"{"role": "model", "text": "\"type\": \"PLANNER_RESPONSE\", \"model\": \"x\""}"#
         ));
+    }
+
+    #[test]
+    fn folder_scripts_matches_relative_and_alternate_prefix_but_rejects_suffix_collision() {
+        let w = [watch("/home/u/skills/my-skill")];
+        let k = keys(&w[0]);
+        assert_eq!(k.folder_scripts, "my-skill/scripts/");
+        assert_eq!(
+            runs_script("my-skill/scripts/run.sh", "my-skill/scripts/run.sh", &k).as_deref(),
+            Some("run.sh")
+        );
+        assert_eq!(
+            runs_script(
+                "node /alt/prefix/my-skill/scripts/check.mjs",
+                "node /alt/prefix/my-skill/scripts/check.mjs",
+                &k
+            )
+            .as_deref(),
+            Some("check.mjs")
+        );
+        assert_eq!(
+            runs_script(
+                "node xmy-skill/scripts/run.sh",
+                "node xmy-skill/scripts/run.sh",
+                &k
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn folder_md_matches_relative_and_alternate_prefix_but_rejects_suffix_collision() {
+        let w = [watch("/home/u/skills/my-skill")];
+        let ks = [keys(&w[0])];
+        assert_eq!(ks[0].folder_md, "my-skill/skill.md");
+        assert_eq!(touches("cat my-skill/SKILL.md", &ks), vec![Touch::Read(0)]);
+        assert_eq!(
+            touches("cat /alt/my-skill/SKILL.md", &ks),
+            vec![Touch::Read(0)]
+        );
+        assert!(touches("cat xmy-skill/SKILL.md", &ks).is_empty());
+        assert!(reads_skill("my-skill/skill.md", &ks[0]));
+        assert!(reads_skill("/alt/my-skill/skill.md", &ks[0]));
+        assert!(!reads_skill("xmy-skill/skill.md", &ks[0]));
     }
 }

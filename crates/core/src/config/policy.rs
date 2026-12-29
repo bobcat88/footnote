@@ -9,44 +9,47 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(windows)]
+pub(super) fn resolve_windows_program_data() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    };
+    use windows_sys::core::PWSTR;
+
+    let mut raw: PWSTR = std::ptr::null_mut();
+    // SAFETY: `FOLDERID_ProgramData` is a valid static GUID and `raw` is a valid out-pointer;
+    // any non-null buffer returned by `SHGetKnownFolderPath` is freed with `CoTaskMemFree`.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_ProgramData,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &raw mut raw,
+        )
+    };
+    let path = if hr >= 0 && !raw.is_null() {
+        // SAFETY: `SHGetKnownFolderPath` succeeded and promises a NUL-terminated UTF-16
+        // string freed below via `CoTaskMemFree`.
+        let slice = unsafe { crate::pwstr_as_u16_slice(raw) };
+        let os = OsString::from_wide(slice);
+        (!os.is_empty()).then(|| PathBuf::from(os))
+    } else {
+        None
+    };
+    if !raw.is_null() {
+        // SAFETY: `raw` was allocated by Shell/COM per the `SHGetKnownFolderPath` contract.
+        unsafe { CoTaskMemFree(raw.cast()) };
+    }
+    path
+}
+
+#[cfg(windows)]
 pub(super) fn windows_program_data() -> Option<PathBuf> {
     static PROGRAM_DATA: OnceLock<Option<PathBuf>> = OnceLock::new();
     PROGRAM_DATA
-        .get_or_init(|| {
-            use std::ffi::OsString;
-            use std::os::windows::ffi::OsStringExt;
-            use windows_sys::Win32::System::Com::CoTaskMemFree;
-            use windows_sys::Win32::UI::Shell::{
-                FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-            };
-            use windows_sys::core::PWSTR;
-
-            let mut raw: PWSTR = std::ptr::null_mut();
-            // SAFETY: `FOLDERID_ProgramData` is a valid static GUID and `raw` is a valid out-pointer;
-            // any non-null buffer returned by `SHGetKnownFolderPath` is freed with `CoTaskMemFree`.
-            let hr = unsafe {
-                SHGetKnownFolderPath(
-                    &FOLDERID_ProgramData,
-                    KF_FLAG_DEFAULT as u32,
-                    std::ptr::null_mut(),
-                    &raw mut raw,
-                )
-            };
-            let path = if hr >= 0 && !raw.is_null() {
-                // SAFETY: `SHGetKnownFolderPath` succeeded and promises a NUL-terminated UTF-16
-                // string freed below via `CoTaskMemFree`.
-                let slice = unsafe { crate::pwstr_as_u16_slice(raw) };
-                let os = OsString::from_wide(slice);
-                (!os.is_empty()).then(|| PathBuf::from(os))
-            } else {
-                None
-            };
-            if !raw.is_null() {
-                // SAFETY: `raw` was allocated by Shell/COM per the `SHGetKnownFolderPath` contract.
-                unsafe { CoTaskMemFree(raw.cast()) };
-            }
-            path
-        })
+        .get_or_init(resolve_windows_program_data)
         .clone()
 }
 
@@ -141,9 +144,22 @@ pub fn plugin_policy(id: &str) -> Result<Option<PluginPolicyRule>> {
     plugin_policy_at(policy_path(), id)
 }
 
+/// One shared empty policy document for a missing policy file, so `MERGED_CACHE` sees the same `Arc` on every call.
+static EMPTY_POLICY_DOC: std::sync::LazyLock<Arc<PolicyDoc>> = std::sync::LazyLock::new(|| {
+    Arc::new(PolicyDoc {
+        options: Arc::new(Map::new()),
+        plugins: Arc::new(HashMap::new()),
+    })
+});
+
 fn read_policy_doc(path: Option<PathBuf>) -> Result<Arc<PolicyDoc>> {
     let path = path.context("cannot determine system company policy path")?;
     let stamp = file_stamp(&path)?;
+    if !stamp.exists {
+        POLICY_DOC_CACHE.remove(&path);
+        crate::no_links(&path)?;
+        return Ok(Arc::clone(&EMPTY_POLICY_DOC));
+    }
     // A stamp hit returns what an earlier call read after a full `no_links` walk, so the walk runs on a miss only. The
     // leaf was just checked by `file_stamp`; a parent swapped for a link would have to leave the same size, mtime and
     // creation time, which means the same file content.
@@ -155,12 +171,6 @@ fn read_policy_doc(path: Option<PathBuf>) -> Result<Arc<PolicyDoc>> {
     }
     let parsed = (|| -> Result<PolicyDoc> {
         crate::no_links(&path)?;
-        if !stamp.exists {
-            return Ok(PolicyDoc {
-                options: Arc::new(Map::new()),
-                plugins: Arc::new(HashMap::new()),
-            });
-        }
         let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
             .with_context(|| format!("company policy {}", path.display()))?;
         let Some(root) = v.as_object() else {

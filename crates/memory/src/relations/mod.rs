@@ -843,16 +843,15 @@ pub fn retire_relation(c: &Connection, relation_id: i64) -> Result<RelationRecor
             flags.tags,
             flags.handoff_ctx,
         )?;
-        let scope = match (eps.get(&raw.from_source_id), eps.get(&raw.to_source_id)) {
-            (Some(f), Some(t))
-                if f.scope == t.scope && !f.scope.is_empty() && f.scope != "personal" =>
-            {
-                f.scope.clone()
-            }
-            _ => bail!(
-                "cannot retire cross-scope, personal, or missing-endpoint relation {}",
-                raw.id
-            ),
+        let from = eps.get(&raw.from_source_id);
+        let to = eps.get(&raw.to_source_id);
+        if from.is_some_and(|e| e.scope == "personal") || to.is_some_and(|e| e.scope == "personal")
+        {
+            bail!("cannot retire relation {} with personal endpoint", raw.id);
+        }
+        let scope = match (from, to) {
+            (Some(f), Some(t)) if f.scope == t.scope && !f.scope.is_empty() => f.scope.clone(),
+            _ => String::new(),
         };
         c.execute(
             "UPDATE memory_typed_relations SET lifecycle='retired' WHERE id=?1",
@@ -1546,6 +1545,77 @@ mod guard_tests {
             allocs <= 460,
             "expand_recall_with_relations allocs={allocs} exceeded ceiling 460"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retire_relation_allows_cross_scope_and_missing_but_refuses_personal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let saved = remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "observed_at": "2026-12-01", "text": "rel endpoint one"},
+                {"kind": "fact", "scope": "alpha", "observed_at": "2026-12-02", "text": "rel endpoint two"},
+                {"kind": "fact", "scope": "alpha", "observed_at": "2026-12-03", "text": "rel endpoint three"},
+                {"kind": "fact", "scope": "alpha", "observed_at": "2026-12-04", "text": "rel endpoint four"},
+                {"kind": "fact", "scope": "alpha", "observed_at": "2026-12-05", "text": "rel endpoint five"},
+                {"kind": "fact", "scope": "alpha", "observed_at": "2026-12-06", "text": "rel endpoint six"},
+            ]),
+            &[],
+            "cli",
+        )?;
+        let cids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        let src_of = |cid: i64| -> i64 {
+            c.query_row("SELECT source_id FROM chunks WHERE id=?1", [cid], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let s: Vec<i64> = cids.iter().copied().map(src_of).collect();
+
+        let mk = |c: &Connection, from: i64, to: i64| -> Result<RelationRecord> {
+            add_relation(
+                c,
+                &NewRelation {
+                    from_source_id: from,
+                    to_source_id: to,
+                    relation: RelationKind::Rationale,
+                    observed_at: "2026-12-05".to_string(),
+                    source_origin: "cli".to_string(),
+                    evidence_note: None,
+                },
+            )
+        };
+        let same = mk(&c, s[0], s[2])?;
+        let cross = mk(&c, s[0], s[1])?;
+        let missing = mk(&c, s[2], s[3])?;
+        let personal = mk(&c, s[4], s[5])?;
+
+        // Move one endpoint to another scope, delete one memory row, mark one endpoint personal.
+        crate::rescope_ids(&mut c, &[cids[1]], "beta")?;
+        c.execute("DELETE FROM memories WHERE source_id=?1", [s[3]])?;
+        c.execute(
+            "UPDATE memories SET scope='personal' WHERE source_id=?1",
+            [s[5]],
+        )?;
+
+        let retired_same = retire_relation(&c, same.id)?;
+        assert_eq!(retired_same.lifecycle, RelationLifecycle::Retired);
+        assert_eq!(retired_same.scope, "alpha");
+        let retired_cross = retire_relation(&c, cross.id)?;
+        assert_eq!(retired_cross.lifecycle, RelationLifecycle::Retired);
+        assert_eq!(retired_cross.scope, "");
+        let retired_missing = retire_relation(&c, missing.id)?;
+        assert_eq!(retired_missing.lifecycle, RelationLifecycle::Retired);
+        assert_eq!(retired_missing.scope, "");
+        let err = retire_relation(&c, personal.id).unwrap_err();
+        assert!(err.to_string().contains("personal endpoint"));
         Ok(())
     }
 }

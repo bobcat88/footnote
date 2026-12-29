@@ -169,46 +169,53 @@ pub(super) fn lean_ledger_from_lines<'a>(
                 let after = v.after.as_u64().unwrap_or(0);
                 let stored = u64::from(v.stored.as_bool().unwrap_or(false));
                 let e = sh_by_day.entry(date).or_default();
-                e.0 += 1;
-                e.1 += before;
-                e.2 += after;
-                e.3 += stored;
+                e.0 = e.0.saturating_add(1);
+                e.1 = e.1.saturating_add(before);
+                e.2 = e.2.saturating_add(after);
+                e.3 = e.3.saturating_add(stored);
                 let fam = v.family.as_str().unwrap_or("generic").to_string();
                 let f = sh_by_family.entry(fam).or_default();
-                f.0 += 1;
-                f.1 += before;
-                f.2 += after;
+                f.0 = f.0.saturating_add(1);
+                f.1 = f.1.saturating_add(before);
+                f.2 = f.2.saturating_add(after);
             }
             "output" => {
                 let before = v.before.as_u64().unwrap_or(0);
                 let after = v.after.as_u64().unwrap_or(0);
                 let e = sh_by_day.entry(date).or_default();
-                e.1 += before;
-                e.2 += after;
+                e.1 = e.1.saturating_add(before);
+                e.2 = e.2.saturating_add(after);
                 if v.miss.as_bool().unwrap_or(true) {
-                    e.4 += 1;
+                    e.4 = e.4.saturating_add(1);
                 }
                 if before > 0 || after > 0 {
                     let fam = v.family.as_str().unwrap_or("output").to_string();
                     let f = sh_by_family.entry(fam).or_default();
-                    f.1 += before;
-                    f.2 += after;
+                    f.1 = f.1.saturating_add(before);
+                    f.2 = f.2.saturating_add(after);
                 }
             }
             _ => {
                 let e = mcp_by_day.entry(date).or_default();
-                e.0 += 1;
-                e.1 += v.before.as_u64().unwrap_or(0);
-                e.2 += v.after.as_u64().unwrap_or(0);
+                e.0 = e.0.saturating_add(1);
+                e.1 = e.1.saturating_add(v.before.as_u64().unwrap_or(0));
+                e.2 = e.2.saturating_add(v.after.as_u64().unwrap_or(0));
             }
         }
     }
 
-    let (sh_cmds, sh_before, sh_after, sh_stored, sh_retrieved) = sh_by_day
-        .values()
-        .fold((0u64, 0u64, 0u64, 0u64, 0u64), |a, d| {
-            (a.0 + d.0, a.1 + d.1, a.2 + d.2, a.3 + d.3, a.4 + d.4)
-        });
+    let (sh_cmds, sh_before, sh_after, sh_stored, sh_retrieved) =
+        sh_by_day
+            .values()
+            .fold((0u64, 0u64, 0u64, 0u64, 0u64), |a, d| {
+                (
+                    a.0.saturating_add(d.0),
+                    a.1.saturating_add(d.1),
+                    a.2.saturating_add(d.2),
+                    a.3.saturating_add(d.3),
+                    a.4.saturating_add(d.4),
+                )
+            });
     let sh_saved = net_saved(sh_before, sh_after);
     let sh_share = if sh_before > 0 {
         ((sh_saved as f64 / sh_before as f64) * 1000.0).round() / 1000.0
@@ -221,11 +228,16 @@ pub(super) fn lean_ledger_from_lines<'a>(
         0.0
     };
 
-    let (mcp_calls, mcp_before, mcp_after) = mcp_by_day
-        .values()
-        .fold((0u64, 0u64, 0u64), |a, d| (a.0 + d.0, a.1 + d.1, a.2 + d.2));
+    let (mcp_calls, mcp_before, mcp_after) =
+        mcp_by_day.values().fold((0u64, 0u64, 0u64), |a, d| {
+            (
+                a.0.saturating_add(d.0),
+                a.1.saturating_add(d.1),
+                a.2.saturating_add(d.2),
+            )
+        });
     let mcp_saved = net_saved(mcp_before, mcp_after);
-    let total_saved = sh_saved + mcp_saved;
+    let total_saved = sh_saved.saturating_add(mcp_saved);
 
     let by_family: Vec<Value> = sh_by_family
         .into_iter()
@@ -313,5 +325,30 @@ mod tests {
         let got = lean_ledger(dir.path(), "1970-01-01");
         assert_eq!(got, lean_ledger_from_lines([row, row], "1970-01-01"));
         assert_ne!(got, lean_ledger_from_lines([row], "1970-01-01"));
+    }
+
+    #[test]
+    fn lean_ledger_saturates_extreme_values() {
+        let max = u64::MAX;
+        let sh1 = format!(r#"{{"t":1000,"tool":"run","before":{max},"after":0,"stored":true}}"#);
+        let sh2 = format!(r#"{{"t":87400,"tool":"run","before":{max},"after":0,"stored":true}}"#);
+        let out = format!(r#"{{"t":87400,"tool":"output","before":{max},"after":0,"miss":true}}"#);
+        let mcp1 = format!(r#"{{"t":1000,"tool":"search","before":{max},"after":0}}"#);
+        let mcp2 = format!(r#"{{"t":87400,"tool":"search","before":{max},"after":0}}"#);
+        let got = lean_ledger_from_lines(
+            [
+                sh1.as_str(),
+                sh2.as_str(),
+                out.as_str(),
+                mcp1.as_str(),
+                mcp2.as_str(),
+            ],
+            "1970-01-01",
+        );
+        assert_eq!(got["shell"]["before_bytes"], max);
+        assert_eq!(got["shell"]["saved_bytes"], i64::MAX);
+        assert_eq!(got["footnote"]["before_bytes"], max);
+        assert_eq!(got["footnote"]["saved_bytes"], i64::MAX);
+        assert_eq!(got["total_saved_bytes"], i64::MAX);
     }
 }

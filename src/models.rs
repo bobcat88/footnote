@@ -410,7 +410,13 @@ pub(crate) fn in_use(state: &Path) -> Result<Vec<String>> {
 
 fn same_model(path: &str, dir: &Path) -> bool {
     let dir = dir.to_string_lossy().replace('\\', "/");
-    path.trim_end_matches('/') == dir.trim_end_matches('/')
+    let a = path.trim_end_matches('/');
+    let b = dir.trim_end_matches('/');
+    if cfg!(windows) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 pub fn list(state: &Path) -> Result<Value> {
@@ -2642,6 +2648,24 @@ mod tests {
         assert_eq!(
             super::resolve_reranker(state, &ext_str, true).unwrap(),
             std::fs::canonicalize(&ext).unwrap()
+        );
+    }
+
+    #[test]
+    fn same_model_respects_platform_case_sensitivity() {
+        let dir = Path::new(r"C:\Users\Demo\models\gte-small\");
+        assert!(super::same_model("C:/Users/Demo/models/gte-small", dir));
+        assert!(super::same_model("C:/Users/Demo/models/gte-small/", dir));
+        assert_eq!(
+            super::same_model("c:/users/demo/models/GTE-SMALL/", dir),
+            cfg!(windows)
+        );
+        assert_eq!(
+            super::same_model(
+                "C:/Users/Demo/models/café",
+                Path::new(r"C:\Users\Demo\models\CAFÉ")
+            ),
+            cfg!(windows)
         );
     }
 }

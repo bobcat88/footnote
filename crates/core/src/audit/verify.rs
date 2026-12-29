@@ -27,7 +27,7 @@ pub(super) fn torn_tail_offset(file: &mut File) -> Result<Option<u64>> {
         if start == 0 {
             break None;
         }
-        let remaining_cap = (MAX_LINE_BYTES as u64).saturating_sub(scanned);
+        let remaining_cap = (MAX_LINE_BYTES as u64 + 1).saturating_sub(scanned);
         if remaining_cap == 0 {
             bail!("audit tail exceeds {MAX_LINE_BYTES} bytes without a newline");
         }
@@ -122,7 +122,7 @@ pub(super) fn last_entry(
     if len == 0 {
         return Ok(None);
     }
-    let cap = MAX_LINE_BYTES as u64 + 1;
+    let cap = MAX_LINE_BYTES as u64 + 2;
     let mut window = 65_536_u64;
     let last_line = loop {
         let start = len.saturating_sub(window);
@@ -153,6 +153,9 @@ pub(super) fn last_entry(
         }
         window = window.saturating_mul(2).min(cap);
     };
+    if last_line.len() > MAX_LINE_BYTES {
+        bail!("last audit line exceeds {MAX_LINE_BYTES} bytes");
+    }
     let line = std::str::from_utf8(&last_line).context("last audit line: invalid UTF-8")?;
     let entry: Value = serde_json::from_str(line).context("last audit line: not JSON")?;
     let (Some(seq), Some(declared_hash), Some(prev)) = (
@@ -215,12 +218,22 @@ pub(super) fn verify_detailed_at(
         if !seen.insert(previous.name) {
             bail!("audit segment boundaries form a loop");
         }
-        if !sealed.try_exists()? {
-            // Only retention removes a segment, and never one this young.
-            if now_ms.saturating_sub(previous.last_ts_ms) > MIN_RETENTION_DAYS * DAY_MS {
-                break;
+        match crate::no_links_leaf_meta(&sealed)? {
+            Ok(meta) if crate::is_link_meta(&meta) => {
+                bail!(
+                    "symlinks/reparse points are not allowed: {}",
+                    sealed.display()
+                );
             }
-            bail!("audit segment {} is missing", sealed.display());
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Only retention removes a segment, and never one this young.
+                if now_ms.saturating_sub(previous.last_ts_ms) > MIN_RETENTION_DAYS * DAY_MS {
+                    break;
+                }
+                bail!("audit segment {} is missing", sealed.display());
+            }
+            Err(e) => return Err(e.into()),
         }
         let (before, legacy, earlier) = verify_inner(&sealed, key)
             .with_context(|| format!("audit segment {}", sealed.display()))?;
@@ -285,10 +298,11 @@ fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<Verifie
         if read == 0 {
             break;
         }
-        if buf.len() > MAX_LINE_BYTES {
+        let payload = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        if payload.len() > MAX_LINE_BYTES {
             bail!("audit line {number}: exceeds {MAX_LINE_BYTES} bytes");
         }
-        let line = std::str::from_utf8(&buf)
+        let line = std::str::from_utf8(payload)
             .with_context(|| format!("audit line {number}: invalid UTF-8"))?;
         if line.trim().is_empty() {
             continue;
@@ -327,4 +341,159 @@ fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<Verifie
         };
     }
     Ok((head, legacy_partial, link))
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::audit::{Audit, GENESIS};
+    use serde_json::json;
+
+    #[test]
+    fn last_entry_handles_max_line_bytes_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 2-line file where line 2 is exactly MAX_LINE_BYTES followed by '\n'.
+        let base = json!({
+            "seq": 2, "ts_ms": 1, "session": "", "tool": "t", "args_sha256": "a",
+            "ok": true, "result_sha256": "r", "elapsed_ms": 1, "prev": GENESIS,
+        });
+        let base_hash = entry_hash(GENESIS, &base).unwrap();
+        let mut template = base.clone();
+        template["hash"] = json!(base_hash);
+        let pad_len = MAX_LINE_BYTES - serde_json::to_vec(&template).unwrap().len();
+        let mut padded = base;
+        padded["session"] = json!("s".repeat(pad_len));
+        padded["hash"] = json!(entry_hash(GENESIS, &padded).unwrap());
+        let line2 = serde_json::to_vec(&padded).unwrap();
+        assert_eq!(line2.len(), MAX_LINE_BYTES);
+
+        let exact = dir.path().join("exact.jsonl");
+        let mut exact_bytes = b"{\"seq\":1}\n".to_vec();
+        exact_bytes.extend_from_slice(&line2);
+        exact_bytes.push(b'\n');
+        std::fs::write(&exact, exact_bytes).unwrap();
+        let mut f = File::open(&exact).unwrap();
+        let head = last_entry(&mut f, None).unwrap().expect("exact-cap line 2");
+        assert_eq!(head.seq, 2);
+
+        // Single-line file of MAX_LINE_BYTES + 1 with no '\n' must fail with size error before JSON parsing.
+        let over = dir.path().join("over.jsonl");
+        std::fs::write(&over, vec![b'a'; MAX_LINE_BYTES + 1]).unwrap();
+        let mut f = File::open(&over).unwrap();
+        let err = last_entry(&mut f, None)
+            .err()
+            .expect("over-cap single line");
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+    }
+
+    #[test]
+    fn exact_max_line_bytes_payload_chain_passes_all_readers_with_and_without_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry1 = json!({
+            "seq": 1, "ts_ms": 1, "session": "s", "tool": "t", "args_sha256": "a",
+            "ok": true, "result_sha256": "r", "elapsed_ms": 1, "prev": GENESIS,
+        });
+        let hash1 = entry_hash(GENESIS, &entry1).unwrap();
+        let mut entry1_full = entry1;
+        entry1_full["hash"] = json!(hash1);
+        let line1 = serde_json::to_vec(&entry1_full).unwrap();
+
+        let base2 = json!({
+            "seq": 2, "ts_ms": 2, "session": "", "tool": "t", "args_sha256": "a",
+            "ok": true, "result_sha256": "r", "elapsed_ms": 1, "prev": hash1,
+        });
+        let mut template2 = base2.clone();
+        template2["hash"] = json!(entry_hash(&hash1, &base2).unwrap());
+        let pad_len = MAX_LINE_BYTES - serde_json::to_vec(&template2).unwrap().len();
+        let mut entry2 = base2;
+        entry2["session"] = json!("s".repeat(pad_len));
+        let hash2 = entry_hash(&hash1, &entry2).unwrap();
+        entry2["hash"] = json!(hash2);
+        let line2 = serde_json::to_vec(&entry2).unwrap();
+        assert_eq!(line2.len(), MAX_LINE_BYTES);
+
+        for (name, trailing_nl) in [("with_nl.jsonl", true), ("without_nl.jsonl", false)] {
+            let path = dir.path().join(name);
+            let mut bytes =
+                Vec::with_capacity(line1.len() + 1 + line2.len() + usize::from(trailing_nl));
+            bytes.extend_from_slice(&line1);
+            bytes.push(b'\n');
+            bytes.extend_from_slice(&line2);
+            if trailing_nl {
+                bytes.push(b'\n');
+            }
+            std::fs::write(&path, &bytes).unwrap();
+
+            let mut f = File::open(&path).unwrap();
+            let head = last_entry(&mut f, None).unwrap().expect(name);
+            assert_eq!(
+                (head.seq, head.hash.as_str()),
+                (2, hash2.as_str()),
+                "{name}"
+            );
+
+            let report = verify_detailed_at(&path, None, 2).unwrap();
+            assert_eq!(
+                (report.entries, report.last_hash.as_str()),
+                (2, hash2.as_str()),
+                "{name}"
+            );
+
+            let opened = Audit::open(&path, None).unwrap();
+            drop(opened);
+            let report_after = verify_detailed_at(&path, None, 2).unwrap();
+            assert_eq!(report_after.entries, 2, "{name}");
+        }
+    }
+
+    #[test]
+    fn verify_detailed_at_rejects_dangling_symlink_past_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut audit = Audit::open(&path, None).unwrap();
+        audit
+            .append("s", "tool", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        audit
+            .append("s", "tool", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        audit.rotate_after_ms = 0;
+        audit
+            .append("s", "tool", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        drop(audit);
+
+        let sealed = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "seg"))
+            .expect("sealed segment");
+        let active: Value = serde_json::from_str(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let sealed_at = active["previous_last_ts_ms"].as_u64().unwrap();
+        std::fs::remove_file(&sealed).unwrap();
+
+        let missing = dir.path().join("does-not-exist.seg");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&missing, &sealed).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&missing, &sealed).is_ok();
+        if !linked {
+            return; // no symlink right (Windows without elevation)
+        }
+
+        let err = verify_detailed_at(&path, None, sealed_at + MIN_RETENTION_DAYS * DAY_MS + 1)
+            .expect_err("dangling symlink segment must be rejected even past retention");
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "{err:#}"
+        );
+    }
 }

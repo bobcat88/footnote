@@ -1198,7 +1198,7 @@ fn handle_session_start_with_handoff(
     // One read-only open and one look at the GGUF runtime serve the whole start.
     let mut ro = db.exists().then(|| crate::app::open(db, false));
     let gguf = s.models.iter().find(|m| m.join("model.gguf").exists());
-    let gguf_ready = gguf.is_some() && footnote_search::gguf_runtime_ready();
+    let gguf_ready = gguf.is_some() && footnote_search::gguf_runtime_ready_in(state);
     let loadable: Vec<std::path::PathBuf> = s
         .models
         .iter()
@@ -2775,5 +2775,34 @@ mod trim_tests {
         let active = fs::read_to_string(&log).unwrap();
         assert!(active.contains("hook failed: boom"), "{active}");
         assert!(active.len() < 256, "{active}");
+    }
+
+    #[test]
+    fn session_start_checks_gguf_runtime_in_passed_state() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("repo");
+        let model_dir = state.join("models/gguf-test");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(model_dir.join("model.gguf"), b"").unwrap();
+        fs::write(model_dir.join("manifest.json"), b"{}").unwrap();
+        let settings = Settings {
+            resident: false,
+            models: vec![model_dir.clone()],
+            ..Default::default()
+        };
+        let ev = json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "gguf-state-test",
+            "cwd": repo.to_string_lossy(),
+        });
+        let out = handle(&state, &settings, &ev).unwrap();
+        let expected_unloadable = unloadable_model(&state, &settings.models).is_some();
+        let text = out
+            .as_ref()
+            .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+            .unwrap_or("");
+        assert_eq!(text.contains("GGUF runtime"), expected_unloadable, "{text}");
     }
 }

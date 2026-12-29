@@ -705,17 +705,30 @@ pub(super) fn call_running_daemon(
     args: &Value,
     timeout: Duration,
 ) -> Option<Value> {
-    if !state.join("daemon.pid").is_file() {
-        return None;
-    }
     let tool_name = tool.to_string();
     let args_owned = args.clone();
     let resident_db = mem_db.to_path_buf();
-    hidden_tool_probe(
+    call_running_daemon_with(
+        state,
+        mem_db,
         move || crate::daemon::connect(&resident_db).ok(),
         timeout,
         move |stream, deadline| crate::daemon::probe_one(stream, &tool_name, &args_owned, deadline),
     )
+}
+
+#[cfg(feature = "code")]
+fn call_running_daemon_with<S: Send + 'static>(
+    state: &Path,
+    mem_db: &Path,
+    connect: impl FnOnce() -> Option<S> + Send + 'static,
+    timeout: Duration,
+    call: impl FnOnce(&S, Instant) -> Result<Value> + Send + 'static,
+) -> Option<Value> {
+    if !crate::daemon::is_running(state, mem_db) {
+        return None;
+    }
+    hidden_tool_probe(connect, timeout, call)
 }
 
 /// A hidden code-tool call (#1139) must never arm the recall backoff: a slow or failing tool is not a stalled recall.
@@ -1348,5 +1361,72 @@ mod resident_wanted_tests {
         assert!(skip.load(Ordering::Relaxed) > 0);
         assert!(!backoff_path(&db_dir, &db).exists());
         assert!(state_bp.is_file());
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn call_running_daemon_gates_on_target_corpus_lock_not_daemon_pid() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let db1 = state.join("corpus1.db");
+        let db2 = state.join("corpus2.db");
+        fs::write(&db1, b"").unwrap();
+        fs::write(&db2, b"").unwrap();
+
+        // Stale daemon.pid without a held lock for db2 must not dial.
+        fs::write(state.join("daemon.pid"), "12345").unwrap();
+        let dialed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dialed_c = dialed.clone();
+        let res = call_running_daemon_with(
+            state,
+            &db2,
+            move || {
+                dialed_c.store(true, Ordering::Relaxed);
+                Some(())
+            },
+            Duration::from_secs(1),
+            |_, _| Ok(json!({"ok": true})),
+        );
+        assert!(res.is_none());
+        assert!(!dialed.load(Ordering::Relaxed));
+
+        // Daemon 1 exits (removing daemon.pid) and holds its own lock only; db2 still must not dial.
+        fs::remove_file(state.join("daemon.pid")).unwrap();
+        let lock1_path = state.join(format!("{}.lock", crate::daemon::endpoint_name(&db1)));
+        let lock1 = footnote_core::state::open_lock_file(&lock1_path).unwrap();
+        lock1.try_lock().unwrap();
+        let _guard1 = footnote_core::state::FileUnlockGuard(lock1);
+        let dialed_c = dialed.clone();
+        let res = call_running_daemon_with(
+            state,
+            &db2,
+            move || {
+                dialed_c.store(true, Ordering::Relaxed);
+                Some(())
+            },
+            Duration::from_secs(1),
+            |_, _| Ok(json!({"ok": true})),
+        );
+        assert!(res.is_none());
+        assert!(!dialed.load(Ordering::Relaxed));
+
+        // Daemon 2 stays alive holding db2's lock with no daemon.pid: must dial and return reply.
+        let lock2_path = state.join(format!("{}.lock", crate::daemon::endpoint_name(&db2)));
+        let lock2 = footnote_core::state::open_lock_file(&lock2_path).unwrap();
+        lock2.try_lock().unwrap();
+        let _guard2 = footnote_core::state::FileUnlockGuard(lock2);
+        let dialed_c = dialed.clone();
+        let res = call_running_daemon_with(
+            state,
+            &db2,
+            move || {
+                dialed_c.store(true, Ordering::Relaxed);
+                Some(())
+            },
+            Duration::from_secs(1),
+            |_, _| Ok(json!({"ok": true})),
+        );
+        assert_eq!(res, Some(json!({"ok": true})));
+        assert!(dialed.load(Ordering::Relaxed));
     }
 }

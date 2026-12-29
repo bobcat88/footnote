@@ -146,6 +146,7 @@ impl<'c> Scope<'c> {
             .get_or_init(|| {
                 let c = self.c;
                 let t = self.t;
+                let is_self = ["self", "this", "Self"].contains(&c.qualifier.as_str());
                 let same: SmallIdx = self
                     .cands()
                     .iter()
@@ -156,6 +157,13 @@ impl<'c> Scope<'c> {
                         !(c.qualifier.is_empty() && t.defs[d].owner.is_some())
                             // A bare Java call is on `this` or on a class around it, never on another class of the file.
                             || t.defs[d].owner.as_ref().is_some_and(|o| c.within.contains(o))
+                    })
+                    // A `self`/`this`/`Self` call only reaches a method owned by the call's enclosing class.
+                    .filter(|&d| {
+                        !is_self
+                            || c.within
+                                .first()
+                                .is_some_and(|o| t.defs[d].owner.as_deref() == Some(o.as_str()))
                     })
                     .collect();
                 narrow(t.defs, &same, c.args)
@@ -471,15 +479,11 @@ impl<'a> Linker<'a> {
             return Target::Def(d, "type_path");
         }
         let same = s.same();
+        let is_self = ["self", "this", "Self"].contains(&c.qualifier.as_str());
         if !same.is_empty()
             // A name imported at the top of the file wins over a same-file definition of it (hono's
             // `Deno.upgradeWebSocket = ...` in a test). Only the top: `use super::f` inside `mod tests` must not hide `f`.
-            && ((s.bare && !t.top_imports[c.file].contains(&c.name))
-                || (["self", "this", "Self"].contains(&c.qualifier.as_str())
-                    && (!s.rust
-                        || c.within
-                            .first()
-                            .is_some_and(|o| t.defs[same[0]].owner.as_deref() == Some(o.as_str())))))
+            && ((s.bare && !t.top_imports[c.file].contains(&c.name)) || is_self)
         {
             let chosen = if t.files[c.file].1 == Lang::Python && s.bare && same.len() > 1 {
                 let enc = |row: i32| {
@@ -585,11 +589,12 @@ impl<'a> Linker<'a> {
                 } else {
                     (None, false)
                 };
-                if let Some(m) = cls.and_then(|id| {
-                    self.res
-                        .js_method_filtered(id, &c.name, c.args, need_static)
-                }) {
-                    return Target::Def(m, "import");
+                if let Some(id) = cls {
+                    return Target::found(
+                        self.res
+                            .js_method_filtered(id, &c.name, c.args, need_static)
+                            .map(|m| (m, "import")),
+                    );
                 }
             }
         }
@@ -922,4 +927,136 @@ fn symbol(project: &str, t: &Tables<'_>, d: &Def) -> String {
             _ => "#",
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Extracted, Loaded};
+    use super::*;
+
+    fn empty_extracted(n: usize) -> Extracted {
+        Extracted {
+            cpp: FxHashMap::default(),
+            defs: Vec::new(),
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default(); n],
+            top_imports: vec![FxHashSet::default(); n],
+            conflicting: vec![FxHashSet::default(); n],
+            reexports: (0..n).map(|_| Vec::new()).collect(),
+            namespaces: vec![FxHashSet::default(); n],
+            py_imports: (0..n).map(|_| Vec::new()).collect(),
+            py_all: vec![Default::default(); n],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        }
+    }
+
+    fn loaded(files: Vec<(String, Lang, Vec<u8>)>) -> Loaded {
+        Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        }
+    }
+
+    fn method(file: usize, owner: &str, name: &str, line: i32, sig: &str) -> Def {
+        let mut d = Def::new(
+            name.into(),
+            "function",
+            [line, 0, line, 6],
+            [line, 0, line, 20],
+            sig.into(),
+        );
+        d.file = file;
+        d.owner = Some(owner.into());
+        d
+    }
+
+    #[test]
+    fn self_call_matches_only_enclosing_class_owner() {
+        let src = loaded(vec![
+            ("a.ts".into(), Lang::Ts, Vec::new()),
+            ("lib.rs".into(), Lang::Rust, Vec::new()),
+        ]);
+        let mut x = empty_extracted(2);
+        x.defs = vec![
+            method(0, "A", "helper", 1, "helper()"),
+            method(1, "A", "helper", 1, "fn helper(&self)"),
+            method(1, "B", "helper", 4, "fn helper(&self)"),
+        ];
+        // TS: B.run() { this.helper(); } with no typed receiver must not link to A::helper().
+        let mut ts_call_no_within = Call::new("helper".into(), "this".into(), [5, 0, 5, 6]);
+        ts_call_no_within.file = 0;
+        ts_call_no_within.member = true;
+        let mut ts_call_b = Call::new("helper".into(), "this".into(), [6, 0, 6, 6]);
+        ts_call_b.file = 0;
+        ts_call_b.member = true;
+        ts_call_b.within = vec!["B".into()];
+        // Rust: B::run() { self.helper(); } must find B::helper (index 2), not stop at same[0] (A::helper).
+        let mut rs_call_b = Call::new("helper".into(), "self".into(), [7, 0, 7, 6]);
+        rs_call_b.file = 1;
+        rs_call_b.member = true;
+        rs_call_b.within = vec!["B".into()];
+        // Rust: C::run() { self.helper(); } must not link to A::helper or B::helper.
+        let mut rs_call_c = Call::new("helper".into(), "self".into(), [8, 0, 8, 6]);
+        rs_call_c.file = 1;
+        rs_call_c.member = true;
+        rs_call_c.within = vec!["C".into()];
+
+        let calls = vec![ts_call_no_within, ts_call_b, rs_call_b, rs_call_c];
+        let t = Tables::new(&src, &x);
+        let res = Resolver::new(&t, &x.rust_links);
+        let linked = link_calls("demo", &res, &calls, &[], false, true);
+        assert_eq!(linked.resolved, 1, "{:?}", linked.rules);
+        assert_eq!(linked.rules, ["lib.rs\t8\thelper\tlib.rs\tsame_file"]);
+    }
+
+    #[test]
+    fn through_import_stops_when_qualifier_resolves_to_single_class() {
+        let src = loaded(vec![
+            ("models.ts".into(), Lang::Ts, Vec::new()),
+            ("main.ts".into(), Lang::Ts, Vec::new()),
+        ]);
+        let mut x = empty_extracted(2);
+        let mut user = Def::new(
+            "User".into(),
+            "type",
+            [0, 0, 0, 4],
+            [0, 0, 1, 1],
+            "class User".into(),
+        );
+        user.file = 0;
+        user.class = true;
+        let mut order = Def::new(
+            "Order".into(),
+            "type",
+            [2, 0, 2, 5],
+            [2, 0, 4, 1],
+            "class Order".into(),
+        );
+        order.file = 0;
+        order.class = true;
+        x.defs = vec![
+            user,
+            order,
+            method(0, "Order", "cancel", 3, "static cancel()"),
+        ];
+        x.imports[1].insert("User".into(), "./models".into());
+
+        let mut call = Call::new("cancel".into(), "User".into(), [1, 0, 1, 6]);
+        call.file = 1;
+        call.member = true;
+
+        let t = Tables::new(&src, &x);
+        let res = Resolver::new(&t, &x.rust_links);
+        let linked = link_calls("demo", &res, &[call], &[], false, true);
+        assert_eq!(linked.resolved, 0, "{:?}", linked.rules);
+        assert!(linked.rules.is_empty(), "{:?}", linked.rules);
+    }
 }

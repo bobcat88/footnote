@@ -12,6 +12,8 @@ use super::{
 const MAX_PREFIXES: usize = 32;
 /// The largest `colspan` or `rowspan` read: a few bytes of markup must not write kilobytes of `|`.
 const MAX_SPAN: usize = 64;
+/// The widest data table rendered as GFM pipes; wider tables degrade to flow layout.
+const MAX_TABLE_COLUMNS: usize = 256;
 
 /// Class and id tokens that always denote page chrome: navigation, then advertising and consent.
 const STRONG_CHROME: &[&str] = &[
@@ -1325,11 +1327,15 @@ impl<'a> Emitter<'a> {
                 }
                 "tr" => {
                     rows += 1;
-                    let width = self
-                        .child_elements(cur)
-                        .filter(|(tag, _)| matches!(*tag, "td" | "th"))
-                        .map(|(_, attrs)| span(attrs, "colspan"))
-                        .sum();
+                    let mut width = 0usize;
+                    for (tag, attrs) in self.child_elements(cur) {
+                        if matches!(tag, "td" | "th") {
+                            width = width.saturating_add(span(attrs, "colspan"));
+                            if width > MAX_TABLE_COLUMNS {
+                                break;
+                            }
+                        }
+                    }
                     columns = columns.max(width);
                 }
                 "th" | "caption" => named = true,
@@ -1343,13 +1349,14 @@ impl<'a> Emitter<'a> {
             }
             stack.extend(self.children(cur).map(|child| (child, child_in_pre)));
         }
-        let layout = if !content || (!named && (nested || listing)) {
+        let layout = if !content || columns > MAX_TABLE_COLUMNS || (!named && (nested || listing)) {
             Layout::Flow
         } else if !named && rows <= 2 && links >= 3 {
             Layout::Links
         } else {
             Layout::Data
         };
+        let columns = if layout == Layout::Data { columns } else { 0 };
         Table {
             layout,
             columns,
@@ -1796,5 +1803,25 @@ mod tests {
             !out.contains("| --- |"),
             "expected flow layout, not pipe table: {out}"
         );
+    }
+
+    #[test]
+    fn wide_colspan_table_degrades_to_flow_layout() {
+        let within = format!(
+            "<table><tr>{}</tr></table>",
+            "<th colspan=\"64\">c</th>".repeat(4)
+        );
+        assert!(md(&within).contains("| --- |"));
+
+        let wide = format!(
+            "<table><tr>{}</tr></table>",
+            "<th colspan=\"64\">cell</th>".repeat(20)
+        );
+        let out = md(&wide);
+        assert!(
+            !out.contains("| --- |"),
+            "table wider than MAX_TABLE_COLUMNS must degrade to flow layout"
+        );
+        assert!(out.contains("cell"), "{out}");
     }
 }

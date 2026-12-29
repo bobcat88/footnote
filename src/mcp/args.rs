@@ -126,9 +126,9 @@ pub(super) fn optional_text(args: &Value, key: &str, max: usize) -> Result<Optio
 pub(super) fn per_session_arg(args: &Value) -> Result<Option<usize>> {
     match args.get("per_session") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => match v.as_u64() {
-            Some(n) if n >= 1 => Ok(Some(n as usize)),
-            _ => bail!("`per_session` must be an integer >= 1"),
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if (1..=20).contains(&n) => Ok(Some(n)),
+            _ => bail!("`per_session` must be an integer from 1 to 20"),
         },
     }
 }

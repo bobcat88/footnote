@@ -435,6 +435,12 @@ pub(crate) fn remove_files(state: &Path, spec: &PluginSpec, blocked: bool) -> bo
     }
     let to = spec.binary_path(state);
     let dir = to.parent().map(Path::to_path_buf);
+    if dir
+        .as_deref()
+        .is_some_and(|d| footnote_core::no_links(d).is_err())
+    {
+        return false;
+    }
     remove_strays(state, spec);
     let mut removed = true;
     for name in spec.files() {
@@ -587,6 +593,7 @@ fn upgrade_installed_with(
 
 /// Replace an installed plugin's file, recorded hash and receipt with the release at `release_api_url`. Unlike an install,
 /// it never turns anything on: the GPU add-on keeps `library.embed_gpu` as it was and no hardware is probed.
+#[cfg(test)]
 fn upgrade_spec_cached(
     state: &Path,
     spec: &PluginSpec,
@@ -611,14 +618,7 @@ fn upgrade_spec(
 
 /// `footnote plugins upgrade`.
 pub fn upgrade_installed(state: &Path, yes: bool) -> Value {
-    if yes {
-        return refresh_after_update(state);
-    }
-    let ctx = Ctx::runtime();
-    let mut cache = ReleaseCache::default();
-    upgrade_installed_with(state, &catalog(), false, ctx.policy_file.clone(), |spec| {
-        upgrade_spec_cached(state, spec, &spec.release_api_url(), &ctx, &mut cache)
-    })
+    refresh_in(state, yes)
 }
 
 fn should_trigger_memory_backfill(upgraded: &[Value]) -> bool {
@@ -680,6 +680,7 @@ fn refresh_after_update_with(
     refresh_staged_with(
         state,
         specs,
+        true,
         policy_file,
         workers_running,
         restart_workers,
@@ -693,9 +694,11 @@ fn refresh_after_update_with(
 
 /// Upgrade the due plugins. When workers have to stop, every file is fetched and checked first, and workers keep running if
 /// nothing that needs them stopped could be staged.
+#[allow(clippy::too_many_arguments)]
 fn refresh_staged_with(
     state: &Path,
     specs: &[PluginSpec],
+    yes: bool,
     policy_file: Option<PathBuf>,
     workers_running: impl FnOnce(&Path) -> bool,
     mut restart_workers: impl FnMut(&Path) -> Result<Value>,
@@ -713,14 +716,18 @@ fn refresh_staged_with(
         })
         .collect();
     if due_specs.is_empty() {
-        return upgrade_installed_with(state, specs, true, policy_file, |s| run(s, Step::Install));
+        return upgrade_installed_with(state, specs, yes, policy_file, |s| run(s, Step::Install));
     }
     let allowed: Vec<&PluginSpec> = due_specs
         .into_iter()
         .filter(|s| {
-            policy_rule(s, policy_file.clone())
-                .and_then(|rule| ensure_allowed(s, rule.as_ref()))
-                .is_ok()
+            let Ok(rule) = policy_rule(s, policy_file.clone()) else {
+                return false;
+            };
+            if ensure_allowed(s, rule.as_ref()).is_err() {
+                return false;
+            }
+            yes || rule.is_some_and(|r| r.action == PluginPolicyAction::PreApprove)
         })
         .collect();
     let mut unstaged = std::collections::HashMap::new();
@@ -740,7 +747,7 @@ fn refresh_staged_with(
                 Some(restart_workers(state).unwrap_or_else(|e| json!({"error": format!("{e:#}")})));
         }
     }
-    let mut out = upgrade_installed_with(state, specs, true, policy_file, |spec| {
+    let mut out = upgrade_installed_with(state, specs, yes, policy_file, |spec| {
         match unstaged.remove(spec.id) {
             Some(error) => Err(anyhow::anyhow!(error)),
             None => run(spec, Step::Install),
@@ -762,11 +769,16 @@ fn refresh_staged_with(
 /// Never installs plugins that were not already installed; still enforces company policy,
 /// pinned Ed25519 signatures, SHA-256 checksums, and signed manifests.
 pub fn refresh_after_update(state: &Path) -> Value {
+    refresh_in(state, true)
+}
+
+fn refresh_in(state: &Path, yes: bool) -> Value {
     let ctx = Ctx::runtime();
     let mut refresh = Refresh::default();
     refresh_staged_with(
         state,
         &catalog(),
+        yes,
         ctx.policy_file.clone(),
         crate::gpu::workers_running,
         crate::gpu::restart_workers,
@@ -856,6 +868,7 @@ mod hardening_tests {
         let out = refresh_staged_with(
             &state,
             std::slice::from_ref(&spec),
+            true,
             ctx.policy_file.clone(),
             |_| true,
             |_| {
@@ -894,6 +907,7 @@ mod hardening_tests {
         let out = refresh_staged_with(
             &state,
             std::slice::from_ref(&spec),
+            true,
             ctx.policy_file.clone(),
             |_| true,
             |_| panic!("workers must not stop before the files are here"),
@@ -936,6 +950,99 @@ mod hardening_tests {
             !(removed && left),
             "a link still there was reported removed"
         );
+    }
+
+    #[test]
+    fn linked_plugin_dir_is_not_traversed_on_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let spec = spec("1.0.0");
+        let bin = outside.join(spec.asset_name);
+        let stray = outside.join("libstray.so");
+        let receipt = outside.join("installed.json");
+        std::fs::write(&bin, b"keep-bin").unwrap();
+        std::fs::write(&stray, b"keep-stray").unwrap();
+        std::fs::write(&receipt, b"{}").unwrap();
+
+        let plugins = footnote_core::state::plugins_dir(&state);
+        std::fs::create_dir_all(&plugins).unwrap();
+        let link = plugins.join(spec.id);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+
+        assert!(!remove_files(&state, &spec, false));
+        remove_strays(&state, &spec);
+        forget_receipt(&state, spec.id);
+        assert!(bin.is_file(), "binary inside linked dir was deleted");
+        assert!(stray.is_file(), "stray inside linked dir was deleted");
+        assert!(receipt.is_file(), "receipt inside linked dir was deleted");
+    }
+
+    #[test]
+    fn pre_approved_upgrade_without_yes_stages_restarts_and_backfills() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let policy = dir.path().join("policy.json");
+        std::fs::write(
+            &policy,
+            json!({
+                "plugins": {
+                    "gguf-runtime": { "action": "pre_approve" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let spec = PluginSpec {
+            id: "gguf-runtime",
+            ..spec("2.0.0")
+        };
+        std::fs::create_dir_all(receipt::plugin_dir(&state, spec.id)).unwrap();
+        std::fs::write(spec.binary_path(&state), b"old-main").unwrap();
+
+        let events = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let out = refresh_staged_with(
+            &state,
+            std::slice::from_ref(&spec),
+            false,
+            Some(policy),
+            |_| true,
+            |_| {
+                events.borrow_mut().push("restart");
+                Ok(json!({"stopped": 1}))
+            },
+            |_, step| {
+                events.borrow_mut().push(match step {
+                    Step::Stage => "stage",
+                    Step::Install => "install",
+                });
+                Ok(json!({"ok": true}))
+            },
+            |_| {
+                events.borrow_mut().push("backfill");
+                true
+            },
+        );
+        assert_eq!(
+            *events.borrow(),
+            vec!["stage", "restart", "install", "backfill"],
+            "{out}"
+        );
+        assert_eq!(out["upgraded"][0]["id"], "gguf-runtime", "{out}");
+        assert_eq!(out["workers_restarted"]["stopped"], 1, "{out}");
+        assert_eq!(out["memory_backfill_started"], true, "{out}");
     }
 
     #[cfg(windows)]

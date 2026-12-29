@@ -483,6 +483,9 @@ pub(super) fn discover_seeds(
         concurrency,
         max_pages,
     } = limits;
+    let llms_cap = max_pages
+        .saturating_mul(INVENTORY_SEEDS_PER_PAGE)
+        .min(MAX_SITEMAP_URLS);
     let mut quarantined: Vec<QuarantinedPage> = Vec::new();
     let mut seeds = Vec::new();
     let mut llms_base = normalize(start.clone());
@@ -517,6 +520,8 @@ pub(super) fn discover_seeds(
             markdown_links(&page.last, &clean_txt)
                 .into_iter()
                 .map(normalize)
+                .filter(|url| guard.in_scope(url))
+                .take(llms_cap)
                 .collect(),
             None,
         ))
@@ -561,8 +566,10 @@ pub(super) fn discover_seeds(
             quarantined.push(quarantine);
             continue;
         }
-        via_llms += found.len();
-        seeds.extend(found);
+        let room = llms_cap.saturating_sub(via_llms);
+        let before = seeds.len();
+        seeds.extend(found.into_iter().take(room));
+        via_llms += seeds.len() - before;
     }
     let via_sitemap = from_sitemap.len();
     seeds.extend(landing);
@@ -679,5 +686,103 @@ mod robots_cap_tests {
             .data(vec![0xe9; 64]);
         let text = read_capped_text(&mut body, 16).expect("capped read succeeds");
         assert_eq!(text.chars().count(), 16);
+    }
+}
+
+#[cfg(test)]
+mod llms_cap_tests {
+    use super::{INVENTORY_SEEDS_PER_PAGE, SeedLimits, discover_seeds};
+    use std::io::{Read, Write};
+    use url::Url;
+
+    #[test]
+    fn llms_txt_filters_out_of_scope_and_caps_total_seeds() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut docs_body =
+            String::from("- [Out](https://other.example/spam)\n- [Root](/outside)\n");
+        for i in 0..30 {
+            docs_body.push_str(&format!("- [Doc {i}](/docs/p{i}.md)\n"));
+        }
+        let mut root_body = String::new();
+        for i in 0..30 {
+            root_body.push_str(&format!("- [RootDoc {i}](/docs/r{i}.md)\n"));
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let _ = listener.set_nonblocking(true);
+            while !server_stop.load(std::sync::atomic::Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if server_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if n == 0 {
+                    continue;
+                }
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let reply = if path == "/docs/llms.txt" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{docs_body}",
+                        docs_body.len()
+                    )
+                } else if path == "/llms.txt" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{root_body}",
+                        root_body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let agent = ureq::Agent::config_builder().build().into();
+        let start = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
+        let max_pages = 3;
+        let expected_cap = max_pages * INVENTORY_SEEDS_PER_PAGE;
+        let found = discover_seeds(
+            &agent,
+            &start,
+            None,
+            true,
+            None,
+            SeedLimits {
+                delay: None,
+                concurrency: 1,
+                max_pages,
+            },
+            None,
+        );
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(found.via_llms, expected_cap);
+        assert!(
+            found
+                .seeds
+                .iter()
+                .all(|u| u.host_str() == Some("127.0.0.1") && u.path().starts_with("/docs/")),
+            "out-of-scope llms.txt links leaked into seeds: {:?}",
+            found.seeds
+        );
     }
 }

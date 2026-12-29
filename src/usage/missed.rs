@@ -187,7 +187,7 @@ impl MissedCall {
 const MISSED_MAX_PENDING: usize = 256;
 
 /// What `gain --missed` keeps for one transcript between runs, resumed like the token index (`read_delta`).
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct MissedFileState {
     pub(super) offset: u64,
     pub(super) head: String,
@@ -195,6 +195,10 @@ pub(super) struct MissedFileState {
     pub(super) mtime_secs: Option<i64>,
     #[serde(default)]
     pub(super) mtime_ns: Option<u32>,
+    /// True when the previous read stopped inside an oversized line without a newline, so the
+    /// next read discards bytes up to and including the next `\n`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) discarding_line: bool,
     /// The last date seen, which dates the calls of later lines that carry none.
     #[serde(default)]
     pub(super) date: String,
@@ -214,6 +218,18 @@ impl DeltaState for MissedFileState {
             mtime_secs: &mut self.mtime_secs,
             mtime_ns: &mut self.mtime_ns,
         }
+    }
+    fn supports_discard(&self) -> bool {
+        true
+    }
+    fn discarding_line(&self) -> bool {
+        self.discarding_line
+    }
+    fn set_discarding_line(&mut self, discarding: bool) {
+        self.discarding_line = discarding;
+    }
+    fn stage(&self) -> Option<Self> {
+        Some(self.clone())
     }
 }
 
@@ -1390,5 +1406,70 @@ mod bound_tests {
         .unwrap();
         assert_eq!(cache.format, MISSED_FORMAT);
         assert_eq!(cache.rules_version, "rules-v2");
+    }
+
+    #[test]
+    fn missed_file_state_discards_oversized_line_and_stages_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("longline.jsonl");
+        let long = "x".repeat(40);
+        std::fs::write(&path, &long).unwrap();
+
+        let mut st = MissedFileState::default();
+        assert!(st.supports_discard());
+        assert!(!st.discarding_line());
+        let default_json = serde_json::to_string(&st).unwrap();
+        assert!(!default_json.contains("discarding_line"));
+
+        let legacy: MissedFileState = serde_json::from_str(r#"{"offset":0,"head":""}"#).unwrap();
+        assert!(!legacy.discarding_line);
+
+        let mut lines = Vec::new();
+        let (b1, c1) = super::super::delta::read_delta_with_limit(&path, &mut st, 16, 8, |l, _| {
+            lines.push(String::from_utf8_lossy(l).into_owned());
+        })
+        .unwrap();
+        let (b2, c2) = super::super::delta::read_delta_with_limit(&path, &mut st, 16, 8, |l, _| {
+            lines.push(String::from_utf8_lossy(l).into_owned());
+        })
+        .unwrap();
+        let (b3, c3) = super::super::delta::read_delta_with_limit(&path, &mut st, 16, 8, |l, _| {
+            lines.push(String::from_utf8_lossy(l).into_owned());
+        })
+        .unwrap();
+        assert_eq!((b1, b2, b3), (16, 16, 8));
+        assert!(c1 && c2 && c3);
+        assert_eq!(st.offset, 40);
+        assert!(st.discarding_line);
+        assert!(lines.is_empty());
+
+        // `stage()` returns an independent clone so incremental errors cannot mutate caller state.
+        let mut staged = st.stage().expect("MissedFileState supports staging");
+        assert_eq!(staged.offset, st.offset);
+        assert_eq!(staged.head, st.head);
+        assert_eq!(staged.discarding_line, st.discarding_line);
+        staged.offset = 999;
+        staged.discarding_line = false;
+        staged.date = "2099-01-01".into();
+        assert_eq!(st.offset, 40);
+        assert!(st.discarding_line);
+        assert!(st.date.is_empty());
+
+        // Persisting retains `discarding_line`; appending suffix + `\n` + valid line skips suffix.
+        let encoded = serde_json::to_vec(&st).unwrap();
+        let mut reloaded: MissedFileState = serde_json::from_slice(&encoded).unwrap();
+        assert!(reloaded.discarding_line);
+        let appended = format!("{long}suffix\n{{\"ok\":1}}\n");
+        std::fs::write(&path, &appended).unwrap();
+        let (b4, c4) =
+            super::super::delta::read_delta_with_limit(&path, &mut reloaded, 16, 8, |l, _| {
+                lines.push(String::from_utf8_lossy(l).into_owned());
+            })
+            .unwrap();
+        assert_eq!(b4, 16);
+        assert!(c4);
+        assert_eq!(reloaded.offset, appended.len() as u64);
+        assert!(!reloaded.discarding_line);
+        assert_eq!(lines, vec![r#"{"ok":1}"#]);
     }
 }

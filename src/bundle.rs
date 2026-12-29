@@ -188,7 +188,7 @@ pub fn bundle(
 ) -> Result<Value> {
     let (site, version, db) = docs::find_entry(state, library, version)?;
     let _lock = crate::docs::lock_entry(&db)?;
-    let lic: Licence = std::fs::read(docs::licence_sidecar(&db))
+    let lic: Licence = footnote_core::bounded_read(&docs::licence_sidecar(&db))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(|l: &Licence| !l.name.trim().is_empty())

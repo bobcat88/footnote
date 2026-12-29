@@ -101,9 +101,17 @@ pub(super) fn toml_lock(text: &str, lock: &mut HashMap<String, Vec<String>>, py:
             }
         }
     };
+    let mut in_package = false;
     for line in text.lines() {
-        if line.starts_with("[[package]]") {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
             flush(&mut name, &mut version);
+            in_package = true;
+        } else if trimmed.starts_with('[') {
+            flush(&mut name, &mut version);
+            in_package = false;
+        } else if !in_package {
+            continue;
         } else if let Some(v) = line.strip_prefix("name = ") {
             name = Some(v.trim().trim_matches('"').into());
         } else if let Some(v) = line.strip_prefix("version = ") {
@@ -431,4 +439,36 @@ pub(super) fn from_manifests_with(root: &Path, mode: LockMode) -> Libs {
         }
     }
     libs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_lock_ignores_subtables_and_trailing_tables() {
+        let text = concat!(
+            "name = \"preamble\"\n",
+            "version = \"0.0.0\"\n",
+            "[[package]]\n",
+            "name = \"serde\"\n",
+            "version = \"1.0.210\"\n",
+            "[package.metadata]\n",
+            "name = \"wrong\"\n",
+            "version = \"9.9.9\"\n",
+            "[[package]]\n",
+            "name = \"anyhow\"\n",
+            "version = \"1.0.86\"\n",
+            "[metadata]\n",
+            "name = \"trailing\"\n",
+            "version = \"0.0.1\"\n",
+        );
+        let mut lock = HashMap::new();
+        toml_lock(text, &mut lock, false);
+        assert_eq!(lock.get("serde"), Some(&vec!["1.0.210".to_string()]));
+        assert_eq!(lock.get("anyhow"), Some(&vec!["1.0.86".to_string()]));
+        assert!(!lock.contains_key("preamble"));
+        assert!(!lock.contains_key("wrong"));
+        assert!(!lock.contains_key("trailing"));
+    }
 }

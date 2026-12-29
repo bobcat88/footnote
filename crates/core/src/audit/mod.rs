@@ -514,13 +514,9 @@ impl Audit {
                 let meta = file
                     .metadata()
                     .with_context(|| format!("stat audit log {}", path.display()))?;
-                if meta.len() == 0 {
-                    (file, AuditHead::default(), 0)
-                } else {
-                    let (head, verified_len) =
-                        verify_and_prepare_existing(&mut file, path, key.as_deref(), &meta)?;
-                    (file, head, verified_len)
-                }
+                let (head, verified_len) =
+                    verify_and_prepare_existing(&mut file, path, key.as_deref(), &meta)?;
+                (file, head, verified_len)
             }
         };
         let meta = file
@@ -764,5 +760,40 @@ impl Audit {
             result_sha256,
             mac,
         })
+    }
+}
+
+#[cfg(test)]
+mod open_once_regression_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_open_on_missing_log_verifies_and_chains_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.jsonl");
+        let key = vec![0x61; 32];
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    let mut audit = Audit::open(&path, Some(key)).unwrap();
+                    audit
+                        .append(
+                            &format!("s{i}"),
+                            "tool",
+                            &json!({"i": i}),
+                            true,
+                            &json!({}),
+                            1,
+                        )
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(verify(&path, Some(&key)).unwrap().0, 8);
     }
 }

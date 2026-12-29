@@ -269,6 +269,52 @@ fn arity(fd: Node, src: &[u8]) -> (Option<usize>, Option<usize>) {
     }
 }
 
+/// Adjust a plain top-level array parameter declarator (`int[]`, `int[3]`, `decltype(x)[3]`) to a pointer
+/// (`int*`, `decltype(x)*`, `[dcl.fct]/5`), preserving parenthesized reference/pointer-to-array bounds
+/// such as `int(&)[3]` and `int(*)[3]`.
+pub(super) fn is_paren_ptr_or_ref_before_array(prefix: &str) -> bool {
+    let Some(body) = prefix.strip_suffix(')') else {
+        return false;
+    };
+    let mut depth = 1usize;
+    for (i, b) in body.bytes().enumerate().rev() {
+        match b {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    let before = &body[..i];
+                    if before.ends_with("decltype") || before.ends_with("typeof") {
+                        return false;
+                    }
+                    let inner = &body[i + 1..];
+                    return inner.starts_with('&')
+                        || inner.starts_with('*')
+                        || inner.contains("::*");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn strip_top_level_array_suffix(t: &str) -> Option<&str> {
+    let open = t.rfind('[')?;
+    let prefix = &t[..open];
+    (t.ends_with(']')
+        && !t[open + 1..t.len() - 1].contains('[')
+        && !is_paren_ptr_or_ref_before_array(prefix))
+    .then_some(prefix)
+}
+
+fn adjust_array_param(s: String) -> String {
+    if let Some(prefix) = strip_top_level_array_suffix(&s) {
+        return format!("{prefix}*");
+    }
+    s
+}
+
 /// Compact type string of a parameter or variable declaration (`const char* x` -> `"constchar*"`).
 fn compact_param_type(p: Node, src: &[u8]) -> String {
     let mut end = p.end_byte();
@@ -283,9 +329,11 @@ fn compact_param_type(p: Node, src: &[u8]) -> String {
         at = nm.end_byte();
     }
     t.push_str(&String::from_utf8_lossy(&src[at..end.max(at)]));
-    t.chars()
+    let compact: String = t
+        .chars()
         .filter(|c| !c.is_whitespace() && *c != '=')
-        .collect()
+        .collect();
+    adjust_array_param(compact)
 }
 
 /// Compact type string of a declaration/field/parameter from its `type` node and declarator wrappers.
@@ -301,7 +349,8 @@ fn compact_decl_type(holder: Node, decl: Option<Node>, src: &[u8]) -> Option<Str
     let mut cur = decl;
     while let Some(d) = cur {
         match d.kind() {
-            "pointer_declarator" | "array_declarator" => out.push('*'),
+            "pointer_declarator" => out.push('*'),
+            "array_declarator" => out.push_str("[]"),
             "reference_declarator" => {
                 if text(d, src).trim_start().starts_with("&&") {
                     out.push_str("&&");
@@ -519,10 +568,25 @@ fn spec_of(e: Node, src: &[u8], cx: &Ctx, depth: u8) -> Option<Spec> {
             }
             Some((Base::Type(owner?), vec![Step::Field(name.into())]))
         }
-        "parenthesized_expression" | "pointer_expression" | "subscript_expression" => again(
+        "parenthesized_expression" | "pointer_expression" => again(
             e.child_by_field_name("argument")
                 .or_else(|| e.named_child(0))?,
         ),
+        "subscript_expression" => {
+            let (b, s) = again(
+                e.child_by_field_name("argument")
+                    .or_else(|| e.named_child(0))?,
+            )?;
+            if s.is_empty()
+                && let Base::Type(t) = &b
+            {
+                let q = super::strip_const(t).0.trim_start_matches("::");
+                if q == "std" || q.starts_with("std::") {
+                    return None;
+                }
+            }
+            Some((b, s))
+        }
         "unary_expression" => None,
         "field_expression" => {
             let (b, mut s) = again(e.child_by_field_name("argument")?)?;
@@ -847,6 +911,11 @@ pub(in crate::ts) fn extract(
                         Some(p) => format!("{p}::{name}"),
                         None => name.clone(),
                     };
+                    let ns_key = if cx.ns.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{}::{key}", cx.ns.join("::"))
+                    };
                     if let Some(id) = id {
                         let (owner, short_name) = match key.rsplit_once("::") {
                             Some((o, s)) => (Some(o.to_string()), s.to_string()),
@@ -866,7 +935,7 @@ pub(in crate::ts) fn extract(
                         bases.extend(k.named_children(&mut cc).filter_map(|b| type_name(b, src)));
                     }
                     if !bases.is_empty() {
-                        supers.entry(key.clone()).or_default().extend(bases);
+                        supers.entry(ns_key.clone()).or_default().extend(bases);
                     }
                     if let Some(body) = n.child_by_field_name("body") {
                         let mut c = body.walk();
@@ -890,14 +959,14 @@ pub(in crate::ts) fn extract(
                                     );
                                     def.ns = cx.ns.join("::");
                                     out.defs.push(def);
-                                    let key = (key.clone(), text(id, src).to_string());
-                                    field_names.insert(key.clone());
+                                    let fkey = (ns_key.clone(), text(id, src).to_string());
+                                    field_names.insert(fkey.clone());
                                     if let Some(rt) = compact_decl_type(f, Some(d), src) {
-                                        facts.raw_fields.insert(key.clone(), rt);
+                                        facts.raw_fields.insert(fkey.clone(), rt);
                                     }
                                     if let Some(t) = &ty {
                                         fields
-                                            .entry(key)
+                                            .entry(fkey)
                                             .or_default()
                                             .push(FieldSpec::Explicit(t.clone()));
                                     }
@@ -1257,7 +1326,45 @@ fn record_call_args(facts: &mut Facts, call: &Call, args_node: Node<'_>, src: &[
     }
 }
 
-/// Compact type string for an argument expression, used to disambiguate overloaded calls.
+/// Strip `@lval:`/`@rval:` tags, returning `None` for symbolic deferred tags (`@field:`, `@addr:`, `@mcall:`).
+fn qualify_const_member(t: &str, is_const: bool) -> String {
+    if !is_const {
+        return format!("@lval:{t}");
+    }
+    let arr_pos = t.find("[]").unwrap_or(t.len());
+    let (elem, arr_suffix) = t.split_at(arr_pos);
+    if elem.ends_with('*') {
+        format!("@lval:{elem}const{arr_suffix}")
+    } else if elem.ends_with("const") || elem.starts_with("const") {
+        format!("@lval:{t}")
+    } else {
+        format!("@lval:const{t}")
+    }
+}
+
+fn strip_deref_elem(t: &str) -> Option<&str> {
+    t.strip_suffix("[]")
+        .or_else(|| t.trim_end_matches("const").strip_suffix('*'))
+}
+
+fn plain_type(raw: &str) -> Option<&str> {
+    let t = raw
+        .strip_prefix("@lval:")
+        .or_else(|| raw.strip_prefix("@rval:"))
+        .unwrap_or(raw);
+    (!t.starts_with('@')).then_some(t)
+}
+
+fn tag_cast_type(t: String) -> String {
+    if t.ends_with('&') && !t.ends_with("&&") {
+        format!("@lval:{t}")
+    } else {
+        format!("@rval:{t}")
+    }
+}
+
+/// Compact type string for an argument expression, prefixed with `@lval:` or `@rval:` when known,
+/// used to disambiguate overloaded calls.
 fn arg_type(
     arg: Node,
     src: &[u8],
@@ -1275,38 +1382,76 @@ fn arg_type(
             .map(super::last_segment)
     };
     match arg.kind() {
-        "string_literal" | "concatenated_string" => Some("constchar*".into()),
-        "char_literal" => Some("char".into()),
-        "true" | "false" => Some("bool".into()),
-        "null" => Some("nullptr".into()),
+        "string_literal" | "concatenated_string" => Some("@rval:constchar*".into()),
+        "char_literal" => Some("@rval:char".into()),
+        "true" | "false" => Some("@rval:bool".into()),
+        "null" => Some("@rval:nullptr".into()),
         "number_literal" => {
             let s = text(arg, src);
-            if !s.starts_with("0x")
+            let ty = if !s.starts_with("0x")
                 && !s.starts_with("0X")
                 && (s.contains('.') || s.contains('e') || s.contains('E'))
             {
-                Some(if s.ends_with('f') || s.ends_with('F') {
-                    "float".into()
+                if s.ends_with('f') || s.ends_with('F') {
+                    "float"
                 } else {
-                    "double".into()
-                })
+                    "double"
+                }
             } else if s.ends_with("ull")
                 || s.ends_with("ULL")
                 || s.ends_with("llu")
                 || s.ends_with("LLU")
             {
-                Some("uint64_t".into())
+                "uint64_t"
             } else if s.ends_with("ll") || s.ends_with("LL") {
-                Some("int64_t".into())
+                "int64_t"
             } else if s.ends_with('u') || s.ends_with('U') || s.ends_with("ul") || s.ends_with("UL")
             {
-                Some("unsigned".into())
+                "unsigned"
             } else {
-                Some("int".into())
-            }
+                "int"
+            };
+            Some(format!("@rval:{ty}"))
         }
-        "this" => owner_last().map(|o| format!("{o}*")),
+        "this" => owner_last().map(|o| {
+            if cx.func.as_ref().is_some_and(|f| f.konst) {
+                format!("@rval:const{o}*")
+            } else {
+                format!("@rval:{o}*")
+            }
+        }),
         "parenthesized_expression" => arg_type(arg.named_child(0)?, src, cx, raw_fields, depth + 1),
+        "subscript_expression" => {
+            let arr = arg.child_by_field_name("argument")?;
+            let raw = arg_type(arr, src, cx, raw_fields, depth + 1)?;
+            let elem = strip_deref_elem(plain_type(&raw)?)?;
+            Some(format!("@lval:{elem}"))
+        }
+        "field_expression" => {
+            let obj = arg.child_by_field_name("argument")?;
+            let field = text(last_name(arg.child_by_field_name("field")?)?, src);
+            let obj_raw = arg_type(obj, src, cx, raw_fields, depth + 1)?;
+            let obj_inner = plain_type(&obj_raw)?;
+            let obj_is_const = obj_inner.starts_with("const")
+                || obj_inner
+                    .trim_end_matches('*')
+                    .trim_end_matches('&')
+                    .ends_with("const");
+            let obj_ty = obj_inner
+                .trim_end_matches('*')
+                .trim_end_matches('&')
+                .trim_end_matches("const")
+                .trim_start_matches("const");
+            let key_o = if cx.ns.is_empty() {
+                obj_ty.to_string()
+            } else {
+                format!("{}::{obj_ty}", cx.ns.join("::"))
+            };
+            raw_fields
+                .get(&(key_o, field.to_string()))
+                .or_else(|| raw_fields.get(&(obj_ty.to_string(), field.to_string())))
+                .map(|t| qualify_const_member(t, obj_is_const))
+        }
         "pointer_expression" => {
             let op = arg
                 .child_by_field_name("operator")
@@ -1316,24 +1461,21 @@ fn arg_type(
                 .child_by_field_name("argument")
                 .or_else(|| arg.named_child(0))?;
             if op == "*" {
-                if inner.kind() == "this" {
-                    return owner_last().map(String::from);
-                }
-                let t = arg_type(inner, src, cx, raw_fields, depth + 1)?;
-                t.strip_suffix('*').map(String::from)
+                let raw = arg_type(inner, src, cx, raw_fields, depth + 1)?;
+                strip_deref_elem(plain_type(&raw)?).map(|t| format!("@lval:{t}"))
             } else if op == "&" {
                 if inner.kind() == "identifier" {
                     let name = text(inner, src);
                     if let Some(t) = cx.func.as_ref().and_then(|f| f.raw_locals.get(name)) {
-                        return Some(format!("{t}*"));
+                        return Some(format!("@rval:{t}*"));
                     }
                     if cx.func.as_ref().and_then(|f| f.owner.as_ref()).is_some() {
                         return Some(format!("@addr:{name}"));
                     }
                     return None;
                 }
-                let t = arg_type(inner, src, cx, raw_fields, depth + 1)?;
-                Some(format!("{t}*"))
+                let raw = arg_type(inner, src, cx, raw_fields, depth + 1)?;
+                Some(format!("@rval:{}*", plain_type(&raw)?))
             } else {
                 None
             }
@@ -1341,17 +1483,28 @@ fn arg_type(
         "identifier" => {
             let name = text(arg, src);
             if let Some(t) = cx.func.as_ref().and_then(|f| f.raw_locals.get(name)) {
-                return Some(t.clone());
+                return Some(format!("@lval:{t}"));
             }
             if let Some(o) = cx.func.as_ref().and_then(|f| f.owner.as_deref()) {
-                if let Some(t) = raw_fields.get(&(o.to_string(), name.to_string())) {
-                    return Some(t.clone());
+                let key_o = if cx.ns.is_empty() {
+                    o.to_string()
+                } else {
+                    format!("{}::{o}", cx.ns.join("::"))
+                };
+                if let Some(t) = raw_fields.get(&(key_o, name.to_string())) {
+                    return Some(qualify_const_member(
+                        t,
+                        cx.func.as_ref().is_some_and(|f| f.konst),
+                    ));
                 }
                 return Some(format!("@field:{name}"));
             }
             None
         }
-        "cast_expression" => compact_decl_type(arg.child_by_field_name("type")?, None, src),
+        "cast_expression" => {
+            let t = compact_decl_type(arg.child_by_field_name("type")?, None, src)?;
+            Some(tag_cast_type(t))
+        }
         "call_expression" => {
             let f = arg.child_by_field_name("function")?;
             match f.kind() {
@@ -1365,16 +1518,18 @@ fn arg_type(
                             .child_by_field_name("arguments")?
                             .named_child(0)
                             .filter(|a| a.kind() == "type_descriptor")?;
-                        return compact_decl_type(td, td.child_by_field_name("declarator"), src);
+                        let t = compact_decl_type(td, td.child_by_field_name("declarator"), src)?;
+                        return Some(tag_cast_type(t));
                     }
                     None
                 }
-                "primitive_type" | "sized_type_specifier" => Some(
+                "primitive_type" | "sized_type_specifier" => Some(format!(
+                    "@rval:{}",
                     text(f, src)
                         .chars()
                         .filter(|c| !c.is_whitespace())
-                        .collect(),
-                ),
+                        .collect::<String>()
+                )),
                 "identifier" | "type_identifier" => {
                     let t = text(f, src);
                     matches!(
@@ -1389,7 +1544,7 @@ fn arg_type(
                             | "uint64_t"
                             | "size_t"
                     )
-                    .then(|| t.to_string())
+                    .then(|| format!("@rval:{t}"))
                 }
                 "field_expression" => {
                     let m = last_name(f.child_by_field_name("field")?)?;
@@ -1524,5 +1679,309 @@ mod tests {
         let _ = function_declarator(decl);
         let _ = last_name(decl);
         let _ = type_name(decl, src.as_bytes());
+    }
+
+    #[test]
+    fn arg_type_tags_value_categories_for_locals_literals_deref_subscript_and_addr() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_c::LANGUAGE.into())
+            .unwrap();
+        let src = "void g(int x, int *p, const int *cp) { f(x, 1, \"hi\", *p, *cp, p[0], &x, (x), (int)x); }";
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let body = tree
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .child_by_field_name("body")
+            .unwrap();
+        let call = body.named_child(0).unwrap().named_child(0).unwrap();
+        let args = call.child_by_field_name("arguments").unwrap();
+        let mut raw_locals = FxHashMap::default();
+        raw_locals.insert("x".into(), "int".into());
+        raw_locals.insert("p".into(), "int*".into());
+        raw_locals.insert("cp".into(), "constint*".into());
+        let cx = Ctx {
+            classes: Vec::new(),
+            func: Some(Rc::new(Func {
+                owner: None,
+                konst: false,
+                locals: FxHashMap::default(),
+                raw_locals,
+            })),
+            anon: false,
+            ns: Vec::new(),
+        };
+        let raw_fields = FxHashMap::default();
+        let mut ac = args.walk();
+        let got: Vec<Option<String>> = args
+            .named_children(&mut ac)
+            .map(|a| arg_type(a, src.as_bytes(), &cx, &raw_fields, 0))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Some("@lval:int".into()),
+                Some("@rval:int".into()),
+                Some("@rval:constchar*".into()),
+                Some("@lval:int".into()),
+                Some("@lval:constint".into()),
+                Some("@lval:int".into()),
+                Some("@rval:int*".into()),
+                Some("@lval:int".into()),
+                Some("@rval:int".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn const_method_this_and_deref_this_select_const_ref_overload() {
+        let Some(lang) = crate::ts::cpp_plugin::language() else {
+            eprintln!("SKIP: lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
+            return;
+        };
+        let src = "\
+void g(int& x) { (void)x; }
+void g(const int& x) { (void)x; }
+struct X {
+    int value;
+    int* p;
+    int a[3];
+    int* pa[3];
+    void f() const {
+        g(this->value);
+        g((*this).value);
+        g(value);
+        g(*this->p);
+        g(this->p[0]);
+        g(*p);
+        g(this->a[0]);
+        g(a[0]);
+        g(*this->pa[0]);
+    }
+    void m() {
+        g(this->value);
+        g((*this).value);
+        g(value);
+        g(a[0]);
+    }
+};
+";
+        let mut parser = Parser::new();
+        parser.set_language(&lang).unwrap();
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let mut facts = FileFacts::default();
+        let mut fields = FxHashMap::default();
+        let mut field_names = FxHashSet::default();
+        let mut supers = FxHashMap::default();
+        extract(
+            tree.root_node(),
+            src.as_bytes(),
+            &mut facts,
+            &mut fields,
+            &mut field_names,
+            &mut supers,
+        );
+        let files = vec![("a.cpp".to_string(), crate::ts::Lang::Cpp, Vec::new())];
+        for d in &mut facts.defs {
+            d.file = 0;
+        }
+        let mut cpp = FxHashMap::default();
+        if let Some(f) = facts.cpp.take() {
+            cpp.insert(0, *f);
+        }
+        let calls = facts.calls;
+        let loaded = crate::ts::Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = crate::ts::Extracted {
+            defs: facts.defs,
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: field_names.into_iter().map(|(c, f)| (0, c, f)).collect(),
+            supers: supers.into_iter().map(|(k, v)| ((0, k), v)).collect(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        super::super::finish(&mut x.defs, &loaded.files);
+        let tables = crate::ts::resolve::Tables::new(&loaded, &x);
+        let ix = super::super::Index::new(&tables);
+        let seen = FxHashSet::default();
+        let mut g_calls: Vec<(i32, String)> = calls
+            .into_iter()
+            .filter(|c| c.name == "g")
+            .map(|mut c| {
+                c.file = 0;
+                let hit = ix.targets(&c, &seen);
+                assert_eq!(
+                    hit.len(),
+                    1,
+                    "call at line {} did not resolve uniquely",
+                    c.range[0]
+                );
+                (c.range[0], x.defs[hit[0].0].overload.clone())
+            })
+            .collect();
+        g_calls.sort_by_key(|(line, _)| *line);
+        assert_eq!(
+            g_calls,
+            vec![
+                (8, "(constint&)".into()),
+                (9, "(constint&)".into()),
+                (10, "(constint&)".into()),
+                (11, "(int&)".into()),
+                (12, "(int&)".into()),
+                (13, "(int&)".into()),
+                (14, "(constint&)".into()),
+                (15, "(constint&)".into()),
+                (16, "(int&)".into()),
+                (19, "(int&)".into()),
+                (20, "(int&)".into()),
+                (21, "(int&)".into()),
+                (22, "(int&)".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn array_param_is_lvalue_ptr_and_sized_array_param_adjusts_end_to_end() {
+        let Some(lang) = crate::ts::cpp_plugin::language() else {
+            eprintln!("SKIP: lang-cpp plugin unavailable");
+            return;
+        };
+        let src = "\
+void f(int*&) {}
+void f(int*&&) {}
+void ref_arr(int (&a)[3]) {}
+void ref_arr(int (&a)[4]) {}
+void g(int[3]) {}
+void g(const void*) {}
+void h(int*) {}
+void h(const void*) {}
+void relay(int a[]) {
+    f(a);
+}
+void local() {
+    int a[3];
+    const int ca[3] = {1, 2, 3};
+    f(a);
+    g(a);
+    h(ca);
+}
+";
+        let mut parser = Parser::new();
+        parser.set_language(&lang).unwrap();
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let mut facts = FileFacts::default();
+        let mut fields = FxHashMap::default();
+        let mut field_names = FxHashSet::default();
+        let mut supers = FxHashMap::default();
+        extract(
+            tree.root_node(),
+            src.as_bytes(),
+            &mut facts,
+            &mut fields,
+            &mut field_names,
+            &mut supers,
+        );
+        let files = vec![("a.cpp".to_string(), crate::ts::Lang::Cpp, Vec::new())];
+        for d in &mut facts.defs {
+            d.file = 0;
+        }
+        let mut cpp = FxHashMap::default();
+        if let Some(f) = facts.cpp.take() {
+            cpp.insert(0, *f);
+        }
+        let calls = facts.calls;
+        let loaded = crate::ts::Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = crate::ts::Extracted {
+            defs: facts.defs,
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: field_names.into_iter().map(|(c, f)| (0, c, f)).collect(),
+            supers: supers.into_iter().map(|(k, v)| ((0, k), v)).collect(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        super::super::finish(&mut x.defs, &loaded.files);
+        let tables = crate::ts::resolve::Tables::new(&loaded, &x);
+        let ix = super::super::Index::new(&tables);
+        let seen = FxHashSet::default();
+        let mut got: Vec<(i32, String, String)> = calls
+            .into_iter()
+            .filter(|c| matches!(c.name.as_str(), "f" | "g" | "h"))
+            .map(|mut c| {
+                c.file = 0;
+                let hit = ix.targets(&c, &seen);
+                assert_eq!(
+                    hit.len(),
+                    1,
+                    "call {} at line {} did not resolve uniquely",
+                    c.name,
+                    c.range[0]
+                );
+                (c.range[0], c.name, x.defs[hit[0].0].overload.clone())
+            })
+            .collect();
+        got.sort_by_key(|(line, _, _)| *line);
+        let ref_arr_ovs: Vec<String> = x
+            .defs
+            .iter()
+            .filter(|d| d.name == "ref_arr")
+            .map(|d| d.overload.clone())
+            .collect();
+        assert_eq!(
+            ref_arr_ovs,
+            vec!["(int(&)[3])".to_string(), "(int(&)[4])".to_string()]
+        );
+        assert_eq!(adjust_array_param("decltype(x)[3]".into()), "decltype(x)*");
+        assert_eq!(
+            adjust_array_param("decltype(*p)[3]".into()),
+            "decltype(*p)*"
+        );
+        assert_eq!(adjust_array_param("int(&)[3]".into()), "int(&)[3]");
+        assert_eq!(adjust_array_param("int(*)[3]".into()), "int(*)[3]");
+        assert_eq!(adjust_array_param("int(C::*)[3]".into()), "int(C::*)[3]");
+        assert_eq!(
+            adjust_array_param("int(ns::C::*)[4]".into()),
+            "int(ns::C::*)[4]"
+        );
+        assert_eq!(
+            got,
+            vec![
+                (9, "f".into(), "(int*&)".into()),
+                (14, "f".into(), "(int*&&)".into()),
+                (15, "g".into(), "(int*)".into()),
+                (16, "h".into(), "(constvoid*)".into()),
+            ]
+        );
     }
 }
