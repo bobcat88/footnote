@@ -288,7 +288,9 @@ pub(super) fn is_paren_ptr_or_ref_before_array(prefix: &str) -> bool {
                         return false;
                     }
                     let inner = &body[i + 1..];
-                    return inner.starts_with('&') || inner.starts_with('*');
+                    return inner.starts_with('&')
+                        || inner.starts_with('*')
+                        || inner.contains("::*");
                 }
             }
             _ => {}
@@ -1967,6 +1969,11 @@ void local() {
         );
         assert_eq!(adjust_array_param("int(&)[3]".into()), "int(&)[3]");
         assert_eq!(adjust_array_param("int(*)[3]".into()), "int(*)[3]");
+        assert_eq!(adjust_array_param("int(C::*)[3]".into()), "int(C::*)[3]");
+        assert_eq!(
+            adjust_array_param("int(ns::C::*)[4]".into()),
+            "int(ns::C::*)[4]"
+        );
         assert_eq!(
             got,
             vec![
