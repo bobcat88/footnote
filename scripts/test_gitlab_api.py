@@ -4,6 +4,7 @@
 import io
 import json
 import unittest
+import urllib.error
 import urllib.request
 from email.message import Message
 from unittest import mock
@@ -11,12 +12,14 @@ from unittest import mock
 from gitlab_api import (
     GitLab,
     _SafeRedirectHandler,
+    find_token,
     is_gitlab_url,
     looks_like_token,
     next_page_url,
     parse_remote_url,
     parse_retry_after,
     project_ref,
+    redact_tokens,
 )
 
 
@@ -94,17 +97,124 @@ class GitLabApiTests(unittest.TestCase):
         handler = _SafeRedirectHandler()
         orig = urllib.request.Request(
             "https://gitlab.com/api/v4/projects",
-            headers={"PRIVATE-TOKEN": "tok", "JOB-TOKEN": "jtok"},
+            headers={"PRIVATE-TOKEN": "tok", "JOB-TOKEN": "jtok", "Authorization": "Bearer otok"},
         )
         hdrs = Message()
         offhost = handler.redirect_request(orig, io.BytesIO(), 302, "Found", hdrs, "https://evil.example/steal")
         self.assertIsNotNone(offhost)
         self.assertNotIn("Private-token", offhost.headers)
         self.assertNotIn("Job-token", offhost.headers)
+        self.assertNotIn("Authorization", offhost.headers)
 
         samehost = handler.redirect_request(orig, io.BytesIO(), 302, "Found", hdrs, "https://gitlab.com/api/v4/other")
         self.assertIsNotNone(samehost)
         self.assertEqual(samehost.headers.get("Private-token"), "tok")
+        self.assertEqual(samehost.headers.get("Authorization"), "Bearer otok")
+
+    def test_find_token_glab_config_keyring_oauth_fallback(self) -> None:
+        fake_oauth = "a" * 64
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], stdin: str | None = None) -> str:
+            calls.append(cmd)
+            if cmd == ["glab", "auth", "token"]:
+                return "Manage glab's authentication state.\n\nUSAGE\n  glab auth <command>"
+            if cmd == ["glab", "config", "get", "token", "--host", "gitlab.com"]:
+                return fake_oauth + "\n"
+            if cmd == ["glab", "config", "get", "is_oauth2", "--host", "gitlab.com"]:
+                return "true\n"
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch("gitlab_api._run", side_effect=fake_run):
+            self.assertEqual(find_token(), ("Authorization", f"Bearer {fake_oauth}"))
+        self.assertEqual(
+            calls,
+            [
+                ["glab", "auth", "token"],
+                ["glab", "config", "get", "token", "--host", "gitlab.com"],
+                ["glab", "config", "get", "is_oauth2", "--host", "gitlab.com"],
+            ],
+        )
+
+    def test_find_token_glab_config_pat_uses_private_token(self) -> None:
+        fake_pat = "glpat-" + "b" * 24
+
+        def fake_run(cmd: list[str], stdin: str | None = None) -> str:
+            if cmd == ["glab", "auth", "token"]:
+                return ""
+            if cmd == ["glab", "config", "get", "token", "--host", "gitlab.com"]:
+                return fake_pat + "\n"
+            if cmd == ["glab", "config", "get", "is_oauth2", "--host", "gitlab.com"]:
+                return "false\n"
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch("gitlab_api._run", side_effect=fake_run):
+            self.assertEqual(find_token(), ("PRIVATE-TOKEN", fake_pat))
+
+    def test_find_token_git_credential_oauth_fallback(self) -> None:
+        fake_oauth = "c" * 64
+
+        def fake_run(cmd: list[str], stdin: str | None = None) -> str:
+            if cmd[0] == "glab":
+                return ""
+            if cmd == ["git", "credential", "fill"]:
+                return f"protocol=https\nhost=gitlab.com\nusername=oauth2\npassword={fake_oauth}\n"
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch("gitlab_api._run", side_effect=fake_run):
+            self.assertEqual(find_token(), ("Authorization", f"Bearer {fake_oauth}"))
+
+    def test_open_redacts_oauth_token_from_401_body(self) -> None:
+        oauth_tok = "oauth-synthetic-9f8e7d6c5b4a3210deadbeefcafebabe"
+        other_bearer = "other-bearer-token-1234567890"
+        other_pat = "glpat-abcdefghijklmnopqrstuvwx"
+        refresh_tok = "refresh-synthetic-xyz987654321"
+        body = json.dumps(
+            {
+                "message": f"401 Unauthorized: Bearer {other_bearer} {oauth_tok} {other_pat}",
+                "oauth_refresh_token": refresh_tok,
+            }
+        ).encode("utf-8")
+        err = urllib.error.HTTPError(
+            "https://gitlab.com/api/v4/projects/1",
+            401,
+            "Unauthorized",
+            Message(),
+            io.BytesIO(body),
+        )
+        gl = GitLab(token=("Authorization", f"Bearer {oauth_tok}"))
+        with mock.patch("gitlab_api._OPENER.open", side_effect=err):
+            with self.assertRaises(RuntimeError) as ctx:
+                gl.request("GET", "/projects/1")
+        msg = str(ctx.exception)
+        self.assertIn("HTTP 401", msg)
+        self.assertIn("[REDACTED]", msg)
+        for secret in (oauth_tok, other_bearer, other_pat, refresh_tok):
+            self.assertNotIn(secret, msg)
+
+    def test_open_redacts_token_across_truncation_boundary(self) -> None:
+        oauth_tok = "z" * 40 + "UNIQUEEND"
+        prefix = "x" * 285
+        body = (prefix + oauth_tok).encode("utf-8")
+        err = urllib.error.HTTPError(
+            "https://gitlab.com/api/v4/user",
+            401,
+            "Unauthorized",
+            Message(),
+            io.BytesIO(body),
+        )
+        gl = GitLab(token=("Authorization", f"Bearer {oauth_tok}"))
+        with mock.patch("gitlab_api._OPENER.open", side_effect=err):
+            with self.assertRaises(RuntimeError) as ctx:
+                gl.request("GET", "/user")
+        msg = str(ctx.exception)
+        self.assertNotIn("zzzzzzzzzz", msg)
+        self.assertNotIn("UNIQUEEND", msg)
+        self.assertIn("[REDACTED]", msg)
+
+    def test_redact_tokens_preserves_non_secret_fields(self) -> None:
+        text = '{"error":"invalid_token","error_description":"Token is expired."}'
+        self.assertEqual(redact_tokens(text, ("active-secret-token-1234",)), text)
 
 
 if __name__ == "__main__":
