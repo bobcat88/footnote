@@ -4446,6 +4446,170 @@ fn approving_pending_does_not_supersede_deleted_memory() {
 }
 
 #[test]
+fn pending_revival_rejected_keeps_incoming_supersedes() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+    let source = |c: &Connection, id| {
+        c.query_row("SELECT source_id FROM chunks WHERE id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let supersedes_of = |c: &Connection, src| -> Option<i64> {
+        c.query_row(
+            "SELECT supersedes FROM memories WHERE source_id=?1",
+            [src],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let old = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer terse build logs.",
+            "observed_at": "2026-01-01"
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let old_src = source(&c, old);
+    let new = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer verbose build logs.",
+            "observed_at": "2026-01-02",
+            "supersedes": old
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let new_src = source(&c, new);
+    assert_eq!(source_status(&c, old_src).unwrap(), "superseded");
+    assert_eq!(supersedes_of(&c, new_src), Some(old_src));
+
+    // Reviving the same global preference via MCP queues it for review instead of making it live.
+    let revived = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer terse build logs.",
+            "observed_at": "2026-01-03"
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    let revived_id = revived["stored"][0]["id"].as_i64().unwrap();
+    assert_eq!(revived["stored"][0]["pending_review"], true, "{revived}");
+    assert_eq!(source(&c, revived_id), old_src);
+    assert_eq!(source_status(&c, old_src).unwrap(), "pending");
+    assert_eq!(
+        supersedes_of(&c, new_src),
+        Some(old_src),
+        "incoming supersedes must survive while revival is pending review"
+    );
+
+    // Rejecting the pending revival leaves the replacement's supersedes link intact.
+    forget(&mut c, revived_id).unwrap();
+    assert_eq!(source_status(&c, old_src).unwrap(), "deleted");
+    assert_eq!(source_status(&c, new_src).unwrap(), "indexed");
+    assert_eq!(supersedes_of(&c, new_src), Some(old_src));
+}
+
+#[test]
+fn pending_revival_approved_clears_incoming_supersedes() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+    let source = |c: &Connection, id| {
+        c.query_row("SELECT source_id FROM chunks WHERE id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let supersedes_of = |c: &Connection, src| -> Option<i64> {
+        c.query_row(
+            "SELECT supersedes FROM memories WHERE source_id=?1",
+            [src],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let old = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer flat test layouts.",
+            "observed_at": "2026-01-01"
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let old_src = source(&c, old);
+    let new = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer nested test layouts.",
+            "observed_at": "2026-01-02",
+            "supersedes": old
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let new_src = source(&c, new);
+    assert_eq!(source_status(&c, old_src).unwrap(), "superseded");
+    assert_eq!(supersedes_of(&c, new_src), Some(old_src));
+
+    let revived = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer flat test layouts.",
+            "observed_at": "2026-01-03"
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    let revived_id = revived["stored"][0]["id"].as_i64().unwrap();
+    assert_eq!(revived["stored"][0]["pending_review"], true, "{revived}");
+    assert_eq!(source_status(&c, old_src).unwrap(), "pending");
+    assert_eq!(
+        supersedes_of(&c, new_src),
+        Some(old_src),
+        "incoming supersedes must stay intact until revival is approved"
+    );
+
+    // Approving the pending revival makes it live and clears the incoming supersedes link.
+    restore(&mut c, revived_id).unwrap();
+    assert_eq!(source_status(&c, old_src).unwrap(), "indexed");
+    assert_eq!(source_status(&c, new_src).unwrap(), "indexed");
+    assert_eq!(supersedes_of(&c, new_src), None);
+}
+
+#[test]
 fn near_duplicate_matches_nfd_and_nfc_both_orderings() {
     use super::*;
     let check = |incoming: &str, existing: &str| {

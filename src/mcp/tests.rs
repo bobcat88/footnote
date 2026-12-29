@@ -3265,6 +3265,206 @@ fn correction_links_reach_mcp_before_the_limit() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "memory")]
+#[test]
+fn recall_overfetch_survives_rerank_before_session_filter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    let mut c = app::open(&db, true)?;
+    let saved = crate::memory::remember(
+        &mut c,
+        &json!([
+            {"text":"cobalt alpha first","kind":"fact","scope":"alpha","session":"s1","observed_at":"2026-12-03"},
+            {"text":"cobalt alpha second","kind":"fact","scope":"alpha","session":"s1","observed_at":"2026-12-02"},
+            {"text":"cobalt alpha third","kind":"fact","scope":"alpha","session":"s2","observed_at":"2026-12-01"}
+        ]),
+        &[],
+        "cli",
+    )?;
+    let id1 = saved["stored"][0]["id"].as_i64().unwrap();
+    let id2 = saved["stored"][1]["id"].as_i64().unwrap();
+    let id3 = saved["stored"][2]["id"].as_i64().unwrap();
+    let mut out = json!({
+        "mode": "hybrid_cc",
+        "lexical_fallback": true,
+        "results": [
+            {"id": id1, "text": "cobalt alpha first", "fusion_score": 0.9},
+            {"id": id2, "text": "cobalt alpha second", "fusion_score": 0.8},
+            {"id": id3, "text": "cobalt alpha third", "fusion_score": 0.7}
+        ]
+    });
+    let rcfg = footnote_search::rerank::RerankConfig {
+        model_dir: dir.path().join("missing-reranker"),
+        pool: 2,
+        weight: None,
+    };
+    finalize_memory_recall(
+        &c,
+        &mut out,
+        "cobalt",
+        2,
+        Some(overfetch_limit(2)),
+        Some(1),
+        Some(&rcfg),
+    )?;
+    let ids: Vec<i64> = out["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![id1, id3], "{out}");
+    Ok(())
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn joined_memory_orders_corrections_before_limit_and_keeps_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    let mut c = app::open(&db, true)?;
+    let saved = crate::memory::remember(
+        &mut c,
+        &json!([
+            {
+                "text": "Legacy cobalt setup in src/cobalt.rs uses port 8000.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-12-01",
+                "tags": ["ops"],
+                "code": ["src/cobalt.rs"]
+            },
+            {
+                "text": "Updated cobalt setup for src/cobalt.rs uses port 9000 after migration.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-12-02",
+                "tags": ["ops"]
+            }
+        ]),
+        &[],
+        "cli",
+    )?;
+    let old = saved["stored"][0]["id"].as_i64().unwrap();
+    let new = saved["stored"][1]["id"].as_i64().unwrap();
+    // Ensure the correction is not anchored so it must be pulled in via search past the anchored limit.
+    c.execute(
+        "DELETE FROM memory_anchors WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1)",
+        [new],
+    )?;
+    c.execute(
+        "UPDATE memories SET supersedes=(SELECT source_id FROM chunks WHERE id=?1)
+         WHERE source_id=(SELECT source_id FROM chunks WHERE id=?2)",
+        [old, new],
+    )?;
+
+    // limit=1: the live correction from search must displace the anchored obsolete fact.
+    let (one, _) = joined::joined_memory(
+        Some(&c),
+        "src/cobalt.rs",
+        1,
+        Some("alpha"),
+        &json!({}),
+        None,
+    )?;
+    assert_eq!(one["results"][0]["id"], new, "{one}");
+    assert_eq!(one["results"][0]["supersedes"], old, "{one}");
+    assert!(
+        one["results"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("supersedes {old}")),
+        "{one}"
+    );
+
+    // limit=2: both entries carry structured links and human-readable correction notes.
+    let (two, _) = joined::joined_memory(
+        Some(&c),
+        "src/cobalt.rs",
+        2,
+        Some("alpha"),
+        &json!({}),
+        None,
+    )?;
+    let results = two["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{two}");
+    assert_eq!(results[0]["id"], new, "{two}");
+    assert_eq!(results[0]["supersedes"], old, "{two}");
+    assert_eq!(results[1]["id"], old, "{two}");
+    assert_eq!(results[1]["superseded_by"], json!([new]), "{two}");
+    assert!(
+        results[1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("superseded by {new}")),
+        "{two}"
+    );
+
+    // already_shown entries preserve correction links in both JSON and compact text.
+    let bindings = crate::session_context::Binding::for_hook(
+        "019a9d4e-918b-7000-a027-38fe53eec000",
+        "alpha",
+        &dir.path().canonicalize()?,
+    );
+    let mut delivery = crate::session_context::Delivery::new(&bindings[0], &db).unwrap();
+    assert!(delivery.note_verified(
+        old,
+        "alpha",
+        "Legacy cobalt setup in src/cobalt.rs uses port 8000.",
+    ));
+    let (again, _) = joined::joined_memory(
+        Some(&c),
+        "src/cobalt.rs",
+        2,
+        Some("alpha"),
+        &json!({}),
+        Some(&delivery),
+    )?;
+    assert_eq!(again["results"][1]["already_shown"], true, "{again}");
+    assert_eq!(
+        again["results"][1]["superseded_by"],
+        json!([new]),
+        "{again}"
+    );
+    let compact = compact_unless_verbose(
+        json!({
+            "results": [
+                {
+                    "product": "memory",
+                    "id": old,
+                    "already_shown": true,
+                    "superseded_by": [new],
+                    "links": {}
+                }
+            ]
+        }),
+        &json!({}),
+    );
+    assert!(
+        compact
+            .as_str()
+            .unwrap()
+            .contains(&format!("superseded by {new}")),
+        "{compact}"
+    );
+
+    // Tag filter keeps scope/tag boundaries intact: excluding the correction leaves no dangling link.
+    let (tagged, _) = joined::joined_memory(
+        Some(&c),
+        "src/cobalt.rs",
+        2,
+        Some("alpha"),
+        &json!({"tags": ["other"]}),
+        None,
+    )?;
+    assert!(tagged["results"].as_array().unwrap().is_empty(), "{tagged}");
+
+    let (scoped, _) =
+        joined::joined_memory(Some(&c), "src/cobalt.rs", 1, Some("beta"), &json!({}), None)?;
+    assert!(scoped["results"].as_array().unwrap().is_empty(), "{scoped}");
+    Ok(())
+}
+
 #[test]
 #[ignore = "microbenchmark for issue #806; run in --release with --nocapture"]
 fn bench_tools_call_argument_cloning() {

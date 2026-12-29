@@ -247,6 +247,16 @@ pub(super) fn open_memory_ro_with(
 }
 
 #[cfg(feature = "memory")]
+fn copy_correction_links(src: &Value, dst: &mut Value) {
+    if let Some(old) = src.get("supersedes").filter(|v| !v.is_null()) {
+        dst["supersedes"] = old.clone();
+    }
+    if let Some(newer) = src.get("superseded_by").filter(|v| !v.is_null()) {
+        dst["superseded_by"] = newer.clone();
+    }
+}
+
+#[cfg(feature = "memory")]
 pub(super) fn joined_memory(
     conn: Option<&Connection>,
     query: &str,
@@ -267,10 +277,16 @@ pub(super) fn joined_memory(
         tags_arg(args)?
     };
     let project = Some(project.unwrap_or_default());
+    let corrections = crate::memory::has_live_corrections(conn)?;
+    let fetch_limit = if corrections {
+        super::overfetch_limit(limit)
+    } else {
+        limit
+    };
     let anchor_keys = extract_query_anchors(query);
-    let mut hits = crate::memory::anchored_in_scope(conn, &anchor_keys, project, limit)?;
+    let mut hits = crate::memory::anchored_in_scope(conn, &anchor_keys, project, fetch_limit)?;
     // Only the tag filter and the search need the candidate set, so anchors that fill the answer never build it.
-    let candidate_ids = if tags.is_empty() && hits.len() >= limit {
+    let candidate_ids = if tags.is_empty() && hits.len() >= fetch_limit {
         Default::default()
     } else {
         crate::memory::candidates(conn, project, &tags)?
@@ -286,14 +302,18 @@ pub(super) fn joined_memory(
         h["match"] = json!("anchor");
     }
 
-    if hits.len() < limit {
+    if hits.len() < fetch_limit {
         let filters = crate::records::Filters {
             only: Some(candidate_ids),
             ..Default::default()
         };
-        let search_hits = app::search(conn, query, limit, &filters)?;
+        let search_hits = if corrections {
+            footnote_search::store::search_with_cap(conn, query, fetch_limit, &filters)?
+        } else {
+            app::search(conn, query, fetch_limit, &filters)?
+        };
         for s in search_hits["results"].as_array().into_iter().flatten() {
-            if hits.len() >= limit {
+            if hits.len() >= fetch_limit {
                 break;
             }
             let id = s["id"].as_i64();
@@ -304,6 +324,10 @@ pub(super) fn joined_memory(
             }
         }
     }
+    if corrections {
+        hits = crate::memory::order_corrections(conn, hits)?;
+    }
+    hits.truncate(limit);
 
     crate::memory::label_external(conn, &mut hits);
     let chunk_ids: Vec<i64> = hits.iter().filter_map(|h| h["id"].as_i64()).collect();
@@ -328,12 +352,14 @@ pub(super) fn joined_memory(
                     "path": footnote_search::store::MEMORY_PREFIX,
                 });
                 if d.mark(&mut probe) {
-                    return json!({
+                    let mut entry = json!({
                         "id": id,
                         "already_shown": true,
                         "match": h["match"],
                         "links": links,
                     });
+                    copy_correction_links(&h, &mut entry);
+                    return entry;
                 }
             }
             let title = truncate_chars(text_str, 300);
@@ -354,13 +380,16 @@ pub(super) fn joined_memory(
                 Some(origin) => format!("{detail} · {origin}"),
                 None => detail,
             };
-            json!({
+            let detail = format!("{detail}{}", crate::memory::correction_note(&h));
+            let mut entry = json!({
                 "id": id,
                 "title": title,
                 "detail": detail,
                 "match": h["match"],
                 "links": links,
-            })
+            });
+            copy_correction_links(&h, &mut entry);
+            entry
         })
         .collect();
     Ok((
@@ -599,7 +628,11 @@ pub(super) fn compact_unless_verbose(v: Value, args: &Value) -> Value {
         let id = &h["id"];
         if h["already_shown"] == true {
             let links = format_joined_links(&h["links"]);
-            out.push(format!("[{id}] already shown in this session{links}"));
+            #[cfg(feature = "memory")]
+            let corr = crate::memory::correction_note(h);
+            #[cfg(not(feature = "memory"))]
+            let corr = "";
+            out.push(format!("[{id}] already shown in this session{corr}{links}"));
             continue;
         }
         if let Some(e) = h["error"].as_str() {

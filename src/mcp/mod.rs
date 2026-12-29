@@ -3199,6 +3199,42 @@ fn trusted_model(
     bail!("{UNTRUSTED_MODEL}")
 }
 
+/// Overfetch ceiling shared by MCP recall and joined memory lookups when ordering corrections
+/// or capping results per session before the final `limit`.
+#[cfg(feature = "memory")]
+pub(super) fn overfetch_limit(limit: usize) -> usize {
+    limit
+        .saturating_mul(4)
+        .max(limit.saturating_add(30))
+        .min(footnote_search::MAX_INTERNAL_LIMIT)
+}
+
+#[cfg(feature = "memory")]
+fn finalize_memory_recall(
+    c: &Connection,
+    out: &mut Value,
+    query: &str,
+    limit: usize,
+    fetch_limit: Option<usize>,
+    per_session: Option<usize>,
+    rerank_cfg: Option<&footnote_search::rerank::RerankConfig>,
+) -> Result<()> {
+    if let Some(rcfg) = rerank_cfg {
+        // Keep the full overfetched pool through reranking so correction ordering and per-session
+        // filtering can still draw past `max(limit, rerank_pool)`.
+        let rerank_limit = fetch_limit.unwrap_or(limit);
+        app::rerank_library_results(c, out, query, rerank_limit, rcfg)?;
+    }
+    if fetch_limit.is_some()
+        && let Some(results) = out["results"].as_array().cloned()
+    {
+        let results = crate::memory::order_corrections(c, results)?;
+        out["results"] =
+            crate::memory::filter_results_by_session(c, results, limit, per_session)?.into();
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "memory"))]
 fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     recall_with_conn(db, args, session_meta).map(|(v, _, _)| v)
@@ -3246,10 +3282,17 @@ fn recall_with_conn(
     let corrections = false;
     let overfetch = is_mem && (per_session.is_some() || corrections);
     let mut fetch_limit = if overfetch {
-        limit
-            .saturating_mul(4)
-            .max(limit.saturating_add(30))
-            .min(footnote_search::MAX_INTERNAL_LIMIT)
+        #[cfg(feature = "memory")]
+        {
+            overfetch_limit(limit)
+        }
+        #[cfg(not(feature = "memory"))]
+        {
+            limit
+                .saturating_mul(4)
+                .max(limit.saturating_add(30))
+                .min(footnote_search::MAX_INTERNAL_LIMIT)
+        }
     } else {
         limit
     };
@@ -3318,19 +3361,15 @@ fn recall_with_conn(
     };
     #[cfg(feature = "memory")]
     if is_mem {
-        if let Some(ref rcfg) = rerank_cfg {
-            let rerank_limit = if overfetch {
-                limit.max(rcfg.pool)
-            } else {
-                limit
-            };
-            app::rerank_library_results(&c, &mut out, &query, rerank_limit, rcfg)?;
-        }
-        if overfetch && let Some(results) = out["results"].as_array().cloned() {
-            let results = crate::memory::order_corrections(&c, results)?;
-            out["results"] =
-                crate::memory::filter_results_by_session(&c, results, limit, per_session)?.into();
-        }
+        finalize_memory_recall(
+            &c,
+            &mut out,
+            &query,
+            limit,
+            overfetch.then_some(fetch_limit),
+            per_session,
+            rerank_cfg.as_ref(),
+        )?;
         let ids: Vec<i64> = out["results"]
             .as_array()
             .into_iter()

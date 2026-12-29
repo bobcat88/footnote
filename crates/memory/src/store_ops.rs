@@ -120,14 +120,23 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
     tx: &rusqlite::Transaction<'_>,
     m: &MemoryRecord<'_, T>,
 ) -> Result<Option<i64>> {
-    Ok(write_memory_tx_with_chunk(tx, m)?.map(|(source_id, _)| source_id))
+    let Some((source_id, _, is_revival)) = write_memory_tx_with_chunk(tx, m)? else {
+        return Ok(None);
+    };
+    if is_revival {
+        clear_incoming_supersedes(tx, source_id)?;
+    }
+    Ok(Some(source_id))
 }
 
-/// Like [`write_memory_tx`], also returning the inserted chunk id directly from `last_insert_rowid()`.
+/// Like [`write_memory_tx`], also returning the inserted chunk id directly from `last_insert_rowid()`
+/// and whether an existing retired source was revived (`revision > 1`). Callers that keep the row
+/// live must call [`clear_incoming_supersedes`] when `is_revival` is `true`; callers holding it
+/// as `pending` must defer that until approval (`reindex`).
 pub(crate) fn write_memory_tx_with_chunk<T: AsRef<str>>(
     tx: &rusqlite::Transaction<'_>,
     m: &MemoryRecord<'_, T>,
-) -> Result<Option<(i64, i64)>> {
+) -> Result<Option<(i64, i64, bool)>> {
     anyhow::ensure!(
         m.kind != "session" || m.scope != "global",
         "session memories require a project scope"
@@ -159,7 +168,6 @@ pub(crate) fn write_memory_tx_with_chunk<T: AsRef<str>>(
     };
     let is_revival = revision > 1;
     if is_revival {
-        clear_incoming_supersedes(tx, id)?;
         tx.prepare_cached("DELETE FROM chunks WHERE source_id=?1")?
             .execute([id])?;
     }
@@ -233,7 +241,7 @@ pub(crate) fn write_memory_tx_with_chunk<T: AsRef<str>>(
         "",
     )?;
     let chunk_id = tx.last_insert_rowid();
-    Ok(Some((id, chunk_id)))
+    Ok(Some((id, chunk_id, is_revival)))
 }
 
 /// Source id of a live memory, from the chunk id that search returned.
@@ -358,7 +366,7 @@ pub(crate) fn chunk_of(c: &Connection, source: i64) -> Result<i64> {
 
 /// Drop the links of the memories that replaced `source`: it was brought back, so none of them outranks it any more.
 /// A pending correction keeps its link, because approving it must still retire `source`.
-fn clear_incoming_supersedes(tx: &Connection, source: i64) -> Result<()> {
+pub(crate) fn clear_incoming_supersedes(tx: &Connection, source: i64) -> Result<()> {
     tx.prepare_cached(
         "UPDATE memories SET supersedes=NULL
          WHERE supersedes=?1 AND source_id NOT IN (SELECT id FROM sources WHERE status='pending')",

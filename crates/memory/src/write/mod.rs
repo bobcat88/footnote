@@ -12,8 +12,8 @@ use super::{
 };
 use crate::metadata::{EXTERNAL_ORIGIN, META_TAGS_SQL};
 use crate::store_ops::{
-    MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables,
-    write_memory_tx_with_chunk,
+    MemoryRecord, RecurrenceState, agent_memory_source, clear_incoming_supersedes,
+    ensure_write_tables, write_memory_tx_with_chunk,
 };
 use rusqlite::OptionalExtension;
 use std::borrow::Cow;
@@ -1194,7 +1194,7 @@ impl<'a> SaveBatch<'a> {
             return Ok(());
         }
         // New, or revived after a forget; an identical live memory is a duplicate.
-        let Some((id, chunk)) = write_memory_tx_with_chunk(
+        let Some((id, chunk, is_revival)) = write_memory_tx_with_chunk(
             tx,
             &MemoryRecord {
                 scope: &scope,
@@ -1234,14 +1234,19 @@ impl<'a> SaveBatch<'a> {
                 && (scope == "global" || tags.contains(&"binding")));
         if pending {
             retire(tx, id, "pending")?; // what it supersedes stays live until the user approves it
-        } else if let Some(old) = supersedes.filter(|&old| old != id) {
-            retire(tx, old, "superseded")?;
-            self.indexed_changed = true;
-            remove_dedup_candidates(&mut self.dedup_candidates, &[old]);
-            if let Some(old_chunk) = self.active_sources.remove(&old).or(superseded_chunk) {
-                self.active_saved.retain(|(_, cid, _)| *cid != old_chunk);
-                self.exclude_ids.insert(old_chunk);
-                let _ = cancel_for_chunks_in_tx(tx, &[old_chunk], self.saved_now);
+        } else {
+            if is_revival {
+                clear_incoming_supersedes(tx, id)?;
+            }
+            if let Some(old) = supersedes.filter(|&old| old != id) {
+                retire(tx, old, "superseded")?;
+                self.indexed_changed = true;
+                remove_dedup_candidates(&mut self.dedup_candidates, &[old]);
+                if let Some(old_chunk) = self.active_sources.remove(&old).or(superseded_chunk) {
+                    self.active_saved.retain(|(_, cid, _)| *cid != old_chunk);
+                    self.exclude_ids.insert(old_chunk);
+                    let _ = cancel_for_chunks_in_tx(tx, &[old_chunk], self.saved_now);
+                }
             }
         }
         // A proposal cannot double as a lookup for a private ID or confirm an existing record.
