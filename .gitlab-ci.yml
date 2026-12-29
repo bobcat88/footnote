@@ -307,7 +307,13 @@ build:windows:
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
       $files = cmd /c "dist print-upload-files-from-manifest --manifest dist-manifest.json"
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      foreach ($f in $files) { if ($f.Trim()) { Copy-Item $f.Trim() target\distrib\ } }
+      $dstDir = (Resolve-Path target\distrib).Path
+      foreach ($f in $files) {
+        if ($f.Trim()) {
+          $src = (Resolve-Path $f.Trim()).Path
+          if ([string]::Compare((Split-Path -Parent $src), $dstDir, $true) -ne 0) { Copy-Item $src target\distrib\ }
+        }
+      }
       Copy-Item dist-manifest.json target\distrib\x86_64-pc-windows-msvc-dist-manifest.json
       Get-ChildItem target\distrib | ForEach-Object { "$($_.Name) $([math]::Round($_.Length / 1MB, 1)) MB" }
   artifacts:
@@ -379,6 +385,17 @@ installer:windows:
       ninja --version
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
     - |
+      # Persistent local Windows runners may not have VS Build Tools' bundled cmake on LocalSystem PATH.
+      if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $vswhere) {
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $cmakeBin = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+          if (Test-Path "$cmakeBin\cmake.exe") { $env:PATH = "$cmakeBin;$env:PATH" }
+        }
+      }
+      cmake --version
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
       # The optional GGUF runtime and the Vulkan module (#458, #677): crates/gguf-runtime builds llama.cpp, with the Ninja
       # generator scoped to this build. Up to two tries against transient runner glitches.
       $env:CMAKE_GENERATOR = 'Ninja'
