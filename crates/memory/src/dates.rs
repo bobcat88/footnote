@@ -79,3 +79,66 @@ pub(crate) fn date(s: &str) -> Result<()> {
     }
     Ok(())
 }
+
+fn parse_two_digits(b: &[u8]) -> Option<u8> {
+    if b.len() == 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit() {
+        Some((b[0] - b'0') * 10 + (b[1] - b'0'))
+    } else {
+        None
+    }
+}
+
+/// Whether `rest` (the suffix after `YYYY-MM-DD`) is a valid RFC 3339 time and timezone offset:
+/// `[Tt ]HH:MM:SS(.frac)?(Z|z|[+-]HH:MM)`.
+fn is_valid_rfc3339_time_and_offset(rest: &str) -> bool {
+    let b = rest.as_bytes();
+    if !rest.is_ascii() || b.len() < 10 || !matches!(b[0], b'T' | b't' | b' ') {
+        return false;
+    }
+    if b[3] != b':' || b[6] != b':' {
+        return false;
+    }
+    let Some(hh) = parse_two_digits(&b[1..3]) else {
+        return false;
+    };
+    let Some(mm) = parse_two_digits(&b[4..6]) else {
+        return false;
+    };
+    let Some(ss) = parse_two_digits(&b[7..9]) else {
+        return false;
+    };
+    if hh > 23 || mm > 59 || ss > 60 {
+        return false;
+    }
+    let mut pos = 9;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while b.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return false;
+        }
+    }
+    match &b[pos..] {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => {
+            matches!(parse_two_digits(&[*h1, *h2]), Some(0..=23))
+                && matches!(parse_two_digits(&[*m1, *m2]), Some(0..=59))
+        }
+        _ => false,
+    }
+}
+
+/// Normalize an `observed_at` input to `YYYY-MM-DD`: accepts a bare `YYYY-MM-DD` date or a full
+/// RFC 3339 datetime (keeping its validated `YYYY-MM-DD` calendar date).
+pub(crate) fn normalize_observed_at(s: &str) -> Result<&str> {
+    if s.is_ascii() && s.len() >= 10 && s.len() <= 64 {
+        let day = &s[..10];
+        if date(day).is_ok() && (s.len() == 10 || is_valid_rfc3339_time_and_offset(&s[10..])) {
+            return Ok(day);
+        }
+    }
+    bail!("`observed_at` must be a date YYYY-MM-DD (or RFC 3339 datetime)")
+}

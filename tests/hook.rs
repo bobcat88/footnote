@@ -631,6 +631,74 @@ fn startup_pack_loads_only_marked_context_binding_rules_and_latest_handoff() {
 }
 
 #[test]
+fn compact_fallback_is_opt_in_and_respects_age_window() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let cwd = state.join("fallback-fixture");
+    fs::create_dir(&cwd).unwrap();
+    common::init_git_repo(&cwd);
+    let now = time::OffsetDateTime::now_utc().date();
+    let today = now.to_string();
+    let old_day = (now - time::Duration::days(30)).to_string();
+    command(state)
+        .current_dir(&cwd)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {"kind": "fact", "scope": "fallback-fixture", "text": "Old curated context.", "observed_at": old_day, "tags": ["project-context"]},
+                {"kind": "fact", "scope": "fallback-fixture", "text": "Stale uncurated fallback.", "observed_at": old_day},
+                {"kind": "fact", "scope": "fallback-fixture", "text": "Fresh uncurated fallback.", "observed_at": today}
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    // Default (0): opt-in off, strictly curated context only.
+    let default_pack = hook(
+        state,
+        json!({
+            "hook_event_name": "SessionStart", "session_id": "fb-default", "cwd": cwd, "source": "compact",
+        }),
+    );
+    assert!(
+        default_pack.contains("Old curated context"),
+        "{default_pack}"
+    );
+    assert!(
+        !default_pack.contains("Fresh uncurated fallback"),
+        "{default_pack}"
+    );
+    assert!(
+        !default_pack.contains("Stale uncurated fallback"),
+        "{default_pack}"
+    );
+
+    // Opt-in (14 days): includes recent uncurated note, excludes stale one.
+    fs::write(state.join("memory.json"), r#"{"compact_fallback_days":14}"#).unwrap();
+    let enabled_pack = hook(
+        state,
+        json!({
+            "hook_event_name": "SessionStart", "session_id": "fb-enabled", "cwd": cwd, "source": "compact",
+        }),
+    );
+    assert!(
+        enabled_pack.contains("Old curated context"),
+        "{enabled_pack}"
+    );
+    assert!(
+        enabled_pack.contains("Fresh uncurated fallback"),
+        "{enabled_pack}"
+    );
+    assert!(
+        !enabled_pack.contains("Stale uncurated fallback"),
+        "{enabled_pack}"
+    );
+}
+
+#[test]
 fn worktree_handoff_is_saved_under_the_primary_scope_and_read_there() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path().join("state");

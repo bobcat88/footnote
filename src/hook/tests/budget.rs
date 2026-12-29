@@ -3,6 +3,49 @@ use super::*;
 use std::process::Command;
 
 #[test]
+fn startup_pack_full_prefers_project_fact_under_tight_hook_budget() {
+    let mut allocator = TurnAllocator::new(280);
+    for (rank, memory) in [
+        json!({"id": 1, "kind": "fact", "scope": "project", "observed_at": "2026-12-01",
+               "text": format!("Project detail {}", "a".repeat(145))}),
+        json!({"id": 2, "kind": "fix", "scope": "global", "observed_at": "2026-12-03",
+               "text": format!("Global fix {}", "b".repeat(145)), "tags": ["gotcha"]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        allocator.push_memory(
+            TurnSection::StartupPack,
+            startup_memory_score(&memory, rank, crate::memory::PackMode::Full, None),
+            rank,
+            memory,
+            MemoryLineStyle::FullPack,
+            MemoryFitPolicy::FullOnly,
+        );
+    }
+    let delivered = allocator.allocate();
+    assert!(
+        delivered.text.contains("Project detail"),
+        "{}",
+        delivered.text
+    );
+    assert!(!delivered.text.contains("Global fix"), "{}", delivered.text);
+}
+
+#[test]
+fn startup_pack_full_keeps_locked_global_context_ahead_of_ordinary_project_facts() {
+    let project = json!({"kind": "fact", "scope": "project"});
+    let locked = json!({"kind": "fact", "scope": "global", "tags": ["locked"]});
+    let mode = crate::memory::PackMode::Full;
+    let project_score = startup_memory_score(&project, 0, mode, None);
+    let locked_score = startup_memory_score(&locked, 1, mode, None);
+    assert!(
+        locked_score > project_score,
+        "locked global score {locked_score} must exceed project score {project_score}"
+    );
+}
+
+#[test]
 fn push_or_pull_rule_decides_full_pointer_or_omit_from_session_economics() {
     let early = PushOrPullContext::from_session(1, Some(12_000));
     // Below floor: omit.

@@ -7,6 +7,8 @@ use std::path::Path;
 pub const DEFAULT_HANDOFF_TTL_HOURS: u64 = 48;
 /// Default lifetime of a session note in days (`memory.session_ttl_days`).
 pub const DEFAULT_SESSION_TTL_DAYS: u64 = 14;
+/// Default age window in days for compact-mode project fallback notes (`memory.compact_fallback_days`; 0 disables fallback).
+pub const DEFAULT_COMPACT_FALLBACK_DAYS: u64 = 0;
 
 /// How long handoffs and session notes stay in recall (#312). The one definition shared by the memory crate, the health
 /// check and `memory-clean`.
@@ -177,8 +179,15 @@ fn build_catalogue() -> Vec<OptionSpec> {
             "memory.startup_pack",
             "compact",
             &["compact", "full"],
-            "Start with the latest handoff, marked project context and binding preferences",
+            "Start with the latest handoff, marked project context, binding preferences and optional recent project fallback (memory.compact_fallback_days)",
             "Full restores broad startup recall and can add unrelated memories to every new session",
+        ),
+        int_opt(
+            "memory.compact_fallback_days",
+            DEFAULT_COMPACT_FALLBACK_DAYS,
+            (0, 90),
+            "Days a recent short unanchored project fact or fix stays eligible for the compact startup pack (max 2 notes, <= 300 bytes each; 0: off, strictly curated context only)",
+            "Higher: older uncurated notes can appear at session start without the project-context tag; 0 disables fallback notes so compact mode loads only handoff, binding preferences and marked project-context",
         ),
         bool_opt(
             "memory.skills",

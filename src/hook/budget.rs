@@ -552,7 +552,11 @@ pub(super) const MAX_RT_COST_TOKENS: f64 = 40_000.0;
 pub(super) const PUSH_FULL_MIN_PROB: f64 = 0.45;
 pub(super) const PUSH_POINTER_FLOOR: f64 = 0.20;
 pub(super) const FULL_RECALL_CHARS: usize = 360;
+/// The pointer a hit is priced (push-or-pull) and admitted at.
 pub(super) const POINTER_RECALL_CHARS: usize = 60;
+/// About one sentence, enough to judge a `footnote_get`. Pointers grow to it only in the room left once every hit has its
+/// place, so a longer preview never costs a hit.
+const POINTER_PREVIEW_CHARS: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PushDecision {
@@ -668,21 +672,25 @@ pub(super) fn startup_memory_score(
         crate::memory::PackMode::Compact => {
             if m["kind"].as_str() == Some("preference") {
                 (0.96 - (rank_idx as f64) * 0.002).max(0.85)
-            } else {
-                // Compact mode admits only explicitly tagged `project-context` facts/fixes.
+            } else if has_memory_tag(m, "project-context") {
                 (0.92 - (rank_idx as f64) * 0.002).max(0.84)
+            } else {
+                0.70
             }
         }
         crate::memory::PackMode::Full | _ => {
+            let fact_or_fix = matches!(m["kind"].as_str(), Some("fact" | "fix"));
             if has_memory_tag(m, "binding") {
                 0.96
-            } else if has_memory_tag(m, "locked")
-                || has_memory_tag(m, "decision")
-                || has_memory_tag(m, "gotcha")
-            {
+            } else if has_memory_tag(m, "locked") {
+                0.92
+            } else if fact_or_fix && m["scope"] == "global" {
+                // Unpinned global facts and fixes fill space left by the current project's notes.
+                (0.59 - (rank_idx as f64) * 0.01).max(0.45)
+            } else if has_memory_tag(m, "decision") || has_memory_tag(m, "gotcha") {
                 0.92
             } else {
-                (0.74 - (rank_idx as f64) * 0.01).max(0.45)
+                (0.74 - (rank_idx as f64) * 0.01).max(if fact_or_fix { 0.60 } else { 0.45 })
             }
         }
     }
@@ -743,9 +751,9 @@ pub(super) enum MemoryLineStyle {
 pub(super) enum MemoryFitPolicy {
     /// Keep full text only (never downgrade to a pointer).
     FullOnly,
-    /// Prefer full text; gracefully downgrade to a 60-char pointer when remaining budget is tight.
+    /// Prefer full text; gracefully downgrade to a pointer when remaining budget is tight.
     FullOrPointer,
-    /// Emit as a 60-char one-line pointer (push-or-pull or secondary `pointer_packing` hit).
+    /// Emit as a one-line pointer (push-or-pull or secondary `pointer_packing` hit).
     PointerOnly,
 }
 
@@ -763,7 +771,8 @@ pub(super) fn format_memory_variant(
     let delivered = &text[..cut];
     let by = m["origin"]
         .as_str()
-        .map_or(String::new(), |o| format!(" · {o}"));
+        .map_or(String::new(), |o| format!(" · {o}"))
+        + &crate::memory::correction_note(m);
     let line = match style {
         MemoryLineStyle::FullPack if cut == text.len() => format!(
             "- [{} · {} · {} · id {}{by}] {}",
@@ -775,8 +784,12 @@ pub(super) fn format_memory_variant(
         ),
         _ => {
             let more = if cut < text.len() { "…" } else { "" };
+            // Without the scope an agent takes its own project's note for another project's.
+            let scope = m["scope"]
+                .as_str()
+                .map_or(String::new(), |s| format!(" · {s}"));
             format!(
-                "- [id {} · {} · {}{by}] {delivered}{more}",
+                "- [id {} · {}{scope} · {}{by}] {delivered}{more}",
                 m["id"],
                 m["kind"].as_str().unwrap_or_default(),
                 m["observed_at"].as_str().unwrap_or_default(),
@@ -792,6 +805,8 @@ pub(super) enum CandidatePayload {
         full_line: String,
         full_delivered: String,
         pointer_line: Option<(String, String)>,
+        /// The pointer at `POINTER_PREVIEW_CHARS`, for spare room.
+        preview_line: Option<(String, String)>,
         fit: MemoryFitPolicy,
         guardrail_cue: Option<String>,
     },
@@ -927,13 +942,10 @@ impl TurnAllocator {
         };
         let (full_line, full_delivered) = format_memory_variant(&value, style, full_cap);
         let text = value["text"].as_str().unwrap_or_default();
-        let pointer_line = (text.chars().count() > POINTER_RECALL_CHARS).then(|| {
-            format_memory_variant(
-                &value,
-                MemoryLineStyle::ShortRecall,
-                Some(POINTER_RECALL_CHARS),
-            )
-        });
+        let cut_to = |cap| format_memory_variant(&value, MemoryLineStyle::ShortRecall, Some(cap));
+        let long = text.chars().count() > POINTER_RECALL_CHARS;
+        let pointer_line = long.then(|| cut_to(POINTER_RECALL_CHARS));
+        let preview_line = long.then(|| cut_to(POINTER_PREVIEW_CHARS));
         self.candidates.push(TurnCandidate {
             section,
             score,
@@ -943,6 +955,7 @@ impl TurnAllocator {
                 full_line,
                 full_delivered,
                 pointer_line,
+                preview_line,
                 fit,
                 guardrail_cue,
             },
@@ -1098,6 +1111,8 @@ impl TurnAllocator {
             std::collections::BTreeSet::new();
         let mut guardrail_emitted = skip_guardrail;
         let mut guardrail_cued_ids = Vec::new();
+        // Admitted pointers, best first: (section, position, short line length, longer variant).
+        let mut previews = Vec::new();
 
         for cand in &self.candidates {
             #[cfg(feature = "library")]
@@ -1110,6 +1125,7 @@ impl TurnAllocator {
                     full_line,
                     full_delivered,
                     pointer_line,
+                    preview_line,
                     fit,
                     guardrail_cue,
                 } => {
@@ -1173,6 +1189,13 @@ impl TurnAllocator {
                             if let Some(id) = value["id"].as_i64() {
                                 seen_memory_ids.insert(id);
                             }
+                            if let Some((short, _)) = pointer_line
+                                && short == line
+                                && let Some(preview) = preview_line
+                                && let Some(list) = selected.get(&cand.section)
+                            {
+                                previews.push((cand.section, list.len() - 1, short.len(), preview));
+                            }
                             fitted = true;
                             break;
                         }
@@ -1217,6 +1240,24 @@ impl TurnAllocator {
                         list.pop();
                     }
                 }
+            }
+        }
+
+        // Every hit has its place: lengthen pointers, best first, while the result still fits.
+        for (section, at, short_len, (line, delivered)) in previews {
+            let mut longer = selected.clone();
+            if let Some(SelectedItem::Memory {
+                line: kept_line,
+                delivered: kept_delivered,
+                ..
+            }) = longer.get_mut(&section).and_then(|list| list.get_mut(at))
+            {
+                // What follows the short line is its guardrail cue.
+                *kept_line = format!("{line}{}", &kept_line[short_len..]);
+                kept_delivered.clone_from(delivered);
+            }
+            if self.render_selected(&longer).len() <= self.budget_bytes {
+                selected = longer;
             }
         }
 

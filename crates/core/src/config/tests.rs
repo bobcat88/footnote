@@ -3,6 +3,47 @@ use super::policy::policy_at;
 use super::{MemoryTtl, catalogue, get, memory_ttl, set};
 
 #[test]
+fn compact_startup_option_describes_project_fallback() {
+    let spec = catalogue()
+        .iter()
+        .find(|s| s.key == "memory.startup_pack")
+        .unwrap();
+    assert!(
+        spec.gain.contains("memory.compact_fallback_days"),
+        "{}",
+        spec.gain
+    );
+}
+
+#[test]
+fn compact_fallback_days_defaults_off_reads_settings_and_ignores_bad_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    assert_eq!(super::compact_fallback_days(state), 0);
+    assert_eq!(super::DEFAULT_COMPACT_FALLBACK_DAYS, 0);
+
+    set(state, "memory.compact_fallback_days", "14").unwrap();
+    assert_eq!(super::compact_fallback_days(state), 14);
+
+    set(state, "memory.compact_fallback_days", "0").unwrap();
+    assert_eq!(super::compact_fallback_days(state), 0);
+
+    assert!(set(state, "memory.compact_fallback_days", "91").is_err());
+
+    for bad in [
+        r#"{"compact_fallback_days": 91}"#,
+        r#"{"compact_fallback_days": "x"}"#,
+    ] {
+        std::fs::write(state.join("memory.json"), bad).unwrap();
+        assert_eq!(
+            super::compact_fallback_days(state),
+            super::DEFAULT_COMPACT_FALLBACK_DAYS,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn routing_provider_choices_match_the_provider_table() {
     let spec = catalogue()
         .iter()

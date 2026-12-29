@@ -654,7 +654,8 @@ pub(super) fn compact_unless_verbose(v: Value, args: &Value) -> Value {
         let head = if path.starts_with("memory:") || path.is_empty() {
             #[cfg(feature = "memory")]
             let label = crate::memory::external_origin(&h["origin"])
-                .map_or_else(String::new, |o| format!(" · {o}"));
+                .map_or_else(String::new, |o| format!(" · {o}"))
+                + &crate::memory::correction_note(h);
             #[cfg(not(feature = "memory"))]
             let label = "";
             format!("{id} · {heading}{label}")

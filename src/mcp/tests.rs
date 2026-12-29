@@ -3101,6 +3101,170 @@ fn tools_call_handles_absent_null_non_object_and_large_arguments() {
     assert!(entry["args_sha256"].as_str().is_some_and(|s| !s.is_empty()));
 }
 
+#[cfg(feature = "memory")]
+#[test]
+fn known_args_suggests_expected_field_for_remember_aliases() {
+    for (alias, expected) in [
+        ("content", "text"),
+        ("pattern", "text"),
+        ("date", "observed_at"),
+        ("project", "scope"),
+        ("type", "kind"),
+    ] {
+        let args = json!({
+            "memories": [{
+                alias: "example",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-12-21"
+            }]
+        });
+        let err = known_args("footnote_remember", &args).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("unknown argument `memories[0].{alias}`")),
+            "expected unknown argument error for {alias}, got: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("use `memories[0].{expected}`")),
+            "expected field hint `{expected}` for alias `{alias}`, got: {msg}"
+        );
+    }
+
+    let err = known_args("footnote_remember", &json!({"memories": [{"bogus": 1}]})).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unknown argument `memories[0].bogus`"),
+        "{msg}"
+    );
+    assert!(msg.contains("text"), "{msg}");
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn footnote_info_disambiguates_read_only_info_from_memory_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mem_db = dir.path().join("memory.db");
+    let mut mem_conn = crate::app::open(&mem_db, true)?;
+    crate::memory::remember(
+        &mut mem_conn,
+        &json!([{"text": "Memory store fact.", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-21"}]),
+        &[],
+        "cli",
+    )?;
+    drop(mem_conn);
+
+    let mem_health = health(&mem_db)?;
+    assert_eq!(mem_health["access"], "read_only");
+    assert_eq!(mem_health["memory_writes"], true);
+    assert!(
+        mem_health["access_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("read-only") && n.contains("footnote_remember")),
+        "unexpected health access_note: {mem_health}"
+    );
+
+    let mem_export = export(&mem_db, &json!({"format": "json"}))?;
+    assert_eq!(mem_export["access"], "read_only");
+    assert_eq!(mem_export["memory_writes"], true);
+    assert!(
+        mem_export["access_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("read-only") && n.contains("footnote_remember")),
+        "unexpected export access_note: {mem_export}"
+    );
+
+    let corpus_db = dir.path().join("corpus.db");
+    let corpus_conn = crate::app::open(&corpus_db, true)?;
+    corpus_conn.execute(
+        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('root','docs/guide.md','h1',1,'indexed','md')",
+        [],
+    )?;
+    drop(corpus_conn);
+
+    let corpus_health = health(&corpus_db)?;
+    assert_eq!(corpus_health["access"], "read_only");
+    assert_eq!(corpus_health["memory_writes"], false);
+    assert!(
+        corpus_health["access_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("corpus")),
+        "unexpected corpus health access_note: {corpus_health}"
+    );
+    let corpus_export = export(&corpus_db, &json!({"format": "json"}))?;
+    assert_eq!(corpus_export["access"], "read_only");
+    assert_eq!(corpus_export["memory_writes"], false);
+    assert!(
+        corpus_export["access_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("corpus")),
+        "unexpected corpus export access_note: {corpus_export}"
+    );
+
+    let shared = Shared::new(&mem_db, None, None);
+    let meta = SessionMeta {
+        project: Some("alpha".into()),
+        ..Default::default()
+    };
+    let report = dispatch(
+        &shared,
+        "footnote_remember",
+        &json!({
+            "memories": [{
+                "text": "MCP end-to-end scope and datetime test.",
+                "kind": "fact",
+                "scope": "repo",
+                "observed_at": "2026-12-21T18:45:00Z"
+            }]
+        }),
+        &meta,
+    )?;
+    assert_eq!(report["stored"][0]["scope"], "alpha");
+    assert_eq!(report["stored"][0]["routed_from"], "repo");
+    Ok(())
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn correction_links_reach_mcp_before_the_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    let mut c = app::open(&db, true)?;
+    let saved = crate::memory::remember(
+        &mut c,
+        &json!([
+            {"text":"quartz port","kind":"fact","scope":"alpha","observed_at":"2026-12-01"},
+            {"text":"quartz now listens on a different port after the migration","kind":"fact","scope":"alpha","observed_at":"2026-12-02"}
+        ]),
+        &[],
+        "cli",
+    )?;
+    let old = saved["stored"][0]["id"].as_i64().unwrap();
+    let new = saved["stored"][1]["id"].as_i64().unwrap();
+    c.execute(
+        "UPDATE memories SET supersedes=(SELECT source_id FROM chunks WHERE id=?1)
+               WHERE source_id=(SELECT source_id FROM chunks WHERE id=?2)",
+        [old, new],
+    )?;
+    drop(c);
+    let meta = SessionMeta {
+        project: Some("alpha".into()),
+        ..Default::default()
+    };
+    let mut args = json!({"query":"quartz port","mode":"lexical","limit":1,"verbose":true});
+    let v = recall_tool(&db, &args, &meta)?;
+    assert_eq!(v["results"][0]["id"], new, "{v}");
+    assert_eq!(v["results"][0]["supersedes"], old);
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    args["verbose"] = json!(false);
+    args["limit"] = json!(2);
+    let compact = recall_tool(&db, &args, &meta)?;
+    let text = compact.as_str().unwrap();
+    assert!(text.contains(&format!("supersedes {old}")), "{text}");
+    assert!(text.contains(&format!("superseded by {new}")), "{text}");
+    Ok(())
+}
+
 #[test]
 #[ignore = "microbenchmark for issue #806; run in --release with --nocapture"]
 fn bench_tools_call_argument_cloning() {

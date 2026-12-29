@@ -1296,6 +1296,162 @@ struct ScoredRecallCandidate<'a> {
     meta: &'a MemoryMeta,
     show_score: bool,
     kind: RecallCandidateKind<'a>,
+    links: Supersession,
+}
+
+#[derive(Default)]
+struct Supersession {
+    supersedes: Option<i64>,
+    superseded_by: Vec<i64>,
+}
+
+/// Visit order for `hits` (chunk id and metadata, in rank order), with the links to show on each: a correction and the note
+/// it replaces share the better of their two slots, correction first. Links resolve only among `hits`, so one cannot
+/// disclose a hidden or filtered note.
+fn correction_order(hits: &[(i64, Option<&MemoryMeta>)]) -> Vec<(usize, Supersession)> {
+    let by_source: FxHashMap<i64, usize> = hits
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, meta))| meta.map(|m| (m.source_id, i)))
+        .collect();
+    let mut older: Vec<Option<usize>> = vec![None; hits.len()];
+    let mut newer: Vec<Vec<usize>> = vec![Vec::new(); hits.len()];
+    for (new, (_, meta)) in hits.iter().enumerate() {
+        let Some(meta) = meta else { continue };
+        let Some(&old) = meta.supersedes.and_then(|id| by_source.get(&id)) else {
+            continue;
+        };
+        // A note dated after its correction was saved again since: it is the newest statement, not the replaced one.
+        let replaced = hits[old].1.is_some_and(|o| {
+            old != new && o.scope == meta.scope && o.observed_at <= meta.observed_at
+        });
+        if replaced {
+            older[new] = Some(old);
+            newer[old].push(new);
+        }
+    }
+
+    fn visit(
+        i: usize,
+        older: &[Option<usize>],
+        newer: &[Vec<usize>],
+        seen: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        if std::mem::replace(&mut seen[i], true) {
+            return;
+        }
+        for &n in &newer[i] {
+            visit(n, older, newer, seen, order);
+        }
+        order.push(i);
+        if let Some(o) = older[i] {
+            visit(o, older, newer, seen, order);
+        }
+    }
+    let mut seen = vec![false; hits.len()];
+    let mut order = Vec::with_capacity(hits.len());
+    for i in 0..hits.len() {
+        visit(i, &older, &newer, &mut seen, &mut order);
+    }
+    order
+        .into_iter()
+        .map(|i| {
+            let links = Supersession {
+                supersedes: older[i].map(|o| hits[o].0),
+                superseded_by: newer[i].iter().map(|&n| hits[n].0).collect(),
+            };
+            (i, links)
+        })
+        .collect()
+}
+
+/// `items` in `order`, each with its links.
+fn reorder<T>(items: Vec<T>, order: Vec<(usize, Supersession)>) -> Vec<(T, Supersession)> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|(i, links)| slots[i].take().map(|item| (item, links)))
+        .collect()
+}
+
+fn show_links(entry: &mut Value, links: &Supersession) {
+    if let Some(obj) = entry.as_object_mut() {
+        obj.remove("supersedes");
+        obj.remove("superseded_by");
+    }
+    if let Some(old) = links.supersedes {
+        entry["supersedes"] = json!(old);
+    }
+    if !links.superseded_by.is_empty() {
+        entry["superseded_by"] = json!(links.superseded_by);
+    }
+}
+
+/// Order ranked memory `results` so that a correction comes right before the note it replaces, at the better slot of the
+/// two, and mark both with `supersedes` and `superseded_by`. Call it before cutting to a limit.
+pub fn order_corrections(c: &Connection, mut results: Vec<Value>) -> Result<Vec<Value>> {
+    let ids: Vec<i64> = results.iter().filter_map(|r| r["id"].as_i64()).collect();
+    let meta = crate::metadata::metadata_for_ids(c, &ids)?;
+    if !meta.values().any(|m| m.supersedes.is_some()) {
+        for entry in &mut results {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.remove("supersedes");
+                obj.remove("superseded_by");
+            }
+        }
+        return Ok(results);
+    }
+    let hits: Vec<_> = results
+        .iter()
+        .map(|r| {
+            let id = r["id"].as_i64().unwrap_or_default();
+            (id, meta.get(&id))
+        })
+        .collect();
+    let order = correction_order(&hits);
+    Ok(reorder(results, order)
+        .into_iter()
+        .map(|(mut entry, links)| {
+            show_links(&mut entry, &links);
+            entry
+        })
+        .collect())
+}
+
+/// Whether some note is live together with a correction of it, so a search must look past its limit to order the pair.
+pub fn has_live_corrections(c: &Connection) -> Result<bool> {
+    if let Some(hot) = crate::hot_index::get(c) {
+        return Ok(hot.has_live_corrections());
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM memories n
+           CROSS JOIN sources new ON new.id=n.source_id
+           CROSS JOIN sources old ON old.id=n.supersedes
+           WHERE n.supersedes IS NOT NULL AND new.status='indexed' AND old.status='indexed')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The correction links of a hit as its line shows them (` · supersedes 5`, ` · superseded by 7, 9`); empty without any.
+pub fn correction_note(hit: &Value) -> String {
+    let mut note = String::new();
+    if let Some(old) = hit["supersedes"].as_i64() {
+        note.push_str(&format!(" · supersedes {old}"));
+    }
+    let newer: Vec<String> = hit["superseded_by"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .map(|id| id.to_string())
+        .collect();
+    if !newer.is_empty() {
+        note.push_str(&format!(" · superseded by {}", newer.join(", ")));
+    }
+    note
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1413,6 +1569,7 @@ fn build_recall_entries(
         if let Some(cos) = dense_cosine {
             entry["dense_cosine"] = json!(cos);
         }
+        show_links(&mut entry, &w.links);
         out.push(entry);
     }
     Ok(out)
@@ -1444,6 +1601,23 @@ fn cmp_scored_candidate(
         .total_cmp(&a.activation)
         .then_with(|| a.rank_idx.cmp(&b.rank_idx))
         .then_with(|| b.id.cmp(&a.id))
+}
+
+/// Rank every candidate, then give each correction the slot and score of the note it replaces when those are better.
+fn rank_with_corrections(scored: &mut Vec<ScoredRecallCandidate<'_>>) {
+    scored.sort_by(cmp_scored_candidate);
+    let hits: Vec<_> = scored.iter().map(|s| (s.id, Some(s.meta))).collect();
+    let order = correction_order(&hits);
+    *scored = reorder(std::mem::take(scored), order)
+        .into_iter()
+        .map(|(cand, links)| ScoredRecallCandidate { links, ..cand })
+        .collect();
+    // A correction is followed by the note it replaces or by another correction of it, so one pass from the end is enough.
+    for i in (1..scored.len()).rev() {
+        if scored[i - 1].links.supersedes.is_some() {
+            scored[i - 1].activation = scored[i - 1].activation.max(scored[i].activation);
+        }
+    }
 }
 
 fn select_top_candidates(
@@ -1780,6 +1954,9 @@ fn rank_recall_candidates(
             if let Some(tau) = min_rerank_logit {
                 filter_hits_by_min_rerank_logit(&mut memories, tau);
             }
+            if rerank_outcome.is_some() || min_rerank_logit.is_some() {
+                memories = order_corrections(c, memories)?;
+            }
             memories.truncate(limit);
             let mut resp = ranked.response(memories);
             if let Some(outcome) = rerank_outcome {
@@ -1905,10 +2082,14 @@ fn with_ranked_recall<T>(
             meta: d.meta,
             show_score: d.has_fusion,
             kind: RecallCandidateKind::Direct(d.hit),
+            links: Supersession::default(),
         });
     }
 
-    let kept_ids = if new_ids.len() > prune_threshold && can_prune_with_config(&cfg) {
+    let kept_ids = if new_ids.len() > prune_threshold
+        && can_prune_with_config(&cfg)
+        && !has_live_corrections(c)?
+    {
         if let Some(floor) = compute_prune_floor(&mut scored, limit, options.per_session, min_score)
         {
             prune_neighbor_ids(
@@ -1951,17 +2132,23 @@ fn with_ranked_recall<T>(
             meta,
             show_score: is_hybrid,
             kind: RecallCandidateKind::Neighbor,
+            links: Supersession::default(),
         });
     }
 
-    select_top_candidates(&mut scored, limit, options.per_session);
+    // Apply the floor before a weaker correction can demote a qualifying hit.
+    if let Some(min) = options.min_score.map(f64::from) {
+        scored.retain(|cand| cand.activation >= min);
+    }
+    if scored.iter().any(|cand| cand.meta.supersedes.is_some()) {
+        rank_with_corrections(&mut scored); // the loop below cuts to the limit
+    } else {
+        select_top_candidates(&mut scored, limit, options.per_session);
+    }
     let mut gate = SessionCap::new(options.per_session);
     let mut winners: Vec<ScoredRecallCandidate<'_>> = Vec::with_capacity(limit.min(scored.len()));
     for cand in scored {
         if winners.len() >= limit {
-            break;
-        }
-        if min_score.is_some_and(|min| cand.activation < min) {
             break;
         }
         if gate.allow(cand.meta.session.as_deref()) {
@@ -2105,7 +2292,8 @@ fn recall_traced_with_options_models(
     )
 }
 
-/// Merge anchored hits ahead of recalled memories while enforcing `tags`, `per_session`, and `limit`.
+/// Merge anchored hits ahead of recalled memories while enforcing `tags`, `per_session`, and `limit`. A correction still
+/// comes before the note it replaces.
 pub fn merge_anchored_memories(
     c: &Connection,
     v: &mut Value,
@@ -2145,6 +2333,7 @@ pub fn merge_anchored_memories(
             candidates.push(m);
         }
     }
+    let candidates = order_corrections(c, candidates)?;
     let session_map = if per_session.is_some() {
         let ids: Vec<i64> = candidates.iter().filter_map(|m| m["id"].as_i64()).collect();
         sessions_for_ids(c, &ids)?
@@ -2965,6 +3154,8 @@ mod tests {
         //    min_score, and per_session.
         let metas: Vec<MemoryMeta> = (0..10)
             .map(|i| MemoryMeta {
+                source_id: i,
+                supersedes: None,
                 kind: "note".to_string(),
                 scope: "global".to_string(),
                 observed_at: "2026-01-01".to_string(),
@@ -2996,6 +3187,7 @@ mod tests {
                 meta: &metas[m],
                 show_score: false,
                 kind: RecallCandidateKind::Neighbor,
+                links: Supersession::default(),
             })
             .collect()
         };
@@ -3043,6 +3235,8 @@ mod tests {
     #[test]
     fn partial_sort_selection_zero_allocations() {
         let meta = MemoryMeta {
+            source_id: 1,
+            supersedes: None,
             kind: "note".to_string(),
             scope: "global".to_string(),
             observed_at: "2026-12-01".to_string(),
@@ -3070,6 +3264,7 @@ mod tests {
                 meta: &meta,
                 show_score: false,
                 kind: RecallCandidateKind::Neighbor,
+                links: Supersession::default(),
             })
             .collect();
         let (_, cand_allocs) =
@@ -3805,6 +4000,8 @@ mod tests {
     #[ignore = "manual release benchmark for #807"]
     fn bench_recall_partial_sort_807() {
         let meta = MemoryMeta {
+            source_id: 1,
+            supersedes: None,
             kind: "note".to_string(),
             scope: "global".to_string(),
             observed_at: "2026-01-01".to_string(),
@@ -3872,6 +4069,7 @@ mod tests {
                         meta: &meta,
                         show_score: false,
                         kind: RecallCandidateKind::Neighbor,
+                        links: Supersession::default(),
                     })
                     .collect()
             };
@@ -3898,5 +4096,269 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recall_visibility_of_plain_sessions_and_handoffs_is_project_scoped() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = crate::current_utc_date();
+        let saved = crate::remember_in_context(
+            &mut c,
+            &json!([
+                {"kind":"session","scope":"user","observed_at":today,"text":"Quartz experiment converged after four rounds."},
+                {"kind":"session","scope":"alpha","observed_at":today,"text":"Quartz experiment needs review.","tags":["handoff"]}
+            ]),
+            &[],
+            "mcp",
+            Some("alpha"),
+            Some("thread-a"),
+        )?;
+        let plain = &saved["stored"][0];
+        assert_eq!(plain["scope"], "alpha");
+        assert!(plain.get("recall_warning").is_none());
+        for project in ["alpha", "beta"] {
+            let result = crate::recall(&c, "Quartz experiment", Some(project), 8, &[], &[])?;
+            let hits = result["memories"].as_array().unwrap();
+            assert_eq!(hits.len(), usize::from(project == "alpha"), "{result}");
+            if project == "alpha" {
+                assert_eq!(hits[0]["id"], plain["id"]);
+            }
+        }
+        assert_eq!(saved["stored"][1]["tags"], json!(["handoff"]));
+        Ok(())
+    }
+
+    fn correction_pair() -> Result<(tempfile::TempDir, Connection, i64, i64)> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let original = crate::remember(
+            &mut c,
+            &json!([{"kind":"fact","scope":"alpha","observed_at":"2026-12-01",
+                "text":"Quartz port 1234","tags":["quartz"]}]),
+            &[],
+            "mcp",
+        )?;
+        let old = original["stored"][0]["id"].as_i64().unwrap();
+        let correction = crate::remember_in_project(
+            &mut c,
+            &json!([{"kind":"fact","scope":"alpha","observed_at":"2026-12-02",
+                "text":"Quartz now listens on port 5678 after migration","supersedes":old}]),
+            &[],
+            "mcp",
+            Some("alpha"),
+        )?;
+        let new = correction["stored"][0]["id"].as_i64().unwrap();
+        Ok((dir, c, old, new))
+    }
+
+    fn legacy_live_pair() -> Result<(tempfile::TempDir, Connection, i64, i64)> {
+        let (dir, c, old, new) = correction_pair()?;
+        // Simulate an existing store with both ends live, before restore cleared stale links.
+        c.execute(
+            "UPDATE sources SET status='indexed' WHERE id=(SELECT source_id FROM chunks WHERE id=?1)",
+            [old],
+        )?;
+        footnote_search::lexical::sync(&c)?;
+        Ok((dir, c, old, new))
+    }
+
+    #[test]
+    fn correction_restore_cancels_the_incoming_link() -> Result<()> {
+        let (_dir, mut c, old, _) = correction_pair()?;
+        crate::restore(&mut c, old)?;
+        let hits = crate::recall(&c, "Quartz port", Some("alpha"), 2, &[], &[])?;
+        assert_eq!(hits["memories"][0]["id"], old, "{hits}");
+        assert!(!hits.to_string().contains("supersede"), "{hits}");
+        Ok(())
+    }
+
+    #[test]
+    fn correction_reviving_original_text_cancels_the_incoming_link() -> Result<()> {
+        let (_dir, mut c, _, _) = correction_pair()?;
+        let revived = crate::remember(
+            &mut c,
+            &json!([{"kind":"fact","scope":"alpha",
+            "observed_at":"2026-12-03","text":"Quartz port 1234","tags":["quartz"]}]),
+            &[],
+            "cli",
+        )?;
+        let hits = crate::recall(&c, "Quartz port", Some("alpha"), 2, &[], &[])?;
+        assert_eq!(
+            hits["memories"][0]["id"], revived["stored"][0]["id"],
+            "{hits}"
+        );
+        assert!(!hits.to_string().contains("supersede"), "{hits}");
+        Ok(())
+    }
+
+    #[test]
+    fn correction_pair_keeps_its_best_slot_before_limiting() -> Result<()> {
+        let (_dir, mut c, old, new) = legacy_live_pair()?;
+        let others: Vec<_> = (0..10)
+            .map(|i| {
+                json!({"kind":"fact","scope":"alpha",
+                    "text":format!("Quartz port {i}"), "observed_at":"2026-12-02"})
+            })
+            .collect();
+        crate::remember(&mut c, &json!(others), &[], "cli")?;
+        let hits = crate::recall(&c, "Quartz port", Some("alpha"), 4, &[], &[])?;
+        assert_eq!(hits["memories"].as_array().unwrap().len(), 4);
+        assert_eq!(hits["memories"][0]["id"], new, "{hits}");
+        assert_eq!(hits["memories"][1]["id"], old, "{hits}");
+        Ok(())
+    }
+
+    #[test]
+    fn correction_precedes_an_anchored_original() -> Result<()> {
+        let (_dir, c, old, new) = legacy_live_pair()?;
+        let mut hits = json!({"memories":[{"id":new}]});
+        merge_anchored_memories(
+            &c,
+            &mut hits,
+            vec![json!({"id":old,"match":"anchor"})],
+            &[],
+            None,
+            1,
+        )?;
+        assert_eq!(hits["memories"][0]["id"], new, "{hits}");
+        assert_eq!(hits["memories"][0]["supersedes"], old);
+        Ok(())
+    }
+
+    #[test]
+    fn correction_dated_before_a_resaved_original_does_not_outrank_it() -> Result<()> {
+        let (_dir, c, old, _) = legacy_live_pair()?;
+        // An earlier version left the link in place when the original was saved again.
+        c.execute(
+            "UPDATE memories SET observed_at='2026-12-03' WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1)",
+            [old],
+        )?;
+        let hits = crate::recall(&c, "Quartz port", Some("alpha"), 2, &[], &[])?;
+        assert_eq!(hits["memories"][0]["id"], old, "{hits}");
+        assert!(!hits.to_string().contains("supersede"), "{hits}");
+        Ok(())
+    }
+
+    #[test]
+    fn correction_waiting_for_review_keeps_its_link_when_the_original_is_restored() -> Result<()> {
+        let (_dir, mut c, old, new) = correction_pair()?;
+        let status = |c: &Connection, id: i64| -> Result<String> {
+            let source = c.query_row("SELECT source_id FROM chunks WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+            crate::store_ops::source_status(c, source)
+        };
+        c.execute(
+            "UPDATE sources SET status='pending' WHERE id=(SELECT source_id FROM chunks WHERE id=?1)",
+            [new],
+        )?;
+        crate::restore(&mut c, old)?;
+        crate::restore(&mut c, new)?; // approves the correction
+        assert_eq!(status(&c, old)?, "superseded");
+        assert_eq!(status(&c, new)?, "indexed");
+        Ok(())
+    }
+
+    #[test]
+    fn correction_chain_is_ordered_newest_first_and_survives_a_cycle() {
+        let meta = |source_id, supersedes| MemoryMeta {
+            source_id,
+            supersedes,
+            kind: "fact".into(),
+            scope: "alpha".into(),
+            observed_at: "2026-12-01".into(),
+            session: None,
+        };
+        let (a, b, c, other) = (
+            meta(1, None),
+            meta(2, Some(1)),
+            meta(3, Some(2)),
+            meta(4, None),
+        );
+        let ids = |hits: &[(i64, Option<&MemoryMeta>)]| -> Vec<i64> {
+            correction_order(hits)
+                .iter()
+                .map(|(i, _)| hits[*i].0)
+                .collect()
+        };
+        assert_eq!(
+            ids(&[
+                (1, Some(&a)),
+                (4, Some(&other)),
+                (2, Some(&b)),
+                (3, Some(&c))
+            ]),
+            [3, 2, 1, 4]
+        );
+        assert_eq!(
+            ids(&[
+                (4, Some(&other)),
+                (3, Some(&c)),
+                (9, None),
+                (1, Some(&a)),
+                (2, Some(&b))
+            ]),
+            [4, 3, 2, 1, 9]
+        );
+        let looped = meta(1, Some(2));
+        assert_eq!(ids(&[(1, Some(&looped)), (2, Some(&b))]), [2, 1]);
+    }
+
+    #[test]
+    fn order_corrections_reorders_after_rerank_and_clears_dropped_links() -> Result<()> {
+        let (_dir, c, old, new) = legacy_live_pair()?;
+        // Simulate a reranker placing the older note ahead of its correction.
+        let ordered = order_corrections(
+            &c,
+            vec![
+                json!({"id": old, "superseded_by": [999]}),
+                json!({"id": new, "supersedes": 888}),
+            ],
+        )?;
+        assert_eq!(ordered[0]["id"], new, "{ordered:?}");
+        assert_eq!(ordered[0]["supersedes"], old);
+        assert_eq!(ordered[1]["id"], old);
+        assert_eq!(ordered[1]["superseded_by"], json!([new]));
+
+        // Simulate abstention dropping the correction: stale link on the surviving note is cleared.
+        let surviving = order_corrections(&c, vec![json!({"id": old, "superseded_by": [new]})])?;
+        assert_eq!(surviving[0]["id"], old);
+        assert!(surviving[0].get("superseded_by").is_none(), "{surviving:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn recall_visibility_of_legacy_live_replacement() -> Result<()> {
+        let (_dir, c, old, new) = legacy_live_pair()?;
+        let filtered = crate::recall(&c, "Quartz port", Some("alpha"), 2, &[], &["other".into()])?;
+        assert_eq!(filtered["memories"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["memories"][0]["id"], new);
+        assert!(filtered["memories"][0].get("supersedes").is_none());
+        let result = crate::recall(&c, "Quartz port", Some("alpha"), 1, &[], &[])?;
+        assert_eq!(
+            result["memories"][0]["id"], new,
+            "replacement lost top slot: {result}"
+        );
+        assert_eq!(result["memories"][0]["supersedes"], old);
+        let both = crate::recall(&c, "Quartz port", Some("alpha"), 2, &[], &[])?;
+        assert_eq!(both["memories"][1]["id"], old);
+        assert_eq!(both["memories"][1]["superseded_by"], json!([new]));
+        // Only the original clears this floor thanks to its matching tag.
+        let above_floor = recall_with_options(
+            &c,
+            "Quartz port",
+            Some("alpha"),
+            1,
+            &[],
+            &[],
+            RecallOptions {
+                min_score: Some(1.1),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(above_floor["memories"][0]["id"], old);
+        assert!(above_floor["memories"][0].get("superseded_by").is_none());
+        Ok(())
     }
 }

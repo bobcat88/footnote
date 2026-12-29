@@ -262,6 +262,8 @@ struct Settings {
     /// 3400 SessionStart, 900 binding subagent, 1200 prompt/tool turns) (#60).
     turn_budget_chars: usize,
     startup_pack: String,
+    /// Maximum age in days for compact-mode fallback project facts/fixes (`0` disables fallback).
+    compact_fallback_days: u64,
     /// Legacy subagent switch. `"binding"` selects only preferences tagged binding.
     subagent_context: String,
     /// Opt-in Lean B rules injected once at SessionStart (#45 / #239); off by default until benchmarked.
@@ -303,6 +305,7 @@ impl Default for Settings {
             recall_max_chars: 0,
             turn_budget_chars: 0,
             startup_pack: "compact".into(),
+            compact_fallback_days: footnote_core::config::DEFAULT_COMPACT_FALLBACK_DAYS,
             subagent_context: "full".into(),
             lean_rules: false,
             lean_prose: "lite".into(),
@@ -340,6 +343,10 @@ impl Settings {
         ensure!(
             s.diff_slice_lines <= 50_000,
             "diff_slice_lines must be between 0 and 50000"
+        );
+        ensure!(
+            s.compact_fallback_days <= 90,
+            "compact_fallback_days must be between 0 and 90"
         );
         ensure!(
             matches!(s.subagent_context.as_str(), "full" | "binding"),
@@ -1240,7 +1247,7 @@ fn handle_session_start_with_handoff(
         thread.as_deref(),
     );
     let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
-    let (delivered_handoff, had_branch_candidates) = push_startup_pack(
+    let (delivered_handoff, branch_candidate_ids) = push_startup_pack(
         env,
         st,
         binding,
@@ -1370,7 +1377,9 @@ fn handle_session_start_with_handoff(
             Some("session_start"),
             branch_selected_vals.len(),
         );
-    } else if had_branch_candidates {
+    } else if !branch_candidate_ids.is_empty() {
+        // The pack can deliver a branch match first (a locked note scores higher there).
+        let in_pack = branch_candidate_ids.iter().all(|id| st.shown.contains(id));
         note_recall_outcome(
             s,
             dir,
@@ -1378,7 +1387,11 @@ fn handle_session_start_with_handoff(
             project,
             session_id,
             &[],
-            Some("budget_full"),
+            Some(if in_pack {
+                "already_shown"
+            } else {
+                "budget_full"
+            }),
             0,
         );
     }
@@ -1394,7 +1407,7 @@ fn handle_session_start_with_handoff(
 }
 
 /// Pushes the startup memory pack, the branch cue and the review notices, and records the branch hash. Returns the
-/// handoff the pack delivered and whether the branch cue had candidates.
+/// handoff the pack delivered and the IDs of the branch cue candidates.
 fn push_startup_pack(
     env: HookEnv<'_>,
     st: &mut Session,
@@ -1403,7 +1416,7 @@ fn push_startup_pack(
     workspace_only_handoff: bool,
     alloc: &mut TurnAllocator,
     ro: Option<Result<rusqlite::Connection>>,
-) -> Result<(Option<i64>, bool)> {
+) -> Result<(Option<i64>, Vec<i64>)> {
     let HookEnv {
         state,
         s,
@@ -1415,7 +1428,7 @@ fn push_startup_pack(
         ..
     } = env;
     let mut delivered_handoff: Option<i64> = None;
-    let mut had_branch_candidates = false;
+    let mut branch_candidate_ids: Vec<i64> = Vec::new();
     if let Some(conn) = ro {
         let conn = conn?;
         use crate::memory::PackMode;
@@ -1431,7 +1444,7 @@ fn push_startup_pack(
         let today = now.date();
         let hours = i64::try_from(ttl.handoff_hours).unwrap_or(i64::MAX / 3600);
         let since = (now - time::Duration::hours(hours)).date();
-        let (memories, handoff_id) = crate::memory::startup_pack_for_worktree(
+        let (memories, handoff_id) = crate::memory::startup_pack_for_worktree_with_fallback_days(
             &conn,
             Some(project),
             branch_or_worktree,
@@ -1440,6 +1453,7 @@ fn push_startup_pack(
             &since.to_string(),
             &today.to_string(),
             mode,
+            s.compact_fallback_days,
         )?;
         delivered_handoff = handoff_id;
         let pack_title = if binding {
@@ -1487,6 +1501,13 @@ fn push_startup_pack(
         }
         if let Repo::Read(facts) = repo {
             st.branch_hash = Some(facts.branch_context_hash());
+            // Let branch matches compete with date-ranked candidates. The allocator
+            // deduplicates only after a candidate fits the rendered byte budget.
+            let branch_exclusions: &[i64] = if mode == PackMode::Full {
+                &[]
+            } else {
+                &pack_ids
+            };
             if !binding
                 && let Some((title, branch_hits)) = collect_branch_cue_candidates(
                     dir,
@@ -1496,12 +1517,21 @@ fn push_startup_pack(
                     project,
                     session_id,
                     facts,
-                    &pack_ids,
+                    branch_exclusions,
                 )?
             {
-                had_branch_candidates = !branch_hits.is_empty();
+                branch_candidate_ids = branch_hits
+                    .iter()
+                    .filter_map(|m| m["id"].as_i64())
+                    .collect();
                 alloc.set_title(TurnSection::BranchCue, title);
-                let full_top_k = if s.pointer_packing {
+                // A branch match replaces its duplicate in the full pack, so it must not be shorter than that one.
+                let style = if mode == PackMode::Full {
+                    MemoryLineStyle::FullPack
+                } else {
+                    MemoryLineStyle::ShortRecall
+                };
+                let full_top_k = if s.pointer_packing && mode != PackMode::Full {
                     s.recall_full_top_k.min(2)
                 } else {
                     BRANCH_CUE_LIMIT
@@ -1517,13 +1547,13 @@ fn push_startup_pack(
                         branch_cue_score(&m, idx),
                         idx,
                         m,
-                        MemoryLineStyle::ShortRecall,
+                        style,
                         fit,
                     );
                 }
             }
         }
-        if !binding && (!pack_ids.is_empty() || had_branch_candidates) {
+        if !binding && (!pack_ids.is_empty() || !branch_candidate_ids.is_empty()) {
             alloc.push_block(TurnSection::VisibilityNote, 0.91, 0, VISIBLE.to_string());
         }
         if !binding {
@@ -1553,7 +1583,7 @@ fn push_startup_pack(
     } else if let Repo::Read(facts) = repo {
         st.branch_hash = Some(facts.branch_context_hash());
     }
-    Ok((delivered_handoff, had_branch_candidates))
+    Ok((delivered_handoff, branch_candidate_ids))
 }
 
 /// `UserPromptSubmit` and `PreInvocation`: counts the turn and gives the branch cue, recalled memories, skills and

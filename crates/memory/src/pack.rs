@@ -5,6 +5,7 @@ use super::{
     has_handoff_context, json, live_where, normalize_scope, params, retire, rows_where,
 };
 use crate::metadata::{SideTables, side_tables};
+use footnote_core::config::DEFAULT_COMPACT_FALLBACK_DAYS;
 use footnote_search::store::PACK_ORDER_KINDS;
 
 pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -124,8 +125,8 @@ pub enum PackMode {
     Binding,
 }
 
-/// Legacy project-only reader. Pack the latest unscoped handoff first, followed by explicitly marked rules and project context. Full mode preserves
-/// the old selection of other records. Return the handoff ID only if it fit in the pack.
+/// Legacy project-only reader. Pack the latest unscoped handoff first, followed by standing rules and project context.
+/// Return the handoff ID only if it fit in the pack.
 pub fn startup_pack(
     c: &Connection,
     project: Option<&str>,
@@ -144,6 +145,7 @@ pub fn startup_pack(
         since,
         today,
         mode,
+        DEFAULT_COMPACT_FALLBACK_DAYS,
     )
 }
 
@@ -195,7 +197,7 @@ fn pack_buckets(mode: PackMode, project: &str, tagged: bool) -> (&'static str, V
                     v.push((false, binding.clone()));
                     v.push((
                         false,
-                        "m.kind IN ('fact','fix') AND EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='project-context')".to_string(),
+                        format!("m.kind IN ('fact','fix') AND {PROJECT_CONTEXT_TAG}"),
                     ));
                 }
                 v
@@ -224,12 +226,18 @@ struct PackAccumulator {
     truncated: bool,
     max_chars: usize,
     limit: usize,
+    /// The mode's own entry cap. Notes left out by it are not a truncation: a larger budget would not add them.
+    mode_cap: usize,
     mode: PackMode,
     selected_handoff: Option<i64>,
 }
 
 /// Compact mode caps the binding preferences of one pack at this many characters.
 const COMPACT_BINDING_CHARS: usize = 800;
+const COMPACT_FALLBACK_LIMIT: usize = 2;
+const COMPACT_FALLBACK_BYTES: usize = 300;
+const PROJECT_CONTEXT_TAG: &str =
+    "EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='project-context')";
 
 impl PackAccumulator {
     fn new(mode: PackMode, max_chars: usize, limit: usize, selected_handoff: Option<i64>) -> Self {
@@ -241,13 +249,18 @@ impl PackAccumulator {
             truncated: false,
             max_chars,
             limit,
+            mode_cap: usize::MAX,
             mode,
             selected_handoff,
         }
     }
 
+    fn at_mode_cap(&self) -> bool {
+        self.out.len() >= self.mode_cap
+    }
+
     fn is_full(&self) -> bool {
-        self.out.len() >= self.limit || self.used >= self.max_chars
+        self.at_mode_cap() || self.out.len() >= self.limit || self.used >= self.max_chars
     }
 
     fn is_binding(&self, kind: &str) -> bool {
@@ -412,7 +425,7 @@ fn fill_pack_bucket(
                 continue;
             }
             if acc.is_full() {
-                acc.truncated = true;
+                acc.truncated |= !acc.at_mode_cap();
                 break;
             }
             if acc.remaining(bucket.binding) == 0 {
@@ -450,6 +463,32 @@ pub fn startup_pack_for_worktree(
     today: &str,
     mode: PackMode,
 ) -> Result<(Value, Option<i64>)> {
+    startup_pack_for_worktree_with_fallback_days(
+        c,
+        project,
+        branch_or_worktree,
+        max_chars,
+        limit,
+        since,
+        today,
+        mode,
+        DEFAULT_COMPACT_FALLBACK_DAYS,
+    )
+}
+
+/// Like [`startup_pack_for_worktree`], using `compact_fallback_days` (`0` disables compact fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn startup_pack_for_worktree_with_fallback_days(
+    c: &Connection,
+    project: Option<&str>,
+    branch_or_worktree: Option<&str>,
+    max_chars: usize,
+    limit: usize,
+    since: &str,
+    today: &str,
+    mode: PackMode,
+    compact_fallback_days: u64,
+) -> Result<(Value, Option<i64>)> {
     build_pack(
         c,
         project,
@@ -465,6 +504,7 @@ pub fn startup_pack_for_worktree(
         since,
         today,
         mode,
+        compact_fallback_days,
     )
 }
 
@@ -483,6 +523,30 @@ pub fn context_pack(
     today: &str,
     mode: PackMode,
 ) -> Result<(Value, Option<i64>)> {
+    context_pack_with_fallback_days(
+        c,
+        project,
+        max_chars,
+        limit,
+        since,
+        today,
+        mode,
+        DEFAULT_COMPACT_FALLBACK_DAYS,
+    )
+}
+
+/// Like [`context_pack`], using `compact_fallback_days` (`0` disables compact fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn context_pack_with_fallback_days(
+    c: &Connection,
+    project: Option<&str>,
+    max_chars: usize,
+    limit: usize,
+    since: &str,
+    today: &str,
+    mode: PackMode,
+    compact_fallback_days: u64,
+) -> Result<(Value, Option<i64>)> {
     build_pack(
         c,
         project,
@@ -492,6 +556,7 @@ pub fn context_pack(
         since,
         today,
         mode,
+        compact_fallback_days,
     )
 }
 
@@ -505,6 +570,7 @@ fn build_pack(
     since: &str,
     today: &str,
     mode: PackMode,
+    compact_fallback_days: u64,
 ) -> Result<(Value, Option<i64>)> {
     let project = project.map(normalize_scope);
     let p = project
@@ -541,6 +607,31 @@ fn build_pack(
         if fill_pack_bucket(c, &mut acc, p, since, today, &bucket)? {
             break;
         }
+    }
+    if mode == PackMode::Compact && !p.is_empty() && compact_fallback_days > 0 {
+        let fallback_since = crate::dates::parse_days(today)
+            .map(|d| crate::dates::format_days(d.saturating_sub(compact_fallback_days as i64)))
+            .unwrap_or_else(|| since.to_string());
+        let mut filter = format!(
+            "m.kind IN ('fact','fix') AND m.observed_at BETWEEN ?2 AND ?3
+             AND octet_length(c.text)<={COMPACT_FALLBACK_BYTES}{guard}"
+        );
+        if tagged {
+            filter.push_str(" AND NOT ");
+            filter.push_str(PROJECT_CONTEXT_TAG);
+        }
+        // Branch cues use anchors to surface notes related to the current work.
+        if crate::metadata::has_anchors(c)? {
+            filter
+                .push_str(" AND NOT EXISTS(SELECT 1 FROM memory_anchors a WHERE a.source_id=s.id)");
+        }
+        acc.mode_cap = acc.out.len() + COMPACT_FALLBACK_LIMIT;
+        let bucket = PackBucket {
+            global: false,
+            binding: false,
+            filter,
+        };
+        fill_pack_bucket(c, &mut acc, p, &fallback_since, today, &bucket)?;
     }
     acc.hydrate(c, tables);
     Ok((
@@ -1444,6 +1535,88 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_pack_compact_fallback_is_opt_in_and_respects_bounds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = "2026-12-22";
+        // 14 days ago = 2026-12-08 (inclusive); 15 days ago = 2026-12-07 (excluded).
+        remember(
+            &mut c,
+            &json!([
+                {"kind":"fact","scope":"proj","text":"Old curated context","observed_at":"2026-10-01","tags":["project-context"]},
+                {"kind":"fact","scope":"proj","text":"Too old fallback","observed_at":"2026-12-07"},
+                {"kind":"fact","scope":"proj","text":"Boundary day fallback","observed_at":"2026-12-08"},
+                {"kind":"fix","scope":"proj","text":"Long note ".repeat(100),"observed_at":today},
+                {"kind":"fix","scope":"proj","text":"Fix for another branch","observed_at":today,"code":["src/other.rs"]},
+                {"kind":"fix","scope":"proj","text":"Future detail","observed_at":"2099-01-01"},
+                {"kind":"fix","scope":"global","text":"Global detail","observed_at":today},
+                {"kind":"fix","scope":"other","text":"Other project detail","observed_at":today},
+                {"kind":"fix","scope":"personal","text":"Personal detail","observed_at":today},
+                {"kind":"fix","scope":"proj","text":"Fresh clean fallback","observed_at":today}
+            ]),
+            &[],
+            "cli",
+        )?;
+
+        // Default compact_fallback_days is 0 (opt-in): only curated context is returned.
+        let (default_pack, _) =
+            startup_pack(&c, Some("proj"), 3000, 10, today, today, PackMode::Compact)?;
+        let default_texts: Vec<_> = default_pack["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(default_texts, ["Old curated context"]);
+
+        // Opt-in with 14 days adds at most 2 short unanchored project facts/fixes within the window.
+        let (pack, _) = context_pack_with_fallback_days(
+            &c,
+            Some("proj"),
+            3000,
+            10,
+            today,
+            today,
+            PackMode::Compact,
+            14,
+        )?;
+        let texts: Vec<_> = pack["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Old curated context",
+                "Fresh clean fallback",
+                "Boundary day fallback"
+            ]
+        );
+        assert_eq!(
+            pack["truncated"], false,
+            "fallback cap is intentional: {pack}"
+        );
+
+        let (tight, _) = context_pack_with_fallback_days(
+            &c,
+            Some("proj"),
+            "Old curated context".len(),
+            10,
+            today,
+            today,
+            PackMode::Compact,
+            14,
+        )?;
+        assert_eq!(
+            tight["truncated"], true,
+            "the caller's budget removed entries"
+        );
         Ok(())
     }
 }

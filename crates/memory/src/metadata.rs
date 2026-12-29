@@ -473,6 +473,8 @@ impl Hydrated {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MemoryMeta {
+    pub(crate) source_id: i64,
+    pub(crate) supersedes: Option<i64>,
     pub(crate) kind: String,
     pub(crate) scope: String,
     pub(crate) observed_at: String,
@@ -499,7 +501,9 @@ pub(crate) fn live_chunks_by_ids_sql(
 
 fn metadata_for_ids_sql(ph: &str) -> String {
     live_chunks_by_ids_sql(
-        &format!("c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session"),
+        &format!(
+            "c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.source_id, m.supersedes"
+        ),
         ph,
         ScopeFilter::Any,
         "",
@@ -546,8 +550,6 @@ pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>>
 }
 
 /// Batch-load active public memory metadata for `ids` using chunked `WHERE c.id IN (...)` queries (#668).
-/// Recall reads it through [`metadata_and_tags_for_ids`]; this stays as the reference the tests compare against.
-#[cfg(test)]
 pub(crate) fn metadata_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, MemoryMeta>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
@@ -575,6 +577,8 @@ pub(crate) fn metadata_for_ids_from_db(
                 scope: r.get(2)?,
                 observed_at: r.get(3)?,
                 session: r.get(4)?,
+                source_id: r.get(5)?,
+                supersedes: r.get(6)?,
             },
         );
         Ok(())
@@ -587,7 +591,7 @@ type MetaAndTags = (HashMap<i64, MemoryMeta>, HashMap<i64, Vec<String>>);
 
 fn metadata_and_tags_sql(ph: &str) -> String {
     format!(
-        "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, t.tag
+        "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.source_id, m.supersedes, t.tag
          FROM chunks c
          CROSS JOIN sources s ON s.id=c.source_id
          CROSS JOIN memories m ON m.source_id=s.id
@@ -622,9 +626,11 @@ pub(crate) fn metadata_and_tags_for_ids(
                 scope: r.get(2)?,
                 observed_at: r.get(3)?,
                 session: r.get(4)?,
+                source_id: r.get(5)?,
+                supersedes: r.get(6)?,
             });
         }
-        if let Some(tag) = r.get::<_, Option<String>>(5)? {
+        if let Some(tag) = r.get::<_, Option<String>>(7)? {
             tags.entry(id).or_default().push(tag);
         }
         Ok(())
@@ -883,8 +889,11 @@ struct GenTriggerGroup {
 const CANDIDATE_GEN_EXTRA_GROUPS: [GenTriggerGroup; 4] = [
     GenTriggerGroup {
         table: "memories",
-        names: &["trg_cand_gen_mem_ses"],
-        sql: gen_trigger!("trg_cand_gen_mem_ses", "UPDATE OF session", "memories"),
+        names: &["trg_cand_gen_mem_ses", "trg_cand_gen_mem_sup"],
+        sql: concat!(
+            gen_trigger!("trg_cand_gen_mem_ses", "UPDATE OF session", "memories"),
+            gen_trigger!("trg_cand_gen_mem_sup", "UPDATE OF supersedes", "memories"),
+        ),
     },
     GenTriggerGroup {
         table: "memory_anchors",

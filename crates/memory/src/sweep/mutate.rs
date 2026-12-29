@@ -2,7 +2,9 @@
 //! supersede and archive. None of them touches `personal` memories.
 
 use crate::store_ops::ensure_write_tables;
-use crate::write::{SaveBatch, ensure_memory_db, parse_remember_item, post_commit_enrich};
+use crate::write::{
+    SaveBatch, ensure_memory_db, parse_remember_item_preserving_scope, post_commit_enrich,
+};
 use crate::{
     ANCHORS, Connection, Context, MAX_TEXT, MEMORY_SCOPE, OptionalExtension, PathBuf, Result,
     Value, anchor, anchors_for_ids, bail, has_handoff_context, has_table, json, lexical,
@@ -209,7 +211,7 @@ pub fn supersede_memory(
     ensure_memory_db(&live)?;
     ensure_write_tables(&live)?;
     let mut batch = SaveBatch::new(&live, "cli", None);
-    let parsed = parse_remember_item(&live, &item, "cli", None)?;
+    let parsed = parse_remember_item_preserving_scope(&live, &item, "cli")?;
     batch.save(&live, parsed)?;
     // The replacement of a memory saved after an external read keeps its label (#988).
     live.execute(
