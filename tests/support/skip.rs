@@ -13,18 +13,17 @@ fn format_skip(reason: &str) -> String {
 
 fn is_regular_non_link(meta: &std::fs::Metadata) -> bool {
     let ft = meta.file_type();
-    if !ft.is_file() || ft.is_symlink() {
-        return false;
-    }
+    let regular = ft.is_file() && !ft.is_symlink();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
+        regular && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
     }
-    true
+    #[cfg(not(windows))]
+    {
+        regular
+    }
 }
 
 fn record_skip(line: &str) {
