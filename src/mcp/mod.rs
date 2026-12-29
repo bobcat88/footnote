@@ -1834,6 +1834,24 @@ fn known_args(name: &str, args: &Value) -> Result<()> {
     };
     // Left out of the listed schema to save bytes (#1092, #1101), still taken from a client that sends it.
     let unlisted: &[&str] = tool_spec(name).and_then(|t| t.unlisted_args).unwrap_or(&[]);
+    fn suggested_field(key: &str, known: &serde_json::Map<String, Value>) -> Option<&'static str> {
+        if key == "memory" {
+            return ["text", "memories"]
+                .into_iter()
+                .find(|k| known.contains_key(*k));
+        }
+        let candidate = match key {
+            "content" | "body" | "message" | "note" | "summary" | "pattern" | "value" => "text",
+            "date" | "timestamp" | "created_at" | "updated_at" | "time" => "observed_at",
+            "type" | "category" => "kind",
+            "project" | "repo" | "repository" => "scope",
+            "files" | "anchors" | "symbols" | "paths" => "code",
+            "replaces" | "replaces_id" | "supersede" => "supersedes",
+            "items" | "entries" => "memories",
+            _ => return None,
+        };
+        known.contains_key(candidate).then_some(candidate)
+    }
     fn check(schema: &Value, value: &Value, at: &str, unlisted: &[&str]) -> Result<()> {
         let (Some(known), Some(given)) = (schema["properties"].as_object(), value.as_object())
         else {
@@ -1846,6 +1864,12 @@ fn known_args(name: &str, args: &Value) -> Result<()> {
                 }
                 let mut names: Vec<&str> = known.keys().map(String::as_str).collect();
                 names.sort_unstable();
+                if let Some(expected) = suggested_field(key, known) {
+                    bail!(
+                        "unknown argument `{at}{key}`; use `{at}{expected}` instead (accepted fields: {})",
+                        names.join(", ")
+                    );
+                }
                 bail!(
                     "unknown argument `{at}{key}`; this tool takes {}",
                     names.join(", ")
@@ -3175,6 +3199,42 @@ fn trusted_model(
     bail!("{UNTRUSTED_MODEL}")
 }
 
+/// Overfetch ceiling shared by MCP recall and joined memory lookups when ordering corrections
+/// or capping results per session before the final `limit`.
+#[cfg(feature = "memory")]
+pub(super) fn overfetch_limit(limit: usize) -> usize {
+    limit
+        .saturating_mul(4)
+        .max(limit.saturating_add(30))
+        .min(footnote_search::MAX_INTERNAL_LIMIT)
+}
+
+#[cfg(feature = "memory")]
+fn finalize_memory_recall(
+    c: &Connection,
+    out: &mut Value,
+    query: &str,
+    limit: usize,
+    fetch_limit: Option<usize>,
+    per_session: Option<usize>,
+    rerank_cfg: Option<&footnote_search::rerank::RerankConfig>,
+) -> Result<()> {
+    if let Some(rcfg) = rerank_cfg {
+        // Keep the full overfetched pool through reranking so correction ordering and per-session
+        // filtering can still draw past `max(limit, rerank_pool)`.
+        let rerank_limit = fetch_limit.unwrap_or(limit);
+        app::rerank_library_results(c, out, query, rerank_limit, rcfg)?;
+    }
+    if fetch_limit.is_some()
+        && let Some(results) = out["results"].as_array().cloned()
+    {
+        let results = crate::memory::order_corrections(c, results)?;
+        out["results"] =
+            crate::memory::filter_results_by_session(c, results, limit, per_session)?.into();
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "memory"))]
 fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     recall_with_conn(db, args, session_meta).map(|(v, _, _)| v)
@@ -3215,12 +3275,24 @@ fn recall_with_conn(
     let mut filters = filters;
     let is_mem = is_memory_store(db, &c)?;
     let rerank_cfg = parse_reranker_arg(args, is_mem, mode.as_deref())?;
-    let overfetch = is_mem && per_session.is_some();
+    // A note and its correction can both be live: the pair is ordered below, before the cut to `limit`.
+    #[cfg(feature = "memory")]
+    let corrections = is_mem && crate::memory::has_live_corrections(&c)?;
+    #[cfg(not(feature = "memory"))]
+    let corrections = false;
+    let overfetch = is_mem && (per_session.is_some() || corrections);
     let mut fetch_limit = if overfetch {
-        limit
-            .saturating_mul(4)
-            .max(limit.saturating_add(30))
-            .min(footnote_search::MAX_INTERNAL_LIMIT)
+        #[cfg(feature = "memory")]
+        {
+            overfetch_limit(limit)
+        }
+        #[cfg(not(feature = "memory"))]
+        {
+            limit
+                .saturating_mul(4)
+                .max(limit.saturating_add(30))
+                .min(footnote_search::MAX_INTERNAL_LIMIT)
+        }
     } else {
         limit
     };
@@ -3289,16 +3361,15 @@ fn recall_with_conn(
     };
     #[cfg(feature = "memory")]
     if is_mem {
-        if per_session.is_some()
-            && let Some(results) = out["results"].as_array().cloned()
-        {
-            let keep = rerank_cfg.as_ref().map_or(limit, |r| limit.max(r.pool));
-            out["results"] =
-                crate::memory::filter_results_by_session(&c, results, keep, per_session)?.into();
-        }
-        if let Some(ref rcfg) = rerank_cfg {
-            app::rerank_library_results(&c, &mut out, &query, limit, rcfg)?;
-        }
+        finalize_memory_recall(
+            &c,
+            &mut out,
+            &query,
+            limit,
+            overfetch.then_some(fetch_limit),
+            per_session,
+            rerank_cfg.as_ref(),
+        )?;
         let ids: Vec<i64> = out["results"]
             .as_array()
             .into_iter()
@@ -3574,6 +3645,27 @@ fn stats_info(db: &Path) -> Result<Value> {
     footnote_search::store::public_stats(&c)
 }
 
+/// Describe that `footnote_info` itself is read-only without implying memory writes are disabled:
+/// keep `"access": "read_only"` for existing readers, and add `"memory_writes"` + `"access_note"`.
+fn attach_access_fields(out: &mut Value, has_files: bool) {
+    out["access"] = json!("read_only");
+    #[cfg(feature = "memory")]
+    let writable = !has_files && switched_on("memory");
+    #[cfg(not(feature = "memory"))]
+    let writable = {
+        let _ = has_files;
+        false
+    };
+    out["memory_writes"] = json!(writable);
+    out["access_note"] = json!(if writable {
+        "this info call is read-only; memory writes are enabled via footnote_remember, footnote_tag, and footnote_forget"
+    } else if has_files {
+        "this info call is read-only; this is a document corpus database, which is read-only for agents"
+    } else {
+        "this info call is read-only; memory writes are unavailable in this configuration"
+    });
+}
+
 /// `footnote_stats` plus the derived facts a caller needs to pick a strategy.
 fn health(db: &Path) -> Result<Value> {
     if !db.exists() && is_configured_memory_db(db) {
@@ -3587,14 +3679,16 @@ fn health(db: &Path) -> Result<Value> {
             access: &'static str,
             trust: &'static str,
         }
-        return Ok(to_json(EmptyHealth {
+        let mut out = to_json(EmptyHealth {
             stats: EmptyStats::default(),
             records_by_status: serde_json::Map::new(),
             embeddings_present: false,
             semantic_state: "empty",
             access: "read_only",
             trust: SOURCE_TRUST,
-        }));
+        });
+        attach_access_fields(&mut out, false);
+        return Ok(out);
     }
     let c = read_db(db)?;
     let mut v = footnote_search::store::public_stats(&c)?;
@@ -3613,7 +3707,11 @@ fn health(db: &Path) -> Result<Value> {
         "lexical_only"
     }
     .into();
-    v["access"] = "read_only".into();
+    #[cfg(feature = "memory")]
+    let has_files = crate::memory::has_files(&c)?;
+    #[cfg(not(feature = "memory"))]
+    let has_files = false;
+    attach_access_fields(&mut v, has_files);
     v["trust"] = SOURCE_TRUST.into();
     Ok(v)
 }
@@ -3814,7 +3912,9 @@ impl Export {
 fn export(db: &Path, args: &Value) -> Result<Value> {
     let format = enum_arg(args, "format", &["json"], "json")?;
     if !db.exists() && is_configured_memory_db(db) {
-        return Ok(to_json(Export::new(format, Vec::new(), 0, Some(0))));
+        let mut out = to_json(Export::new(format, Vec::new(), 0, Some(0)));
+        attach_access_fields(&mut out, false);
+        return Ok(out);
     }
     let c = read_db(db)?;
     let total: i64 = c.query_row("SELECT count(*) FROM records", [], |r| r.get(0))?;
@@ -3833,6 +3933,10 @@ fn export(db: &Path, args: &Value) -> Result<Value> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     #[cfg(feature = "memory")]
+    let has_files = crate::memory::has_files(&c)?;
+    #[cfg(not(feature = "memory"))]
+    let has_files = false;
+    #[cfg(feature = "memory")]
     let memories = if is_memory_store(db, &c)? {
         let memories: i64 = c.query_row(
             &format!(
@@ -3849,7 +3953,9 @@ fn export(db: &Path, args: &Value) -> Result<Value> {
     };
     #[cfg(not(feature = "memory"))]
     let memories = None;
-    Ok(to_json(Export::new(format, records, total, memories)))
+    let mut out = to_json(Export::new(format, records, total, memories));
+    attach_access_fields(&mut out, has_files);
+    Ok(out)
 }
 
 #[cfg(test)]

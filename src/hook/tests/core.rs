@@ -618,8 +618,8 @@ fn cos_floor_setting_parses_off_auto_fixed_and_resolves_per_model() {
 fn pointer_packing_keeps_top_k_full_and_packs_secondary_hits_inside_budget() {
     let long_a = "A".repeat(180);
     let long_b = "B".repeat(180);
-    let long_c = "C".repeat(180);
-    let long_d = "D".repeat(180);
+    let long_c = "C".repeat(300);
+    let long_d = "D".repeat(300);
     let v = json!({
         "memories": [
             {"id": 1, "kind": "fact", "observed_at": "2026-11-20", "text": long_a},
@@ -656,8 +656,8 @@ fn pointer_packing_keeps_top_k_full_and_packs_secondary_hits_inside_budget() {
         "hit 3 packed as pointer"
     );
     assert!(
-        packed.contains(&format!("{}…", "C".repeat(60))) && !packed.contains(&"C".repeat(61)),
-        "hit 3 truncated to 60-char pointer"
+        packed.contains(&format!("{}…", "C".repeat(160))) && !packed.contains(&"C".repeat(161)),
+        "hit 3 widened to 160-char pointer in spare room: {packed}"
     );
     assert!(
         packed.contains("footnote_get id=[3,4]"),
@@ -671,6 +671,105 @@ fn pointer_packing_keeps_top_k_full_and_packs_secondary_hits_inside_budget() {
         packed.len(),
         flat.len()
     );
+}
+
+/// Without the scope an agent cannot tell its project's notes from another's, and ignored its own (#60 benchmark).
+#[test]
+fn recall_line_names_the_memory_scope() {
+    let m = json!({"id": 7, "kind": "fact", "scope": "footnote", "observed_at": "2026-12-01", "origin": "mcp",
+                   "text": "Pool size is 64."});
+    let mut alloc = TurnAllocator::new(PROMPT_TURN_BUDGET_BYTES);
+    alloc.push_memory(
+        TurnSection::RecalledMemories,
+        0.9,
+        0,
+        m,
+        MemoryLineStyle::ShortRecall,
+        MemoryFitPolicy::FullOrPointer,
+    );
+    let text = alloc.allocate().text;
+    assert!(
+        text.contains("- [id 7 · fact · footnote · 2026-12-01 · mcp] Pool size is 64."),
+        "{text}"
+    );
+}
+
+/// A secondary hit cut at 60 characters could not be judged: the pointer keeps one sentence, inside the turn budget.
+#[test]
+fn recall_pointer_keeps_a_sentence_inside_the_turn_budget() {
+    let sentence = "The SessionStart hook drops a handoff when the worktree was renamed after it was saved, \
+                    so save it again from the new path.";
+    assert!((100..=160).contains(&sentence.chars().count()));
+    let text = format!("{sentence} {}", "Background detail. ".repeat(30));
+    let mut alloc = TurnAllocator::new(PROMPT_TURN_BUDGET_BYTES);
+    for id in 1..=4 {
+        let body = if id == 4 { sentence } else { &text };
+        alloc.push_memory(
+            TurnSection::RecalledMemories,
+            0.9 - f64::from(id) * 0.01,
+            id as usize,
+            json!({"id": id, "kind": "fix", "scope": "footnote", "observed_at": "2026-12-01", "origin": "mcp",
+                   "text": body}),
+            MemoryLineStyle::ShortRecall,
+            MemoryFitPolicy::PointerOnly,
+        );
+    }
+    let out = alloc.allocate();
+    assert!(out.text.contains(sentence), "{}", out.text);
+    assert!(
+        out.text.contains(&format!(
+            "[id 4 · fix · footnote · 2026-12-01 · mcp] {sentence}\n"
+        )),
+        "{}",
+        out.text
+    );
+    assert!(out.text.len() <= PROMPT_TURN_BUDGET_BYTES);
+    assert_eq!(out.memories.len(), 4, "the default recall limit still fits");
+    assert!(out.text.contains("footnote_get id=[1,2,3]"), "{}", out.text);
+}
+
+/// Longer previews only use spare room: they never cost a later hit its place.
+#[test]
+fn longer_recall_pointers_never_drop_a_hit_behind_two_full_ones() {
+    let text = "Background detail. ".repeat(30);
+    let mut alloc = TurnAllocator::new(PROMPT_TURN_BUDGET_BYTES);
+    alloc.set_title(TurnSection::RecalledMemories, "Possibly relevant memories");
+    for id in 1..=4 {
+        alloc.push_memory(
+            TurnSection::RecalledMemories,
+            0.9 - f64::from(id) * 0.01,
+            id as usize,
+            json!({"id": id, "kind": "fix", "scope": "footnote", "observed_at": "2026-12-01", "origin": "mcp",
+                   "text": text}),
+            MemoryLineStyle::ShortRecall,
+            if id <= 2 {
+                MemoryFitPolicy::FullOrPointer
+            } else {
+                MemoryFitPolicy::PointerOnly
+            },
+        );
+    }
+    let out = alloc.allocate();
+    assert_eq!(out.memories.len(), 4, "{}", out.text);
+    assert!(out.text.len() <= PROMPT_TURN_BUDGET_BYTES);
+    assert!(
+        out.text.contains("footnote_get id=[1,2,3,4]"),
+        "{}",
+        out.text
+    );
+}
+
+/// The preview length is not part of the push-or-pull price: a longer one must not push more hits in full.
+#[test]
+fn longer_recall_pointers_leave_the_push_or_pull_choice_alone() {
+    let first_turn = PushOrPullContext::from_session(1, None);
+    for p_need in [0.76, 0.64] {
+        assert_eq!(
+            first_turn.decide(p_need, FULL_RECALL_CHARS, POINTER_RECALL_CHARS),
+            PushDecision::Pointer,
+            "{p_need}"
+        );
+    }
 }
 
 #[cfg(windows)]

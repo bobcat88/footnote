@@ -48,11 +48,14 @@ pub(crate) fn startup_memory_pack(
     let ttl = crate::state::state_dir()
         .map(|state| footnote_core::config::memory_ttl(&state))
         .unwrap_or_default();
+    let fallback_days = crate::state::state_dir()
+        .map(|state| footnote_core::config::compact_fallback_days(&state))
+        .unwrap_or(footnote_core::config::DEFAULT_COMPACT_FALLBACK_DAYS);
     let now = time::OffsetDateTime::now_utc();
     let today = now.date();
     let hours = i64::try_from(ttl.handoff_hours).unwrap_or(i64::MAX / 3600);
     let since = (now - time::Duration::hours(hours)).date();
-    crate::memory::context_pack(
+    crate::memory::context_pack_with_fallback_days(
         c,
         project,
         max_chars,
@@ -60,6 +63,7 @@ pub(crate) fn startup_memory_pack(
         &since.to_string(),
         &today.to_string(),
         mode,
+        fallback_days,
     )
 }
 

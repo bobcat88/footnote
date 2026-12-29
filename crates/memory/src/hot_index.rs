@@ -42,7 +42,7 @@ const MAP_ENTRY_BYTES: usize = size_of::<(i64, u32)>() * 8 / 7 + 1;
 const BASE_INDEX_BYTES: usize = size_of::<MemoryHotIndex>() + 5 * size_of::<u32>();
 /// Per-row resident bytes of the dense columns plus the per-row `tag_off` and `anchor_off` CSR offsets.
 const ROW_FIXED_BYTES: usize =
-    size_of::<i64>() * 2 + size_of::<i32>() + size_of::<u32>() * 6 + size_of::<u8>() * 4;
+    size_of::<i64>() * 3 + size_of::<i32>() + size_of::<u32>() * 6 + size_of::<u8>() * 4;
 
 fn map_bytes(len: usize) -> usize {
     len.saturating_mul(MAP_ENTRY_BYTES)
@@ -55,6 +55,7 @@ const MAX_CONN_CHECKS: usize = 8;
 
 const NONE_ID: u32 = u32::MAX;
 const NONE_CHUNK: i64 = i64::MIN;
+const NONE_SOURCE: i64 = i64::MIN;
 
 const F_HAS_MEM: u8 = 1;
 const F_INDEXED: u8 = 1 << 1;
@@ -300,8 +301,10 @@ pub(crate) struct MemoryHotIndex {
     instance_id: i64,
     schema_version: i64,
     has_tags_table: bool,
+    has_live_corrections: bool,
     chunk_id: Vec<i64>,
     source_id: Vec<i64>,
+    supersedes: Vec<i64>,
     /// `observed_at` as days since the epoch (`i32::MIN` when it is not a date).
     #[cfg_attr(not(test), allow(dead_code))]
     observed_days: Vec<i32>,
@@ -485,10 +488,20 @@ impl MemoryHotIndex {
                     scope: self.scopes.get(self.at(&self.scope_id, row)).to_owned(),
                     observed_at: self.dates.get(self.at(&self.observed, row)).to_owned(),
                     session: (session != NONE_ID).then(|| self.sessions.get(session).to_owned()),
+                    source_id: self.source_id.get(row).copied().unwrap_or_default(),
+                    supersedes: self
+                        .supersedes
+                        .get(row)
+                        .copied()
+                        .filter(|&s| s != NONE_SOURCE),
                 },
             );
         }
         out
+    }
+
+    pub(crate) fn has_live_corrections(&self) -> bool {
+        self.has_live_corrections
     }
 
     fn members(
@@ -781,6 +794,7 @@ impl MemoryHotIndex {
         }
         v(&self.chunk_id)
             + v(&self.source_id)
+            + v(&self.supersedes)
             + v(&self.observed_days)
             + v(&self.observed)
             + v(&self.scope_id)
@@ -818,6 +832,7 @@ impl MemoryHotIndex {
 struct Columns {
     chunk_id: Vec<i64>,
     source_id: Vec<i64>,
+    supersedes: Vec<i64>,
     observed_days: Vec<i32>,
     observed: Vec<u32>,
     scope_id: Vec<u32>,
@@ -844,6 +859,7 @@ struct RawMemory<'a> {
     scope: &'a str,
     observed_at: &'a str,
     session: Option<&'a str>,
+    supersedes: Option<i64>,
 }
 
 impl Columns {
@@ -879,6 +895,7 @@ impl Columns {
         let (mut kind, mut scope_id, mut observed, mut session_id) =
             (u8::MAX, NONE_ID, NONE_ID, NONE_ID);
         let mut days = i32::MIN;
+        let mut supersedes = NONE_SOURCE;
         if let Some(m) = &row.memory {
             flags |= F_HAS_MEM;
             let Some(k) = KINDS.iter().position(|k| *k == m.kind) else {
@@ -908,9 +925,11 @@ impl Columns {
                 };
                 session_id = sess;
             }
+            supersedes = m.supersedes.unwrap_or(NONE_SOURCE);
         }
         self.chunk_id.push(row.chunk_id);
         self.source_id.push(row.source_id);
+        self.supersedes.push(supersedes);
         self.observed_days.push(days);
         self.observed.push(observed);
         self.scope_id.push(scope_id);
@@ -1081,7 +1100,7 @@ fn build_with_budget_state(c: &Connection, budget: &mut Budget) -> Result<Option
     let mut cols = Columns::default();
     {
         let mut s = tx.prepare(&format!(
-            "SELECT c.id, c.source_id, s.status, m.source_id IS NOT NULL, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session
+            "SELECT c.id, c.source_id, s.status, m.source_id IS NOT NULL, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes
              FROM chunks c JOIN sources s ON s.id=c.source_id LEFT JOIN memories m ON m.source_id=c.source_id
              ORDER BY c.id"
         ))?;
@@ -1093,6 +1112,7 @@ fn build_with_budget_state(c: &Connection, budget: &mut Budget) -> Result<Option
                     scope: r.get_ref(5)?.as_str()?,
                     observed_at: r.get_ref(6)?.as_str()?,
                     session: r.get_ref(7)?.as_str_or_null()?,
+                    supersedes: r.get(8)?,
                 })
             } else {
                 None
@@ -1113,7 +1133,7 @@ fn build_with_budget_state(c: &Connection, budget: &mut Budget) -> Result<Option
     {
         // A memory with no chunk: the candidate scan (a `LEFT JOIN chunks`) still counts it.
         let mut s = tx.prepare(&format!(
-            "SELECT m.source_id, s.status, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session
+            "SELECT m.source_id, s.status, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes
              FROM memories m JOIN sources s ON s.id=m.source_id
              WHERE NOT EXISTS(SELECT 1 FROM chunks c WHERE c.source_id=m.source_id)
              ORDER BY m.source_id"
@@ -1130,6 +1150,7 @@ fn build_with_budget_state(c: &Connection, budget: &mut Budget) -> Result<Option
                         scope: r.get_ref(3)?.as_str()?,
                         observed_at: r.get_ref(4)?.as_str()?,
                         session: r.get_ref(5)?.as_str_or_null()?,
+                        supersedes: r.get(6)?,
                     }),
                 },
                 budget,
@@ -1314,13 +1335,26 @@ fn build_with_budget_state(c: &Connection, budget: &mut Budget) -> Result<Option
     let (session_post_off, session_post_rows) = invert_single(&session_id, sessions.len());
     let global_scope = scopes.find("global").unwrap_or(NONE_ID);
 
+    let has_live_corrections = (0..n_rows).any(|row| {
+        if flags[row] & (F_HAS_MEM | F_INDEXED) != (F_HAS_MEM | F_INDEXED) {
+            return false;
+        }
+        let sup = cols.supersedes[row];
+        sup != NONE_SOURCE
+            && first_row_of_source
+                .get(&sup)
+                .is_some_and(|&old_row| flags[old_row as usize] & F_INDEXED != 0)
+    });
+
     let mut index = MemoryHotIndex {
         generation,
         instance_id,
         schema_version,
         has_tags_table: has_tags,
+        has_live_corrections,
         chunk_id: cols.chunk_id,
         source_id: cols.source_id,
+        supersedes: cols.supersedes,
         observed_days: cols.observed_days,
         observed,
         scope_id,

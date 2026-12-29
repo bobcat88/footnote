@@ -4,6 +4,18 @@ use crate::session_context::{Binding, Delivery};
 use std::process::{Command, Stdio};
 
 #[test]
+fn correction_links_reach_short_recall_lines() {
+    let hit = json!({"id": 5, "text": "old port", "kind": "fact", "scope": "alpha",
+                     "superseded_by": [7, 9]});
+    let (line, delivered) = format_memory_variant(&hit, MemoryLineStyle::ShortRecall, Some(3));
+    assert!(line.contains("superseded by 7, 9"), "{line}");
+    assert_eq!(delivered, "old");
+    let new = json!({"id": 7, "text": "new port", "supersedes": 5});
+    let (line, _) = format_memory_variant(&new, MemoryLineStyle::ShortRecall, None);
+    assert!(line.contains("supersedes 5"), "{line}");
+}
+
+#[test]
 fn concurrent_hook_and_mcp_delivery_commits_preserve_both_ids_and_respect_reset() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().canonicalize().unwrap();

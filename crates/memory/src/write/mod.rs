@@ -3,16 +3,17 @@
 use super::{
     Connection, Context, HashMap, HashSet, KINDS, MAX_ANCHORS, MAX_BATCH, MAX_TEXT, MEMORY_SCOPE,
     MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result, SUPERSESSION_COSINE_THRESHOLD,
-    Value, anchor_list, attach_possible_supersedes, bail, date, end_of_day, expired_sessions,
+    Value, anchor_list, attach_possible_supersedes, bail, end_of_day, expired_sessions,
     extract_text_anchors, field, has_files, has_handoff_context, has_tags, json, lexical,
-    live_memory_source, memory_source, mentions_project, metadata::has_table, normalize_scope,
-    now_secs, params, parse_days, project_scope, reindex, retire, retire_status, semantic,
-    sensitive_content_reason, source_status, tag_list, undo_merges,
+    live_memory_source, memory_source, mentions_project, metadata::has_table,
+    normalize_observed_at, normalize_scope, now_secs, params, parse_days, project_scope, reindex,
+    retire, retire_status, semantic, sensitive_content_reason, source_status, tag_list,
+    undo_merges,
 };
 use crate::metadata::{EXTERNAL_ORIGIN, META_TAGS_SQL};
 use crate::store_ops::{
-    MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables,
-    write_memory_tx_with_chunk,
+    MemoryRecord, RecurrenceState, agent_memory_source, clear_incoming_supersedes,
+    ensure_write_tables, write_memory_tx_with_chunk,
 };
 use rusqlite::OptionalExtension;
 use std::borrow::Cow;
@@ -837,15 +838,38 @@ pub(crate) struct RememberItem<'a> {
     raw_sensitive_reason: Option<&'static str>,
 }
 
+/// Placeholder scope tokens agents copy literally from tool descriptions instead of naming the project.
+fn placeholder_scope(scope: &str) -> Option<&'static str> {
+    match scope {
+        "repo" => Some("repo"),
+        "project" => Some("project"),
+        "<project>" => Some("<project>"),
+        "<repo>" => Some("<repo>"),
+        _ => None,
+    }
+}
+
 /// Check one `remember` item in `tx` and route its scope. `origin == "mcp"` limits `supersedes` to public memories of the
 /// same scope, and a `binding` or `locked` target sends the change to review (#472).
+#[cfg(test)]
 pub(crate) fn parse_remember_item<'a>(
     tx: &Connection,
     m: &'a Value,
     origin: &str,
     routing_project: Option<&str>,
 ) -> Result<RememberItem<'a>> {
-    parse_remember_item_with_flags(tx, m, origin, routing_project, None)
+    parse_remember_item_inner(tx, m, origin, routing_project, false, None)
+}
+
+/// Like [`parse_remember_item`], preserving an already-stored row's scope verbatim (including legacy
+/// placeholder scopes such as `<repo>` or `<project>`) so `supersede_memory` can replace existing
+/// entries without refusing them.
+pub(crate) fn parse_remember_item_preserving_scope<'a>(
+    tx: &Connection,
+    m: &'a Value,
+    origin: &str,
+) -> Result<RememberItem<'a>> {
+    parse_remember_item_inner(tx, m, origin, None, true, None)
 }
 
 fn parse_remember_item_with_flags<'a>(
@@ -855,6 +879,17 @@ fn parse_remember_item_with_flags<'a>(
     routing_project: Option<&str>,
     known_has_tags: Option<bool>,
 ) -> Result<RememberItem<'a>> {
+    parse_remember_item_inner(tx, m, origin, routing_project, false, known_has_tags)
+}
+
+fn parse_remember_item_inner<'a>(
+    tx: &Connection,
+    m: &'a Value,
+    origin: &str,
+    routing_project: Option<&str>,
+    allow_placeholder_scope: bool,
+    known_has_tags: Option<bool>,
+) -> Result<RememberItem<'a>> {
     let raw_text = field(m, "text", MAX_TEXT)?
         .context("`text` is required")?
         .trim();
@@ -862,11 +897,22 @@ fn parse_remember_item_with_flags<'a>(
     if !KINDS.contains(&kind) {
         bail!("`kind` must be one of {KINDS:?}");
     }
-    let mut scope = normalize_scope(
-        field(m, "scope", 200)?
-            .context("`scope` is required: a project name, \"user\" or \"personal\"")?,
-    );
+    let mut scope = normalize_scope(field(m, "scope", 200)?.context(
+        "`scope` is required: a project name, \"global\" (or \"user\"), or \"personal\"",
+    )?);
     let mut routed_from: Option<&'static str> = None;
+    if !allow_placeholder_scope && let Some(placeholder) = placeholder_scope(&scope) {
+        if let Some(project) = routing_project {
+            if project != scope {
+                scope = project.to_owned();
+                routed_from = Some(placeholder);
+            }
+        } else if origin == "mcp" || matches!(placeholder, "<project>" | "<repo>") {
+            bail!(
+                "invalid `scope` `{placeholder}`: placeholder is not a project name; `scope` must be a project name, \"global\", or \"personal\" (to move memories already stored under `{placeholder}`, run `footnote memory-rescope --from {placeholder} --to <project>`)"
+            );
+        }
+    }
     if scope == "global"
         && let Some(project) = routing_project
         && (kind == "session" || mentions_project(raw_text, project))
@@ -878,8 +924,12 @@ fn parse_remember_item_with_flags<'a>(
         kind != "session" || scope != "global",
         "session memories require a project scope"
     );
-    let observed = field(m, "observed_at", 10)?.context("`observed_at` is required")?;
-    date(observed)?;
+    let raw_observed = field(m, "observed_at", 64)
+        .map_err(|_| {
+            anyhow::anyhow!("`observed_at` must be a date YYYY-MM-DD (or RFC 3339 datetime)")
+        })?
+        .context("`observed_at` is required (YYYY-MM-DD)")?;
+    let observed = normalize_observed_at(raw_observed)?;
     let session = field(m, "session", 200)?
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -1144,7 +1194,7 @@ impl<'a> SaveBatch<'a> {
             return Ok(());
         }
         // New, or revived after a forget; an identical live memory is a duplicate.
-        let Some((id, chunk)) = write_memory_tx_with_chunk(
+        let Some((id, chunk, is_revival)) = write_memory_tx_with_chunk(
             tx,
             &MemoryRecord {
                 scope: &scope,
@@ -1184,14 +1234,19 @@ impl<'a> SaveBatch<'a> {
                 && (scope == "global" || tags.contains(&"binding")));
         if pending {
             retire(tx, id, "pending")?; // what it supersedes stays live until the user approves it
-        } else if let Some(old) = supersedes.filter(|&old| old != id) {
-            retire(tx, old, "superseded")?;
-            self.indexed_changed = true;
-            remove_dedup_candidates(&mut self.dedup_candidates, &[old]);
-            if let Some(old_chunk) = self.active_sources.remove(&old).or(superseded_chunk) {
-                self.active_saved.retain(|(_, cid, _)| *cid != old_chunk);
-                self.exclude_ids.insert(old_chunk);
-                let _ = cancel_for_chunks_in_tx(tx, &[old_chunk], self.saved_now);
+        } else {
+            if is_revival {
+                clear_incoming_supersedes(tx, id)?;
+            }
+            if let Some(old) = supersedes.filter(|&old| old != id) {
+                retire(tx, old, "superseded")?;
+                self.indexed_changed = true;
+                remove_dedup_candidates(&mut self.dedup_candidates, &[old]);
+                if let Some(old_chunk) = self.active_sources.remove(&old).or(superseded_chunk) {
+                    self.active_saved.retain(|(_, cid, _)| *cid != old_chunk);
+                    self.exclude_ids.insert(old_chunk);
+                    let _ = cancel_for_chunks_in_tx(tx, &[old_chunk], self.saved_now);
+                }
             }
         }
         // A proposal cannot double as a lookup for a private ID or confirm an existing record.
@@ -1209,7 +1264,11 @@ impl<'a> SaveBatch<'a> {
         let mut row = json!({"id": chunk, "kind": kind, "scope": scope, "tags": tags});
         if let Some(from) = routed_from {
             row["routed_from"] = json!(from);
-            row["routed_reason"] = if kind == "session" {
+            row["routed_reason"] = if from != "user" {
+                json!(format!(
+                    "placeholder scope `{from}` mapped to current project `{scope}`"
+                ))
+            } else if kind == "session" {
                 json!("session memories belong to the current project")
             } else {
                 json!(format!("text names current project `{scope}`"))
@@ -1240,6 +1299,10 @@ impl<'a> SaveBatch<'a> {
             row["length_warning"] = json!(format!(
                 "exceeds {RECALL_SNIPPET_LIMIT}-char recall snippet limit; keep memories <= 450 chars so tails are not clipped"
             ));
+        }
+        if origin == "mcp" && kind == "session" && tags.contains(&"handoff") {
+            row["recall_warning"] =
+                json!("Handoffs are excluded from recall. Save durable conclusions as facts.");
         }
         if !anchors.is_empty() {
             row["code"] = json!(anchors);

@@ -1605,3 +1605,56 @@ fn check_path_handles_trailing_separators_without_breaking_roots() {
     assert_eq!(trim_trailing_sep("crates/memory/"), "crates/memory");
     assert_eq!(trim_trailing_sep("crates/memory\\"), "crates/memory");
 }
+
+#[test]
+fn supersede_memory_preserves_existing_placeholder_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+
+    for (i, placeholder) in ["<repo>", "<project>"].iter().enumerate() {
+        let saved = crate::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "fact",
+                "scope": "seed-proj",
+                "observed_at": "2026-12-20",
+                "text": format!("Existing row {i} stored under legacy placeholder scope.")
+            }]),
+            &[],
+            "cli",
+            None,
+            None,
+        )
+        .unwrap();
+        let old_id = saved["stored"][0]["id"].as_i64().unwrap();
+        // Simulate a legacy database row already stored with `<repo>` / `<project>`.
+        c.execute(
+            "UPDATE memories SET scope=?1 WHERE source_id=(SELECT source_id FROM chunks WHERE id=?2)",
+            rusqlite::params![placeholder, old_id],
+        )
+        .unwrap();
+
+        let out = supersede_memory(
+            &mut c,
+            old_id,
+            &format!("Replacement text {i} for existing placeholder row."),
+            None,
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("supersede_memory failed on {placeholder}: {e:#}"));
+        assert_eq!(out["action"], "supersede");
+        assert_eq!(out["superseded"], old_id);
+        assert_eq!(out["scope"], *placeholder);
+        let new_id = out["created"].as_i64().unwrap();
+        assert_ne!(new_id, old_id);
+
+        let old_status: String = c
+            .query_row(
+                "SELECT s.status FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.id=?1",
+                [old_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_status, "superseded");
+    }
+}

@@ -120,14 +120,23 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
     tx: &rusqlite::Transaction<'_>,
     m: &MemoryRecord<'_, T>,
 ) -> Result<Option<i64>> {
-    Ok(write_memory_tx_with_chunk(tx, m)?.map(|(source_id, _)| source_id))
+    let Some((source_id, _, is_revival)) = write_memory_tx_with_chunk(tx, m)? else {
+        return Ok(None);
+    };
+    if is_revival {
+        clear_incoming_supersedes(tx, source_id)?;
+    }
+    Ok(Some(source_id))
 }
 
-/// Like [`write_memory_tx`], also returning the inserted chunk id directly from `last_insert_rowid()`.
+/// Like [`write_memory_tx`], also returning the inserted chunk id directly from `last_insert_rowid()`
+/// and whether an existing retired source was revived (`revision > 1`). Callers that keep the row
+/// live must call [`clear_incoming_supersedes`] when `is_revival` is `true`; callers holding it
+/// as `pending` must defer that until approval (`reindex`).
 pub(crate) fn write_memory_tx_with_chunk<T: AsRef<str>>(
     tx: &rusqlite::Transaction<'_>,
     m: &MemoryRecord<'_, T>,
-) -> Result<Option<(i64, i64)>> {
+) -> Result<Option<(i64, i64, bool)>> {
     anyhow::ensure!(
         m.kind != "session" || m.scope != "global",
         "session memories require a project scope"
@@ -232,7 +241,7 @@ pub(crate) fn write_memory_tx_with_chunk<T: AsRef<str>>(
         "",
     )?;
     let chunk_id = tx.last_insert_rowid();
-    Ok(Some((id, chunk_id)))
+    Ok(Some((id, chunk_id, is_revival)))
 }
 
 /// Source id of a live memory, from the chunk id that search returned.
@@ -355,13 +364,24 @@ pub(crate) fn chunk_of(c: &Connection, source: i64) -> Result<i64> {
     )?)
 }
 
+/// Drop the links of the memories that replaced `source`: it was brought back, so none of them outranks it any more.
+/// A pending correction keeps its link, because approving it must still retire `source`.
+pub(crate) fn clear_incoming_supersedes(tx: &Connection, source: i64) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE memories SET supersedes=NULL
+         WHERE supersedes=?1 AND source_id NOT IN (SELECT id FROM sources WHERE status='pending')",
+    )?
+    .execute([source])?;
+    Ok(())
+}
+
 /// Make a retired memory searchable again, at a new revision.
 pub(crate) fn reindex(tx: &Connection, source: i64) -> Result<()> {
     tx.execute(
         "UPDATE sources SET status='indexed',revision=revision+1 WHERE id=?1",
         [source],
     )?;
-    Ok(())
+    clear_incoming_supersedes(tx, source)
 }
 
 #[cfg(test)]
@@ -372,8 +392,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const HOT_INDEX_EXTRA_TRIGGERS: [&str; 10] = [
+    const HOT_INDEX_EXTRA_TRIGGERS: [&str; 11] = [
         "trg_cand_gen_mem_ses",
+        "trg_cand_gen_mem_sup",
         "trg_cand_gen_anc_ins",
         "trg_cand_gen_anc_upd",
         "trg_cand_gen_anc_del",
@@ -385,7 +406,7 @@ mod tests {
         "trg_cand_gen_org_del",
     ];
 
-    /// A file-backed database as written before the hot-index triggers: every older object, none of the extra ten.
+    /// A file-backed database as written before the hot-index triggers: every older object, none of the extra triggers.
     fn legacy_db(dir: &std::path::Path) -> Result<Connection> {
         let mut c = footnote_search::store::open(&dir.join("mem.db"), true)?;
         let items = json!([{"kind":"fact","scope":"proj","observed_at":"2026-12-01","text":"A legacy fact."}]);
@@ -433,7 +454,7 @@ mod tests {
 
         ensure_write_tables(&c)?;
 
-        assert_eq!(generation_triggers(&c)?, 22);
+        assert_eq!(generation_triggers(&c)?, 23);
         assert!(crate::hot_index::warm_hot_index(&c));
         Ok(())
     }

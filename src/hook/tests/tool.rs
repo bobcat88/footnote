@@ -909,6 +909,10 @@ fn branch_cue_surfaces_locked_decision_fix_anchored_respects_budget_scope_dedup_
     // Switch primary checkout back to `feat/auth-88`.
     run_git(&repo, &["checkout", "-q", "feat/auth-88"]);
 
+    let long_auth_fix = format!(
+        "Global auth fix: clear clock-skew grace window before revalidating tokens. {} Preserve the last accepted timestamp.",
+        "Recheck the active token before retrying. ".repeat(9)
+    );
     let db = state.join("memory.db");
     {
         let mut c = crate::app::open(&db, true).unwrap();
@@ -931,7 +935,7 @@ fn branch_cue_surfaces_locked_decision_fix_anchored_respects_budget_scope_dedup_
                     "tags": ["decision"]
                 },
                 {
-                    "text": "Global auth fix: clear clock-skew grace window before revalidating tokens.",
+                    "text": long_auth_fix,
                     "kind": "fix",
                     "scope": "global",
                     "observed_at": "2026-11-23",
@@ -972,6 +976,7 @@ fn branch_cue_surfaces_locked_decision_fix_anchored_respects_budget_scope_dedup_
                     "kind": "fix",
                     "scope": "cue-alpha",
                     "observed_at": "2026-11-25",
+                    "tags": ["locked"],
                     "code": ["src/cache.rs"]
                 }
             ]),
@@ -1015,6 +1020,62 @@ fn branch_cue_surfaces_locked_decision_fix_anchored_respects_budget_scope_dedup_
     assert!(!start_ctx.contains("Personal locked note"));
     assert!(!start_ctx.contains("Other-repo locked note"));
     assert!(!start_ctx.contains("Old session note"));
+
+    let full_settings = Settings {
+        startup_pack: "full".into(),
+        resident: false,
+        clean_days: 0,
+        ..Default::default()
+    };
+    let full = handle(
+        &state,
+        &full_settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess-full-branch",
+            "cwd": repo.to_string_lossy()
+        }),
+    )
+    .unwrap()
+    .expect("full startup pack");
+    let full_ctx = full["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let (_, cue) = full_ctx
+        .split_once("Branch context memories (feat/auth-88)")
+        .unwrap_or_else(|| panic!("missing full-mode branch cue: {full_ctx}"));
+    assert!(cue.contains("Plain auth fact"), "{full_ctx}");
+    assert_eq!(full_ctx.matches("Plain auth fact").count(), 1, "{full_ctx}");
+    assert!(!full_ctx.contains("Other-repo locked note"), "{full_ctx}");
+
+    let cache_start = handle(
+        &state,
+        &full_settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess-full-cache",
+            "cwd": wt_cache.to_string_lossy()
+        }),
+    )
+    .unwrap()
+    .expect("full startup pack in the cache worktree");
+    let cache_ctx = cache_start["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(cache_ctx.matches("Cache fix:").count(), 1, "{cache_ctx}");
+    let activity = fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap();
+    let cache_activity: Vec<Value> = activity
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["session"] == "sess-full-cache" && row["event"] == "branch_cue_skip")
+        .collect();
+    assert!(
+        cue.contains(&long_auth_fix)
+            && cache_activity
+                .iter()
+                .any(|row| row["reason"] == "already_shown"),
+        "full branch fix must fit uncut and the pack-delivered cache fix must count as shown:\n{full_ctx}\n{cache_activity:?}"
+    );
 
     let Repo::Read(mut facts) = read_repo(&repo.to_string_lossy()) else {
         panic!("expected repo facts");

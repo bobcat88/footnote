@@ -17,8 +17,8 @@ mod tests;
 
 use catalogue::required_spec;
 pub use catalogue::{
-    DEFAULT_HANDOFF_TTL_HOURS, DEFAULT_SESSION_TTL_DAYS, MemoryTtl, OptionSpec, catalogue,
-    validate_dir_option,
+    DEFAULT_COMPACT_FALLBACK_DAYS, DEFAULT_HANDOFF_TTL_HOURS, DEFAULT_SESSION_TTL_DAYS, MemoryTtl,
+    OptionSpec, catalogue, validate_dir_option,
 };
 pub use policy::{
     PluginPolicyAction, PluginPolicyRule, plugin_policy, plugin_policy_at, policy, policy_arc,
@@ -42,6 +42,17 @@ pub fn memory_ttl(state: &Path) -> MemoryTtl {
         handoff_hours: pick("handoff_ttl_hours", 1, 8_760, DEFAULT_HANDOFF_TTL_HOURS),
         session_days: pick("session_ttl_days", 1, 365, DEFAULT_SESSION_TTL_DAYS),
     }
+}
+
+/// Maximum age in days for compact-mode project fallback notes (`memory.compact_fallback_days`).
+/// `0` disables the fallback; unreadable or out-of-range values fall back to the default.
+#[must_use]
+pub fn compact_fallback_days(state: &Path) -> u64 {
+    let settings = product_settings_arc(state, "memory").unwrap_or_else(|_| Arc::new(Value::Null));
+    settings["compact_fallback_days"]
+        .as_u64()
+        .filter(|n| *n <= 90)
+        .unwrap_or(DEFAULT_COMPACT_FALLBACK_DAYS)
 }
 
 fn settings_file(state: &Path, product: &str) -> PathBuf {

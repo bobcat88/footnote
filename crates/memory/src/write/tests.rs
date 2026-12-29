@@ -230,6 +230,225 @@ mod meta_tag_guard_tests {
     }
 
     #[test]
+    fn mcp_placeholder_scope_routes_to_current_project_or_refuses_unbound() {
+        let (_dir, mut c) = test_db();
+        for (i, placeholder) in ["repo", "REPO", "project", "<project>", "<repo>"]
+            .iter()
+            .enumerate()
+        {
+            let item = json!([{
+                "kind": "fact",
+                "scope": placeholder,
+                "text": format!("placeholder scope test entry {i} for ultrazip"),
+                "observed_at": "2026-12-21"
+            }]);
+            let res =
+                remember_in_context(&mut c, &item, &[], "mcp", Some("ultrazip"), None).unwrap();
+            assert_eq!(res["routed"], 1, "placeholder={placeholder}");
+            assert_eq!(res["stored"][0]["scope"], "ultrazip");
+            assert_eq!(
+                res["stored"][0]["routed_from"],
+                placeholder.to_ascii_lowercase()
+            );
+            assert!(
+                res["stored"][0]["routed_reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("ultrazip")),
+                "missing routed_reason: {res}"
+            );
+            let chunk_id = res["stored"][0]["id"].as_i64().unwrap();
+            let db_scope: String = c
+                .query_row(
+                    "SELECT m.scope FROM chunks ch JOIN memories m ON m.source_id = ch.source_id WHERE ch.id = ?1",
+                    [chunk_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(db_scope, "ultrazip");
+        }
+
+        // Unbound MCP session must refuse placeholder scopes and name the real scope values.
+        for placeholder in ["repo", "project", "<project>"] {
+            let item = json!([{
+                "kind": "fact",
+                "scope": placeholder,
+                "text": format!("unbound placeholder {placeholder}"),
+                "observed_at": "2026-12-21"
+            }]);
+            let err = remember_in_context(&mut c, &item, &[], "mcp", None, None).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("global") && msg.contains("personal"),
+                "expected scope guidance for {placeholder}, got: {msg}"
+            );
+        }
+
+        // If the current project is literally named `repo`, keep it without routing.
+        let literal_repo = json!([{
+            "kind": "fact",
+            "scope": "repo",
+            "text": "literal project named repo stores directly",
+            "observed_at": "2026-12-21"
+        }]);
+        let res =
+            remember_in_context(&mut c, &literal_repo, &[], "mcp", Some("repo"), None).unwrap();
+        assert!(res.get("routed").is_none());
+        assert_eq!(res["stored"][0]["scope"], "repo");
+        assert!(res["stored"][0].get("routed_from").is_none());
+
+        // Unbound CLI callers keep literal `repo` working for fixtures whose directory is named `repo`.
+        let cli_repo = json!([{
+            "kind": "fact",
+            "scope": "repo",
+            "text": "cli fixture in a directory named repo",
+            "observed_at": "2026-12-21"
+        }]);
+        let res = remember_in_context(&mut c, &cli_repo, &[], "cli", None, None).unwrap();
+        assert_eq!(res["stored"][0]["scope"], "repo");
+    }
+
+    #[test]
+    fn remember_accepts_rfc3339_observed_at_and_explains_format_on_invalid() {
+        let (_dir, mut c) = test_db();
+        for (i, raw) in [
+            "2026-12-21T14:30:00Z",
+            "2026-12-21T23:59:59.123456+02:00",
+            "2026-12-21t08:00:00z",
+            "2026-12-21 08:00:00-05:00",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let item = json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": format!("rfc3339 observed_at case {i} with distinct payload"),
+                "observed_at": raw
+            }]);
+            let res = remember_in_context(&mut c, &item, &[], "mcp", Some("alpha"), None).unwrap();
+            let chunk_id = res["stored"][0]["id"].as_i64().unwrap();
+            let stored_date: String = c
+                .query_row(
+                    "SELECT m.observed_at FROM chunks ch JOIN memories m ON m.source_id = ch.source_id WHERE ch.id = ?1",
+                    [chunk_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored_date, "2026-12-21", "raw={raw}");
+        }
+
+        for bad in [
+            "2026-12-21T25:00:00Z",
+            "2026-12-21T14:30:00",
+            "2026-12-21notadatetime",
+            "2026-02-30T10:00:00Z",
+            "2026-12-21T14:30:00+25:00",
+            "2026-12-21T14:30:00.Z",
+            "2026-12-21T14:30:00Z-extra",
+        ] {
+            let item = json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": format!("invalid observed_at {bad}"),
+                "observed_at": bad
+            }]);
+            let err =
+                remember_in_context(&mut c, &item, &[], "mcp", Some("alpha"), None).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("YYYY-MM-DD"),
+                "expected YYYY-MM-DD format error for {bad}, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_handoff_receipt_emits_recall_warning_only_for_mcp_handoffs() {
+        let (_dir, mut c) = test_db();
+        let mcp_handoff = json!([{
+            "kind": "session",
+            "scope": "proj",
+            "text": "mcp handoff state for next turn",
+            "observed_at": "2026-12-21",
+            "tags": ["handoff"]
+        }]);
+        let res = remember_in_context(&mut c, &mcp_handoff, &[], "mcp", Some("proj"), Some("wt"))
+            .unwrap();
+        assert_eq!(
+            res["stored"][0]["recall_warning"],
+            "Handoffs are excluded from recall. Save durable conclusions as facts."
+        );
+
+        let cli_handoff = json!([{
+            "kind": "session",
+            "scope": "proj",
+            "text": "cli handoff state for next turn",
+            "observed_at": "2026-12-21",
+            "tags": ["handoff"]
+        }]);
+        let res = remember_in_context(&mut c, &cli_handoff, &[], "cli", Some("proj"), Some("wt"))
+            .unwrap();
+        assert!(res["stored"][0].get("recall_warning").is_none());
+
+        let plain_session = json!([{
+            "kind": "session",
+            "scope": "proj",
+            "text": "plain session note without handoff tag",
+            "observed_at": "2026-12-21"
+        }]);
+        let res = remember_in_context(&mut c, &plain_session, &[], "mcp", Some("proj"), Some("wt"))
+            .unwrap();
+        assert!(res["stored"][0].get("recall_warning").is_none());
+    }
+
+    #[test]
+    fn mcp_supersede_outside_the_bound_project_hides_the_target() {
+        let (_dir, mut c) = test_db();
+        let legacy = json!([{
+            "kind": "fact",
+            "scope": "repo",
+            "text": "Legacy note previously saved under literal scope repo.",
+            "observed_at": "2026-12-20"
+        }]);
+        let saved = remember_in_context(&mut c, &legacy, &[], "cli", None, None).unwrap();
+        let legacy_id = saved["stored"][0]["id"].as_i64().unwrap();
+
+        for attempted_scope in ["alpha", "repo"] {
+            let item = json!([{
+                "kind": "fact",
+                "scope": attempted_scope,
+                "text": format!("Corrected note attempting scope {attempted_scope}."),
+                "observed_at": "2026-12-21",
+                "supersedes": legacy_id
+            }]);
+            let err =
+                remember_in_context(&mut c, &item, &[], "mcp", Some("alpha"), None).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!("no agent memory with id {legacy_id}")),
+                "attempted={attempted_scope}: {msg}"
+            );
+            assert!(
+                !msg.contains("`repo`"),
+                "scope disclosed (attempted={attempted_scope}): {msg}"
+            );
+        }
+
+        let unbound = json!([{
+            "kind": "fact",
+            "scope": "repo",
+            "text": "Unbound mcp save with placeholder scope.",
+            "observed_at": "2026-12-21"
+        }]);
+        let err = remember_in_context(&mut c, &unbound, &[], "mcp", None, None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("footnote memory-rescope"),
+            "expected memory-rescope guidance on unbound placeholder error, got: {msg}"
+        );
+    }
+
+    #[test]
     fn nfd_diacritics_match_dedup_fts_query() {
         let (_dir, mut c) = test_db();
         let first = json!([{
@@ -4224,6 +4443,170 @@ fn approving_pending_does_not_supersede_deleted_memory() {
     restore(&mut c, pending).unwrap();
     assert_eq!(source_status(&c, source(&c, old)).unwrap(), "deleted");
     assert_eq!(source_status(&c, source(&c, pending)).unwrap(), "indexed");
+}
+
+#[test]
+fn pending_revival_rejected_keeps_incoming_supersedes() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+    let source = |c: &Connection, id| {
+        c.query_row("SELECT source_id FROM chunks WHERE id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let supersedes_of = |c: &Connection, src| -> Option<i64> {
+        c.query_row(
+            "SELECT supersedes FROM memories WHERE source_id=?1",
+            [src],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let old = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer terse build logs.",
+            "observed_at": "2026-01-01"
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let old_src = source(&c, old);
+    let new = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer verbose build logs.",
+            "observed_at": "2026-01-02",
+            "supersedes": old
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let new_src = source(&c, new);
+    assert_eq!(source_status(&c, old_src).unwrap(), "superseded");
+    assert_eq!(supersedes_of(&c, new_src), Some(old_src));
+
+    // Reviving the same global preference via MCP queues it for review instead of making it live.
+    let revived = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer terse build logs.",
+            "observed_at": "2026-01-03"
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    let revived_id = revived["stored"][0]["id"].as_i64().unwrap();
+    assert_eq!(revived["stored"][0]["pending_review"], true, "{revived}");
+    assert_eq!(source(&c, revived_id), old_src);
+    assert_eq!(source_status(&c, old_src).unwrap(), "pending");
+    assert_eq!(
+        supersedes_of(&c, new_src),
+        Some(old_src),
+        "incoming supersedes must survive while revival is pending review"
+    );
+
+    // Rejecting the pending revival leaves the replacement's supersedes link intact.
+    forget(&mut c, revived_id).unwrap();
+    assert_eq!(source_status(&c, old_src).unwrap(), "deleted");
+    assert_eq!(source_status(&c, new_src).unwrap(), "indexed");
+    assert_eq!(supersedes_of(&c, new_src), Some(old_src));
+}
+
+#[test]
+fn pending_revival_approved_clears_incoming_supersedes() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+    let source = |c: &Connection, id| {
+        c.query_row("SELECT source_id FROM chunks WHERE id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let supersedes_of = |c: &Connection, src| -> Option<i64> {
+        c.query_row(
+            "SELECT supersedes FROM memories WHERE source_id=?1",
+            [src],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let old = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer flat test layouts.",
+            "observed_at": "2026-01-01"
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let old_src = source(&c, old);
+    let new = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer nested test layouts.",
+            "observed_at": "2026-01-02",
+            "supersedes": old
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let new_src = source(&c, new);
+    assert_eq!(source_status(&c, old_src).unwrap(), "superseded");
+    assert_eq!(supersedes_of(&c, new_src), Some(old_src));
+
+    let revived = remember(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Prefer flat test layouts.",
+            "observed_at": "2026-01-03"
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    let revived_id = revived["stored"][0]["id"].as_i64().unwrap();
+    assert_eq!(revived["stored"][0]["pending_review"], true, "{revived}");
+    assert_eq!(source_status(&c, old_src).unwrap(), "pending");
+    assert_eq!(
+        supersedes_of(&c, new_src),
+        Some(old_src),
+        "incoming supersedes must stay intact until revival is approved"
+    );
+
+    // Approving the pending revival makes it live and clears the incoming supersedes link.
+    restore(&mut c, revived_id).unwrap();
+    assert_eq!(source_status(&c, old_src).unwrap(), "indexed");
+    assert_eq!(source_status(&c, new_src).unwrap(), "indexed");
+    assert_eq!(supersedes_of(&c, new_src), None);
 }
 
 #[test]
