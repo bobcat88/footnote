@@ -10,6 +10,24 @@ use super::TIMEOUT;
 
 pub(super) const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
 
+fn validate_model(agent: &str, model: &str) -> Result<()> {
+    if model.is_empty() {
+        anyhow::ensure!(agent != "claude", "claude model name must not be empty");
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !model.starts_with('-'),
+        "invalid model name `{model}`: must not start with `-`"
+    );
+    anyhow::ensure!(
+        model.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'[' | b']')
+        }),
+        "invalid model name `{model}`: contains disallowed characters"
+    );
+    Ok(())
+}
+
 pub(super) fn pick(agent: Option<&str>, model: Option<&str>) -> Result<(String, String)> {
     let agent = match agent {
         Some(a) => a.to_string(),
@@ -43,6 +61,7 @@ pub(super) fn pick(agent: Option<&str>, model: Option<&str>) -> Result<(String, 
         ("codex", None) => String::new(), // Codex's own default model
         (other, _) => bail!("unknown agent `{other}`: use claude or codex"),
     };
+    validate_model(&agent, &model)?;
     Ok((agent, model))
 }
 
@@ -356,5 +375,41 @@ mod tests {
         let err = collect_codex_reply(&linked.join("reply.txt"), "from-stdout".into())
             .expect_err("linked -o path must be refused");
         assert!(err.to_string().contains("symlinks/reparse"), "{err:#}");
+    }
+
+    #[test]
+    fn pick_validates_model_names() {
+        for ok in [
+            "haiku",
+            "claude-sonnet-4-5[1m]",
+            "claude-3.5-sonnet",
+            "anthropic/claude-3-7-sonnet:latest",
+            "gpt_5-codex",
+        ] {
+            assert_eq!(pick(Some("claude"), Some(ok)).unwrap().1, ok);
+            assert_eq!(pick(Some("codex"), Some(ok)).unwrap().1, ok);
+        }
+        assert_eq!(pick(Some("codex"), Some("")).unwrap().1, "");
+        assert!(pick(Some("claude"), Some("")).is_err());
+
+        for bad in [
+            "-m",
+            "--help",
+            "haiku sonnet",
+            "haiku\t",
+            "haiku\n",
+            "haiku\u{0007}",
+            "haiku%PATH%",
+            "haiku^x",
+            "haiku&whoami",
+            "haiku|cat",
+            "haiku\"quoted",
+            "haiku<in",
+            "haiku>out",
+            "café",
+        ] {
+            assert!(pick(Some("claude"), Some(bad)).is_err(), "claude: {bad:?}");
+            assert!(pick(Some("codex"), Some(bad)).is_err(), "codex: {bad:?}");
+        }
     }
 }

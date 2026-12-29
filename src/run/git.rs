@@ -1,5 +1,11 @@
 use super::*;
 
+fn has_git_diff_hunk(raw: &str) -> bool {
+    raw.lines()
+        .skip_while(|line| !line.starts_with("diff --git "))
+        .any(|line| line.starts_with("@@ "))
+}
+
 pub(super) fn filter_git(subcommand: Option<&str>, raw: &str) -> String {
     if subcommand == Some("status-machine") {
         return raw.to_string();
@@ -9,13 +15,11 @@ pub(super) fn filter_git(subcommand: Option<&str>, raw: &str) -> String {
     match subcommand {
         Some("push" | "pull" | "fetch" | "clone") => filter_git_transfer(raw),
         Some("status") => filter_git_status(raw),
+        Some("log") if has_git_diff_hunk(raw) => filter_git_diff(raw),
         Some("log") => filter_git_log(raw),
         Some("diff" | "show") => filter_git_diff(raw),
         None if (raw.starts_with("diff --git ") || raw.starts_with("commit "))
-            && raw
-                .lines()
-                .skip_while(|line| !line.starts_with("diff --git "))
-                .any(|line| line.starts_with("@@ ")) =>
+            && has_git_diff_hunk(raw) =>
         {
             filter_git_diff(raw)
         }
@@ -216,6 +220,16 @@ pub(super) fn filter_git_log(raw: &str) -> String {
     }
 }
 
+fn is_git_commit_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("commit ") else {
+        return false;
+    };
+    let (hash, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+    let is_hash = (7..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    let tail = tail.trim_start();
+    is_hash && (tail.is_empty() || tail.starts_with('('))
+}
+
 pub(super) fn filter_git_diff(raw: &str) -> String {
     let lines: Vec<&str> = raw.lines().collect();
     let mut out = Vec::new();
@@ -223,7 +237,10 @@ pub(super) fn filter_git_diff(raw: &str) -> String {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if line.starts_with("diff --") || line.starts_with("@@ ") {
+        let is_commit = is_git_commit_header(line);
+        if is_commit {
+            in_patch = false;
+        } else if line.starts_with("diff --") || line.starts_with("@@ ") {
             in_patch = true;
         }
         if line.starts_with("index ")
@@ -249,7 +266,7 @@ pub(super) fn filter_git_diff(raw: &str) -> String {
             || line.starts_with("=======")
             || line.starts_with(">>>>>>>");
 
-        if is_header || is_change {
+        if is_commit || is_header || is_change {
             out.push(line);
         } else if in_patch && line.starts_with(' ') {
             // Preserve 1 line of adjacent unchanged context around any edit as byte-exact anchor.
@@ -273,4 +290,116 @@ pub(super) fn filter_git_diff(raw: &str) -> String {
 pub(super) fn is_diff_edit_line(line: &str) -> bool {
     (line.starts_with('+') && !line.starts_with("+++ "))
         || (line.starts_with('-') && !line.starts_with("--- "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_log_patch_routes_to_diff_filter_and_preserves_hunks() {
+        let raw = "\
+commit abcdef1234567890abcdef1234567890abcdef12
+Author: Alice <alice@example.com>
+Date:   Mon Dec 28 10:00:00 2026 +0000
+
+    Fix widget alignment
+
+diff --git a/src/widget.rs b/src/widget.rs
+index 1111111..2222222 100644
+--- a/src/widget.rs
++++ b/src/widget.rs
+@@ -1,5 +1,5 @@
+ fn draw() {
+     setup();
+-    align_left();
++    align_center();
+     finish();
+ }
+";
+        let out = filter_git(Some("log"), raw);
+        assert!(
+            out.contains("diff --git a/src/widget.rs b/src/widget.rs"),
+            "{out}"
+        );
+        assert!(out.contains("@@ -1,5 +1,5 @@"), "{out}");
+        assert!(out.contains("-    align_left();"), "{out}");
+        assert!(out.contains("+    align_center();"), "{out}");
+        assert!(out.contains("     setup();"), "{out}");
+        assert!(out.contains("     finish();"), "{out}");
+        assert!(!out.contains(" fn draw() {"), "{out}");
+        assert!(!out.contains("index 1111111..2222222"), "{out}");
+    }
+
+    #[test]
+    fn git_log_patch_multiple_commits_preserve_indented_subjects_and_bodies() {
+        let raw = "\
+commit abcdef1234567890abcdef1234567890abcdef12
+Author: Alice <alice@example.com>
+Date:   Mon Dec 28 10:00:00 2026 +0000
+
+    Fix widget alignment
+
+    First commit body detail.
+
+diff --git a/src/widget.rs b/src/widget.rs
+index 1111111..2222222 100644
+--- a/src/widget.rs
++++ b/src/widget.rs
+@@ -1,5 +1,5 @@
+ fn draw() {
+     setup();
+-    align_left();
++    align_center();
+     finish();
+ }
+
+commit 1234567890abcdef1234567890abcdef12345678 (HEAD -> main)
+Author: Bob <bob@example.com>
+Date:   Mon Dec 28 11:00:00 2026 +0000
+
+    Refactor token parser
+
+    Second commit body line one.
+    Second commit body line two.
+
+diff --git a/src/parser.rs b/src/parser.rs
+index 3333333..4444444 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -1,5 +1,5 @@
+ fn parse() {
+     init();
+-    read_old();
++    read_new();
+     done();
+ }
+";
+        let out = filter_git(Some("log"), raw);
+        assert!(
+            out.contains("commit abcdef1234567890abcdef1234567890abcdef12"),
+            "{out}"
+        );
+        assert!(out.contains("    Fix widget alignment"), "{out}");
+        assert!(out.contains("    First commit body detail."), "{out}");
+        assert!(
+            out.contains("commit 1234567890abcdef1234567890abcdef12345678 (HEAD -> main)"),
+            "{out}"
+        );
+        assert!(out.contains("    Refactor token parser"), "{out}");
+        assert!(out.contains("    Second commit body line one."), "{out}");
+        assert!(out.contains("    Second commit body line two."), "{out}");
+        assert!(out.contains("-    align_left();"), "{out}");
+        assert!(out.contains("+    align_center();"), "{out}");
+        assert!(out.contains("-    read_old();"), "{out}");
+        assert!(out.contains("+    read_new();"), "{out}");
+        assert!(out.contains("     setup();"), "{out}");
+        assert!(out.contains("     finish();"), "{out}");
+        assert!(out.contains("     init();"), "{out}");
+        assert!(out.contains("     done();"), "{out}");
+        assert!(!out.contains(" fn draw() {"), "{out}");
+        assert!(!out.contains(" fn parse() {"), "{out}");
+        assert!(!out.contains("index 1111111..2222222"), "{out}");
+        assert!(!out.contains("index 3333333..4444444"), "{out}");
+    }
 }

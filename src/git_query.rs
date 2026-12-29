@@ -141,6 +141,7 @@ pub(crate) fn run_git_command(
             }
             Err(err) => return Err(err.into()),
         };
+        let code = if truncated { None } else { code };
         Ok(Some((code, text)))
     })()
     .ok()
@@ -308,5 +309,21 @@ mod tests {
             out.len()
         );
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn truncated_fast_exit_never_reports_zero() {
+        const NAME: &str = "git_query::tests::truncated_fast_exit_never_reports_zero";
+        const MODE: &str = "FOOTNOTE_GIT_QUERY_TRUNCATED_TEST";
+        if std::env::var(MODE).as_deref() == Ok("child") {
+            let chunk = vec![b'x'; MAX_GIT_OUTPUT_BYTES + 1024];
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), &chunk);
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(MODE, "child");
+        let (code, out) = run_git_command(command, &["--exact", NAME], GIT_TIMEOUT).unwrap();
+        assert_eq!(code, None, "truncated output must clear exit code");
+        assert_eq!(out.len(), MAX_GIT_OUTPUT_BYTES);
     }
 }

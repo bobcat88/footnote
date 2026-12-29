@@ -810,7 +810,9 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     assert_eq!(pid(), before, "the hook started a second daemon");
 
     // A real daemon that answers in time but fails this call (the model folder does not exist): it keeps its socket too.
+    // Clear the stall backoff written by the hanging-listener scenario above so the next scenarios actually probe.
     fs::remove_file(&sock).unwrap();
+    let _ = fs::remove_dir_all(state.join("memory-hook/daemon-backoff"));
     let mut daemon = start_daemon();
     let serving = daemon.0.id().to_string();
     let deadline = Instant::now() + Duration::from_secs(60);

@@ -37,6 +37,8 @@ const TRANSCRIPT_MAX: u64 = 64 * 1024 * 1024;
 const TRANSCRIPT_LINE_MAX: usize = 2 * 1024 * 1024;
 /// Stream reader chunk size for transcript scanning.
 const TRANSCRIPT_BUF: usize = 64 * 1024;
+/// Maximum ignore file size loaded for rule matching.
+const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
 /// `Read` / `read_file` handle these themselves (images, PDFs, notebooks, audio, video). Narrower than
 /// `run::EXEMPT_READ_EXTENSIONS` on purpose: archives, executables and databases still get the size summary here.
 const EXEMPT_EXTENSIONS: &[&str] = &[
@@ -152,14 +154,7 @@ fn is_ignored_path(file: &Path, cwd: Option<&Path>) -> bool {
 }
 
 fn is_git_component(comp: Component<'_>) -> bool {
-    matches!(comp, Component::Normal(name) if {
-        let s = name.to_string_lossy();
-        if cfg!(any(windows, target_os = "macos")) {
-            s.eq_ignore_ascii_case(".git")
-        } else {
-            s == ".git"
-        }
-    })
+    matches!(comp, Component::Normal(name) if footnote_core::is_git_segment(&name.to_string_lossy()))
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -178,12 +173,31 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 fn build_single_ignore(dir: &Path, ignore_file: &Path) -> Option<Gitignore> {
-    if !ignore_file.is_file() {
+    footnote_core::no_links(ignore_file).ok()?;
+    let file = footnote_core::state::open_regular_read(ignore_file).ok()?;
+    if file.metadata().ok()?.len() > MAX_IGNORE_BYTES {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_IGNORE_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_IGNORE_BYTES {
         return None;
     }
     let mut builder = GitignoreBuilder::new(dir);
     let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
-    let _ = builder.add(ignore_file);
+    let source = Some(ignore_file.to_path_buf());
+    for (i, raw_line) in raw.split(|&b| b == b'\n').enumerate() {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        let _ = builder.add_line(source.clone(), line);
+    }
     builder.build().ok()
 }
 
@@ -791,6 +805,41 @@ mod tests {
         let f = f.attach(&path);
         assert_eq!(cap_instead(&f.event(json!({"file_path": path}))), None);
         assert!(cap_instead(&f.event(json!({"file_path": other}))).is_some());
+    }
+
+    #[test]
+    fn git_component_catches_windows_aliases() {
+        for path in [
+            "repo/.git/config",
+            "repo/.GIT/HEAD",
+            "repo/GIT~1/config",
+            "repo/.git./config",
+            "repo/.git /config",
+            "repo/.git::$DATA/config",
+        ] {
+            assert!(
+                Path::new(path).components().any(is_git_component),
+                "expected git alias to match: {path}"
+            );
+        }
+        assert!(
+            !Path::new("repo/.github/workflows/ci.yml")
+                .components()
+                .any(is_git_component)
+        );
+    }
+
+    #[test]
+    fn build_single_ignore_skips_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_ignore = dir.path().join(".ignore");
+        fs::write(&ok_ignore, "*.secret\n").unwrap();
+        let ig = build_single_ignore(dir.path(), &ok_ignore).unwrap();
+        assert!(ig.matched(dir.path().join("a.secret"), false).is_ignore());
+
+        let big_ignore = dir.path().join(".gitignore");
+        fs::write(&big_ignore, vec![b'#'; MAX_IGNORE_BYTES as usize + 1]).unwrap();
+        assert!(build_single_ignore(dir.path(), &big_ignore).is_none());
     }
 
     #[test]

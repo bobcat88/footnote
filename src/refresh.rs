@@ -14,7 +14,7 @@
 //! a pair of texts and never writes index content. It is not wired to any API key or flag, and `model_calls` in the report is 0.
 //! Entries made before this existed, from a folder (`--from`) or installed from a bundle have no page data and are skipped.
 use crate::docs::{self, Add};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use footnote_library::crawl::{self, Client, Recheck, Validators};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -184,13 +184,15 @@ fn read_existing_page(path: &Path) -> Result<Option<Vec<u8>>> {
 /// The file beside the pages that maps each `N.md` to the URL it came from (written by the crawler).
 pub(crate) const URLS: &str = "urls.json";
 
-/// Drop and set entries of `urls.json` in one atomic write. A missing or unreadable file counts as empty.
+/// Drop and set entries of `urls.json` in one atomic write. A missing file counts as empty; a corrupt one is an error.
 fn update_urls(dir: &Path, drop: &[String], put: &[(String, String)]) -> Result<()> {
     let path = dir.join(URLS);
     footnote_core::no_links(&path)?;
-    let mut map: serde_json::Map<String, Value> = read_existing_page(&path)?
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut map: serde_json::Map<String, Value> = match read_existing_page(&path)? {
+        Some(b) => serde_json::from_slice(&b)
+            .with_context(|| format!("{} is not valid JSON; fix or remove it", path.display()))?,
+        None => serde_json::Map::new(),
+    };
     for k in drop {
         map.remove(k);
     }
@@ -1725,5 +1727,24 @@ mod tests {
             !existing_hits["results"].as_array().unwrap().is_empty(),
             "existing page must remain searchable: {existing_hits}"
         );
+    }
+
+    #[test]
+    fn update_urls_rejects_corrupt_json_without_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let urls_path = tmp.path().join(URLS);
+        let corrupt = b"{not valid json";
+        std::fs::write(&urls_path, corrupt).unwrap();
+
+        let err = update_urls(
+            tmp.path(),
+            &[],
+            &[("1.md".to_string(), "https://example.com/1".to_string())],
+        )
+        .expect_err("corrupt urls.json must return an error");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(URLS), "unexpected error: {msg}");
+        assert!(msg.contains("not valid JSON"), "unexpected error: {msg}");
+        assert_eq!(std::fs::read(&urls_path).unwrap(), corrupt);
     }
 }

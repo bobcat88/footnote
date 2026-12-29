@@ -10,12 +10,13 @@
 //! `evict` drops cached handles immediately.
 
 use anyhow::Result;
+use footnote_core::config::FileStamp;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// Idle TTL for pooled read-only Code Graph connections (well under `replace_db`'s 2 s retry window).
 pub(crate) const IDLE_EVICT: Duration = Duration::from_millis(400);
@@ -26,27 +27,24 @@ const MAX_POOLED_CONNS: usize = 8;
 const SYNC_COALESCE_DELAY: Duration = Duration::from_millis(300);
 const MAX_SYNC_QUEUE: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DbStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-fn read_stamp(db: &Path) -> Option<DbStamp> {
+fn read_stamp(db: &Path) -> Option<FileStamp> {
     let meta = std::fs::symlink_metadata(db).ok()?;
-    (!footnote_core::is_link_meta(&meta) && meta.is_file()).then(|| DbStamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-    })
+    if footnote_core::is_link_meta(&meta) || !meta.is_file() {
+        return None;
+    }
+    let stamp = FileStamp::from_metadata(&meta);
+    stamp.is_cacheable().then_some(stamp)
 }
 
 fn pool_key(db: &Path) -> PathBuf {
-    std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf())
+    std::fs::canonicalize(db)
+        .or_else(|_| std::path::absolute(db))
+        .unwrap_or_else(|_| db.to_path_buf())
 }
 
 struct PooledConn {
     conn: Connection,
-    stamp: DbStamp,
+    stamp: FileStamp,
     last_used: Instant,
 }
 
@@ -184,7 +182,7 @@ impl CodeGraphPool {
                 changed.notify_one();
                 // The newest handle: a stale stamp or an expired newest one drops the whole bucket.
                 let entry = handles.pop().filter(|h| {
-                    stamp_before.is_some_and(|s| s == h.stamp)
+                    stamp_before.as_ref().is_some_and(|s| s == &h.stamp)
                         && h.last_used.elapsed() < self.idle_evict
                 })?;
                 if !handles.is_empty() {
@@ -204,7 +202,7 @@ impl CodeGraphPool {
 
         // A build that started or a graph that changed meanwhile: no handle of `db` may stay (Windows `replace_db`).
         let stamp_after = read_stamp(db).filter(|after| {
-            !footnote_code::sync::updating(db) && stamp_before.is_none_or(|s| s == *after)
+            !footnote_code::sync::updating(db) && stamp_before.as_ref().is_some_and(|s| s == after)
         });
         match stamp_after {
             None => self.evict(db),
@@ -243,6 +241,15 @@ impl CodeGraphPool {
         guard.entries.remove(&key);
         if key != db {
             guard.entries.remove(db);
+        }
+        #[cfg(windows)]
+        if !guard.entries.is_empty() {
+            let norm_key = footnote_core::path_map::normalize_path_key(&key.to_string_lossy());
+            let norm_db = footnote_core::path_map::normalize_path_key(&db.to_string_lossy());
+            guard.entries.retain(|cached, _| {
+                let norm = footnote_core::path_map::normalize_path_key(&cached.to_string_lossy());
+                !norm.eq_ignore_ascii_case(&norm_key) && !norm.eq_ignore_ascii_case(&norm_db)
+            });
         }
         guard.generation = guard.generation.wrapping_add(1);
         changed.notify_one();
@@ -489,6 +496,15 @@ mod tests {
              INSERT OR REPLACE INTO meta VALUES('marker', '{marker}');"
         ))
         .unwrap();
+        drop(conn);
+        // Date past FileStamp's 50 ms racy window so the pool caches the handle.
+        let past = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
     }
 
     #[test]
@@ -778,5 +794,46 @@ mod tests {
         // Subsequent checkout without eviction pools normally.
         pool.with_conn(&db, |_| Ok(())).unwrap();
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn racy_stamp_is_not_cached_and_evict_handles_missing_path_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("racy.db");
+        write_test_sqlite(&db, "v1");
+        // Future mtime guarantees FileStamp::is_cacheable() is false regardless of scheduling delay.
+        std::fs::File::options()
+            .write(true)
+            .open(&db)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let pool = CodeGraphPool::new(Duration::from_secs(60));
+        pool.with_conn(&db, |_| Ok(())).unwrap();
+        assert_eq!(pool.len(), 0, "racy stamp must not be cached");
+
+        // Synthetic missing path avoids Windows sharing violation on an open SQLite file.
+        let missing_dir = dir.path().join("missing");
+        let cached_key = std::path::absolute(missing_dir.join("CamelCase.db")).unwrap();
+        let stamp = FileStamp::missing();
+        pool.inner
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .entry(cached_key.clone())
+            .or_default()
+            .push(PooledConn {
+                conn: Connection::open_in_memory().unwrap(),
+                stamp,
+                last_used: Instant::now(),
+            });
+        assert_eq!(pool.len(), 1);
+        #[cfg(windows)]
+        let missing_alias = missing_dir.join("camelcase.db");
+        #[cfg(not(windows))]
+        let missing_alias = cached_key;
+        pool.evict(&missing_alias);
+        assert_eq!(pool.len(), 0);
     }
 }

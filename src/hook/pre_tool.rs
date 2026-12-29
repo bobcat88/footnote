@@ -827,6 +827,7 @@ pub(super) fn shell_tokens_tagged(cmd: &str) -> Vec<ShellToken> {
     out
 }
 
+#[cfg(test)]
 pub(super) fn shell_tokens(cmd: &str) -> Vec<String> {
     shell_tokens_tagged(cmd)
         .into_iter()

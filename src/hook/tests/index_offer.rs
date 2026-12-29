@@ -473,12 +473,23 @@ fn code_db_summary_meta_matches_full_scan_and_handles_edge_cases() {
         _ => panic!("expected cached Present without reading symbols table"),
     }
 
-    // 5. summary_files = '0' returns Empty while `files` is readable.
+    // 5. summary_files = '0' with rows still in `files` falls through to the full scan;
+    //    once `files` is actually empty it returns Empty.
     conn.execute(
         "UPDATE meta SET value = '0' WHERE key = 'summary_files'",
         [],
     )
     .unwrap();
+    conn.execute_batch(
+        "CREATE TABLE symbols(id INTEGER PRIMARY KEY, kind TEXT);
+         INSERT INTO symbols(id, kind) VALUES (1,'fn'),(2,'fn'),(3,'fn'),(4,'fn');",
+    )
+    .unwrap();
+    match probe_code_graph_status(&state, &repo, &repo) {
+        CodeGraphStatus::Present(s) => assert_eq!(s.files, 3),
+        _ => panic!("expected full-scan Present on drifted summary_files=0"),
+    }
+    conn.execute_batch("DELETE FROM files;").unwrap();
     assert!(matches!(
         probe_code_graph_status(&state, &repo, &repo),
         CodeGraphStatus::Empty

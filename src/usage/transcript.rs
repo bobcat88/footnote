@@ -15,19 +15,42 @@ pub(crate) const MAX_ZSTD_SESSION_BYTES: u64 = 1 << ZSTD_SESSION_WINDOW_LOG;
 /// Longest line handed to a transcript parser. Longer lines are skipped without unbounded allocation.
 pub(crate) const MAX_LINE_BYTES: usize = 16 << 20;
 
-/// Read one `\n`-terminated line up to `max_len` bytes, discarding oversized lines while streaming
-/// so `buf` never grows past `max_len`.
-pub(crate) fn read_capped_line(
+/// Result of reading one `\n`-terminated line (or trailing EOF fragment) with a byte cap.
+pub(crate) enum CappedLine {
+    Eof,
+    /// Complete line (excluding `\n`) and total raw bytes consumed (including `\n`).
+    Line {
+        consumed: u64,
+        oversized: bool,
+    },
+    /// Trailing bytes at EOF without a terminating `\n`, and total raw bytes consumed.
+    Partial {
+        consumed: u64,
+        oversized: bool,
+    },
+}
+
+/// Read one `\n`-terminated line or trailing EOF fragment up to `max_len` bytes, discarding
+/// oversized line bodies while streaming so `buf` never grows past `max_len`.
+pub(crate) fn read_capped_line_part(
     reader: &mut impl BufRead,
     buf: &mut Vec<u8>,
     max_len: usize,
-) -> std::io::Result<bool> {
+) -> std::io::Result<CappedLine> {
     buf.clear();
     let mut oversized = false;
+    let mut consumed = 0u64;
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            return Ok(!buf.is_empty());
+            return if consumed == 0 {
+                Ok(CappedLine::Eof)
+            } else {
+                Ok(CappedLine::Partial {
+                    consumed,
+                    oversized,
+                })
+            };
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             if !oversized && buf.len() + pos <= max_len {
@@ -36,12 +59,13 @@ pub(crate) fn read_capped_line(
                 oversized = true;
                 buf.clear();
             }
-            reader.consume(pos + 1);
-            if !oversized {
-                return Ok(true);
-            }
-            oversized = false;
-            continue;
+            let step = pos + 1;
+            reader.consume(step);
+            consumed += step as u64;
+            return Ok(CappedLine::Line {
+                consumed,
+                oversized,
+            });
         }
         let len = available.len();
         if !oversized && buf.len() + len <= max_len {
@@ -51,6 +75,28 @@ pub(crate) fn read_capped_line(
             buf.clear();
         }
         reader.consume(len);
+        consumed += len as u64;
+    }
+}
+
+/// Read one `\n`-terminated line up to `max_len` bytes, discarding oversized lines while streaming
+/// so `buf` never grows past `max_len`.
+pub(crate) fn read_capped_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> std::io::Result<bool> {
+    loop {
+        match read_capped_line_part(reader, buf, max_len)? {
+            CappedLine::Eof => return Ok(false),
+            CappedLine::Line {
+                oversized: true, ..
+            } => continue,
+            CappedLine::Line {
+                oversized: false, ..
+            } => return Ok(true),
+            CappedLine::Partial { oversized, .. } => return Ok(!oversized && !buf.is_empty()),
+        }
     }
 }
 
@@ -110,7 +156,7 @@ pub(crate) fn stream_transcript_lines(
     each: impl FnMut(&[u8]),
 ) -> Result<bool> {
     footnote_core::no_links(path)?;
-    let f = std::fs::File::open(path)?;
+    let f = footnote_core::state::open_regular_read(path)?;
     let len = f.metadata()?.len();
     if path.extension().is_some_and(|x| x == "zstd") {
         stream_zstd_lines_allowing_truncation(f.take(len), max_zstd_bytes, max_line_bytes, each)
@@ -132,15 +178,15 @@ pub(crate) fn stream_transcript_tail_lines(
 ) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     footnote_core::no_links(path)?;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = footnote_core::state::open_regular_read(path)?;
+    let len = file.metadata()?.len();
     if path.extension().is_some_and(|e| e == "zstd") {
-        let mut decoder = zstd::stream::read::Decoder::new(file)?;
+        let mut decoder = zstd::stream::read::Decoder::new(file.take(len))?;
         decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG)?;
         let reader = BufReader::new((&mut decoder).take(max_bytes));
         each_bounded_line_with_limit(reader, max_line_bytes, &mut each)?;
         return Ok(());
     }
-    let len = file.metadata()?.len();
     let mut reader = if len > max_bytes {
         file.seek(SeekFrom::Start(len - max_bytes))?;
         let mut br = BufReader::new(file.take(max_bytes));
