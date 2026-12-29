@@ -975,8 +975,9 @@ fn receipt_file(name: &str, path: &Path, sha256: String) -> Result<ReceiptFile> 
 }
 
 fn is_shared_lib_name(name: &str) -> bool {
-    // Pass `is_unix = true` on every host so stray `.so`/`.so.*` libraries are also cleaned up on Windows.
+    // Clean up stray `.so`/`.so.*` and `.dll` libraries on every host, not just the host's own suffix.
     footnote_core::plugin_verify::is_shared_lib_name(name, std::env::consts::DLL_SUFFIX, true)
+        || footnote_core::plugin_verify::is_shared_lib_name(name, ".dll", false)
 }
 
 /// Remove shared libraries a plugin's folder holds besides its own files (a CPU module chosen for another processor, #458): the

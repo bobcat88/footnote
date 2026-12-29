@@ -84,7 +84,7 @@ use schedule::{lock_clean_state, next_state, read_state, today, try_lock_clean_r
 
 #[cfg(test)]
 use agent::{claude_command, codex_command};
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use anchors::norm_path_key;
 #[cfg(test)]
 use db::{deterministic, live, parse_reply};

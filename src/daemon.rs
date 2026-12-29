@@ -118,6 +118,15 @@ fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Opti
         bg_last,
         started_at,
     );
+    trim_idle_caches_with_state(idle, last, in_flight, unloaded);
+}
+
+fn trim_idle_caches_with_state(
+    idle: Option<Duration>,
+    last: u64,
+    in_flight: usize,
+    unloaded: &mut Option<u64>,
+) {
     if unload_due(idle, footnote_core::now_secs(), last, in_flight, unloaded) {
         footnote_search::lexical::flush_idle_tails();
         footnote_search::semantic::unload();
@@ -4028,10 +4037,10 @@ mod tests {
         .unwrap();
         let _ = footnote_memory::candidate_pool(&db, Some("alpha"), &[]).unwrap();
         assert!(footnote_memory::candidate_cache_len_for_test() > 0);
-        let prev_in_flight = crate::mcp::IN_FLIGHT.swap(0, Ordering::SeqCst);
         let mut unloaded = None;
-        trim_idle_caches(Some(Duration::from_secs(0)), 0, &mut unloaded);
-        crate::mcp::IN_FLIGHT.store(prev_in_flight, Ordering::SeqCst);
+        // Pass idle state directly so concurrent tests using `mcp::IN_FLIGHT` or
+        // `async_embed::ACTIVE_DRAINS` cannot race with this check.
+        trim_idle_caches_with_state(Some(Duration::from_secs(0)), 0, 0, &mut unloaded);
         assert!(unloaded.is_some());
         assert_eq!(footnote_memory::candidate_cache_len_for_test(), 0);
     }
