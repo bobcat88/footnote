@@ -75,10 +75,8 @@ fn unquote(s: &str) -> String {
     s.trim().trim_matches(['"', '\'']).to_string()
 }
 
-/// A file name for a skill name (plugin names carry ':').
-pub(crate) fn file_stem(name: &str) -> String {
-    let clean: String = name
-        .chars()
+fn clean_stem(name: &str) -> String {
+    name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -86,13 +84,52 @@ pub(crate) fn file_stem(name: &str) -> String {
                 '-'
             }
         })
-        .collect();
+        .collect()
+}
+
+/// The pre-hash file stem used before uppercase names and scopes were suffixed with a digest.
+/// Differs from [`file_stem`] only when `name` contains ASCII uppercase bytes.
+pub(crate) fn legacy_file_stem(name: &str) -> String {
+    let clean = clean_stem(name);
+    if clean == name {
+        clean
+    } else {
+        let digest = footnote_core::hash(name.as_bytes());
+        format!("{clean}-{}", &digest[..8])
+    }
+}
+
+/// A file name for a skill name (plugin names carry ':').
+pub(crate) fn file_stem(name: &str) -> String {
+    let clean = clean_stem(name);
     if clean == name && !name.bytes().any(|b| b.is_ascii_uppercase()) {
         clean
     } else {
         let digest = footnote_core::hash(name.as_bytes());
         format!("{clean}-{}", &digest[..8])
     }
+}
+
+/// Resolves an existing directory under `parent` for `name`, preferring the hashed [`file_stem`]
+/// and falling back to [`legacy_file_stem`] only when it exists and `matches` confirms identity.
+pub(crate) fn resolve_existing_dir(
+    parent: &Path,
+    name: &str,
+    matches: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let stem = file_stem(name);
+    let current = parent.join(&stem);
+    if current.exists() {
+        return current;
+    }
+    let legacy = legacy_file_stem(name);
+    if legacy != stem {
+        let fallback = parent.join(&legacy);
+        if fallback.exists() && matches(&fallback) {
+            return fallback;
+        }
+    }
+    current
 }
 
 fn collect_skill_entries(folders: &[PathBuf]) -> Result<(Map<String, Value>, usize)> {

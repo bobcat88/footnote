@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::review::{meta_path, restore_locked};
 use super::{
-    SKILL_LOCK, THEME, history, live, lock_skill, read_json, root, scope_dir, sha256, write_json,
+    SKILL_LOCK, THEME, history, lock_skill, read_json, root, scope_dir, sha256, write_json,
 };
 
 /// A trial for revision `n` against the revision it replaced, when `on` and there was one; else none.
@@ -282,10 +282,14 @@ pub fn list(state: &Path) -> Vec<Value> {
 /// The agent version served for `name` in `project`: the project's, else the one for every project, as its `SKILL.md`,
 /// scope and live revision.
 pub fn serving(state: &Path, name: &str, project: &str) -> Option<(PathBuf, String, u64)> {
-    let stem = crate::skills::file_stem(name);
     [project, "global"].into_iter().find_map(|scope| {
-        let meta_file = meta_path(state, scope, &stem);
-        let md = live(state, scope, &stem).join("SKILL.md");
+        let (sdir, stem) = resolve_skill_dir(state, name, scope);
+        let meta_file = root(state)
+            .join(".history")
+            .join(&sdir)
+            .join(&stem)
+            .join("skill.json");
+        let md = root(state).join(&sdir).join(&stem).join("SKILL.md");
         let found = footnote_core::stamped::get_or_load(&meta_file, |watch| {
             watch.path(&meta_file);
             watch.path(&md);
@@ -313,7 +317,10 @@ fn served(
     if !meta_file.is_file() {
         return Ok(None);
     }
-    let lock_path = history(state, scope, stem).join(SKILL_LOCK);
+    let lock_path = meta_file
+        .parent()
+        .map_or_else(|| history(state, scope, stem), Path::to_path_buf)
+        .join(SKILL_LOCK);
     let _lock = footnote_core::no_links(&lock_path)
         .ok()
         .and_then(|()| footnote_core::state::open_regular_read(&lock_path).ok())
@@ -327,8 +334,67 @@ fn served(
     let (Some(rev), Some(name)) = (meta["revision"].as_u64(), meta["name"].as_str()) else {
         return Ok(None);
     };
-    let is_live = meta["dropped"] == false && fs::symlink_metadata(md).is_ok_and(|m| m.is_file());
+    let scope_ok = meta["scope"].as_str() == Some(scope);
+    let is_live =
+        scope_ok && meta["dropped"] == false && fs::symlink_metadata(md).is_ok_and(|m| m.is_file());
     Ok(is_live.then(|| (name.to_string(), rev)))
+}
+
+fn legacy_scope_dir(scope: &str) -> String {
+    if scope == "global" {
+        "global".into()
+    } else {
+        format!("project-{}", crate::skills::legacy_file_stem(scope))
+    }
+}
+
+fn meta_matches(meta_file: &Path, name: &str, scope: &str) -> bool {
+    read_json(meta_file)
+        .is_some_and(|m| m["name"].as_str() == Some(name) && m["scope"].as_str() == Some(scope))
+}
+
+/// Resolves `(scope_dir, stem)` for an existing agent skill, checking the current hashed layout
+/// first and falling back to legacy unhashed name/scope folders only when `skill.json` confirms
+/// both `name` and `scope` match (so case-insensitive collisions never silently swap skills).
+fn resolve_skill_dir(state: &Path, name: &str, scope: &str) -> (String, String) {
+    let cur_scope = scope_dir(scope);
+    let cur_stem = crate::skills::file_stem(name);
+    let hist_root = root(state).join(".history");
+    let cur_meta = hist_root
+        .join(&cur_scope)
+        .join(&cur_stem)
+        .join("skill.json");
+    if cur_meta.exists() && meta_matches(&cur_meta, name, scope) {
+        return (cur_scope, cur_stem);
+    }
+    let scope_parent = hist_root.join(&cur_scope);
+    if scope_parent.is_dir() {
+        let resolved = crate::skills::resolve_existing_dir(&scope_parent, name, |dir| {
+            meta_matches(&dir.join("skill.json"), name, scope)
+        });
+        if resolved != scope_parent.join(&cur_stem)
+            && let Some(stem) = resolved.file_name().and_then(|n| n.to_str())
+        {
+            return (cur_scope, stem.to_string());
+        }
+    }
+    let leg_scope = legacy_scope_dir(scope);
+    if leg_scope != cur_scope {
+        let leg_parent = hist_root.join(&leg_scope);
+        if leg_parent.is_dir() {
+            let resolved = crate::skills::resolve_existing_dir(&leg_parent, name, |dir| {
+                meta_matches(&dir.join("skill.json"), name, scope)
+            });
+            let resolved_meta = resolved.join("skill.json");
+            if resolved_meta.exists()
+                && meta_matches(&resolved_meta, name, scope)
+                && let Some(stem) = resolved.file_name().and_then(|n| n.to_str())
+            {
+                return (leg_scope, stem.to_string());
+            }
+        }
+    }
+    (cur_scope, cur_stem)
 }
 
 /// Encodes `(scope_dir, stem)` unambiguously so hyphenated scopes and skill names cannot collide.
@@ -351,12 +417,14 @@ pub(super) fn reindex_skill(state: &Path, name: &str, scope: &str, is_live: bool
     let key = doc_key(scope, &stem);
     let docs = dir.join(".docs");
     let done = if is_live {
-        let md = live(state, scope, &stem).join("SKILL.md");
+        let (sdir, resolved_stem) = resolve_skill_dir(state, name, scope);
+        let md = dir.join(&sdir).join(&resolved_stem).join("SKILL.md");
         match footnote_core::bounded_read(&md)
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .as_deref()
             .and_then(crate::skills::front_matter)
+            .filter(|(fm_name, _)| fm_name == name)
         {
             Some((_, desc)) => {
                 let entry = json!({"name": name, "path": md, "description": desc, "scope": scope});
@@ -380,18 +448,23 @@ pub(super) fn reindex_locked(state: &Path) -> Result<()> {
         let (Some(name), Some(scope)) = (m["name"].as_str(), m["scope"].as_str()) else {
             continue;
         };
-        let stem = crate::skills::file_stem(name);
-        let md = live(state, scope, &stem).join("SKILL.md");
+        let (sdir, resolved_stem) = resolve_skill_dir(state, name, scope);
+        let md = root(state)
+            .join(&sdir)
+            .join(&resolved_stem)
+            .join("SKILL.md");
         let Some((_, desc)) = footnote_core::bounded_read(&md)
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .as_deref()
             .and_then(crate::skills::front_matter)
+            .filter(|(fm_name, _)| fm_name == name)
         else {
             continue;
         };
+        let key = doc_key(scope, &crate::skills::file_stem(name));
         found.insert(
-            doc_key(scope, &stem),
+            key,
             json!({"name": name, "path": md, "description": desc, "scope": scope}),
         );
     }
@@ -409,4 +482,101 @@ pub(super) fn reindex_locked(state: &Path) -> Result<()> {
     }
     crate::skills::write_theme(state, THEME, &docs, &found)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reindex_and_serving_resolve_legacy_uppercase_skill_and_scope_without_collision() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let agent_root = root(state);
+
+        // Legacy unhashed layout for skill "Deploy" in scope "Footnote".
+        let legacy_hist = agent_root
+            .join(".history")
+            .join("project-Footnote")
+            .join("Deploy");
+        let legacy_live = agent_root.join("project-Footnote").join("Deploy");
+        fs::create_dir_all(&legacy_hist).unwrap();
+        fs::create_dir_all(&legacy_live).unwrap();
+        write_json(
+            &legacy_hist.join("skill.json"),
+            &json!({"name": "Deploy", "scope": "Footnote", "revision": 1, "dropped": false}),
+        )
+        .unwrap();
+        fs::write(
+            legacy_live.join("SKILL.md"),
+            "---\nname: Deploy\ndescription: Legacy uppercase deploy skill.\n---\nbody\n",
+        )
+        .unwrap();
+
+        // Confirm legacy path differs from the hashed layout.
+        assert_ne!(legacy_scope_dir("Footnote"), scope_dir("Footnote"));
+        assert_ne!(
+            crate::skills::legacy_file_stem("Deploy"),
+            crate::skills::file_stem("Deploy")
+        );
+
+        // Full rebuild finds the legacy skill and indexes it under the canonical hashed doc_key.
+        reindex_locked(state).unwrap();
+        let expected_key = doc_key("Footnote", &crate::skills::file_stem("Deploy"));
+        let map: Map<String, Value> = serde_json::from_slice(
+            &fs::read(crate::skills::dir(state).join("agent.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&expected_key]["name"], "Deploy");
+        assert_eq!(map[&expected_key]["scope"], "Footnote");
+        assert_eq!(
+            map[&expected_key]["path"],
+            json!(legacy_live.join("SKILL.md"))
+        );
+
+        // Serving finds the legacy skill and rejects a mismatched lowercase query.
+        let served_upper = serving(state, "Deploy", "Footnote").unwrap();
+        assert_eq!(served_upper.0, legacy_live.join("SKILL.md"));
+        assert_eq!(served_upper.1, "Footnote");
+        assert_eq!(served_upper.2, 1);
+        assert!(serving(state, "deploy", "footnote").is_none());
+
+        // Incremental reindex_skill also finds and updates the legacy skill.
+        fs::write(
+            legacy_live.join("SKILL.md"),
+            "---\nname: Deploy\ndescription: Updated legacy deploy description.\n---\nbody\n",
+        )
+        .unwrap();
+        reindex_skill(state, "Deploy", "Footnote", true).unwrap();
+        let map_after: Map<String, Value> = serde_json::from_slice(
+            &fs::read(crate::skills::dir(state).join("agent.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            map_after[&expected_key]["description"],
+            "Updated legacy deploy description."
+        );
+
+        // Once a new hashed layout exists, it takes precedence over the legacy folder.
+        let cur_hist = history(state, "Footnote", &crate::skills::file_stem("Deploy"));
+        let cur_live = agent_root
+            .join(scope_dir("Footnote"))
+            .join(crate::skills::file_stem("Deploy"));
+        fs::create_dir_all(&cur_hist).unwrap();
+        fs::create_dir_all(&cur_live).unwrap();
+        write_json(
+            &cur_hist.join("skill.json"),
+            &json!({"name": "Deploy", "scope": "Footnote", "revision": 2, "dropped": false}),
+        )
+        .unwrap();
+        fs::write(
+            cur_live.join("SKILL.md"),
+            "---\nname: Deploy\ndescription: Hashed deploy skill.\n---\nbody\n",
+        )
+        .unwrap();
+        let served_cur = serving(state, "Deploy", "Footnote").unwrap();
+        assert_eq!(served_cur.0, cur_live.join("SKILL.md"));
+        assert_eq!(served_cur.2, 2);
+    }
 }

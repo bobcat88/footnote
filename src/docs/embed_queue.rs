@@ -403,10 +403,21 @@ fn with_queue_writer<T>(
         .open(&lock_path)?;
     lock.lock()?; // released when `lock` drops
     footnote_core::no_links(&queue_path)?;
-    let text = match std::fs::read_to_string(&queue_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
+    let text = match footnote_core::state::open_regular_read(&queue_path) {
+        Ok(mut file) => {
+            use std::io::Read;
+            let mut s = String::new();
+            file.read_to_string(&mut s)
+                .with_context(|| format!("read {}", queue_path.display()))?;
+            s
+        }
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            String::new()
+        }
+        Err(e) => return Err(e),
     };
     let mut q = parse_queue(&text);
     let before = q.clone();
@@ -717,6 +728,16 @@ pub fn skip_embed(state: &Path, names: &[String]) -> Result<Value> {
     Ok(json!({"skipped": skipped}))
 }
 
+fn is_missing_metadata(meta: std::io::Result<std::fs::Metadata>) -> bool {
+    matches!(meta, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Returns `true` only when `symlink_metadata` confirms `path` does not exist (`NotFound`).
+/// Permission and transient errors return `false` so callers retain the entry for retry.
+fn is_confirmed_missing(path: &Path) -> bool {
+    is_missing_metadata(std::fs::symlink_metadata(path))
+}
+
 /// The detached worker: `dbs` join the queue, then whichever worker holds `embed.lock` drains it one library at a time,
 /// applying the configured CPU effort (`low`, `medium`, `high`). A library leaves the queue once its run ends, so a crash
 /// or `docs pause` resumes from the committed batches on the next run. A worker that finds the lock taken exits: the holder
@@ -765,10 +786,10 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
                 paused = true;
                 break;
             }
-            if !db.is_file() {
+            if is_confirmed_missing(&db) {
                 // Re-check under the queue lock so a concurrent rebuild that just recreated `db` is not dropped.
                 let removed = with_queue(state, |q| {
-                    if !db.is_file() {
+                    if is_confirmed_missing(&db) {
                         q.retain(|e| e.1 != db);
                         true
                     } else {
@@ -858,7 +879,7 @@ pub(crate) fn embed_one(
     let mut total = 0;
     let mut paused = false;
     let mut cancelled = false;
-    let missing = !db.is_file();
+    let missing = is_confirmed_missing(db);
     let r = (|| {
         anyhow::ensure!(!missing, "docs database no longer exists: {}", db.display());
         let mut c = crate::app::open(db, true)?;
@@ -1241,5 +1262,48 @@ mod tests {
 
         enqueue(state, [(3, valid.clone())]).unwrap();
         assert_eq!(read_queue(state), vec![(3, valid)]);
+    }
+
+    #[test]
+    fn is_confirmed_missing_only_matches_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("docs.db");
+        std::fs::write(&file, b"x").unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let absent = tmp.path().join("absent.db");
+
+        assert!(!is_confirmed_missing(&file));
+        assert!(!is_confirmed_missing(&dir));
+        assert!(is_confirmed_missing(&absent));
+
+        assert!(!is_missing_metadata(Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        ))));
+        assert!(!is_missing_metadata(Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "not a dir"
+        ))));
+        assert!(is_missing_metadata(Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        ))));
+    }
+
+    #[test]
+    fn embed_retains_directory_db_instead_of_marking_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let dir_db = root(state).join("dir-not-file").join("1.0.db");
+        std::fs::create_dir_all(&dir_db).unwrap();
+
+        enqueue(state, [(0, dir_db.clone())]).unwrap();
+        let report = embed(state, &[], &[]).unwrap();
+        let rows = report["embedded"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{report}");
+        assert_eq!(rows[0]["ok"], false, "{report}");
+        assert!(rows[0]["missing"].is_null(), "{report}");
+        assert_eq!(read_queue(state), vec![(0, dir_db)]);
     }
 }

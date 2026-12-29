@@ -184,8 +184,16 @@ fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
         return run_stale_anchors(&db, state, opts.root, opts.project, opts.code_db, true);
     }
 
-    if opts.agent.is_some() {
-        agent::pick(opts.agent, opts.model)?;
+    if opts.agent.is_some() || opts.model.is_some() {
+        let effective_agent = opts.agent.or(settings["clean_agent"].as_str());
+        let effective_model = opts.model.or_else(|| {
+            if opts.agent.is_some() && opts.agent != settings["clean_agent"].as_str() {
+                None
+            } else {
+                settings["clean_model"].as_str().filter(|m| !m.is_empty())
+            }
+        });
+        agent::pick(effective_agent, effective_model)?;
     }
     let Some(_run_lock) = try_lock_clean_run(state)? else {
         return Ok(json!({"retired": [], "note": "memory cleaning is already running"}));
@@ -318,5 +326,27 @@ mod option_tests {
         let saved = footnote_core::config::product_settings(dir.path(), "memory").unwrap();
         assert_eq!(saved["clean_agent"], "codex");
         assert_eq!(saved["clean_model"], "gpt-5-codex");
+    }
+
+    #[test]
+    fn invalid_model_without_agent_leaves_memory_settings_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("missing.db");
+        footnote_core::config::set_value(dir.path(), "memory", "clean_agent", json!("claude"))
+            .unwrap();
+        footnote_core::config::set_value(dir.path(), "memory", "clean_model", json!("haiku"))
+            .unwrap();
+        let before = footnote_core::config::product_settings(dir.path(), "memory").unwrap();
+
+        for bad in ["--evil", "bad model", ""] {
+            let mut opts = base_opts(&db);
+            opts.model = Some(bad);
+            assert!(run_with_options_in(dir.path(), &opts).is_err(), "{bad:?}");
+            assert_eq!(
+                footnote_core::config::product_settings(dir.path(), "memory").unwrap(),
+                before,
+                "{bad:?}"
+            );
+        }
     }
 }

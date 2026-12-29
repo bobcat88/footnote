@@ -8,7 +8,7 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// What is kept for one session file between runs.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct FileState {
     /// Bytes read so far (whole lines only), and a hash of the first bytes to notice a rewritten file.
     pub(super) offset: u64,
@@ -18,6 +18,10 @@ pub(crate) struct FileState {
     pub(super) mtime_secs: Option<i64>,
     #[serde(default)]
     pub(super) mtime_ns: Option<u32>,
+    /// True when the previous read stopped inside an oversized line without a newline, so the
+    /// next read discards bytes up to and including the next `\n`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) discarding_line: bool,
     /// Codex: the model of the current turn. Claude Code: the last request ids, as one request is written several times.
     pub(super) model: String,
     pub(super) recent: VecDeque<String>,
@@ -352,6 +356,20 @@ pub(super) trait DeltaState: Default {
     fn mark(&mut self) -> Mark<'_>;
     /// Called once before the lines of a read, after any reset.
     fn begin(&mut self, _path: &Path) {}
+    /// Whether this state persists a mid-line discard marker across calls.
+    fn supports_discard(&self) -> bool {
+        false
+    }
+    /// Whether the previous read stopped inside an oversized unterminated line whose remainder
+    /// must be discarded up to and including the next `\n`.
+    fn discarding_line(&self) -> bool {
+        false
+    }
+    fn set_discarding_line(&mut self, _discarding: bool) {}
+    /// Clone this state for staging large incremental reads when supported.
+    fn stage(&self) -> Option<Self> {
+        None
+    }
 }
 
 impl DeltaState for FileState {
@@ -366,28 +384,79 @@ impl DeltaState for FileState {
     fn begin(&mut self, path: &Path) {
         record_path_meta(path, self);
     }
+    fn supports_discard(&self) -> bool {
+        true
+    }
+    fn discarding_line(&self) -> bool {
+        self.discarding_line
+    }
+    fn set_discarding_line(&mut self, discarding: bool) {
+        self.discarding_line = discarding;
+    }
+    fn stage(&self) -> Option<Self> {
+        Some(self.clone())
+    }
 }
 
-fn stream_plain_delta<S: DeltaState>(
-    f: &mut std::fs::File,
-    path: &Path,
-    span: std::ops::Range<u64>,
+/// Window bounds and discard state for scanning one plain delta read.
+struct DeltaWindow {
+    want: u64,
+    has_more: bool,
     max_delta: u64,
     max_line: usize,
-    st: &mut S,
-    mut each: impl FnMut(&[u8], &mut S),
-) -> Result<u64> {
-    let (offset, len) = (span.start, span.end);
-    f.seek(SeekFrom::Start(offset))?;
-    let want = (len - offset).min(max_delta);
-    let mut reader = std::io::BufReader::new((&mut *f).take(want));
-    let mut line = Vec::with_capacity(4096.min(max_line));
-    let mut total_read = 0u64;
-    let mut last_nl = 0u64;
+    discarding: bool,
+    supports_discard: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DeltaRead {
+    consumed: u64,
+    discarding: bool,
+}
+
+/// Buffer cap below which incremental reads replay lines into `st` instead of cloning `S`.
+const STAGE_BUFFER_BYTES: u64 = 4 << 20;
+
+fn scan_plain_window(
+    mut reader: impl BufRead,
+    win: DeltaWindow,
+    mut on_line: impl FnMut(&[u8]),
+) -> std::io::Result<DeltaRead> {
+    let mut discarding = win.discarding;
+    let mut skipped = 0u64;
+    if discarding {
+        let mut found_nl = false;
+        loop {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                let step = pos + 1;
+                reader.consume(step);
+                skipped += step as u64;
+                found_nl = true;
+                break;
+            }
+            let n = avail.len();
+            reader.consume(n);
+            skipped += n as u64;
+        }
+        if !found_nl {
+            return Ok(DeltaRead {
+                consumed: skipped,
+                discarding: true,
+            });
+        }
+        discarding = false;
+    }
+
+    let mut line = Vec::with_capacity(4096.min(win.max_line));
+    let mut total_read = skipped;
+    let mut last_nl = skipped;
     let mut saw_partial_oversized = false;
-    let mut begun = false;
     loop {
-        match super::transcript::read_capped_line_part(&mut reader, &mut line, max_line)? {
+        match super::transcript::read_capped_line_part(&mut reader, &mut line, win.max_line)? {
             super::transcript::CappedLine::Eof => break,
             super::transcript::CappedLine::Line {
                 consumed,
@@ -396,11 +465,7 @@ fn stream_plain_delta<S: DeltaState>(
                 total_read += consumed;
                 last_nl = total_read;
                 if !oversized {
-                    if !begun {
-                        st.begin(path);
-                        begun = true;
-                    }
-                    each(&line, st);
+                    on_line(&line);
                 }
             }
             super::transcript::CappedLine::Partial {
@@ -413,29 +478,118 @@ fn stream_plain_delta<S: DeltaState>(
             }
         }
     }
-    drop(reader);
-    if last_nl == 0 && want == max_delta && (saw_partial_oversized || offset + total_read < len) {
-        // Single line exceeded max_delta: advance past the next `\n` or EOF so `offset` stays on a boundary.
-        let mut skipped = total_read;
-        let mut skip_reader =
-            std::io::BufReader::new((&mut *f).take(len.saturating_sub(offset + total_read)));
-        loop {
-            let avail = skip_reader.fill_buf()?;
-            if avail.is_empty() {
-                break;
-            }
-            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-                skip_reader.consume(pos + 1);
-                skipped += (pos + 1) as u64;
-                break;
-            }
-            let n = avail.len();
-            skip_reader.consume(n);
-            skipped += n as u64;
+    if last_nl == 0
+        && (saw_partial_oversized
+            || (win.want == win.max_delta && total_read == win.want && win.has_more))
+    {
+        if win.supports_discard {
+            return Ok(DeltaRead {
+                consumed: total_read,
+                discarding: true,
+            });
         }
-        return Ok(skipped);
+        // shortcut: caller state cannot persist `discarding_line`; stall at the line start
+        // instead of scanning past `max_delta` or treating an unterminated suffix as a record.
+        // Persist `discarding_line` on `MissedFileState` in `src/usage/missed.rs` to advance past >256 MiB lines.
+        return Ok(DeltaRead {
+            consumed: 0,
+            discarding: false,
+        });
     }
-    Ok(last_nl)
+    Ok(DeltaRead {
+        consumed: last_nl,
+        discarding,
+    })
+}
+
+fn replay_plain_window<S: DeltaState>(
+    reader: impl BufRead,
+    win: DeltaWindow,
+    path: &Path,
+    st: &mut S,
+    mut each: impl FnMut(&[u8], &mut S),
+) -> std::io::Result<DeltaRead> {
+    let mut buf = Vec::new();
+    let mut ends = Vec::new();
+    let res = scan_plain_window(reader, win, |line| {
+        buf.extend_from_slice(line);
+        ends.push(buf.len());
+    })?;
+    if !ends.is_empty() {
+        st.begin(path);
+        let mut start = 0;
+        for end in ends {
+            each(&buf[start..end], st);
+            start = end;
+        }
+    }
+    Ok(res)
+}
+
+fn stream_plain_delta<S: DeltaState>(
+    f: &mut std::fs::File,
+    path: &Path,
+    span: std::ops::Range<u64>,
+    max_delta: u64,
+    max_line: usize,
+    st: &mut S,
+    mut each: impl FnMut(&[u8], &mut S),
+) -> Result<DeltaRead> {
+    let (offset, len) = (span.start, span.end);
+    f.seek(SeekFrom::Start(offset))?;
+    let want = (len - offset).min(max_delta);
+    let win = DeltaWindow {
+        want,
+        has_more: offset + want < len,
+        max_delta,
+        max_line,
+        discarding: st.discarding_line(),
+        supports_discard: st.supports_discard(),
+    };
+    let reader = std::io::BufReader::new((&mut *f).take(want));
+    let mut begun = false;
+    scan_plain_window(reader, win, |line| {
+        if !begun {
+            st.begin(path);
+            begun = true;
+        }
+        each(line, st);
+    })
+    .map_err(Into::into)
+}
+
+fn stream_plain_delta_staged<S: DeltaState>(
+    f: &mut std::fs::File,
+    path: &Path,
+    span: std::ops::Range<u64>,
+    max_delta: u64,
+    max_line: usize,
+    st: &mut S,
+    each: impl FnMut(&[u8], &mut S),
+) -> Result<DeltaRead> {
+    let (offset, len) = (span.start, span.end);
+    let want = (len - offset).min(max_delta);
+    let win = DeltaWindow {
+        want,
+        has_more: offset + want < len,
+        max_delta,
+        max_line,
+        discarding: st.discarding_line(),
+        supports_discard: st.supports_discard(),
+    };
+    // Avoid cloning a large FileState on small appends; clone instead when the window is large.
+    if want > STAGE_BUFFER_BYTES
+        && let Some(mut next) = st.stage()
+    {
+        let res = stream_plain_delta(f, path, span, max_delta, max_line, &mut next, each)?;
+        if res.consumed > 0 {
+            *st = next;
+        }
+        return Ok(res);
+    }
+    f.seek(SeekFrom::Start(offset))?;
+    let reader = std::io::BufReader::new((&mut *f).take(want));
+    replay_plain_window(reader, win, path, st, each).map_err(Into::into)
 }
 
 /// Read what is new in one file, handing each whole line to `each`. Returns `(bytes_read, state_changed)`, skipping
@@ -532,7 +686,7 @@ pub(super) fn read_delta_with_limit<S: DeltaState>(
     }
     if reset || offset == 0 {
         let mut next = S::default();
-        let whole = stream_plain_delta(
+        let res = stream_plain_delta(
             &mut f,
             path,
             offset..len,
@@ -541,26 +695,27 @@ pub(super) fn read_delta_with_limit<S: DeltaState>(
             &mut next,
             each,
         )?;
-        if whole == 0 && !reset {
+        if res.consumed == 0 && !reset {
             return Ok((0, false));
         }
-        let new_offset = offset + whole;
+        let new_offset = offset + res.consumed;
         let new_head = if new_offset > 0 {
             head_hash(&mut f, new_offset)?
         } else {
             String::new()
         };
+        next.set_discarding_line(res.discarding);
         let m = next.mark();
         (*m.offset, *m.head) = (new_offset, new_head);
         m.set_mtime(mtime);
         *st = next;
-        return Ok((whole, true));
+        return Ok((res.consumed, true));
     }
-    let whole = stream_plain_delta(&mut f, path, offset..len, max_delta, max_line, st, each)?;
-    if whole == 0 {
+    let res = stream_plain_delta_staged(&mut f, path, offset..len, max_delta, max_line, st, each)?;
+    if res.consumed == 0 {
         return Ok((0, false));
     }
-    let new_offset = offset + whole;
+    let new_offset = offset + res.consumed;
     let new_head = match verified_head {
         Some(h) => h,
         None => match head_buf {
@@ -571,10 +726,11 @@ pub(super) fn read_delta_with_limit<S: DeltaState>(
             None => head_hash(&mut f, new_offset)?,
         },
     };
+    st.set_discarding_line(res.discarding);
     let m = st.mark();
     (*m.offset, *m.head) = (new_offset, new_head);
     m.set_mtime(mtime);
-    Ok((whole, true))
+    Ok((res.consumed, true))
 }
 
 /// Read the new token rows of one file (see `read_delta`).
@@ -749,36 +905,215 @@ mod tests {
 
         let mut st = FileState::default();
         let mut lines = Vec::new();
+        // Each scan is bounded to max_delta (16 bytes) and persists `discarding_line` until `\n`.
         let (bytes1, changed1) = read_delta_with_limit(&path, &mut st, 16, 8, |line, _| {
             lines.push(String::from_utf8_lossy(line).into_owned());
         })
         .unwrap();
-        assert_eq!(bytes1, 41);
+        assert_eq!(bytes1, 16);
         assert!(changed1);
-        assert_eq!(st.offset, 41);
+        assert_eq!(st.offset, 16);
+        assert!(st.discarding_line);
         assert!(lines.is_empty());
 
         let (bytes2, changed2) = read_delta_with_limit(&path, &mut st, 16, 8, |line, _| {
             lines.push(String::from_utf8_lossy(line).into_owned());
         })
         .unwrap();
-        assert_eq!(bytes2, 9);
+        assert_eq!(bytes2, 16);
         assert!(changed2);
+        assert_eq!(st.offset, 32);
+        assert!(st.discarding_line);
+        assert!(lines.is_empty());
+
+        let (bytes3, changed3) = read_delta_with_limit(&path, &mut st, 16, 8, |line, _| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(bytes3, 9);
+        assert!(changed3);
+        assert_eq!(st.offset, 41);
+        assert!(!st.discarding_line);
+        assert!(lines.is_empty());
+
+        let (bytes4, changed4) = read_delta_with_limit(&path, &mut st, 16, 8, |line, _| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(bytes4, 9);
+        assert!(changed4);
         assert_eq!(st.offset, with_next.len() as u64);
+        assert!(!st.discarding_line);
         assert_eq!(lines, vec![r#"{"ok":1}"#]);
 
-        // Single oversized line without a trailing newline advances cleanly to EOF.
+        // Oversized unterminated line at EOF stays in `discarding_line` mode so a later suffix + `\n`
+        // is discarded rather than emitted as a standalone record.
         let eof_path = dir.path().join("longline_eof.jsonl");
         std::fs::write(&eof_path, &long).unwrap();
         let mut st_eof = FileState::default();
-        let (bytes_eof, changed_eof) =
-            read_delta_with_limit(&eof_path, &mut st_eof, 16, 8, |_, _| {
-                panic!("oversized line must not be emitted");
-            })
-            .unwrap();
-        assert_eq!(bytes_eof, 40);
-        assert!(changed_eof);
+        let (b1, c1) = read_delta_with_limit(&eof_path, &mut st_eof, 16, 8, |_, _| {
+            panic!("oversized line must not be emitted");
+        })
+        .unwrap();
+        let (b2, c2) = read_delta_with_limit(&eof_path, &mut st_eof, 16, 8, |_, _| {
+            panic!("oversized line must not be emitted");
+        })
+        .unwrap();
+        let (b3, c3) = read_delta_with_limit(&eof_path, &mut st_eof, 16, 8, |_, _| {
+            panic!("oversized line must not be emitted");
+        })
+        .unwrap();
+        assert_eq!((b1, b2, b3), (16, 16, 8));
+        assert!(c1 && c2 && c3);
         assert_eq!(st_eof.offset, 40);
+        assert!(st_eof.discarding_line);
+
+        // Persisted shards retain `discarding_line`; legacy shards without it default to false.
+        let encoded = serde_json::to_vec(&st_eof).unwrap();
+        let mut st_reloaded: FileState = serde_json::from_slice(&encoded).unwrap();
+        assert!(st_reloaded.discarding_line);
+        let legacy: FileState =
+            serde_json::from_str(r#"{"offset":0,"head":"","model":"","recent":[],"rows":{}}"#)
+                .unwrap();
+        assert!(!legacy.discarding_line);
+
+        let appended = format!("{long}suffix\n{{\"ok\":1}}\n");
+        std::fs::write(&eof_path, &appended).unwrap();
+        let mut resumed_lines = Vec::new();
+        let (b4, c4) = read_delta_with_limit(&eof_path, &mut st_reloaded, 16, 8, |line, _| {
+            resumed_lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(b4, 16);
+        assert!(c4);
+        assert_eq!(st_reloaded.offset, appended.len() as u64);
+        assert!(!st_reloaded.discarding_line);
+        assert_eq!(resumed_lines, vec![r#"{"ok":1}"#]);
+
+        // Callers whose DeltaState cannot persist `discarding_line` stall at the line start instead
+        // of scanning past `max_delta` or exposing an unterminated suffix.
+        #[derive(Default)]
+        struct NoDiscardState {
+            offset: u64,
+            head: String,
+            mtime_secs: Option<i64>,
+            mtime_ns: Option<u32>,
+        }
+        impl DeltaState for NoDiscardState {
+            fn mark(&mut self) -> Mark<'_> {
+                Mark {
+                    offset: &mut self.offset,
+                    head: &mut self.head,
+                    mtime_secs: &mut self.mtime_secs,
+                    mtime_ns: &mut self.mtime_ns,
+                }
+            }
+        }
+        let mut nd = NoDiscardState::default();
+        let (nb, nc) = read_delta_with_limit(&eof_path, &mut nd, 16, 8, |_, _| {
+            panic!("oversized line must not be emitted");
+        })
+        .unwrap();
+        assert_eq!((nb, nc, nd.offset), (0, false, 0));
+    }
+
+    #[test]
+    fn incremental_stream_error_leaves_caller_state_unchanged() {
+        struct FailAfterChunk {
+            first: &'static [u8],
+        }
+        impl Read for FailAfterChunk {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let mut src = self.fill_buf()?;
+                let n = src.read(buf)?;
+                self.consume(n);
+                Ok(n)
+            }
+        }
+        impl BufRead for FailAfterChunk {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if !self.first.is_empty() {
+                    return Ok(self.first);
+                }
+                Err(std::io::Error::other("injected read failure"))
+            }
+            fn consume(&mut self, amt: usize) {
+                let n = amt.min(self.first.len());
+                self.first = &self.first[n..];
+            }
+        }
+
+        let path = Path::new("subagents/session.jsonl");
+        let mut st = FileState {
+            offset: 9,
+            head: "orig-head".into(),
+            mtime_secs: Some(100),
+            mtime_ns: Some(200),
+            model: "kept-model".into(),
+            ..FileState::default()
+        };
+        let win = DeltaWindow {
+            want: 64,
+            has_more: false,
+            max_delta: 64,
+            max_line: 64,
+            discarding: false,
+            supports_discard: true,
+        };
+        let mut called = false;
+        let err = replay_plain_window(
+            FailAfterChunk {
+                first: b"{\"ok\":1}\n",
+            },
+            win,
+            path,
+            &mut st,
+            |_, s| {
+                called = true;
+                s.model = "clobbered".into();
+                s.rows.entry("2026-01-01|a|m".into()).or_default();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "injected read failure");
+        assert!(!called, "each must not run before the delta read succeeds");
+        assert_eq!(st.offset, 9);
+        assert_eq!(st.head, "orig-head");
+        assert_eq!((st.mtime_secs, st.mtime_ns), (Some(100), Some(200)));
+        assert_eq!(st.model, "kept-model");
+        assert!(st.rows.is_empty());
+        assert!(st.meta.labels.is_empty());
+        assert!(!st.discarding_line);
+
+        // Same invariant when a read fails after consuming the newline of a discarded line
+        // and parsing a subsequent complete line.
+        st.discarding_line = true;
+        let win_discard = DeltaWindow {
+            want: 64,
+            has_more: false,
+            max_delta: 64,
+            max_line: 64,
+            discarding: true,
+            supports_discard: true,
+        };
+        assert!(
+            replay_plain_window(
+                FailAfterChunk {
+                    first: b"tail\n{\"ok\":1}\n",
+                },
+                win_discard,
+                path,
+                &mut st,
+                |_, s| {
+                    s.model = "clobbered".into();
+                },
+            )
+            .is_err()
+        );
+        assert!(st.discarding_line);
+        assert_eq!(st.offset, 9);
+        assert_eq!(st.model, "kept-model");
+        assert!(st.meta.labels.is_empty());
     }
 
     #[test]

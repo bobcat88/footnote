@@ -383,6 +383,54 @@ pub(super) fn save_proposal(
     )
 }
 
+/// Reserves the allowance and drops `fit_groups` from the proposal on disk before applying merges,
+/// so a crash or post-commit write failure can never let deferred groups exceed the 15% cap.
+/// If `apply` fails before opening/mutating the DB, restores `original_bytes`.
+fn commit_merges(
+    path: &Path,
+    original_bytes: &[u8],
+    cap: usize,
+    fit_groups: &[Group],
+    deferred_groups: &[Group],
+    apply: impl FnOnce(&[Group]) -> Result<(Vec<Value>, Vec<Value>, Option<anyhow::Error>)>,
+    save: impl Fn(&[Group], usize) -> Result<()>,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let used: usize = fit_groups.iter().map(|g| g.proposal.ids.len()).sum();
+    if !deferred_groups.is_empty() {
+        save(deferred_groups, cap.saturating_sub(used))?;
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to remove {}", path.display()));
+            }
+        }
+    }
+    let (done, failed, rebuild_err) = match apply(fit_groups) {
+        Ok(out) => out,
+        Err(err) => {
+            // `apply_merges` only returns Err before opening/mutating the DB (0 committed merges).
+            if let Err(restore_err) = crate::atomic::write_bytes_atomic(path, original_bytes) {
+                return Err(err).context(format!(
+                    "failed to restore merge proposal {}: {restore_err}",
+                    path.display()
+                ));
+            }
+            return Err(err);
+        }
+    };
+    let actual_used = merged_source_count(&done);
+    let remaining_cap = cap.saturating_sub(actual_used);
+    if !deferred_groups.is_empty() && actual_used < used {
+        save(deferred_groups, remaining_cap)?;
+    }
+    if let Some(err) = rebuild_err {
+        return Err(err);
+    }
+    Ok((done, failed))
+}
+
 /// `--merge --approve all|1,3`: apply groups saved by the last `--merge --dry-run`. Every group is checked again against the
 /// database as it is now, and the 15% cap applies. No picks displays the proposal for review.
 pub(super) fn review_merges(
@@ -528,17 +576,15 @@ pub(super) fn review_merges(
         );
         return Ok(report);
     }
-    let (done, failed, rebuild_err) = apply_merges(db, settings, &fit_groups)?;
-    let actual_used = merged_source_count(&done);
-    let remaining_cap = cap.saturating_sub(actual_used);
-    if !deferred_groups.is_empty() {
-        save_proposal(state, db, &deferred_groups, remaining_cap)?;
-    } else {
-        let _ = std::fs::remove_file(&path);
-    }
-    if let Some(err) = rebuild_err {
-        return Err(err);
-    }
+    let (done, failed) = commit_merges(
+        &path,
+        &bytes,
+        cap,
+        &fit_groups,
+        &deferred_groups,
+        |groups| apply_merges(db, settings, groups),
+        |groups, remaining_cap| save_proposal(state, db, groups, remaining_cap),
+    )?;
     report["merged"] = json!(done);
     report["failed"] = json!(failed);
     if !deferred_groups.is_empty() {
@@ -693,5 +739,132 @@ mod tests {
         let second = review_merges(dir.path(), &db, &json!({}), &["all".into()]).unwrap();
         assert_eq!(second["merged"].as_array().unwrap().len(), 1);
         assert!(!prop.exists());
+    }
+
+    #[test]
+    fn commit_merges_reserves_before_apply_and_keeps_reserved_cap_on_refund_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let path = proposal_file(dir.path());
+        let mut c = crate::app::open(&db, true).unwrap();
+        let saved = crate::memory::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "Pool size is 64.", "observed_at": "2026-12-01"},
+                {"kind": "fact", "scope": "alpha", "text": "Pool size equals 64.", "observed_at": "2026-12-01"},
+                {"kind": "fact", "scope": "alpha", "text": "Retry budget is 5.", "observed_at": "2026-12-01"},
+                {"kind": "fact", "scope": "alpha", "text": "Retry budget equals 5.", "observed_at": "2026-12-01"}
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_i64().unwrap())
+            .collect();
+        let mk_group = |pair: [i64; 2], text: &str| Group {
+            proposal: Proposal {
+                ids: pair.to_vec(),
+                text: text.into(),
+                reason: "r".into(),
+            },
+            plan: footnote_memory::plan_merge(&c, &pair).unwrap(),
+        };
+        let fit = [mk_group([ids[0], ids[1]], "merged one")];
+        let deferred = [mk_group([ids[2], ids[3]], "merged two")];
+        drop(c);
+        let original = serde_json::to_vec_pretty(&json!({
+            "db": canonical_db(&db),
+            "remaining_cap": 3,
+            "groups": [
+                {"ids": [ids[0], ids[1]], "text": "merged one", "reason": "r"},
+                {"ids": [ids[2], ids[3]], "text": "merged two", "reason": "r"}
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        // 1. Pre-commit apply failure restores the original proposal bytes on disk.
+        let err = commit_merges(
+            &path,
+            &original,
+            3,
+            &fit,
+            &deferred,
+            |_| {
+                let reserved: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(reserved["remaining_cap"], 1);
+                assert_eq!(reserved["groups"].as_array().unwrap().len(), 1);
+                assert_eq!(reserved["groups"][0]["ids"], json!([ids[2], ids[3]]));
+                anyhow::bail!("open failed before commit")
+            },
+            |groups, rem| save_proposal(dir.path(), &db, groups, rem),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("open failed before commit"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // 2. Post-commit refund failure does NOT restore the old allowance on disk.
+        let calls = std::cell::Cell::new(0usize);
+        let err = commit_merges(
+            &path,
+            &original,
+            3,
+            &fit,
+            &deferred,
+            |_| {
+                let reserved: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(reserved["remaining_cap"], 1);
+                Ok((
+                    vec![],
+                    vec![json!({"source_ids": [ids[0], ids[1]], "why": "failed"})],
+                    None,
+                ))
+            },
+            |groups, rem| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 {
+                    save_proposal(dir.path(), &db, groups, rem)
+                } else {
+                    anyhow::bail!("disk full on refund")
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("disk full on refund"));
+        assert_eq!(calls.get(), 2);
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["remaining_cap"], 1);
+        assert_eq!(on_disk["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(on_disk["groups"][0]["ids"], json!([ids[2], ids[3]]));
+
+        // 3. Successful refund raises remaining_cap back to unused allowance.
+        let (done, failed) = commit_merges(
+            &path,
+            &original,
+            3,
+            &fit,
+            &deferred,
+            |_| {
+                Ok((
+                    vec![],
+                    vec![json!({"source_ids": [ids[0], ids[1]], "why": "failed"})],
+                    None,
+                ))
+            },
+            |groups, rem| save_proposal(dir.path(), &db, groups, rem),
+        )
+        .unwrap();
+        assert!(done.is_empty());
+        assert_eq!(failed.len(), 1);
+        let refunded: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(refunded["remaining_cap"], 3);
+        assert_eq!(refunded["groups"][0]["ids"], json!([ids[2], ids[3]]));
     }
 }

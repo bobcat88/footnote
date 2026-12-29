@@ -418,49 +418,195 @@ pub(super) fn collect_branch_cue_candidates(
     Ok(Some((title, hits)))
 }
 
-pub(super) fn is_branch_switch_command(cmd: &str) -> bool {
-    let tokens = shell_tokens_tagged(cmd);
-    let mut at_cmd_start = true;
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i].is_operator {
-            at_cmd_start = true;
-            i += 1;
-            continue;
+fn split_unquoted_lines(cmd: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' {
+                let _ = chars.next();
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '\\'
+            && let Some(&(_, next)) = chars.peek()
+        {
+            if next == '\r' {
+                chars.next();
+                if matches!(chars.peek(), Some((_, '\n'))) {
+                    chars.next();
+                }
+            } else if matches!(next, '\n' | '"' | '\'' | '\\') {
+                chars.next();
+            }
+        } else if matches!(c, '\n' | '\r') {
+            lines.push(&cmd[start..idx]);
+            start = idx + c.len_utf8();
         }
-        if at_cmd_start {
-            at_cmd_start = false;
-            let bin = tokens[i]
-                .text
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if bin == "git" || bin == "git.exe" {
-                let mut j = i + 1;
-                while j < tokens.len() {
-                    if tokens[j].is_operator {
-                        at_cmd_start = true;
-                        i = j;
+    }
+    lines.push(&cmd[start..]);
+    lines
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(super) fn is_branch_switch_command(cmd: &str) -> bool {
+    for line in split_unquoted_lines(cmd) {
+        let tokens = shell_tokens_tagged(line);
+        let mut at_cmd_start = true;
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens[i].is_operator {
+                at_cmd_start = true;
+                i += 1;
+                continue;
+            }
+            if at_cmd_start {
+                if is_env_assignment(&tokens[i].text) {
+                    i += 1;
+                    continue;
+                }
+                let bin = tokens[i]
+                    .text
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(bin.as_str(), "env" | "env.exe") {
+                    i += 1;
+                    while i < tokens.len() && !tokens[i].is_operator {
+                        let t = tokens[i].text.as_str();
+                        if t == "--" {
+                            i += 1;
+                            break;
+                        }
+                        if matches!(
+                            t,
+                            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+                        ) {
+                            i += if tokens.get(i + 1).is_some_and(|next| !next.is_operator) {
+                                2
+                            } else {
+                                1
+                            };
+                            continue;
+                        }
+                        if t.starts_with('-') || is_env_assignment(t) {
+                            i += 1;
+                            continue;
+                        }
                         break;
                     }
-                    let t = tokens[j].text.as_str();
-                    if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
-                        j += 2;
-                        continue;
+                    continue;
+                }
+                if bin == "command" {
+                    i += 1;
+                    while i < tokens.len() && !tokens[i].is_operator {
+                        let t = tokens[i].text.as_str();
+                        if matches!(t, "-v" | "-V") {
+                            at_cmd_start = false;
+                            break;
+                        }
+                        if t == "--" {
+                            i += 1;
+                            break;
+                        }
+                        if t.starts_with('-') {
+                            i += 1;
+                            continue;
+                        }
+                        break;
                     }
-                    if t.starts_with('-') {
-                        j += 1;
-                        continue;
+                    continue;
+                }
+                if bin == "sudo" {
+                    i += 1;
+                    while i < tokens.len() && !tokens[i].is_operator {
+                        let t = tokens[i].text.as_str();
+                        if t == "--" {
+                            i += 1;
+                            break;
+                        }
+                        if matches!(
+                            t,
+                            "-u" | "-g"
+                                | "-C"
+                                | "-D"
+                                | "-h"
+                                | "-p"
+                                | "-r"
+                                | "-t"
+                                | "-T"
+                                | "-U"
+                                | "--user"
+                                | "--group"
+                                | "--chdir"
+                                | "--host"
+                                | "--prompt"
+                                | "--role"
+                                | "--type"
+                                | "--command-timeout"
+                                | "--other-user"
+                        ) {
+                            i += if tokens.get(i + 1).is_some_and(|next| !next.is_operator) {
+                                2
+                            } else {
+                                1
+                            };
+                            continue;
+                        }
+                        if t.starts_with('-') || is_env_assignment(t) {
+                            i += 1;
+                            continue;
+                        }
+                        break;
                     }
-                    if matches!(t, "checkout" | "switch") {
-                        return true;
+                    continue;
+                }
+                at_cmd_start = false;
+                if bin == "git" || bin == "git.exe" {
+                    let mut j = i + 1;
+                    while j < tokens.len() {
+                        if tokens[j].is_operator {
+                            at_cmd_start = true;
+                            i = j;
+                            break;
+                        }
+                        let t = tokens[j].text.as_str();
+                        if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                            j += if tokens.get(j + 1).is_some_and(|next| !next.is_operator) {
+                                2
+                            } else {
+                                1
+                            };
+                            continue;
+                        }
+                        if t.starts_with('-') {
+                            j += 1;
+                            continue;
+                        }
+                        if matches!(t, "checkout" | "switch") {
+                            return true;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
+            i += 1;
         }
-        i += 1;
     }
     false
 }
@@ -1189,7 +1335,26 @@ mod tests {
     #[test]
     fn branch_switch_requires_command_start_and_unescaped_operator() {
         assert!(!is_branch_switch_command("echo git checkout main"));
+        assert!(!is_branch_switch_command("echo \"git switch main\""));
+        assert!(!is_branch_switch_command("echo \"line1\ngit switch main\""));
+        assert!(!is_branch_switch_command("echo 'line1\ngit checkout main'"));
         assert!(!is_branch_switch_command(r"echo \; git switch main"));
+        assert!(!is_branch_switch_command("echo FOO=bar git switch topic"));
+        assert!(!is_branch_switch_command("command -v git switch topic"));
         assert!(is_branch_switch_command("cmd && git switch feat"));
+        assert!(is_branch_switch_command("echo ok\ngit switch topic"));
+        assert!(is_branch_switch_command("echo \"ok\"\ngit checkout topic"));
+        assert!(is_branch_switch_command("FOO=bar git switch topic"));
+        assert!(is_branch_switch_command(
+            "FOO=bar BAZ=1 git -C repo checkout topic"
+        ));
+        assert!(is_branch_switch_command("env git switch topic"));
+        assert!(is_branch_switch_command("env -i FOO=bar git switch topic"));
+        assert!(is_branch_switch_command("env -u FOO -- git switch topic"));
+        assert!(is_branch_switch_command("command -p git switch topic"));
+        assert!(is_branch_switch_command("sudo -u root git switch topic"));
+        assert!(is_branch_switch_command(
+            "sudo -p \"pw: \" git switch topic"
+        ));
     }
 }
