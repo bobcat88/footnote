@@ -17,6 +17,7 @@ use ignore::{
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -26,6 +27,7 @@ use std::{
 
 const MAX_INLINE_BYTES: usize = 10_000;
 const MAX_LINE_CHARS: usize = 200;
+const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
 
 fn has_git_segment(path: &Path) -> bool {
     path.components()
@@ -83,15 +85,33 @@ impl FootnoteIgnore {
 
 /// The rules of `dir/.footnoteignore`; a link or reparse point is never followed.
 fn load_footnote_ignore(dir: &Path) -> Option<Gitignore> {
-    let file = dir.join(".footnoteignore");
-    let meta = std::fs::symlink_metadata(&file).ok()?;
-    if footnote_core::is_link_meta(&meta) || !meta.is_file() {
+    let ignore_file = dir.join(".footnoteignore");
+    footnote_core::no_links(&ignore_file).ok()?;
+    let file = footnote_core::state::open_regular_read(&ignore_file).ok()?;
+    if file.metadata().ok()?.len() > MAX_IGNORE_BYTES {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_IGNORE_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_IGNORE_BYTES {
         return None;
     }
     let mut builder = GitignoreBuilder::new(dir);
     let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
-    builder.add(file);
-    Some(builder.build().unwrap_or_else(|_| Gitignore::empty()))
+    let source = Some(ignore_file);
+    for (i, raw_line) in raw.split(|&b| b == b'\n').enumerate() {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        let _ = builder.add_line(source.clone(), line);
+    }
+    builder.build().ok()
 }
 
 pub struct Options<'a> {
@@ -259,22 +279,26 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 .binary_detection(BinaryDetection::quit(b'\x00'))
                 .line_number(true)
                 .build();
-            if searcher
-                .search_path(
-                    &matcher,
-                    opts.path,
-                    Lossy(|line_num, line| {
-                        hits.push(MatchHit {
-                            file: rel.clone(),
-                            line: line_num,
-                            text: trim_line(line),
-                            symbol: None,
-                        });
-                        Ok(true)
-                    }),
-                )
-                .is_err()
-            {
+            if let Ok(file) = footnote_core::state::open_regular_read(&absolute) {
+                if searcher
+                    .search_file(
+                        &matcher,
+                        &file,
+                        Lossy(|line_num, line| {
+                            hits.push(MatchHit {
+                                file: rel.clone(),
+                                line: line_num,
+                                text: trim_line(line),
+                                symbol: None,
+                            });
+                            Ok(true)
+                        }),
+                    )
+                    .is_err()
+                {
+                    errors += 1;
+                }
+            } else {
                 errors += 1;
             }
         }
@@ -336,31 +360,35 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                         }
                         if e.file_type().is_some_and(|ft| ft.is_file()) {
                             let mut rel: Option<String> = None;
-                            if searcher
-                                .search_path(
-                                    matcher,
-                                    e.path(),
-                                    Lossy(|line_num, line| {
-                                        let file = rel
-                                            .get_or_insert_with(|| {
-                                                e.path()
-                                                    .strip_prefix(absolute)
-                                                    .unwrap_or(e.path())
-                                                    .to_string_lossy()
-                                                    .replace('\\', "/")
-                                            })
-                                            .clone();
-                                        batch.local.push(MatchHit {
-                                            file,
-                                            line: line_num,
-                                            text: trim_line(line),
-                                            symbol: None,
-                                        });
-                                        Ok(true)
-                                    }),
-                                )
-                                .is_err()
-                            {
+                            if let Ok(file) = footnote_core::state::open_regular_read(e.path()) {
+                                if searcher
+                                    .search_file(
+                                        matcher,
+                                        &file,
+                                        Lossy(|line_num, line| {
+                                            let file = rel
+                                                .get_or_insert_with(|| {
+                                                    e.path()
+                                                        .strip_prefix(absolute)
+                                                        .unwrap_or(e.path())
+                                                        .to_string_lossy()
+                                                        .replace('\\', "/")
+                                                })
+                                                .clone();
+                                            batch.local.push(MatchHit {
+                                                file,
+                                                line: line_num,
+                                                text: trim_line(line),
+                                                symbol: None,
+                                            });
+                                            Ok(true)
+                                        }),
+                                    )
+                                    .is_err()
+                                {
+                                    walk_errors_ref.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else {
                                 walk_errors_ref.fetch_add(1, Ordering::Relaxed);
                             }
                             if batch.local.len() >= 128

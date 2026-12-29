@@ -338,6 +338,30 @@ fn take_toml_multiline(after_open: &str, quote: char) -> Option<(&str, &str)> {
     None
 }
 
+/// Consumes the remainder of a TOML multiline closing delimiter (`"""` or `'''`) after the
+/// caller has read its first `quote`, including up to 2 extra adjacent quotes permitted by TOML.
+fn consume_toml_multiline_close(
+    src: &str,
+    pos: usize,
+    quote: char,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> bool {
+    let delim = if quote == '"' { "\"\"\"" } else { "'''" };
+    if !src.get(pos..).is_some_and(|tail| tail.starts_with(delim)) {
+        return false;
+    }
+    let _ = chars.next();
+    let _ = chars.next();
+    for _ in 0..2 {
+        if chars.peek().is_some_and(|&(_, c)| c == quote) {
+            let _ = chars.next();
+        } else {
+            break;
+        }
+    }
+    true
+}
+
 fn parse_toml_string_prefix(input: &str) -> Option<(String, &str)> {
     if let Some(after_open) = input.strip_prefix("\"\"\"") {
         let (inner, rest) = take_toml_multiline(after_open, '"')?;
@@ -397,17 +421,12 @@ fn strip_toml_comment_with_state<'a>(line: &'a str, state: &mut TomlQuote) -> &'
                 }
                 if ch == '\\' {
                     escape = true;
-                } else if ch == '"' && line.get(i..).is_some_and(|tail| tail.starts_with("\"\"\""))
-                {
-                    let _ = chars.next();
-                    let _ = chars.next();
+                } else if ch == '"' && consume_toml_multiline_close(line, i, '"', &mut chars) {
                     *state = TomlQuote::None;
                 }
             }
             TomlQuote::MultilineLiteral => {
-                if ch == '\'' && line.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
-                    let _ = chars.next();
-                    let _ = chars.next();
+                if ch == '\'' && consume_toml_multiline_close(line, i, '\'', &mut chars) {
                     *state = TomlQuote::None;
                 }
             }
@@ -525,20 +544,12 @@ fn scan_toml_value(input: &str) -> (&str, &str) {
                 }
                 if ch == '\\' {
                     escape = true;
-                } else if ch == '"'
-                    && input
-                        .get(i..)
-                        .is_some_and(|tail| tail.starts_with("\"\"\""))
-                {
-                    let _ = chars.next();
-                    let _ = chars.next();
+                } else if ch == '"' && consume_toml_multiline_close(input, i, '"', &mut chars) {
                     state = TomlQuote::None;
                 }
             }
             TomlQuote::MultilineLiteral => {
-                if ch == '\'' && input.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
-                    let _ = chars.next();
-                    let _ = chars.next();
+                if ch == '\'' && consume_toml_multiline_close(input, i, '\'', &mut chars) {
                     state = TomlQuote::None;
                 }
             }
@@ -631,20 +642,12 @@ fn split_toml_top_level(inner: &str) -> Vec<&str> {
                 }
                 if ch == '\\' {
                     escape = true;
-                } else if ch == '"'
-                    && inner
-                        .get(i..)
-                        .is_some_and(|tail| tail.starts_with("\"\"\""))
-                {
-                    let _ = chars.next();
-                    let _ = chars.next();
+                } else if ch == '"' && consume_toml_multiline_close(inner, i, '"', &mut chars) {
                     state = TomlQuote::None;
                 }
             }
             TomlQuote::MultilineLiteral => {
-                if ch == '\'' && inner.get(i..).is_some_and(|tail| tail.starts_with("'''")) {
-                    let _ = chars.next();
-                    let _ = chars.next();
+                if ch == '\'' && consume_toml_multiline_close(inner, i, '\'', &mut chars) {
                     state = TomlQuote::None;
                 }
             }
@@ -748,16 +751,12 @@ fn strip_toml_item_comments(mut seg: &str) -> &str {
                 }
                 if ch == '\\' {
                     escape = true;
-                } else if ch == '"' && seg.get(i..).is_some_and(|t| t.starts_with("\"\"\"")) {
-                    let _ = chars.next();
-                    let _ = chars.next();
+                } else if ch == '"' && consume_toml_multiline_close(seg, i, '"', &mut chars) {
                     state = TomlQuote::None;
                 }
             }
             TomlQuote::MultilineLiteral => {
-                if ch == '\'' && seg.get(i..).is_some_and(|t| t.starts_with("'''")) {
-                    let _ = chars.next();
-                    let _ = chars.next();
+                if ch == '\'' && consume_toml_multiline_close(seg, i, '\'', &mut chars) {
                     state = TomlQuote::None;
                 }
             }
@@ -1141,7 +1140,7 @@ fn resolve_probe_program(
             command,
             &joined,
             std::env::var_os("PATHEXT").as_deref(),
-            &[root], // `path` already dropped the cwd and its subfolders (`trusted_probe_dir`)
+            &[root, cwd],
         );
     }
     candidates
@@ -2342,5 +2341,70 @@ line1 # keep
             r#"end""""#
         );
         assert_eq!(state, TomlQuote::None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_probe_program_rejects_symlink_into_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        let cwd = base.join("cwd");
+        let bin = base.join("bin");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let target = launchable(&cwd, "evil-tool");
+        std::os::unix::fs::symlink(&target, bin.join("evil-tool")).unwrap();
+        assert!(
+            resolve_probe_program("evil-tool", std::slice::from_ref(&bin), &root, &cwd).is_none(),
+            "symlink in trusted PATH dir pointing into cwd must be rejected"
+        );
+    }
+
+    #[test]
+    fn toml_multiline_scanners_accept_four_and_five_quote_closings() {
+        // Basic multiline: 4 quotes (1 embedded quote + close) and 5 quotes (2 embedded quotes + close).
+        assert_eq!(
+            strip_toml_comment(r#"s = """hello"""" # trailing"#),
+            r#"s = """hello"""""#
+        );
+        assert_eq!(
+            strip_toml_comment(r#"s = """hello""""" # trailing"#),
+            r#"s = """hello""""""#
+        );
+        // Literal multiline: 4 and 5 single quotes.
+        assert_eq!(
+            strip_toml_comment(r#"s = '''hello'''' # trailing"#),
+            r#"s = '''hello''''"#
+        );
+        assert_eq!(
+            strip_toml_comment(r#"s = '''hello''''' # trailing"#),
+            r#"s = '''hello'''''"#
+        );
+
+        let (val, rest) = scan_toml_value("\"\"\"a\"\"\"\" # c\nnext = 1");
+        assert_eq!(val, "\"\"\"a\"\"\"\"");
+        assert_eq!(rest, "next = 1");
+        let (val, rest) = scan_toml_value("'''a''''' # c\nnext = 1");
+        assert_eq!(val, "'''a'''''");
+        assert_eq!(rest, "next = 1");
+
+        let parts = split_toml_top_level("\"\"\"a,b\"\"\"\" # c\n, '''x,y''''' # d\n, \"ok\"");
+        assert_eq!(parts, vec!["\"\"\"a,b\"\"\"\"", "'''x,y'''''", "\"ok\""]);
+
+        let raw = concat!(
+            "[mcp_servers.q]\n",
+            "command = \"bin\"\n",
+            "args = [\n",
+            "\"\"\"one\"\"\"\", # comment\n",
+            "\"\"\"two\"\"\"\"\", # comment\n",
+            "'''three'''', # comment\n",
+            "'''four''''', # comment\n",
+            "]\n",
+        );
+        let mut out = Vec::new();
+        parse_toml_mcp_servers_str(raw, Path::new("config.toml"), "codex", &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].args, vec!["one\"", "two\"\"", "three'", "four''"]);
     }
 }

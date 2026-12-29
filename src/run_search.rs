@@ -316,6 +316,11 @@ pub fn search(id: &str, text: &str, matcher: &Matcher, skip: usize) -> Result<Va
         );
     }
     let lines: Vec<Cow<str>> = text.lines().map(strip_ansi_cow).collect();
+    if lines.iter().any(|l| contains_secrets(l)) {
+        bail!(
+            "output handle `{id}` holds text that looks like a credential; refusing to return any of it"
+        );
+    }
     let mut groups: Vec<Group> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut occurrences = 0usize;
@@ -492,6 +497,13 @@ ValueError: bad <obj at {addr}> after {secs}
         let m = Matcher::new("x", false).unwrap();
         assert!(search("h-t", "x ghp_1234567890abcdef1234567890abcdef\n", &m, 0).is_err());
         assert!(search("h-t", &"x\n".repeat(MAX_STORE_BYTES), &m, 0).is_err());
+    }
+
+    #[test]
+    fn refuses_ansi_split_credential() {
+        let m = Matcher::new("token", false).unwrap();
+        let text = "token ghp_\x1b[31m1234567890abcdef1234567890abcdef\x1b[0m\n";
+        assert!(search("h-t", text, &m, 0).is_err());
     }
 
     #[test]

@@ -95,6 +95,7 @@ impl Ctx {
                 target.display()
             );
         }
+        footnote_core::no_links(&abs)?;
         if !abs.is_dir() {
             bail!("not a directory: {}", target.display());
         }

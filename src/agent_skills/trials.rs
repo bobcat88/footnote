@@ -352,8 +352,9 @@ pub(super) fn reindex_skill(state: &Path, name: &str, scope: &str, is_live: bool
     let docs = dir.join(".docs");
     let done = if is_live {
         let md = live(state, scope, &stem).join("SKILL.md");
-        match fs::read_to_string(&md)
+        match footnote_core::bounded_read(&md)
             .ok()
+            .and_then(|b| String::from_utf8(b).ok())
             .as_deref()
             .and_then(crate::skills::front_matter)
         {
@@ -381,8 +382,9 @@ pub(super) fn reindex_locked(state: &Path) -> Result<()> {
         };
         let stem = crate::skills::file_stem(name);
         let md = live(state, scope, &stem).join("SKILL.md");
-        let Some((_, desc)) = fs::read_to_string(&md)
+        let Some((_, desc)) = footnote_core::bounded_read(&md)
             .ok()
+            .and_then(|b| String::from_utf8(b).ok())
             .as_deref()
             .and_then(crate::skills::front_matter)
         else {

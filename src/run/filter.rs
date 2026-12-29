@@ -40,7 +40,7 @@ pub(super) fn filter_output_inner_with_secret_flag(
     try_json_array: bool,
 ) -> String {
     match family {
-        CommandFamily::CargoTest => filter_cargo_test(raw),
+        CommandFamily::CargoTest => filter_cargo_test(raw, exit_code),
         CommandFamily::CargoBuild => filter_cargo_build(raw, exit_code),
         CommandFamily::CBuild => filter_c_build(raw, exit_code),
         CommandFamily::CTest => filter_c_test(raw, exit_code),
@@ -377,7 +377,7 @@ pub(super) fn filter_cargo_build(raw: &str, exit_code: Option<i32>) -> String {
     kept.join("\n")
 }
 
-pub(super) fn filter_cargo_test(raw: &str) -> String {
+pub(super) fn filter_cargo_test(raw: &str, exit_code: Option<i32>) -> String {
     let clean = strip_ansi(raw);
     if let Some(wac) = first_wac_block(&clean) {
         return wac;
@@ -386,6 +386,7 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
     let mut in_diag = false;
     let mut in_failures = false;
     let mut in_caused_by = false;
+    let mut saw_error = false;
     let mut suites_ok = 0usize;
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;
@@ -402,6 +403,7 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
         let trimmed = line.trim();
 
         if in_caused_by_chain(line, trimmed, &mut in_caused_by) {
+            saw_error = true;
             kept.push(line.to_string());
             in_diag = false;
             continue;
@@ -410,6 +412,7 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
         if trimmed == "failures:" {
             in_failures = true;
             in_diag = false;
+            saw_error = true;
             kept.push(line.to_string());
             continue;
         }
@@ -435,15 +438,20 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
             total_passed += passed;
             total_failed += failed;
             total_ignored += ignored;
+            if failed > 0 {
+                saw_error = true;
+            }
             if status == "ok" && failed == 0 {
                 suites_ok += 1;
             } else {
+                saw_error = true;
                 kept.push(line.to_string());
             }
             continue;
         }
 
         if in_failures {
+            saw_error = true;
             kept.push(line.to_string());
             continue;
         }
@@ -469,6 +477,9 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
         }
 
         if is_rustc_diag_start(trimmed) {
+            if trimmed.starts_with("error[") || trimmed.starts_with("error:") {
+                saw_error = true;
+            }
             in_diag = true;
             kept.push(line.to_string());
             continue;
@@ -480,16 +491,20 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
         }
         in_diag = false;
 
-        if (trimmed.starts_with("test ") && trimmed.contains("FAILED"))
-            || (trimmed.starts_with("test ") && trimmed.contains("... bench:"))
-            || trimmed.starts_with("Benchmarking ")
-            || (trimmed.contains("time:") && trimmed.contains('['))
+        let is_err = (trimmed.starts_with("test ") && trimmed.contains("FAILED"))
             || trimmed.contains("panicked at")
             || trimmed.contains("assertion")
             || trimmed.starts_with("error")
             || trimmed.contains("could not compile")
-            || trimmed.contains("test failed")
+            || trimmed.contains("test failed");
+        if is_err
+            || (trimmed.starts_with("test ") && trimmed.contains("... bench:"))
+            || trimmed.starts_with("Benchmarking ")
+            || (trimmed.contains("time:") && trimmed.contains('['))
         {
+            if is_err {
+                saw_error = true;
+            }
             kept.push(line.to_string());
         }
     }
@@ -502,10 +517,20 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
         kept.push(summary);
     }
 
+    let failed = exit_code.is_some_and(|code| code != 0);
     if kept.is_empty() {
-        raw.to_string()
+        if failed {
+            cap_failed_tail(raw)
+        } else {
+            raw.to_string()
+        }
     } else {
-        cap_test_runner_output(kept.join("\n"))
+        let mut out = cap_test_runner_output(kept.join("\n"));
+        if failed && !saw_error {
+            out.push('\n');
+            out.push_str(&cap_failed_tail(raw));
+        }
+        out
     }
 }
 
@@ -1271,5 +1296,59 @@ pub(super) fn resolve_code_links(cwd: &Path, digest: &str) -> String {
         String::new()
     } else {
         format!("code graph:\n{}", links.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod cargo_test_filter_tests {
+    use super::*;
+
+    #[test]
+    fn cargo_test_passing_suite_with_nonzero_signal_exit_appends_tail() {
+        let raw = "\
+     Running unittests src/lib.rs (target/debug/deps/demo-123)
+running 2 tests
+test alpha ... ok
+test beta ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+process didn't exit successfully: `target/debug/deps/demo-123` (signal: 11, SIGSEGV)
+";
+        let out = filter_cargo_test(raw, Some(139));
+        assert!(
+            out.contains("test summary: 1 suites ok, 2 passed, 0 failed, 0 ignored"),
+            "{out}"
+        );
+        assert!(out.contains("signal: 11, SIGSEGV"), "{out}");
+    }
+
+    #[test]
+    fn cargo_test_with_reported_failure_does_not_append_raw_tail() {
+        let raw = "\
+running 2 tests
+test alpha ... ok
+test beta ... FAILED
+
+failures:
+
+failures:
+    beta
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+";
+        let out = filter_cargo_test(raw, Some(101));
+        assert!(out.contains("test beta ... FAILED"), "{out}");
+        assert!(!out.contains("test alpha ... ok"), "{out}");
+    }
+
+    #[test]
+    fn cargo_test_warning_only_with_nonzero_exit_appends_tail() {
+        let raw = "\
+warning: unused variable `x`
+segfault in runner teardown
+";
+        let out = filter_cargo_test(raw, Some(139));
+        assert!(out.contains("warning: unused variable `x`"), "{out}");
+        assert!(out.contains("segfault in runner teardown"), "{out}");
     }
 }

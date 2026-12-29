@@ -430,10 +430,13 @@ fn replace_stack(
 #[cfg(feature = "memory")]
 fn memory_items(root: &str, scope: &str, libs: &Libs, today: &str) -> Vec<Value> {
     let lines: Vec<String> = libs.values().map(describe).collect();
+    let max_parts = lines.len();
+    let header_len = format!("Detected stack of {root} (part {max_parts}/{max_parts})\n").len();
+    let budget = 2000usize.saturating_sub(header_len);
     let mut parts: Vec<String> = vec![];
     for line in lines {
         match parts.last_mut() {
-            Some(p) if p.len() + line.len() < 1800 => {
+            Some(p) if p.len().saturating_add(1).saturating_add(line.len()) <= budget => {
                 p.push('\n');
                 p.push_str(&line);
             }
@@ -1431,6 +1434,31 @@ mod tests {
         );
         assert!(after_libs.contains_key(&("cargo".into(), "crate-00-with-padding".into())));
         assert!(after_libs.contains_key(&("cargo".into(), "zz-last-crate".into())));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn memory_items_respects_2000_byte_cap_with_long_root_path() {
+        let root_s = format!("/{}", "a".repeat(249));
+        assert_eq!(root_s.len(), 250);
+        let mut libs = Libs::new();
+        for i in 0..60 {
+            let name = format!("crate-{i:02}-with-padding");
+            libs.insert(
+                ("cargo".into(), name.clone()),
+                Lib::new("cargo", &name, Some("1.0.0".into()), true, "manifest"),
+            );
+        }
+        let items = memory_items(&root_s, "long", &libs, "2026-12-29");
+        assert!(items.len() >= 2, "expected multiple parts");
+        for item in &items {
+            let text = item["text"].as_str().unwrap();
+            assert!(
+                text.len() <= 2000,
+                "part exceeded 2000 bytes: {} bytes",
+                text.len()
+            );
+        }
     }
 
     #[test]

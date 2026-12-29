@@ -87,7 +87,7 @@ pub(crate) fn file_stem(name: &str) -> String {
             }
         })
         .collect();
-    if clean == name {
+    if clean == name && !name.bytes().any(|b| b.is_ascii_uppercase()) {
         clean
     } else {
         let digest = footnote_core::hash(name.as_bytes());
@@ -1425,5 +1425,16 @@ mod tests {
         fs::remove_file(&map_path).unwrap();
         assert!(!upsert_theme_doc(state, "demo", &docs, "other-skill", &entry).unwrap());
         assert!(!remove_theme_doc(state, "demo", &docs, "demo-skill").unwrap());
+    }
+
+    #[test]
+    fn file_stem_separates_uppercase_from_lowercase_and_keeps_lowercase_plain() {
+        assert_eq!(file_stem("deploy"), "deploy");
+        let upper = file_stem("Deploy");
+        let all_upper = file_stem("DEPLOY");
+        assert!(upper.starts_with("Deploy-") && upper.len() == "Deploy-".len() + 8);
+        assert_ne!(upper, file_stem("deploy"));
+        assert_ne!(upper.to_ascii_lowercase(), file_stem("deploy"));
+        assert_ne!(upper.to_ascii_lowercase(), all_upper.to_ascii_lowercase());
     }
 }

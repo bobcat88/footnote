@@ -1,5 +1,11 @@
 use super::*;
 
+fn has_git_diff_hunk(raw: &str) -> bool {
+    raw.lines()
+        .skip_while(|line| !line.starts_with("diff --git "))
+        .any(|line| line.starts_with("@@ "))
+}
+
 pub(super) fn filter_git(subcommand: Option<&str>, raw: &str) -> String {
     if subcommand == Some("status-machine") {
         return raw.to_string();
@@ -9,13 +15,11 @@ pub(super) fn filter_git(subcommand: Option<&str>, raw: &str) -> String {
     match subcommand {
         Some("push" | "pull" | "fetch" | "clone") => filter_git_transfer(raw),
         Some("status") => filter_git_status(raw),
+        Some("log") if has_git_diff_hunk(raw) => filter_git_diff(raw),
         Some("log") => filter_git_log(raw),
         Some("diff" | "show") => filter_git_diff(raw),
         None if (raw.starts_with("diff --git ") || raw.starts_with("commit "))
-            && raw
-                .lines()
-                .skip_while(|line| !line.starts_with("diff --git "))
-                .any(|line| line.starts_with("@@ ")) =>
+            && has_git_diff_hunk(raw) =>
         {
             filter_git_diff(raw)
         }
@@ -273,4 +277,44 @@ pub(super) fn filter_git_diff(raw: &str) -> String {
 pub(super) fn is_diff_edit_line(line: &str) -> bool {
     (line.starts_with('+') && !line.starts_with("+++ "))
         || (line.starts_with('-') && !line.starts_with("--- "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_log_patch_routes_to_diff_filter_and_preserves_hunks() {
+        let raw = "\
+commit abcdef1234567890abcdef1234567890abcdef12
+Author: Alice <alice@example.com>
+Date:   Mon Dec 28 10:00:00 2026 +0000
+
+    Fix widget alignment
+
+diff --git a/src/widget.rs b/src/widget.rs
+index 1111111..2222222 100644
+--- a/src/widget.rs
++++ b/src/widget.rs
+@@ -1,5 +1,5 @@
+ fn draw() {
+     setup();
+-    align_left();
++    align_center();
+     finish();
+ }
+";
+        let out = filter_git(Some("log"), raw);
+        assert!(
+            out.contains("diff --git a/src/widget.rs b/src/widget.rs"),
+            "{out}"
+        );
+        assert!(out.contains("@@ -1,5 +1,5 @@"), "{out}");
+        assert!(out.contains("-    align_left();"), "{out}");
+        assert!(out.contains("+    align_center();"), "{out}");
+        assert!(out.contains("     setup();"), "{out}");
+        assert!(out.contains("     finish();"), "{out}");
+        assert!(!out.contains(" fn draw() {"), "{out}");
+        assert!(!out.contains("index 1111111..2222222"), "{out}");
+    }
 }

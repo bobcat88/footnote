@@ -1241,4 +1241,32 @@ mod tests {
             br#"{"role": "model", "text": "\"type\": \"PLANNER_RESPONSE\", \"model\": \"x\""}"#
         ));
     }
+
+    #[test]
+    fn folder_scripts_matches_relative_and_alternate_prefix_but_rejects_suffix_collision() {
+        let w = [watch("/home/u/skills/my-skill")];
+        let k = keys(&w[0]);
+        assert_eq!(k.folder_scripts, "my-skill/scripts/");
+        assert_eq!(
+            runs_script("my-skill/scripts/run.sh", "my-skill/scripts/run.sh", &k).as_deref(),
+            Some("run.sh")
+        );
+        assert_eq!(
+            runs_script(
+                "node /alt/prefix/my-skill/scripts/check.mjs",
+                "node /alt/prefix/my-skill/scripts/check.mjs",
+                &k
+            )
+            .as_deref(),
+            Some("check.mjs")
+        );
+        assert_eq!(
+            runs_script(
+                "node xmy-skill/scripts/run.sh",
+                "node xmy-skill/scripts/run.sh",
+                &k
+            ),
+            None
+        );
+    }
 }
