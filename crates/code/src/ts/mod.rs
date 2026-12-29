@@ -195,8 +195,7 @@ pub(crate) const MAX_FILES: usize = 20_000;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 512 << 20;
 
 /// One definition: its name, kind (`function` or `type`), the file, the name's range and the whole item's range.
-#[derive(Serialize, Deserialize)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Def {
     name: String,
     #[serde(deserialize_with = "def_kind")]
@@ -397,8 +396,7 @@ enum Step {
     Call(String),
     Try,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 enum FieldSpec {
     /// Explicit type annotation on a class/struct/interface/record field, parameter property, or `self.x: T`.
     Explicit(String),
@@ -409,8 +407,7 @@ enum FieldSpec {
 }
 
 /// One call: the called name, its qualifier (`os` in `os.path.join`, `self`, or empty) and where it is.
-#[derive(Serialize, Deserialize)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Call {
     name: String,
     qualifier: String,
@@ -637,7 +634,7 @@ impl FileFacts {
 
 mod js_imports;
 mod parse;
-pub(crate) use parse::{ast_depth_exceeds, rust_node_is_test_scope};
+pub(crate) use parse::{RustReplay, RustReplayOutcome, ast_depth_exceeds, rust_node_is_test_scope};
 mod source_imports;
 #[cfg(test)]
 mod tests;

@@ -43,10 +43,117 @@ pub use lock::{lock_path, precise_lock_path, updating};
 use store::GlobalCache;
 pub(crate) use store::{PrefetchFactsGuard, PrefetchMacrosGuard, Store};
 
+#[cfg(not(test))]
+const MAX_REPLAY_CACHE: usize = 4;
+#[cfg(test)]
+const MAX_REPLAY_CACHE: usize = 64;
+
+type ReplayCacheEntry = (PathBuf, GraphId, ts::RustReplay);
+
+fn replay_cache() -> &'static std::sync::Mutex<Vec<ReplayCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ReplayCacheEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+struct ActiveReplay {
+    prior: Option<ts::RustReplay>,
+    outcome: Option<ts::RustReplayOutcome>,
+}
+
 thread_local! {
     /// Pre-verified unchanged stamps for the active `sync_locked` call on this thread, scoped by `VerifiedStampsGuard`.
     static VERIFIED_STAMPS: std::cell::RefCell<Option<(PathBuf, HashMap<String, Seen>)>> =
         const { std::cell::RefCell::new(None) };
+    /// Incremental Rust reference-linking state (#1110) for the active parser build/sync on this thread.
+    static REPLAY_SLOT: std::cell::RefCell<Option<ActiveReplay>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static LAST_REPLAY_REUSED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn take_replay_prior() -> Option<ts::RustReplay> {
+    REPLAY_SLOT.with(|slot| slot.borrow_mut().as_mut()?.prior.take())
+}
+
+pub(crate) fn wants_replay_capture() -> bool {
+    REPLAY_SLOT.with(|slot| slot.borrow().is_some())
+}
+
+pub(crate) fn set_replay_outcome(outcome: ts::RustReplayOutcome) {
+    #[cfg(test)]
+    LAST_REPLAY_REUSED.with(|c| c.set(Some(outcome.reused)));
+    REPLAY_SLOT.with(|slot| {
+        if let Some(active) = slot.borrow_mut().as_mut() {
+            active.outcome = Some(outcome);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_replay_reused() -> Option<bool> {
+    LAST_REPLAY_REUSED.with(std::cell::Cell::take)
+}
+
+pub(crate) struct ReplayGuard;
+
+impl ReplayGuard {
+    fn install(db: &Path, expected: Option<&GraphId>) -> Self {
+        let prior = expected.and_then(|id| {
+            let mut cache = replay_cache().lock().ok()?;
+            let pos = cache.iter().position(|(p, ..)| p == db)?;
+            let (_, cached_id, replay) = cache.remove(pos);
+            cached_id.still(id).then_some(replay)
+        });
+        #[cfg(test)]
+        LAST_REPLAY_REUSED.with(|c| c.set(None));
+        REPLAY_SLOT.with(|slot| {
+            *slot.borrow_mut() = Some(ActiveReplay {
+                prior,
+                outcome: None,
+            });
+        });
+        Self
+    }
+
+    pub(crate) fn install_capture() -> Self {
+        Self::install(Path::new(""), None)
+    }
+
+    pub(crate) fn commit(self, db: &Path, stamped_at: i64, docs: Vec<scip::Document>) {
+        commit_pending_replay(db, stamped_at, docs);
+    }
+}
+
+pub(crate) fn commit_pending_replay(db: &Path, stamped_at: i64, docs: Vec<scip::Document>) {
+    let outcome = REPLAY_SLOT.with(|slot| slot.borrow_mut().take().and_then(|a| a.outcome));
+    let Some(outcome) = outcome else {
+        return;
+    };
+    let Some(mtime) = db_mtime(db) else {
+        return;
+    };
+    let id = GraphId {
+        mtime: Some(mtime),
+        stamped_at: Some(stamped_at.to_string()),
+    };
+    let replay = outcome.pending.into_replay(docs);
+    if let Ok(mut cache) = replay_cache().lock() {
+        cache.retain(|(p, ..)| p != db);
+        if cache.len() >= MAX_REPLAY_CACHE {
+            cache.remove(0);
+        }
+        cache.push((db.to_path_buf(), id, replay));
+    }
+}
+
+impl Drop for ReplayGuard {
+    fn drop(&mut self) {
+        REPLAY_SLOT.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
 }
 
 struct VerifiedStampsGuard;
@@ -1265,12 +1372,14 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
     });
     let project = crate::project_name(root);
     let verified = verified_unchanged_stamps(&old, &before, &store);
+    let replay_guard = (old.origin == "resolved").then(|| ReplayGuard::install(db, Some(&now)));
     let parsed = phase("facts", || {
         let _verified = VerifiedStampsGuard::install(root, verified);
         ts::index_with(root, &project, snap.all.clone(), &mut store)
     })?;
     let ig = ts::load_footnote_ignore(root);
     let mut pdocs = parsed.docs;
+    let orig_pdocs_len = pdocs.len();
     pdocs.retain(|d| normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p)));
     let sha_of: HashMap<&str, &str> = parsed
         .seen
@@ -1419,6 +1528,11 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
     })?;
     phase("replace", || crate::replace_db(&building, db))?;
     guard.disarm();
+    if let Some(replay_guard) = replay_guard
+        && docs.len() == orig_pdocs_len
+    {
+        replay_guard.commit(db, rec.snapshot.at, docs);
+    }
     store.commit(&rec.seen)?;
     if old.origin == "compiler" {
         store.retain_compiler(&keep, &reparsed_paths)?;

@@ -598,6 +598,7 @@ pub(crate) fn build_locked_with_snap(
     let keep = |d: &scip::Document| {
         normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p))
     };
+    let mut replay_guard = (mode == Build::Parser).then(sync::ReplayGuard::install_capture);
     let (name, mut docs, origin, upgrade, report, mut parsed) = match ready {
         Ok((name, docs, report)) => (name, docs, "compiler", None, report, None),
         Err(e) => {
@@ -617,7 +618,11 @@ pub(crate) fn build_locked_with_snap(
             )
         }
     };
+    let orig_docs_len = docs.len();
     docs.retain(keep);
+    if docs.len() != orig_docs_len {
+        replay_guard = None;
+    }
     let mut parser_failed: Option<String> = None;
     // A mixed project: the precise indexer reads one language; the parser adds every other file, its links graded `resolved`.
     let mut split = docs.len();
@@ -637,7 +642,7 @@ pub(crate) fn build_locked_with_snap(
         }
     }
     let no_reparsed = HashSet::new();
-    write_and_replace_locked(BuildWrite {
+    let out = write_and_replace_locked(BuildWrite {
         root,
         db,
         started,
@@ -653,7 +658,9 @@ pub(crate) fn build_locked_with_snap(
         digests,
         parser_failed,
         reparsed_paths: &no_reparsed,
-    })
+    });
+    drop(replay_guard);
+    out
 }
 
 /// Translate parser symbol IDs for files that changed during `--precise-upgrade` and downgrade
@@ -856,6 +863,9 @@ pub(crate) fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
     drop(conn);
     replace_db(&building, b.db)?;
     building_guard.disarm();
+    if b.origin == "resolved" && b.parsed.is_some() {
+        sync::commit_pending_replay(b.db, b.snap.at, b.docs);
+    }
     sync::forget_check(b.db);
     let mut out = json!({"root": b.root, "db": b.db, "indexer": b.name, "origin": b.origin, "also_parsed": also_parsed, "files": counts.0, "symbols": counts.1,
         "references": counts.2, "indexer_ms": indexer_ms, "total_ms": b.started.elapsed().as_millis()});

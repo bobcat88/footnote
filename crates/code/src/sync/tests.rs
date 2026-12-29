@@ -1752,4 +1752,175 @@ mod carry_overflow_tests {
             );
         }
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RustGraphSnapshot {
+        files: Vec<(String, String)>,
+        symbols: Vec<(String, String, String, String, String, i64, i64)>,
+        refs: Vec<(String, String, i64, Option<String>, String)>,
+        unresolved: Vec<(String, i64, Option<String>, String, String)>,
+    }
+
+    fn rust_graph_snapshot(db: &Path) -> RustGraphSnapshot {
+        let c = Connection::open(db).unwrap();
+        let mut files: Vec<(String, String)> = c
+            .prepare("SELECT path, sha256 FROM files")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        files.sort();
+        let mut symbols: Vec<(String, String, String, String, String, i64, i64)> = c
+            .prepare(
+                "SELECT s.scip, s.name, s.kind, s.signature, f.path, s.line, s.end_line
+                 FROM symbols s JOIN files f ON f.id = s.file_id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        symbols.sort();
+        let mut refs: Vec<(String, String, i64, Option<String>, String)> = c
+            .prepare(
+                "SELECT s.scip, f.path, r.line, caller.scip, r.origin
+                 FROM refs r
+                 JOIN symbols s ON s.id = r.symbol_id
+                 JOIN files f ON f.id = r.file_id
+                 LEFT JOIN symbols caller ON caller.id = r.caller_id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        refs.sort();
+        let mut unresolved: Vec<(String, i64, Option<String>, String, String)> = c
+            .prepare(
+                "SELECT f.path, u.line, caller.scip, u.name, u.candidates
+                 FROM unresolved u
+                 JOIN files f ON f.id = u.file_id
+                 LEFT JOIN symbols caller ON caller.id = u.caller_id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        unresolved.sort();
+        RustGraphSnapshot {
+            files,
+            symbols,
+            refs,
+            unresolved,
+        }
+    }
+
+    fn assert_graph_matches_fresh(root: &Path, synced_db: &Path) {
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_db = fresh_dir.path().join("fresh.db");
+        crate::index_parser(root, &fresh_db).unwrap();
+        assert_eq!(
+            rust_graph_snapshot(synced_db),
+            rust_graph_snapshot(&fresh_db),
+            "incremental sync graph diverged from fresh parser build"
+        );
+    }
+
+    #[test]
+    fn warm_sync_reuses_rust_refs_on_body_edit_with_exact_parity() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "pub fn target_a() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/b.rs"),
+            "pub fn target_b() {}\npub fn target_gamma() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/caller.rs"),
+            "fn caller() {\n    target_a();\n}\n",
+        )
+        .unwrap();
+
+        let db = t.path().join("graph.db");
+        crate::index_parser(&root, &db).unwrap();
+
+        // First warm sync after index_parser hits the #1110 fast path.
+        std::fs::write(
+            root.join("src/caller.rs"),
+            "fn caller() {\n    target_b();\n}\n",
+        )
+        .unwrap();
+        forget_check(&db);
+        let v1 = sync(&root, &db).unwrap();
+        assert_eq!(v1["sync"], "incremental", "{v1}");
+        assert_eq!(take_last_replay_reused(), Some(true));
+        assert_graph_matches_fresh(&root, &db);
+
+        // Second consecutive body edit keeps hitting the fast path (with changed file size).
+        std::fs::write(
+            root.join("src/caller.rs"),
+            "fn caller() {\n    target_gamma();\n}\n",
+        )
+        .unwrap();
+        forget_check(&db);
+        let v2 = sync(&root, &db).unwrap();
+        assert_eq!(v2["sync"], "incremental", "{v2}");
+        assert_eq!(take_last_replay_reused(), Some(true));
+        assert_graph_matches_fresh(&root, &db);
+    }
+
+    #[test]
+    fn warm_sync_falls_back_when_rust_declaration_or_import_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(root.join("src/b.rs"), "// other module\n").unwrap();
+        std::fs::write(
+            root.join("src/caller.rs"),
+            "// import slot\nfn caller() {\n    target();\n}\n",
+        )
+        .unwrap();
+
+        let db = t.path().join("graph.db");
+        crate::index_parser(&root, &db).unwrap();
+
+        // Declaration change (adds an ambiguous definition with the same name).
+        std::fs::write(root.join("src/b.rs"), "pub fn target() {}\n").unwrap();
+        forget_check(&db);
+        let v1 = sync(&root, &db).unwrap();
+        assert_eq!(v1["sync"], "incremental", "{v1}");
+        assert_eq!(take_last_replay_reused(), Some(false));
+        assert_graph_matches_fresh(&root, &db);
+
+        // Import change in caller.rs without shifting any definition spans.
+        std::fs::write(
+            root.join("src/caller.rs"),
+            "use crate::a::target;\nfn caller() {\n    target();\n}\n",
+        )
+        .unwrap();
+        forget_check(&db);
+        let v2 = sync(&root, &db).unwrap();
+        assert_eq!(v2["sync"], "incremental", "{v2}");
+        assert_eq!(take_last_replay_reused(), Some(false));
+        assert_graph_matches_fresh(&root, &db);
+    }
 }
