@@ -301,7 +301,8 @@ fn compact_decl_type(holder: Node, decl: Option<Node>, src: &[u8]) -> Option<Str
     let mut cur = decl;
     while let Some(d) = cur {
         match d.kind() {
-            "pointer_declarator" | "array_declarator" => out.push('*'),
+            "pointer_declarator" => out.push('*'),
+            "array_declarator" => out.push_str("[]"),
             "reference_declarator" => {
                 if text(d, src).trim_start().starts_with("&&") {
                     out.push_str("&&");
@@ -1278,6 +1279,25 @@ fn record_call_args(facts: &mut Facts, call: &Call, args_node: Node<'_>, src: &[
 }
 
 /// Strip `@lval:`/`@rval:` tags, returning `None` for symbolic deferred tags (`@field:`, `@addr:`, `@mcall:`).
+fn qualify_const_member(t: &str, is_const: bool) -> String {
+    if is_const {
+        if t.ends_with('*') {
+            format!("@lval:{t}const")
+        } else if t.ends_with("const") || t.starts_with("const") {
+            format!("@lval:{t}")
+        } else {
+            format!("@lval:const{t}")
+        }
+    } else {
+        format!("@lval:{t}")
+    }
+}
+
+fn strip_deref_elem(t: &str) -> Option<&str> {
+    t.strip_suffix("[]")
+        .or_else(|| t.trim_end_matches("const").strip_suffix('*'))
+}
+
 fn plain_type(raw: &str) -> Option<&str> {
     let t = raw
         .strip_prefix("@lval:")
@@ -1355,9 +1375,7 @@ fn arg_type(
         "subscript_expression" => {
             let arr = arg.child_by_field_name("argument")?;
             let raw = arg_type(arr, src, cx, raw_fields, depth + 1)?;
-            let elem = plain_type(&raw)?
-                .trim_end_matches("const")
-                .strip_suffix('*')?;
+            let elem = strip_deref_elem(plain_type(&raw)?)?;
             Some(format!("@lval:{elem}"))
         }
         "field_expression" => {
@@ -1383,19 +1401,7 @@ fn arg_type(
             raw_fields
                 .get(&(key_o, field.to_string()))
                 .or_else(|| raw_fields.get(&(obj_ty.to_string(), field.to_string())))
-                .map(|t| {
-                    if obj_is_const {
-                        if t.ends_with('*') {
-                            format!("@lval:{t}const")
-                        } else if t.ends_with("const") || t.starts_with("const") {
-                            format!("@lval:{t}")
-                        } else {
-                            format!("@lval:const{t}")
-                        }
-                    } else {
-                        format!("@lval:{t}")
-                    }
-                })
+                .map(|t| qualify_const_member(t, obj_is_const))
         }
         "pointer_expression" => {
             let op = arg
@@ -1407,10 +1413,7 @@ fn arg_type(
                 .or_else(|| arg.named_child(0))?;
             if op == "*" {
                 let raw = arg_type(inner, src, cx, raw_fields, depth + 1)?;
-                plain_type(&raw)?
-                    .trim_end_matches("const")
-                    .strip_suffix('*')
-                    .map(|t| format!("@lval:{t}"))
+                strip_deref_elem(plain_type(&raw)?).map(|t| format!("@lval:{t}"))
             } else if op == "&" {
                 if inner.kind() == "identifier" {
                     let name = text(inner, src);
@@ -1440,13 +1443,10 @@ fn arg_type(
                     format!("{}::{o}", cx.ns.join("::"))
                 };
                 if let Some(t) = raw_fields.get(&(key_o, name.to_string())) {
-                    return Some(
-                        if cx.func.as_ref().is_some_and(|f| f.konst) && !t.starts_with("const") {
-                            format!("@lval:const{t}")
-                        } else {
-                            format!("@lval:{t}")
-                        },
-                    );
+                    return Some(qualify_const_member(
+                        t,
+                        cx.func.as_ref().is_some_and(|f| f.konst),
+                    ));
                 }
                 return Some(format!("@field:{name}"));
             }
@@ -1697,16 +1697,22 @@ void g(const int& x) { (void)x; }
 struct X {
     int value;
     int* p;
+    int a[3];
     void f() const {
         g(this->value);
         g((*this).value);
         g(value);
         g(*this->p);
+        g(this->p[0]);
+        g(*p);
+        g(this->a[0]);
+        g(a[0]);
     }
     void m() {
         g(this->value);
         g((*this).value);
         g(value);
+        g(a[0]);
     }
 };
 ";
@@ -1782,13 +1788,18 @@ struct X {
         assert_eq!(
             g_calls,
             vec![
-                (6, "(constint&)".into()),
                 (7, "(constint&)".into()),
                 (8, "(constint&)".into()),
-                (9, "(int&)".into()),
+                (9, "(constint&)".into()),
+                (10, "(int&)".into()),
+                (11, "(int&)".into()),
                 (12, "(int&)".into()),
-                (13, "(int&)".into()),
-                (14, "(int&)".into()),
+                (13, "(constint&)".into()),
+                (14, "(constint&)".into()),
+                (17, "(int&)".into()),
+                (18, "(int&)".into()),
+                (19, "(int&)".into()),
+                (20, "(int&)".into()),
             ]
         );
     }
