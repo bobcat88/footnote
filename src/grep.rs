@@ -161,16 +161,18 @@ fn load_footnote_ignore(dir: &Path) -> Result<Option<Gitignore>> {
     let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
     let source = Some(ignore_file.clone());
     for (i, raw_line) in raw.split(|&b| b == b'\n').enumerate() {
+        let line_no = i + 1;
         let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        let Ok(line) = std::str::from_utf8(raw_line) else {
-            continue;
-        };
+        let line = std::str::from_utf8(raw_line)
+            .with_context(|| format!("invalid UTF-8 in {}:{line_no}", ignore_file.display()))?;
         let line = if i == 0 {
             line.trim_start_matches('\u{feff}')
         } else {
             line
         };
-        let _ = builder.add_line(source.clone(), line);
+        builder
+            .add_line(source.clone(), line)
+            .with_context(|| format!("invalid rule in {}:{line_no}", ignore_file.display()))?;
     }
     builder
         .build()
@@ -811,6 +813,51 @@ mod security_tests {
         assert!(
             FootnoteIgnore::default().ignores(&secret, false),
             "oversized .footnoteignore must fail closed for bool callers"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_and_glob_in_footnoteignore_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let utf8_repo = dir.path().join("utf8_repo");
+        std::fs::create_dir_all(&utf8_repo).unwrap();
+        let utf8_ignore = utf8_repo.join(".footnoteignore");
+        std::fs::write(&utf8_ignore, b"secret.txt\n\xff\xfe\n").unwrap();
+        let utf8_target = utf8_repo.join("secret.txt");
+        std::fs::write(&utf8_target, "top_secret_marker\n").unwrap();
+
+        let err = FootnoteIgnore::default()
+            .try_ignores(&utf8_target, false)
+            .expect_err("invalid UTF-8 .footnoteignore must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".footnoteignore") && msg.contains(":2"),
+            "expected file path and line number in error: {msg}"
+        );
+        assert!(
+            FootnoteIgnore::default().ignores(&utf8_target, false),
+            "invalid UTF-8 .footnoteignore must fail closed for bool callers"
+        );
+
+        let glob_repo = dir.path().join("glob_repo");
+        std::fs::create_dir_all(&glob_repo).unwrap();
+        let glob_ignore = glob_repo.join(".footnoteignore");
+        std::fs::write(&glob_ignore, "ok.txt\n[z-a]\n").unwrap();
+        let glob_target = glob_repo.join("ok.txt");
+        std::fs::write(&glob_target, "top_secret_marker\n").unwrap();
+
+        let err = FootnoteIgnore::default()
+            .try_ignores(&glob_target, false)
+            .expect_err("invalid glob in .footnoteignore must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".footnoteignore"),
+            "expected file path in error: {msg}"
+        );
+        assert!(
+            FootnoteIgnore::default().ignores(&glob_target, false),
+            "invalid glob in .footnoteignore must fail closed for bool callers"
         );
     }
 }

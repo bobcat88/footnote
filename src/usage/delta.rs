@@ -490,7 +490,6 @@ fn scan_plain_window(
         }
         // shortcut: caller state cannot persist `discarding_line`; stall at the line start
         // instead of scanning past `max_delta` or treating an unterminated suffix as a record.
-        // Persist `discarding_line` on `MissedFileState` in `src/usage/missed.rs` to advance past >256 MiB lines.
         return Ok(DeltaRead {
             consumed: 0,
             discarding: false,
@@ -502,19 +501,38 @@ fn scan_plain_window(
     })
 }
 
-fn replay_plain_window<S: DeltaState>(
+fn try_replay_plain_window<S: DeltaState>(
     reader: impl BufRead,
     win: DeltaWindow,
     path: &Path,
     st: &mut S,
     mut each: impl FnMut(&[u8], &mut S),
-) -> std::io::Result<DeltaRead> {
+) -> std::io::Result<Option<DeltaRead>> {
+    let limit = STAGE_BUFFER_BYTES as usize;
     let mut buf = Vec::new();
     let mut ends = Vec::new();
+    let mut overflow = false;
     let res = scan_plain_window(reader, win, |line| {
+        if overflow {
+            return;
+        }
+        let next_buf = buf.len().saturating_add(line.len());
+        let next_ends = ends
+            .len()
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<usize>());
+        if next_buf.saturating_add(next_ends) > limit {
+            overflow = true;
+            buf.clear();
+            ends.clear();
+            return;
+        }
         buf.extend_from_slice(line);
         ends.push(buf.len());
     })?;
+    if overflow {
+        return Ok(None);
+    }
     if !ends.is_empty() {
         st.begin(path);
         let mut start = 0;
@@ -523,7 +541,19 @@ fn replay_plain_window<S: DeltaState>(
             start = end;
         }
     }
-    Ok(res)
+    Ok(Some(res))
+}
+
+#[cfg(test)]
+fn replay_plain_window<S: DeltaState>(
+    reader: impl BufRead,
+    win: DeltaWindow,
+    path: &Path,
+    st: &mut S,
+    each: impl FnMut(&[u8], &mut S),
+) -> std::io::Result<DeltaRead> {
+    try_replay_plain_window(reader, win, path, st, each)?
+        .ok_or_else(|| std::io::Error::other("delta replay buffer exceeded STAGE_BUFFER_BYTES"))
 }
 
 fn stream_plain_delta<S: DeltaState>(
@@ -565,7 +595,7 @@ fn stream_plain_delta_staged<S: DeltaState>(
     max_delta: u64,
     max_line: usize,
     st: &mut S,
-    each: impl FnMut(&[u8], &mut S),
+    mut each: impl FnMut(&[u8], &mut S),
 ) -> Result<DeltaRead> {
     let (offset, len) = (span.start, span.end);
     let want = (len - offset).min(max_delta);
@@ -577,19 +607,25 @@ fn stream_plain_delta_staged<S: DeltaState>(
         discarding: st.discarding_line(),
         supports_discard: st.supports_discard(),
     };
-    // Avoid cloning a large FileState on small appends; clone instead when the window is large.
-    if want > STAGE_BUFFER_BYTES
-        && let Some(mut next) = st.stage()
-    {
-        let res = stream_plain_delta(f, path, span, max_delta, max_line, &mut next, each)?;
-        if res.consumed > 0 {
-            *st = next;
+    // Avoid cloning a large state on small appends; clone instead when the window is large
+    // or when buffered line bytes plus offset entries would exceed STAGE_BUFFER_BYTES.
+    if want <= STAGE_BUFFER_BYTES {
+        f.seek(SeekFrom::Start(offset))?;
+        let reader = std::io::BufReader::new((&mut *f).take(want));
+        if let Some(res) = try_replay_plain_window(reader, win, path, st, &mut each)? {
+            return Ok(res);
         }
-        return Ok(res);
     }
-    f.seek(SeekFrom::Start(offset))?;
-    let reader = std::io::BufReader::new((&mut *f).take(want));
-    replay_plain_window(reader, win, path, st, each).map_err(Into::into)
+    let Some(mut next) = st.stage() else {
+        anyhow::bail!(
+            "delta window ({want} bytes) exceeds stage buffer ({STAGE_BUFFER_BYTES} bytes) and state does not support staging"
+        );
+    };
+    let res = stream_plain_delta(f, path, span, max_delta, max_line, &mut next, each)?;
+    if res.consumed > 0 {
+        *st = next;
+    }
+    Ok(res)
 }
 
 /// Read what is new in one file, handing each whole line to `each`. Returns `(bytes_read, state_changed)`, skipping
@@ -1162,6 +1198,82 @@ mod tests {
         })
         .unwrap();
         assert_eq!(pst.model, r#"{"rewritten":2}"#);
+    }
+
+    #[test]
+    fn replay_buffer_caps_line_offsets_and_rejects_large_unstaged_window() {
+        let count = (STAGE_BUFFER_BYTES as usize) / std::mem::size_of::<usize>() + 1;
+        let data = vec![b'\n'; count];
+        let mut st = FileState {
+            offset: 1,
+            model: "kept".into(),
+            ..FileState::default()
+        };
+        let win = DeltaWindow {
+            want: data.len() as u64,
+            has_more: false,
+            max_delta: MAX_DELTA_BYTES,
+            max_line: MAX_LINE_BYTES,
+            discarding: false,
+            supports_discard: true,
+        };
+        let mut called = false;
+        let res = try_replay_plain_window(
+            std::io::Cursor::new(&data),
+            win,
+            Path::new("many_empty_lines.jsonl"),
+            &mut st,
+            |_, _| called = true,
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert!(!called);
+        assert_eq!(st.offset, 1);
+        assert_eq!(st.model, "kept");
+
+        #[derive(Default)]
+        struct NoStageState {
+            offset: u64,
+            head: String,
+            mtime_secs: Option<i64>,
+            mtime_ns: Option<u32>,
+        }
+        impl DeltaState for NoStageState {
+            fn mark(&mut self) -> Mark<'_> {
+                Mark {
+                    offset: &mut self.offset,
+                    head: &mut self.head,
+                    mtime_secs: &mut self.mtime_secs,
+                    mtime_ns: &mut self.mtime_ns,
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.jsonl");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.set_len(STAGE_BUFFER_BYTES + 2).unwrap();
+        let mut ns = NoStageState {
+            offset: 1,
+            ..Default::default()
+        };
+        let err = stream_plain_delta_staged(
+            &mut f,
+            &path,
+            1..(STAGE_BUFFER_BYTES + 2),
+            MAX_DELTA_BYTES,
+            MAX_LINE_BYTES,
+            &mut ns,
+            |_, _| panic!("must not parse unstaged oversized window"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not support staging"));
+        assert_eq!(ns.offset, 1);
     }
 
     #[test]
