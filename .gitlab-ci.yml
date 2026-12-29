@@ -1025,7 +1025,7 @@ github:release:
       curl --proto '=https' --tlsv1.2 -fLsS -o /tmp/footnote-installer.sh "$BASE/footnote-installer.sh"
       curl --proto '=https' --tlsv1.2 -fLsS -o /tmp/footnote-installer.sh.sha256 "$BASE/footnote-installer.sh.sha256"
       curl --proto '=https' --tlsv1.2 -fLsS -o /tmp/footnote-installer.sh.sig "$BASE/footnote-installer.sh.sig"
-      TAG="$(curl --proto '=https' --tlsv1.2 -fsS https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases/permalink/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+      TAG="$(curl --proto '=https' --tlsv1.2 -fLsS https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases/permalink/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
       (cd /tmp && sha256sum -c footnote-installer.sh.sha256)
       python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$TAG" --file /tmp/footnote-installer.sh
       sh /tmp/footnote-installer.sh
