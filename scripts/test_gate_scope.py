@@ -76,7 +76,7 @@ class TestGateScope(unittest.TestCase):
 
     def test_launcher_rust_case_handles_darwin_and_unknown_os(self) -> None:
         script = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
-        case_blocks = re.findall(r'case "\$\(uname -s\)" in.*?esac', script, flags=re.S)
+        case_blocks = [b for b in re.findall(r'case "\$\(uname -s\)" in.*?esac', script, flags=re.S) if "launcher_cargo" in b]
         self.assertEqual(len(case_blocks), 2, "expected both launcher-only and aux uname case blocks in check.sh")
 
         for idx, case_block in enumerate(case_blocks):
