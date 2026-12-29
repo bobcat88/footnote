@@ -112,7 +112,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote
       -v "${STATE_VOL}:${STATE_DIR}" \
       "${IMAGE}" --db "${DB_PATH}" serve --mcp >/dev/null
 
-recall_out="$(printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"%s","mode":"lexical"}}}\n' "${MARKER}" \
+recall_out="$(printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"%s","project":"footnote","mode":"lexical"}}}\n' "${MARKER}" \
   | docker run --rm -i "${HARDENED_ARGS[@]}" \
       -v "${STATE_VOL}:${STATE_DIR}" \
       "${IMAGE}" --db "${DB_PATH}" serve --mcp)"
@@ -229,7 +229,7 @@ echo "${daemon_status}" | grep -q '"daemon_running":true' || {
   exit 1
 }
 
-exec_out="$(printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"%s","mode":"lexical"}}}\n' \
+exec_out="$(printf '%s\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"%s","project":"footnote","mode":"lexical"}}}\n' \
   "${INIT}" "${MARKER}" \
   | docker exec -i "${DAEMON_NAME}" footnote --db "${DB_PATH}" mcp)"
 echo "${exec_out}" | grep -q "${MARKER}" || {
