@@ -505,7 +505,7 @@ class TestReleaseLocal(unittest.TestCase):
     def test_gguf_target_dir_uses_short_windows_path_and_respects_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             long_root = Path(tmp) / "deep" / "workspace" / "footnote"
-            with mock.patch.object(release_local.os, "name", "nt"):
+            with mock.patch.object(release_local, "_is_windows", return_value=True):
                 self.assertEqual(
                     release_local._gguf_target_dir(long_root, env={}),
                     Path(long_root.anchor) / ".fn-gguf",
@@ -519,7 +519,7 @@ class TestReleaseLocal(unittest.TestCase):
                     release_local._gguf_target_dir(long_root, env={"CARGO_TARGET_DIR": custom}),
                     Path(custom),
                 )
-            with mock.patch.object(release_local.os, "name", "posix"):
+            with mock.patch.object(release_local, "_is_windows", return_value=False):
                 self.assertEqual(
                     release_local._gguf_target_dir(long_root, env={}),
                     long_root / "crates" / "gguf-runtime" / "target",
@@ -554,7 +554,7 @@ class TestReleaseLocal(unittest.TestCase):
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
             with mock.patch.dict("os.environ", {"VULKAN_SDK": "C:\\VulkanSDK\\1.3", "CARGO_TARGET_DIR": ""}, clear=False):
-                with mock.patch.object(release_local.os, "name", "nt"):
+                with mock.patch.object(release_local, "_is_windows", return_value=True):
                     with mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target):
                         with mock.patch.dict("os.environ", {"CARGO_TARGET_DIR": ""}, clear=False), \
                  mock.patch.object(release_local, "find_inno_setup", return_value=None):
@@ -564,7 +564,7 @@ class TestReleaseLocal(unittest.TestCase):
                                 out_dir,
                                 dry_run=False, allow_no_installer=True,
                                 runner=fake_runner,
-                                which_fn=lambda _: None,
+                                which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None,
                             )
 
             gguf_calls = [c for c in recorded if "gguf-runtime" in " ".join(c[0])]
@@ -806,7 +806,7 @@ class TestReleaseLocal(unittest.TestCase):
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
             with mock.patch.dict("os.environ", {"VULKAN_SDK": r"C:\VulkanSDK\1.4", "CARGO_TARGET_DIR": ""}, clear=False), \
-                 mock.patch.object(release_local.os, "name", "nt"), \
+                 mock.patch.object(release_local, "_is_windows", return_value=True), \
                  mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target), \
                  mock.patch.object(release_local, "find_inno_setup", return_value=None):
                 release_local.build_artifacts(
@@ -815,7 +815,10 @@ class TestReleaseLocal(unittest.TestCase):
                     out_dir,
                     dry_run=False, allow_no_installer=True,
                     runner=fake_runner,
-                    which_fn=lambda name: r"C:\bin\ninja.exe" if name in ("ninja", "ninja.exe") else None,
+                    which_fn=lambda name: (
+                        r"C:\bin\ninja.exe" if name in ("ninja", "ninja.exe")
+                        else ("llvm-objdump" if name == "llvm-objdump" else None)
+                    ),
                 )
 
             gguf_calls = [c for c in recorded if "gguf-runtime" in " ".join(c[0])]
@@ -1199,7 +1202,7 @@ class TestReleaseLocal(unittest.TestCase):
                     out_dir,
                     dry_run=False, allow_no_installer=True,
                     runner=fake_runner,
-                    which_fn=lambda _: None,
+                    which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None,
                 )
 
             built_names = {p.name for p in built}
@@ -1258,7 +1261,7 @@ class TestReleaseLocal(unittest.TestCase):
                     dry_run=False, allow_no_installer=True,
                     allow_missing_plugins=True,
                     runner=fake_runner,
-                    which_fn=lambda _: None,
+                    which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None,
                 )
 
             self.assertNotIn("ggml-vulkan.dll", {p.name for p in built})
@@ -1331,7 +1334,7 @@ class TestReleaseLocal(unittest.TestCase):
                     out_dir,
                     dry_run=False, allow_no_installer=True,
                     runner=fake_runner,
-                    which_fn=lambda _: None,
+                    which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None,
                 )
 
             built_names = {p.name for p in built}
@@ -1706,7 +1709,8 @@ class TestReleaseProvenance(unittest.TestCase):
         with mock.patch.dict("os.environ", {"CARGO_TARGET_DIR": str(self.tmp / "shared")}), \
              mock.patch.object(release_local, "find_inno_setup", return_value=None):
             return release_local.build_artifacts(
-                root, "0.43.0", self.tmp / "out", dry_run=False, runner=fake_runner, which_fn=lambda _: None, **kwargs
+                root, "0.43.0", self.tmp / "out", dry_run=False, runner=fake_runner,
+                which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None, **kwargs
             )
 
     def test_lang_cpp_comes_from_the_effective_cargo_target_dir(self) -> None:
