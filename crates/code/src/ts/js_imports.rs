@@ -297,7 +297,7 @@ pub(super) fn resolve_extends_path(
     let norm = normalize_repo_path(from_dir, ext)?;
     [norm.clone(), format!("{norm}.json")]
         .into_iter()
-        .find(|cand| guard.read(cand).is_ok())
+        .find(|cand| guard.check(cand).is_ok())
 }
 
 const MAX_TSCONFIG_MEMO: usize = 256;
@@ -339,6 +339,15 @@ pub(super) fn parse_tsconfig_file(
     )
 }
 
+fn consume_visit(visits_left: &mut usize, outcome: &mut ParseOutcome) -> bool {
+    if *visits_left == 0 {
+        outcome.hit_budget = true;
+        return false;
+    }
+    *visits_left -= 1;
+    true
+}
+
 fn parse_tsconfig_cached(
     guard: &crate::read::GuardCtx<'_>,
     rel: &str,
@@ -356,11 +365,29 @@ fn parse_tsconfig_cached(
         outcome.hit_cycle = true;
         return None;
     }
-    if *visits_left == 0 {
-        outcome.hit_budget = true;
+    if !consume_visit(visits_left, outcome) {
         return None;
     }
-    *visits_left -= 1;
+    parse_tsconfig_visited(guard, rel, depth, visited, memo, visits_left, outcome)
+}
+
+fn parse_tsconfig_visited(
+    guard: &crate::read::GuardCtx<'_>,
+    rel: &str,
+    depth: usize,
+    visited: &mut FxHashSet<String>,
+    memo: &mut TsConfigMemo,
+    visits_left: &mut usize,
+    outcome: &mut ParseOutcome,
+) -> Option<TsConfig> {
+    if depth >= MAX_TSCONFIG_EXTENDS_DEPTH {
+        outcome.hit_depth = true;
+        return None;
+    }
+    if visited.contains(rel) {
+        outcome.hit_cycle = true;
+        return None;
+    }
 
     let remaining = MAX_TSCONFIG_EXTENDS_DEPTH - depth;
     if let Some((cached, subtree_depth)) = memo.complete.get(rel)
@@ -433,9 +460,14 @@ fn parse_tsconfig_inner(
             }
         };
         for p in parents {
+            // Charge budget before resolving/reading any parent so huge extends lists stop immediately.
+            if !consume_visit(visits_left, outcome) {
+                cfg.incomplete = true;
+                break;
+            }
             let mut child_outcome = ParseOutcome::default();
             if let Some(parent_rel) = resolve_extends_path(guard, cfg_dir, p) {
-                if let Some(parent_cfg) = parse_tsconfig_cached(
+                if let Some(parent_cfg) = parse_tsconfig_visited(
                     guard,
                     &parent_rel,
                     depth + 1,
@@ -1838,5 +1870,43 @@ mod tests {
         assert!(outcome2.hit_cycle);
         assert!(outcome2.hit_budget);
         assert_eq!(visits_left2, 0);
+    }
+
+    #[test]
+    fn parse_tsconfig_self_references_stop_at_budget_without_rereading() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let count = 10_000;
+        let guard = crate::read::GuardCtx::new(root);
+
+        for spec in ["./tsconfig.json", "./tsconfig"] {
+            let entries = vec![format!("\"{spec}\""); count];
+            let body = format!(r#"{{"extends":[{}]}}"#, entries.join(","));
+            assert!(body.len() < MAX_TSCONFIG_BYTES);
+            std::fs::write(root.join("tsconfig.json"), &body).unwrap();
+
+            crate::read::guard::GUARDED_READS.with_borrow_mut(Vec::clear);
+            let mut memo = TsConfigMemo::default();
+            let mut visited = FxHashSet::default();
+            let mut visits_left = MAX_TSCONFIG_EXTENDS_VISITS;
+            let mut outcome = ParseOutcome::default();
+            let cfg = parse_tsconfig_cached(
+                &guard,
+                "tsconfig.json",
+                0,
+                &mut visited,
+                &mut memo,
+                &mut visits_left,
+                &mut outcome,
+            )
+            .unwrap();
+            let reads = crate::read::guard::GUARDED_READS.with_borrow(Clone::clone);
+
+            assert!(cfg.incomplete, "spec={spec}");
+            assert!(outcome.hit_cycle, "spec={spec}");
+            assert!(outcome.hit_budget, "spec={spec}");
+            assert_eq!(visits_left, 0, "spec={spec}");
+            assert_eq!(reads, vec!["tsconfig.json".to_string()], "spec={spec}");
+        }
     }
 }
