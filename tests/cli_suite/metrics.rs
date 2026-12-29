@@ -115,7 +115,7 @@ fn metrics_records_cli_mcp_and_repeated_failures() {
     assert_eq!(outcome("mcp.footnote_recall"), [true], "{rows:?}");
     assert_eq!(outcome("mcp.footnote_get"), [false], "{rows:?}");
     assert_eq!(outcome("serve.tools/call"), [true, true]);
-    assert_eq!(outcome("serve.no/such"), [false]);
+    assert_eq!(outcome("serve.unknown"), [false]);
 }
 
 #[cfg(not(feature = "metrics"))]
