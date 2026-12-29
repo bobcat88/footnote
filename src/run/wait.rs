@@ -2,6 +2,7 @@
 //! long it runs nor keep looking at it.
 use super::*;
 use std::{
+    ffi::OsStr,
     io::{Seek, SeekFrom},
     path::Component,
     sync::LazyLock,
@@ -221,15 +222,21 @@ fn is_claude_dir_component(c: Component<'_>) -> bool {
     prefix_ok && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn has_windows_drive_prefix(seg: &OsStr) -> bool {
+    let bytes = seg.as_encoded_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 fn trusted_task_dir_root(dir: &Path) -> Option<PathBuf> {
     if !dir.is_absolute() {
         return None;
     }
     let comps: Vec<Component<'_>> = dir.components().collect();
-    if comps
-        .iter()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
+    if comps.iter().any(|c| match c {
+        Component::ParentDir | Component::CurDir => true,
+        Component::Normal(seg) => has_windows_drive_prefix(seg),
+        _ => false,
+    }) {
         return None;
     }
     if !comps.last().copied().is_some_and(is_tasks_component) {
@@ -260,7 +267,10 @@ fn no_links_under(root: &Path, dir: &Path) -> Option<()> {
     let root_len = root.components().count();
     let mut cur = root.to_path_buf();
     for comp in dir.components().skip(root_len) {
-        cur.push(comp);
+        match comp {
+            Component::Normal(seg) if !has_windows_drive_prefix(seg) => cur.push(seg),
+            _ => return None,
+        }
         let meta = fs::symlink_metadata(&cur).ok()?;
         if footnote_core::is_link_meta(&meta) || !meta.is_dir() {
             return None;
@@ -346,6 +356,38 @@ mod tests {
             .join("b12345678.output");
         let valid_cmd = format!("cat \"{}\"", valid.to_string_lossy().replace('\\', "/"));
         assert!(resolve_task_output(&valid_cmd).is_some(), "{valid_cmd}");
+    }
+
+    #[test]
+    fn embedded_drive_prefix_is_rejected() {
+        let t = TempDir::new().unwrap();
+        let state = t.path().join("state");
+        let event = json!({"session_id": "s"});
+        let base = t.path().to_string_lossy().replace('\\', "/");
+        let base = base.trim_end_matches('/');
+
+        for seg in ["c:", "Z:foo", "d:bar"] {
+            // Format directly so `PathBuf::join` on Windows does not collapse the test path before we pass it in.
+            let embedded_dir = format!("{base}/claude/{seg}/tasks");
+            let cmd = format!("cat \"{embedded_dir}/b12345678.output\"");
+            assert!(resolve_task_output(&cmd).is_none(), "should reject: {cmd}");
+            let direct_dir = format!("{base}/{seg}/tasks");
+            assert!(
+                no_links_under(t.path(), Path::new(&direct_dir)).is_none(),
+                "no_links_under should reject: {direct_dir}"
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    second_look_in(Some(&state), &event, &cmd, "claude-code", "Bash"),
+                    None,
+                    "hook should ignore: {cmd}"
+                );
+            }
+            assert!(
+                !state.join("lean-read-cache").exists(),
+                "must not create state for rejected path: {cmd}"
+            );
+        }
     }
 
     #[cfg(unix)]
