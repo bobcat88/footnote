@@ -206,7 +206,9 @@ pub(super) fn hook_decision_in(
         );
     }
     let mut updated = input.clone();
-    let timeout_dropped = agent == "claude-code" && drop_guessed_timeout(&mut updated);
+    let timeout_dropped = agent == "claude-code"
+        && tool.eq_ignore_ascii_case("bash")
+        && drop_guessed_timeout(&mut updated);
     // Claude Code (#546): `updatedInput` with no `permissionDecision`, so the user's allow/ask/deny rules and prompts
     // still decide on the rewritten command. An `allow` here would skip the prompt for `git push --force`, `gh pr merge`.
     let claude_rewrite = |updated: &serde_json::Map<String, Value>| {

@@ -95,6 +95,21 @@ fn every_other_timeout_is_left_alone() {
     let mut codex = bash_event(&input);
     codex["turn_id"] = json!("t");
     assert_eq!(hook(state.path(), set, &codex), Value::Null);
+    let mut pwsh_raw = bash_event(&json!({"command": "Get-ChildItem", "timeout": 60_000}));
+    pwsh_raw["tool_name"] = json!("PowerShell");
+    assert_eq!(
+        hook(state.path(), set, &pwsh_raw),
+        Value::Null,
+        "PowerShell"
+    );
+    let mut pwsh_wrapped = bash_event(&json!({"command": "cargo test", "timeout": 60_000}));
+    pwsh_wrapped["tool_name"] = json!("PowerShell");
+    let pwsh_out = hook(state.path(), set, &pwsh_wrapped);
+    assert_eq!(
+        pwsh_out["hookSpecificOutput"]["updatedInput"]["timeout"],
+        json!(60_000),
+        "PowerShell timeout preserved: {pwsh_out}"
+    );
     let agy = json!({"hookEventName": "PreToolUse", "conversationId": "c", "toolCall": {"name": "run_command",
         "args": {"CommandLine": "bash validate.sh", "timeout": 60_000}}});
     assert_eq!(
