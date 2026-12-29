@@ -482,7 +482,7 @@ echo "$USE_NEXTEST,$NEXTEST_TEST_THREADS"
         for wanted in ("store::tests::chunk_tests::", "store::tests::existing_encrypted_",
                        "keyed_connection_waits_for_busy_timeout_under_lock",
                        "-p footnote-memory --features encryption --lib --test memory_crate_suite",
-                       "-p footnote --features encryption --lib --test sqlcipher_rust --test personal_cli"):
+                       "-p footnote --features encryption --test sqlcipher_rust --test personal_cli"):
             self.assertIn(wanted, fallback)
         # The filters name modules that exist.
         tests = (Path(__file__).parent.parent / "crates/search/src/store/tests.rs").read_text(encoding="utf-8")

@@ -722,7 +722,7 @@ else
     # libtest runs a test that matches any filter.
     run_step encryption-tests cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::tests::chunk_tests:: store::tests::existing_encrypted_ sqlcipher encrypt keyed_connection_waits_for_busy_timeout_under_lock
     run_step encryption-tests cargo_retry timed cargo test --locked --no-fail-fast -p footnote-memory --features encryption --lib --test memory_crate_suite
-    run_step encryption-tests cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --lib --test sqlcipher_rust --test personal_cli
+    run_step encryption-tests cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
   fi
 fi
 

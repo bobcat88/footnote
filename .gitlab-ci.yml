@@ -130,7 +130,7 @@ default:
     - |
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq
-      apt-get install -y -qq --no-install-recommends ca-certificates curl > /dev/null
+      apt-get install -y -qq --no-install-recommends ca-certificates curl git > /dev/null
       curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/rustup-init "$RUSTUP_INIT_LINUX_URL"
       echo "$RUSTUP_INIT_LINUX_SHA256  /tmp/rustup-init" | sha256sum -c -
       chmod +x /tmp/rustup-init
@@ -155,16 +155,54 @@ default:
         if ($hash -ne $Sha256) { throw "SHA-256 mismatch for ${Url}: $hash" }
       }
     - |
-      Save-Pinned $env:RUSTUP_INIT_WINDOWS_URL $env:RUSTUP_INIT_WINDOWS_SHA256 "$env:TEMP\rustup-init.exe"
-      & "$env:TEMP\rustup-init.exe" -y --no-modify-path --profile minimal --default-toolchain $env:RUST_VERSION
-      if ($LASTEXITCODE) { exit $LASTEXITCODE }
       $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+      $rustcExe = "$env:USERPROFILE\.cargo\bin\rustc.exe"
+      $cargoExe = "$env:USERPROFILE\.cargo\bin\cargo.exe"
+      $haveRust = $false
+      if ((Test-Path $rustcExe) -and (Test-Path $cargoExe)) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $rustcLines = @(& $rustcExe -vV 2>$null | ForEach-Object { "$_".Trim() })
+        $rc = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        $hasVer = @($rustcLines -match ('^rustc ' + [regex]::Escape($env:RUST_VERSION) + '($| )')).Count -gt 0
+        $hasHost = $rustcLines -contains 'host: x86_64-pc-windows-msvc'
+        if ($rc -eq 0 -and $hasVer -and $hasHost) {
+          $haveRust = $true
+        }
+      }
+      if (-not $haveRust) {
+        Save-Pinned $env:RUSTUP_INIT_WINDOWS_URL $env:RUSTUP_INIT_WINDOWS_SHA256 "$env:TEMP\rustup-init.exe"
+        & "$env:TEMP\rustup-init.exe" -y --no-modify-path --profile minimal --default-toolchain $env:RUST_VERSION
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      }
       rustc --version
     - |
-      Save-Pinned $env:LLVM_WINDOWS_URL $env:LLVM_WINDOWS_SHA256 "$env:TEMP\llvm.msi"
-      $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$env:TEMP\llvm.msi`"", '/qn', '/norestart' -Wait -PassThru
-      if ($p.ExitCode) { throw "LLVM install: exit $($p.ExitCode)" }
       $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+      $haveLlvm = $false
+      if ((Test-Path "$env:LIBCLANG_PATH\libclang.dll") -and (Test-Path "$env:LIBCLANG_PATH\llvm-objdump.exe") -and ($env:LLVM_WINDOWS_URL -match 'llvmorg-([0-9]+\.[0-9]+\.[0-9]+)')) {
+        $llvmVerPattern = [regex]::Escape($Matches[1]) + '($| )'
+        $dllVer = (Get-Item "$env:LIBCLANG_PATH\libclang.dll").VersionInfo.ProductVersion
+        if (-not [string]::IsNullOrWhiteSpace($dllVer)) {
+          if ($dllVer.Trim() -match ('^' + $llvmVerPattern)) {
+            $haveLlvm = $true
+          }
+        } elseif (Test-Path "$env:LIBCLANG_PATH\clang.exe") {
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $clangVer = (& "$env:LIBCLANG_PATH\clang.exe" --version 2>$null | Select-Object -First 1)
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          if ($rc -eq 0 -and "$clangVer".Trim() -match ('clang version ' + $llvmVerPattern)) {
+            $haveLlvm = $true
+          }
+        }
+      }
+      if (-not $haveLlvm) {
+        Save-Pinned $env:LLVM_WINDOWS_URL $env:LLVM_WINDOWS_SHA256 "$env:TEMP\llvm.msi"
+        $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$env:TEMP\llvm.msi`"", '/qn', '/norestart' -Wait -PassThru
+        if ($p.ExitCode) { throw "LLVM install: exit $($p.ExitCode)" }
+      }
       if (-not (Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw "no libclang.dll in $env:LIBCLANG_PATH" }
 
 # --- Merge requests: the one cheap check ------------------------------------------------------------------------------------

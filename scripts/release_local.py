@@ -22,7 +22,7 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -138,8 +138,12 @@ def _git_install_roots(git_path: Path) -> list[Path]:
     return []
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _is_wsl_system_bash(path_str: str) -> bool:
-    p = Path(path_str)
+    p = PureWindowsPath(path_str)
     return p.name.lower() == "bash.exe" and p.parent.name.lower() in {"system32", "syswow64", "windowsapps"}
 
 
@@ -249,7 +253,7 @@ def _gguf_target_dir(root: Path, env: Mapping[str, str] | None = None) -> Path:
         p = Path(explicit)
         return p if p.is_absolute() else (root / p)
     default_target = root / "crates" / "gguf-runtime" / "target"
-    if os.name == "nt" and len(str(default_target)) > 24 and root.anchor:
+    if _is_windows() and len(str(default_target)) > 24 and root.anchor:
         return Path(root.anchor) / ".fn-gguf"
     return default_target
 
@@ -487,7 +491,7 @@ def _launcher_needs_npm_ci(launcher_dir: Path) -> bool:
 
 def _find_llvm_objdump(which_fn: Callable[[str], str | None] = shutil.which) -> str | None:
     objdump = which_fn("llvm-objdump") or which_fn("llvm-objdump.exe")
-    if objdump is None and os.name == "nt":
+    if objdump is None and _is_windows():
         default_objdump = Path(r"C:\Program Files\LLVM\bin\llvm-objdump.exe")
         if default_objdump.is_file():
             objdump = str(default_objdump)
@@ -679,9 +683,11 @@ def _find_gguf_out_dirs(build_roots: Sequence[Path]) -> tuple[Path | None, Path 
     return None, None, None
 
 
-def _win_to_wsl_path(path: Path) -> str:
+def _win_to_wsl_path(path: Path | PureWindowsPath) -> str:
     """Convert an absolute Windows drive path (`D:\\foo\\bar`) to its WSL mount path (`/mnt/d/foo/bar`)."""
-    raw = str(path.resolve())
+    raw = str(path)
+    if _is_windows() or not (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        raw = str(path.resolve())
     if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
         drive = raw[0].lower()
         rest = raw[2:].replace("\\", "/").lstrip("/")
@@ -1005,7 +1011,7 @@ def build_artifacts(
     gguf_manifest = root / "crates" / "gguf-runtime" / "Cargo.toml"
     if gguf_manifest.is_file():
         has_vulkan = bool(os.environ.get("VULKAN_SDK") or which_fn("glslc"))
-        has_ninja = os.name == "nt" and has_vulkan and bool(which_fn("ninja") or which_fn("ninja.exe"))
+        has_ninja = _is_windows() and has_vulkan and bool(which_fn("ninja") or which_fn("ninja.exe"))
         cpu_only_fallback = False
         gguf_target = _gguf_target_dir(root)
         gguf_base_cmd = [
@@ -1022,7 +1028,7 @@ def build_artifacts(
             gguf_cmd.extend(["--features", "vulkan"])
             if has_ninja:
                 gguf_env["CMAKE_GENERATOR"] = "Ninja"
-            elif os.name == "nt":
+            elif _is_windows():
                 gguf_cmd.extend(["-j", "1"])
                 gguf_env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
         try:
