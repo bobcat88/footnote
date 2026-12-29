@@ -43,6 +43,10 @@ const SCRUB_GIT_ENV: &[&str] = &[
     "GIT_CONFIG_SYSTEM",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
 
 pub(super) struct GitFacts {
@@ -124,7 +128,11 @@ fn validate_git_entry(root: &Path) -> GitEntryState {
         return GitEntryState::Invalid;
     }
     if meta.is_dir() {
-        return GitEntryState::Valid;
+        return if commondir_is_safe(&git_entry) {
+            GitEntryState::Valid
+        } else {
+            GitEntryState::Invalid
+        };
     }
     if !meta.is_file() || meta.len() > GITFILE_MAX_BYTES {
         return GitEntryState::Invalid;
@@ -465,5 +473,32 @@ mod tests {
             validate_git_entry(&linked_repo),
             GitEntryState::Invalid
         ));
+    }
+
+    #[test]
+    fn validate_git_entry_checks_commondir_for_regular_git_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let git_dir = repo.join(".git");
+        let common = dir.path().join("common");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&common).unwrap();
+
+        // Regular .git directory without commondir is valid.
+        assert!(matches!(validate_git_entry(&repo), GitEntryState::Valid));
+
+        // Regular .git directory with valid commondir is valid.
+        std::fs::write(git_dir.join("commondir"), "../../common\n").unwrap();
+        assert!(matches!(validate_git_entry(&repo), GitEntryState::Valid));
+
+        // Regular .git directory with unsafe UNC/device commondir is rejected.
+        std::fs::write(git_dir.join("commondir"), r"\\server\share\common").unwrap();
+        assert!(matches!(validate_git_entry(&repo), GitEntryState::Invalid));
+
+        // Regular .git directory with symlink/junction commondir target is rejected.
+        let linked_common = dir.path().join("linked-common");
+        make_dir_link(&common, &linked_common);
+        std::fs::write(git_dir.join("commondir"), "../../linked-common\n").unwrap();
+        assert!(matches!(validate_git_entry(&repo), GitEntryState::Invalid));
     }
 }

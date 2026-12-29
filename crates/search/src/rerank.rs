@@ -397,9 +397,15 @@ pub fn unload() -> usize {
 }
 
 fn read_verified_file(model_dir: &Path, m: &ModelManifest, name: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
     let path = model_dir.join(name);
     footnote_core::no_links(&path)?;
-    let bytes = std::fs::read(&path).with_context(|| format!("read {name}"))?;
+    let mut file =
+        footnote_core::state::open_regular_read(&path).with_context(|| format!("read {name}"))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read {name}"))?;
     let expected = m
         .file_hash(name)
         .with_context(|| format!("reranker manifest lists no sha256 for {name}"))?;
@@ -630,6 +636,18 @@ fn recover_gguf_on_cpu(
     )
 }
 
+#[cfg(feature = "llama")]
+fn check_gguf_runtime_policy() -> Result<()> {
+    footnote_core::plugin_verify::check_plugin_policy(crate::llama::RUNTIME_PLUGIN_ID).map_err(
+        |refusal| {
+            anyhow!(
+                "plugin {} is refused: {refusal}",
+                crate::llama::RUNTIME_PLUGIN_ID
+            )
+        },
+    )
+}
+
 /// Score `(query, doc)` pairs with the configured reranker and return raw logits, truncation flags,
 /// and timing/device metadata.
 pub fn score_pairs(
@@ -694,17 +712,23 @@ pub fn score_pairs(
                     Err(e) => return Err(e),
                 },
                 #[cfg(feature = "llama")]
-                Backend::Gguf { model, on_gpu, .. } => match model.rank_many(query, docs) {
-                    Ok((l, c)) => Ok((l, c, entry.device.clone())),
-                    Err(e) if *on_gpu => Err(Some(e)),
-                    Err(e) => return Err(e),
-                },
+                Backend::Gguf { model, on_gpu, .. } => {
+                    if let Err(e) = check_gguf_runtime_policy() {
+                        return Err(e);
+                    }
+                    match model.rank_many(query, docs) {
+                        Ok((l, c)) => Ok((l, c, entry.device.clone())),
+                        Err(e) if *on_gpu => Err(Some(e)),
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         };
         match run {
             Ok(done) => done,
             #[cfg(feature = "llama")]
             Err(Some(e)) => {
+                check_gguf_runtime_policy()?;
                 let (l, c) = recover_gguf_on_cpu(map, &canon_dir, query, docs, e)?;
                 (l, c, "cpu".into())
             }

@@ -110,12 +110,23 @@ pub fn remove_hash_sidecar(path: &Path) {
     let _ = std::fs::remove_file(sidecar);
 }
 
+fn is_versioned_so_name(lower: &str) -> bool {
+    let Some((_, rest)) = lower.rsplit_once(".so.") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && rest.bytes().any(|b| b.is_ascii_digit())
+}
+
 /// Returns `true` when `name` matches a shared library name for a target with `dll_suffix`
-/// (case-insensitively), and also matches `.so` / `.so.*` when `is_unix` is `true`.
+/// (case-insensitively), and also matches `.so` / versioned `.so.<digits[.digits...]>` SONAMEs
+/// when `is_unix` is `true`.
 #[must_use]
 pub fn is_shared_lib_name(name: &str, dll_suffix: &str, is_unix: bool) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(dll_suffix) || (is_unix && (lower.ends_with(".so") || lower.contains(".so.")))
+    lower.ends_with(dll_suffix)
+        || (is_unix && (lower.ends_with(".so") || is_versioned_so_name(&lower)))
 }
 
 /// [`is_shared_lib_name`] for the host target's `DLL_SUFFIX` and Unix status.
@@ -716,6 +727,47 @@ mod tests {
             "DEMO{}",
             std::env::consts::DLL_SUFFIX.to_ascii_uppercase()
         )));
+    }
+
+    #[test]
+    fn shared_lib_name_matches_versioned_sonames_and_rejects_sidecars() {
+        // Versioned SONAMEs match on Unix.
+        for name in ["libfoo.so", "libfoo.so.1", "libfoo.so.1.2.3", "LIBFOO.SO.0"] {
+            assert!(
+                is_shared_lib_name(name, ".so", true),
+                "expected {name} to match on Unix"
+            );
+            assert!(
+                is_shared_lib_name(name, ".dylib", true),
+                "expected {name} to match on Unix with .dylib suffix"
+            );
+        }
+        // Versioned SONAMEs do not match when is_unix is false.
+        assert!(!is_shared_lib_name("libfoo.so.1", ".dll", false));
+        assert!(!is_shared_lib_name("libfoo.so.1.2.3", ".so", false));
+
+        // Sidecars, temp files, and malformed suffixes must not match.
+        for name in [
+            "libfoo.so.sha256",
+            "libfoo.so.part",
+            "libfoo.so.staged",
+            "libfoo.so.bak",
+            "libfoo.so.tmp",
+            "libfoo.so.1.sha256",
+            "libfoo.so.1.part",
+            "libfoo.so.",
+            "libfoo.so..",
+            "libfoo.so.1.so.sha256",
+        ] {
+            assert!(
+                !is_shared_lib_name(name, ".so", true),
+                "expected {name} to be rejected on Unix"
+            );
+            assert!(
+                !is_shared_lib_name(name, ".dylib", true),
+                "expected {name} to be rejected on Unix with .dylib suffix"
+            );
+        }
     }
 
     #[test]

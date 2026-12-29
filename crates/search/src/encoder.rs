@@ -181,7 +181,8 @@ pub(crate) fn verify_file_hash(path: &Path, expected: &str, name: &str) -> Resul
     use std::io::Read as _;
 
     footnote_core::no_links(path)?;
-    let mut file = std::fs::File::open(path).with_context(|| format!("read {name}"))?;
+    let mut file =
+        footnote_core::state::open_regular_read(path).with_context(|| format!("read {name}"))?;
     let mut digest = Sha256::new();
     let mut buf = [0_u8; 64 * 1024];
     loop {
@@ -212,9 +213,15 @@ fn verify_file_streaming(model: &Path, m: &ModelManifest, name: &str) -> Result<
 
 /// One model file, hashed against the manifest; the bytes that were hashed.
 fn verified_file(model: &Path, m: &ModelManifest, name: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
     let path = model.join(name);
     footnote_core::no_links(&path)?;
-    let bytes = std::fs::read(&path).with_context(|| format!("read {name}"))?;
+    let mut file =
+        footnote_core::state::open_regular_read(&path).with_context(|| format!("read {name}"))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read {name}"))?;
     let expected = &m
         .files
         .get(name)
@@ -315,7 +322,15 @@ impl LlamaSlots {
         let file = &self.file;
         self.gpu.open(
             || crate::llama::gpu_candidates().map_err(|e| format!("{e:#}")),
-            |d| load_verified_gpu(model_dir, file, m, d.index),
+            |d| {
+                let slot_name = format!("{} ({})", d.name, d.backend);
+                if let Some(why) = rocm_policy_refusal_for_slot(&slot_name, || {
+                    footnote_core::plugin_verify::check_plugin_policy("gpu-rocm")
+                }) {
+                    return Err(why.into());
+                }
+                load_verified_gpu(model_dir, file, m, d.index)
+            },
         );
         if let crate::device::Slot::On(_, name) = &self.gpu
             && let Some(why) = rocm_policy_refusal_for_slot(name, || {

@@ -221,12 +221,21 @@ fn contains_iban_with_label(text: &str, has_iban_label: bool) -> bool {
                     let next_group = &b[j + 1..next_end];
                     let next_has_lower = next_group.iter().any(|c| c.is_ascii_lowercase());
                     let next_has_digit = next_group.iter().any(|c| c.is_ascii_digit());
-                    if starts_upper {
-                        if next_has_lower {
+                    let label_bank_or_digits = has_iban_label
+                        && (next_has_digit
+                            || (stripped_len == 4
+                                && next_group.len() == 4
+                                && next_group.iter().all(u8::is_ascii_alphabetic)
+                                && b.get(next_end).is_some_and(|&c| c == b' ' || c == b'-')
+                                && b.get(next_end + 1).is_some_and(u8::is_ascii_digit)));
+                    if !label_bank_or_digits {
+                        if starts_upper {
+                            if next_has_lower {
+                                break;
+                            }
+                        } else if !next_has_digit {
                             break;
                         }
-                    } else if !next_has_digit {
-                        break;
                     }
                     j += 1;
                 } else {
@@ -883,6 +892,7 @@ mod secret_prefix_scan_parity {
                         c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.'
                     })
                     .collect();
+                let tok = tok.trim_end_matches('.');
                 let mut parts = tok.split('.');
                 if let (Some(p1), Some(p2), Some(p3), None) =
                     (parts.next(), parts.next(), parts.next(), parts.next())
@@ -1543,6 +1553,37 @@ mod keyword_boundaries {
             "1234567890abcdef1234567",
             "550e8400-e29b-41d4-a716-446655440000",
             "ab12cd34ef5678901234567890abcdef12345678",
+        ];
+        for input in negatives {
+            assert_eq!(
+                sensitive_content_reason(input),
+                None,
+                "expected clean for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sensitive_content_reason_detects_labeled_lowercase_and_mixed_case_ibans() {
+        let positives = [
+            "iban gb82 west 1234 5698 7654 32",
+            "iban GB82 west 1234 5698 7654 32",
+            "iban nl91 abna 0417 1643 00",
+            "iban NL91 abna 0417 1643 00",
+            "iban GB82 west1234 5698 7654 32",
+            "iban gb82 west-1234-5698-7654-32",
+        ];
+        for input in positives {
+            assert_eq!(
+                sensitive_content_reason(input),
+                Some("iban"),
+                "expected iban hit for {input:?}"
+            );
+        }
+
+        let negatives = [
+            "IBAN is AB12 and ref 1234567890",
+            "iban is ab12 and ref 1234567890",
         ];
         for input in negatives {
             assert_eq!(

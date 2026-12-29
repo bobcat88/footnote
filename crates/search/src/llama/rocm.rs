@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Read as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 
 const MANIFEST: &str = "manifest.json";
 const PIN: Option<&str> = option_env!("FOOTNOTE_ROCM_MANIFEST_SHA256");
@@ -55,10 +55,12 @@ fn open_pinned(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
+    let meta = file.metadata()?;
     ensure!(
-        file.metadata()?.is_file(),
+        !footnote_core::is_link_meta(&meta) && meta.is_file(),
         "{} is not a regular file",
         path.display()
     );

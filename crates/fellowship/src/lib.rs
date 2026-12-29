@@ -85,6 +85,11 @@ impl Ladders {
         let map: BTreeMap<String, Ladder> =
             serde_json::from_str(json).map_err(|e| e.to_string())?;
         for (provider, ladder) in &map {
+            if ladder.clients.iter().any(|c| c.trim().is_empty()) {
+                return Err(format!(
+                    "ladder `{provider}`: client entries must not be empty"
+                ));
+            }
             if ladder.models.windows(2).any(|w| w[0].tier > w[1].tier) {
                 return Err(format!(
                     "ladder `{provider}`: models must be ordered cheapest first"
@@ -142,6 +147,7 @@ impl Ladders {
             return Some(found(p, Source::Env));
         }
         manual
+            .map(str::trim)
             .filter(|m| *m != "auto" && !m.is_empty())
             .map(|m| found(m, Source::Manual))
     }
@@ -449,6 +455,29 @@ mod tests {
     fn unordered_ladder_is_rejected() {
         let bad = r#"{"x":{"models":[{"id":"big","tier":"reasoning"},{"id":"small","tier":"mechanical"}]}}"#;
         assert!(Ladders::from_json(bad).is_err());
+    }
+
+    #[test]
+    fn blank_client_entry_is_rejected() {
+        for bad in [
+            r#"{"x":{"clients":[""],"models":[]}}"#,
+            r#"{"x":{"clients":["   "],"models":[]}}"#,
+        ] {
+            let err = Ladders::from_json(bad).unwrap_err();
+            assert!(err.contains("client entries"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn manual_provider_is_trimmed() {
+        let l = Ladders::builtin();
+        let det = |m: Option<&str>| l.detect(None, || None, m).map(|d| (d.provider, d.source));
+        assert_eq!(
+            det(Some("  google  ")),
+            Some(("google".to_string(), Source::Manual))
+        );
+        assert_eq!(det(Some("  auto  ")), None);
+        assert_eq!(det(Some("   ")), None);
     }
 
     fn route(ladder: &[&str]) -> Route {

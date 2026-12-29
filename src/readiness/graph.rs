@@ -133,7 +133,7 @@ pub(super) fn query_code_graph_at(ctx: &Ctx, db: &Path) -> (&'static str, Findin
             }
             continue;
         }
-        let span = end_line - line + 1;
+        let span = end_line.saturating_sub(line).saturating_add(1);
         let ev = format!("{path}:{line}");
         if span > FUNCTION_LINES_LIMIT {
             return (
@@ -158,17 +158,6 @@ pub(super) fn query_code_graph_at(ctx: &Ctx, db: &Path) -> (&'static str, Findin
             ),
         );
     }
-    if let Some((ev, name, span)) = first_verified {
-        return (
-            "used",
-            Finding::pass(
-                Some(ev),
-                format!(
-                    "longest verified function `{name}` spans {span} lines (limit {FUNCTION_LINES_LIMIT})"
-                ),
-            ),
-        );
-    }
     if hash_cap_hit {
         return (
             "used",
@@ -176,6 +165,17 @@ pub(super) fn query_code_graph_at(ctx: &Ctx, db: &Path) -> (&'static str, Findin
                 None,
                 format!(
                     "code graph verification exceeded {MAX_GRAPH_HASHES} files without a verdict"
+                ),
+            ),
+        );
+    }
+    if let Some((ev, name, span)) = first_verified {
+        return (
+            "used",
+            Finding::pass(
+                Some(ev),
+                format!(
+                    "longest verified function `{name}` spans {span} lines (limit {FUNCTION_LINES_LIMIT})"
                 ),
             ),
         );
@@ -248,5 +248,88 @@ mod tests {
         assert_eq!(hash_regular_file(&ctx, "folder"), None);
         assert_eq!(hash_regular_file(&ctx, "huge.rs"), None);
         assert_eq!(hash_regular_file(&ctx, "linked/ext.rs"), None);
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn write_test_graph_db(db: &Path, rows: &[(&str, &str, &str, i64, i64)]) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL);
+             CREATE TABLE symbols (id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, line INTEGER, end_line INTEGER);",
+        )
+        .unwrap();
+        for (idx, (path, sha, name, line, end_line)) in rows.iter().enumerate() {
+            let file_id = i64::try_from(idx + 1).unwrap();
+            conn.execute(
+                "INSERT INTO files (id, path, sha256) VALUES (?1, ?2, ?3)",
+                rusqlite::params![file_id, path, sha],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO symbols (file_id, kind, name, line, end_line) VALUES (?1, 'function', ?2, ?3, ?4)",
+                rusqlite::params![file_id, name, line, end_line],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn query_code_graph_saturates_extreme_line_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let content = b"fn extreme() {}\n";
+        std::fs::write(repo.join("src/extreme.rs"), content).unwrap();
+        let sha = footnote_core::hash(content);
+        let db = dir.path().join("code.db");
+        write_test_graph_db(&db, &[("src/extreme.rs", &sha, "extreme", 1, i64::MAX)]);
+
+        let ctx = Ctx::open(&repo).unwrap();
+        let (status, finding) = query_code_graph_at(&ctx, &db);
+        assert_eq!(status, "used");
+        assert!(!finding.passed);
+        assert_eq!(finding.evidence.as_deref(), Some("src/extreme.rs:1"));
+        assert!(
+            finding.detail.contains(&i64::MAX.to_string()),
+            "unexpected detail: {}",
+            finding.detail
+        );
+    }
+
+    #[test]
+    fn query_code_graph_hash_cap_hit_fails_closed_with_verified_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let content = b"fn ok() {}\n";
+        let sha = footnote_core::hash(content);
+
+        let paths: Vec<String> = (0..=MAX_GRAPH_HASHES)
+            .map(|i| format!("src/f{i:03}.rs"))
+            .collect();
+        for rel in &paths {
+            std::fs::write(repo.join(rel), content).unwrap();
+        }
+        let rows: Vec<(&str, &str, &str, i64, i64)> = paths
+            .iter()
+            .map(|rel| (rel.as_str(), sha.as_str(), "ok", 1, 10))
+            .collect();
+        let db = dir.path().join("code.db");
+        write_test_graph_db(&db, &rows);
+
+        let ctx = Ctx::open(&repo).unwrap();
+        let (status, finding) = query_code_graph_at(&ctx, &db);
+        assert_eq!(status, "used");
+        assert!(
+            !finding.passed,
+            "hitting MAX_GRAPH_HASHES must not return a false PASS"
+        );
+        assert!(
+            finding
+                .detail
+                .contains(&format!("exceeded {MAX_GRAPH_HASHES} files")),
+            "unexpected detail: {}",
+            finding.detail
+        );
     }
 }

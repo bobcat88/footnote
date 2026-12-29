@@ -40,7 +40,11 @@ pub fn is_private_or_special_ip(ip: IpAddr) -> bool {
                     | [0x64, 0xff9b, 1, _, _, _] // NAT64 local-use prefix
                     | [0x100, 0, 0, 0, _, _]    // discard-only
                     | [0x2001, 0 | 0xdb8, _, _, _, _] // Teredo and documentation
+                    | [0x2001, 2, 0, _, _, _]   // benchmarking (2001:2::/48)
+                    | [0x2001, 0x10..=0x1f, _, _, _, _] // ORCHID (2001:10::/28)
+                    | [0x2001, 0x20..=0x2f, _, _, _, _] // ORCHIDv2 (2001:20::/28)
                     | [0x2002, _, _, _, _, _] // 6to4
+                    | [0x3fff, 0..=0x0fff, _, _, _, _] // documentation (3fff::/20)
             );
             v6.is_multicast() || unique_local || link_or_site_local || special
         }
@@ -65,13 +69,19 @@ pub fn resolved_ips_allowed(
     allow_loopback: bool,
 ) -> bool {
     let local = allow_loopback && host.is_some_and(loopback_name);
-    ips.into_iter().all(|ip| {
-        if local {
+    let mut saw_any = false;
+    for ip in ips {
+        saw_any = true;
+        let allowed = if local {
             ip.is_loopback()
         } else {
             !is_private_or_special_ip(ip)
+        };
+        if !allowed {
+            return false;
         }
-    })
+    }
+    saw_any
 }
 
 #[cfg(test)]
@@ -111,5 +121,39 @@ mod tests {
         ));
         assert!(!resolved_ips_allowed(None, [loop_v4], true));
         assert!(resolved_ips_allowed(None, [public_v4], false));
+        assert!(!resolved_ips_allowed(Some("example.com"), [], false));
+        assert!(!resolved_ips_allowed(Some("localhost"), [], true));
+        assert!(!resolved_ips_allowed(None, [], true));
+    }
+
+    #[test]
+    fn special_ipv6_benchmarking_orchid_and_doc_ranges_are_blocked() {
+        for special in [
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+            "2001:10::1",
+            "2001:1f:ffff::1",
+            "2001:20::1",
+            "2001:2f:ffff::1",
+            "3fff::1",
+            "3fff:0fff:ffff::1",
+        ] {
+            let Ok(ip) = special.parse::<IpAddr>() else {
+                panic!("invalid test IP: {special}");
+            };
+            assert!(is_private_or_special_ip(ip), "expected special: {special}");
+        }
+        for public in [
+            "2001:2:1::1",
+            "2001:f::1",
+            "2001:30::1",
+            "3fff:1000::1",
+            "2606:4700:4700::1111",
+        ] {
+            let Ok(ip) = public.parse::<IpAddr>() else {
+                panic!("invalid test IP: {public}");
+            };
+            assert!(!is_private_or_special_ip(ip), "expected public: {public}");
+        }
     }
 }
