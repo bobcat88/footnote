@@ -269,6 +269,17 @@ fn arity(fd: Node, src: &[u8]) -> (Option<usize>, Option<usize>) {
     }
 }
 
+/// Adjust a trailing array parameter declarator (`int[]` or `int[3]`) to a pointer (`int*`, `[dcl.fct]/5`).
+fn adjust_array_param(s: String) -> String {
+    if let Some(open) = s.rfind('[')
+        && s.ends_with(']')
+        && !s[open + 1..s.len() - 1].contains('[')
+    {
+        return format!("{}*", &s[..open]);
+    }
+    s
+}
+
 /// Compact type string of a parameter or variable declaration (`const char* x` -> `"constchar*"`).
 fn compact_param_type(p: Node, src: &[u8]) -> String {
     let mut end = p.end_byte();
@@ -283,9 +294,11 @@ fn compact_param_type(p: Node, src: &[u8]) -> String {
         at = nm.end_byte();
     }
     t.push_str(&String::from_utf8_lossy(&src[at..end.max(at)]));
-    t.chars()
+    let compact: String = t
+        .chars()
         .filter(|c| !c.is_whitespace() && *c != '=')
-        .collect()
+        .collect();
+    adjust_array_param(compact)
 }
 
 /// Compact type string of a declaration/field/parameter from its `type` node and declarator wrappers.
@@ -1804,6 +1817,111 @@ struct X {
                 (20, "(int&)".into()),
                 (21, "(int&)".into()),
                 (22, "(int&)".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn array_param_is_lvalue_ptr_and_sized_array_param_adjusts_end_to_end() {
+        let Some(lang) = crate::ts::cpp_plugin::language() else {
+            eprintln!("SKIP: lang-cpp plugin unavailable");
+            return;
+        };
+        let src = "\
+void f(int*&) {}
+void f(int*&&) {}
+void g(int[3]) {}
+void g(const void*) {}
+void h(int*) {}
+void h(const void*) {}
+void relay(int a[]) {
+    f(a);
+}
+void local() {
+    int a[3];
+    const int ca[3] = {1, 2, 3};
+    f(a);
+    g(a);
+    h(ca);
+}
+";
+        let mut parser = Parser::new();
+        parser.set_language(&lang).unwrap();
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let mut facts = FileFacts::default();
+        let mut fields = FxHashMap::default();
+        let mut field_names = FxHashSet::default();
+        let mut supers = FxHashMap::default();
+        extract(
+            tree.root_node(),
+            src.as_bytes(),
+            &mut facts,
+            &mut fields,
+            &mut field_names,
+            &mut supers,
+        );
+        let files = vec![("a.cpp".to_string(), crate::ts::Lang::Cpp, Vec::new())];
+        for d in &mut facts.defs {
+            d.file = 0;
+        }
+        let mut cpp = FxHashMap::default();
+        if let Some(f) = facts.cpp.take() {
+            cpp.insert(0, *f);
+        }
+        let calls = facts.calls;
+        let loaded = crate::ts::Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = crate::ts::Extracted {
+            defs: facts.defs,
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: field_names.into_iter().map(|(c, f)| (0, c, f)).collect(),
+            supers: supers.into_iter().map(|(k, v)| ((0, k), v)).collect(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        super::super::finish(&mut x.defs, &loaded.files);
+        let tables = crate::ts::resolve::Tables::new(&loaded, &x);
+        let ix = super::super::Index::new(&tables);
+        let seen = FxHashSet::default();
+        let mut got: Vec<(i32, String, String)> = calls
+            .into_iter()
+            .filter(|c| matches!(c.name.as_str(), "f" | "g" | "h"))
+            .map(|mut c| {
+                c.file = 0;
+                let hit = ix.targets(&c, &seen);
+                assert_eq!(
+                    hit.len(),
+                    1,
+                    "call {} at line {} did not resolve uniquely",
+                    c.name,
+                    c.range[0]
+                );
+                (c.range[0], c.name, x.defs[hit[0].0].overload.clone())
+            })
+            .collect();
+        got.sort_by_key(|(line, _, _)| *line);
+        assert_eq!(
+            got,
+            vec![
+                (7, "f".into(), "(int*&)".into()),
+                (12, "f".into(), "(int*&&)".into()),
+                (13, "g".into(), "(int*)".into()),
+                (14, "h".into(), "(constvoid*)".into()),
             ]
         );
     }
