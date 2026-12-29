@@ -838,6 +838,7 @@ publish:
         test -f "$f.sha256" -a -f "$f.sig" || { echo "no checksum or signature for $f"; exit 1; }
       done
       for f in target/distrib/*; do
+        test -f "$f" || continue
         case "$(basename "$f")" in *.sha256|*.sig|sha256.sum|*dist-manifest.json) continue ;; esac
         test -f "$f.sha256" -a -f "$f.sig" || { echo "no checksum or signature for $f"; exit 1; }
       done
