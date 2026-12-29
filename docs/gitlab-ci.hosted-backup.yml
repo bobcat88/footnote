@@ -296,7 +296,7 @@ build:windows:
   script:
     - |
       Save-Pinned $env:DIST_WINDOWS_URL $env:DIST_WINDOWS_SHA256 "$env:TEMP\dist.zip"
-      Expand-Archive "$env:TEMP\dist.zip" "$env:TEMP\dist"
+      Expand-Archive -Force "$env:TEMP\dist.zip" "$env:TEMP\dist"
       $env:PATH = "$env:TEMP\dist;$env:PATH"
     - |
       # dist writes into $CARGO_TARGET_DIR\distrib; it reads the hosting manifest from there too.
@@ -363,7 +363,7 @@ installer:windows:
       Write-Host "installer version $version"
     - |
       Save-Pinned $env:NODE_WINDOWS_URL $env:NODE_WINDOWS_SHA256 "$env:TEMP\node.zip"
-      Expand-Archive "$env:TEMP\node.zip" "$env:TEMP\node"
+      Expand-Archive -Force "$env:TEMP\node.zip" "$env:TEMP\node"
       $env:PATH = "$((Get-ChildItem "$env:TEMP\node" -Directory | Select-Object -First 1).FullName);$env:PATH"
       node --version
     - |
@@ -379,7 +379,7 @@ installer:windows:
       # Ninja avoids MSBuild's .tlog crash (MSB6003) and shader-generator install race inside llama.cpp's nested
       # vulkan-shaders-gen build on Windows Server runners.
       Save-Pinned $env:NINJA_WINDOWS_URL $env:NINJA_WINDOWS_SHA256 "$env:TEMP\ninja.zip"
-      Expand-Archive "$env:TEMP\ninja.zip" "$env:TEMP\ninja"
+      Expand-Archive -Force "$env:TEMP\ninja.zip" "$env:TEMP\ninja"
       if (-not (Test-Path "$env:TEMP\ninja\ninja.exe")) { throw 'Ninja: no ninja.exe' }
       $env:PATH = "$env:TEMP\ninja;$env:PATH"
       ninja --version
@@ -522,7 +522,7 @@ installer:windows:
       # A user's GPU driver installs the Vulkan loader (vulkan-1.dll); this runner has none, so the probe gets LunarG's,
       # beside the engine only. Never shipped.
       Save-Pinned $env:VULKAN_RT_URL $env:VULKAN_RT_SHA256 "$env:TEMP\vulkan-rt.zip"
-      Expand-Archive "$env:TEMP\vulkan-rt.zip" "$env:TEMP\vulkan-rt"
+      Expand-Archive -Force "$env:TEMP\vulkan-rt.zip" "$env:TEMP\vulkan-rt"
       Copy-Item (Get-ChildItem "$env:TEMP\vulkan-rt" -Recurse -Filter vulkan-1.dll | Where-Object { $_.Directory.Name -eq 'x64' }).FullName probe\
       # Since #388 the engine loads the module only with its recorded hash and an install receipt that matches this engine
       # (id, ABI, version, platform, SHA-256), as `footnote plugins install gpu-vulkan --yes` writes them.
