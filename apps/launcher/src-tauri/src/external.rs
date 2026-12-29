@@ -6,9 +6,12 @@ use crate::source_location;
 use crate::windows::{MAIN_ONLY, require_window};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
+#[cfg(windows)]
 use std::sync::OnceLock;
 
+#[cfg(any(windows, test))]
 pub(crate) fn is_url_target(s: &str) -> bool {
     let Some((scheme, _)) = s.split_once(':') else {
         return false;
@@ -48,7 +51,7 @@ pub(crate) fn normalize_windows_outside_target(target: &std::ffi::OsStr) -> std:
     std::ffi::OsString::from(stripped)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn resolve_windows_folder_target(folder: &std::path::Path) -> std::ffi::OsString {
     let resolved = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     normalize_windows_outside_target(resolved.as_os_str())

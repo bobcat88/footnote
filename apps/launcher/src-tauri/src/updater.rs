@@ -2,7 +2,9 @@
 // Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
 
 use crate::engine::{INSTALL, InstallState, run_footnote, stop_install_in};
-use crate::external::{WindowsSystemTool, paths_match};
+#[cfg(windows)]
+use crate::external::WindowsSystemTool;
+use crate::external::paths_match;
 use crate::hotkey::{HOTKEY_OPERATION_LOCK, disable_global_hotkey};
 use crate::memory_capture::{ensure_no_symlinks, launcher_state_dir, read_json_object_bounded};
 use crate::windows::{
@@ -10,6 +12,7 @@ use crate::windows::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;

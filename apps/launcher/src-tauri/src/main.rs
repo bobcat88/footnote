@@ -20,17 +20,20 @@ mod windows;
 
 #[cfg(test)]
 pub(crate) use allowlist::allowed;
+#[cfg(all(test, windows))]
+use engine::windows_engine_on_path;
 #[cfg(test)]
 use engine::{
     cancellable, daemon_result, decode_engine_output, engine as resolve_current_engine,
-    map_spawn_error, resolve_engine_path, windows_engine_on_path,
+    map_spawn_error, resolve_engine_path,
 };
 pub(crate) use engine::{model_name, plugin_name};
 #[cfg(test)]
 use external::{
-    CODEX_START, WindowsSystemTool, is_known_project_path, normalize_windows_outside_target,
-    paths_match, receipt_url, resolve_windows_folder_target,
+    CODEX_START, is_known_project_path, normalize_windows_outside_target, paths_match, receipt_url,
 };
+#[cfg(all(test, windows))]
+use external::{WindowsSystemTool, resolve_windows_folder_target};
 #[cfg(test)]
 pub(crate) use folders::allowed_browse_file;
 #[cfg(test)]
@@ -42,10 +45,12 @@ pub(crate) use hotkey::{
 #[cfg(test)]
 use hotkey::{build_hotkey_status, hotkey_error_message};
 pub(crate) use memory_capture::ensure_no_symlinks;
+#[cfg(all(test, windows))]
+use memory_capture::windows_program_data;
 #[cfg(test)]
 use memory_capture::{
     MAX_SETTINGS_BYTES, build_remember_payload, read_json_object_bounded, read_limited,
-    remember_memory_with, resolve_memory_settings_from, utc_date_from_secs, windows_program_data,
+    remember_memory_with, resolve_memory_settings_from, utc_date_from_secs,
 };
 pub(crate) use updater::restart_args;
 #[cfg(test)]
@@ -53,6 +58,8 @@ use updater::{
     CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV,
     build_installer_command_spec, installer_in_updates, prepare_installer_command_spec,
 };
+#[cfg(windows)]
+pub(crate) use windows::round_mini;
 #[cfg(test)]
 use windows::{
     ALL_WINDOWS, BoxRect, MAIN_ONLY, MAIN_OR_PALETTE, PALETTE_BLUR_GRACE, PALETTE_ONLY,
@@ -63,9 +70,9 @@ use windows::{
 };
 pub(crate) use windows::{
     MINI_DOCK, MINI_LAST_SNAP, PALETTE_SHOWN_AT, QUIT_REQUESTED, RESTART_REQUESTED, destroy_window,
-    dock_mini, has_pending_reveal, position_palette, request_quit, round_mini,
-    should_dismiss_palette_event, should_prevent_exit, should_snap_mini_moved, show,
-    show_palette_at, toggle_mini, tray_anchor, tray_only,
+    dock_mini, has_pending_reveal, position_palette, request_quit, should_dismiss_palette_event,
+    should_prevent_exit, should_snap_mini_moved, show, show_palette_at, toggle_mini, tray_anchor,
+    tray_only,
 };
 
 use std::process::Command;
@@ -277,13 +284,12 @@ mod tests {
         main_route_init_script, map_spawn_error, normalize_windows_outside_target,
         palette_position, plugin_name, prepare_installer_command_spec, receipt_url,
         register_pending_reveal_in, remember_memory_with, resolve_engine_path,
-        resolve_memory_settings_from, resolve_reopen_route, resolve_windows_folder_target,
-        sanitize_route, should_dismiss_palette_event, should_dismiss_palette_on_blur,
-        should_prevent_exit, should_redock_after_show, take_pending_reveal_in, tray_only,
-        utc_date_from_secs,
+        resolve_memory_settings_from, resolve_reopen_route, sanitize_route,
+        should_dismiss_palette_event, should_dismiss_palette_on_blur, should_prevent_exit,
+        should_redock_after_show, take_pending_reveal_in, tray_only, utc_date_from_secs,
     };
     #[cfg(windows)]
-    use super::{WindowsSystemTool, windows_engine_on_path};
+    use super::{WindowsSystemTool, resolve_windows_folder_target, windows_engine_on_path};
     use std::time::{Duration, Instant};
 
     #[test]

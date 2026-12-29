@@ -372,6 +372,7 @@ fn is_terminal_editor(program: &str) -> bool {
     )
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn is_cmd_shim(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -381,6 +382,7 @@ pub(crate) fn is_cmd_shim(path: &Path) -> bool {
 /// Resolve a bare program name through `pathext` on the absolute entries of `path_var`.
 /// Relative entries (including the current directory) are skipped so a planted file in the cwd never wins.
 /// Names that already contain a path separator are left to the OS.
+#[cfg(any(windows, test))]
 pub fn resolve_program_in(
     program: &str,
     path_var: &std::ffi::OsStr,
@@ -422,6 +424,7 @@ pub fn resolve_program_in(
 
 /// Build the `cmd.exe /d /s /c` tail for a `.cmd`/`.bat` shim. Every token is double-quoted, which makes
 /// `& | ^ ( ) !` and spaces literal. `"`, `%` and line breaks cannot be quoted safely for cmd, so they are refused.
+#[cfg(any(windows, test))]
 pub fn cmd_shim_command_line(shim: &Path, args: &[String]) -> Result<String, String> {
     let mut line = String::from("\"");
     for (i, tok) in std::iter::once(editor_path(shim))

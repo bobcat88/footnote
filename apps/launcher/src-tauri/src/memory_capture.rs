@@ -3,7 +3,9 @@
 
 use crate::allowlist::plain;
 use crate::engine::{decode_engine_output, engine, map_spawn_error};
-use crate::updater::{CREATE_NO_WINDOW, is_link};
+#[cfg(windows)]
+use crate::updater::CREATE_NO_WINDOW;
+use crate::updater::is_link;
 use crate::windows::{MAIN_OR_PALETTE, require_window};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
