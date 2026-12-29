@@ -50,6 +50,7 @@ impl FootnoteIgnore {
     }
 
     // Apply these exclusions separately so an explicit path or --glob cannot override them.
+    #[cfg(any(test, feature = "code"))]
     pub(crate) fn ignores(&mut self, path: &Path, is_dir: bool) -> bool {
         self.try_ignores(path, is_dir).unwrap_or(true)
     }

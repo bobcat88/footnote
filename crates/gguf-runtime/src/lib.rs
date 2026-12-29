@@ -1374,6 +1374,9 @@ mod tests {
 
         let over_isize = isize::MAX as usize / std::mem::size_of::<f32>() + 1;
         let mut buf = [0u32; 4];
+        // SAFETY: `buf` is a live 16-byte stack allocation, so byte offset 1 stays strictly
+        // within it; the misaligned `*mut f32` is never dereferenced and is only rejected by
+        // `raw_slice`/`raw_slice_mut`.
         let misaligned = unsafe { buf.as_mut_ptr().cast::<u8>().add(1) }.cast::<f32>();
         let aligned = [1.0f32, 2.0f32];
         let mut aligned_mut = [0.0f32; 2];
