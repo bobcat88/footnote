@@ -5,11 +5,16 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
-## [Unreleased]
+## [0.49.0] - 2026-12-29
 
 ### Added
 
-- **No more guessed time limits in Claude Code:** a limit the agent picks below your own `BASH_DEFAULT_TIMEOUT_MS` no longer cuts a command short, and a second check on a background command that still runs is answered once with how to wait for it (#1168).
+- **No more guessed time limits in Claude Code:** a limit the agent picks below your own `BASH_DEFAULT_TIMEOUT_MS` no longer cuts a command short, and a second check on a background command that still runs is answered once with how to wait for it (#1168, !880).
+
+### Fixed
+
+- **Waves 15–16 reliability and security fixes:** 60 fixes across core redaction, memory health/personal store, search lexical WAL replacement safety and embedding generation retry handling, `tsconfig` `extends` traversal budget, plugins, MCP, daemon, and launcher (!886).
+- **Persistent Windows runner fixes:** passes `-Force` to `Expand-Archive` in CI and falls back to `Environment.GetFolderPath` when `LOCALAPPDATA`/`APPDATA` are unset under `LocalSystem` in `installer/smoke-test.ps1` (!898).
 
 ## [0.48.0] - 2026-12-29
 
