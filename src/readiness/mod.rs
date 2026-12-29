@@ -15,6 +15,7 @@ use serde::Serialize;
 use std::path::Path;
 
 use self::ctx::{Ctx, display_root};
+pub(crate) use self::git::is_unc_or_device_path;
 use self::render::render_text;
 
 const SCHEMA_VERSION: u32 = 1;

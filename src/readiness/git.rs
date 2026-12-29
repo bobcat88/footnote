@@ -84,7 +84,7 @@ enum GitEntryState {
 }
 
 #[must_use]
-pub(super) fn is_unc_or_device_path(raw: &str) -> bool {
+pub(crate) fn is_unc_or_device_path(raw: &str) -> bool {
     let b = raw.as_bytes();
     let starts_two_seps =
         b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/');

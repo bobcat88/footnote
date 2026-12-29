@@ -193,7 +193,9 @@ pub(super) fn hook_decision_in(
     } else {
         return (Error("missing-command"), None);
     };
-    if let Some(reason) = too_long_for_claude_windows_bash(cmd_str, agent, tool) {
+    let refusal = too_long_for_claude_windows_bash(cmd_str, agent, tool)
+        .or_else(|| second_look_in(state, event, cmd_str, agent, tool));
+    if let Some(reason) = refusal {
         return (
             Rewrite(json!({"hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -203,12 +205,31 @@ pub(super) fn hook_decision_in(
             logged_program(cmd_str),
         );
     }
+    let mut updated = input.clone();
+    let timeout_dropped = agent == "claude-code"
+        && tool.eq_ignore_ascii_case("bash")
+        && drop_guessed_timeout(&mut updated);
+    // Claude Code (#546): `updatedInput` with no `permissionDecision`, so the user's allow/ask/deny rules and prompts
+    // still decide on the rewritten command. An `allow` here would skip the prompt for `git push --force`, `gh pr merge`.
+    let claude_rewrite = |updated: &serde_json::Map<String, Value>| {
+        Rewrite(json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "updatedInput": updated,
+        }}))
+    };
+    let command_unchanged = |reason| {
+        if timeout_dropped {
+            claude_rewrite(&updated)
+        } else {
+            Pass(reason)
+        }
+    };
     // Codex (#573) sends `turn_id`. It names its tool `Bash` but runs PowerShell on Windows, and its shell's PATH can
     // lack `footnote` even when this hook's has it, so it always gets the full path.
     let shell = shell_for_agent(agent, tool);
     let points = match rewrite_points(cmd_str, shell) {
         Ok(points) => points,
-        Err(reason) => return (Pass(reason), logged_program(cmd_str)),
+        Err(reason) => return (command_unchanged(reason), logged_program(cmd_str)),
     };
     // #546 / #576: verified against codex-cli 0.174.0 (2026-12-09): Codex still rejects `PreToolUse` `updatedInput`
     // without `permissionDecision: "allow"` and rejects `permissionDecision: "ask"`, `PermissionRequest` fails closed on
@@ -235,7 +256,7 @@ pub(super) fn hook_decision_in(
         render_rewrite(cmd_str, &bin_cmd, points)
     };
     if quoted_len(&rewritten) > REWRITE_MAX_LEN {
-        return (Pass("too-long"), logged_program(cmd_str));
+        return (command_unchanged("too-long"), logged_program(cmd_str));
     }
     if agent == "antigravity" {
         // Antigravity PreToolUse contract: shallow merge into `toolCall.args` via `overwrite`. It treats a missing
@@ -250,19 +271,8 @@ pub(super) fn hook_decision_in(
             program,
         );
     }
-    // Claude Code (#546): `updatedInput` with no `permissionDecision`, so the user's allow/ask/deny rules and prompts
-    // still decide on the rewritten command. An `allow` here would skip the prompt for `git push --force`, `gh pr merge`.
-    let mut updated = input.clone();
     updated.insert(cmd_key.to_string(), json!(rewritten));
-    (
-        Rewrite(json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "updatedInput": updated,
-            }
-        })),
-        program,
-    )
+    (claude_rewrite(&updated), program)
 }
 
 pub(super) const SHELL_TOOLS: &[&str] = crate::usage::REWRITE_SHELL_TOOLS;

@@ -76,6 +76,7 @@ mod runner;
 mod search;
 mod store;
 mod tabular;
+mod wait;
 use self::cbuild::*;
 pub use self::classify::*;
 pub use self::config::*;
@@ -90,6 +91,7 @@ pub use self::runner::*;
 use self::search::*;
 pub use self::store::*;
 pub use self::tabular::*;
+use self::wait::*;
 /// #328: the test-runner summary never states a number the raw output did not print.
 #[cfg(test)]
 mod test_count_tests;

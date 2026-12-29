@@ -5,6 +5,12 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+
+- **No more guessed time limits in Claude Code:** a limit the agent picks below your own `BASH_DEFAULT_TIMEOUT_MS` no longer cuts a command short, and a second check on a background command that still runs is answered once with how to wait for it (#1168).
+
 ## [0.48.0] - 2026-12-29
 
 ### Added
