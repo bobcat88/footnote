@@ -486,13 +486,22 @@ impl<'a> Index<'a> {
     fn score_arg_param(arg: &str, param: &str, lvalue: Option<bool>) -> i32 {
         let a_raw = Self::norm_ty(arg);
         let a_decayed: String;
-        let a = if let Some(elem) = a_raw.strip_suffix("[]") {
+        let (a, eff_lvalue) = if let Some(elem) = a_raw.strip_suffix("[]") {
             a_decayed = format!("{elem}*");
-            a_decayed.as_str()
+            // Array-to-pointer decay yields a prvalue pointer.
+            (a_decayed.as_str(), Some(false))
         } else {
-            a_raw
+            (a_raw, lvalue)
         };
-        let p = Self::norm_ty(param);
+        let p_raw = Self::norm_ty(param);
+        let p_decayed: String;
+        let p = if let Some(elem) = p_raw.strip_suffix("[]") {
+            p_decayed = format!("{elem}*");
+            // Array parameter adjusts to pointer parameter.
+            p_decayed.as_str()
+        } else {
+            p_raw
+        };
         let p_no_ref = p
             .strip_suffix("&&")
             .or_else(|| p.strip_suffix('&'))
@@ -506,7 +515,11 @@ impl<'a> Index<'a> {
         let is_const_ref = is_lvalue_ref && Self::is_const_ty(p_no_ref);
         let a_is_lvalue_ref = a.ends_with('&') && !a.ends_with("&&");
         let a_is_const = Self::is_const_ty(a_no_ref);
-        let known_lvalue = if a_is_lvalue_ref { Some(true) } else { lvalue };
+        let known_lvalue = if a_is_lvalue_ref {
+            Some(true)
+        } else {
+            eff_lvalue
+        };
         if is_lvalue_ref && !is_const_ref && (a_is_const || known_lvalue != Some(true)) {
             return -10;
         }
@@ -518,19 +531,29 @@ impl<'a> Index<'a> {
         }
         let p_base = Self::norm_ty(p_no_ref);
         let a_base = Self::norm_ty(a_no_ref);
+        // Never allow dropping pointee constness (`const T*` -> `T*`).
+        if let (Some(ai), Some(pi)) = (a_base.strip_suffix('*'), p_base.strip_suffix('*'))
+            && ai.starts_with("const")
+            && !pi.starts_with("const")
+        {
+            return -10;
+        }
         let p_val = p_base.strip_prefix("const").unwrap_or(p_base);
         let a_val = a_base.strip_prefix("const").unwrap_or(a_base);
         if a_val == p_val {
             // A known mutable lvalue prefers `T&` over `const T&` ([over.ics.rank]/3.2.6).
-            if is_const_ref && !a_is_const && lvalue == Some(true) {
+            if is_const_ref && !a_is_const && eff_lvalue == Some(true) {
                 return 2;
             }
             return 3;
         }
-        // `char*` -> `constchar*` or `T*` -> `constT*`
+        // `char*` -> `constchar*` or `T*` -> `constT*` / `void*` / `constvoid*`
         if let (Some(ai), Some(pi)) = (a.strip_suffix('*'), p.strip_suffix('*')) {
             if ai == pi || pi.strip_prefix("const") == Some(ai) {
                 return 2;
+            }
+            if pi == "constvoid" || (pi == "void" && !ai.starts_with("const")) {
+                return 1;
             }
             if a != "nullptr" {
                 return -10;
@@ -1805,7 +1828,18 @@ mod tests {
         );
         assert_eq!(
             Index::score_arg_param("constint[]", "int*", Some(true)),
-            Index::score_arg_param("constint*", "int*", Some(true))
+            -10
+        );
+        // Decayed array is a prvalue pointer: prefers `int*&&` over `int*&`.
+        assert_eq!(Index::score_arg_param("int[]", "int*&", Some(true)), -10);
+        assert_eq!(Index::score_arg_param("int[]", "int*&&", Some(true)), 3);
+        // Array parameter adjusts to pointer: `int[]` beats `constint*`.
+        assert_eq!(Index::score_arg_param("int[]", "int[]", Some(true)), 4);
+        assert_eq!(Index::score_arg_param("int[]", "constint*", Some(true)), 3);
+        // `const int[3]` converts to `const void*` and never drops const to `int*`.
+        assert_eq!(
+            Index::score_arg_param("constint[]", "constvoid*", Some(true)),
+            1
         );
     }
 }
