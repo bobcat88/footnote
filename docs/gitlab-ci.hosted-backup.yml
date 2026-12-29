@@ -204,6 +204,13 @@ default:
         if ($p.ExitCode) { throw "LLVM install: exit $($p.ExitCode)" }
       }
       if (-not (Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw "no libclang.dll in $env:LIBCLANG_PATH" }
+  after_script:
+    - |
+      if ($env:CI_JOB_ID -match '^\d+$') {
+        foreach ($d in @("C:\t-$env:CI_JOB_ID", "C:\tl-$env:CI_JOB_ID", "C:\VulkanSDK-$env:CI_JOB_ID")) {
+          if (Test-Path $d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+      }
 
 # --- Merge requests: the one cheap check ------------------------------------------------------------------------------------
 
