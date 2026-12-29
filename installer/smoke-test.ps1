@@ -8,8 +8,10 @@ param(
     [switch] $KeepInstalled
 )
 $ErrorActionPreference = 'Stop'
-$app = Join-Path $env:LOCALAPPDATA 'Programs\footnote'
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Footnote.lnk'
+$localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
+$appData = if ($env:APPDATA) { $env:APPDATA } else { [Environment]::GetFolderPath('ApplicationData') }
+$app = Join-Path $localAppData 'Programs\footnote'
+$startMenu = Join-Path $appData 'Microsoft\Windows\Start Menu\Programs\Footnote.lnk'
 $desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Footnote.lnk'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $failures = [System.Collections.Generic.List[string]]::new()
