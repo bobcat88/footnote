@@ -485,7 +485,9 @@ impl<'a> Index<'a> {
 
     fn strip_array_suffix(t: &str) -> Option<&str> {
         let open = t.rfind('[')?;
-        (t.ends_with(']') && !t[open + 1..t.len() - 1].contains('[')).then_some(&t[..open])
+        let prefix = &t[..open];
+        (t.ends_with(']') && !t[open + 1..t.len() - 1].contains('[') && !prefix.ends_with(')'))
+            .then_some(prefix)
     }
 
     fn score_arg_param(arg: &str, param: &str, lvalue: Option<bool>) -> i32 {

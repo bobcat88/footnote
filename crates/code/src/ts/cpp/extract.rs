@@ -269,11 +269,13 @@ fn arity(fd: Node, src: &[u8]) -> (Option<usize>, Option<usize>) {
     }
 }
 
-/// Adjust a trailing array parameter declarator (`int[]` or `int[3]`) to a pointer (`int*`, `[dcl.fct]/5`).
+/// Adjust a plain top-level array parameter declarator (`int[]` or `int[3]`) to a pointer (`int*`, `[dcl.fct]/5`),
+/// preserving parenthesized reference/pointer-to-array bounds such as `int(&)[3]` and `int(*)[3]`.
 fn adjust_array_param(s: String) -> String {
     if let Some(open) = s.rfind('[')
         && s.ends_with(']')
         && !s[open + 1..s.len() - 1].contains('[')
+        && !s[..open].ends_with(')')
     {
         return format!("{}*", &s[..open]);
     }
@@ -1830,6 +1832,8 @@ struct X {
         let src = "\
 void f(int*&) {}
 void f(int*&&) {}
+void ref_arr(int (&a)[3]) {}
+void ref_arr(int (&a)[4]) {}
 void g(int[3]) {}
 void g(const void*) {}
 void h(int*) {}
@@ -1915,13 +1919,23 @@ void local() {
             })
             .collect();
         got.sort_by_key(|(line, _, _)| *line);
+        let ref_arr_ovs: Vec<String> = x
+            .defs
+            .iter()
+            .filter(|d| d.name == "ref_arr")
+            .map(|d| d.overload.clone())
+            .collect();
+        assert_eq!(
+            ref_arr_ovs,
+            vec!["(int(&)[3])".to_string(), "(int(&)[4])".to_string()]
+        );
         assert_eq!(
             got,
             vec![
-                (7, "f".into(), "(int*&)".into()),
-                (12, "f".into(), "(int*&&)".into()),
-                (13, "g".into(), "(int*)".into()),
-                (14, "h".into(), "(constvoid*)".into()),
+                (9, "f".into(), "(int*&)".into()),
+                (14, "f".into(), "(int*&&)".into()),
+                (15, "g".into(), "(int*)".into()),
+                (16, "h".into(), "(constvoid*)".into()),
             ]
         );
     }
