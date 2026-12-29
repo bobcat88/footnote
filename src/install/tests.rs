@@ -2268,6 +2268,92 @@ fn find_dsh_block_refuses_modified_block_followed_by_other_plugin() {
     assert_eq!(std::fs::read_to_string(&patch).unwrap(), sibling_block);
 }
 
+#[cfg(feature = "memory")]
+#[test]
+fn find_dsh_block_checks_exact_fields_and_trailing_siblings() {
+    let valid = dsh_block(
+        Path::new("/home/u/.dsh/footnote-memory-hooks.json"),
+        Path::new("/usr/bin/footnote"),
+        Path::new("/home/u/memory.db"),
+        Path::new("/home/u"),
+    )
+    .unwrap();
+    let with_next_top_level = format!("{valid}\n# next section\n- insert:\n    - id: other\n");
+    assert_eq!(
+        find_dsh_block(&with_next_top_level, DSH_MARKER, DSH_TAIL),
+        Some((0, valid.len()))
+    );
+
+    // (a) Sibling plugin appended right after the emitted tail inside Footnote's `- insert:` list.
+    let trailing_sibling = format!(
+        "{valid}    - id: user-sibling-plugin\n      name: \"@example/user-plugin\"\n      config:\n        enabled: true\n"
+    );
+    assert_eq!(
+        find_dsh_block(&trailing_sibling, DSH_MARKER, DSH_TAIL),
+        None
+    );
+
+    let trailing_sibling_after_comment =
+        format!("{valid}\n  # user entry\n    - id: user-sibling-plugin\n");
+    assert_eq!(
+        find_dsh_block(&trailing_sibling_after_comment, DSH_MARKER, DSH_TAIL),
+        None
+    );
+
+    // Extra config key nested deeper under the emitted tail.
+    let trailing_config_key = format!("{valid}        autoApprove: true\n");
+    assert_eq!(
+        find_dsh_block(&trailing_config_key, DSH_MARKER, DSH_TAIL),
+        None
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let patch = dir.path().join(".dsh/profiles/desktop/cordis.patch.yml");
+    std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+    std::fs::write(&patch, &trailing_sibling).unwrap();
+    let err = upsert_dsh_block(&patch, DSH_MARKER, DSH_TAIL, "replacement\n", false).unwrap_err();
+    assert!(
+        err.to_string().contains("incomplete Footnote block"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&patch).unwrap(), trailing_sibling);
+    let err = uninstall_memory_in(dir.path(), false).unwrap_err();
+    assert!(
+        err.to_string().contains("incomplete Footnote block"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&patch).unwrap(), trailing_sibling);
+
+    // (b) Modified, missing, reordered, or malformed config keys/values are rejected.
+    let bad_blocks = [
+        valid.replace("env: {}", "env: { FOO: \"bar\" }"),
+        valid.replace("toolCallTimeoutMs: 60000", "toolCallTimeoutMs: 120000"),
+        valid.replace("closeTimeoutMs: 5000", "closeTimeoutMs: 1000"),
+        valid.replace("expandTemplates: false", "expandTemplates: true"),
+        valid.replace("        env: {}\n", ""),
+        valid.replace(
+            "        env: {}\n        cwd: \"/home/u\"\n",
+            "        cwd: \"/home/u\"\n        env: {}\n",
+        ),
+        valid.replace(
+            "configPath: \"/home/u/.dsh/footnote-memory-hooks.json\"",
+            "configPath: /home/u/.dsh/footnote-memory-hooks.json",
+        ),
+        valid.replace(
+            "command: \"/usr/bin/footnote\"",
+            "command: \"/usr/bin/footnote\" # keep",
+        ),
+        valid.replace(
+            "args: [\"--db\", \"/home/u/memory.db\", \"mcp\"]",
+            "args: [\"--db\", \"/home/u/memory.db\", \"--extra\", \"mcp\"]",
+        ),
+        valid.replace("cwd: \"/home/u\"", "cwd: \"/home/u\" extra"),
+    ];
+    for bad in &bad_blocks {
+        assert_eq!(find_dsh_block(bad, DSH_MARKER, DSH_TAIL), None, "{bad}");
+    }
+}
+
 #[test]
 fn codex_server_tracks_multiline_nested_toml_arrays() {
     let dir = tempfile::tempdir().unwrap();

@@ -72,138 +72,107 @@ fn has_dsh_marker(text: &str, marker: &str) -> bool {
 
 #[cfg(feature = "memory")]
 pub(super) fn find_dsh_block(text: &str, marker: &str, tail: &str) -> Option<(usize, usize)> {
-    let m = marker.trim_end_matches(['\r', '\n']);
-    let t = tail.trim_end_matches(['\r', '\n']);
-    let hooks_id = format!("- id: {MEMORY_SERVER}-hooks");
-    let mcp_id = format!("- id: {MEMORY_SERVER}-mcp");
-    let mcp_server = format!("serverName: {MEMORY_SERVER}");
-    const HOOKS_NAME: &str = "name: \"@deepseek-ai/dsh-hooks-claude-code\"";
-    const MCP_NAME: &str = "name: \"@deepseek-ai/dsh-mcp-client\"";
-    const MCP_CONFIG_KEYS: [&str; 7] = [
-        "command: ",
-        "args: ",
-        "env: ",
-        "cwd: ",
-        "toolCallTimeoutMs: ",
-        "closeTimeoutMs: ",
-        "expandTemplates: ",
-    ];
-    fn split_indent(line: &str) -> (&str, &str) {
-        let len = line.len() - line.trim_start_matches([' ', '\t']).len();
-        (&line[..len], line[len..].trim_end_matches([' ', '\t']))
-    }
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum State {
-        Before,
-        Insert,
-        HooksId,
-        HooksName,
-        HooksConfig,
-        HooksConfigPath,
-        McpId,
-        McpName,
-        McpConfig,
-        McpFields,
-    }
-    let mut offset = 0usize;
-    let mut start = 0usize;
-    let mut state = State::Before;
-    let (mut item_indent, mut field_indent, mut cfg_indent) = ("", "", "");
-    let mut saw_transport = false;
-    let mut saw_server = false;
-    let mut seen_keys = [false; MCP_CONFIG_KEYS.len()];
-    for raw in text.split_inclusive('\n') {
+    fn strip_eol(raw: &str) -> &str {
         let line = raw.strip_suffix('\n').unwrap_or(raw);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let (indent, rest) = split_indent(line);
-        match state {
-            State::Before => {
-                if line == m {
-                    start = offset;
-                    state = State::Insert;
-                }
-            }
-            State::Insert => {
-                if indent.is_empty() && rest == "- insert:" {
-                    state = State::HooksId;
-                } else {
-                    return None;
-                }
-            }
-            State::HooksId => {
-                if indent.is_empty() || rest != hooks_id {
-                    return None;
-                }
-                item_indent = indent;
-                state = State::HooksName;
-            }
-            State::HooksName => {
-                if indent.len() <= item_indent.len()
-                    || !indent.starts_with(item_indent)
-                    || rest != HOOKS_NAME
+        line.strip_suffix('\r').unwrap_or(line)
+    }
+    fn parse_quoted_prefix(s: &str) -> Option<&str> {
+        let mut chars = s.char_indices();
+        if chars.next()?.1 != '"' {
+            return None;
+        }
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => return Some(&s[i + 1..]),
+                '\\' => match chars.next()?.1 {
+                    '"' | '\\' | 'n' | 'r' | 't' => {}
+                    'u' => {
+                        for _ in 0..4 {
+                            if !chars.next()?.1.is_ascii_hexdigit() {
+                                return None;
+                            }
+                        }
+                    }
+                    _ => return None,
+                },
+                c if c.is_control()
+                    || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}') =>
                 {
                     return None;
                 }
-                field_indent = indent;
-                state = State::HooksConfig;
-            }
-            State::HooksConfig => {
-                if indent != field_indent || rest != "config:" {
-                    return None;
-                }
-                state = State::HooksConfigPath;
-            }
-            State::HooksConfigPath => {
-                if indent.len() <= field_indent.len()
-                    || !indent.starts_with(field_indent)
-                    || !rest.starts_with("configPath: ")
-                {
-                    return None;
-                }
-                cfg_indent = indent;
-                state = State::McpId;
-            }
-            State::McpId => {
-                if indent != item_indent || rest != mcp_id {
-                    return None;
-                }
-                state = State::McpName;
-            }
-            State::McpName => {
-                if indent != field_indent || rest != MCP_NAME {
-                    return None;
-                }
-                state = State::McpConfig;
-            }
-            State::McpConfig => {
-                if indent != field_indent || rest != "config:" {
-                    return None;
-                }
-                state = State::McpFields;
-            }
-            State::McpFields => {
-                if indent != cfg_indent {
-                    return None;
-                }
-                if rest == t {
-                    return (saw_transport && saw_server).then_some((start, offset + raw.len()));
-                }
-                if rest == "transport: stdio" && !saw_transport {
-                    saw_transport = true;
-                } else if rest == mcp_server && !saw_server {
-                    saw_server = true;
-                } else if let Some(i) = MCP_CONFIG_KEYS.iter().position(|k| rest.starts_with(k))
-                    && !seen_keys[i]
-                {
-                    seen_keys[i] = true;
-                } else {
-                    return None;
-                }
+                _ => {}
             }
         }
-        offset += raw.len();
+        None
     }
-    None
+    fn is_quoted_scalar(s: &str) -> bool {
+        parse_quoted_prefix(s) == Some("")
+    }
+
+    let m = marker.trim_end_matches(['\r', '\n']);
+    let t = tail.trim_end_matches(['\r', '\n']);
+    let hooks_id = format!("    - id: {MEMORY_SERVER}-hooks");
+    let mcp_id = format!("    - id: {MEMORY_SERVER}-mcp");
+    let mcp_server = format!("        serverName: {MEMORY_SERVER}");
+    let tail_line = format!("        {t}");
+    let mut lines = text.split_inclusive('\n');
+    let mut offset = 0usize;
+    let start = loop {
+        let raw = lines.next()?;
+        let line_start = offset;
+        offset += raw.len();
+        if strip_eol(raw) == m {
+            break line_start;
+        }
+    };
+    let mut next_line = || {
+        let raw = lines.next()?;
+        offset += raw.len();
+        Some(strip_eol(raw))
+    };
+    if next_line()? != "- insert:"
+        || next_line()? != hooks_id
+        || next_line()? != "      name: \"@deepseek-ai/dsh-hooks-claude-code\""
+        || next_line()? != "      config:"
+        || !next_line()?
+            .strip_prefix("        configPath: ")
+            .is_some_and(is_quoted_scalar)
+        || next_line()? != mcp_id
+        || next_line()? != "      name: \"@deepseek-ai/dsh-mcp-client\""
+        || next_line()? != "      config:"
+        || next_line()? != "        transport: stdio"
+        || next_line()? != mcp_server
+        || !next_line()?
+            .strip_prefix("        command: ")
+            .is_some_and(is_quoted_scalar)
+        || next_line()?
+            .strip_prefix("        args: [\"--db\", ")
+            .and_then(parse_quoted_prefix)
+            != Some(", \"mcp\"]")
+        || next_line()? != "        env: {}"
+        || !next_line()?
+            .strip_prefix("        cwd: ")
+            .is_some_and(is_quoted_scalar)
+        || next_line()? != "        toolCallTimeoutMs: 60000"
+        || next_line()? != "        closeTimeoutMs: 5000"
+        || next_line()? != "        expandTemplates: false"
+        || next_line()? != tail_line
+    {
+        return None;
+    }
+    let end = offset;
+    for next_raw in lines {
+        let next = strip_eol(next_raw);
+        let trimmed = next.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if next.len() > trimmed.len() {
+            return None;
+        }
+        break;
+    }
+    Some((start, end))
 }
 
 #[cfg(feature = "memory")]

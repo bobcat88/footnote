@@ -2084,6 +2084,89 @@ class TestReleaseProvenance(unittest.TestCase):
             )
         self.assertEqual(bad_uploads, 1)
 
+    def test_github_publish_partial_sig_replacement_retries_only_outstanding_sigs(self) -> None:
+        a = self.put("a.sig", b"new-alpha-sig")
+        b = self.put("b.sig", b"new-beta-sig")
+        digests = {
+            "a.sig": "sha256:" + release_local.file_sha256(a),
+            "b.sig": "sha256:" + release_local.file_sha256(b),
+        }
+        remote_assets: dict[str, dict] = {
+            "a.sig": {"name": "a.sig", "state": "uploaded", "size": 3, "digest": "sha256:old-a"},
+            "b.sig": {"name": "b.sig", "state": "uploaded", "size": 3, "digest": "sha256:old-b"},
+        }
+        upload_batches: list[tuple[bool, list[str]]] = []
+        sleeps: list[float] = []
+
+        def runner(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, json.dumps({"isDraft": False, "assets": list(remote_assets.values())}))
+            if cmd[:3] == ["gh", "release", "upload"]:
+                has_clobber = "--clobber" in cmd
+                start = cmd.index("--clobber") + 1 if has_clobber else cmd.index(release_local.GITHUB_REPO) + 1
+                files = [Path(arg).name for arg in cmd[start:]]
+                upload_batches.append((has_clobber, files))
+                if len(upload_batches) == 1:
+                    # First replacement lands; second fails still holding the old digest.
+                    remote_assets["a.sig"] = {
+                        "name": "a.sig",
+                        "state": "uploaded",
+                        "size": len(b"new-alpha-sig"),
+                        "digest": digests["a.sig"],
+                    }
+                    return _ok(cmd, code=1, stderr="connection reset")
+                for name in files:
+                    data = b"new-alpha-sig" if name == "a.sig" else b"new-beta-sig"
+                    remote_assets[name] = {"name": name, "state": "uploaded", "size": len(data), "digest": digests[name]}
+                return _ok(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        release_local._publish_github_release(
+            self.tmp, "v1", [a, b], a, runner=runner, sleep_fn=sleeps.append, batch_size=2, max_attempts=3
+        )
+        self.assertEqual(upload_batches, [(True, ["a.sig", "b.sig"]), (True, ["b.sig"])])
+        self.assertEqual(sleeps, [2])
+
+        # Non-uploaded state or mismatched size must not be skipped as completed.
+        partial_remote: dict[str, dict] = {
+            "a.sig": {"name": "a.sig", "state": "uploaded", "size": 3, "digest": "sha256:old-a"},
+            "b.sig": {"name": "b.sig", "state": "uploaded", "size": 3, "digest": "sha256:old-b"},
+        }
+        partial_batches: list[tuple[bool, list[str]]] = []
+
+        def incomplete_runner(cmd, **kwargs):
+            if cmd[:3] == ["gh", "release", "view"]:
+                return _ok(cmd, json.dumps({"isDraft": False, "assets": list(partial_remote.values())}))
+            if cmd[:3] == ["gh", "release", "upload"]:
+                has_clobber = "--clobber" in cmd
+                start = cmd.index("--clobber") + 1 if has_clobber else cmd.index(release_local.GITHUB_REPO) + 1
+                files = [Path(arg).name for arg in cmd[start:]]
+                partial_batches.append((has_clobber, files))
+                if len(partial_batches) == 1:
+                    partial_remote["a.sig"] = {
+                        "name": "a.sig",
+                        "state": "starter",
+                        "size": len(b"new-alpha-sig"),
+                        "digest": digests["a.sig"],
+                    }
+                    partial_remote["b.sig"] = {
+                        "name": "b.sig",
+                        "state": "uploaded",
+                        "size": 1,
+                        "digest": digests["b.sig"],
+                    }
+                    return _ok(cmd, code=1, stderr="connection reset")
+                for name in files:
+                    data = b"new-alpha-sig" if name == "a.sig" else b"new-beta-sig"
+                    partial_remote[name] = {"name": name, "state": "uploaded", "size": len(data), "digest": digests[name]}
+                return _ok(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        release_local._publish_github_release(
+            self.tmp, "v1", [a, b], a, runner=incomplete_runner, sleep_fn=lambda _: None, batch_size=2, max_attempts=3
+        )
+        self.assertEqual(partial_batches, [(True, ["a.sig", "b.sig"]), (True, ["a.sig", "b.sig"])])
+
     def test_github_publish_refuses_overwrite_on_published_non_sig_and_missing_digest(self) -> None:
         asset = self.put("a.bin", b"content")
         sig = self.put("a.bin.sig", b"sig")

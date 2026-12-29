@@ -486,9 +486,6 @@ impl<'a> Index<'a> {
     fn score_arg_param(arg: &str, param: &str, lvalue: Option<bool>) -> i32 {
         let a = Self::norm_ty(arg);
         let p = Self::norm_ty(param);
-        if a == p {
-            return 4;
-        }
         let p_no_ref = p
             .strip_suffix("&&")
             .or_else(|| p.strip_suffix('&'))
@@ -508,6 +505,9 @@ impl<'a> Index<'a> {
         }
         if is_rvalue_ref && known_lvalue != Some(false) {
             return -10;
+        }
+        if a == p {
+            return 4;
         }
         let p_base = Self::norm_ty(p_no_ref);
         let a_base = Self::norm_ty(a_no_ref);
@@ -566,24 +566,12 @@ impl<'a> Index<'a> {
     /// Pick the unique best-matching overload from `cands` using recorded argument types at `c.range`.
     fn disambiguate_by_args(&self, cands: &[usize], c: &Call, scope: &str) -> Option<usize> {
         let arg_tys = self.facts.get(&c.file)?.call_args.get(&c.range)?;
-        let mut best: Option<(i32, usize)> = None;
-        let mut tied = false;
-        for &d in cands {
-            let ov = self.defs[d].overload.as_str();
-            let inner = ov
-                .strip_prefix('(')
-                .and_then(|s| s.rsplit_once(')').map(|(a, _)| a))?;
-            let params = Self::split_params(inner);
-            let mut score = 0i32;
-            let mut any_scored = false;
-            for (i, arg_opt) in arg_tys.iter().enumerate() {
-                let Some(raw) = arg_opt else { continue };
-                let Some(arg) = self.resolve_arg_ty(raw, scope) else {
-                    continue;
-                };
-                let Some(&param) = params.get(i) else {
-                    continue;
-                };
+        let resolved: Vec<(usize, String, Option<bool>)> = arg_tys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg_opt)| {
+                let raw = arg_opt.as_deref()?;
+                let arg = self.resolve_arg_ty(raw, scope)?;
                 let lvalue = if raw.starts_with("@field:") || raw.starts_with("@lval:") {
                     Some(true)
                 } else if raw.starts_with("@addr:") || raw.starts_with("@rval:") {
@@ -593,31 +581,63 @@ impl<'a> Index<'a> {
                 } else {
                     None
                 };
-                any_scored = true;
-                score += Self::score_arg_param(&arg, param, lvalue);
+                Some((i, arg, lvalue))
+            })
+            .collect();
+        let best_for = |value_cat: Option<bool>| -> Option<(i32, usize)> {
+            let mut best: Option<(i32, usize)> = None;
+            let mut tied = false;
+            for &d in cands {
+                let ov = self.defs[d].overload.as_str();
+                let Some(inner) = ov
+                    .strip_prefix('(')
+                    .and_then(|s| s.rsplit_once(')').map(|(a, _)| a))
+                else {
+                    continue;
+                };
+                let params = Self::split_params(inner);
+                let mut score = 0i32;
+                let mut any_scored = false;
+                for (i, arg, lvalue) in &resolved {
+                    let Some(&param) = params.get(*i) else {
+                        continue;
+                    };
+                    any_scored = true;
+                    score += Self::score_arg_param(arg, param, lvalue.or(value_cat));
+                }
+                if !any_scored {
+                    continue;
+                }
+                match best {
+                    None => {
+                        best = Some((score, d));
+                        tied = false;
+                    }
+                    Some((bs, _)) if score > bs => {
+                        best = Some((score, d));
+                        tied = false;
+                    }
+                    Some((bs, _)) if score == bs => {
+                        tied = true;
+                    }
+                    _ => {}
+                }
             }
-            if !any_scored {
-                continue;
-            }
-            match best {
-                None => {
-                    best = Some((score, d));
-                    tied = false;
-                }
-                Some((bs, _)) if score > bs => {
-                    best = Some((score, d));
-                    tied = false;
-                }
-                Some((bs, _)) if score == bs => {
-                    tied = true;
-                }
-                _ => {}
+            best.filter(|&(s, _)| !tied && s > 0)
+        };
+        let (_, winner) = best_for(None)?;
+        if resolved
+            .iter()
+            .any(|(_, arg, lv)| lv.is_none() && !Self::is_const_ty(arg) && !arg.ends_with('&'))
+        {
+            // Untagged legacy args have unknown value category; abstain if lvalue vs rvalue changes the winner.
+            let lval_win = best_for(Some(true)).map(|(_, d)| d);
+            let rval_win = best_for(Some(false)).map(|(_, d)| d);
+            if lval_win != Some(winner) || rval_win != Some(winner) {
+                return None;
             }
         }
-        match best {
-            Some((s, d)) if !tied && s > 0 => Some(d),
-            _ => None,
-        }
+        Some(winner)
     }
 
     /// When platform-specific `.cc` files define the exact same `(owner, name, overload)` (e.g. `Env::Default` in
@@ -1581,5 +1601,110 @@ mod tests {
         let hit_ptr = ix.targets(&c_ptr, &seen);
         assert_eq!(hit_ptr.len(), 1);
         assert_eq!(x.defs[hit_ptr[0].0].overload, "(std::map<int,int>,char*)");
+    }
+
+    #[test]
+    fn named_rvalue_ref_selects_lvalue_ref_and_untagged_arg_abstains_on_ref_competition() {
+        let files = vec![("a.cpp".to_string(), Lang::Cpp, Vec::new())];
+        let mut h_lref = mk_def(0, "h", None, false, "(int&)");
+        h_lref.arity = Some(1);
+        h_lref.min_args = Some(1);
+        let mut h_rref = mk_def(0, "h", None, false, "(int&&)");
+        h_rref.arity = Some(1);
+        h_rref.min_args = Some(1);
+        let mut g_ref = mk_def(0, "g", None, false, "(int&)");
+        g_ref.arity = Some(1);
+        g_ref.min_args = Some(1);
+        let mut g_cref = mk_def(0, "g", None, false, "(constint&)");
+        g_cref.arity = Some(1);
+        g_cref.min_args = Some(1);
+        let mut k_rref = mk_def(0, "k", None, false, "(int&&)");
+        k_rref.arity = Some(1);
+        k_rref.min_args = Some(1);
+        let mut k_cref = mk_def(0, "k", None, false, "(constint&)");
+        k_cref.arity = Some(1);
+        k_cref.min_args = Some(1);
+
+        let mut facts = Facts::default();
+        // Named `int&& x` is an lvalue.
+        facts
+            .call_args
+            .insert([10, 0, 10, 1], vec![Some("@lval:int&&".into())]);
+        // `static_cast<int&&>(x)` is an rvalue.
+        facts
+            .call_args
+            .insert([11, 0, 11, 1], vec![Some("@rval:int&&".into())]);
+        // Legacy untagged `"int"` has unknown value category.
+        facts
+            .call_args
+            .insert([12, 0, 12, 1], vec![Some("int".into())]);
+        facts
+            .call_args
+            .insert([13, 0, 13, 1], vec![Some("int".into())]);
+        let mut cpp = FxHashMap::default();
+        cpp.insert(0, facts);
+
+        let loaded = Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = Extracted {
+            defs: vec![h_lref, h_rref, g_ref, g_cref, k_rref, k_cref],
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+
+        // Named `int&& x` passed to h(int&) / h(int&&): selects h(int&).
+        let mut c_named_rref = Call::new("h".into(), String::new(), [10, 0, 10, 1]);
+        c_named_rref.file = 0;
+        c_named_rref.args = Some(1);
+        let hit = ix.targets(&c_named_rref, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(int&)");
+
+        // Rvalue `int&&` passed to h(int&) / h(int&&): selects h(int&&).
+        let mut c_rval_rref = Call::new("h".into(), String::new(), [11, 0, 11, 1]);
+        c_rval_rref.file = 0;
+        c_rval_rref.args = Some(1);
+        let hit = ix.targets(&c_rval_rref, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(int&&)");
+
+        // Score unit check: exact `int&&` parameter with lvalue=true must not take the exact-match shortcut.
+        assert_eq!(Index::score_arg_param("int&&", "int&&", Some(true)), -10);
+        assert_eq!(Index::score_arg_param("int&&", "int&&", Some(false)), 4);
+        assert_eq!(Index::score_arg_param("int&&", "int&", Some(true)), 3);
+
+        // Untagged `"int"` competing between g(int&) and g(const int&): must abstain.
+        let mut c_g = Call::new("g".into(), String::new(), [12, 0, 12, 1]);
+        c_g.file = 0;
+        c_g.args = Some(1);
+        assert!(ix.targets(&c_g, &seen).is_empty());
+
+        // Untagged `"int"` competing between k(int&&) and k(const int&): must abstain.
+        let mut c_k = Call::new("k".into(), String::new(), [13, 0, 13, 1]);
+        c_k.file = 0;
+        c_k.args = Some(1);
+        assert!(ix.targets(&c_k, &seen).is_empty());
     }
 }

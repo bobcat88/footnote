@@ -1967,7 +1967,7 @@ def _publish_github_release(
                     f"failed uploading GitHub batch {remaining_names} to {GITHUB_REPO} {tag} after {max_attempts} attempts "
                     f"(exit {proc.returncode}){suffix}"
                 )
-            if not created_draft and not is_draft and not clobber:
+            if not created_draft and not is_draft:
                 refreshed = _github_release_assets(root, tag, runner=runner)
                 next_remaining: list[Path] = []
                 for asset in remaining:
@@ -1982,6 +1982,9 @@ def _publish_github_release(
                         or not digest.startswith("sha256:")
                         or digest[7:] != file_sha256(asset)
                     ):
+                        if clobber:
+                            next_remaining.append(asset)
+                            continue
                         raise ReleaseError(
                             f"GitHub release {tag} on {GITHUB_REPO} asset {asset.name} appeared during failed upload "
                             f"with invalid state/size/digest; refusing to overwrite"

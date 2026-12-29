@@ -1344,7 +1344,13 @@ fn arg_type(
             };
             Some(format!("@rval:{ty}"))
         }
-        "this" => owner_last().map(|o| format!("@rval:{o}*")),
+        "this" => owner_last().map(|o| {
+            if cx.func.as_ref().is_some_and(|f| f.konst) {
+                format!("@rval:const{o}*")
+            } else {
+                format!("@rval:{o}*")
+            }
+        }),
         "parenthesized_expression" => arg_type(arg.named_child(0)?, src, cx, raw_fields, depth + 1),
         "subscript_expression" => {
             let arr = arg.child_by_field_name("argument")?;
@@ -1392,9 +1398,6 @@ fn arg_type(
                 .child_by_field_name("argument")
                 .or_else(|| arg.named_child(0))?;
             if op == "*" {
-                if inner.kind() == "this" {
-                    return owner_last().map(|o| format!("@lval:{o}"));
-                }
                 let raw = arg_type(inner, src, cx, raw_fields, depth + 1)?;
                 plain_type(&raw)?
                     .strip_suffix('*')
@@ -1669,6 +1672,111 @@ mod tests {
                 Some("@rval:int*".into()),
                 Some("@lval:int".into()),
                 Some("@rval:int".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn const_method_this_and_deref_this_select_const_ref_overload() {
+        let Some(lang) = crate::ts::cpp_plugin::language() else {
+            eprintln!("SKIP: lang-cpp plugin unavailable (set FOOTNOTE_LANG_CPP_PATH)");
+            return;
+        };
+        let src = "\
+void g(int& x) { (void)x; }
+void g(const int& x) { (void)x; }
+struct X {
+    int value;
+    void f() const {
+        g(this->value);
+        g((*this).value);
+        g(value);
+    }
+    void m() {
+        g(this->value);
+        g((*this).value);
+        g(value);
+    }
+};
+";
+        let mut parser = Parser::new();
+        parser.set_language(&lang).unwrap();
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let mut facts = FileFacts::default();
+        let mut fields = FxHashMap::default();
+        let mut field_names = FxHashSet::default();
+        let mut supers = FxHashMap::default();
+        extract(
+            tree.root_node(),
+            src.as_bytes(),
+            &mut facts,
+            &mut fields,
+            &mut field_names,
+            &mut supers,
+        );
+        let files = vec![("a.cpp".to_string(), crate::ts::Lang::Cpp, Vec::new())];
+        for d in &mut facts.defs {
+            d.file = 0;
+        }
+        let mut cpp = FxHashMap::default();
+        if let Some(f) = facts.cpp.take() {
+            cpp.insert(0, *f);
+        }
+        let calls = facts.calls;
+        let loaded = crate::ts::Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = crate::ts::Extracted {
+            defs: facts.defs,
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: field_names.into_iter().map(|(c, f)| (0, c, f)).collect(),
+            supers: supers.into_iter().map(|(k, v)| ((0, k), v)).collect(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        super::super::finish(&mut x.defs, &loaded.files);
+        let tables = crate::ts::resolve::Tables::new(&loaded, &x);
+        let ix = super::super::Index::new(&tables);
+        let seen = FxHashSet::default();
+        let mut g_calls: Vec<(i32, String)> = calls
+            .into_iter()
+            .filter(|c| c.name == "g")
+            .map(|mut c| {
+                c.file = 0;
+                let hit = ix.targets(&c, &seen);
+                assert_eq!(
+                    hit.len(),
+                    1,
+                    "call at line {} did not resolve uniquely",
+                    c.range[0]
+                );
+                (c.range[0], x.defs[hit[0].0].overload.clone())
+            })
+            .collect();
+        g_calls.sort_by_key(|(line, _)| *line);
+        assert_eq!(
+            g_calls,
+            vec![
+                (5, "(constint&)".into()),
+                (6, "(constint&)".into()),
+                (7, "(constint&)".into()),
+                (10, "(int&)".into()),
+                (11, "(int&)".into()),
+                (12, "(int&)".into()),
             ]
         );
     }

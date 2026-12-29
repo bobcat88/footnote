@@ -2595,3 +2595,52 @@ fn precheck_preserves_repeated_contents_multiplicity_with_local_xobject_map() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn precheck_caps_direct_local_xobject_edge_expansion() {
+    // 600 pages sharing a content stream with 450 distinct local XObjects = 270_000 edges
+    // (> 250_000 MAX_CONTENT_OWNER_PAIRS) without using indirect /Contents arrays -> Undecided.
+    const OWNER_COUNT: u32 = 600;
+    const TARGET_COUNT: u32 = 450;
+
+    let mut objs = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+    let mut kids = String::new();
+    for i in 0..OWNER_COUNT {
+        kids.push_str(&format!("{} 0 R ", 3 + i));
+    }
+    objs.push(format!("<< /Type /Pages /Kids [{kids}] /Count {OWNER_COUNT} >>").into_bytes());
+
+    let content_obj = 3 + OWNER_COUNT;
+    for _ in 0..OWNER_COUNT {
+        objs.push(
+            format!("<< /Type /Page /Parent 2 0 R /Contents {content_obj} 0 R >>").into_bytes(),
+        );
+    }
+
+    let mut xobj_dict = String::new();
+    let mut body = String::new();
+    for i in 0..TARGET_COUNT {
+        xobj_dict.push_str(&format!("/F{i} {} 0 R ", content_obj + 1 + i));
+        body.push_str(&format!("/F{i} Do "));
+    }
+    objs.push(
+        format!(
+            "<< /Resources << /XObject << {xobj_dict}>> >> /Length {} >>\nstream\n{body}\nendstream",
+            body.len()
+        )
+        .into_bytes(),
+    );
+
+    for _ in 0..TARGET_COUNT {
+        objs.push(
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 3 >>\nstream\nq Q\nendstream"
+                .to_vec(),
+        );
+    }
+
+    let pdf = build_pdf(&objs);
+    assert_eq!(
+        precheck::check_form_xobject_expansion_budget(&pdf).unwrap(),
+        precheck::PrecheckOutcome::Undecided
+    );
+}
