@@ -130,22 +130,60 @@ pub(super) fn parse(
     record_rules: bool,
 ) -> anyhow::Result<Built> {
     let guesses = std::env::var_os("FOOTNOTE_CODE_GUESSES").is_some_and(|v| v == "1");
+    let mut prior = crate::sync::take_replay_prior();
+    let capture_replay = prior.is_some() || crate::sync::wants_replay_capture();
     let mut state = load_state(root, all, max_files, max_bytes);
     let facts = extract_all(&mut state, cache);
-    let tables = resolve::Tables::new(&state.loaded, &facts).with_lazy(
-        state.root.as_path(),
-        state.canon_root.as_deref(),
-        &state.lazy,
-    );
-    let resolver = resolve::Resolver::new(&tables, &facts.rust_links);
-    let linked = link::link_calls(
-        project,
-        &resolver,
-        &facts.calls,
-        &facts.cobol_field_refs,
-        guesses,
-        record_rules,
-    );
+    let (linked, prepared_reuse) = {
+        let tables = resolve::Tables::new(&state.loaded, &facts).with_lazy(
+            state.root.as_path(),
+            state.canon_root.as_deref(),
+            &state.lazy,
+        );
+        let resolver = resolve::Resolver::new(&tables, &facts.rust_links);
+        if let Some((linked, prepared)) = prior.as_mut().and_then(|p| {
+            incremental_refs::try_relink(
+                p,
+                project,
+                &state,
+                &facts,
+                &resolver,
+                guesses,
+                record_rules,
+            )
+        }) {
+            (linked, Some(prepared))
+        } else {
+            drop(prior);
+            let linked = link::link_calls(
+                project,
+                &resolver,
+                &facts.calls,
+                &facts.cobol_field_refs,
+                guesses,
+                record_rules,
+            );
+            (linked, None)
+        }
+    };
+    if capture_replay {
+        let outcome = if let Some(prepared) = prepared_reuse {
+            Some(prepared.finish(facts))
+        } else {
+            incremental_refs::capture_full(
+                project,
+                &state,
+                facts,
+                guesses,
+                record_rules,
+                linked.resolved,
+                &linked.rules,
+            )
+        };
+        if let Some(outcome) = outcome {
+            crate::sync::set_replay_outcome(outcome);
+        }
+    }
     Ok(Built {
         docs: linked.docs,
         resolved: linked.resolved,
@@ -933,8 +971,8 @@ pub(super) use type_env::generic_arg;
 use type_env::py_elem_ty;
 pub(super) use type_env::{FieldMap, TypeEnv, head, resolve_type, unwrap_ty};
 
-#[cfg(test)]
 mod incremental_refs;
+pub(crate) use incremental_refs::{RustReplay, RustReplayOutcome};
 
 #[cfg(test)]
 mod tests {
