@@ -228,7 +228,11 @@ export const Row = memo(function Row({ m, open, flip, review, busy, onApprove, o
             <span>{m.kind}</span>
             <span>{scopeText}</span>
             {m.origin && <span>from {m.origin}</span>}
-            {m.tags?.map((t) => <span key={t} className="mono">#{t}</span>)}
+            {(Array.isArray(m.tags) ? m.tags : [])
+              .filter((t) => typeof t === "string")
+              .map((t, i) => (
+                <span key={`${t}-${i}`} className="mono">#{t}</span>
+              ))}
           </div>
         </div>}
       </div>

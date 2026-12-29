@@ -12,7 +12,7 @@ use super::pricing::{
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 /// Largest `usage/index.json` read back; a bigger file is ignored and rebuilt.
 pub(super) const INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -393,6 +393,7 @@ pub(super) fn usage_with_ledger(
             state: Box<FileState>,
             bytes: u64,
             shard_written: bool,
+            shard_oversized: bool,
             entry_changed: bool,
         },
         Aged {
@@ -408,6 +409,8 @@ pub(super) fn usage_with_ledger(
     }
 
     let (mut files, mut new_bytes, mut shards_written) = (0usize, 0u64, 0usize);
+    let mut oversized_keys: HashSet<String> = HashSet::new();
+    let mut live_limits: Vec<(String, Limit)> = Vec::new();
     let rules = load_activity_rules(state);
     let mut rows: BTreeMap<(String, String, String), Tokens> = BTreeMap::new();
     let mut by_activity: HashMap<String, Tokens> = HashMap::new();
@@ -520,6 +523,7 @@ pub(super) fn usage_with_ledger(
                 state: Box::new(st),
                 bytes,
                 shard_written,
+                shard_oversized,
                 entry_changed,
             }
         });
@@ -536,6 +540,7 @@ pub(super) fn usage_with_ledger(
                     state: st,
                     bytes,
                     shard_written,
+                    shard_oversized,
                     entry_changed,
                 } => {
                     new_bytes += bytes;
@@ -544,6 +549,10 @@ pub(super) fn usage_with_ledger(
                     }
                     entries_changed |= entry_changed;
                     files += 1;
+                    if shard_oversized {
+                        oversized_keys.insert(key.clone());
+                        live_limits.extend(st.limits.iter().map(|(k, l)| (k.clone(), *l)));
+                    }
                     if let Some(entry) = entry {
                         manifest.entries.insert(key, entry);
                     }
@@ -667,8 +676,10 @@ pub(super) fn usage_with_ledger(
         "by_model": list(&by[2], "model"),
         "by_activity": list(&by_activity, "activity"),
         "unpriced_models": unpriced,
-        "limits": current_limits(
-            manifest.entries.values().flat_map(|e| &e.limits),
+        "limits": current_limits_with_live(
+            &manifest.entries,
+            &oversized_keys,
+            &live_limits,
             time::OffsetDateTime::now_utc().unix_timestamp(),
         ),
         "measured_savings": ledger.map_or_else(
@@ -682,6 +693,22 @@ pub(super) fn usage_with_ledger(
         payload["fix_recall_helpfulness"] = crate::fix_help::report(state, &first);
     }
     Ok((payload, dirty))
+}
+
+/// Like [`current_limits`], but ignores stale manifest entries for keys whose fresh shard was oversized
+/// and includes their live in-memory limits instead.
+pub(super) fn current_limits_with_live(
+    entries: &BTreeMap<String, Entry>,
+    oversized_keys: &HashSet<String>,
+    live_limits: &[(String, Limit)],
+    now: i64,
+) -> Value {
+    let manifest_iter = entries
+        .iter()
+        .filter(|(k, _)| !oversized_keys.contains(k.as_str()))
+        .flat_map(|(_, e)| e.limits.iter());
+    let live_iter = live_limits.iter().map(|(k, l)| (k, l));
+    current_limits(manifest_iter.chain(live_iter), now)
 }
 
 /// The newest limit per agent and window across all files, for windows that have not reset yet (a past reset means the
@@ -1050,5 +1077,84 @@ mod tests {
             "cache_write_1h": 0,
         });
         assert_eq!(cache_hit_share_of(&zero), 0.0);
+    }
+
+    #[test]
+    fn current_limits_with_live_covers_new_and_stale_oversized_shards() {
+        let now = 1_000;
+        let mut stale_state = FileState::default();
+        stale_state.limits.insert(
+            "codex|5h".to_string(),
+            Limit {
+                seen: 100,
+                used_percent: 25.0,
+                resets_at: now + 3_600,
+            },
+        );
+        stale_state.limits.insert(
+            "codex|7d".to_string(),
+            Limit {
+                seen: 200,
+                used_percent: 80.0,
+                resets_at: now + 7_200,
+            },
+        );
+        let mut normal_state = FileState::default();
+        normal_state.limits.insert(
+            "claude-code|5h".to_string(),
+            Limit {
+                seen: 150,
+                used_percent: 100.0,
+                resets_at: now + 1_800,
+            },
+        );
+
+        let mut entries = BTreeMap::new();
+        entries.insert("stale-oversized".to_string(), Entry::of(&stale_state));
+        entries.insert("normal".to_string(), Entry::of(&normal_state));
+
+        let mut oversized_keys = HashSet::new();
+        oversized_keys.insert("stale-oversized".to_string());
+        oversized_keys.insert("new-oversized".to_string());
+
+        let live_limits = vec![
+            (
+                "codex|5h".to_string(),
+                Limit {
+                    seen: 50, // lower than stale manifest entry; stale entry must be excluded
+                    used_percent: 90.0,
+                    resets_at: now + 3_600,
+                },
+            ),
+            (
+                "codex|new".to_string(),
+                Limit {
+                    seen: 300,
+                    used_percent: 42.0,
+                    resets_at: now + 5_400,
+                },
+            ),
+        ];
+
+        let out = current_limits_with_live(&entries, &oversized_keys, &live_limits, now);
+        let current = out["current"].as_array().unwrap();
+        let by_key: BTreeMap<String, f64> = current
+            .iter()
+            .map(|item| {
+                (
+                    format!(
+                        "{}|{}",
+                        item["agent"].as_str().unwrap(),
+                        item["window"].as_str().unwrap()
+                    ),
+                    item["used_percent"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(by_key.len(), 3);
+        assert_eq!(by_key["claude-code|5h"], 100.0);
+        assert_eq!(by_key["codex|5h"], 90.0);
+        assert_eq!(by_key["codex|new"], 42.0);
+        assert!(!by_key.contains_key("codex|7d"));
     }
 }
