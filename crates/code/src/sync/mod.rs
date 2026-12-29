@@ -47,13 +47,75 @@ pub(crate) use store::{PrefetchFactsGuard, PrefetchMacrosGuard, Store};
 const MAX_REPLAY_CACHE: usize = 4;
 #[cfg(test)]
 const MAX_REPLAY_CACHE: usize = 64;
+const DEFAULT_MAX_REPLAY_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-type ReplayCacheEntry = (PathBuf, GraphId, ts::RustReplay);
+type ReplayCacheEntry = (PathBuf, GraphId, usize, ts::RustReplay);
 
 fn replay_cache() -> &'static std::sync::Mutex<Vec<ReplayCacheEntry>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ReplayCacheEntry>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn store_replay_with_limits(
+    cache: &std::sync::Mutex<Vec<ReplayCacheEntry>>,
+    db: &Path,
+    id: GraphId,
+    replay: ts::RustReplay,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    let bytes = replay.estimated_bytes();
+    if max_entries == 0 || bytes > max_bytes {
+        let evicted = cache.lock().ok().and_then(|mut entries| {
+            let pos = entries.iter().position(|(p, ..)| p == db)?;
+            Some(entries.remove(pos))
+        });
+        drop(evicted);
+        drop(replay);
+        return;
+    }
+    let mut evicted = Vec::new();
+    let mut rejected = Some(replay);
+    if let Ok(mut entries) = cache.lock() {
+        let mut i = 0;
+        while i < entries.len() {
+            if entries[i].0 == db {
+                evicted.push(entries.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        let mut total = entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.2));
+        while !entries.is_empty()
+            && (entries.len() >= max_entries || total.saturating_add(bytes) > max_bytes)
+        {
+            let old = entries.remove(0);
+            total = total.saturating_sub(old.2);
+            evicted.push(old);
+        }
+        if let Some(r) = rejected.take() {
+            entries.push((db.to_path_buf(), id, bytes, r));
+        }
+    }
+    // Deallocate evicted entries (and `rejected` if the mutex was poisoned) outside the lock.
+    drop(evicted);
+    drop(rejected);
+}
+
+fn clear_replay_cache_in(cache: &std::sync::Mutex<Vec<ReplayCacheEntry>>) {
+    let drained = cache
+        .lock()
+        .ok()
+        .map(|mut entries| std::mem::take(&mut *entries));
+    drop(drained);
+}
+
+/// Clear the cached incremental Rust replay state so idle daemons return memory to the OS (#1110).
+pub fn clear_rust_replay_cache() {
+    clear_replay_cache_in(replay_cache());
 }
 
 struct ActiveReplay {
@@ -100,12 +162,17 @@ pub(crate) struct ReplayGuard;
 
 impl ReplayGuard {
     fn install(db: &Path, expected: Option<&GraphId>) -> Self {
-        let prior = expected.and_then(|id| {
-            let mut cache = replay_cache().lock().ok()?;
-            let pos = cache.iter().position(|(p, ..)| p == db)?;
-            let (_, cached_id, replay) = cache.remove(pos);
-            cached_id.still(id).then_some(replay)
+        let cached = expected.and_then(|id| {
+            let entry = {
+                let mut cache = replay_cache().lock().ok()?;
+                let pos = cache.iter().position(|(p, ..)| p == db)?;
+                cache.remove(pos)
+            };
+            Some((entry, id))
         });
+        // Check staleness and drop mismatched replay entries outside the global mutex.
+        let prior = cached
+            .and_then(|((_, cached_id, _, replay), id)| cached_id.still(id).then_some(replay));
         #[cfg(test)]
         LAST_REPLAY_REUSED.with(|c| c.set(None));
         REPLAY_SLOT.with(|slot| {
@@ -139,13 +206,14 @@ pub(crate) fn commit_pending_replay(db: &Path, stamped_at: i64, docs: Vec<scip::
         stamped_at: Some(stamped_at.to_string()),
     };
     let replay = outcome.pending.into_replay(docs);
-    if let Ok(mut cache) = replay_cache().lock() {
-        cache.retain(|(p, ..)| p != db);
-        if cache.len() >= MAX_REPLAY_CACHE {
-            cache.remove(0);
-        }
-        cache.push((db.to_path_buf(), id, replay));
-    }
+    store_replay_with_limits(
+        replay_cache(),
+        db,
+        id,
+        replay,
+        MAX_REPLAY_CACHE,
+        DEFAULT_MAX_REPLAY_CACHE_BYTES,
+    );
 }
 
 impl Drop for ReplayGuard {

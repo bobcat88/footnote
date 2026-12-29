@@ -63,7 +63,10 @@ pub use refactor::{
     ApplyReport, FileAction, FilePlan, REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind,
     RefactorPlan, TextEdit, apply_plan, plan_refactor,
 };
-pub use sync::{Freshness, Reconciled, annotate, check, reconcile, sync, try_sync, updating};
+pub use sync::{
+    Freshness, Reconciled, annotate, check, clear_rust_replay_cache, reconcile, sync, try_sync,
+    updating,
+};
 #[doc(hidden)]
 pub use ts::cpp_plugin::load_cpp_language_from;
 pub use ts::cpp_plugin::{

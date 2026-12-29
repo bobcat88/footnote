@@ -25,6 +25,276 @@ pub(crate) struct RustReplay {
     rules: Vec<String>,
 }
 
+fn string_vec_bytes(v: &[String]) -> usize {
+    let heap = v
+        .iter()
+        .fold(0usize, |acc, s| acc.saturating_add(s.capacity()));
+    v.len()
+        .saturating_mul(std::mem::size_of::<String>())
+        .saturating_add(heap)
+}
+
+fn string_vec_cap_bytes(v: &Vec<String>) -> usize {
+    let heap = v
+        .iter()
+        .fold(0usize, |acc, s| acc.saturating_add(s.capacity()));
+    v.capacity()
+        .saturating_mul(std::mem::size_of::<String>())
+        .saturating_add(heap)
+}
+
+fn opt_string_bytes(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, String::capacity)
+}
+
+fn base_bytes(base: &super::Base) -> usize {
+    match base {
+        super::Base::Type(a) | super::Base::Call(a) => a.capacity(),
+        super::Base::Static(a, b) => a.capacity().saturating_add(b.capacity()),
+    }
+}
+
+fn steps_bytes(steps: &Vec<crate::ts::Step>) -> usize {
+    let heap = steps.iter().fold(0usize, |acc, step| {
+        acc.saturating_add(match step {
+            crate::ts::Step::Field(s) | crate::ts::Step::Call(s) => s.capacity(),
+            crate::ts::Step::Try => 0,
+        })
+    });
+    steps
+        .capacity()
+        .saturating_mul(std::mem::size_of::<crate::ts::Step>())
+        .saturating_add(heap)
+}
+
+fn recv_bytes(recv: &Option<(super::Base, Vec<crate::ts::Step>)>) -> usize {
+    recv.as_ref().map_or(0, |(base, steps)| {
+        base_bytes(base).saturating_add(steps_bytes(steps))
+    })
+}
+
+fn map_str_str_bytes(m: &FxHashMap<String, String>) -> usize {
+    let heap = m.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.capacity())
+            .saturating_add(v.capacity())
+    });
+    let slot = std::mem::size_of::<String>()
+        .saturating_mul(2)
+        .saturating_add(8);
+    m.capacity().saturating_mul(slot).saturating_add(heap)
+}
+
+fn set_str_bytes(s: &super::FxHashSet<String>) -> usize {
+    let heap = s
+        .iter()
+        .fold(0usize, |acc, k| acc.saturating_add(k.capacity()));
+    let slot = std::mem::size_of::<String>().saturating_add(8);
+    s.capacity().saturating_mul(slot).saturating_add(heap)
+}
+
+fn def_heap_bytes(d: &super::Def) -> usize {
+    d.name
+        .capacity()
+        .saturating_add(d.signature.capacity())
+        .saturating_add(opt_string_bytes(&d.owner))
+        .saturating_add(opt_string_bytes(&d.ret))
+        .saturating_add(d.overload.capacity())
+        .saturating_add(d.ns.capacity())
+}
+
+fn call_heap_bytes(c: &super::Call) -> usize {
+    c.name
+        .capacity()
+        .saturating_add(c.qualifier.capacity())
+        .saturating_add(recv_bytes(&c.recv))
+        .saturating_add(string_vec_cap_bytes(&c.within))
+        .saturating_add(opt_string_bytes(&c.module_alias))
+        .saturating_add(c.ns.capacity())
+}
+
+fn field_spec_heap_bytes(spec: &crate::ts::FieldSpec) -> usize {
+    match spec {
+        crate::ts::FieldSpec::Explicit(s) => s.capacity(),
+        crate::ts::FieldSpec::Init(r) | crate::ts::FieldSpec::Reassign(r) => recv_bytes(r),
+    }
+}
+
+fn extracted_bytes(f: &Extracted) -> usize {
+    let mut total = std::mem::size_of::<Extracted>();
+    total = total.saturating_add(
+        f.defs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<super::Def>()),
+    );
+    for d in &f.defs {
+        total = total.saturating_add(def_heap_bytes(d));
+    }
+    total = total.saturating_add(
+        f.calls
+            .capacity()
+            .saturating_mul(std::mem::size_of::<super::Call>()),
+    );
+    for c in &f.calls {
+        total = total.saturating_add(call_heap_bytes(c));
+    }
+    total = total.saturating_add(
+        f.imports
+            .capacity()
+            .saturating_mul(std::mem::size_of::<FxHashMap<String, String>>()),
+    );
+    for m in &f.imports {
+        total = total.saturating_add(map_str_str_bytes(m));
+    }
+    total = total.saturating_add(
+        f.top_imports
+            .capacity()
+            .saturating_mul(std::mem::size_of::<super::FxHashSet<String>>()),
+    );
+    for s in &f.top_imports {
+        total = total.saturating_add(set_str_bytes(s));
+    }
+    total = total.saturating_add(
+        f.conflicting
+            .capacity()
+            .saturating_mul(std::mem::size_of::<super::FxHashSet<String>>()),
+    );
+    for s in &f.conflicting {
+        total = total.saturating_add(set_str_bytes(s));
+    }
+    total = total.saturating_add(
+        f.reexports
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Vec<super::ReExport>>()),
+    );
+    total = total.saturating_add(
+        f.namespaces
+            .capacity()
+            .saturating_mul(std::mem::size_of::<super::FxHashSet<String>>()),
+    );
+    total = total.saturating_add(
+        f.py_imports
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Vec<super::PyImport>>()),
+    );
+    total = total.saturating_add(
+        f.py_all
+            .capacity()
+            .saturating_mul(std::mem::size_of::<super::PyAll>()),
+    );
+    total = total.saturating_add(
+        f.raw_fields.capacity().saturating_mul(
+            std::mem::size_of::<(usize, String, String)>()
+                .saturating_add(std::mem::size_of::<Vec<crate::ts::FieldSpec>>())
+                .saturating_add(8),
+        ),
+    );
+    for ((_, cls, field), specs) in &f.raw_fields {
+        total = total
+            .saturating_add(cls.capacity())
+            .saturating_add(field.capacity())
+            .saturating_add(
+                specs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::ts::FieldSpec>()),
+            );
+        for spec in specs {
+            total = total.saturating_add(field_spec_heap_bytes(spec));
+        }
+    }
+    total = total.saturating_add(
+        f.field_names
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, String, String)>().saturating_add(8)),
+    );
+    for (_, cls, field) in &f.field_names {
+        total = total
+            .saturating_add(cls.capacity())
+            .saturating_add(field.capacity());
+    }
+    total = total.saturating_add(
+        f.supers.capacity().saturating_mul(
+            std::mem::size_of::<(usize, String)>()
+                .saturating_add(std::mem::size_of::<Vec<String>>())
+                .saturating_add(8),
+        ),
+    );
+    for ((_, cls), parents) in &f.supers {
+        total = total
+            .saturating_add(cls.capacity())
+            .saturating_add(string_vec_cap_bytes(parents));
+    }
+    total = total.saturating_add(f.rust_links.capacity().saturating_mul(std::mem::size_of::<(
+        usize,
+        String,
+        String,
+    )>()));
+    for (_, a, b) in &f.rust_links {
+        total = total
+            .saturating_add(a.capacity())
+            .saturating_add(b.capacity());
+    }
+    total = total.saturating_add(
+        f.cobol_field_refs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<super::cobol::FieldRef>()),
+    );
+    total
+}
+
+fn doc_heap_bytes(d: &Document) -> usize {
+    let mut total = d.path.capacity();
+    total = total.saturating_add(
+        d.occurrences
+            .capacity()
+            .saturating_mul(std::mem::size_of::<crate::scip::Occurrence>()),
+    );
+    for o in &d.occurrences {
+        total = total.saturating_add(o.symbol.capacity());
+    }
+    total = total.saturating_add(
+        d.symbols
+            .capacity()
+            .saturating_mul(std::mem::size_of::<crate::scip::Symbol>()),
+    );
+    for s in &d.symbols {
+        total = total
+            .saturating_add(s.symbol.capacity())
+            .saturating_add(s.display_name.capacity())
+            .saturating_add(s.signature.capacity());
+    }
+    total = total.saturating_add(
+        d.unresolved
+            .capacity()
+            .saturating_mul(std::mem::size_of::<crate::scip::Unresolved>()),
+    );
+    for u in &d.unresolved {
+        total = total
+            .saturating_add(u.name.capacity())
+            .saturating_add(string_vec_bytes(&u.candidates));
+    }
+    total
+}
+
+impl RustReplay {
+    /// Estimate resident heap bytes held by this replay entry for cache budgeting.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let docs_bytes = self.docs.iter().fold(
+            self.docs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Document>()),
+            |acc, d| acc.saturating_add(doc_heap_bytes(d)),
+        );
+        std::mem::size_of::<Self>()
+            .saturating_add(self.project.capacity())
+            .saturating_add(string_vec_cap_bytes(&self.paths))
+            .saturating_add(string_vec_cap_bytes(&self.shas))
+            .saturating_add(map_str_str_bytes(&self.crates))
+            .saturating_add(extracted_bytes(&self.facts))
+            .saturating_add(docs_bytes)
+            .saturating_add(string_vec_cap_bytes(&self.rules))
+    }
+}
+
 /// Replay state awaiting ownership of the final `docs` vector after `write_known` and `replace_db` succeed.
 pub(crate) struct PendingRustReplay {
     project: String,

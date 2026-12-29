@@ -136,6 +136,8 @@ fn trim_idle_caches_with_state(
         crate::code_pool::global_pool().clear();
         #[cfg(feature = "code")]
         footnote_code::Freshness::clear_check_cache();
+        #[cfg(feature = "code")]
+        footnote_code::clear_rust_replay_cache();
         // Drops the candidate-pool cache and the memory hot index (#983) with the other idle RAM.
         #[cfg(feature = "memory")]
         footnote_memory::clear_candidate_cache();
