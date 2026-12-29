@@ -1355,7 +1355,9 @@ fn arg_type(
         "subscript_expression" => {
             let arr = arg.child_by_field_name("argument")?;
             let raw = arg_type(arr, src, cx, raw_fields, depth + 1)?;
-            let elem = plain_type(&raw)?.strip_suffix('*')?;
+            let elem = plain_type(&raw)?
+                .trim_end_matches("const")
+                .strip_suffix('*')?;
             Some(format!("@lval:{elem}"))
         }
         "field_expression" => {
@@ -1382,8 +1384,14 @@ fn arg_type(
                 .get(&(key_o, field.to_string()))
                 .or_else(|| raw_fields.get(&(obj_ty.to_string(), field.to_string())))
                 .map(|t| {
-                    if obj_is_const && !t.starts_with("const") {
-                        format!("@lval:const{t}")
+                    if obj_is_const {
+                        if t.ends_with('*') {
+                            format!("@lval:{t}const")
+                        } else if t.ends_with("const") || t.starts_with("const") {
+                            format!("@lval:{t}")
+                        } else {
+                            format!("@lval:const{t}")
+                        }
                     } else {
                         format!("@lval:{t}")
                     }
@@ -1400,6 +1408,7 @@ fn arg_type(
             if op == "*" {
                 let raw = arg_type(inner, src, cx, raw_fields, depth + 1)?;
                 plain_type(&raw)?
+                    .trim_end_matches("const")
                     .strip_suffix('*')
                     .map(|t| format!("@lval:{t}"))
             } else if op == "&" {
@@ -1687,10 +1696,12 @@ void g(int& x) { (void)x; }
 void g(const int& x) { (void)x; }
 struct X {
     int value;
+    int* p;
     void f() const {
         g(this->value);
         g((*this).value);
         g(value);
+        g(*this->p);
     }
     void m() {
         g(this->value);
@@ -1771,12 +1782,13 @@ struct X {
         assert_eq!(
             g_calls,
             vec![
-                (5, "(constint&)".into()),
                 (6, "(constint&)".into()),
                 (7, "(constint&)".into()),
-                (10, "(int&)".into()),
-                (11, "(int&)".into()),
+                (8, "(constint&)".into()),
+                (9, "(int&)".into()),
                 (12, "(int&)".into()),
+                (13, "(int&)".into()),
+                (14, "(int&)".into()),
             ]
         );
     }

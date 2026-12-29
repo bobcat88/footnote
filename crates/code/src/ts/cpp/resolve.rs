@@ -584,7 +584,7 @@ impl<'a> Index<'a> {
                 Some((i, arg, lvalue))
             })
             .collect();
-        let best_for = |value_cat: Option<bool>| -> Option<(i32, usize)> {
+        let best_for = |overrides: &[Option<bool>]| -> Option<(i32, usize)> {
             let mut best: Option<(i32, usize)> = None;
             let mut tied = false;
             for &d in cands {
@@ -603,7 +603,8 @@ impl<'a> Index<'a> {
                         continue;
                     };
                     any_scored = true;
-                    score += Self::score_arg_param(arg, param, lvalue.or(value_cat));
+                    let lv = lvalue.or_else(|| overrides.get(*i).copied().flatten());
+                    score += Self::score_arg_param(arg, param, lv);
                 }
                 if !any_scored {
                     continue;
@@ -625,16 +626,44 @@ impl<'a> Index<'a> {
             }
             best.filter(|&(s, _)| !tied && s > 0)
         };
-        let (_, winner) = best_for(None)?;
-        if resolved
+        let (_, winner) = best_for(&[])?;
+        let unknown_indices: Vec<usize> = resolved
             .iter()
-            .any(|(_, arg, lv)| lv.is_none() && !Self::is_const_ty(arg) && !arg.ends_with('&'))
-        {
-            // Untagged legacy args have unknown value category; abstain if lvalue vs rvalue changes the winner.
-            let lval_win = best_for(Some(true)).map(|(_, d)| d);
-            let rval_win = best_for(Some(false)).map(|(_, d)| d);
-            if lval_win != Some(winner) || rval_win != Some(winner) {
-                return None;
+            .filter_map(|(i, arg, lv)| {
+                (lv.is_none() && !Self::is_const_ty(arg) && !arg.ends_with('&')).then_some(*i)
+            })
+            .collect();
+        if !unknown_indices.is_empty() {
+            let affects_ref = cands.iter().any(|&d| {
+                let ov = self.defs[d].overload.as_str();
+                let Some(inner) = ov
+                    .strip_prefix('(')
+                    .and_then(|s| s.rsplit_once(')').map(|(a, _)| a))
+                else {
+                    return false;
+                };
+                let params = Self::split_params(inner);
+                unknown_indices
+                    .iter()
+                    .any(|&i| params.get(i).is_some_and(|p| p.ends_with('&')))
+            });
+            if affects_ref {
+                // Untagged legacy args have unknown value category; check all combinations (capped at 2^4)
+                // and abstain if any combination picks a different winner or ties.
+                if unknown_indices.len() > 4 {
+                    return None;
+                }
+                let mut overrides =
+                    vec![None; resolved.iter().map(|(i, _, _)| i + 1).max().unwrap_or(0)];
+                let combos = 1usize << unknown_indices.len();
+                for mask in 0..combos {
+                    for (bit, &idx) in unknown_indices.iter().enumerate() {
+                        overrides[idx] = Some((mask >> bit) & 1 == 0);
+                    }
+                    if best_for(&overrides).map(|(_, d)| d) != Some(winner) {
+                        return None;
+                    }
+                }
             }
         }
         Some(winner)
@@ -1706,5 +1735,56 @@ mod tests {
         c_k.file = 0;
         c_k.args = Some(1);
         assert!(ix.targets(&c_k, &seen).is_empty());
+    }
+
+    #[test]
+    fn mixed_untagged_legacy_args_abstain_across_lvalue_rvalue_combinations() {
+        let mut m_cc = mk_def(0, "m", None, false, "(constint&,constint&)");
+        m_cc.arity = Some(2);
+        m_cc.min_args = Some(2);
+        let mut m_lr = mk_def(0, "m", None, false, "(int&,int&&)");
+        m_lr.arity = Some(2);
+        m_lr.min_args = Some(2);
+
+        let mut facts = Facts::default();
+        facts
+            .call_args
+            .insert([10, 0, 10, 1], vec![Some("int".into()), Some("int".into())]);
+        let mut cpp = FxHashMap::default();
+        cpp.insert(0, facts);
+        let loaded = Loaded {
+            files: vec![("a.cpp".into(), Lang::Cpp, Vec::new())],
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let mut x = Extracted {
+            defs: vec![m_cc, m_lr],
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default()],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![Vec::new()],
+            cpp,
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![Default::default()],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+        let mut c = Call::new("m".into(), String::new(), [10, 0, 10, 1]);
+        c.file = 0;
+        c.args = Some(2);
+        // (lval, rval) chooses (int&,int&&) while uniform (lval,lval)/(rval,rval) choose (constint&,constint&).
+        assert!(ix.targets(&c, &seen).is_empty());
     }
 }
