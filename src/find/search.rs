@@ -1095,6 +1095,7 @@ pub(super) fn code(state: &Path, query: &str, limit: usize, timing: &FindTiming)
                 }));
             }
         }
+        results.truncate(limit);
         FindTiming::add(&timing.code_search_us, t_code);
         Ok(
             json!({"state": if results.is_empty() { "nothing_found" } else { "ok" }, "results": results}),
@@ -1152,5 +1153,33 @@ mod switch_tests {
             std::os::unix::fs::symlink(&real, &linked).unwrap();
         }
         assert!(!on(&linked, "memory"), "linked config must fail closed");
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_truncates_merged_results_to_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let code_dir = state.join("code");
+        std::fs::create_dir_all(&code_dir).unwrap();
+        for name in ["a", "b"] {
+            let repo = dir.path().join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::write(
+                repo.join("a.js"),
+                "export function sharedFn(x) { return x; }\n",
+            )
+            .unwrap();
+            footnote_code::index(&repo, &code_dir.join(format!("{name}.db"))).unwrap();
+        }
+        let timing = FindTiming::from_env();
+        let one = code(&state, "sharedFn", 1, &timing);
+        let r1 = one["results"].as_array().unwrap();
+        assert_eq!(one["state"], "ok");
+        assert_eq!(r1.len(), 1);
+        assert!(r1[0]["source"].as_str().unwrap().ends_with("a"));
+
+        let two = code(&state, "sharedFn", 2, &timing);
+        assert_eq!(two["results"].as_array().unwrap().len(), 2);
     }
 }

@@ -142,6 +142,7 @@ function Agents({ list, loading, refresh }) {
         const name = AGENTS[a.agent] ?? a.agent;
         const missing = [!a.hooks && "hooks", !a.mcp_server && "MCP server"].filter(Boolean);
         const cov = a.hook_coverage;
+        const missed = cov?.missed ?? 0;
         const silentDrop = Boolean(a.hooks && cov?.silent_drop);
         const health = missing.length === 0 ? (a.hooks_untrusted || silentDrop ? "part" : "ok") : missing.length === 1 ? "part" : "off";
         return (
@@ -155,9 +156,9 @@ function Agents({ list, loading, refresh }) {
                 </button>
               </Tip>
             ) : silentDrop ? (
-              <Tip tip={`No hook runs recorded across ${cov.missed} recent ${name} ${cov.missed === 1 ? "session" : "sessions"} (last ${cov.window_days ?? 7} days). Run footnote install --memory or check ${name}'s hook settings.`}>
+              <Tip tip={`No hook runs recorded across ${missed} recent ${name} ${missed === 1 ? "session" : "sessions"} (last ${cov.window_days ?? 7} days). Run footnote install --memory or check ${name}'s hook settings.`}>
                 <span className="stat idle warn" role="img"
-                  aria-label={`Memory hooks missed ${cov.missed} recent ${name} ${cov.missed === 1 ? "session" : "sessions"}`} tabIndex={0}>
+                  aria-label={`Memory hooks missed ${missed} recent ${name} ${missed === 1 ? "session" : "sessions"}`} tabIndex={0}>
                   <span className="stat-ic"><Webhook size={13} strokeWidth={1.9} aria-hidden="true" /></span>
                 </span>
               </Tip>

@@ -912,7 +912,8 @@ struct AnchoredMemoryRow {
     anchors: Vec<String>,
 }
 
-fn load_anchored_memories_sql() -> String {
+fn load_anchored_memories_sql(tagged: bool, has_handoff_context: bool) -> String {
+    let guard = crate::scope::recall_guard_with_handoff(tagged, has_handoff_context);
     format!(
         "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, a.anchor
          FROM memories m
@@ -921,7 +922,7 @@ fn load_anchored_memories_sql() -> String {
          CROSS JOIN chunks ch ON ch.source_id=s.id
          WHERE s.status='indexed'
            AND {PUBLIC_MEMORY}
-           AND {MEMORY_SCOPE} IN (SELECT value FROM json_each(?1))
+           AND {MEMORY_SCOPE} IN (SELECT value FROM json_each(?1)){guard}
          ORDER BY {MEMORY_SCOPE}, ch.id, a.anchor"
     )
 }
@@ -941,7 +942,9 @@ fn load_anchor_rows(c: &Connection, scopes: &[String]) -> Result<Vec<AnchoredMem
     }
     // One `IN` list, so SQLite seeks the scope index instead of scanning it.
     clean_scopes.push("global".to_string());
-    let mut stmt = c.prepare_cached(&load_anchored_memories_sql())?;
+    let tagged = crate::has_tags(c)?;
+    let has_hc = crate::has_handoff_context(c)?;
+    let mut stmt = c.prepare_cached(&load_anchored_memories_sql(tagged, has_hc))?;
     let rows = stmt.query_map([serde_json::to_string(&clean_scopes)?], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -1439,7 +1442,13 @@ mod plan_tests {
             "cli",
         )
         .unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", load_anchored_memories_sql());
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            load_anchored_memories_sql(
+                crate::has_tags(&c).unwrap(),
+                crate::has_handoff_context(&c).unwrap(),
+            )
+        );
         let mut stmt = c.prepare(&sql).unwrap();
         let details: Vec<String> = stmt
             .query_map(["[\"alpha\"]"], |r| r.get::<_, String>(3))
@@ -1452,5 +1461,82 @@ mod plan_tests {
                 .is_some_and(|d| d.contains("memory_scope_norm")),
             "load_anchored_memories should drive from memory_scope_norm, got: {details:?}"
         );
+    }
+
+    #[test]
+    fn sweep_excludes_tagged_and_keyed_handoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        // Tagged handoff with stale code anchor.
+        crate::write::remember(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "alpha",
+                "text": "tagged handoff stale",
+                "observed_at": "2026-12-01",
+                "tags": ["handoff"],
+                "code": ["src/gone_tagged.rs"]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        // Keyed handoff stored via remember_in_context, then with its `handoff` tag deleted.
+        let keyed = crate::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "alpha",
+                "text": "keyed handoff missing tag",
+                "observed_at": "2026-12-02",
+                "tags": ["handoff"],
+                "code": ["src/gone_keyed.rs"]
+            }]),
+            &[],
+            "cli",
+            Some("alpha"),
+            Some("wt-sweep-test"),
+        )
+        .unwrap();
+        let keyed_chunk = keyed["stored"][0]["id"].as_i64().unwrap();
+        let keyed_source: i64 = c
+            .query_row(
+                "SELECT source_id FROM chunks WHERE id=?1",
+                [keyed_chunk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "DELETE FROM memory_tags WHERE source_id=?1 AND tag='handoff'",
+            [keyed_source],
+        )
+        .unwrap();
+        // Regular stale memory should still be reported.
+        let regular = crate::write::remember(
+            &mut c,
+            &json!([{
+                "kind": "fix",
+                "scope": "alpha",
+                "text": "regular stale fix",
+                "observed_at": "2026-12-03",
+                "code": ["src/gone_regular.rs"]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let regular_id = regular["stored"][0]["id"].as_i64().unwrap();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let ctx = RepoAnchorContext::load(repo_dir.path(), None).unwrap();
+        let report = sweep_stale_anchors(&c, "alpha", &ctx).unwrap();
+        let stale = report["stale"].as_array().unwrap();
+        assert_eq!(
+            stale.len(),
+            1,
+            "only regular memory should appear: {stale:?}"
+        );
+        assert_eq!(stale[0]["id"].as_i64(), Some(regular_id));
     }
 }

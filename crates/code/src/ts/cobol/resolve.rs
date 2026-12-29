@@ -250,10 +250,10 @@ pub(in crate::ts) fn target_field(r: &FieldRef, ix: &Index) -> Option<usize> {
                         {
                             continue;
                         }
-                        if let Some(items) = ix.copybook_items.get(&(cb.file, r.name.clone())) {
-                            cands.extend(items.iter().copied());
-                        }
                         if visited.insert(cb.file) {
+                            if let Some(items) = ix.copybook_items.get(&(cb.file, r.name.clone())) {
+                                cands.extend(items.iter().copied());
+                            }
                             queue.push(cb.file);
                         }
                     }
@@ -265,4 +265,80 @@ pub(in crate::ts) fn target_field(r: &FieldRef, ix: &Index) -> Option<usize> {
         return Some(one);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::data::FieldRefKind;
+    use super::*;
+
+    fn copybook_def(file: usize, name: &str) -> Def {
+        let mut d = Def::new(
+            name.into(),
+            "type",
+            [0, 0, 0, 4],
+            [0, 0, 5, 1000],
+            format!("{COPYBOOK_SIG}{name}"),
+        );
+        d.file = file;
+        d
+    }
+
+    fn copybook_field(file: usize, name: &str) -> Def {
+        let mut d = Def::new(
+            name.into(),
+            "value",
+            [1, 0, 1, 7],
+            [1, 0, 1, 1000],
+            format!("05 {name} PIC X(10)"),
+        );
+        d.file = file;
+        d.owner = Some(String::new());
+        d
+    }
+
+    fn copy_call(file: usize, name: &str) -> Call {
+        let mut c = Call::new(name.into(), COPY.into(), [0, 0, 0, 4]);
+        c.file = file;
+        c
+    }
+
+    #[test]
+    fn target_field_deduplicates_repeated_and_diamond_copybooks() {
+        let mut prog = Def::new(
+            "MAIN".into(),
+            "type",
+            [0, 0, 0, 4],
+            [0, 0, 10, 1000],
+            PROGRAM_SIG.into(),
+        );
+        prog.file = 0;
+        let defs = vec![
+            prog,
+            copybook_def(1, "A"),
+            copybook_def(2, "B"),
+            copybook_def(3, "COMMON"),
+            copybook_field(3, "SHARED-ID"),
+        ];
+        // MAIN copies COMMON directly twice and also via diamond A -> COMMON, B -> COMMON.
+        let calls = vec![
+            copy_call(0, "COMMON"),
+            copy_call(0, "COMMON"),
+            copy_call(0, "A"),
+            copy_call(0, "B"),
+            copy_call(1, "COMMON"),
+            copy_call(2, "COMMON"),
+        ];
+        let paths = ["app/MAIN.cbl", "app/A.cpy", "app/B.cpy", "app/COMMON.cpy"];
+        let ix = index(&defs, &calls, |_| true, |f| paths[f]);
+        let fref = FieldRef {
+            name: "SHARED-ID".into(),
+            prog: "MAIN".into(),
+            within: None,
+            file: 0,
+            range: [2, 0, 2, 9],
+            kind: FieldRefKind::Read,
+        };
+        assert_eq!(target_field(&fref, &ix), Some(4));
+    }
 }

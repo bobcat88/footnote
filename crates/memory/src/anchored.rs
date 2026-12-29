@@ -912,6 +912,9 @@ fn fts_fallback(
     scoped_project: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>> {
+    if limit == 0 {
+        return Ok(vec![]);
+    }
     let fts_tokens = fts_probe_tokens_for_tier1(signatures);
     if fts_tokens.is_empty() || !has_table(c, "search_fts")? {
         return Ok(vec![]);
@@ -938,17 +941,6 @@ fn fts_fallback(
             flags.handoff_context(),
         )
     ))?;
-    let rows: Vec<(i64, String, String, String, String)> = stmt
-        .query_map(params![fts_query, scoped_project], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     struct FallbackHit {
         score: u32,
         observed_at: String,
@@ -958,8 +950,10 @@ fn fts_fallback(
         text: String,
         overlap: Vec<String>,
     }
-    let mut verified: Vec<FallbackHit> = Vec::new();
-    for (id, kind, sc, observed_at, text) in rows {
+    let mut verified: Vec<FallbackHit> = Vec::with_capacity(limit.min(64));
+    let mut rows = stmt.query(params![fts_query, scoped_project])?;
+    while let Some(r) = rows.next()? {
+        let text: String = r.get(4)?;
         let mem_sigs = extract_error_signatures(&text);
         let mut overlap = Vec::new();
         let mut score = 0u32;
@@ -973,30 +967,43 @@ fn fts_fallback(
                 overlap.push(s);
             }
         }
-        if has_tier1 {
-            overlap.sort_unstable();
-            overlap.dedup();
-            verified.push(FallbackHit {
-                score,
-                observed_at,
-                id,
-                kind,
-                scope: sc,
-                text,
-                overlap,
-            });
+        if !has_tier1 {
+            continue;
+        }
+        let observed_at: String = r.get(3)?;
+        let id: i64 = r.get(0)?;
+        if verified.len() == limit {
+            let worst = &verified[limit - 1];
+            if (score, observed_at.as_str(), id)
+                <= (worst.score, worst.observed_at.as_str(), worst.id)
+            {
+                continue;
+            }
+        }
+        overlap.sort_unstable();
+        overlap.dedup();
+        let hit = FallbackHit {
+            score,
+            observed_at,
+            id,
+            kind: r.get(1)?,
+            scope: r.get(2)?,
+            text,
+            overlap,
+        };
+        let pos = verified.partition_point(|a| {
+            (a.score, a.observed_at.as_str(), a.id) > (hit.score, hit.observed_at.as_str(), hit.id)
+        });
+        if pos < limit {
+            if verified.len() == limit {
+                verified.pop();
+            }
+            verified.insert(pos, hit);
         }
     }
     if verified.is_empty() {
         return Ok(vec![]);
     }
-    verified.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| b.observed_at.cmp(&a.observed_at))
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    verified.truncate(limit);
     let ids: Vec<i64> = verified.iter().map(|v| v.id).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
     let mut hydrated = load_hydrated(c, &ids, flags.tags(), flags.origins()).unwrap_or_default();
@@ -1623,6 +1630,44 @@ mod tests {
             under_allocs <= 200,
             "anchored_under(non-root) allocs={under_allocs} exceeded ceiling 200"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fts_fallback_streams_and_ranks_top_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let saved = crate::write::remember(
+            &mut c,
+            &json!([
+                {"kind": "fix", "scope": "proj", "observed_at": "2026-12-01", "text": "Handled error E0425 by importing Foo."},
+                {"kind": "fix", "scope": "proj", "observed_at": "2026-12-03", "text": "Handled error E0425 and E0308 with explicit type."},
+                {"kind": "fix", "scope": "proj", "observed_at": "2026-12-02", "text": "Handled error E0425 in retry loop."},
+                {"kind": "fix", "scope": "proj", "observed_at": "2026-12-04", "text": "Noise mentioning E0425 only loosely? No, also exact."}
+            ]),
+            &[],
+            "cli",
+        )?;
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_i64().unwrap())
+            .collect();
+        // Force the FTS fallback path by dropping indexed error anchors.
+        c.execute("DELETE FROM memory_anchors WHERE anchor LIKE 'err:%'", [])?;
+        let prompt =
+            "rustc failed: error[E0425] cannot find value and error[E0308] mismatched types";
+        let sigs = extract_error_signatures(prompt);
+        let query = SignatureQuery::parse(&sigs, &[]).unwrap();
+
+        let hits = fts_fallback(&c, &sigs, &query, Some("proj"), 2)?;
+        assert_eq!(hits.len(), 2);
+        // Double-signature match ranks first regardless of date.
+        assert_eq!(hits[0]["id"].as_i64(), Some(ids[1]));
+        // Among single-signature ties, newest date wins.
+        assert_eq!(hits[1]["id"].as_i64(), Some(ids[3]));
+        assert!(fts_fallback(&c, &sigs, &query, Some("proj"), 0)?.is_empty());
         Ok(())
     }
 }

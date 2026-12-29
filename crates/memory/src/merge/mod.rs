@@ -160,13 +160,15 @@ struct LiveMemory {
     observed_at: String,
 }
 
-/// Everything a merge check reads about a set of chunk ids, loaded in at most four queries
+/// Everything a merge check reads about a set of chunk ids, loaded in at most five queries
 /// however many ids there are (#978). Retired, personal and unknown ids are simply absent.
 struct MergeFacts {
     memories: HashMap<i64, LiveMemory>,
     /// Tags and code anchors by source id.
     tags: HashMap<i64, Vec<String>>,
     anchors: HashMap<i64, Vec<String>>,
+    /// Source ids present in `memory_handoff_context`.
+    handoff_sources: HashSet<i64>,
 }
 
 impl MergeFacts {
@@ -198,15 +200,17 @@ impl MergeFacts {
             },
         )?;
         let sources: Vec<i64> = memories.values().map(|m| m.source).collect();
-        let (mut has_tags, mut has_anchors) = (false, false);
+        let (mut has_tags, mut has_anchors, mut has_handoff_ctx) = (false, false, false);
         let mut tables = c.prepare_cached(
             "SELECT name FROM sqlite_master WHERE type='table'
-               AND name IN ('memory_tags','memory_anchors')",
+               AND name IN ('memory_tags','memory_anchors','memory_handoff_context')",
         )?;
         for name in tables.query_map([], |r| r.get::<_, String>(0))? {
             match name?.as_str() {
                 "memory_tags" => has_tags = true,
-                _ => has_anchors = true,
+                "memory_anchors" => has_anchors = true,
+                "memory_handoff_context" => has_handoff_ctx = true,
+                _ => {}
             }
         }
         let labels = |present: bool, table: &str, column: &str| -> Result<_> {
@@ -229,10 +233,28 @@ impl MergeFacts {
         };
         let tags = labels(has_tags, "memory_tags", "tag")?;
         let anchors = labels(has_anchors, "memory_anchors", "anchor")?;
+        let mut handoff_sources = HashSet::new();
+        if has_handoff_ctx {
+            hydrate_chunked(
+                c,
+                &[],
+                &sources,
+                |ph| {
+                    format!(
+                        "SELECT source_id FROM memory_handoff_context WHERE source_id IN ({ph})"
+                    )
+                },
+                |r| {
+                    handoff_sources.insert(r.get(0)?);
+                    Ok(())
+                },
+            )?;
+        }
         Ok(Self {
             memories,
             tags,
             anchors,
+            handoff_sources,
         })
     }
 
@@ -272,7 +294,8 @@ impl MergeFacts {
         let tags = union(&self.tags);
         // A merged memory carries no thread key, so a merged handoff would never be delivered.
         anyhow::ensure!(
-            !tags.iter().any(|t| t == "handoff"),
+            !tags.iter().any(|t| t == "handoff")
+                && !sources.iter().any(|s| self.handoff_sources.contains(s)),
             "a handoff belongs to one thread and is not merged"
         );
         let anchors = union(&self.anchors);
@@ -471,3 +494,62 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod handoff_merge_tests {
+    use super::*;
+
+    #[test]
+    fn plan_merge_and_merge_reject_keyed_handoff_without_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let keyed = crate::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "alpha",
+                "text": "keyed handoff body",
+                "observed_at": "2026-12-01",
+                "tags": ["handoff"]
+            }]),
+            &[],
+            "cli",
+            Some("alpha"),
+            Some("wt-merge-keyed"),
+        )
+        .unwrap();
+        let other = crate::write::remember(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "alpha",
+                "text": "plain session note",
+                "observed_at": "2026-12-02"
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let keyed_id = keyed["stored"][0]["id"].as_i64().unwrap();
+        let other_id = other["stored"][0]["id"].as_i64().unwrap();
+        let keyed_source: i64 = c
+            .query_row(
+                "SELECT source_id FROM chunks WHERE id=?1",
+                [keyed_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Remove the tag so only memory_handoff_context identifies it as a handoff.
+        c.execute(
+            "DELETE FROM memory_tags WHERE source_id=?1 AND tag='handoff'",
+            [keyed_source],
+        )
+        .unwrap();
+
+        let err = plan_merge(&c, &[keyed_id, other_id]).unwrap_err();
+        assert!(err.to_string().contains("handoff belongs to one thread"));
+        let err = merge(&mut c, &[keyed_id, other_id], "merged body").unwrap_err();
+        assert!(err.to_string().contains("handoff belongs to one thread"));
+    }
+}

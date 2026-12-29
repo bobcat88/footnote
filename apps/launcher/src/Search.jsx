@@ -52,7 +52,7 @@ export default function Search() {
         <p className="dimmed">One search over every product that is on. Code needs an exact symbol name.</p>
       ) : (
         <div aria-live="polite">
-          {state.data.products.map((p) => <Product key={p.product} p={p} />)}
+          {(Array.isArray(state.data.products) ? state.data.products : []).map((p) => <Product key={p.product} p={p} />)}
         </div>
       )}
     </div>
@@ -60,7 +60,8 @@ export default function Search() {
 }
 
 function Product({ p }) {
-  const n = p.results.length;
+  const results = Array.isArray(p.results) ? p.results : [];
+  const n = results.length;
   return (
     <section className="found">
       <h2 className="section">
@@ -69,7 +70,7 @@ function Product({ p }) {
       </h2>
       {n > 0 ? (
         <ul className="hits">
-          {p.results.map((r, i) => (
+          {results.map((r, i) => (
             <li key={`${r.source ?? ""}${r.id ?? r.detail}${i}`}>
               <span className="t">{r.title}</span>
               <span className="mono dimmed d">{r.detail}</span>

@@ -444,12 +444,15 @@ impl Default for SpanStats {
 
 impl SpanStats {
     fn push(&mut self, ms: f64, ok: bool, max_samples: usize) {
-        if self.count == 0 || ms.total_cmp(&self.max_ms).is_gt() {
+        self.count += 1;
+        self.failed += usize::from(!ok);
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        if ms.total_cmp(&self.max_ms).is_gt() {
             self.max_ms = ms;
         }
-        self.count += 1;
         self.total_ms += ms;
-        self.failed += usize::from(!ok);
         if max_samples == 0 {
             return;
         }
@@ -573,8 +576,18 @@ fn summarize_with_limits(path: &Path, top: usize, now: u64, limits: SummaryLimit
             } else {
                 (pct(&st.samples, 0.5), pct(&st.samples, 0.95))
             };
+            let max_ms = if st.max_ms.is_finite() {
+                st.max_ms
+            } else {
+                0.0
+            };
+            let total_s = if st.total_ms.is_finite() {
+                (st.total_ms / 10.0).round() / 100.0
+            } else {
+                0.0
+            };
             json!({"step": name, "count": st.count, "failed": st.failed, "p50_ms": p50,
-                "p95_ms": p95, "max_ms": st.max_ms, "total_s": (st.total_ms / 10.0).round() / 100.0})
+                "p95_ms": p95, "max_ms": max_ms, "total_s": total_s})
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -1190,5 +1203,38 @@ mod tests {
         std::fs::write(&old, "{\"t\":1,\"span\":\"a\",\"ms\":1.0,\"ok\":true}\n").unwrap();
         let _ = recent_failures(dir.path());
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn summarize_guards_overflowing_and_non_finite_ms() {
+        let now = 10 * FAILING_WINDOW_MS;
+        let lines = [
+            format!(r#"{{"span":"huge","t":{now},"ok":true,"ms":1e308,"pid":1}}"#),
+            format!(r#"{{"span":"huge","t":{now},"ok":true,"ms":1e308,"pid":1}}"#),
+            format!(r#"{{"span":"neg","t":{now},"ok":false,"ms":-5.0,"pid":1}}"#),
+        ];
+        let out = summarize_text(lines.join("\n").as_bytes(), now);
+        let steps = out["steps"].as_array().unwrap();
+        let huge = steps.iter().find(|s| s["step"] == "huge").unwrap();
+        assert_eq!(huge["count"].as_u64(), Some(2));
+        assert_eq!(huge["max_ms"].as_f64(), Some(1e308));
+        assert!(
+            huge["total_s"].as_f64().is_some_and(f64::is_finite),
+            "total_s must stay a finite JSON number: {huge}"
+        );
+        let neg = steps.iter().find(|s| s["step"] == "neg").unwrap();
+        assert_eq!(neg["count"].as_u64(), Some(1));
+        assert_eq!(neg["failed"].as_u64(), Some(1));
+        assert_eq!(neg["max_ms"].as_f64(), Some(0.0));
+        assert_eq!(neg["total_s"].as_f64(), Some(0.0));
+
+        let mut st = SpanStats::default();
+        st.push(f64::NAN, true, 4);
+        st.push(f64::INFINITY, true, 4);
+        st.push(-1.0, false, 4);
+        assert_eq!(st.count, 3);
+        assert_eq!(st.failed, 1);
+        assert_eq!(st.total_ms, 0.0);
+        assert!(st.samples.is_empty());
     }
 }

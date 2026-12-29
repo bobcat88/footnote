@@ -158,18 +158,37 @@ pub(super) fn is_shard_filename(name: &str) -> bool {
     stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Read a per-transcript shard, refusing symlinks (`no_links` propagates `Err`). Missing, unreadable, corrupt, or
-/// mismatched (`key`/`prices`/`format`) shards return `Ok(None)` so the caller re-reads only that transcript.
+/// Largest per-transcript shard read back; a bigger file is ignored and rebuilt from its transcript.
+pub(super) const MAX_SHARD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a per-transcript shard, refusing symlinks (`no_links` propagates `Err`). Missing, unreadable, non-regular,
+/// oversized, corrupt, or mismatched (`key`/`prices`/`format`) shards return `Ok(None)` so the caller re-reads only
+/// that transcript.
 pub(super) fn read_shard(
     path: &Path,
     expected_key: &str,
     price_version: &str,
 ) -> Result<Option<(FileState, Vec<u8>)>> {
     footnote_core::no_links(path)?;
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    let file = match footnote_core::state::open_regular_read(path) {
+        Ok(f) => f,
         Err(_) => return Ok(None),
     };
+    let Ok(meta) = file.metadata() else {
+        return Ok(None);
+    };
+    if !meta.is_file() || meta.len() > MAX_SHARD_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_SHARD_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_SHARD_BYTES
+    {
+        return Ok(None);
+    }
     let Ok(shard) = serde_json::from_slice::<Shard>(&bytes) else {
         return Ok(None);
     };
@@ -425,5 +444,32 @@ mod tests {
         assert_eq!(st.offset, prev_offset);
         assert_eq!(st.head, prev_head);
         assert_eq!((st.mtime_secs, st.mtime_ns), prev_mtime);
+    }
+
+    #[test]
+    fn read_shard_rejects_oversized_and_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.json");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_SHARD_BYTES + 1).unwrap();
+        drop(f);
+        assert!(read_shard(&big, "k", "v1").unwrap().is_none());
+
+        let subdir = dir.path().join("dir.json");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(read_shard(&subdir, "k", "v1").unwrap().is_none());
+
+        let ok = dir.path().join("ok.json");
+        let st = FileState::default();
+        let body = serde_json::to_vec(&ShardRef {
+            key: "k",
+            prices: "v1",
+            format: FORMAT,
+            state: &st,
+        })
+        .unwrap();
+        std::fs::write(&ok, &body).unwrap();
+        let got = read_shard(&ok, "k", "v1").unwrap();
+        assert!(got.is_some());
     }
 }

@@ -128,6 +128,7 @@ export default function App({ loadScopes = load, readRecent = footnoteRecent, Sk
   const [state, setState] = useState({ loading: true, scopeErrors: [undefined, undefined, undefined] });
   const refreshSeqRef = useRef(0);
   const slotSeqRef = useRef([0, 0, 0]);
+  const inFlightRef = useRef(0);
   const initialLoadDoneRef = useRef(false);
   const [maximized, setMaximized] = useState(false);
   const [collapsed, setCollapsed] = useState(() => readFlag(SIDEBAR_KEY));
@@ -170,8 +171,14 @@ export default function App({ loadScopes = load, readRecent = footnoteRecent, Sk
     const reads = targetIndices.map((i) => [ALL_SCOPES[i]]);
     const seq = ++refreshSeqRef.current;
     for (const slotIdx of targetIndices) slotSeqRef.current[slotIdx] = seq;
+    inFlightRef.current += 1;
     setState((s) => ({ ...s, loading: true }));
-    const r = await loadScopes(reads, { force });
+    let r;
+    try {
+      r = await loadScopes(reads, { force });
+    } finally {
+      inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+    }
     const isLatest = seq === refreshSeqRef.current;
     setState((s) => {
       const nextData = Array.isArray(s.data) ? [...s.data] : [undefined, undefined, undefined];
@@ -189,9 +196,11 @@ export default function App({ loadScopes = load, readRecent = footnoteRecent, Sk
           applied = true;
         }
       });
-      if (!applied && !isLatest) return s;
+      if (!applied && !isLatest) {
+        return inFlightRef.current === 0 && s.loading ? { ...s, loading: false } : s;
+      }
       return {
-        loading: isLatest ? false : s.loading,
+        loading: inFlightRef.current > 0,
         data: nextData,
         scopeErrors: nextErrors,
       };

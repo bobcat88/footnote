@@ -100,7 +100,7 @@ export default function Memory({ refresh }) {
   const data = state.data;
   const q = filter.trim().toLowerCase();
   const memories = useMemo(() => (data?.memories ?? []).filter(
-    (m) => !q || m.text.toLowerCase().includes(q) || (m.scope ?? "").toLowerCase().includes(q) || (m.tags ?? []).some((t) => t.toLowerCase().includes(q)),
+    (m) => !q || (m.text ?? "").toLowerCase().includes(q) || (m.scope ?? "").toLowerCase().includes(q) || (m.tags ?? []).some((t) => t.toLowerCase().includes(q)),
   ), [data?.memories, q]);
   const total = data?.total ?? 0;
   useEffect(() => {
@@ -201,6 +201,7 @@ export default function Memory({ refresh }) {
  */
 export const Row = memo(function Row({ m, open, flip, review, busy, onApprove, onRemove, date = m.observed_at, scope = m.scope, idPrefix = "memo" }) {
   const body = `${idPrefix}-${m.id}`;
+  const scopeText = scope ?? "";
   return (
     <li className={`memo surface sq lit${review ? " review" : ""}`} data-open={open}>
       <div className="memo-head">
@@ -211,7 +212,7 @@ export const Row = memo(function Row({ m, open, flip, review, busy, onApprove, o
           onClick={() => flip(m.id)}>
           {nameOf(m.text)}
         </button>
-        <Tip tip={scope.length > 22 ? scope : null}><span className="chip memo-scope">{clip(scope, 22)}</span></Tip>
+        <Tip tip={scopeText.length > 22 ? scopeText : null}><span className="chip memo-scope">{clip(scopeText, 22)}</span></Tip>
         <span className="memo-date">{date}</span>
         <span className="memo-actions">
           {review
@@ -225,7 +226,7 @@ export const Row = memo(function Row({ m, open, flip, review, busy, onApprove, o
           <p className="memo-text">{m.text}</p>
           <div className="memo-meta">
             <span>{m.kind}</span>
-            <span>{scope}</span>
+            <span>{scopeText}</span>
             {m.origin && <span>from {m.origin}</span>}
             {m.tags?.map((t) => <span key={t} className="mono">#{t}</span>)}
           </div>

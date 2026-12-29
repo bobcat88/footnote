@@ -950,8 +950,7 @@ fn collect_memories(
         safe_scope
     };
 
-    if explicit_db.is_none()
-        && let Some(state) = state
+    if let Some(state) = state
         && !footnote_core::config::policy_bool_switch(state, "memory.enabled", true)
     {
         return ("off", Vec::new(), Vec::new());
@@ -2032,10 +2031,33 @@ mod tests {
                 "off"
             );
             #[cfg(feature = "memory")]
-            assert_eq!(
-                collect_memories(Some(&state), None, "proj", "task", &[], &tokens).0,
-                "off"
-            );
+            {
+                let explicit = t.path().join("explicit.db");
+                std::fs::write(&explicit, b"").unwrap();
+                assert_eq!(
+                    collect_memories(Some(&state), None, "proj", "task", &[], &tokens).0,
+                    "off"
+                );
+                assert_eq!(
+                    collect_memories(Some(&state), Some(&explicit), "proj", "task", &[], &tokens).0,
+                    "off",
+                    "--db must not bypass policy lock"
+                );
+                // User switch false with valid empty policy must also block --db.
+                std::fs::write(&policy, "{}").unwrap();
+                std::fs::write(state.join("memory.json"), r#"{"enabled":false}"#).unwrap();
+                assert_eq!(
+                    collect_memories(Some(&state), Some(&explicit), "proj", "task", &[], &tokens).0,
+                    "off",
+                    "--db must not bypass memory.enabled = false"
+                );
+                // Valid empty policy + enabled user switch does not report "off".
+                std::fs::write(state.join("memory.json"), r#"{"enabled":true}"#).unwrap();
+                assert_ne!(
+                    collect_memories(Some(&state), Some(&explicit), "proj", "task", &[], &tokens).0,
+                    "off"
+                );
+            }
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())

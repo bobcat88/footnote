@@ -79,7 +79,11 @@ pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
             if let Some(st) = states[idx].as_mut()
                 && let Some((date, model, t)) = parse(line, st)
             {
-                let first_prompt = t.input + t.cache_read + t.cache_write_5m + t.cache_write_1h;
+                let first_prompt = t
+                    .input
+                    .saturating_add(t.cache_read)
+                    .saturating_add(t.cache_write_5m)
+                    .saturating_add(t.cache_write_1h);
                 st.rows
                     .entry(format!("{date}|{agent}|{model}"))
                     .or_default()
@@ -148,8 +152,9 @@ pub(super) fn fixed_overhead_from_first(
     requests: u64,
     cache_read: u64,
 ) -> (Option<u64>, Option<f64>) {
-    let floor = (cache_read > 0)
-        .then(|| ((prompt * requests.saturating_sub(1)) as f64 / cache_read as f64).min(1.0));
+    let floor = (cache_read > 0).then(|| {
+        ((prompt as f64 * requests.saturating_sub(1) as f64) / cache_read as f64).min(1.0)
+    });
     (Some(prompt), floor.map(|f| (f * 1000.0).round() / 1000.0))
 }
 
@@ -690,7 +695,7 @@ pub(super) fn current_limits<'a>(
         .map(|(k, l)| {
             let (agent, window) = k.split_once('|').unwrap_or((k, ""));
             json!({"agent": agent, "window": window, "used_percent": l.used_percent, "resets_at": l.resets_at,
-                   "resets_in_minutes": (l.resets_at - now + 59) / 60, "seen_at": l.seen})
+                   "resets_in_minutes": l.resets_at.saturating_sub(now).saturating_add(59) / 60, "seen_at": l.seen})
         })
         .collect();
     json!({"current": current,
@@ -986,5 +991,26 @@ mod tests {
         let rebuilt_len = std::fs::metadata(&index_path).unwrap().len();
         assert!(rebuilt_len < INDEX_MAX_BYTES);
         assert!(read_usage_index_bytes(&index_path, INDEX_MAX_BYTES).is_some());
+    }
+
+    #[test]
+    fn extreme_overhead_and_limit_arithmetic_saturates() {
+        assert_eq!(
+            fixed_overhead_from_first(u64::MAX, u64::MAX, u64::MAX),
+            (Some(u64::MAX), Some(1.0))
+        );
+        assert_eq!(
+            fixed_overhead_from_first(u64::MAX, 1, 100),
+            (Some(u64::MAX), Some(0.0))
+        );
+
+        let key = "codex|5h".to_string();
+        let lim = Limit {
+            seen: 1,
+            used_percent: 50.0,
+            resets_at: i64::MAX,
+        };
+        let out = current_limits([(&key, &lim)], -100);
+        assert_eq!(out["current"][0]["resets_in_minutes"], i64::MAX / 60);
     }
 }

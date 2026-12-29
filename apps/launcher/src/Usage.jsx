@@ -454,8 +454,8 @@ export default function Usage() {
   useEffect(() => loadUsage(false), [loadUsage]);
 
   const data = state.data;
-  const t = data?.totals;
-  const allTok = t ? sumTokens(t) : 0;
+  const t = data?.totals ?? {};
+  const allTok = sumTokens(t);
   const agents = useMemo(
     () => (data?.by_agent ?? []).slice().sort((a, b) => (metric === "cost" ? (b.api_price_usd ?? 0) - (a.api_price_usd ?? 0) : sumTokens(b) - sumTokens(a))),
     [data?.by_agent, metric],
@@ -471,8 +471,8 @@ export default function Usage() {
   const leanTok = lean?.total_saved_tokens_estimate ?? ((lean?.shell?.saved_tokens_estimate ?? 0) + (lean?.footnote?.saved_tokens_estimate ?? 0));
   const leanBytes = lean?.total_saved_bytes ?? 0;
 
-  const cacheWrite = t ? t.cache_write_5m + t.cache_write_1h : 0;
-  const segs = t && allTok > 0
+  const cacheWrite = (t.cache_write_5m ?? 0) + (t.cache_write_1h ?? 0);
+  const segs = allTok > 0
     ? [
         { k: "Cache read", n: t.cache_read, cost: t.cost_cache_read, color: "var(--c1)" },
         { k: "Uncached input", n: t.input, cost: t.cost_input, color: "var(--c3)" },

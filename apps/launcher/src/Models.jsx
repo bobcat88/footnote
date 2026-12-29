@@ -72,7 +72,7 @@ export function Models({ refresh, memories, exec = footnote, cancelDownload = ca
       () =>
         exec("jobs").then((j) => {
           if (!active || installTokenRef.current !== token) return;
-          const job = j.jobs.find((x) => x.kind === "models.install" && x.state === "running" && x.label.startsWith(busy.name + " "));
+          const job = (Array.isArray(j?.jobs) ? j.jobs : []).find((x) => x.kind === "models.install" && x.state === "running" && typeof x?.label === "string" && x.label.startsWith(busy.name + " "));
           if (job) setBusy((b) => (b && b.name === busy.name && !b.cancelled && !b.error && installTokenRef.current === token ? { ...b, progress: { done: job.done, total: job.total, file: job.label } } : b));
         }, () => {}),
       500,

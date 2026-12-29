@@ -783,10 +783,19 @@ fn validate_embedding_dimension(raw: i32) -> Result<usize> {
     Ok(dim)
 }
 
-/// Compute `n * dim` with overflow checking for the C ABI embedding output buffer (#685).
+/// Compute `n * dim` with overflow and `isize::MAX` byte-size checking for the C ABI embedding output buffer (#685).
 fn checked_output_len(n: usize, dim: usize) -> Result<usize> {
     anyhow::ensure!(dim > 0, "invalid embedding width: 0");
-    n.checked_mul(dim).context("embedding output size overflow")
+    let total = n
+        .checked_mul(dim)
+        .context("embedding output size overflow")?;
+    anyhow::ensure!(
+        total
+            .checked_mul(std::mem::size_of::<f32>())
+            .is_some_and(|b| b <= isize::MAX as usize),
+        "embedding output size exceeds isize::MAX"
+    );
+    Ok(total)
 }
 
 // --- The C ABI (abi.rs) ---------------------------------------------------------------------------------------------------
@@ -835,6 +844,47 @@ unsafe fn put<T>(out: *mut T, value: T) -> Result<()> {
     // SAFETY: the caller's contract.
     unsafe { out.write(value) };
     Ok(())
+}
+
+/// Validate that `len` elements of `T` fit within `isize::MAX` bytes and that non-empty pointers are non-null and aligned.
+fn validate_raw_slice<T>(ptr: *const T, len: usize, what: &str) -> Result<()> {
+    anyhow::ensure!(
+        len.checked_mul(std::mem::size_of::<T>())
+            .is_some_and(|b| b <= isize::MAX as usize),
+        "{what} size exceeds isize::MAX"
+    );
+    if len == 0 {
+        return Ok(());
+    }
+    anyhow::ensure!(!ptr.is_null(), "{what} is missing");
+    anyhow::ensure!(ptr.is_aligned(), "{what} is not properly aligned");
+    Ok(())
+}
+
+/// Build a shared slice from a C ABI pointer after checking null, alignment, and `isize::MAX` byte size.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for reads of `len` initialized `T` values for `'a`.
+unsafe fn raw_slice<'a, T>(ptr: *const T, len: usize, what: &str) -> Result<&'a [T]> {
+    validate_raw_slice(ptr, len, what)?;
+    if len == 0 {
+        return Ok(&[]);
+    }
+    // SAFETY: validated non-null, aligned, and `len * size_of::<T>() <= isize::MAX`; caller guarantees validity.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Build a mutable slice from a C ABI pointer after checking null, alignment, and `isize::MAX` byte size.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for exclusive reads/writes of `len` initialized `T` values for `'a`.
+unsafe fn raw_slice_mut<'a, T>(ptr: *mut T, len: usize, what: &str) -> Result<&'a mut [T]> {
+    validate_raw_slice(ptr, len, what)?;
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    // SAFETY: validated non-null, aligned, and `len * size_of::<T>() <= isize::MAX`; caller guarantees validity.
+    Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
 #[unsafe(no_mangle)]
@@ -1006,27 +1056,23 @@ pub unsafe extern "C" fn footnote_gguf_embed_f32(
         // SAFETY: the ABI's contract: `n` pointers and `n` lengths.
         let (ptrs, sizes) = unsafe {
             (
-                std::slice::from_raw_parts(texts, n),
-                std::slice::from_raw_parts(lens, n),
+                raw_slice(texts, n, "texts")?,
+                raw_slice(lens, n, "text lengths")?,
             )
         };
         let mut owned = Vec::with_capacity(n);
         for (&p, &len) in ptrs.iter().zip(sizes) {
             anyhow::ensure!(!p.is_null() || len == 0, "a text is missing");
-            let bytes = if len == 0 {
-                &[][..]
-            } else {
-                // SAFETY: the ABI's contract: `len` readable bytes at `p`.
-                unsafe { std::slice::from_raw_parts(p, len) }
-            };
+            // SAFETY: the ABI's contract: `len` readable bytes at `p` when `len > 0`.
+            let bytes = unsafe { raw_slice(p, len, "a text")? };
             owned.push(std::str::from_utf8(bytes).context("a text is not UTF-8")?);
         }
         let total = checked_output_len(n, g.dimension)?;
         // SAFETY: the ABI requires initialized, distinct output buffers for these values and flags.
         let (out, flags) = unsafe {
             (
-                std::slice::from_raw_parts_mut(vectors, total),
-                std::slice::from_raw_parts_mut(cut, n),
+                raw_slice_mut(vectors, total, "embedding output")?,
+                raw_slice_mut(cut, n, "truncation flags")?,
             )
         };
         g.embed_many_into(&owned, out, flags)
@@ -1062,36 +1108,28 @@ pub unsafe extern "C" fn footnote_gguf_rank_f32(
         );
         // SAFETY: a live handle from `footnote_gguf_load`, used by one thread at a time.
         let g = unsafe { &mut *model.cast::<Gguf>() };
-        let q_bytes = if query_len == 0 {
-            &[][..]
-        } else {
-            // SAFETY: the ABI's contract: `query_len` readable bytes at `query`.
-            unsafe { std::slice::from_raw_parts(query, query_len) }
-        };
+        // SAFETY: the ABI's contract: `query_len` readable bytes at `query` when `query_len > 0`.
+        let q_bytes = unsafe { raw_slice(query, query_len, "query")? };
         let q_str = std::str::from_utf8(q_bytes).context("query is not UTF-8")?;
         // SAFETY: the ABI's contract: `n` pointers and `n` lengths.
         let (ptrs, sizes) = unsafe {
             (
-                std::slice::from_raw_parts(docs, n),
-                std::slice::from_raw_parts(doc_lens, n),
+                raw_slice(docs, n, "documents")?,
+                raw_slice(doc_lens, n, "document lengths")?,
             )
         };
         let mut owned = Vec::with_capacity(n);
         for (&p, &len) in ptrs.iter().zip(sizes) {
             anyhow::ensure!(!p.is_null() || len == 0, "a document is missing");
-            let bytes = if len == 0 {
-                &[][..]
-            } else {
-                // SAFETY: the ABI's contract: `len` readable bytes at `p`.
-                unsafe { std::slice::from_raw_parts(p, len) }
-            };
+            // SAFETY: the ABI's contract: `len` readable bytes at `p` when `len > 0`.
+            let bytes = unsafe { raw_slice(p, len, "a document")? };
             owned.push(std::str::from_utf8(bytes).context("a document is not UTF-8")?);
         }
         // SAFETY: the ABI requires initialized, distinct output buffers for `n` scores and flags.
         let (out, flags) = unsafe {
             (
-                std::slice::from_raw_parts_mut(scores, n),
-                std::slice::from_raw_parts_mut(cut, n),
+                raw_slice_mut(scores, n, "score output")?,
+                raw_slice_mut(cut, n, "truncation flags")?,
             )
         };
         g.rank_many_into(q_str, &owned, out, flags)
@@ -1328,8 +1366,37 @@ mod tests {
         assert_eq!(validate_embedding_dimension(384).unwrap(), 384);
 
         assert!(checked_output_len(usize::MAX, 384).is_err());
+        assert!(
+            checked_output_len(isize::MAX as usize / std::mem::size_of::<f32>() + 1, 1).is_err()
+        );
         assert!(checked_output_len(4, 0).is_err());
         assert_eq!(checked_output_len(4, 384).unwrap(), 1536);
+
+        let over_isize = isize::MAX as usize / std::mem::size_of::<f32>() + 1;
+        let mut buf = [0u32; 4];
+        let misaligned = unsafe { buf.as_mut_ptr().cast::<u8>().add(1) }.cast::<f32>();
+        let aligned = [1.0f32, 2.0f32];
+        let mut aligned_mut = [0.0f32; 2];
+        // SAFETY: all invalid cases are rejected before constructing a slice; valid cases point to live arrays.
+        unsafe {
+            assert!(
+                raw_slice(std::ptr::null::<u8>(), 0, "empty")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(raw_slice(std::ptr::null::<u8>(), 1, "missing").is_err());
+            assert!(raw_slice(misaligned.cast_const(), 1, "misaligned").is_err());
+            assert!(raw_slice_mut(misaligned, 1, "misaligned").is_err());
+            assert!(raw_slice(aligned.as_ptr(), over_isize, "too big").is_err());
+            assert!(raw_slice_mut(aligned_mut.as_mut_ptr(), over_isize, "too big").is_err());
+            assert_eq!(raw_slice(aligned.as_ptr(), 2, "ok").unwrap(), &[1.0, 2.0]);
+            assert_eq!(
+                raw_slice_mut(aligned_mut.as_mut_ptr(), 2, "ok")
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
 
         // SAFETY: null pointers are explicitly documented no-ops.
         unsafe {
