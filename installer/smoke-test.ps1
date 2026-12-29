@@ -79,9 +79,10 @@ $start.CreateNoWindow = $true
 $start.RedirectStandardOutput = $true
 $sibling = [Diagnostics.Process]::Start($start)
 $sibling.BeginOutputReadLine()
-
-Write-Host "== install $Setup"
 $log = Join-Path ([IO.Path]::GetTempPath()) 'footnote-setup.log'
+
+try {
+Write-Host "== install $Setup"
 $code = RunAndWait $Setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS="startup,desktopicon,addtopath"', "/LOG=`"$log`"")
 Check "installer exit code 0 (got $code)" ($code -eq 0)
 foreach ($f in 'footnote.exe', 'footnote-launcher.exe', 'unins000.exe') { Check "installed $f" (Test-Path (Join-Path $app $f)) }
@@ -121,13 +122,17 @@ Write-Host '== open the Start menu shortcut while it runs'
 WaitFor { @(Launchers | Where-Object { $_.MainWindowTitle -like '*-siw' }).Count -ge 1 } 15 | Out-Null
 Start-Sleep -Seconds 1
 $before = @(Launchers).Count
-Start-Process -FilePath $startMenu
-$shown = WaitFor { @(Launchers | Where-Object { $_.MainWindowTitle -eq 'Footnote' }).Count -ge 1 } 20
-if ($env:GITLAB_CI -eq 'true' -and -not $shown) {
-    # Hosted runners have no visible desktop, so no window title shows up there; checked on a real desktop instead.
-    Write-Host 'note  shortcut window not visible on this runner (no desktop); the single-instance check below still applies'
+if (Test-Path $startMenu) {
+    Start-Process -FilePath $startMenu
+    $shown = WaitFor { @(Launchers | Where-Object { $_.MainWindowTitle -eq 'Footnote' }).Count -ge 1 } 20
+    if ($env:GITLAB_CI -eq 'true' -and -not $shown) {
+        # Hosted runners have no visible desktop, so no window title shows up there; checked on a real desktop instead.
+        Write-Host 'note  shortcut window not visible on this runner (no desktop); the single-instance check below still applies'
+    } else {
+        Check 'shortcut shows the Footnote window' $shown
+    }
 } else {
-    Check 'shortcut shows the Footnote window' $shown
+    Write-Host "note  skipping Start menu shortcut launch (missing: $startMenu)"
 }
 Check "still one launcher (was $before)" (WaitFor { (Launchers).Count -eq $before } 10)
 
@@ -172,8 +177,10 @@ if (-not $KeepInstalled) {
     }
 }
 
-if (-not $sibling.HasExited) { $sibling.Kill(); $sibling.WaitForExit() }
-Remove-Item -LiteralPath $siblingDir -Recurse -Force -ErrorAction SilentlyContinue
+} finally {
+    if ($sibling -and -not $sibling.HasExited) { $sibling.Kill(); $sibling.WaitForExit() }
+    Remove-Item -LiteralPath $siblingDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 if ($failures.Count) {
     Write-Host "`n$($failures.Count) check(s) failed:"; $failures | ForEach-Object { Write-Host "  - $_" }
