@@ -253,8 +253,6 @@ pub(super) fn code_search_with_limits(
         let walker = ignore::WalkBuilder::new(&canon_root)
             .follow_links(false)
             .hidden(false)
-            // Keep walk order deterministic across filesystems (ext4/tmpfs do not sort entries like NTFS).
-            .sort_by_file_name(|a, b| a.cmp(b))
             .filter_entry(move |e| {
                 // The clock is read per directory; the chunk and scan loops check it for files.
                 let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());

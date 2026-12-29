@@ -4036,13 +4036,23 @@ mod tests {
         )
         .unwrap();
         let _ = footnote_memory::candidate_pool(&db, Some("alpha"), &[]).unwrap();
-        assert!(footnote_memory::candidate_cache_len_for_test() > 0);
+        assert!(
+            !footnote_memory::candidate_cache_conn_checks_for_test(&db, Some("alpha"), &[])
+                .unwrap()
+                .is_empty(),
+            "expected fixture candidate cache entry before trim"
+        );
         let mut unloaded = None;
         // Pass idle state directly so concurrent tests using `mcp::IN_FLIGHT` or
         // `async_embed::ACTIVE_DRAINS` cannot race with this check.
         trim_idle_caches_with_state(Some(Duration::from_secs(0)), 0, 0, &mut unloaded);
         assert!(unloaded.is_some());
-        assert_eq!(footnote_memory::candidate_cache_len_for_test(), 0);
+        assert!(
+            footnote_memory::candidate_cache_conn_checks_for_test(&db, Some("alpha"), &[])
+                .unwrap()
+                .is_empty(),
+            "expected fixture candidate cache entry to be cleared by trim"
+        );
     }
 
     #[cfg(feature = "mimalloc")]
