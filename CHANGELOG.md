@@ -5,7 +5,7 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
-## [Unreleased]
+## [0.48.0] - 2026-12-29
 
 ### Added
 
@@ -13,6 +13,7 @@ section is also its GitHub release notes.
 
 ### Changed
 
+- **Warm incremental Rust linking:** `code-sync` reuses unchanged Rust reference-linking state in-process under a 64 MiB resident-byte budget with idle-cache eviction and strict fallback parity (#1110, !894).
 - **Unused search prototypes removed:** deleted the unshipped `shadow` and `SnapshotCache` prototypes while keeping the live cache byte-estimate helpers (#1193).
 - **Benchmark comparisons:** session and performance comparisons refuse runs with different data, profiles, or models; `perf_bench.py compare --allow-mismatch` overrides the performance check (#1236).
 - **Curated skills:** skills no longer depend on Footnote-only paths or tools (#1237).
@@ -21,6 +22,10 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- **Linux launcher Code Map rendering:** moved architecture cards out of SVG `<foreignObject>` into a synchronized HTML overlay layer so WebKitGTK scales and positions cards cleanly inside language boxes, and gated Windows-only launcher imports for clean Linux builds and tests (!888).
+- **Memory correction ordering and pending revivals:** keeps overfetched recall pools through reranking, orders live corrections before truncating joined recalls, defers clearing incoming supersession links until pending revivals are approved, adds opt-in `memory.compact_fallback_days` (default `0`), and normalizes RFC 3339 `observed_at` dates (!889).
+- **GitLab keyring auth and token redaction:** `scripts/gitlab_api.py` reads `glab` OS-keyring OAuth2 tokens via `Authorization: Bearer`, strips auth headers across host redirects, and redacts credentials from HTTP error bodies before truncation (!887).
+- **CI and cross-platform gate fixes:** installs `git` in `.debian-rust`, skips reinstalling matching pinned Rust/MSVC and LLVM toolchains on persistent Windows runners, fixes `scripts/check.sh` encryption fallback and `test_release_local.py` on Linux, fixes `docker-smoke.sh` scope and `project-context` tagging, and closes cross-platform bugs from Waves 1–14 (!882–!885, !890–!893, !895).
 - **MCP paths:** `root` and `model` accept local folders only (#1170).
 - **Personal store safety:** a personal store missing its `ready` marker is kept instead of removed when `memory.db` is non-empty (#1175).
 - **Build filter accuracy:** failed Cargo, C, and ctest builds are no longer reported as `ok`, unrecognized Cargo output is preserved, and Unix signal exits return `128 + signal` (#1211).
