@@ -2,8 +2,9 @@
 """Minimal GitLab REST API v4 client (stdlib only) shared by the maintenance scripts.
 
 Public reads work without a token. Writes need one, found in this order:
-``GITLAB_TOKEN`` (header ``PRIVATE-TOKEN``), ``CI_JOB_TOKEN`` (header ``JOB-TOKEN``),
-``glab auth token``, then ``git credential fill`` for gitlab.com. The token is never printed.
+``GITLAB_TOKEN`` / ``GL_TOKEN`` (header ``PRIVATE-TOKEN``), ``CI_JOB_TOKEN`` (header ``JOB-TOKEN``),
+``glab auth token``, ``glab config get token --host gitlab.com``, then ``git credential fill``
+for gitlab.com (using ``Authorization: Bearer`` for OAuth2 tokens). The token is never printed.
 """
 
 from __future__ import annotations
@@ -71,20 +72,43 @@ def looks_like_token(text: str) -> bool:
     return re.fullmatch(r"[A-Za-z0-9_.\-]{20,}", text) is not None
 
 
+def _glab_token(host: str = HOST) -> tuple[str, str] | None:
+    """Return ``(header_name, value)`` from ``glab``, supporting keyring and OAuth2 tokens."""
+    # glab releases without `auth token` print their help text and exit 0: accept only a single token-shaped word.
+    glab = _run(["glab", "auth", "token"]).strip()
+    if not looks_like_token(glab):
+        glab = _run(["glab", "config", "get", "token", "--host", host]).strip()
+    if not looks_like_token(glab):
+        return None
+    is_oauth = _run(["glab", "config", "get", "is_oauth2", "--host", host]).strip().lower() == "true"
+    if is_oauth and not glab.startswith("glpat-"):
+        return "Authorization", f"Bearer {glab}"
+    return "PRIVATE-TOKEN", glab
+
+
 def find_token() -> tuple[str, str] | None:
     """Return (header_name, token) or None when no credential is available."""
     if os.environ.get("GITLAB_TOKEN"):
         return "PRIVATE-TOKEN", os.environ["GITLAB_TOKEN"].strip()
+    if os.environ.get("GL_TOKEN"):
+        return "PRIVATE-TOKEN", os.environ["GL_TOKEN"].strip()
     if os.environ.get("CI_JOB_TOKEN"):
         return "JOB-TOKEN", os.environ["CI_JOB_TOKEN"].strip()
-    # glab releases without `auth token` print their help text and exit 0: accept only a single token-shaped word.
-    glab = _run(["glab", "auth", "token"]).strip()
-    if looks_like_token(glab):
-        return "PRIVATE-TOKEN", glab
+    glab_tok = _glab_token(HOST)
+    if glab_tok is not None:
+        return glab_tok
     cred = _run(["git", "credential", "fill"], stdin=f"protocol=https\nhost={HOST}\n\n")
+    username = ""
+    password = ""
     for line in cred.splitlines():
-        if line.startswith("password="):
-            return "PRIVATE-TOKEN", line[len("password=") :].strip()
+        if line.startswith("username="):
+            username = line[len("username=") :].strip()
+        elif line.startswith("password="):
+            password = line[len("password=") :].strip()
+    if password:
+        if username == "oauth2" and not password.startswith("glpat-"):
+            return "Authorization", f"Bearer {password}"
+        return "PRIVATE-TOKEN", password
     return None
 
 
@@ -128,7 +152,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None and not is_gitlab_url(new_req.full_url):
             for store in (new_req.headers, new_req.unredirected_hdrs):
-                for key in [k for k in store if k.lower() in ("private-token", "job-token")]:
+                for key in [k for k in store if k.lower() in ("private-token", "job-token", "authorization")]:
                     del store[key]
         return new_req
 

@@ -11,6 +11,7 @@ from unittest import mock
 from gitlab_api import (
     GitLab,
     _SafeRedirectHandler,
+    find_token,
     is_gitlab_url,
     looks_like_token,
     next_page_url,
@@ -94,17 +95,72 @@ class GitLabApiTests(unittest.TestCase):
         handler = _SafeRedirectHandler()
         orig = urllib.request.Request(
             "https://gitlab.com/api/v4/projects",
-            headers={"PRIVATE-TOKEN": "tok", "JOB-TOKEN": "jtok"},
+            headers={"PRIVATE-TOKEN": "tok", "JOB-TOKEN": "jtok", "Authorization": "Bearer otok"},
         )
         hdrs = Message()
         offhost = handler.redirect_request(orig, io.BytesIO(), 302, "Found", hdrs, "https://evil.example/steal")
         self.assertIsNotNone(offhost)
         self.assertNotIn("Private-token", offhost.headers)
         self.assertNotIn("Job-token", offhost.headers)
+        self.assertNotIn("Authorization", offhost.headers)
 
         samehost = handler.redirect_request(orig, io.BytesIO(), 302, "Found", hdrs, "https://gitlab.com/api/v4/other")
         self.assertIsNotNone(samehost)
         self.assertEqual(samehost.headers.get("Private-token"), "tok")
+        self.assertEqual(samehost.headers.get("Authorization"), "Bearer otok")
+
+    def test_find_token_glab_config_keyring_oauth_fallback(self) -> None:
+        fake_oauth = "a" * 64
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], stdin: str | None = None) -> str:
+            calls.append(cmd)
+            if cmd == ["glab", "auth", "token"]:
+                return "Manage glab's authentication state.\n\nUSAGE\n  glab auth <command>"
+            if cmd == ["glab", "config", "get", "token", "--host", "gitlab.com"]:
+                return fake_oauth + "\n"
+            if cmd == ["glab", "config", "get", "is_oauth2", "--host", "gitlab.com"]:
+                return "true\n"
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch("gitlab_api._run", side_effect=fake_run):
+            self.assertEqual(find_token(), ("Authorization", f"Bearer {fake_oauth}"))
+        self.assertEqual(
+            calls,
+            [
+                ["glab", "auth", "token"],
+                ["glab", "config", "get", "token", "--host", "gitlab.com"],
+                ["glab", "config", "get", "is_oauth2", "--host", "gitlab.com"],
+            ],
+        )
+
+    def test_find_token_glab_config_pat_uses_private_token(self) -> None:
+        fake_pat = "glpat-" + "b" * 24
+
+        def fake_run(cmd: list[str], stdin: str | None = None) -> str:
+            if cmd == ["glab", "auth", "token"]:
+                return ""
+            if cmd == ["glab", "config", "get", "token", "--host", "gitlab.com"]:
+                return fake_pat + "\n"
+            if cmd == ["glab", "config", "get", "is_oauth2", "--host", "gitlab.com"]:
+                return "false\n"
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch("gitlab_api._run", side_effect=fake_run):
+            self.assertEqual(find_token(), ("PRIVATE-TOKEN", fake_pat))
+
+    def test_find_token_git_credential_oauth_fallback(self) -> None:
+        fake_oauth = "c" * 64
+
+        def fake_run(cmd: list[str], stdin: str | None = None) -> str:
+            if cmd[0] == "glab":
+                return ""
+            if cmd == ["git", "credential", "fill"]:
+                return f"protocol=https\nhost=gitlab.com\nusername=oauth2\npassword={fake_oauth}\n"
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch("gitlab_api._run", side_effect=fake_run):
+            self.assertEqual(find_token(), ("Authorization", f"Bearer {fake_oauth}"))
 
 
 if __name__ == "__main__":
