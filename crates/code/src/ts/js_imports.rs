@@ -272,7 +272,7 @@ pub(crate) fn load_tsconfigs_with_guard(
         }
     }
     let mut by_dir = FxHashMap::default();
-    let mut memo = FxHashMap::default();
+    let mut memo = TsConfigMemo::default();
     for (dir, rel) in files_by_dir {
         let mut visited = FxHashSet::default();
         // A config with no `baseUrl` or `paths` still ends the search: files under it do not use a parent's aliases.
@@ -301,16 +301,42 @@ pub(super) fn resolve_extends_path(
 }
 
 const MAX_TSCONFIG_MEMO: usize = 256;
+const MAX_TSCONFIG_EXTENDS_VISITS: usize = 256;
+
+#[derive(Default)]
+pub(super) struct TsConfigMemo {
+    /// Complete acyclic results keyed by path; reusable whenever `remaining > subtree_depth`.
+    complete: FxHashMap<String, (Option<TsConfig>, usize)>,
+    /// Depth-limited acyclic results keyed by `(path, remaining)`.
+    depth_limited: FxHashMap<(String, usize), Option<TsConfig>>,
+}
+
+#[derive(Default)]
+struct ParseOutcome {
+    hit_cycle: bool,
+    hit_depth: bool,
+    hit_budget: bool,
+    subtree_depth: usize,
+}
 
 pub(super) fn parse_tsconfig_file(
     guard: &crate::read::GuardCtx<'_>,
     rel: &str,
     depth: usize,
     visited: &mut FxHashSet<String>,
-    memo: &mut FxHashMap<String, Option<TsConfig>>,
+    memo: &mut TsConfigMemo,
 ) -> Option<TsConfig> {
-    let mut cacheable = true;
-    parse_tsconfig_cached(guard, rel, depth, visited, memo, &mut cacheable)
+    let mut visits_left = MAX_TSCONFIG_EXTENDS_VISITS;
+    let mut outcome = ParseOutcome::default();
+    parse_tsconfig_cached(
+        guard,
+        rel,
+        depth,
+        visited,
+        memo,
+        &mut visits_left,
+        &mut outcome,
+    )
 }
 
 fn parse_tsconfig_cached(
@@ -318,25 +344,63 @@ fn parse_tsconfig_cached(
     rel: &str,
     depth: usize,
     visited: &mut FxHashSet<String>,
-    memo: &mut FxHashMap<String, Option<TsConfig>>,
-    cacheable: &mut bool,
+    memo: &mut TsConfigMemo,
+    visits_left: &mut usize,
+    outcome: &mut ParseOutcome,
 ) -> Option<TsConfig> {
-    if depth >= MAX_TSCONFIG_EXTENDS_DEPTH || visited.contains(rel) {
-        *cacheable = false;
+    if depth >= MAX_TSCONFIG_EXTENDS_DEPTH {
+        outcome.hit_depth = true;
         return None;
     }
-    if let Some(cached) = memo.get(rel) {
+    if visited.contains(rel) {
+        outcome.hit_cycle = true;
+        return None;
+    }
+    if *visits_left == 0 {
+        outcome.hit_budget = true;
+        return None;
+    }
+    *visits_left -= 1;
+
+    let remaining = MAX_TSCONFIG_EXTENDS_DEPTH - depth;
+    if let Some((cached, subtree_depth)) = memo.complete.get(rel)
+        && remaining > *subtree_depth
+    {
+        outcome.subtree_depth = outcome.subtree_depth.max(*subtree_depth);
+        return cached.clone();
+    }
+    if let Some(cached) = memo.depth_limited.get(&(rel.to_string(), remaining)) {
+        outcome.hit_depth = true;
         return cached.clone();
     }
     visited.insert(rel.to_string());
-    let mut node_cacheable = true;
-    let res = parse_tsconfig_inner(guard, rel, depth, visited, memo, &mut node_cacheable);
+    let mut node_outcome = ParseOutcome::default();
+    let res = parse_tsconfig_inner(
+        guard,
+        rel,
+        depth,
+        visited,
+        memo,
+        visits_left,
+        &mut node_outcome,
+    );
     visited.remove(rel);
-    if node_cacheable && memo.len() < MAX_TSCONFIG_MEMO {
-        memo.insert(rel.to_string(), res.clone());
-    } else if !node_cacheable {
-        *cacheable = false;
+    if !node_outcome.hit_cycle
+        && !node_outcome.hit_budget
+        && memo.complete.len() + memo.depth_limited.len() < MAX_TSCONFIG_MEMO
+    {
+        if node_outcome.hit_depth {
+            memo.depth_limited
+                .insert((rel.to_string(), remaining), res.clone());
+        } else {
+            memo.complete
+                .insert(rel.to_string(), (res.clone(), node_outcome.subtree_depth));
+        }
     }
+    outcome.hit_cycle |= node_outcome.hit_cycle;
+    outcome.hit_depth |= node_outcome.hit_depth;
+    outcome.hit_budget |= node_outcome.hit_budget;
+    outcome.subtree_depth = outcome.subtree_depth.max(node_outcome.subtree_depth);
     res
 }
 
@@ -345,8 +409,9 @@ fn parse_tsconfig_inner(
     rel: &str,
     depth: usize,
     visited: &mut FxHashSet<String>,
-    memo: &mut FxHashMap<String, Option<TsConfig>>,
-    cacheable: &mut bool,
+    memo: &mut TsConfigMemo,
+    visits_left: &mut usize,
+    outcome: &mut ParseOutcome,
 ) -> Option<TsConfig> {
     let guarded = guard.read(rel).ok()?;
     if guarded.bytes > MAX_TSCONFIG_BYTES {
@@ -368,19 +433,33 @@ fn parse_tsconfig_inner(
             }
         };
         for p in parents {
-            if let Some(parent_rel) = resolve_extends_path(guard, cfg_dir, p)
-                && let Some(parent_cfg) =
-                    parse_tsconfig_cached(guard, &parent_rel, depth + 1, visited, memo, cacheable)
-            {
-                if parent_cfg.base_url.is_some() {
-                    cfg.base_url = parent_cfg.base_url;
-                }
-                if !parent_cfg.paths.is_empty() {
-                    cfg.paths = parent_cfg.paths;
-                }
-                if parent_cfg.incomplete {
+            let mut child_outcome = ParseOutcome::default();
+            if let Some(parent_rel) = resolve_extends_path(guard, cfg_dir, p) {
+                if let Some(parent_cfg) = parse_tsconfig_cached(
+                    guard,
+                    &parent_rel,
+                    depth + 1,
+                    visited,
+                    memo,
+                    visits_left,
+                    &mut child_outcome,
+                ) {
+                    if parent_cfg.base_url.is_some() {
+                        cfg.base_url = parent_cfg.base_url;
+                    }
+                    if !parent_cfg.paths.is_empty() {
+                        cfg.paths = parent_cfg.paths;
+                    }
+                    if parent_cfg.incomplete {
+                        cfg.incomplete = true;
+                    }
+                } else {
                     cfg.incomplete = true;
                 }
+                outcome.hit_cycle |= child_outcome.hit_cycle;
+                outcome.hit_depth |= child_outcome.hit_depth;
+                outcome.hit_budget |= child_outcome.hit_budget;
+                outcome.subtree_depth = outcome.subtree_depth.max(child_outcome.subtree_depth + 1);
             } else {
                 cfg.incomplete = true;
             }
@@ -1624,5 +1703,140 @@ mod tests {
         .unwrap();
         let map2 = load_tsconfigs_with_guard(&guard, &["cyclic/tsconfig.json".to_string()]);
         assert!(map2.by_dir["cyclic"].incomplete);
+    }
+
+    #[test]
+    fn parse_tsconfig_memo_respects_remaining_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("p2.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("p1.json"), r#"{"extends":"./p2.json"}"#).unwrap();
+        std::fs::write(root.join("mid.json"), r#"{"extends":"./p1.json"}"#).unwrap();
+        let guard = crate::read::GuardCtx::new(root);
+
+        // Shallow parse populates `complete` with `subtree_depth == 2`.
+        let mut memo = TsConfigMemo::default();
+        let mut visited = FxHashSet::default();
+        let shallow = parse_tsconfig_file(&guard, "mid.json", 0, &mut visited, &mut memo).unwrap();
+        assert!(!shallow.incomplete);
+        assert_eq!(shallow.base_url.as_deref(), Some(""));
+        assert_eq!(shallow.paths.len(), 1);
+
+        // Deep parse (`remaining == 2 == subtree_depth`) must not reuse the untruncated cache entry.
+        let deep = parse_tsconfig_file(
+            &guard,
+            "mid.json",
+            MAX_TSCONFIG_EXTENDS_DEPTH - 2,
+            &mut visited,
+            &mut memo,
+        )
+        .unwrap();
+        assert!(deep.incomplete, "depth-limited lookup must mark incomplete");
+
+        // Reverse order: deep first must not poison a subsequent shallow parse.
+        let mut memo2 = TsConfigMemo::default();
+        let deep_first = parse_tsconfig_file(
+            &guard,
+            "mid.json",
+            MAX_TSCONFIG_EXTENDS_DEPTH - 2,
+            &mut visited,
+            &mut memo2,
+        )
+        .unwrap();
+        assert!(deep_first.incomplete);
+        let shallow_after =
+            parse_tsconfig_file(&guard, "mid.json", 0, &mut visited, &mut memo2).unwrap();
+        assert!(!shallow_after.incomplete);
+        assert_eq!(shallow_after.base_url.as_deref(), Some(""));
+        assert_eq!(shallow_after.paths.len(), 1);
+    }
+
+    #[test]
+    fn parse_tsconfig_bounds_cyclic_and_depth_limited_dags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let width = 4;
+        let levels = MAX_TSCONFIG_EXTENDS_DEPTH;
+        // Build a width-4 layered DAG of depth `MAX_TSCONFIG_EXTENDS_DEPTH` ending at a leaf (4^8 paths).
+        std::fs::write(root.join("leaf.json"), r#"{"compilerOptions":{}}"#).unwrap();
+        for level in (0..levels).rev() {
+            let parents: Vec<String> = if level == levels - 1 {
+                vec!["\"./leaf.json\"".to_string()]
+            } else {
+                (0..width)
+                    .map(|i| format!("\"./l{}_{}.json\"", level + 1, i))
+                    .collect()
+            };
+            let body = format!(r#"{{"extends":[{}]}}"#, parents.join(","));
+            if level == 0 {
+                std::fs::write(root.join("depth_root.json"), &body).unwrap();
+            } else {
+                for i in 0..width {
+                    std::fs::write(root.join(format!("l{level}_{i}.json")), &body).unwrap();
+                }
+            }
+        }
+        let guard = crate::read::GuardCtx::new(root);
+        let mut memo = TsConfigMemo::default();
+        let mut visited = FxHashSet::default();
+        let mut visits_left = MAX_TSCONFIG_EXTENDS_VISITS;
+        let mut outcome = ParseOutcome::default();
+        let cfg = parse_tsconfig_cached(
+            &guard,
+            "depth_root.json",
+            0,
+            &mut visited,
+            &mut memo,
+            &mut visits_left,
+            &mut outcome,
+        )
+        .unwrap();
+        assert!(cfg.incomplete);
+        assert!(outcome.hit_depth);
+        assert!(!memo.depth_limited.is_empty());
+        assert!(MAX_TSCONFIG_EXTENDS_VISITS - visits_left <= MAX_TSCONFIG_EXTENDS_VISITS);
+
+        // Build a width-4 layered DAG ending in a cycle (exponential without traversal budget).
+        // Depth 5 -> cyc_a (5) -> cyc_b (6) -> cyc_a (7 < MAX_TSCONFIG_EXTENDS_DEPTH) hits the cycle check first.
+        std::fs::write(root.join("cyc_a.json"), r#"{"extends":"./cyc_b.json"}"#).unwrap();
+        std::fs::write(root.join("cyc_b.json"), r#"{"extends":"./cyc_a.json"}"#).unwrap();
+        for level in (0..5).rev() {
+            let parents: Vec<String> = if level == 4 {
+                vec!["\"./cyc_a.json\"".to_string()]
+            } else {
+                (0..width)
+                    .map(|i| format!("\"./c{}_{}.json\"", level + 1, i))
+                    .collect()
+            };
+            let body = format!(r#"{{"extends":[{}]}}"#, parents.join(","));
+            if level == 0 {
+                std::fs::write(root.join("cyc_root.json"), &body).unwrap();
+            } else {
+                for i in 0..width {
+                    std::fs::write(root.join(format!("c{level}_{i}.json")), &body).unwrap();
+                }
+            }
+        }
+        let mut memo2 = TsConfigMemo::default();
+        let mut visits_left2 = MAX_TSCONFIG_EXTENDS_VISITS;
+        let mut outcome2 = ParseOutcome::default();
+        let cyc_cfg = parse_tsconfig_cached(
+            &guard,
+            "cyc_root.json",
+            0,
+            &mut visited,
+            &mut memo2,
+            &mut visits_left2,
+            &mut outcome2,
+        )
+        .unwrap();
+        assert!(cyc_cfg.incomplete);
+        assert!(outcome2.hit_cycle);
+        assert!(outcome2.hit_budget);
+        assert_eq!(visits_left2, 0);
     }
 }

@@ -1399,12 +1399,12 @@ fn swap_in_removes_stale_wal_and_shm_sidecars() {
     fs::write(&from, b"new").unwrap();
     fs::write(&to, b"old").unwrap();
     for p in [
-        format!("{}-wal", to.display()),
         format!("{}-shm", to.display()),
         format!("{}-shm", from.display()),
     ] {
         fs::write(p, b"stale").unwrap();
     }
+    fs::write(format!("{}-wal", to.display()), b"").unwrap();
     fs::write(format!("{}-wal", from.display()), b"").unwrap();
     swap_in(&from, &to).unwrap();
     assert!(!from.exists());
@@ -1417,6 +1417,67 @@ fn swap_in_removes_stale_wal_and_shm_sidecars() {
     ] {
         assert!(!Path::new(&p).exists(), "stale sidecar remains: {p}");
     }
+}
+
+#[test]
+fn swap_in_refuses_non_empty_destination_wal_and_preserves_state() {
+    let t = tempfile::tempdir().unwrap();
+    let from = t.path().join("k.db.part");
+    let to = t.path().join("k.db");
+    let to_wal = t.path().join("k.db-wal");
+    let to_shm = t.path().join("k.db-shm");
+    let dst_idx = t.path().join("k.db.tantivy");
+    fs::write(&from, b"new").unwrap();
+    fs::write(&to, b"old").unwrap();
+    fs::write(&to_wal, b"committed-frames").unwrap();
+    fs::write(&to_shm, b"shm-state").unwrap();
+    fs::create_dir_all(&dst_idx).unwrap();
+    fs::write(dst_idx.join("meta.json"), b"{}").unwrap();
+
+    let err = swap_in(&from, &to).unwrap_err().to_string();
+    assert!(
+        err.contains("destination WAL is not empty"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::read(&from).unwrap(), b"new");
+    assert_eq!(fs::read(&to).unwrap(), b"old");
+    assert_eq!(fs::read(&to_wal).unwrap(), b"committed-frames");
+    assert_eq!(fs::read(&to_shm).unwrap(), b"shm-state");
+    assert!(dst_idx.join("meta.json").exists());
+}
+
+#[test]
+fn swap_in_keeps_destination_sidecars_on_failed_rename() {
+    let t = tempfile::tempdir().unwrap();
+    let from = t.path().join("missing.db.part");
+    let to = t.path().join("k.db");
+    let to_wal = t.path().join("k.db-wal");
+    let to_shm = t.path().join("k.db-shm");
+    fs::write(&to, b"old").unwrap();
+    fs::write(&to_wal, b"").unwrap();
+    fs::write(&to_shm, b"shm-state").unwrap();
+
+    assert!(swap_in(&from, &to).is_err());
+    assert_eq!(fs::read(&to).unwrap(), b"old");
+    assert!(to_wal.exists());
+    assert_eq!(fs::read(&to_shm).unwrap(), b"shm-state");
+}
+
+#[test]
+fn swap_in_ignores_post_rename_cleanup_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let from = t.path().join("k.db.part");
+    let to = t.path().join("k.db");
+    let from_shm = t.path().join("k.db.part-shm");
+    fs::write(&from, b"new").unwrap();
+    fs::write(&to, b"old").unwrap();
+    // A directory at `<from>-shm` causes `fs::remove_file` to fail post-rename; swap must still succeed.
+    fs::create_dir_all(&from_shm).unwrap();
+
+    swap_in(&from, &to).unwrap();
+    assert!(!from.exists());
+    assert_eq!(fs::read(&to).unwrap(), b"new");
+    assert!(from_shm.is_dir());
 }
 
 #[test]

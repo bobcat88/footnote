@@ -163,12 +163,24 @@ pub(super) fn same_existing_file(a: &Path, b: &Path) -> bool {
     matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
 }
 
-fn remove_sidecar_if_exists(path: &Path) -> Result<()> {
-    footnote_core::no_links(path)?;
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
+fn ensure_wal_empty(db: &Path, role: &str) -> Result<()> {
+    let wal = sidecar(db, "-wal");
+    footnote_core::no_links(&wal)?;
+    match fs::symlink_metadata(&wal) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => Ok(()),
+        Ok(meta) => anyhow::bail!(
+            "refusing to swap {}: {role} WAL is not empty ({} bytes)",
+            db.display(),
+            meta.len()
+        ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+        Err(e) => Err(e).with_context(|| format!("inspect {}", wal.display())),
+    }
+}
+
+fn remove_sidecar_best_effort(path: &Path) {
+    if footnote_core::no_links(path).is_ok() {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -211,32 +223,22 @@ pub(super) fn swap_in_with(
     for dir in [&src, &dst] {
         evict_all_cached(dir);
     }
-    // Verify `from-wal` is absent or empty before replacing `to` so uncheckpointed WAL frames
-    // cannot be dropped or mismatched with the renamed main database file.
-    let from_wal = sidecar(from, "-wal");
-    footnote_core::no_links(&from_wal)?;
-    match fs::symlink_metadata(&from_wal) {
-        Ok(meta) if meta.is_file() && meta.len() == 0 => {}
-        Ok(meta) => anyhow::bail!(
-            "refusing to swap {}: source WAL is not empty ({} bytes)",
-            from.display(),
-            meta.len()
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("inspect {}", from_wal.display())),
-    }
-    // Remove `to`'s WAL/SHM sidecars before swapping so old frames can never replay onto the new DB.
-    for suffix in ["-wal", "-shm"] {
-        remove_sidecar_if_exists(&sidecar(to, suffix))?;
-    }
+    // Verify both source and destination WALs are absent or empty before mutating anything so
+    // uncheckpointed WAL frames can never be dropped on a failed rename or replayed onto the new DB.
+    ensure_wal_empty(from, "source")?;
+    ensure_wal_empty(to, "destination")?;
     // If the database rename fails after partial cleanup, the old index must also read as stale.
     if fs::symlink_metadata(&dst).is_ok() && filesystem::mark_stale(&dst).is_ok() {
         let _ = remove(&dst);
     }
     footnote_core::state::rename_retrying(from, to, std::time::Duration::from_millis(250))
         .with_context(|| format!("move {} to {}", from.display(), to.display()))?;
-    for suffix in ["-wal", "-shm"] {
-        remove_sidecar_if_exists(&sidecar(from, suffix))?;
+    // The new database is committed at `to`; post-rename cleanup is strictly best-effort so a
+    // cleanup error can never trigger caller rollback against the newly-committed database.
+    for db in [to, from] {
+        for suffix in ["-wal", "-shm"] {
+            remove_sidecar_best_effort(&sidecar(db, suffix));
+        }
     }
     if fs::symlink_metadata(&dst).is_err() {
         if src.is_dir() {
