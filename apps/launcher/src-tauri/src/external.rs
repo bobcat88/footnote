@@ -6,7 +6,6 @@ use crate::source_location;
 use crate::windows::{MAIN_ONLY, require_window};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
 use std::process::Command;
 #[cfg(windows)]
 use std::sync::OnceLock;
