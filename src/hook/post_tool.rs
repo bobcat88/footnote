@@ -22,7 +22,7 @@ use super::{
     note_recall_outcome,
     pre_tool::{
         TOOL_MOMENT_LIMIT, hook_tool_input, hook_tool_name, is_non_personal_in_scope,
-        is_shell_tool, shell_tokens,
+        is_shell_tool, shell_tokens_tagged,
     },
     timed,
 };
@@ -419,33 +419,45 @@ pub(super) fn collect_branch_cue_candidates(
 }
 
 pub(super) fn is_branch_switch_command(cmd: &str) -> bool {
-    let tokens = shell_tokens(cmd);
+    let tokens = shell_tokens_tagged(cmd);
+    let mut at_cmd_start = true;
     let mut i = 0;
     while i < tokens.len() {
-        let bin = tokens[i]
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if bin == "git" || bin == "git.exe" {
-            let mut j = i + 1;
-            while j < tokens.len() {
-                let t = tokens[j].as_str();
-                if matches!(t, "&&" | "||" | ";" | "|") {
+        if tokens[i].is_operator {
+            at_cmd_start = true;
+            i += 1;
+            continue;
+        }
+        if at_cmd_start {
+            at_cmd_start = false;
+            let bin = tokens[i]
+                .text
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if bin == "git" || bin == "git.exe" {
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    if tokens[j].is_operator {
+                        at_cmd_start = true;
+                        i = j;
+                        break;
+                    }
+                    let t = tokens[j].text.as_str();
+                    if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                        j += 2;
+                        continue;
+                    }
+                    if t.starts_with('-') {
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(t, "checkout" | "switch") {
+                        return true;
+                    }
                     break;
                 }
-                if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
-                    j += 2;
-                    continue;
-                }
-                if t.starts_with('-') {
-                    j += 1;
-                    continue;
-                }
-                if matches!(t, "checkout" | "switch") {
-                    return true;
-                }
-                break;
             }
         }
         i += 1;
@@ -1168,4 +1180,16 @@ pub(super) fn handle_post_tool_failure(
         anchor_hits,
     );
     Ok(context(e, allocated.text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_switch_requires_command_start_and_unescaped_operator() {
+        assert!(!is_branch_switch_command("echo git checkout main"));
+        assert!(!is_branch_switch_command(r"echo \; git switch main"));
+        assert!(is_branch_switch_command("cmd && git switch feat"));
+    }
 }

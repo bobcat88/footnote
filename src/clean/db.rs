@@ -23,10 +23,16 @@ pub(super) fn live(c: &rusqlite::Connection) -> Result<Vec<Memory>> {
             }
         }
     }
-    let handoff_expr = if has_tags {
-        "EXISTS(SELECT 1 FROM memory_tags mt WHERE mt.source_id=s.id AND mt.tag='handoff')"
-    } else {
-        "0"
+    let handoff_expr = match (has_tags, has_handoff_context) {
+        (true, true) => {
+            "(EXISTS(SELECT 1 FROM memory_tags mt WHERE mt.source_id=s.id AND mt.tag='handoff') \
+             OR EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id))"
+        }
+        (true, false) => {
+            "EXISTS(SELECT 1 FROM memory_tags mt WHERE mt.source_id=s.id AND mt.tag='handoff')"
+        }
+        (false, true) => "EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)",
+        (false, false) => "0",
     };
     let saved_expr = if has_saved_at {
         "(SELECT q.saved_at FROM memory_saved_at q WHERE q.source_id=s.id)"
@@ -85,7 +91,7 @@ pub(super) fn deterministic(
 ) -> Vec<(i64, String, &'static str)> {
     let candidates: Vec<(&Memory, String)> = live
         .iter()
-        .filter(|m| m.scope != "global")
+        .filter(|m| super::is_project_scope(&m.scope))
         .map(|m| (m, dedup_key(&m.text)))
         .collect();
     let mut newest: HashMap<(&str, &str, Option<&str>, &str), i64> =
@@ -204,5 +210,94 @@ mod tests {
         ] {
             assert_eq!(dedup_key(sample), reference_dedup_key(sample), "{sample:?}");
         }
+    }
+
+    #[test]
+    fn deterministic_excludes_global_and_legacy_user_scopes() {
+        let mk = |id, kind: &str, scope: &str, date: &str, text: &str| super::Memory {
+            id,
+            kind: kind.into(),
+            scope: scope.into(),
+            date: date.into(),
+            text: text.into(),
+            handoff: false,
+            context: None,
+            saved_at: None,
+        };
+        let ttl = footnote_core::config::MemoryTtl {
+            handoff_hours: 48,
+            session_days: 14,
+        };
+        let live = [
+            mk(1, "fact", "global", "2020-01-01", "dup"),
+            mk(2, "fact", "global", "2020-01-01", "dup"),
+            mk(3, "fact", "user", "2020-01-01", "dup"),
+            mk(4, "fact", "user", "2020-01-01", "dup"),
+            mk(5, "fact", " User ", "2020-01-01", "dup"),
+            mk(6, "fact", " User ", "2020-01-01", "dup"),
+            mk(7, "session", "user", "2020-01-01", "old user session"),
+            mk(
+                8,
+                "session",
+                " User ",
+                "2020-01-01",
+                "old padded user session",
+            ),
+            mk(9, "session", "proj", "2020-01-01", "old proj session"),
+        ];
+        let ids: Vec<i64> = super::deterministic(&live, &ttl, footnote_memory::now_secs())
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(ids, [9]);
+    }
+
+    #[test]
+    fn live_marks_keyed_handoff_without_tag_as_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let mut c = crate::app::open(&db, true).unwrap();
+        let saved = footnote_memory::remember_in_context(
+            &mut c,
+            &serde_json::json!([{
+                "kind": "session",
+                "scope": "alpha",
+                "text": "keyed handoff without tag",
+                "observed_at": "2026-12-01",
+                "tags": ["handoff"]
+            }]),
+            &[],
+            "cli",
+            Some("alpha"),
+            Some("wt-keyed"),
+        )
+        .unwrap();
+        let id = saved["stored"][0]["id"].as_i64().unwrap();
+        let source_id: i64 = c
+            .query_row("SELECT source_id FROM chunks WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        c.execute(
+            "DELETE FROM memory_tags WHERE source_id=?1 AND tag='handoff'",
+            [source_id],
+        )
+        .unwrap();
+
+        let rows = super::live(&c).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].handoff,
+            "keyed handoff without tag must be marked handoff=true"
+        );
+        assert_eq!(rows[0].context.as_deref(), Some("wt-keyed"));
+
+        c.execute("DROP TABLE memory_tags", []).unwrap();
+        let rows = super::live(&c).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].handoff,
+            "keyed handoff without memory_tags table must be marked handoff=true"
+        );
     }
 }

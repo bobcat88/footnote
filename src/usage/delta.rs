@@ -4,7 +4,7 @@ use super::pricing::Tokens;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// What is kept for one session file between runs.
@@ -161,9 +161,22 @@ pub(super) fn is_shard_filename(name: &str) -> bool {
 /// Largest per-transcript shard read back; a bigger file is ignored and rebuilt from its transcript.
 pub(super) const MAX_SHARD_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Read a per-transcript shard, refusing symlinks (`no_links` propagates `Err`). Missing, unreadable, non-regular,
-/// oversized, corrupt, or mismatched (`key`/`prices`/`format`) shards return `Ok(None)` so the caller re-reads only
-/// that transcript.
+fn is_link_error(err: &anyhow::Error) -> bool {
+    #[cfg(unix)]
+    if err
+        .chain()
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|io| io.raw_os_error() == Some(libc::ELOOP))
+    {
+        return true;
+    }
+    format!("{err:#}").contains("symlinks/reparse points")
+}
+
+/// Read a per-transcript shard, refusing symlinks/reparse points (`no_links` and link errors from
+/// `open_regular_read` propagate `Err`). Missing, unreadable, non-regular, oversized, corrupt, or
+/// mismatched (`key`/`prices`/`format`) shards return `Ok(None)` so the caller re-reads only that
+/// transcript.
 pub(super) fn read_shard(
     path: &Path,
     expected_key: &str,
@@ -172,6 +185,7 @@ pub(super) fn read_shard(
     footnote_core::no_links(path)?;
     let file = match footnote_core::state::open_regular_read(path) {
         Ok(f) => f,
+        Err(e) if is_link_error(&e) => return Err(e),
         Err(_) => return Ok(None),
     };
     let Ok(meta) = file.metadata() else {
@@ -224,7 +238,7 @@ pub(super) fn write_shard_capped(
     };
     let serialized = serde_json::to_vec(&shard_ref)?;
     if serialized.len() as u64 > max_bytes {
-        // shortcut: skips caching oversized shards instead of splitting them; upgrade if real transcripts exceed 16 MiB
+        // shortcut: skips caching oversized shards instead of splitting them; report.rs drains remaining bytes in memory
         return Ok(ShardWrite::Oversized);
     }
     if prev_hash == Some(footnote_core::hash(&serialized).as_str()) {
@@ -354,11 +368,91 @@ impl DeltaState for FileState {
     }
 }
 
+fn stream_plain_delta<S: DeltaState>(
+    f: &mut std::fs::File,
+    path: &Path,
+    span: std::ops::Range<u64>,
+    max_delta: u64,
+    max_line: usize,
+    st: &mut S,
+    mut each: impl FnMut(&[u8], &mut S),
+) -> Result<u64> {
+    let (offset, len) = (span.start, span.end);
+    f.seek(SeekFrom::Start(offset))?;
+    let want = (len - offset).min(max_delta);
+    let mut reader = std::io::BufReader::new((&mut *f).take(want));
+    let mut line = Vec::with_capacity(4096.min(max_line));
+    let mut total_read = 0u64;
+    let mut last_nl = 0u64;
+    let mut saw_partial_oversized = false;
+    let mut begun = false;
+    loop {
+        match super::transcript::read_capped_line_part(&mut reader, &mut line, max_line)? {
+            super::transcript::CappedLine::Eof => break,
+            super::transcript::CappedLine::Line {
+                consumed,
+                oversized,
+            } => {
+                total_read += consumed;
+                last_nl = total_read;
+                if !oversized {
+                    if !begun {
+                        st.begin(path);
+                        begun = true;
+                    }
+                    each(&line, st);
+                }
+            }
+            super::transcript::CappedLine::Partial {
+                consumed,
+                oversized,
+            } => {
+                total_read += consumed;
+                saw_partial_oversized = oversized;
+                break;
+            }
+        }
+    }
+    drop(reader);
+    if last_nl == 0 && want == max_delta && (saw_partial_oversized || offset + total_read < len) {
+        // Single line exceeded max_delta: advance past the next `\n` or EOF so `offset` stays on a boundary.
+        let mut skipped = total_read;
+        let mut skip_reader =
+            std::io::BufReader::new((&mut *f).take(len.saturating_sub(offset + total_read)));
+        loop {
+            let avail = skip_reader.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                skip_reader.consume(pos + 1);
+                skipped += (pos + 1) as u64;
+                break;
+            }
+            let n = avail.len();
+            skip_reader.consume(n);
+            skipped += n as u64;
+        }
+        return Ok(skipped);
+    }
+    Ok(last_nl)
+}
+
 /// Read what is new in one file, handing each whole line to `each`. Returns `(bytes_read, state_changed)`, skipping
 /// `open_regular_read` and `head_hash` when `len == offset` and `mtime` matches the cached stamp.
 pub(super) fn read_delta<S: DeltaState>(
     path: &Path,
     st: &mut S,
+    each: impl FnMut(&[u8], &mut S),
+) -> Result<(u64, bool)> {
+    read_delta_with_limit(path, st, MAX_DELTA_BYTES, MAX_LINE_BYTES, each)
+}
+
+pub(super) fn read_delta_with_limit<S: DeltaState>(
+    path: &Path,
+    st: &mut S,
+    max_delta: u64,
+    max_line: usize,
     mut each: impl FnMut(&[u8], &mut S),
 ) -> Result<(u64, bool)> {
     footnote_core::no_links(path)?;
@@ -378,66 +472,109 @@ pub(super) fn read_delta<S: DeltaState>(
     let open_meta = f.metadata()?;
     let len = open_meta.len();
     let mtime = file_mtime(&open_meta);
-    let mut changed = false;
     if path.extension().is_some_and(|x| x == "zstd") {
         // Compressed sessions cannot be read from where the last run stopped: a changed file is counted again in full.
         if len == offset && offset > 0 && head_hash(&mut f, offset)? == head {
             if stored_mtime != mtime {
                 st.mark().set_mtime(mtime);
-                changed = true;
+                return Ok((0, true));
             }
-            return Ok((0, changed));
+            return Ok((0, false));
         }
         f.seek(SeekFrom::Start(0))?;
-        *st = S::default();
-        st.begin(path);
+        let mut next = S::default();
+        next.begin(path);
         stream_zstd_lines((&mut f).take(len), MAX_ZSTD_SESSION_BYTES, |line| {
-            each(line, st);
+            each(line, &mut next);
         })?;
         let hash = head_hash(&mut f, len)?;
-        let m = st.mark();
+        let m = next.mark();
         (*m.offset, *m.head) = (len, hash);
         m.set_mtime(mtime);
+        *st = next;
         return Ok((len, true));
     }
+    let mut head_buf: Option<Vec<u8>> = None;
+    let mut verified_head: Option<String> = None;
     let mut offset = offset;
-    if len < offset || (offset > 0 && head_hash(&mut f, offset)? != head) {
-        *st = S::default(); // rewritten or cut: start over
-        offset = 0;
-        changed = true;
+    let mut reset = false;
+    if len < offset {
+        offset = 0; // cut: start over in a fresh state
+        reset = true;
+    } else if offset > 0 {
+        let prefix_len = HEAD.min(len) as usize;
+        let mut buf = vec![0u8; prefix_len];
+        f.seek(SeekFrom::Start(0))?;
+        f.read_exact(&mut buf)?;
+        let cmp_len = HEAD.min(offset) as usize;
+        let existing_head = footnote_core::hash(&buf[..cmp_len]);
+        if existing_head != head {
+            offset = 0; // rewritten: start over in a fresh state
+            reset = true;
+        } else if offset >= HEAD {
+            verified_head = Some(existing_head);
+        } else {
+            head_buf = Some(buf);
+        }
     }
     if len == offset {
+        if reset {
+            let mut next = S::default();
+            next.mark().set_mtime(mtime);
+            *st = next;
+            return Ok((0, true));
+        }
         if stored_mtime != mtime {
             st.mark().set_mtime(mtime);
-            changed = true;
+            return Ok((0, true));
         }
-        return Ok((0, changed));
-    }
-    f.seek(SeekFrom::Start(offset))?;
-    let want = (len - offset).min(MAX_DELTA_BYTES);
-    let mut buf = Vec::with_capacity(want as usize);
-    (&mut f).take(want).read_to_end(&mut buf)?;
-    let mut whole = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1); // a line still being written waits
-    if whole == 0 && want == MAX_DELTA_BYTES {
-        whole = buf.len(); // one line longer than the cap: skip it, or the read would never advance
-        buf.clear();
-    }
-    if whole == 0 && !changed {
         return Ok((0, false));
     }
-    st.begin(path);
-    for line in buf[..whole.min(buf.len())].split(|&b| b == b'\n') {
-        if line.len() <= MAX_LINE_BYTES {
-            each(line, st);
+    if reset || offset == 0 {
+        let mut next = S::default();
+        let whole = stream_plain_delta(
+            &mut f,
+            path,
+            offset..len,
+            max_delta,
+            max_line,
+            &mut next,
+            each,
+        )?;
+        if whole == 0 && !reset {
+            return Ok((0, false));
         }
+        let new_offset = offset + whole;
+        let new_head = if new_offset > 0 {
+            head_hash(&mut f, new_offset)?
+        } else {
+            String::new()
+        };
+        let m = next.mark();
+        (*m.offset, *m.head) = (new_offset, new_head);
+        m.set_mtime(mtime);
+        *st = next;
+        return Ok((whole, true));
     }
-    let offset = offset + whole as u64;
-    *st.mark().offset = offset;
-    if offset > 0 {
-        *st.mark().head = head_hash(&mut f, offset)?; // over the same first bytes the next run compares
+    let whole = stream_plain_delta(&mut f, path, offset..len, max_delta, max_line, st, each)?;
+    if whole == 0 {
+        return Ok((0, false));
     }
-    st.mark().set_mtime(mtime);
-    Ok((whole as u64, true))
+    let new_offset = offset + whole;
+    let new_head = match verified_head {
+        Some(h) => h,
+        None => match head_buf {
+            Some(buf) => {
+                let cmp = HEAD.min(new_offset).min(buf.len() as u64) as usize;
+                footnote_core::hash(&buf[..cmp])
+            }
+            None => head_hash(&mut f, new_offset)?,
+        },
+    };
+    let m = st.mark();
+    (*m.offset, *m.head) = (new_offset, new_head);
+    m.set_mtime(mtime);
+    Ok((whole, true))
 }
 
 /// Read the new token rows of one file (see `read_delta`).
@@ -447,7 +584,18 @@ pub(super) fn read_file_delta(
     parse: Parse,
     st: &mut FileState,
 ) -> Result<(u64, bool)> {
-    read_delta(path, st, |line, st| {
+    read_file_delta_with_limit(path, agent, parse, st, MAX_DELTA_BYTES, MAX_LINE_BYTES)
+}
+
+pub(super) fn read_file_delta_with_limit(
+    path: &Path,
+    agent: &str,
+    parse: Parse,
+    st: &mut FileState,
+    max_delta: u64,
+    max_line: usize,
+) -> Result<(u64, bool)> {
+    read_delta_with_limit(path, st, max_delta, max_line, |line, st| {
         if let Some((date, model, t)) = parse(line, st) {
             st.rows
                 .entry(format!("{date}|{agent}|{model}"))
@@ -549,5 +697,149 @@ mod tests {
             original,
             "oversized write must not overwrite a readable shard"
         );
+    }
+
+    #[test]
+    fn streaming_read_delta_stops_at_max_delta_line_boundary_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunked.jsonl");
+        let content = b"{\"a\":1}\n{\"b\":234567890}\n{\"c\":3}\n";
+        std::fs::write(&path, content).unwrap();
+
+        let mut st = FileState::default();
+        let mut lines = Vec::new();
+        let (bytes1, changed1) = read_delta_with_limit(&path, &mut st, 16, 64, |line, _| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(bytes1, 8);
+        assert!(changed1);
+        assert_eq!(st.offset, 8);
+        assert_eq!(lines, vec![r#"{"a":1}"#]);
+
+        let (bytes2, changed2) = read_delta_with_limit(&path, &mut st, 16, 64, |line, _| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(bytes2, 16);
+        assert!(changed2);
+        assert_eq!(st.offset, 24);
+        assert_eq!(lines, vec![r#"{"a":1}"#, r#"{"b":234567890}"#]);
+
+        let (bytes3, changed3) = read_delta_with_limit(&path, &mut st, 16, 64, |line, _| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(bytes3, 8);
+        assert!(changed3);
+        assert_eq!(st.offset, content.len() as u64);
+        assert_eq!(
+            lines,
+            vec![r#"{"a":1}"#, r#"{"b":234567890}"#, r#"{"c":3}"#]
+        );
+    }
+
+    #[test]
+    fn oversized_single_line_advances_to_next_newline_or_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("longline.jsonl");
+        let long = "x".repeat(40);
+        let with_next = format!("{long}\n{{\"ok\":1}}\n");
+        std::fs::write(&path, &with_next).unwrap();
+
+        let mut st = FileState::default();
+        let mut lines = Vec::new();
+        let (bytes1, changed1) = read_delta_with_limit(&path, &mut st, 16, 8, |line, _| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(bytes1, 41);
+        assert!(changed1);
+        assert_eq!(st.offset, 41);
+        assert!(lines.is_empty());
+
+        let (bytes2, changed2) = read_delta_with_limit(&path, &mut st, 16, 8, |line, _| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+        })
+        .unwrap();
+        assert_eq!(bytes2, 9);
+        assert!(changed2);
+        assert_eq!(st.offset, with_next.len() as u64);
+        assert_eq!(lines, vec![r#"{"ok":1}"#]);
+
+        // Single oversized line without a trailing newline advances cleanly to EOF.
+        let eof_path = dir.path().join("longline_eof.jsonl");
+        std::fs::write(&eof_path, &long).unwrap();
+        let mut st_eof = FileState::default();
+        let (bytes_eof, changed_eof) =
+            read_delta_with_limit(&eof_path, &mut st_eof, 16, 8, |_, _| {
+                panic!("oversized line must not be emitted");
+            })
+            .unwrap();
+        assert_eq!(bytes_eof, 40);
+        assert!(changed_eof);
+        assert_eq!(st_eof.offset, 40);
+    }
+
+    #[test]
+    fn failed_zstd_decode_and_plain_reset_preserve_and_stage_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let zpath = dir.path().join("sess.jsonl.zstd");
+        let good = zstd::encode_all(b"{\"ok\":1}\n".as_slice(), 0).unwrap();
+        std::fs::write(&zpath, &good).unwrap();
+
+        let mut st = FileState::default();
+        let (_, changed) = read_delta(&zpath, &mut st, |_, s| {
+            s.model = "kept-model".into();
+        })
+        .unwrap();
+        assert!(changed);
+        let prev_offset = st.offset;
+        let prev_head = st.head.clone();
+        let prev_mtime = (st.mtime_secs, st.mtime_ns);
+        assert_eq!(st.model, "kept-model");
+
+        // Replace with corrupt zstd bytes of a different length so decoding runs and fails.
+        std::fs::write(&zpath, b"not-valid-zstd-payload-at-all").unwrap();
+        assert!(
+            read_delta(&zpath, &mut st, |_, s| {
+                s.model = "clobbered".into();
+            })
+            .is_err()
+        );
+        assert_eq!(st.offset, prev_offset);
+        assert_eq!(st.head, prev_head);
+        assert_eq!((st.mtime_secs, st.mtime_ns), prev_mtime);
+        assert_eq!(st.model, "kept-model");
+
+        // Plain rewrite stages into a fresh state before replacing caller state.
+        let ppath = dir.path().join("sess.jsonl");
+        std::fs::write(&ppath, b"{\"first\":1}\n").unwrap();
+        let mut pst = FileState::default();
+        read_delta(&ppath, &mut pst, |_, s| {
+            s.model = "stale".into();
+        })
+        .unwrap();
+        std::fs::write(&ppath, b"{\"rewritten\":2}\n").unwrap();
+        read_delta(&ppath, &mut pst, |line, s| {
+            assert_eq!(s.model, "");
+            s.model = String::from_utf8_lossy(line).into_owned();
+        })
+        .unwrap();
+        assert_eq!(pst.model, r#"{"rewritten":2}"#);
+    }
+
+    #[test]
+    fn is_link_error_matches_reparse_message_and_eloop() {
+        let reparse = anyhow::anyhow!("symlinks/reparse points are not allowed: foo");
+        assert!(is_link_error(&reparse));
+        let not_found = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(!is_link_error(&not_found));
+        #[cfg(unix)]
+        {
+            let eloop = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ELOOP))
+                .context("open shard");
+            assert!(is_link_error(&eloop));
+        }
     }
 }

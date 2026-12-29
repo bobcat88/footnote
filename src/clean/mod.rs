@@ -103,6 +103,12 @@ struct Passes {
     merge: bool,
 }
 
+/// Whether a memory belongs to a project scope (excludes shared `global` and legacy `user` scopes).
+pub(super) fn is_project_scope(scope: &str) -> bool {
+    let s = scope.trim();
+    !s.eq_ignore_ascii_case("global") && !s.eq_ignore_ascii_case("user")
+}
+
 /// CLI options for `footnote memory-clean` (#437, #694, #86).
 pub struct Options<'a> {
     pub db: Option<&'a Path>,
@@ -133,7 +139,11 @@ pub fn run_with_options(opts: &Options<'_>) -> Result<Value> {
 }
 
 fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
-    let settings = footnote_core::config::product_settings(state, "memory")?;
+    anyhow::ensure!(
+        !(opts.scheduled && opts.dry_run),
+        "`--scheduled` cannot be combined with `--dry-run`"
+    );
+    let mut settings = footnote_core::config::product_settings(state, "memory")?;
     let db = match opts.db {
         Some(p) => p.to_path_buf(),
         None => crate::status::memory_db(state)?,
@@ -182,6 +192,12 @@ fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
     };
     if !opts.scheduled && !opts.dry_run {
         if let Some(a) = opts.agent {
+            if opts.model.is_none() && settings["clean_agent"].as_str() != Some(a) {
+                footnote_core::config::set_value(state, "memory", "clean_model", Value::Null)?;
+                if let Some(obj) = settings.as_object_mut() {
+                    obj.remove("clean_model");
+                }
+            }
             footnote_core::config::set_value(state, "memory", "clean_agent", json!(a))?;
         }
         if let Some(m) = opts.model {
@@ -232,4 +248,75 @@ fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
         write_state(state, &st)?;
     }
     outcome
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn base_opts(db: &Path) -> Options<'_> {
+        Options {
+            db: Some(db),
+            dry_run: false,
+            agent: None,
+            model: None,
+            scheduled: false,
+            merge: false,
+            approve: &[],
+            stale_anchors: false,
+            root: None,
+            project: None,
+            code_db: None,
+            reanchor: None,
+            from: None,
+            to: None,
+            undo_reanchor: None,
+            supersede: None,
+            text: None,
+            anchors: &[],
+            archive: None,
+        }
+    }
+
+    #[test]
+    fn scheduled_and_dry_run_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("missing.db");
+        let mut opts = base_opts(&db);
+        opts.scheduled = true;
+        opts.dry_run = true;
+        let err = run_with_options_in(dir.path(), &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--scheduled") && err.contains("--dry-run"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn switching_clean_agent_without_model_clears_clean_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("missing.db");
+        footnote_core::config::set_value(dir.path(), "memory", "clean_agent", json!("claude"))
+            .unwrap();
+        footnote_core::config::set_value(dir.path(), "memory", "clean_model", json!("sonnet"))
+            .unwrap();
+
+        let mut opts = base_opts(&db);
+        opts.agent = Some("codex");
+        run_with_options_in(dir.path(), &opts).unwrap();
+        let saved = footnote_core::config::product_settings(dir.path(), "memory").unwrap();
+        assert_eq!(saved["clean_agent"], "codex");
+        assert!(saved["clean_model"].is_null(), "{saved}");
+
+        // Same agent without --model keeps its configured model.
+        opts.model = Some("gpt-5-codex");
+        run_with_options_in(dir.path(), &opts).unwrap();
+        opts.model = None;
+        run_with_options_in(dir.path(), &opts).unwrap();
+        let saved = footnote_core::config::product_settings(dir.path(), "memory").unwrap();
+        assert_eq!(saved["clean_agent"], "codex");
+        assert_eq!(saved["clean_model"], "gpt-5-codex");
+    }
 }

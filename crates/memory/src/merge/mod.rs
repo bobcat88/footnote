@@ -268,10 +268,13 @@ impl MergeFacts {
                 .memories
                 .get(id)
                 .with_context(|| format!("memory {id} is not a live memory that can be merged"))?;
-            anyhow::ensure!(
-                m.scope != "global",
-                "memory {id} is global; only project memories are merged"
-            );
+            let scope_trimmed = m.scope.trim();
+            if scope_trimmed.eq_ignore_ascii_case("global") {
+                anyhow::bail!("memory {id} is global; only project memories are merged");
+            }
+            if scope_trimmed.eq_ignore_ascii_case("user") {
+                anyhow::bail!("memory {id} is user-scoped; only project memories are merged");
+            }
             match head {
                 None => head = Some((&m.scope, &m.kind)),
                 Some((s, k)) => {
@@ -551,5 +554,44 @@ mod handoff_merge_tests {
         assert!(err.to_string().contains("handoff belongs to one thread"));
         let err = merge(&mut c, &[keyed_id, other_id], "merged body").unwrap_err();
         assert!(err.to_string().contains("handoff belongs to one thread"));
+    }
+
+    #[test]
+    fn plan_merge_and_merge_reject_legacy_user_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        for raw_scope in ["user", " User "] {
+            let saved = crate::write::remember(
+                &mut c,
+                &json!([
+                    {"kind": "fact", "scope": "alpha", "text": format!("legacy {raw_scope} one"), "observed_at": "2026-12-01"},
+                    {"kind": "fact", "scope": "alpha", "text": format!("legacy {raw_scope} two"), "observed_at": "2026-12-02"},
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            let id_a = saved["stored"][0]["id"].as_i64().unwrap();
+            let id_b = saved["stored"][1]["id"].as_i64().unwrap();
+            for id in [id_a, id_b] {
+                c.execute(
+                    "UPDATE memories SET scope=?2 WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1)",
+                    params![id, raw_scope],
+                )
+                .unwrap();
+            }
+            let err = plan_merge(&c, &[id_a, id_b]).unwrap_err().to_string();
+            assert!(
+                err.contains("only project memories are merged"),
+                "{raw_scope:?}: {err}"
+            );
+            let err = merge(&mut c, &[id_a, id_b], "merged body")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("only project memories are merged"),
+                "{raw_scope:?}: {err}"
+            );
+        }
     }
 }

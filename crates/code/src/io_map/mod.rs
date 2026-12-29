@@ -607,6 +607,7 @@ fn collect_candidate_files(
     if let Some(prefix) = prefix {
         let pre_lo = format!("{prefix}/");
         let pre_hi = format!("{prefix}0");
+        let ig = ts::load_footnote_ignore(root);
         if let Some(c) = conn
             && let Ok(mut stmt) = c.prepare(
                 "SELECT path FROM files WHERE path = ?1 OR (path >= ?2 AND path < ?3) ORDER BY path",
@@ -616,26 +617,38 @@ fn collect_candidate_files(
             })
         {
             for p in rows.flatten() {
-                if let Ok(norm) = normalize_rel_path(&p) {
+                if let Ok(norm) = normalize_rel_path(&p)
+                    && !ts::is_ignored_rel(&ig, &norm)
+                {
                     set.insert(norm);
                 }
             }
         }
         let sub = root.join(prefix);
         if footnote_core::no_links(&sub).is_ok() && sub.is_dir() {
+            let mut sub_files = Vec::new();
             for p in ts::candidates(&sub) {
                 let joined = format!("{prefix}/{p}");
-                if let Ok(norm) = normalize_rel_path(&joined) {
-                    set.insert(norm);
+                if let Ok(norm) = normalize_rel_path(&joined)
+                    && !ts::is_ignored_rel(&ig, &norm)
+                {
+                    sub_files.push(norm);
                 }
             }
+            for norm in ts::keep_listed(root, sub_files) {
+                set.insert(norm);
+            }
             for top in [".env", ".env.example", ".env.sample", ".env.template"] {
-                if sub.join(top).exists() {
-                    set.insert(format!("{prefix}/{top}"));
+                if sub.join(top).exists()
+                    && let Ok(norm) = normalize_rel_path(&format!("{prefix}/{top}"))
+                    && !ts::is_ignored_rel(&ig, &norm)
+                {
+                    set.insert(norm);
                 }
             }
         } else if sub.is_file()
             && let Ok(norm) = normalize_rel_path(prefix)
+            && !ts::is_ignored_rel(&ig, &norm)
         {
             set.insert(norm);
         }
@@ -712,5 +725,62 @@ fn ranges_for_file(scope: &TargetScope, path: &str) -> Option<Vec<(usize, usize)
         TargetScope::File { ranges, .. } => ranges.clone(),
         TargetScope::SymbolSpans { spans, .. } => spans.get(path).cloned(),
         TargetScope::All | TargetScope::Prefix(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod prefix_ignore_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_respects_root_footnoteignore_and_outside_git_ignore_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".footnoteignore"), "src/secret.rs\nsrc/.env\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "src/gitignored.rs\n").unwrap();
+        std::fs::write(root.join(".ignore"), "src/ripgrep_ignored.rs\n").unwrap();
+        std::fs::write(
+            root.join("src/secret.rs"),
+            "pub fn s() { std::env::var(\"S_VAR\").ok(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/.env"), "TOKEN=x\n").unwrap();
+        std::fs::write(
+            root.join("src/gitignored.rs"),
+            "pub fn g() { std::env::var(\"G_VAR\").ok(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/ripgrep_ignored.rs"),
+            "pub fn i() { std::env::var(\"I_VAR\").ok(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/keep.rs"),
+            "pub fn k() { std::env::var(\"K_VAR\").ok(); }\n",
+        )
+        .unwrap();
+
+        let got = collect_candidate_files(None, root, Some("src"));
+        assert_eq!(got, vec!["src/keep.rs"]);
+
+        let res = io_map(
+            None,
+            root,
+            IoMapOptions {
+                target: Some("src".to_string()),
+                limit: 50,
+            },
+        )
+        .unwrap();
+        assert_eq!(res["files_total"], 1, "{res}");
+        let envs: Vec<&str> = res["env_vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(envs, vec!["K_VAR"], "{res}");
     }
 }

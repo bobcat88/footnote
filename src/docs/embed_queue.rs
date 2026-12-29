@@ -355,6 +355,19 @@ pub(crate) fn embed_todo(
     )
 }
 
+fn validate_queue_path(db: &Path) -> Result<&str> {
+    let s = db
+        .to_str()
+        .with_context(|| format!("queue path is not valid UTF-8: {}", db.display()))?;
+    if s.contains(['\n', '\r', '\t', '\0']) {
+        bail!(
+            "queue path contains forbidden control character: {:?}",
+            db.display()
+        );
+    }
+    Ok(s)
+}
+
 fn parse_queue(text: &str) -> Vec<(usize, PathBuf)> {
     text.lines()
         .filter_map(|l| {
@@ -389,6 +402,7 @@ fn with_queue_writer<T>(
         .write(true)
         .open(&lock_path)?;
     lock.lock()?; // released when `lock` drops
+    footnote_core::no_links(&queue_path)?;
     let text = match std::fs::read_to_string(&queue_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -398,18 +412,23 @@ fn with_queue_writer<T>(
     let before = q.clone();
     let out = f(&mut q);
     if q != before {
-        let body: String = q
+        let body = q
             .iter()
-            .map(|(r, d)| format!("{r}\t{}\n", d.display()))
-            .collect();
+            .map(|(r, d)| Ok(format!("{r}\t{}\n", validate_queue_path(d)?)))
+            .collect::<Result<String>>()?;
         write(&queue_path, body.as_bytes())?;
     }
     Ok(out)
 }
 
 pub(crate) fn enqueue(state: &Path, dbs: impl IntoIterator<Item = (usize, PathBuf)>) -> Result<()> {
+    let mut validated = Vec::new();
+    for (rank, db) in dbs {
+        validate_queue_path(&db)?;
+        validated.push((rank, db));
+    }
     with_queue(state, |q| {
-        for (rank, db) in dbs {
+        for (rank, db) in validated {
             if !q.iter().any(|e| e.1 == db) {
                 q.push((rank, db));
             }
@@ -746,8 +765,40 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
                 paused = true;
                 break;
             }
+            if !db.is_file() {
+                // Re-check under the queue lock so a concurrent rebuild that just recreated `db` is not dropped.
+                let removed = with_queue(state, |q| {
+                    if !db.is_file() {
+                        q.retain(|e| e.1 != db);
+                        true
+                    } else {
+                        false
+                    }
+                })?;
+                if removed {
+                    done.push(json!({
+                        "db": db,
+                        "ok": false,
+                        "missing": true,
+                        "error": format!("docs database no longer exists: {}", db.display()),
+                    }));
+                }
+                continue;
+            }
             // Serialised with `add`, `refresh`, `remove` and `corpora index` on this database.
-            let entry_lock = super::store::lock_entry(&db)?;
+            // Lock order: `embed.lock -> lock_entry -> embed-queue.lock`.
+            let entry_lock = match super::store::lock_entry(&db) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    done.push(json!({
+                        "db": db,
+                        "ok": false,
+                        "error": format!("{err:#}"),
+                    }));
+                    failed.insert(db);
+                    continue;
+                }
+            };
             let out = embed_one(state, &db, models, &mut current_effort);
             let stopped_for_pause = out["paused"] == true;
             let cancelled = out["cancelled"] == true;
@@ -757,7 +808,6 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
             // A concurrent write may have added chunks after the embed pass read them: keep the library queued.
             let left_unembedded =
                 out["ok"] == true && !stopped_for_pause && queue_counts(&db).1 > 0;
-            drop(entry_lock);
             let tries = retries.entry(db.clone()).or_insert(0);
             let retry_later = left_unembedded && *tries < 2;
             if retry_later {
@@ -771,8 +821,10 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
             if transient_failure {
                 failed.insert(db);
             } else if !retry_later {
+                // Hold `entry_lock` across queue removal so a concurrent rebuild cannot enqueue a fresh DB that we drop.
                 with_queue(state, |q| q.retain(|e| e.1 != db))?;
             }
+            drop(entry_lock);
         }
         lock.unlock()?;
         if paused || is_paused(state) {
@@ -1093,5 +1145,101 @@ mod tests {
             vec![(0, corrupt_db)],
             "missing DB should be dropped while transient failure remains queued"
         );
+    }
+
+    #[test]
+    fn missing_db_does_not_create_dir_or_lock_and_lock_error_is_per_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+
+        let missing_dir = root(state).join("vanished");
+        let missing_db = missing_dir.join("1.0.db");
+        let blocked_db = root(state).join("blocked").join("1.0.db");
+        std::fs::create_dir_all(blocked_db.parent().unwrap()).unwrap();
+        std::fs::write(&blocked_db, b"not a sqlite database").unwrap();
+        // A directory at the lock path forces `lock_entry` to fail for this entry only.
+        std::fs::create_dir_all(blocked_db.with_extension("lock")).unwrap();
+        let corrupt_db = root(state).join("other").join("1.0.db");
+        std::fs::create_dir_all(corrupt_db.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt_db, b"not a sqlite database").unwrap();
+
+        enqueue(
+            state,
+            [
+                (2, missing_db.clone()),
+                (1, blocked_db.clone()),
+                (0, corrupt_db.clone()),
+            ],
+        )
+        .unwrap();
+
+        let report = embed(state, &[], &[]).unwrap();
+        let rows = report["embedded"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{report}");
+
+        assert!(
+            !missing_dir.exists(),
+            "embed must not create orphan dir or .lock for missing DB"
+        );
+        assert!(
+            !missing_db.with_extension("lock").exists(),
+            "embed must not create .lock for missing DB"
+        );
+        let missing_row = rows
+            .iter()
+            .find(|r| r["db"] == missing_db.to_string_lossy().as_ref())
+            .unwrap();
+        assert_eq!(missing_row["missing"], true);
+
+        let blocked_row = rows
+            .iter()
+            .find(|r| r["db"] == blocked_db.to_string_lossy().as_ref())
+            .unwrap();
+        assert_eq!(blocked_row["ok"], false);
+        assert!(blocked_row["missing"].is_null(), "{blocked_row}");
+
+        let corrupt_row = rows
+            .iter()
+            .find(|r| r["db"] == corrupt_db.to_string_lossy().as_ref())
+            .unwrap();
+        assert_eq!(corrupt_row["ok"], false);
+
+        assert_eq!(read_queue(state), vec![(1, blocked_db), (0, corrupt_db)]);
+    }
+
+    #[test]
+    fn enqueue_rejects_control_chars_and_non_utf8_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let valid = PathBuf::from("ok.db");
+
+        for bad in ["a\nb.db", "a\rb.db", "a\tb.db", "a\0b.db"] {
+            let err = enqueue(state, [(1, valid.clone()), (0, PathBuf::from(bad))]).unwrap_err();
+            assert!(
+                err.to_string().contains("forbidden control character"),
+                "{err}"
+            );
+            assert!(
+                read_queue(state).is_empty(),
+                "rejected batch must not partially enqueue"
+            );
+        }
+
+        #[cfg(unix)]
+        let non_utf8 = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(vec![0xff, b'a']))
+        };
+        #[cfg(windows)]
+        let non_utf8 = {
+            use std::os::windows::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_wide(&[0xD800, u16::from(b'a')]))
+        };
+        let err = enqueue(state, [(0, non_utf8)]).unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        assert!(read_queue(state).is_empty());
+
+        enqueue(state, [(3, valid.clone())]).unwrap();
+        assert_eq!(read_queue(state), vec![(3, valid)]);
     }
 }

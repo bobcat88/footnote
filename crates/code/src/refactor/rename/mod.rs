@@ -417,8 +417,14 @@ fn collect_rename_file_plans(
                 }
                 continue;
             }
-            let Ok(lf) = read_live_file_with_guard(guard, &path) else {
-                continue;
+            let lf = match read_live_file_with_guard(guard, &path) {
+                Ok(lf) => lf,
+                Err(c) => {
+                    if ref_lines_by_file.contains_key(&path) {
+                        conflicts.push(c);
+                    }
+                    continue;
+                }
             };
             // Quick prefilter: if file has no occurrences of old symbol text, skip tree-sitter parse.
             if !lf.guarded.text.contains(&def.name) && !ref_lines_by_file.contains_key(&path) {
@@ -619,3 +625,47 @@ pub(super) fn def_matches_qualifier(d: &DefEntry, qualifier: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unreadable_ref_tests {
+    use crate::refactor::tests::write_file;
+    use crate::refactor::{RefactorKind, plan_refactor};
+
+    #[test]
+    fn rename_reports_conflict_when_referencing_file_fails_live_read() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(t.path(), "src/lib.rs", "pub mod a;\npub mod b;\n");
+        write_file(t.path(), "src/a.rs", "pub fn target_fn() {}\n");
+        write_file(
+            t.path(),
+            "src/b.rs",
+            "pub fn caller() { crate::a::target_fn(); }\n",
+        );
+        let db = t.path().join("code.db");
+        crate::index(t.path(), &db).unwrap();
+        // Make referencing file unreadable as text while keeping it a valid regular path.
+        std::fs::write(t.path().join("src/b.rs"), b"\xff\xfe\x00binary").unwrap();
+
+        let plan = plan_refactor(
+            Some(&db),
+            t.path(),
+            RefactorKind::Rename,
+            "target_fn",
+            "renamed_fn",
+        )
+        .unwrap();
+        assert!(!plan.safe, "plan must not be safe: {:?}", plan.conflicts);
+        assert!(
+            plan.conflicts
+                .iter()
+                .any(|c| c.path.as_deref() == Some("src/b.rs")),
+            "expected conflict for unreadable referencing file src/b.rs: {:?}",
+            plan.conflicts
+        );
+    }
+}

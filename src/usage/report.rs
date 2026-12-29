@@ -474,7 +474,7 @@ pub(super) fn usage_with_ledger(
             } else {
                 (FileState::default(), None)
             };
-            let (bytes, changed) = match read_file_delta(&file, agent, parse, &mut st) {
+            let (mut bytes, changed) = match read_file_delta(&file, agent, parse, &mut st) {
                 Ok(r) => r,
                 Err(_) => {
                     let prior = existing.as_ref().and_then(|_| {
@@ -503,6 +503,14 @@ pub(super) fn usage_with_ledger(
                         {
                             let _ = std::fs::remove_file(&sp);
                         }
+                        bytes = bytes.saturating_add(drain_remaining_delta(
+                            &file,
+                            agent,
+                            parse,
+                            &mut st,
+                            len,
+                            delta::MAX_DELTA_BYTES,
+                        ));
                     }
                     Err(e) => return WorkerOutcome::Fatal(e),
                 }
@@ -693,6 +701,89 @@ pub(super) fn usage_with_ledger(
         payload["fix_recall_helpfulness"] = crate::fix_help::report(state, &first);
     }
     Ok((payload, dirty))
+}
+
+/// When a shard cannot be persisted (`ShardWrite::Oversized`), keep reading remaining chunks in
+/// memory up to `target_len` so bytes beyond `offset + max_delta` are not silently dropped.
+fn drain_remaining_delta(
+    file: &Path,
+    agent: &str,
+    parse: Parse,
+    st: &mut FileState,
+    target_len: u64,
+    max_delta: u64,
+) -> u64 {
+    if file.extension().is_some_and(|x| x == "zstd") {
+        return 0;
+    }
+    let mut extra = 0u64;
+    while st.offset < target_len {
+        let prev_offset = st.offset;
+        match delta::read_file_delta_with_limit(
+            file,
+            agent,
+            parse,
+            st,
+            max_delta,
+            delta::MAX_LINE_BYTES,
+        ) {
+            Ok((more, _)) => {
+                extra = extra.saturating_add(more);
+                if more == 0 || st.offset <= prev_offset {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    extra
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn drain_remaining_delta_reads_all_chunks_until_eof_or_partial_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oversized.jsonl");
+        let lines = [
+            "{\"n\":1}\n",
+            "{\"n\":2}\n",
+            "{\"n\":3}\n",
+            "{\"n\":4}\n",
+            "{\"partial\"",
+        ]
+        .concat();
+        std::fs::write(&file, &lines).unwrap();
+        let len = lines.len() as u64;
+
+        let parse: Parse = |line, _st| {
+            let v: Value = serde_json::from_slice(line).ok()?;
+            let n = v["n"].as_u64()?;
+            Some((
+                "2026-12-28".to_string(),
+                format!("m{n}"),
+                Tokens {
+                    requests: 1,
+                    ..Tokens::default()
+                },
+            ))
+        };
+
+        let mut st = FileState::default();
+        let (first, changed) =
+            delta::read_file_delta_with_limit(&file, "codex", parse, &mut st, 10, 64).unwrap();
+        assert_eq!(first, 8);
+        assert!(changed);
+        assert_eq!(st.rows.len(), 1);
+
+        let extra = drain_remaining_delta(&file, "codex", parse, &mut st, len, 10);
+        assert_eq!(extra, 24);
+        assert_eq!(st.offset, 32);
+        assert_eq!(st.rows.len(), 4);
+        assert!(st.rows.contains_key("2026-12-28|codex|m4"));
+    }
 }
 
 /// Like [`current_limits`], but ignores stale manifest entries for keys whose fresh shard was oversized

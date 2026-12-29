@@ -67,6 +67,7 @@ fn refuse_linked_db(db: &Path) -> Result<()> {
         db.to_path_buf(),
         sidecar(db, "-wal"),
         sidecar(db, "-shm"),
+        sidecar(db, "-journal"),
         db.with_extension("lock"),
     ] {
         footnote_core::no_links(&path).with_context(|| path.display().to_string())?;
@@ -118,6 +119,7 @@ impl Info {
 /// Read a database without writing anything: `immutable=1` takes no lock and creates no `-wal` or `-shm`. It reads the
 /// main file only, so changes still in a write-ahead log are not counted.
 fn inspect(db: &Path) -> Result<Info> {
+    refuse_linked_db(db)?;
     let absolute = std::path::absolute(db)?;
     let Ok(mut uri) = url::Url::from_file_path(&absolute) else {
         bail!("no file URI for {}", absolute.display());
@@ -162,7 +164,9 @@ fn inspect(db: &Path) -> Result<Info> {
 
 /// Migrate and `VACUUM` one database under its entry lock, then check on disk that the file really shrank.
 fn apply_db(db: &Path) -> Result<Value> {
+    ensure!(db.is_file(), "the database was removed");
     let _lock = lock_entry(db)?;
+    refuse_linked_db(db)?;
     ensure!(db.is_file(), "the database was removed");
     let info = inspect(db)?;
     let mut row = info.row();
@@ -211,7 +215,9 @@ fn pages_row(db: &Path, dir: &Path, apply: bool) -> Result<Value> {
     // A marked folder can still hold unmarked files, so `--apply` runs over it again.
     let marked = is_compressed(dir);
     if apply {
+        ensure!(db.is_file(), "the database was removed");
         let _lock = lock_entry(db)?;
+        ensure!(db.is_file(), "the database was removed");
         // Again under the lock: a crawl may have swapped the folder.
         refuse_linked_tree(dir)?;
         compress_tree(dir)?;
@@ -524,5 +530,43 @@ mod tests {
             assert_eq!(out["pages"][0]["status"], "refused", "{out}");
         }
         assert!(!is_compressed(&outside.join("x.md")), "{out}");
+    }
+
+    #[test]
+    fn linked_journal_and_missing_db_are_refused_without_creating_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let db = v5_corpus(&state, "demo");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let journal = sidecar(&db, "-journal");
+        #[cfg(windows)]
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&journal)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let ok = std::os::unix::fs::symlink(&outside, &journal).is_ok();
+        assert!(ok, "failed to link {}", journal.display());
+
+        assert!(refuse_linked_db(&db).is_err());
+        assert!(inspect(&db).is_err());
+        let out = compact(&state, true, false).unwrap();
+        assert_eq!(out["databases"][0]["status"], "refused", "{out}");
+
+        let missing_dir = state.join("docs").join("gone");
+        let missing_db = missing_dir.join("1.0.db");
+        let err = apply_db(&missing_db).unwrap_err();
+        assert!(
+            err.to_string().contains("the database was removed"),
+            "{err}"
+        );
+        assert!(
+            !missing_dir.exists(),
+            "apply_db must not create orphan dir or .lock for missing DB"
+        );
+        assert!(!missing_db.with_extension("lock").exists());
     }
 }
