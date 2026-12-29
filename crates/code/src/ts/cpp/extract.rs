@@ -1280,16 +1280,17 @@ fn record_call_args(facts: &mut Facts, call: &Call, args_node: Node<'_>, src: &[
 
 /// Strip `@lval:`/`@rval:` tags, returning `None` for symbolic deferred tags (`@field:`, `@addr:`, `@mcall:`).
 fn qualify_const_member(t: &str, is_const: bool) -> String {
-    if is_const {
-        if t.ends_with('*') {
-            format!("@lval:{t}const")
-        } else if t.ends_with("const") || t.starts_with("const") {
-            format!("@lval:{t}")
-        } else {
-            format!("@lval:const{t}")
-        }
-    } else {
+    if !is_const {
+        return format!("@lval:{t}");
+    }
+    let arr_pos = t.find("[]").unwrap_or(t.len());
+    let (elem, arr_suffix) = t.split_at(arr_pos);
+    if elem.ends_with('*') {
+        format!("@lval:{elem}const{arr_suffix}")
+    } else if elem.ends_with("const") || elem.starts_with("const") {
         format!("@lval:{t}")
+    } else {
+        format!("@lval:const{t}")
     }
 }
 
@@ -1698,6 +1699,7 @@ struct X {
     int value;
     int* p;
     int a[3];
+    int* pa[3];
     void f() const {
         g(this->value);
         g((*this).value);
@@ -1707,6 +1709,7 @@ struct X {
         g(*p);
         g(this->a[0]);
         g(a[0]);
+        g(*this->pa[0]);
     }
     void m() {
         g(this->value);
@@ -1788,18 +1791,19 @@ struct X {
         assert_eq!(
             g_calls,
             vec![
-                (7, "(constint&)".into()),
                 (8, "(constint&)".into()),
                 (9, "(constint&)".into()),
-                (10, "(int&)".into()),
+                (10, "(constint&)".into()),
                 (11, "(int&)".into()),
                 (12, "(int&)".into()),
-                (13, "(constint&)".into()),
+                (13, "(int&)".into()),
                 (14, "(constint&)".into()),
-                (17, "(int&)".into()),
-                (18, "(int&)".into()),
+                (15, "(constint&)".into()),
+                (16, "(int&)".into()),
                 (19, "(int&)".into()),
                 (20, "(int&)".into()),
+                (21, "(int&)".into()),
+                (22, "(int&)".into()),
             ]
         );
     }

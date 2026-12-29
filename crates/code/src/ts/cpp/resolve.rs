@@ -484,7 +484,14 @@ impl<'a> Index<'a> {
     }
 
     fn score_arg_param(arg: &str, param: &str, lvalue: Option<bool>) -> i32 {
-        let a = Self::norm_ty(arg);
+        let a_raw = Self::norm_ty(arg);
+        let a_decayed: String;
+        let a = if let Some(elem) = a_raw.strip_suffix("[]") {
+            a_decayed = format!("{elem}*");
+            a_decayed.as_str()
+        } else {
+            a_raw
+        };
         let p = Self::norm_ty(param);
         let p_no_ref = p
             .strip_suffix("&&")
@@ -1786,5 +1793,19 @@ mod tests {
         c.args = Some(2);
         // (lval, rval) chooses (int&,int&&) while uniform (lval,lval)/(rval,rval) choose (constint&,constint&).
         assert!(ix.targets(&c, &seen).is_empty());
+    }
+
+    #[test]
+    fn array_decays_to_pointer_for_overload_scoring() {
+        assert_eq!(Index::score_arg_param("int[]", "int*", Some(true)), 4);
+        assert_eq!(Index::score_arg_param("int[]", "double*", Some(true)), -10);
+        assert_eq!(
+            Index::score_arg_param("constint[]", "constint*", Some(true)),
+            4
+        );
+        assert_eq!(
+            Index::score_arg_param("constint[]", "int*", Some(true)),
+            Index::score_arg_param("constint*", "int*", Some(true))
+        );
     }
 }
