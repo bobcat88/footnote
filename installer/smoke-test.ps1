@@ -8,11 +8,35 @@ param(
     [switch] $KeepInstalled
 )
 $ErrorActionPreference = 'Stop'
-$localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
-$appData = if ($env:APPDATA) { $env:APPDATA } else { [Environment]::GetFolderPath('ApplicationData') }
+function Resolve-ShellFolder([string] $EnvName, [Environment+SpecialFolder] $SpecialFolder, [string] $RegistryName, [string] $RelativeFallback) {
+    if ($EnvName) {
+        $fromEnv = [Environment]::GetEnvironmentVariable($EnvName)
+        if (-not [string]::IsNullOrWhiteSpace($fromEnv)) { return $fromEnv }
+    }
+    $fromNet = [Environment]::GetFolderPath($SpecialFolder, [Environment+SpecialFolderOption]::DoNotVerify)
+    if (-not [string]::IsNullOrWhiteSpace($fromNet)) { return $fromNet }
+    if ($RegistryName) {
+        $fromReg = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -Name $RegistryName -ErrorAction SilentlyContinue).$RegistryName
+        if (-not [string]::IsNullOrWhiteSpace($fromReg)) {
+            $expanded = [Environment]::ExpandEnvironmentVariables($fromReg)
+            if (-not [string]::IsNullOrWhiteSpace($expanded) -and $expanded -notmatch '%[^%]+%') { return $expanded }
+        }
+    }
+    $profileDir = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $env:USERPROFILE
+    } else {
+        Join-Path $env:SystemRoot 'System32\config\systemprofile'
+    }
+    return Join-Path $profileDir $RelativeFallback
+}
+
+$localAppData = Resolve-ShellFolder 'LOCALAPPDATA' 'LocalApplicationData' 'Local AppData' 'AppData\Local'
+$programsDir = Resolve-ShellFolder '' 'Programs' 'Programs' 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs'
+$desktopDir = Resolve-ShellFolder '' 'DesktopDirectory' 'Desktop' 'Desktop'
 $app = Join-Path $localAppData 'Programs\footnote'
-$startMenu = Join-Path $appData 'Microsoft\Windows\Start Menu\Programs\Footnote.lnk'
-$desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Footnote.lnk'
+$startMenu = Join-Path $programsDir 'Footnote.lnk'
+$desktop = Join-Path $desktopDir 'Footnote.lnk'
+Write-Host "paths: app=$app startMenu=$startMenu desktop=$desktop"
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $failures = [System.Collections.Generic.List[string]]::new()
 
