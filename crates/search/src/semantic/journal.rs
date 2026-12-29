@@ -99,6 +99,7 @@ pub(super) struct JournalCursor {
 pub(super) struct JournalPlanMeta {
     pub(super) max_read_seq: i64,
     pub(super) had_entries: bool,
+    pub(super) expected_emb_gen: i64,
     pub(super) start_tracked_live: i64,
     pub(super) final_tracked_live: i64,
     /// Net live-count delta caused by `reused_copies` (both donor copies and global-cache hits)
@@ -379,6 +380,7 @@ pub(super) fn try_plan_model_from_journal(
     if current_emb_gen(c, identity)? != cursor.emb_gen {
         return Ok(None);
     }
+    let expected_emb_gen = cursor.emb_gen;
     let dim = ModelManifest::parse(manifest)?
         .dimension_in_range()
         .context("manifest lists no valid dimension")?;
@@ -433,6 +435,7 @@ pub(super) fn try_plan_model_from_journal(
             JournalPlanMeta {
                 max_read_seq: cursor.last_seq,
                 had_entries: false,
+                expected_emb_gen,
                 start_tracked_live: cursor.tracked_live,
                 final_tracked_live: cursor.tracked_live,
                 header_live_delta: 0,
@@ -586,6 +589,7 @@ pub(super) fn try_plan_model_from_journal(
         JournalPlanMeta {
             max_read_seq,
             had_entries: true,
+            expected_emb_gen,
             start_tracked_live: cursor.tracked_live,
             final_tracked_live,
             header_live_delta,

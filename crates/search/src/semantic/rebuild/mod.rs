@@ -20,7 +20,9 @@ pub(super) use self::state::{
     rebuild_fingerprint,
 };
 
-use self::execute::{Embedded, embed_pending, finish_without_encoding, pause_model};
+use self::execute::{
+    Embedded, FinishOutcome, FullScanWatermark, embed_pending, finish_without_encoding, pause_model,
+};
 pub use self::execute::{RetireReport, retire_unlisted_models};
 use self::plan::{SignedChunk, plan_model, scan_chunks};
 #[cfg(test)]
@@ -335,15 +337,21 @@ fn rebuild_batches_inner(
             db_encrypted,
             &mut personal_ids,
         )?;
-        let (mut plan, unmatched, mut journal_meta, full_scan_high_water) =
+        let (mut plan, unmatched, mut journal_meta, full_scan) =
             if let Some((plan, unmatched, meta)) = journal_attempt {
                 (plan, unmatched, Some(meta), None)
             } else {
                 if !query_only {
                     super::journal::ensure_embedding_journal(c)?;
                 }
-                let high_water = if super::journal::schema_ready(c) {
-                    Some(super::journal::max_journal_seq(c)?)
+                let full_scan = if super::journal::schema_ready(c) {
+                    let tx = c.transaction()?;
+                    let watermark = FullScanWatermark {
+                        high_water: super::journal::max_journal_seq(&tx)?,
+                        expected_emb_gen: super::journal::current_emb_gen(&tx, &model_id)?,
+                    };
+                    tx.commit()?;
+                    Some(watermark)
                 } else {
                     None
                 };
@@ -369,7 +377,7 @@ fn rebuild_batches_inner(
                 }
                 let (plan, unmatched) =
                     plan_model(c, model, &helper, db_encrypted, pids, scanned.as_deref())?;
-                (plan, unmatched, None, high_water)
+                (plan, unmatched, None, full_scan)
             };
         report.dimensions.push(plan.dim);
         let active_cache: Option<&crate::embed_cache::EmbedCache> =
@@ -392,7 +400,7 @@ fn rebuild_batches_inner(
             super::journal::sort_pending_by_seq(&mut plan, meta);
         }
         if plan.pending.is_empty() {
-            finish_without_encoding(
+            match finish_without_encoding(
                 c,
                 model,
                 &plan,
@@ -400,9 +408,15 @@ fn rebuild_batches_inner(
                 &db_path,
                 keep_going,
                 journal_meta.as_ref(),
-                full_scan_high_water,
-            )?;
-            report.add(&plan, 0, 0, plan.removals.len());
+                full_scan,
+            )? {
+                FinishOutcome::Done => report.add(&plan, 0, 0, plan.removals.len()),
+                FinishOutcome::Stale => {
+                    bail!(
+                        "embedding generation changed concurrently for {model_id} during rebuild; retry"
+                    );
+                }
+            }
             continue;
         }
         let mut encode_batch =
@@ -422,12 +436,17 @@ fn rebuild_batches_inner(
             &mut batches,
             max_batches,
             journal_meta.as_ref(),
-            full_scan_high_water,
+            full_scan,
         )? {
             Embedded::Done {
                 embedded,
                 truncated,
             } => report.add(&plan, embedded, truncated, plan.removals.len()),
+            Embedded::Stale { .. } => {
+                bail!(
+                    "embedding generation changed concurrently for {model_id} during rebuild; retry"
+                );
+            }
             Embedded::Paused {
                 embedded,
                 truncated,

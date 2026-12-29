@@ -101,7 +101,10 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 fn pool_key(path: &Path) -> Option<PathBuf> {
     footnote_core::no_links(path).ok()?;
     let key = std::fs::canonicalize(path).ok()?;
-    if super::personal_dir(path).is_some() || super::personal_dir(&key).is_some() {
+    if super::personal_dir(path).is_some()
+        || super::personal_dir(&key).is_some()
+        || super::refuse_plain_open_of_marked_store(&key).is_err()
+    {
         return None;
     }
     // A parked SQLite reader can block replacement by a separate CLI process on Windows.
@@ -128,7 +131,7 @@ pub(crate) fn open(path: &Path) -> Result<Reader> {
         // Only this unkeyed open can issue a pool ticket. Personal opens always go through app::open below.
         let conn = match cached {
             Some(conn) => conn,
-            None => footnote_search::store::open(path, false)?,
+            None => footnote_search::store::open(&key, false)?,
         };
         return Ok(Reader {
             conn: Some(conn),
@@ -187,5 +190,24 @@ mod tests {
         std::fs::write(dir.path().join("key.id"), "").unwrap();
         assert!(super::super::personal_dir(&db).is_some());
         assert!(pool_key(&db).is_none());
+    }
+
+    #[test]
+    fn pool_excludes_marked_store_without_ready_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        drop(super::super::open(&db, true).unwrap());
+        assert!(pool_key(&db).is_some());
+        std::fs::write(dir.path().join("key.id"), "").unwrap();
+        assert!(super::super::personal_dir(&db).is_none());
+        assert!(pool_key(&db).is_none());
+        let Err(err) = open(&db) else {
+            panic!("expected plain open refusal for marked store");
+        };
+        assert!(
+            err.to_string()
+                .contains("encrypted personal-store metadata"),
+            "{err}"
+        );
     }
 }

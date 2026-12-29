@@ -245,23 +245,24 @@ impl ModuleResolver {
             let mut has_other_manifest = false;
             let mut subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
             for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if ft.is_symlink() {
+                if footnote_core::is_link_meta(&meta) {
                     continue;
                 }
                 let name = entry.file_name();
                 let Some(name_str) = name.to_str() else {
                     continue;
                 };
-                if ft.is_file() {
+                if meta.is_file() {
                     if name_str == "module-info.java" {
                         has_module_info = true;
                     } else if MANIFEST_FILES.contains(&name_str) {
                         has_other_manifest = true;
                     }
-                } else if ft.is_dir() && level < MAX_SCAN_DEPTH {
+                } else if meta.is_dir() && level < MAX_SCAN_DEPTH {
                     if SKIP_DIRS.contains(&name_str) {
                         continue;
                     }
@@ -273,7 +274,7 @@ impl ModuleResolver {
                     if ts::is_ignored_rel(&ig, &format!("{child_rel}/")) {
                         continue;
                     }
-                    subdirs.push((entry.path(), child_rel));
+                    subdirs.push((path, child_rel));
                 }
             }
             if (has_module_info || has_other_manifest) && !rel.is_empty() {

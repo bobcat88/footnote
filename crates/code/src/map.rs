@@ -161,11 +161,12 @@ pub(crate) fn file_doc(guard: &read::GuardCtx<'_>, rel: &str) -> (Option<String>
             .map(|l| l.trim_start()[3..].trim())
             .collect::<Vec<_>>()
             .join(" ")
-    } else if let Some(rest) = body
+    } else if let Some((delim, rest)) = body
         .strip_prefix("\"\"\"")
-        .or_else(|| body.strip_prefix("'''"))
+        .map(|r| ("\"\"\"", r))
+        .or_else(|| body.strip_prefix("'''").map(|r| ("'''", r)))
     {
-        rest.split(['"', '\''])
+        rest.split(delim)
             .next()
             .unwrap_or("")
             .split_whitespace()
@@ -422,5 +423,29 @@ mod tests {
                 "expected main.rs for inside={root_arg:?}, got {blocks:?}"
             );
         }
+    }
+
+    #[test]
+    fn file_doc_matches_exact_python_triple_quote_delimiter() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbl.py"),
+            "\"\"\"Module's \"quoted\" and '''inner''' doc. Second.\"\"\"\nx = 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("sgl.py"),
+            "'''Module's \"quoted\" and \"\"\"inner\"\"\" doc. Second.'''\nx = 1\n",
+        )
+        .unwrap();
+        let guard = read::GuardCtx::new(dir.path());
+        assert_eq!(
+            file_doc(&guard, "dbl.py").0.as_deref(),
+            Some("Module's \"quoted\" and '''inner''' doc.")
+        );
+        assert_eq!(
+            file_doc(&guard, "sgl.py").0.as_deref(),
+            Some("Module's \"quoted\" and \"\"\"inner\"\"\" doc.")
+        );
     }
 }

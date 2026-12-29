@@ -47,7 +47,7 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("missing nonempty field: {k}"))
 }
-/// UNC, device (`\\.\`, `\\?\UNC\`) and other non-drive-letter paths. Opening one can reach a remote host (NTLM leak
+/// UNC, device (`\\.\`, `\\?\UNC\`, `\??\`, `/??/`) and other non-drive-letter paths. Opening one can reach a remote host (NTLM leak
 /// on Windows) or a device, so they are refused before any filesystem call. `\\?\C:\` is a local disk (what
 /// `canonicalize` returns on Windows) and stays allowed.
 #[must_use]
@@ -57,10 +57,13 @@ pub fn is_remote_or_device(p: &Path) -> bool {
         Some(Component::Prefix(pr)) => {
             !matches!(pr.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
         }
-        // Off Windows these spellings are not prefixes; refuse them as written.
+        // Off Windows these spellings are not prefixes; NT object paths (`\??\`, `/??/`) are also not parsed as prefixes.
         _ => {
             let text = p.to_string_lossy();
-            text.starts_with("\\\\") || text.starts_with("//")
+            text.starts_with("\\\\")
+                || text.starts_with("//")
+                || text.starts_with(r"\??\")
+                || text.starts_with("/??/")
         }
     }
 }
@@ -841,5 +844,12 @@ mod tests {
         c.execute_batch(MIGRATION).unwrap();
         let hits = lexical_hits(&c, "proof", usize::MAX, &Filters::default()).unwrap();
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn is_remote_or_device_rejects_nt_object_paths() {
+        for path in [r"\??\C:\proof.txt", "/??/C:/proof.txt"] {
+            assert!(is_remote_or_device(Path::new(path)), "{path}");
+        }
     }
 }

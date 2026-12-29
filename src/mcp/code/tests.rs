@@ -96,7 +96,11 @@ fn glob_and_git_readonly_guards_work() {
     assert!(run_git_readonly(dir.path(), "tag -n pwn").is_err());
     assert!(run_git_readonly(dir.path(), "tag --color pwn").is_err());
     assert!(run_git_readonly(dir.path(), "log -C /tmp").is_err());
-    assert!(run_git_readonly(dir.path(), "status --short").is_ok());
+    let non_repo_status = run_git_readonly(dir.path(), "status --short");
+    assert!(
+        non_repo_status.is_err_and(|e| e.to_string().contains("exited with status")),
+        "non-repo git status should surface git exit status instead of empty success"
+    );
 
     // Verify in a real git repo that read-only queries work and mutating branch/tag refuse cleanly.
     let repo_dir = tempfile::tempdir().unwrap();
@@ -135,11 +139,15 @@ fn glob_and_git_readonly_guards_work() {
         "rev-parse --abbrev-ref HEAD",
         "branch --list",
         "tag --list",
-        "log HEAD~1..HEAD",
         "show HEAD:README.md",
     ] {
         assert!(run_git_readonly(repo, args).is_ok(), "{args}");
     }
+    let bad_rev = run_git_readonly(repo, "log HEAD~1..HEAD");
+    assert!(
+        bad_rev.is_err_and(|e| e.to_string().contains("exited with status")),
+        "HEAD~1..HEAD on a 1-commit repo must surface git's exit status"
+    );
     for args in [
         "log -n --all",
         "log --max-count /outside",
@@ -2228,7 +2236,11 @@ fn git_search_refuses_signature_placeholders_in_formats() {
         let out = run_git_readonly(root, query).unwrap();
         assert!(out.contains(expected), "{query} missing {expected}:\n{out}");
     }
-    assert!(run_git_readonly(root, "log --format=%H %s").is_ok());
+    let unquoted = run_git_readonly(root, "log --format=%H %s");
+    assert!(
+        unquoted.is_err_and(|e| e.to_string().contains("exited with status")),
+        "unquoted %s is passed as a pathspec and must surface git's exit status, not a guard refusal"
+    );
 }
 
 /// #1120: refactor planning must sync the graph first, so edits never land on stale line numbers.

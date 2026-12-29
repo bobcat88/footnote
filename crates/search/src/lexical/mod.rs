@@ -258,14 +258,24 @@ pub fn assign_identity(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn same_dir_key(a: &Path, a_key: Option<&(PathBuf, std::ffi::OsString)>, b: &Path) -> bool {
+    match (a_key, lifecycle::normalized_index_key(b).ok()) {
+        (Some(ka), Some(kb)) => ka == &kb,
+        _ => a == b,
+    }
+}
+
 fn evict_cached(dir: &Path, cipher_salt: &Option<String>) {
+    let key = lifecycle::normalized_index_key(dir).ok();
     let removed = OPEN
         .get()
         .and_then(|cell| cell.lock().ok())
         .and_then(|mut cache| {
             cache
                 .iter()
-                .position(|o| o.dir == dir && &o.cipher_salt == cipher_salt)
+                .position(|o| {
+                    same_dir_key(dir, key.as_ref(), &o.dir) && &o.cipher_salt == cipher_salt
+                })
                 .map(|pos| cache.remove(pos))
         });
     drop(removed);
@@ -274,11 +284,12 @@ fn evict_cached(dir: &Path, cipher_salt: &Option<String>) {
 fn evict_all_cached(dir: &Path) {
     #[cfg(test)]
     let _shared = shared_cache();
+    let key = lifecycle::normalized_index_key(dir).ok();
     let mut removed = Vec::new();
     if let Some(mut cache) = OPEN.get().and_then(|cell| cell.lock().ok()) {
         let mut i = 0;
         while i < cache.len() {
-            if cache[i].dir == dir {
+            if same_dir_key(dir, key.as_ref(), &cache[i].dir) {
                 removed.push(cache.remove(i));
             } else {
                 i += 1;
@@ -301,12 +312,17 @@ fn find_cached(
     cipher_salt: &Option<String>,
     db_id: Option<i64>,
 ) -> Option<std::sync::Arc<Open>> {
+    let key = lifecycle::normalized_index_key(dir).ok();
     OPEN.get()
         .and_then(|cell| cell.lock().ok())
         .and_then(|cache| {
             cache
                 .iter()
-                .find(|o| o.dir == dir && &o.cipher_salt == cipher_salt && o.db_id == db_id)
+                .find(|o| {
+                    same_dir_key(dir, key.as_ref(), &o.dir)
+                        && &o.cipher_salt == cipher_salt
+                        && o.db_id == db_id
+                })
                 .cloned()
         })
 }
@@ -616,6 +632,13 @@ pub fn index_state(c: &Connection) -> Result<Option<IndexState>> {
 /// Build or extend the derived index now, so the first query does not pay for it (at one million chunks that is about 35 s).
 /// `Ok(None)`: this database has no derived index (in-memory).
 pub fn sync(c: &Connection) -> Result<Option<i64>> {
+    sync_with_lock(c, acquire_dir_lock)
+}
+
+fn sync_with_lock(
+    c: &Connection,
+    acquire: impl FnOnce(&Path, i64, Option<i64>) -> Result<lock::DirLock>,
+) -> Result<Option<i64>> {
     #[cfg(test)]
     let _shared = shared_cache();
     let Some(dir) = dir_of(c) else {
@@ -646,7 +669,7 @@ pub fn sync(c: &Connection) -> Result<Option<i64>> {
     {
         return Ok(Some(cached.built_seq));
     }
-    let _lock = acquire_dir_lock(&dir, seq, db_id)?;
+    let lock = acquire(&dir, seq, db_id)?;
     let seq = sequence(c)?;
     if matches!(
         read_built_with(&dir, leaf_no_link, db_id),
@@ -654,6 +677,10 @@ pub fn sync(c: &Connection) -> Result<Option<i64>> {
     ) && let Some(cached) = take_current_cached(cell, &dir, &cipher_salt, seq, db_id)?
     {
         return Ok(Some(cached.built_seq));
+    }
+    if !lock.os_locked {
+        // Without the OS lock, never enter `OpenMode::Locked`; fall back to FTS5.
+        return Ok(None);
     }
     let Some(o) = open_with_state(c, dir, cipher_salt, seq, OpenMode::Locked)? else {
         return Ok(None);
@@ -723,13 +750,15 @@ pub fn top_hits(c: &Connection, query: &str, n: usize) -> Result<Option<Vec<(i64
 }
 
 fn insert_cached(cell: &Mutex<Vec<std::sync::Arc<Open>>>, o: std::sync::Arc<Open>) -> Result<()> {
+    let key = lifecycle::normalized_index_key(&o.dir).ok();
     let evicted = {
         let mut cache = cell
             .lock()
             .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
-        let same = cache
-            .iter()
-            .position(|existing| existing.dir == o.dir && existing.cipher_salt == o.cipher_salt);
+        let same = cache.iter().position(|existing| {
+            same_dir_key(&o.dir, key.as_ref(), &existing.dir)
+                && existing.cipher_salt == o.cipher_salt
+        });
         // A bulk scan only refreshes an index already cached, in its place. Encrypted RAM indexes are outside the LRU
         // and costly to rebuild, so they are always kept.
         if o.cipher_salt.is_none() && is_bulk_scan() {
@@ -802,13 +831,18 @@ fn take_current_cached(
     seq: i64,
     db_id: Option<i64>,
 ) -> Result<Option<std::sync::Arc<Open>>> {
+    let key = lifecycle::normalized_index_key(dir).ok();
     let found = {
         let cache = cell
             .lock()
             .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
         cache
             .iter()
-            .position(|o| o.dir == dir && &o.cipher_salt == cipher_salt && o.db_id == db_id)
+            .position(|o| {
+                same_dir_key(dir, key.as_ref(), &o.dir)
+                    && &o.cipher_salt == cipher_salt
+                    && o.db_id == db_id
+            })
             .map(|i| (cache[i].clone(), i + 1 == cache.len()))
     };
     let Some((cached, was_last)) = found else {
@@ -1122,5 +1156,52 @@ mod bulk_tests {
         assert_eq!(opened(), after, "hot indexes survived the sweep");
         assert_eq!(hits(&cold[0]), 1);
         assert_eq!(opened(), after + 1, "a bulk scan keeps nothing it opened");
+    }
+
+    #[test]
+    fn sync_without_os_lock_never_mutates_and_falls_back() {
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("nolock.db");
+        let dir = PathBuf::from(format!("{}.tantivy", db_path.display()));
+        let c = crate::store::open(&db_path, true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','1','alpha beta')",
+            [],
+        )
+        .unwrap();
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache = exclusive_cache();
+        unload();
+
+        // Missing index + !os_locked must return Ok(None) without creating the index directory.
+        assert_eq!(
+            sync_with_lock(&c, |d, _, _| lock::unlocked_for_test(d)).unwrap(),
+            None
+        );
+        assert!(!dir.exists(), "sync without OS lock must not create index");
+
+        // Build normally, advance sequence, evict cache: !os_locked must leave `footnote.json` unchanged.
+        assert_eq!(sync(&c).unwrap(), Some(1));
+        let meta_before = fs::read(dir.join(META)).unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','2','gamma delta')",
+            [],
+        )
+        .unwrap();
+        unload();
+        assert_eq!(
+            sync_with_lock(&c, |d, _, _| lock::unlocked_for_test(d)).unwrap(),
+            None
+        );
+        assert_eq!(
+            fs::read(dir.join(META)).unwrap(),
+            meta_before,
+            "sync without OS lock must not mutate index metadata"
+        );
     }
 }

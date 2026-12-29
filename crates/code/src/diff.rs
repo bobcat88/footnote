@@ -736,15 +736,16 @@ pub fn impact_from_diff(
         let file_row = file_rows.get(&path);
         let mut file_matched: Vec<IndexedSym> = Vec::new();
         if let Some((file_id, indexed_sha)) = file_row {
-            let stamp_fresh = if let (Some(r), Some(racy)) = (root, racy_from)
+            let stamp_fresh = if let Some(racy) = racy_from
                 && indexed_sha.len() == 64
                 && let Some((size, mtime, sha)) = stamps.get(&path)
                 && sha == indexed_sha
-                && let Ok(m) = std::fs::metadata(r.join(&path))
+                && let Some(m) = guard
+                    .as_ref()
+                    .and_then(|g| g.check(&path).ok())
+                    .map(|c| c.meta)
             {
-                let cur_size = i64::try_from(m.len()).unwrap_or(i64::MAX);
-                let cur_mtime = crate::ts::mtime_ns(&m);
-                cur_size == *size && cur_mtime == *mtime && cur_mtime < racy
+                crate::sync::stamp_holds(&m, u64::try_from(*size).unwrap_or(u64::MAX), *mtime, racy)
             } else {
                 false
             };

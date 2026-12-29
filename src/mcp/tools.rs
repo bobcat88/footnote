@@ -266,7 +266,9 @@ const TOOL_REGISTRY: &[ToolSpec] = &[
         .internal()
         .unlisted(&["model", "project", "query", "seen"]),
     spec("footnote_code", CODE, HAS_CODE).unlisted(&["path", "confidence", "status", "offset"]),
-    spec("footnote_code_sync_queue", CODE, HAS_CODE).unlisted(&["root"]),
+    spec("footnote_code_sync_queue", CODE, HAS_CODE)
+        .internal()
+        .unlisted(&["root"]),
     spec("footnote_edit_impact", CODE, HAS_CODE).unlisted(&[
         "anchor",
         "dependents_limit",

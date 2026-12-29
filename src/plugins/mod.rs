@@ -266,13 +266,18 @@ pub fn list(state: &Path) -> Value {
 pub fn status_summary(state: &Path) -> Value {
     let rows: Vec<Value> = catalog()
         .iter()
-        .filter(|s| is_installed(state, s))
-        .map(|spec| {
+        .filter_map(|spec| {
+            footnote_core::no_links_leaf_meta(&spec.binary_path(state))
+                .ok()
+                .and_then(Result::ok)
+                .filter(|m| m.is_file())
+                .map(|m| (spec, m.len()))
+        })
+        .map(|(spec, size)| {
             let r = read_receipt(state, spec.id).ok().flatten();
-            let size = std::fs::metadata(spec.binary_path(state)).map(|m| m.len()).ok();
-            let verified = r.as_ref().is_some_and(|r| {
-                !needs_upgrade(spec, Some(r)) && Some(r.size_bytes) == size
-            });
+            let verified = r
+                .as_ref()
+                .is_some_and(|r| !needs_upgrade(spec, Some(r)) && r.size_bytes == size);
             json!({
                 "id": spec.id, "name": spec.name,
                 "version": r.as_ref().map(|r| &r.version), "abi_version": r.as_ref().map(|r| r.abi_version),

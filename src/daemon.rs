@@ -1298,14 +1298,23 @@ fn call_each_over_rw<R: BufRead, W: Write>(
 
     let mut answered = vec![false; calls.len()];
     let mut remaining = calls.len();
-    let mut line = String::new();
+    let mut buf = Vec::new();
     while remaining > 0 {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        buf.clear();
+        if reader
+            .by_ref()
+            .take((crate::mcp::MAX_LINE + 1) as u64)
+            .read_until(b'\n', &mut buf)?
+            == 0
+        {
             anyhow::bail!("daemon closed the connection");
         }
+        if buf.len() > crate::mcp::MAX_LINE {
+            anyhow::bail!("daemon reply exceeds {} bytes", crate::mcp::MAX_LINE);
+        }
+        let line = std::str::from_utf8(&buf).context("daemon reply: not UTF-8")?;
         let reply: serde_json::Value =
-            serde_json::from_str(&line).context("daemon reply: not JSON")?;
+            serde_json::from_str(line).context("daemon reply: not JSON")?;
         if reply.get("id").is_some_and(serde_json::Value::is_null) && !reply["error"].is_null() {
             anyhow::bail!("daemon: {}", reply["error"]);
         }
@@ -2959,6 +2968,25 @@ mod tests {
         assert_eq!(results[0].as_ref().unwrap()["call"], 2);
         assert_eq!(results[1].as_ref().unwrap()["call"], 3);
         assert!(results[2].is_err());
+    }
+
+    #[test]
+    fn call_many_over_rw_rejects_oversized_reply() {
+        let token = "a".repeat(64);
+        let hello = format!("{{\"footnote\":{{\"hello\":{{\"nonce\":\"{SN}\"}}}}}}\n");
+        let ready = format!(
+            "{{\"footnote\":{{\"ready\":{{\"proof\":\"{}\"}}}}}}\n",
+            proof(&token, "s", SN, CN)
+        );
+        let big = "x".repeat(crate::mcp::MAX_LINE + 1);
+        let input = format!("{hello}{ready}{big}\n");
+        let mut reader = BufReader::new(input.as_bytes());
+        let mut out: Vec<u8> = Vec::new();
+        let args = serde_json::json!({});
+        let err = call_many_over_rw(&mut reader, &mut out, &token, CN, &[("t1", &args)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "{err}");
     }
 
     #[test]

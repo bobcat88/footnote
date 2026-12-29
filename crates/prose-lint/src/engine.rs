@@ -376,8 +376,12 @@ impl Linter {
             run.block(block);
         }
         let (dashes, words) = (run.dashes, run.words);
-        if dashes >= 3 && (words < 500 || dashes * 1000 > words * 2) {
-            let tenths = dashes * 10_000 / words.max(1);
+        let dashes_u64 = u64::try_from(dashes).unwrap_or(u64::MAX);
+        let words_u64 = u64::try_from(words).unwrap_or(u64::MAX);
+        if dashes >= 3
+            && (words < 500 || dashes_u64.saturating_mul(1000) > words_u64.saturating_mul(2))
+        {
+            let tenths = dashes_u64.saturating_mul(10_000) / words_u64.max(1);
             let (whole, tenth) = (tenths / 10, tenths % 10);
             let message =
                 format!("em-dash density: {dashes} in {words} words ({whole}.{tenth}/1k)");

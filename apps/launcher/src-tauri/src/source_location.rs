@@ -261,7 +261,10 @@ pub fn parse_editor_tokens(raw: &str) -> Result<Vec<String>, String> {
 /// becomes `\\h\s`), since many editors cannot open it.
 pub fn editor_path(file: &Path) -> String {
     let s = file.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
         format!(r"\\{rest}")
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         rest.to_string()
@@ -795,6 +798,11 @@ mod tests {
         assert_eq!(editor_path(Path::new(r"\\?\C:\p\a.rs")), r"C:\p\a.rs");
         assert_eq!(editor_path(Path::new(r"\\?\UNC\h\s\a.rs")), r"\\h\s\a.rs");
         assert_eq!(editor_path(Path::new("/p/a.rs")), "/p/a.rs");
+    }
+
+    #[test]
+    fn editor_path_drops_lowercase_unc_verbatim_prefix() {
+        assert_eq!(editor_path(Path::new(r"\\?\unc\h\s\a.rs")), r"\\h\s\a.rs");
     }
 
     #[test]

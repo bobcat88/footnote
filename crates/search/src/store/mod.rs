@@ -569,35 +569,105 @@ pub fn backup(c: &Connection, output: &Path) -> Result<Value> {
             false
         }
     };
-    if !cloned {
-        let f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(output)?;
-        drop(f);
-        // SQLite online backup yields a coherent authoritative + derived snapshot.
-        if let Err(e) = c.backup(
-            rusqlite::MAIN_DB,
-            output,
-            None::<fn(rusqlite::backup::Progress)>,
-        ) {
-            let _ = fs::remove_file(output);
-            return Err(e.into());
-        }
-    }
-    use std::io::Read;
-    let mut file = fs::File::open(output)?;
+    use std::io::{Read, Seek, SeekFrom};
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
+    if cloned {
+        let mut file = fs::File::open(output)?;
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
         }
-        digest.update(&buffer[..n]);
+    } else {
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::Builder::new()
+            .prefix(".footnote-backup-")
+            .tempfile_in(parent)?;
+        // SQLite online backup yields a coherent authoritative + derived snapshot.
+        // Created 0600 on Unix and auto-removed on any failure before `persist_noclobber`.
+        c.backup(
+            rusqlite::MAIN_DB,
+            temp.path(),
+            None::<fn(rusqlite::backup::Progress)>,
+        )?;
+        let file = temp.as_file_mut();
+        file.seek(SeekFrom::Start(0))?;
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+        }
+        temp.persist_noclobber(output).map_err(|e| e.error)?;
     }
     Ok(json!({"backup":output,"sha256":footnote_core::hex_lower(&digest.finalize())}))
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    fn has_backup_temp(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".footnote-backup-")
+        })
+    }
+
+    #[test]
+    fn backup_writes_atomically_and_refuses_clobber_without_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.db");
+        let dst = dir.path().join("out.db");
+        let c = open(&src, true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h1',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+
+        let out = backup(&c, &dst).unwrap();
+        assert!(dst.is_file());
+        assert!(!has_backup_temp(dir.path()));
+        let bytes = fs::read(&dst).unwrap();
+        let mut expected = Sha256::new();
+        expected.update(&bytes);
+        assert_eq!(
+            out["sha256"].as_str(),
+            Some(footnote_core::hex_lower(&expected.finalize()).as_str())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let ro = open(&dst, false).unwrap();
+        let count: i64 = ro
+            .query_row("SELECT count(*) FROM sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(ro);
+
+        // Existing destination must not be clobbered and must leave no temp file behind.
+        assert!(backup(&c, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        assert!(!has_backup_temp(dir.path()));
+
+        // Missing parent directory fails cleanly without creating anything.
+        let missing = dir.path().join("missing-dir").join("out.db");
+        assert!(backup(&c, &missing).is_err());
+        assert!(!missing.exists());
+    }
+}

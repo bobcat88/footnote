@@ -24,8 +24,7 @@ use core::ptr;
 use core::slice;
 use ring::{hmac, pbkdf2};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 /// SQLite success return code (`SQLITE_OK`).
 pub const SQLITE_OK: c_int = 0;
@@ -226,36 +225,16 @@ unsafe extern "C" fn provider_fips_status(_ctx: *mut c_void) -> c_int {
     0
 }
 
-struct ProviderCache {
-    enc: Option<(Zeroizing<[u8; AES256_KEY_SZ]>, Aes256Enc)>,
-    dec: Option<(Zeroizing<[u8; AES256_KEY_SZ]>, Aes256Dec)>,
-    // `ring::hmac::Key` is intentionally not cached here: its internal `BlockContext`
-    // is not zeroized on drop, so keeping one in `ProviderCache` would retain derived
-    // HMAC key state for the lifetime of the provider context.
-}
-
-impl Drop for ProviderCache {
-    fn drop(&mut self) {
-        self.enc = None;
-        self.dec = None;
-    }
-}
-
-impl ZeroizeOnDrop for ProviderCache {}
-
-struct ProviderContext(Mutex<ProviderCache>);
+/// Opaque per-connection provider context.
+///
+/// No key material is cached here: `ring::hmac::Key` keeps an internal `BlockContext` that is not
+/// zeroized on drop, and AES-256 round keys are expanded per `provider_cipher` call so SQLCipher's
+/// `c_ctx->key` XOR-shielding is respected (no unshielded round keys survive between calls).
+struct ProviderContext;
 
 impl ProviderContext {
     fn new() -> Self {
-        Self(Mutex::new(ProviderCache {
-            enc: None,
-            dec: None,
-        }))
-    }
-
-    unsafe fn from_raw<'a>(ctx: *mut c_void) -> Option<&'a Self> {
-        // SAFETY: Caller guarantees `ctx` is either null or a live pointer created by `provider_ctx_init`.
-        unsafe { ctx.cast::<Self>().as_ref() }
+        Self
     }
 }
 
@@ -372,7 +351,7 @@ unsafe extern "C" fn provider_hmac(
                 Some(slice2)
             };
 
-            // Construct `ring::hmac::Key` per call instead of caching it in `ProviderCache`
+            // Construct `ring::hmac::Key` per call instead of caching it in `ProviderContext`
             // because `ring::hmac::Key`'s internal `BlockContext` does not zeroize on drop.
             // Note: temporary HMAC key state inside `ring` itself is still not zeroized on drop.
             let key = hmac::Key::new(alg, key_bytes);
@@ -473,15 +452,8 @@ unsafe extern "C" fn provider_kdf(
     })
 }
 
-/// Compare AES keys without stopping at the first differing byte.
-// ring marks the module deprecated (internal, to be removed) but still ships it; a ring upgrade that drops it fails the build.
-#[allow(deprecated)]
-fn same_key(a: &[u8; AES256_KEY_SZ], b: &[u8; AES256_KEY_SZ]) -> bool {
-    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
-}
-
 unsafe extern "C" fn provider_cipher(
-    ctx: *mut c_void,
+    _ctx: *mut c_void,
     mode: c_int,
     key: *const u8,
     key_sz: c_int,
@@ -554,40 +526,14 @@ unsafe extern "C" fn provider_cipher(
             blocks
         };
 
-        // SAFETY: `ctx` is either null or a live `ProviderContext` pointer allocated by `ctx_init`.
-        let provider_ctx = unsafe { ProviderContext::from_raw(ctx) };
+        // Expand round keys per call so no unshielded key schedule persists in `ProviderContext`,
+        // preserving SQLCipher's `c_ctx->key` XOR-shielding between cipher invocations.
         if mode == SQLCIPHER_ENCRYPT {
-            let cipher = if let Some(provider_ctx) = provider_ctx {
-                let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((cached_key, cached_cipher)) = &cache.enc
-                    && same_key(cached_key, &key_copy)
-                {
-                    cached_cipher.clone()
-                } else {
-                    let cipher = Aes256Enc::new((&*key_copy).into());
-                    cache.enc = Some((Zeroizing::new(*key_copy), cipher.clone()));
-                    cipher
-                }
-            } else {
-                Aes256Enc::new((&*key_copy).into())
-            };
+            let cipher = Aes256Enc::new((&*key_copy).into());
             let mut enc = cbc::Encryptor::<Aes256Enc>::inner_iv_init(cipher, (&*iv_copy).into());
             enc.encrypt_blocks_inout(blocks);
         } else {
-            let cipher = if let Some(provider_ctx) = provider_ctx {
-                let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((cached_key, cached_cipher)) = &cache.dec
-                    && same_key(cached_key, &key_copy)
-                {
-                    cached_cipher.clone()
-                } else {
-                    let cipher = Aes256Dec::new((&*key_copy).into());
-                    cache.dec = Some((Zeroizing::new(*key_copy), cipher.clone()));
-                    cipher
-                }
-            } else {
-                Aes256Dec::new((&*key_copy).into())
-            };
+            let cipher = Aes256Dec::new((&*key_copy).into());
             let mut dec = cbc::Decryptor::<Aes256Dec>::inner_iv_init(cipher, (&*iv_copy).into());
             dec.decrypt_blocks_inout(blocks);
         }

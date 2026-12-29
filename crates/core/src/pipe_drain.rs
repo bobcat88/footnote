@@ -3,8 +3,8 @@
 //! A pipe reaches its end only when every process holding the write end has closed it. A background process the child
 //! started often inherits that end, so a plain read waits until that process exits too. On Windows a watcher thread
 //! waits for the child, gives the readers a grace window, then cancels the reads still waiting. On Unix a watcher thread
-//! waits for the child without reaping it (`waitid(..., WNOWAIT)`), and each reader polls with a short timeout until
-//! the grace window expires.
+//! waits for the child without reaping it (`pidfd_open` + `poll` on Linux, `waitid(..., WNOWAIT)` elsewhere), and each
+//! reader polls with a short timeout until the grace window expires.
 #[cfg(windows)]
 mod imp {
     use std::convert::Infallible;
@@ -175,11 +175,22 @@ mod imp {
     /// How long each `poll` waits before re-checking whether the child has exited.
     const POLL_SLICE_MS: libc::c_int = 10;
 
+    /// Sets the shared cancellation flag when every reader referencing it has been dropped.
+    struct CancelGuard(Arc<AtomicBool>);
+
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     /// A child's output pipe that ends at the real end of the pipe, or once the grace window after the child's exit is
     /// over. Bytes already buffered in the pipe when the window closes are still drained before returning EOF.
     pub struct ExitBoundedPipe<R> {
         pipe: R,
         exited: Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        _cancel_guard: Arc<CancelGuard>,
         grace: Duration,
         /// Counted from when this reader first observes the child's exit, so a reader scheduled late still gets the
         /// full window.
@@ -187,6 +198,14 @@ mod imp {
         /// Bytes left to return, counted once when the window closes: a background process that keeps writing cannot
         /// extend it.
         remaining: Option<usize>,
+    }
+
+    impl<R> ExitBoundedPipe<R> {
+        /// Returns the shared cancellation flag so callers can stop the non-Linux `waitid` watcher before calling
+        /// `Child::wait()` (avoiding PID reuse races).
+        pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.cancelled)
+        }
     }
 
     impl<R: Read + AsFd> Read for ExitBoundedPipe<R> {
@@ -268,15 +287,42 @@ mod imp {
         Option<ExitBoundedPipe<ChildStderr>>,
     ) {
         let exited = Arc::new(AtomicBool::new(false));
-        let pid = child.id();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_guard = Arc::new(CancelGuard(Arc::clone(&cancelled)));
         let watched = Arc::clone(&exited);
-        // Not joined: it ends once the child exits without reaping it.
-        let _ = std::thread::Builder::new()
-            .name("pipe-drain".into())
-            .spawn(move || watch(pid, &watched));
+        let cancel_for_thread = Arc::clone(&cancelled);
+        #[cfg(target_os = "linux")]
+        match open_pidfd(child.id()) {
+            Ok(pidfd) => {
+                // Not joined: it ends once the pinned process exits without reaping it.
+                let _ = std::thread::Builder::new()
+                    .name("pipe-drain".into())
+                    .spawn(move || watch_pidfd(pidfd, &watched));
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+                exited.store(true, Ordering::Release);
+            }
+            Err(_) => {
+                let pid = child.id();
+                // Fallback for kernels without pidfd_open (Linux < 5.3).
+                let _ = std::thread::Builder::new()
+                    .name("pipe-drain".into())
+                    .spawn(move || watch_waitid(pid, &watched, &cancel_for_thread));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let pid = child.id();
+            // Not joined: it ends once the child exits without reaping it, or when cancelled.
+            let _ = std::thread::Builder::new()
+                .name("pipe-drain".into())
+                .spawn(move || watch_waitid(pid, &watched, &cancel_for_thread));
+        }
         let stderr = stderr.map(|pipe| ExitBoundedPipe {
             pipe,
             exited: Arc::clone(&exited),
+            cancelled: Arc::clone(&cancelled),
+            _cancel_guard: Arc::clone(&cancel_guard),
             grace,
             deadline: None,
             remaining: None,
@@ -284,6 +330,8 @@ mod imp {
         let stdout = ExitBoundedPipe {
             pipe: stdout,
             exited,
+            cancelled,
+            _cancel_guard: cancel_guard,
             grace,
             deadline: None,
             remaining: None,
@@ -291,23 +339,74 @@ mod imp {
         (stdout, stderr)
     }
 
-    /// Waits for `pid` to exit without reaping it (`WNOWAIT`), leaving `Child::wait()` to collect its status.
-    fn watch(pid: libc::id_t, exited: &AtomicBool) {
+    #[cfg(target_os = "linux")]
+    fn open_pidfd(pid: u32) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+
+        let pid =
+            libc::pid_t::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        if pid <= 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: `SYS_pidfd_open` observes a positive PID from the caller's unreaped `Child`
+        // and returns a new close-on-exec descriptor pinning that process object (or -1).
+        let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = i32::try_from(raw_fd).map_err(|_| io::Error::from_raw_os_error(libc::ERANGE))?;
+        // SAFETY: `pidfd_open` succeeded and returned a unique owned file descriptor.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_pidfd(pidfd: std::os::fd::OwnedFd, exited: &AtomicBool) {
+        let mut pfd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         loop {
+            // SAFETY: `pfd.fd` refers to the live `OwnedFd` kept open for this loop.
+            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            if rc > 0 {
+                exited.store(true, Ordering::Release);
+                return;
+            }
+            if rc == 0 {
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// Waits for `pid` to exit without reaping it (`WNOWAIT`), leaving `Child::wait()` to collect its status.
+    /// Stops without calling `waitid` if `cancelled` is set before the thread runs.
+    fn watch_waitid(pid: libc::id_t, exited: &AtomicBool, cancelled: &AtomicBool) {
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
             // SAFETY: `siginfo_t` is plain data written by `waitid` on success.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
             // SAFETY: `P_PID` with the child's live PID and a valid `siginfo_t` pointer.
             let rc =
                 unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
             if rc == 0 {
-                exited.store(true, Ordering::Release);
+                if !cancelled.load(Ordering::Acquire) {
+                    exited.store(true, Ordering::Release);
+                }
                 return;
             }
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            if err.raw_os_error() == Some(libc::ECHILD) {
+            if err.raw_os_error() == Some(libc::ECHILD) && !cancelled.load(Ordering::Acquire) {
                 exited.store(true, Ordering::Release);
             }
             return;

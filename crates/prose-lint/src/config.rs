@@ -112,12 +112,21 @@ pub fn user_config() -> Option<PathBuf> {
 
 /// The nearest `.prose-lint.toml` from `start` up to the repository root.
 pub fn repo_config(start: &Path) -> Option<PathBuf> {
+    let root = start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(start);
     for dir in start.ancestors() {
         let file = dir.join(".prose-lint.toml");
-        if file.is_file() {
-            return Some(file);
+        if let Ok(meta) = fs::symlink_metadata(&file) {
+            if is_link_or_reparse(&meta) {
+                return None;
+            }
+            if meta.is_file() {
+                return Some(file);
+            }
         }
-        if dir.join(".git").exists() {
+        if dir == root {
             break;
         }
     }
@@ -168,7 +177,7 @@ impl Settings {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{MAX_BYTES, Settings, read_small};
+    use super::{MAX_BYTES, Settings, read_small, repo_config};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -328,5 +337,52 @@ negative = ["We review tomorrow."]
         let sub = dir.0.join("subdir");
         fs::create_dir(&sub).unwrap();
         assert!(read_small(&sub).is_err());
+    }
+
+    #[test]
+    fn repo_config_stops_at_start_without_git_ancestor() {
+        let root = TempDir::new("no-git");
+        let child = root.0.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(root.0.join(".prose-lint.toml"), "schema = 1\n").unwrap();
+
+        assert_eq!(repo_config(&child), None);
+        let local = child.join(".prose-lint.toml");
+        fs::write(&local, "schema = 1\n").unwrap();
+        assert_eq!(repo_config(&child), Some(local));
+
+        let repo = root.0.join("repo");
+        let sub = repo.join("sub");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let repo_cfg = repo.join(".prose-lint.toml");
+        fs::write(&repo_cfg, "schema = 1\n").unwrap();
+        assert_eq!(repo_config(&sub), Some(repo_cfg));
+    }
+
+    #[test]
+    fn repo_config_rejects_symlink_file() {
+        let root = TempDir::new("cfg-link");
+        let repo = root.0.join("repo");
+        let outside = root.0.join("outside");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("config.toml");
+        fs::write(&target, "schema = 1\n").unwrap();
+
+        let link = repo.join(".prose-lint.toml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        {
+            if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
+                if err.raw_os_error() == Some(1314) {
+                    return;
+                }
+                panic!("symlink_file failed unexpectedly: {err}");
+            }
+        }
+
+        assert_eq!(repo_config(&repo), None);
     }
 }

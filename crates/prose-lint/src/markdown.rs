@@ -340,11 +340,15 @@ pub fn parse(text: &str) -> Document {
         .lines()
         .enumerate()
         .peekable();
-    if lines.next_if(|(_, l)| l.trim_end() == "---").is_some() {
-        for (_, line) in lines.by_ref() {
-            if line.trim_end() == "---" {
-                break;
-            }
+    if let Some((_, first)) = lines.peek()
+        && first.trim_end() == "---"
+        && let Some(close) = lines
+            .clone()
+            .skip(1)
+            .position(|(_, line)| line.trim_end() == "---")
+    {
+        for _ in 0..=close + 1 {
+            lines.next();
         }
     }
     while let Some((i, line)) = lines.next() {
@@ -353,4 +357,27 @@ pub fn parse(text: &str) -> Document {
     }
     scanner.flush();
     scanner.doc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn unclosed_leading_rule_is_not_consumed_as_front_matter() {
+        let doc = parse("---\n\nBody text.\n");
+        assert_eq!(doc.lines.first(), Some(&(1, "---".to_owned())));
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].first_line, 3);
+        assert_eq!(doc.blocks[0].raw, "Body text.");
+    }
+
+    #[test]
+    fn closed_front_matter_is_consumed_with_true_line_numbers() {
+        let doc = parse("---\ntitle: demo\n---\n\nBody text.\n");
+        assert_eq!(doc.lines.first(), Some(&(4, String::new())));
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].first_line, 5);
+        assert_eq!(doc.blocks[0].raw, "Body text.");
+    }
 }

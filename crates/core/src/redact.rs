@@ -212,7 +212,8 @@ fn secret_prefix_match_len(pattern: usize, rest: &str) -> Option<usize> {
                 .iter()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(**c, b'_' | b'-' | b'.'))
                 .count();
-            let mut parts = rest[..len].split('.');
+            let tok = rest[..len].trim_end_matches('.');
+            let mut parts = tok.split('.');
             matches!(
                 (parts.next(), parts.next(), parts.next(), parts.next()),
                 (Some(p1), Some(p2), Some(p3), None)
@@ -221,7 +222,7 @@ fn secret_prefix_match_len(pattern: usize, rest: &str) -> Option<usize> {
                         && p2.len() >= 13
                         && p3.len() >= 10
             )
-            .then_some(len)
+            .then_some(tok.len())
         }
         _ => {
             let (prefix, min_tail, extra) = VENDOR_PREFIXES[pattern - SECRET_PREFIXES.len()];
@@ -467,7 +468,7 @@ fn scan_url_credentials(text: &str, mut out: Option<&mut Vec<(usize, usize)>>) -
                 && pass.len() >= 6
                 && !pass.starts_with('<')
                 && !pass.contains("**")
-                && !pass.starts_with('$')
+                && !is_var_reference(pass, false)
                 && !pass.starts_with("{{")
                 && !(pass.starts_with('%') && pass.ends_with('%'))
                 && !pass.eq_ignore_ascii_case(REDACTED_PLACEHOLDER)
@@ -668,15 +669,18 @@ fn is_var_reference(s: &str, quoted: bool) -> bool {
     tail.starts_with('[') && tail.ends_with(']')
 }
 
-fn find_closing_quote_on_line(line: &str, quote: u8) -> Option<usize> {
+fn find_closing_quote_on_line(line: &str, quote: u8, escaped: bool) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if escaped && bytes[i + 1] == quote {
+                return Some(i);
+            }
             i += 2;
             continue;
         }
-        if bytes[i] == quote {
+        if !escaped && bytes[i] == quote {
             return Some(i);
         }
         i += 1;
@@ -699,12 +703,7 @@ fn kv_secret_value_span(text: &str, name_start: usize, name_end: usize) -> Optio
         return None;
     }
     let b = text.as_bytes();
-    let mut pos = name_end;
-    if b.get(pos)
-        .is_some_and(|c| matches!(*c, b'"' | b'\'' | b'`'))
-    {
-        pos += 1;
-    }
+    let mut pos = skip_optional_quote(b, name_end);
     pos = skip_ascii_ws(b, pos);
     let sep_len = if b
         .get(pos..pos + 2)
@@ -718,13 +717,15 @@ fn kv_secret_value_span(text: &str, name_start: usize, name_end: usize) -> Optio
     };
     let sep_is_eq = sep_len == 1 && b.get(pos) == Some(&b'=');
     pos = skip_ascii_ws(b, pos + sep_len);
-    let quote = b
-        .get(pos)
-        .copied()
-        .filter(|c| matches!(*c, b'"' | b'\'' | b'`'));
-    if quote.is_some() {
-        pos += 1;
-    }
+    let after_quote = skip_optional_quote(b, pos);
+    let (quote, escaped_quote) = if after_quote == pos + 2 {
+        (Some(b[pos + 1]), true)
+    } else if after_quote == pos + 1 {
+        (Some(b[pos]), false)
+    } else {
+        (None, false)
+    };
+    pos = after_quote;
     let rest = &text[pos..];
     // Placeholders and masks are not credentials. Single leading `*` inside quotes is masked.
     if rest.starts_with('<')
@@ -736,7 +737,8 @@ fn kv_secret_value_span(text: &str, name_start: usize, name_end: usize) -> Optio
     }
     let line_end = rest.find(['\n', '\r']).map_or(text.len(), |r| pos + r);
     let line_rest = &text[pos..line_end];
-    let closing_quote_rel = quote.and_then(|q| find_closing_quote_on_line(line_rest, q));
+    let closing_quote_rel =
+        quote.and_then(|q| find_closing_quote_on_line(line_rest, q, escaped_quote));
     let raw_val = match closing_quote_rel {
         Some(close_rel) => &line_rest[..close_rel],
         None => rest.split(char::is_whitespace).next().unwrap_or(""),
@@ -777,7 +779,7 @@ fn kv_secret_value_span(text: &str, name_start: usize, name_end: usize) -> Optio
         || val.starts_with("./")
         || val.starts_with("../")
         || val.contains("::")
-        || (val.contains('<') && val.contains('>'))
+        || (val.starts_with('<') && val.ends_with('>'))
         || (val.contains('_') && val.bytes().all(|c| c.is_ascii_uppercase() || c == b'_'))
     {
         return None;
@@ -1281,6 +1283,68 @@ mod tests {
         let (out, count) = redact_secrets(empty_pw);
         assert_eq!(count, 0, "unexpected redaction on {empty_pw}: {out}");
         assert!(matches!(out, Cow::Borrowed(_)), "allocated on {empty_pw}");
+    }
+
+    #[test]
+    fn wave15_escaped_json_jwt_punct_url_dollar_and_angle_brackets() {
+        // Escaped quotes in nested/stringified JSON.
+        let escaped_json = r#"{\"password\":\"Sup3rS3cretValue\"}"#;
+        assert_redacted_and_idempotent(escaped_json, &["Sup3rS3cretValue"], 1);
+        assert_eq!(
+            redact_secrets(escaped_json).0.as_ref(),
+            r#"{\"password\":\"[REDACTED]\"}"#
+        );
+        let escaped_single = r#"{\'password\':\'Sup3rS3cretValue\'}"#;
+        assert_redacted_and_idempotent(escaped_single, &["Sup3rS3cretValue"], 1);
+        assert_eq!(
+            redact_secrets(escaped_single).0.as_ref(),
+            r#"{\'password\':\'[REDACTED]\'}"#
+        );
+        for clean_escaped in [
+            r#"{\"password\":\"\"}"#,
+            r#"{\"password\":\"$API_KEY\"}"#,
+            r#"{\"password\":\"[REDACTED]\"}"#,
+        ] {
+            assert!(
+                !has_credential_secret(clean_escaped),
+                "false positive: {clean_escaped}"
+            );
+            let (out, n) = redact_secrets(clean_escaped);
+            assert_eq!(n, 0, "unexpected redaction on {clean_escaped}: {out}");
+        }
+
+        // JWT followed by sentence punctuation must not swallow trailing `.`.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature1234";
+        let jwt_sentence = format!("Token {jwt}.");
+        assert_redacted_and_idempotent(&jwt_sentence, &[jwt], 1);
+        assert_eq!(
+            redact_secrets(&jwt_sentence).0.as_ref(),
+            "Token [REDACTED]."
+        );
+        let jwt_ellipsis = format!("Token {jwt}...");
+        assert_redacted_and_idempotent(&jwt_ellipsis, &[jwt], 1);
+        assert_eq!(
+            redact_secrets(&jwt_ellipsis).0.as_ref(),
+            "Token [REDACTED]..."
+        );
+
+        // URL password starting with `$` is redacted unless it is a variable reference.
+        let url_literal_dollar = "https://svc:$ecret!Value2024@host.example/repo";
+        assert_redacted_and_idempotent(url_literal_dollar, &["$ecret!Value2024"], 1);
+        for url_var in [
+            "https://svc:$VAR@host.example/repo",
+            "https://svc:${VAR}@host.example/repo",
+            "https://svc:$(cmd)@host.example/repo",
+        ] {
+            assert!(!has_credential_secret(url_var), "false positive: {url_var}");
+            let (out, n) = redact_secrets(url_var);
+            assert_eq!(n, 0, "unexpected redaction on {url_var}: {out}");
+        }
+
+        // KV value with internal `<` and `>` is redacted; wrapping `<...>` placeholder is skipped.
+        let kv_angles = "password = p<ss>word123";
+        assert_redacted_and_idempotent(kv_angles, &["p<ss>word123"], 1);
+        assert!(!has_credential_secret("password = <placeholder>"));
     }
 
     #[test]

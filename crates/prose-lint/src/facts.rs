@@ -124,7 +124,11 @@ fn negated(sentence: &[Token]) -> bool {
         let framing = after
             .first()
             .is_some_and(|t| matches!(t.norm.as_str(), "just" | "only" | "merely" | "about"))
-            || after.iter().take(12).any(|t| t.norm == "but");
+            || after
+                .iter()
+                .take(12)
+                .take_while(|t| !matches!(t.norm.as_str(), "," | ";" | ":"))
+                .any(|t| t.norm == "but");
         if !framing {
             count += 1;
         }
@@ -228,4 +232,26 @@ pub fn compare(old_source: &str, old: &Document, new: &Document, old_file: &str)
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::negated;
+    use crate::tokens;
+
+    fn is_negated(text: &str) -> bool {
+        negated(&tokens::tokenize(text, 1))
+    }
+
+    #[test]
+    fn negation_with_but_after_comma_stays_negated() {
+        assert!(is_negated(
+            "The daemon does not retry failed writes, but logs the error."
+        ));
+        assert!(is_negated(
+            "The daemon does not retry failed writes; but it logs the error."
+        ));
+        assert!(!is_negated("It is not just a cache, but a database."));
+        assert!(!is_negated("It is not a bug but a feature."));
+    }
 }

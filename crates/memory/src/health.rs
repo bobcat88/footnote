@@ -62,7 +62,7 @@ fn expired_sql(saved: &str, handoff: &str, scope_clause: &str) -> String {
     format!(
         "SELECT s.id, ch.id, {MEMORY_SCOPE}, m.observed_at, {saved}, {handoff}
          FROM memories m CROSS JOIN sources s ON s.id=m.source_id CROSS JOIN chunks ch ON ch.source_id=s.id
-         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}<>'global' AND m.kind='session'
+         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE} NOT IN ('global','user') AND m.kind='session'
            {scope_clause}
          ORDER BY ch.id"
     )
@@ -86,10 +86,10 @@ pub(crate) fn expired_sessions(
         "NULL"
     };
     let scope_norm = scope.map(normalize_scope);
-    let scope_clause = if scope_norm.is_some() {
-        format!("AND {MEMORY_SCOPE}=?1")
-    } else {
-        String::new()
+    let scope_clause = match scope_norm.as_deref() {
+        Some("global") => format!("AND ({MEMORY_SCOPE}=?1 OR {MEMORY_SCOPE}='user')"),
+        Some(_) => format!("AND {MEMORY_SCOPE}=?1"),
+        None => String::new(),
     };
     let mut stmt = c.prepare(&expired_sql(saved, handoff, &scope_clause))?;
     let map_row = |r: &rusqlite::Row<'_>| {
@@ -241,6 +241,66 @@ mod tests {
         writer.execute_batch("ROLLBACK")?;
         let report = memory_health(&mut c, &MemoryTtl::default(), later, false)?;
         assert_eq!(report["sessions"], 1, "{report}");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_user_scope_sessions_are_never_retired() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mem.db");
+        let mut c = footnote_search::store::open(&path, true)?;
+        let item = json!([
+            {"kind": "session", "scope": "proj", "text": "project session", "observed_at": "2020-01-01"},
+        ]);
+        let stored = crate::remember(&mut c, &item, &[], "cli")?;
+        let proj_id = stored["stored"].as_array().unwrap()[0]["id"]
+            .as_i64()
+            .unwrap();
+        // Legacy rows could carry raw scope = 'global' or 'user' before current write guards.
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('m','memory:legacy-global','legacy-global',1,'indexed','memory-v1')",
+            [],
+        )?;
+        let global_src = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO memories VALUES(?1,'session','global','2020-01-01',NULL,NULL)",
+            [global_src],
+        )?;
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,page,line,text,title) VALUES(?1,'',NULL,1,'legacy global session','')",
+            [global_src],
+        )?;
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('m','memory:legacy-user','legacy-user',1,'indexed','memory-v1')",
+            [],
+        )?;
+        let legacy_src = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO memories VALUES(?1,'session','user','2020-01-01',NULL,NULL)",
+            [legacy_src],
+        )?;
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,page,line,text,title) VALUES(?1,'',NULL,1,'legacy user session','')",
+            [legacy_src],
+        )?;
+        let later = end_of_day("2026-12-03").unwrap();
+        assert!(expired_sessions(&c, Some("global"), &MemoryTtl::default(), later)?.is_empty());
+        assert!(expired_sessions(&c, Some("user"), &MemoryTtl::default(), later)?.is_empty());
+        let report = memory_health(&mut c, &MemoryTtl::default(), later, false)?;
+        assert_eq!(report["sessions"], 1, "{report}");
+        assert_eq!(report["retired"][0]["id"], proj_id);
+        let legacy_status: String = c.query_row(
+            "SELECT status FROM sources WHERE id=?1",
+            [legacy_src],
+            |r| r.get(0),
+        )?;
+        assert_eq!(legacy_status, "indexed");
+        let global_status: String = c.query_row(
+            "SELECT status FROM sources WHERE id=?1",
+            [global_src],
+            |r| r.get(0),
+        )?;
+        assert_eq!(global_status, "indexed");
         Ok(())
     }
 }

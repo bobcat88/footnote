@@ -87,10 +87,13 @@ fn abandon_unfinished_at(dir: &Path, keys: &impl Keys, now: std::time::SystemTim
             );
         }
         let meta = fs::symlink_metadata(e.path())?;
-        // A missing `ready` marker beside a non-empty database could be a damaged live store, not a crash (#1175).
-        if name == DB && meta.is_file() && meta.len() > 0 {
+        // A missing `ready` marker beside a non-empty database, WAL or journal could be a damaged live store, not a crash (#1175).
+        if matches!(name.as_str(), DB | "memory.db-wal" | "memory.db-journal")
+            && meta.is_file()
+            && meta.len() > 0
+        {
             bail!(
-                "{} is missing its ready marker but still holds a non-empty {DB}; refusing to remove it or its key. Back it up and remove the folder manually if this was a failed creation",
+                "{} is missing its ready marker but still holds a non-empty {name}; refusing to remove it or its key. Back it up and remove the folder manually if this was a failed creation",
                 dir.display()
             );
         }
@@ -107,8 +110,18 @@ fn abandon_unfinished_at(dir: &Path, keys: &impl Keys, now: std::time::SystemTim
             dir.display()
         );
     }
-    if let Ok(id) = read_exact_file::<16>(&dir.join(KEY_ID)) {
-        keys.delete(&id)?;
+    match read_exact_file::<16>(&dir.join(KEY_ID)) {
+        Ok(id) => keys.delete(&id)?,
+        Err(err)
+            if err.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                    )
+                })
+            }) || err.to_string() == "personal store metadata has an invalid length" => {}
+        Err(err) => return Err(err),
     }
     remove_partial(dir);
     Ok(())
@@ -539,6 +552,30 @@ mod tests {
         assert_eq!(fs::read(dir.join(DB)).unwrap(), db_bytes);
         assert_eq!(fs::read(dir.join(KEY_ID)).unwrap(), id);
         assert_eq!(keys.load(&id).unwrap().as_deref(), Some(&*key));
+    }
+
+    #[test]
+    fn missing_ready_marker_with_non_empty_wal_or_journal_survives() {
+        for sidecar in ["memory.db-wal", "memory.db-journal"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("personal");
+            let keys = FixtureKeys::default();
+            let id = keys.insert(&[7; 32]).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(KEY_ID), id).unwrap();
+            fs::write(dir.join(DB), b"").unwrap();
+            fs::write(dir.join(sidecar), b"uncheckpointed").unwrap();
+            age(&dir.join(KEY_ID), 3600);
+            age(&dir.join(DB), 3600);
+            age(&dir.join(sidecar), 3600);
+
+            let err = create_new_with(&dir, &keys).unwrap_err().to_string();
+            assert!(err.contains(sidecar), "{err}");
+            assert!(err.contains("remove the folder manually"), "{err}");
+            assert_eq!(fs::read(dir.join(sidecar)).unwrap(), b"uncheckpointed");
+            assert_eq!(fs::read(dir.join(KEY_ID)).unwrap(), id);
+            assert_eq!(*keys.load(&id).unwrap().unwrap(), [7; 32]);
+        }
     }
 
     // Windows only: its `SystemTime` starts in 1601, so a representable instant can sit inside the 120 s window.

@@ -6,7 +6,7 @@ use std::{
 };
 
 type DirGate = (Mutex<bool>, Condvar);
-type DirLockMap = Mutex<std::collections::HashMap<PathBuf, Weak<DirGate>>>;
+type DirLockMap = Mutex<std::collections::HashMap<(PathBuf, std::ffi::OsString), Weak<DirGate>>>;
 
 /// Per-directory in-process gates so threads synchronize before taking the OS `.tantivy.lock`.
 static DIR_LOCKS: OnceLock<DirLockMap> = OnceLock::new();
@@ -28,6 +28,8 @@ pub(super) struct DirLock {
     _in_proc: InProcDirLock,
     // OS lock sits beside `dir` (`<db>.tantivy.lock`) rather than inside it so Windows can remove/rename `dir` while locked.
     _file: Option<fs::File>,
+    // True only while holding the OS lock file; false on read-only/permission-denied fallback.
+    pub(super) os_locked: bool,
 }
 
 pub(super) fn lock_path_of(dir: &Path) -> PathBuf {
@@ -37,7 +39,7 @@ pub(super) fn lock_path_of(dir: &Path) -> PathBuf {
 }
 
 fn gate_for(dir: &Path) -> Result<Arc<DirGate>> {
-    let key = std::path::absolute(dir)?;
+    let key = super::lifecycle::normalized_index_key(dir)?;
     let map = DIR_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|_, w| w.strong_count() > 0);
@@ -106,6 +108,7 @@ pub(super) fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
                 return Ok(Some(DirLock {
                     _in_proc: in_proc,
                     _file: None,
+                    os_locked: false,
                 }));
             }
             // Windows STATUS_DELETE_PENDING or ACL denial must not be mistaken for lockless-ready.
@@ -123,6 +126,7 @@ pub(super) fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
                     return Ok(Some(DirLock {
                         _in_proc: in_proc,
                         _file: Some(file),
+                        os_locked: true,
                     }));
                 }
             }
@@ -140,7 +144,7 @@ pub(super) fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<
     let lock_path = lock_path_of(dir);
     let mut delete_pending_retries: u8 = 0;
     loop {
-        super::leaf_no_link(&lock_path)?;
+        footnote_core::no_links(&lock_path)?;
         match fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -155,6 +159,7 @@ pub(super) fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<
                     return Ok(DirLock {
                         _in_proc: in_proc,
                         _file: Some(f),
+                        os_locked: true,
                     });
                 }
             }
@@ -184,6 +189,7 @@ pub(super) fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<
                     return Ok(DirLock {
                         _in_proc: in_proc,
                         _file: None,
+                        os_locked: false,
                     });
                 }
                 return Err(e).with_context(|| format!("open lock {}", lock_path.display()));
@@ -194,12 +200,23 @@ pub(super) fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<
 
 pub(super) fn is_locked_in_process(dir: &Path) -> bool {
     DIR_LOCKS.get().is_some_and(|map| {
-        std::path::absolute(dir).ok().is_some_and(|key| {
-            map.lock()
-                .ok()
-                .and_then(|m| m.get(&key)?.upgrade())
-                .is_some_and(|gate| *gate.0.lock().unwrap_or_else(|e| e.into_inner()))
-        })
+        super::lifecycle::normalized_index_key(dir)
+            .ok()
+            .is_some_and(|key| {
+                map.lock()
+                    .ok()
+                    .and_then(|m| m.get(&key)?.upgrade())
+                    .is_some_and(|gate| *gate.0.lock().unwrap_or_else(|e| e.into_inner()))
+            })
+    })
+}
+
+#[cfg(test)]
+pub(super) fn unlocked_for_test(dir: &Path) -> Result<DirLock> {
+    Ok(DirLock {
+        _in_proc: acquire_in_proc_lock(dir)?,
+        _file: None,
+        os_locked: false,
     })
 }
 
@@ -237,6 +254,7 @@ mod tests {
         let lock_path = lock_path_of(&dir);
 
         let lock = acquire_dir_lock(&dir, 0, None).unwrap();
+        assert!(lock.os_locked);
         assert!(lock_path.exists());
         fs::remove_file(&lock_path).unwrap();
         drop(lock);
@@ -246,6 +264,7 @@ mod tests {
         );
 
         let reacquired = acquire_dir_lock(&dir, 0, None).unwrap();
+        assert!(reacquired.os_locked);
         assert!(lock_path.exists());
         drop(reacquired);
     }

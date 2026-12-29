@@ -131,7 +131,11 @@ pub(crate) fn allowed(args: &[String]) -> bool {
             o,
         ] => plain(p) && plain(k) && memory_page(l, o),
         // Forget rejects a pending global preference (#207); memory-restore approves it.
-        ["forget" | "memory-restore", id] => id.parse::<i64>().is_ok(),
+        ["forget" | "memory-restore", id] => {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_digit())
+                && id.parse::<i64>().is_ok_and(|n| n > 0)
+        }
         // Remove a corpus registration from Library (never deletes the database file on disk).
         ["corpora", "remove", p] => local_path(p),
         // Index a local folder offline and register its corpus, attach a Footnote `.db`, or install a local `.fnbundle` (#135).
@@ -694,6 +698,19 @@ mod tests {
             "x".repeat(501),
         ];
         assert!(!allowed_for_window("palette", &long_offline));
+    }
+
+    #[test]
+    fn forget_and_restore_require_positive_decimal_id() {
+        for cmd in ["forget", "memory-restore"] {
+            assert!(ok(&format!("{cmd} 1")));
+            assert!(ok(&format!("{cmd} 12")));
+            assert!(ok(&format!("{cmd} 9223372036854775807")));
+            for bad in ["0", "-1", "+1", "abc", "1;x", "1a", "9223372036854775808"] {
+                assert!(!ok(&format!("{cmd} {bad}")), "{cmd} allowed {bad}");
+            }
+            assert!(!allowed(&[cmd.into(), "".into()]));
+        }
     }
 
     #[test]

@@ -269,6 +269,27 @@ fn is_missing_schema_error(err: &rusqlite::Error) -> bool {
         || msg.contains("no such index:")
 }
 
+fn is_migration_schema_error(err: &rusqlite::Error) -> bool {
+    if is_missing_schema_error(err) {
+        return true;
+    }
+    match err.sqlite_error_code() {
+        Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch) => true,
+        Some(ErrorCode::Unknown) => {
+            let msg = match err {
+                rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.as_str(),
+                rusqlite::Error::SqlInputError { msg, .. } => msg.as_str(),
+                _ => return false,
+            }
+            .to_ascii_lowercase();
+            msg.contains("has no column named")
+                || msg.contains("already another table or index with this name")
+                || msg.contains("already exists")
+        }
+        _ => false,
+    }
+}
+
 fn is_recoverable_open_error(err: &anyhow::Error) -> bool {
     is_corruption_error(err)
         || err
@@ -361,16 +382,25 @@ fn upgrade_schema(tx: &Connection, version: i64) -> Result<()> {
             |r| r.get::<_, bool>(0),
         )?;
     if keep_v1 {
-        tx.execute_batch(
-            "DROP INDEX IF EXISTS idx_embed_cache_lru;
-             ALTER TABLE embed_cache RENAME TO embed_cache_v1;",
-        )?;
-        tx.execute_batch(SCHEMA_SQL)?;
-        tx.execute_batch(
-            "INSERT INTO embed_cache(model_sha256,content_key,recipe,dim,vector,checksum,bytes,last_used)
-             SELECT model_sha256,content_key,recipe,dim,vector,checksum,bytes,last_used FROM embed_cache_v1;
-             DROP TABLE embed_cache_v1;",
-        )?;
+        let migrate = || -> rusqlite::Result<()> {
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_embed_cache_lru;
+                 ALTER TABLE embed_cache RENAME TO embed_cache_v1;",
+            )?;
+            tx.execute_batch(SCHEMA_SQL)?;
+            tx.execute_batch(
+                "INSERT INTO embed_cache(model_sha256,content_key,recipe,dim,vector,checksum,bytes,last_used)
+                 SELECT model_sha256,content_key,recipe,dim,vector,checksum,bytes,last_used FROM embed_cache_v1;
+                 DROP TABLE embed_cache_v1;",
+            )?;
+            Ok(())
+        };
+        if let Err(err) = migrate() {
+            if is_migration_schema_error(&err) {
+                return Err(anyhow::Error::new(MissingSchemaError(err)));
+            }
+            return Err(err.into());
+        }
     } else {
         if version != 0 {
             tx.execute_batch("DROP TABLE IF EXISTS embed_cache; DROP TABLE IF EXISTS cache_meta;")?;
@@ -888,5 +918,61 @@ mod batch_accounting_tests {
         }
         let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
         assert_eq!(pages(&cache.conn, "freelist_count"), 0);
+    }
+
+    #[test]
+    fn damaged_version_1_cache_recreates_on_open() {
+        let blob = crate::semantic::quantize_vector(&[1.0, 0.0]);
+        for (name, setup_sql) in [
+            (
+                "missing_column",
+                "CREATE TABLE embed_cache(model_sha256 TEXT, content_key TEXT);",
+            ),
+            (
+                "null_constraint",
+                "CREATE TABLE embed_cache(
+                    model_sha256 TEXT,
+                    content_key TEXT,
+                    recipe TEXT,
+                    dim INTEGER,
+                    vector BLOB,
+                    checksum BLOB,
+                    bytes INTEGER,
+                    last_used INTEGER
+                );
+                INSERT INTO embed_cache VALUES(NULL, 'k', 'r', 2, X'00', X'00', 1, 1);",
+            ),
+            (
+                "stale_v1_table",
+                "CREATE TABLE embed_cache(
+                    model_sha256 TEXT NOT NULL,
+                    content_key TEXT NOT NULL,
+                    recipe TEXT NOT NULL,
+                    dim INTEGER NOT NULL,
+                    vector BLOB NOT NULL,
+                    checksum BLOB NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    last_used INTEGER NOT NULL
+                );
+                CREATE TABLE embed_cache_v1(x INTEGER);",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(CACHE_FILENAME);
+            {
+                let c = Connection::open(&path).unwrap();
+                c.execute_batch(setup_sql).unwrap();
+                c.pragma_update(None, "user_version", 1).unwrap();
+            }
+            let cache = EmbedCache::open(&path, CacheConfig::default())
+                .unwrap_or_else(|e| panic!("{name}: expected recreate recovery, got {e:#}"));
+            assert_eq!(cache.stats().unwrap().entries, 0, "{name}");
+            assert_eq!(
+                cache.put_batch("m", "r", 2, &[("k", &blob)]).unwrap(),
+                1,
+                "{name}"
+            );
+            assert_eq!(cache.get_batch("m", "r", 2, &["k"]).hits["k"], blob);
+        }
     }
 }

@@ -287,7 +287,34 @@ pub(super) fn gitignored_outside_git(
     rel: &str,
     cache: &mut FxHashMap<(std::path::PathBuf, &'static str), Option<ignore::gitignore::Gitignore>>,
 ) -> bool {
-    let file = root.join(rel);
+    let norm_rel = rel.replace('\\', "/");
+    if Path::new(rel).is_absolute()
+        || Path::new(&norm_rel).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+            )
+        })
+    {
+        return false;
+    }
+    let mut parts = Vec::new();
+    for seg in norm_rel.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return false,
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let mut file = root.to_path_buf();
+    for part in parts {
+        file.push(part);
+    }
     let Some(folder) = file.parent() else {
         return false;
     };
@@ -301,6 +328,12 @@ pub(super) fn gitignored_outside_git(
     levels.reverse();
     let (mut by_ignore, mut by_gitignore) = (None, None);
     for dir in levels {
+        if footnote_core::is_link(dir) {
+            if dir != root {
+                break;
+            }
+            continue;
+        }
         let Ok(below) = file.strip_prefix(dir) else {
             continue;
         };
@@ -314,6 +347,7 @@ pub(super) fn gitignored_outside_git(
                     return None;
                 }
                 let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
+                let _ = b.case_insensitive(cfg!(any(windows, target_os = "macos")));
                 b.add(path);
                 b.build().ok()
             });
@@ -668,5 +702,26 @@ mod tests {
         std::fs::write(root.join("main.js"), "export function ok() { return 1; }\n").unwrap();
         let files = candidates(root);
         assert_eq!(files, vec!["main.js"]);
+    }
+
+    #[test]
+    fn gitignored_outside_git_validates_rel_and_respects_case_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "IGNORED.RS\n").unwrap();
+        let mut cache = FxHashMap::default();
+
+        assert!(!gitignored_outside_git(root, "../IGNORED.RS", &mut cache));
+        assert!(!gitignored_outside_git(
+            root,
+            "sub/../IGNORED.RS",
+            &mut cache
+        ));
+        assert!(!gitignored_outside_git(root, "", &mut cache));
+        assert!(gitignored_outside_git(root, "IGNORED.RS", &mut cache));
+        assert_eq!(
+            gitignored_outside_git(root, "ignored.rs", &mut cache),
+            cfg!(any(windows, target_os = "macos"))
+        );
     }
 }

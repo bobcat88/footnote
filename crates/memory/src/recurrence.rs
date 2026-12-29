@@ -421,7 +421,7 @@ pub fn recurrences(c: &Connection, project: Option<&str>, limit: usize) -> Resul
     };
     let scope_norm = project.map(normalize_scope);
     let scope_clause = if scope_norm.is_some() {
-        format!("AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)")
+        format!("AND ({MEMORY_SCOPE} IN ('global','user') OR {MEMORY_SCOPE}=?1)")
     } else {
         String::new()
     };
@@ -474,11 +474,12 @@ pub fn recurrences(c: &Connection, project: Option<&str>, limit: usize) -> Resul
             "last_seen_at": last_seen_at,
         }))
     };
+    let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = if let Some(ref s) = scope_norm {
-        stmt.query_map(params![s, limit as i64], map_row)?
+        stmt.query_map(params![s, limit_sql], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
-        stmt.query_map(params![limit as i64], map_row)?
+        stmt.query_map(params![limit_sql], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let total = rows.len();
