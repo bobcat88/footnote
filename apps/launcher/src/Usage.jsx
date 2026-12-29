@@ -456,10 +456,10 @@ export default function Usage() {
   const data = state.data;
   const t = data?.totals ?? {};
   const allTok = sumTokens(t);
-  const agents = useMemo(
-    () => (data?.by_agent ?? []).slice().sort((a, b) => (metric === "cost" ? (b.api_price_usd ?? 0) - (a.api_price_usd ?? 0) : sumTokens(b) - sumTokens(a))),
-    [data?.by_agent, metric],
-  );
+  const agents = useMemo(() => {
+    const byAgent = Array.isArray(data?.by_agent) ? data.by_agent : [];
+    return byAgent.slice().sort((a, b) => (metric === "cost" ? (b.api_price_usd ?? 0) - (a.api_price_usd ?? 0) : sumTokens(b) - sumTokens(a)));
+  }, [data?.by_agent, metric]);
   const models = useMemo(
     () => (data?.by_model ?? []).slice().sort((a, b) => (metric === "cost" ? (b.api_price_usd ?? 0) - (a.api_price_usd ?? 0) : sumTokens(b) - sumTokens(a))),
     [data?.by_model, metric],

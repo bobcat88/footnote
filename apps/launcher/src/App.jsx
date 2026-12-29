@@ -176,6 +176,9 @@ export default function App({ loadScopes = load, readRecent = footnoteRecent, Sk
     let r;
     try {
       r = await loadScopes(reads, { force });
+    } catch (e) {
+      const error = String(e);
+      r = { error, errors: targetIndices.map(() => error) };
     } finally {
       inFlightRef.current = Math.max(0, inFlightRef.current - 1);
     }

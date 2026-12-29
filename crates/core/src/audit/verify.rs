@@ -27,7 +27,7 @@ pub(super) fn torn_tail_offset(file: &mut File) -> Result<Option<u64>> {
         if start == 0 {
             break None;
         }
-        let remaining_cap = (MAX_LINE_BYTES as u64).saturating_sub(scanned);
+        let remaining_cap = (MAX_LINE_BYTES as u64 + 1).saturating_sub(scanned);
         if remaining_cap == 0 {
             bail!("audit tail exceeds {MAX_LINE_BYTES} bytes without a newline");
         }
@@ -298,10 +298,11 @@ fn verify_reader_locked<R: Read>(input: R, key: Option<&[u8]>) -> Result<Verifie
         if read == 0 {
             break;
         }
-        if buf.len() > MAX_LINE_BYTES {
+        let payload = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        if payload.len() > MAX_LINE_BYTES {
             bail!("audit line {number}: exceeds {MAX_LINE_BYTES} bytes");
         }
-        let line = std::str::from_utf8(&buf)
+        let line = std::str::from_utf8(payload)
             .with_context(|| format!("audit line {number}: invalid UTF-8"))?;
         if line.trim().is_empty() {
             continue;
@@ -384,6 +385,66 @@ mod regression_tests {
             .err()
             .expect("over-cap single line");
         assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+    }
+
+    #[test]
+    fn exact_max_line_bytes_payload_chain_passes_all_readers_with_and_without_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry1 = json!({
+            "seq": 1, "ts_ms": 1, "session": "s", "tool": "t", "args_sha256": "a",
+            "ok": true, "result_sha256": "r", "elapsed_ms": 1, "prev": GENESIS,
+        });
+        let hash1 = entry_hash(GENESIS, &entry1).unwrap();
+        let mut entry1_full = entry1;
+        entry1_full["hash"] = json!(hash1);
+        let line1 = serde_json::to_vec(&entry1_full).unwrap();
+
+        let base2 = json!({
+            "seq": 2, "ts_ms": 2, "session": "", "tool": "t", "args_sha256": "a",
+            "ok": true, "result_sha256": "r", "elapsed_ms": 1, "prev": hash1,
+        });
+        let mut template2 = base2.clone();
+        template2["hash"] = json!(entry_hash(&hash1, &base2).unwrap());
+        let pad_len = MAX_LINE_BYTES - serde_json::to_vec(&template2).unwrap().len();
+        let mut entry2 = base2;
+        entry2["session"] = json!("s".repeat(pad_len));
+        let hash2 = entry_hash(&hash1, &entry2).unwrap();
+        entry2["hash"] = json!(hash2);
+        let line2 = serde_json::to_vec(&entry2).unwrap();
+        assert_eq!(line2.len(), MAX_LINE_BYTES);
+
+        for (name, trailing_nl) in [("with_nl.jsonl", true), ("without_nl.jsonl", false)] {
+            let path = dir.path().join(name);
+            let mut bytes =
+                Vec::with_capacity(line1.len() + 1 + line2.len() + usize::from(trailing_nl));
+            bytes.extend_from_slice(&line1);
+            bytes.push(b'\n');
+            bytes.extend_from_slice(&line2);
+            if trailing_nl {
+                bytes.push(b'\n');
+            }
+            std::fs::write(&path, &bytes).unwrap();
+
+            let mut f = File::open(&path).unwrap();
+            let head = last_entry(&mut f, None).unwrap().expect(name);
+            assert_eq!(
+                (head.seq, head.hash.as_str()),
+                (2, hash2.as_str()),
+                "{name}"
+            );
+
+            let report = verify_detailed_at(&path, None, 2).unwrap();
+            assert_eq!(
+                (report.entries, report.last_hash.as_str()),
+                (2, hash2.as_str()),
+                "{name}"
+            );
+
+            let opened = Audit::open(&path, None).unwrap();
+            drop(opened);
+            let report_after = verify_detailed_at(&path, None, 2).unwrap();
+            assert_eq!(report_after.entries, 2, "{name}");
+        }
     }
 
     #[test]

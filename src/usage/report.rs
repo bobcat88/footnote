@@ -1,8 +1,8 @@
 use super::activity::load_activity_rules;
 use super::delta::{
-    self, Entry, FORMAT, FileState, Index, LAYOUT, Limit, Manifest, RETENTION_DAYS,
-    RETENTION_SLACK_DAYS, ShardRef, file_mtime, read_file_delta, read_shard, shard_filename,
-    shard_path, sweep_orphan_shards,
+    self, Entry, FORMAT, FileState, Index, LAYOUT, Limit, MAX_SHARD_BYTES, Manifest,
+    RETENTION_DAYS, RETENTION_SLACK_DAYS, ShardWrite, file_mtime, read_file_delta, read_shard,
+    shard_filename, shard_path, sweep_orphan_shards, write_shard,
 };
 use super::gain::{hook_decisions, lean_ledger, missed_commands};
 use super::parsers::{Parse, antigravity_line, claude_line, codex_line, dsh_line};
@@ -389,7 +389,7 @@ pub(super) fn usage_with_ledger(
         },
         Read {
             key: String,
-            entry: Entry,
+            entry: Option<Entry>,
             state: Box<FileState>,
             bytes: u64,
             shard_written: bool,
@@ -488,26 +488,32 @@ pub(super) fn usage_with_ledger(
                 }
             };
             let mut shard_written = false;
+            let mut shard_oversized = false;
             if changed || (prev_hash.is_none() && !unchanged) {
-                let shard_ref = ShardRef {
-                    key: &key,
-                    prices: &price_version,
-                    format: FORMAT,
-                    state: &st,
-                };
-                let serialized = match serde_json::to_vec(&shard_ref) {
-                    Ok(v) => v,
-                    Err(e) => return WorkerOutcome::Fatal(e.into()),
-                };
-                if prev_hash.as_deref() != Some(footnote_core::hash(&serialized).as_str()) {
-                    if let Err(e) = crate::atomic::write_bytes_atomic(&sp, &serialized) {
-                        return WorkerOutcome::Fatal(e);
+                match write_shard(&sp, &key, &price_version, &st, prev_hash.as_deref()) {
+                    Ok(ShardWrite::Written) => shard_written = true,
+                    Ok(ShardWrite::Unchanged) => {}
+                    Ok(ShardWrite::Oversized) => {
+                        shard_oversized = true;
+                        if std::fs::symlink_metadata(&sp)
+                            .is_ok_and(|m| m.is_file() && m.len() > MAX_SHARD_BYTES)
+                        {
+                            let _ = std::fs::remove_file(&sp);
+                        }
                     }
-                    shard_written = true;
+                    Err(e) => return WorkerOutcome::Fatal(e),
                 }
             }
-            let entry = Entry::of(&st);
-            let entry_changed = existing.as_ref() != Some(&entry);
+            let entry = if shard_oversized {
+                if prev_hash.is_some() {
+                    existing.clone()
+                } else {
+                    None
+                }
+            } else {
+                Some(Entry::of(&st))
+            };
+            let entry_changed = existing != entry;
             WorkerOutcome::Read {
                 key,
                 entry,
@@ -538,7 +544,9 @@ pub(super) fn usage_with_ledger(
                     }
                     entries_changed |= entry_changed;
                     files += 1;
-                    manifest.entries.insert(key, entry);
+                    if let Some(entry) = entry {
+                        manifest.entries.insert(key, entry);
+                    }
                     Some(st)
                 }
                 WorkerOutcome::Aged { key, had_entry } => {
@@ -726,6 +734,19 @@ fn measured_savings_from(ledger: &Value) -> Value {
     })
 }
 
+fn cache_hit_share_of(totals: &Value) -> f64 {
+    let input = u128::from(totals["input"].as_u64().unwrap_or(0));
+    let cache_read = u128::from(totals["cache_read"].as_u64().unwrap_or(0));
+    let cache_write = u128::from(totals["cache_write_5m"].as_u64().unwrap_or(0))
+        + u128::from(totals["cache_write_1h"].as_u64().unwrap_or(0));
+    let prompt_total = input + cache_read + cache_write;
+    if prompt_total > 0 {
+        ((cache_read as f64 / prompt_total as f64) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
 /// `footnote gain [--days N] [--attrib] [--missed]`: Footnote Lean savings ledger (shell output filters, handle
 /// re-retrieval miss rate, trimmed MCP search results), optional token/cache-bucket attribution, and uncovered
 /// shell command discovery (#351, #381).
@@ -747,17 +768,7 @@ pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
     });
     if attrib {
         let (u, _) = usage_with_ledger(&state, &sources(), days, Some(&ledger))?;
-        let t = &u["totals"];
-        let input = t["input"].as_u64().unwrap_or(0);
-        let cache_read = t["cache_read"].as_u64().unwrap_or(0);
-        let cache_write =
-            t["cache_write_5m"].as_u64().unwrap_or(0) + t["cache_write_1h"].as_u64().unwrap_or(0);
-        let prompt_total = input + cache_read + cache_write;
-        let cache_hit_share = if prompt_total > 0 {
-            ((cache_read as f64 / prompt_total as f64) * 1000.0).round() / 1000.0
-        } else {
-            0.0
-        };
+        let cache_hit_share = cache_hit_share_of(&u["totals"]);
         out["attribution"] = json!({
             "prices": u["prices"],
             "totals": u["totals"],
@@ -1012,5 +1023,32 @@ mod tests {
         };
         let out = current_limits([(&key, &lim)], -100);
         assert_eq!(out["current"][0]["resets_in_minutes"], i64::MAX / 60);
+    }
+
+    #[test]
+    fn cache_hit_share_handles_multiple_u64_max_buckets() {
+        let all_max = json!({
+            "input": u64::MAX,
+            "cache_read": u64::MAX,
+            "cache_write_5m": u64::MAX,
+            "cache_write_1h": u64::MAX,
+        });
+        assert_eq!(cache_hit_share_of(&all_max), 0.25);
+
+        let writes_max = json!({
+            "input": 0,
+            "cache_read": 0,
+            "cache_write_5m": u64::MAX,
+            "cache_write_1h": u64::MAX,
+        });
+        assert_eq!(cache_hit_share_of(&writes_max), 0.0);
+
+        let zero = json!({
+            "input": 0,
+            "cache_read": 0,
+            "cache_write_5m": 0,
+            "cache_write_1h": 0,
+        });
+        assert_eq!(cache_hit_share_of(&zero), 0.0);
     }
 }

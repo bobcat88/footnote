@@ -851,8 +851,6 @@ pub fn retire_relation(c: &Connection, relation_id: i64) -> Result<RelationRecor
         }
         let scope = match (from, to) {
             (Some(f), Some(t)) if f.scope == t.scope && !f.scope.is_empty() => f.scope.clone(),
-            (Some(f), _) if !f.scope.is_empty() => f.scope.clone(),
-            (_, Some(t)) if !t.scope.is_empty() => t.scope.clone(),
             _ => String::new(),
         };
         c.execute(
@@ -1594,6 +1592,7 @@ mod guard_tests {
                 },
             )
         };
+        let same = mk(&c, s[0], s[2])?;
         let cross = mk(&c, s[0], s[1])?;
         let missing = mk(&c, s[2], s[3])?;
         let personal = mk(&c, s[4], s[5])?;
@@ -1606,10 +1605,15 @@ mod guard_tests {
             [s[5]],
         )?;
 
+        let retired_same = retire_relation(&c, same.id)?;
+        assert_eq!(retired_same.lifecycle, RelationLifecycle::Retired);
+        assert_eq!(retired_same.scope, "alpha");
         let retired_cross = retire_relation(&c, cross.id)?;
         assert_eq!(retired_cross.lifecycle, RelationLifecycle::Retired);
+        assert_eq!(retired_cross.scope, "");
         let retired_missing = retire_relation(&c, missing.id)?;
         assert_eq!(retired_missing.lifecycle, RelationLifecycle::Retired);
+        assert_eq!(retired_missing.scope, "");
         let err = retire_relation(&c, personal.id).unwrap_err();
         assert!(err.to_string().contains("personal endpoint"));
         Ok(())

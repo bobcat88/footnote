@@ -423,6 +423,7 @@ const DEFAULT_SUMMARY_LIMITS: SummaryLimits = SummaryLimits {
 struct SpanStats {
     samples: Vec<f64>,
     count: u64,
+    valid_ms_count: usize,
     failed: usize,
     total_ms: f64,
     max_ms: f64,
@@ -434,6 +435,7 @@ impl Default for SpanStats {
         Self {
             samples: Vec::new(),
             count: 0,
+            valid_ms_count: 0,
             failed: 0,
             total_ms: 0.0,
             max_ms: f64::NEG_INFINITY,
@@ -449,6 +451,7 @@ impl SpanStats {
         if !ms.is_finite() || ms < 0.0 {
             return;
         }
+        self.valid_ms_count += 1;
         if ms.total_cmp(&self.max_ms).is_gt() {
             self.max_ms = ms;
         }
@@ -465,7 +468,7 @@ impl SpanStats {
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^= z >> 31;
-            let j = z % self.count;
+            let j = z % (self.valid_ms_count as u64);
             if j < max_samples as u64 {
                 self.samples[j as usize] = ms;
             }
@@ -1233,8 +1236,27 @@ mod tests {
         st.push(f64::INFINITY, true, 4);
         st.push(-1.0, false, 4);
         assert_eq!(st.count, 3);
+        assert_eq!(st.valid_ms_count, 0);
         assert_eq!(st.failed, 1);
         assert_eq!(st.total_ms, 0.0);
         assert!(st.samples.is_empty());
+    }
+
+    #[test]
+    fn invalid_durations_do_not_bias_reservoir_sampling() {
+        let mut clean = SpanStats::default();
+        let mut with_invalid = SpanStats::default();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, -0.1] {
+            with_invalid.push(bad, false, 4);
+        }
+        for i in 1..=100 {
+            clean.push(i as f64, true, 4);
+            with_invalid.push(i as f64, true, 4);
+        }
+        assert_eq!(clean.valid_ms_count, 100);
+        assert_eq!(with_invalid.valid_ms_count, 100);
+        assert_eq!(with_invalid.count, 105);
+        assert_eq!(with_invalid.failed, 5);
+        assert_eq!(with_invalid.samples, clean.samples);
     }
 }

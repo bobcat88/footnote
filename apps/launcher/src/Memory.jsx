@@ -100,7 +100,7 @@ export default function Memory({ refresh }) {
   const data = state.data;
   const q = filter.trim().toLowerCase();
   const memories = useMemo(() => (data?.memories ?? []).filter(
-    (m) => !q || (m.text ?? "").toLowerCase().includes(q) || (m.scope ?? "").toLowerCase().includes(q) || (m.tags ?? []).some((t) => t.toLowerCase().includes(q)),
+    (m) => !q || (m.text ?? "").toLowerCase().includes(q) || (m.scope ?? "").toLowerCase().includes(q) || (Array.isArray(m.tags) ? m.tags : []).some((t) => typeof t === "string" && t.toLowerCase().includes(q)),
   ), [data?.memories, q]);
   const total = data?.total ?? 0;
   useEffect(() => {

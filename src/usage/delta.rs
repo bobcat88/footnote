@@ -198,6 +198,52 @@ pub(super) fn read_shard(
     Ok(Some((shard.state, bytes)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShardWrite {
+    Written,
+    Unchanged,
+    Oversized,
+}
+
+/// Serialize and atomically write a per-transcript shard only when it fits within `max_bytes`.
+/// Returns `ShardWrite::Oversized` without writing when the serialized shard would be unreadable
+/// by `read_shard`.
+pub(super) fn write_shard_capped(
+    path: &Path,
+    key: &str,
+    price_version: &str,
+    state: &FileState,
+    prev_hash: Option<&str>,
+    max_bytes: u64,
+) -> Result<ShardWrite> {
+    let shard_ref = ShardRef {
+        key,
+        prices: price_version,
+        format: FORMAT,
+        state,
+    };
+    let serialized = serde_json::to_vec(&shard_ref)?;
+    if serialized.len() as u64 > max_bytes {
+        // shortcut: skips caching oversized shards instead of splitting them; upgrade if real transcripts exceed 16 MiB
+        return Ok(ShardWrite::Oversized);
+    }
+    if prev_hash == Some(footnote_core::hash(&serialized).as_str()) {
+        return Ok(ShardWrite::Unchanged);
+    }
+    crate::atomic::write_bytes_atomic(path, &serialized)?;
+    Ok(ShardWrite::Written)
+}
+
+pub(super) fn write_shard(
+    path: &Path,
+    key: &str,
+    price_version: &str,
+    state: &FileState,
+    prev_hash: Option<&str>,
+) -> Result<ShardWrite> {
+    write_shard_capped(path, key, price_version, state, prev_hash, MAX_SHARD_BYTES)
+}
+
 /// Best-effort sweep of orphan `[0-9a-f]{64}.json` regular files in `files_dir` that are not in `live_names`.
 /// Uses `DirEntry::file_type()` so symlinks are never followed, and leaves non-shard names (such as concurrent
 /// temp files) untouched.
@@ -471,5 +517,37 @@ mod tests {
         std::fs::write(&ok, &body).unwrap();
         let got = read_shard(&ok, "k", "v1").unwrap();
         assert!(got.is_some());
+    }
+
+    #[test]
+    fn write_shard_capped_skips_oversized_and_preserves_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shard.json");
+        let mut st = FileState {
+            model: "x".repeat(256),
+            ..FileState::default()
+        };
+        assert_eq!(
+            write_shard_capped(&target, "k", "v1", &st, None, 128).unwrap(),
+            ShardWrite::Oversized
+        );
+        assert!(!target.exists(), "oversized shard must not be created");
+
+        st.model = "ok".into();
+        assert_eq!(
+            write_shard_capped(&target, "k", "v1", &st, None, MAX_SHARD_BYTES).unwrap(),
+            ShardWrite::Written
+        );
+        let original = std::fs::read(&target).unwrap();
+        st.model = "y".repeat(256);
+        assert_eq!(
+            write_shard_capped(&target, "k", "v1", &st, None, 128).unwrap(),
+            ShardWrite::Oversized
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            original,
+            "oversized write must not overwrite a readable shard"
+        );
     }
 }

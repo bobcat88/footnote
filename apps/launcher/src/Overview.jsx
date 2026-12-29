@@ -33,7 +33,8 @@ export function Overview({ status, projects, activity, refresh, go }) {
   const memory = p?.memory;
   const code = p?.code;
   const sw = (key, title) => ({ product: key, title, built: p?.[key]?.built, enabled: p?.[key]?.enabled !== false, refresh });
-  const recent = (projects?.projects ?? []).filter((x) => x.exists).slice(0, 6);
+  const projectList = Array.isArray(projects?.projects) ? projects.projects : [];
+  const recent = projectList.filter((x) => x.exists).slice(0, 6);
   return (
     <div className="body overview-grid">
       <div className="overview-main">
@@ -47,9 +48,9 @@ export function Overview({ status, projects, activity, refresh, go }) {
         </div>
         <div className="bar">
           <h2 className="section">Projects agents worked in</h2>
-          {projects?.projects?.length > recent.length && (
+          {projectList.length > recent.length && (
             <button type="button" className="help-link" style={{ marginLeft: "auto" }} onClick={() => go("projects")}>
-              All {num(projects.projects.length)} projects
+              All {num(projectList.length)} projects
             </button>
           )}
         </div>
