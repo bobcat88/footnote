@@ -483,26 +483,20 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn strip_array_suffix(t: &str) -> Option<&str> {
-        let open = t.rfind('[')?;
-        let prefix = &t[..open];
-        (t.ends_with(']') && !t[open + 1..t.len() - 1].contains('[') && !prefix.ends_with(')'))
-            .then_some(prefix)
-    }
-
     fn score_arg_param(arg: &str, param: &str, lvalue: Option<bool>) -> i32 {
         let a_raw = Self::norm_ty(arg);
         let a_decayed: String;
-        let (a, eff_lvalue) = if let Some(elem) = Self::strip_array_suffix(a_raw) {
-            a_decayed = format!("{elem}*");
-            // Array-to-pointer decay yields a prvalue pointer.
-            (a_decayed.as_str(), Some(false))
-        } else {
-            (a_raw, lvalue)
-        };
+        let (a, eff_lvalue) =
+            if let Some(elem) = super::extract::strip_top_level_array_suffix(a_raw) {
+                a_decayed = format!("{elem}*");
+                // Array-to-pointer decay yields a prvalue pointer.
+                (a_decayed.as_str(), Some(false))
+            } else {
+                (a_raw, lvalue)
+            };
         let p_raw = Self::norm_ty(param);
         let p_decayed: String;
-        let p = if let Some(elem) = Self::strip_array_suffix(p_raw) {
+        let p = if let Some(elem) = super::extract::strip_top_level_array_suffix(p_raw) {
             p_decayed = format!("{elem}*");
             // Array parameter adjusts to pointer parameter (sized or unsized).
             p_decayed.as_str()

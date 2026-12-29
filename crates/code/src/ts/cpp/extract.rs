@@ -269,15 +269,46 @@ fn arity(fd: Node, src: &[u8]) -> (Option<usize>, Option<usize>) {
     }
 }
 
-/// Adjust a plain top-level array parameter declarator (`int[]` or `int[3]`) to a pointer (`int*`, `[dcl.fct]/5`),
-/// preserving parenthesized reference/pointer-to-array bounds such as `int(&)[3]` and `int(*)[3]`.
+/// Adjust a plain top-level array parameter declarator (`int[]`, `int[3]`, `decltype(x)[3]`) to a pointer
+/// (`int*`, `decltype(x)*`, `[dcl.fct]/5`), preserving parenthesized reference/pointer-to-array bounds
+/// such as `int(&)[3]` and `int(*)[3]`.
+pub(super) fn is_paren_ptr_or_ref_before_array(prefix: &str) -> bool {
+    let Some(body) = prefix.strip_suffix(')') else {
+        return false;
+    };
+    let mut depth = 1usize;
+    for (i, b) in body.bytes().enumerate().rev() {
+        match b {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    let before = &body[..i];
+                    if before.ends_with("decltype") || before.ends_with("typeof") {
+                        return false;
+                    }
+                    let inner = &body[i + 1..];
+                    return inner.starts_with('&') || inner.starts_with('*');
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn strip_top_level_array_suffix(t: &str) -> Option<&str> {
+    let open = t.rfind('[')?;
+    let prefix = &t[..open];
+    (t.ends_with(']')
+        && !t[open + 1..t.len() - 1].contains('[')
+        && !is_paren_ptr_or_ref_before_array(prefix))
+    .then_some(prefix)
+}
+
 fn adjust_array_param(s: String) -> String {
-    if let Some(open) = s.rfind('[')
-        && s.ends_with(']')
-        && !s[open + 1..s.len() - 1].contains('[')
-        && !s[..open].ends_with(')')
-    {
-        return format!("{}*", &s[..open]);
+    if let Some(prefix) = strip_top_level_array_suffix(&s) {
+        return format!("{prefix}*");
     }
     s
 }
@@ -1929,6 +1960,13 @@ void local() {
             ref_arr_ovs,
             vec!["(int(&)[3])".to_string(), "(int(&)[4])".to_string()]
         );
+        assert_eq!(adjust_array_param("decltype(x)[3]".into()), "decltype(x)*");
+        assert_eq!(
+            adjust_array_param("decltype(*p)[3]".into()),
+            "decltype(*p)*"
+        );
+        assert_eq!(adjust_array_param("int(&)[3]".into()), "int(&)[3]");
+        assert_eq!(adjust_array_param("int(*)[3]".into()), "int(*)[3]");
         assert_eq!(
             got,
             vec![
