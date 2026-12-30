@@ -57,6 +57,6 @@ Then verify live headers on `/` (HSTS, CSP, `Link: </llms.txt>; rel="llms-txt"`)
 
 ## Changing things
 
-- Fonts: `python site/scripts/subset-fonts.py <dir with node_modules/@fontsource-variable> site/src/fonts` (Latin subset, narrowed weight axis; SIL OFL).
+- Fonts: `python site/scripts/subset-fonts.py <dir with node_modules/@fontsource-variable> site/src/fonts` (Latin subset, narrowed weight axis; SIL OFL 1.1 — full license texts in `site/src/licenses/`).
 - Icons and social cards (`og.png`, `og-library.png`, `og-memory.png`, `og-code.png`): `site/scripts/make-assets.mjs` (outputs are committed).
 - Every reference uses a root-absolute path so `404.html` works at any depth.

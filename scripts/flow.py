@@ -50,6 +50,14 @@ DEFAULT_SIGNATURE = (
     'width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**'
 )
 CI_GUARD = ' && $RUN_GITLAB_RELEASE == "1"'
+# Every lockfile read by scripts/third_party.py; MR hygiene checks notices when any of these change.
+NOTICE_LOCKFILES = (
+    "Cargo.lock",
+    "crates/gguf-runtime/Cargo.lock",
+    "crates/lang-cpp/Cargo.lock",
+    "apps/launcher/src-tauri/Cargo.lock",
+    "apps/launcher/package-lock.json",
+)
 # check.sh fails instead of passing when a mandatory step was skipped.
 STRICT_GATE = {"FOOTNOTE_GATE_STRICT": "1"}
 RELEASE_STEPS = (
@@ -218,7 +226,7 @@ def validate_mr_hygiene(
     """Validate MR title length, lockfile notices, CI backup parity, and warn on CHANGELOG."""
     warnings: list[str] = []
     _run([sys.executable, str(root / "scripts" / "check-commits.py"), "--mr-title", title], cwd=root, runner=runner)
-    if any(p in ("Cargo.lock", "apps/launcher/package-lock.json") for p in changed):
+    if any(p in NOTICE_LOCKFILES for p in changed):
         _run([sys.executable, str(root / "scripts" / "third_party.py"), "--check"], cwd=root, runner=runner)
     if ".gitlab-ci.yml" in changed or "docs/gitlab-ci.hosted-backup.yml" in changed:
         check_ci_backup_parity(root)

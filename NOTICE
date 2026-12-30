@@ -11,6 +11,33 @@ This product includes software developed by third parties:
 - rusqlite, MIT, https://github.com/rusqlite/rusqlite
 - RapidOCR, Apache-2.0, https://github.com/RapidAI/RapidOCR
 - ONNX Runtime, MIT, https://github.com/microsoft/onnxruntime
+- LiteLLM pricing snapshot (`src/litellm_bundled.json`, synced 2026-12-27 via
+  `scripts/sync_prices.py` from `model_prices_and_context_window.json`, outside
+  `litellm/enterprise/`), MIT, Copyright (c) 2023 Berri AI,
+  https://github.com/BerriAI/litellm
+
+First-party compiled assets built from a sibling repository:
+
+- `sugiyama` / `sugiyama-wasm` (`apps/launcher/src/codeMap/sugiyama_wasm.wasm`,
+  zero host imports, SHA-256
+  `4d2815627031fec7bac3a0fdaa9186ba89555e448dcac620b3ebda52bbfa9cd4`), MIT,
+  https://gitlab.com/johanproust/ai-bonanza at commit
+  `a24b10bd1cc0f9dd93d71d88c1ccf8ed4e67009c` (`ai-bonanza#57` / `!51`; pure-Rust
+  layout engine inspired by `stratum_core`).
+
+Subsetted webfonts in `site/src/fonts/` (full SIL OFL 1.1 texts in
+`site/src/licenses/`, also served alongside the built site):
+
+- Plus Jakarta Sans (`plus-jakarta-sans.woff2`), SIL OFL 1.1, Copyright 2020
+  The Plus Jakarta Sans Project Authors,
+  https://github.com/tokotype/PlusJakartaSans
+  (`site/src/licenses/PlusJakartaSans-OFL.txt`)
+- Hanken Grotesk (`hanken-grotesk.woff2`), SIL OFL 1.1, Copyright 2021 The
+  Hanken Grotesk Project Authors, https://github.com/marcologous/hanken-grotesk
+  (`site/src/licenses/HankenGrotesk-OFL.txt`)
+- JetBrains Mono (`jetbrains-mono.woff2`), SIL OFL 1.1, Copyright 2020 The
+  JetBrains Mono Project Authors, https://github.com/JetBrains/JetBrainsMono
+  (`site/src/licenses/JetBrainsMono-OFL.txt`)
 
 Note: PyMuPDF (AGPL-3.0) was used in earlier prototypes and has been removed
 from the extraction path. The Docling pilot artifacts under tools/artifacts/

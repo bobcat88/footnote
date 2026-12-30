@@ -111,6 +111,31 @@ class TestFlow(unittest.TestCase):
             with self.assertRaises(flow.FlowError):
                 flow.cmd_mr(args, root=root, runner=fake_runner)
 
+    def test_mr_hygiene_checks_all_shipped_lockfiles(self) -> None:
+        third_party_src = (Path(__file__).resolve().parent / "third_party.py").read_text(encoding="utf-8")
+        for lock in flow.NOTICE_LOCKFILES:
+            target = lock.replace("Cargo.lock", "Cargo.toml") if lock.endswith("Cargo.lock") else lock
+            self.assertIn(target, third_party_src, f"{lock} missing from third_party.py")
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                flow.validate_mr_hygiene(Path(tmp), title="chore(deps): bump", changed=[lock, "CHANGELOG.md"], runner=fake_runner)
+            self.assertTrue(any("third_party.py" in c[1] for c in calls if len(c) > 1), f"{lock} did not trigger third_party.py")
+
+        unrelated_calls: list[list[str]] = []
+
+        def fake_unrelated(cmd, **kwargs):
+            unrelated_calls.append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            flow.validate_mr_hygiene(Path(tmp), title="docs: tweak", changed=["README.md", "CHANGELOG.md"], runner=fake_unrelated)
+        self.assertFalse(any("third_party.py" in c[1] for c in unrelated_calls if len(c) > 1))
+
     def test_land_rejects_overlapping_files_and_plans_disjoint(self) -> None:
         self.assertEqual(
             flow.find_disjoint_conflicts({1: ["a.rs", "b.rs"], 2: ["b.rs", "c.rs"]}),
