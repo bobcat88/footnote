@@ -496,7 +496,7 @@ def place_gguf_runtime(
         "id": plugin["id"], "name": plugin["name"], "platform": plugin["platform"], "version": plugin["version"],
         "abi_version": plugin["abi_version"], "sha256": file_sha256(main_file), "size_bytes": main_file.stat().st_size,
         "source": "local-build", "path": str(main_file), "installed_at": now, "verified_at": now,
-        "signature_key_id": None, "manifest_verified": False,
+        "signature_key_id": None, "manifest_verified": False, "provider": None,
         "files": [
             {"name": n, "sha256": file_sha256(dest / n), "size_bytes": (dest / n).stat().st_size} for n in names[1:]
         ],
