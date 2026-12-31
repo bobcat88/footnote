@@ -278,6 +278,7 @@ pub fn list(
     let mut hydrated = Hydrated::load(c, &list_ids).unwrap_or_default();
     for m in &mut memories {
         hydrated.attach_take(m);
+        crate::mask_row(m);
     }
     let scopes: Vec<Value> = c
         .prepare_cached(&format!(

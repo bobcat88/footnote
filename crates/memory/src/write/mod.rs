@@ -7,8 +7,8 @@ use super::{
     extract_text_anchors, field, has_files, has_handoff_context, has_tags, json, lexical,
     live_memory_source, memory_source, mentions_project, metadata::has_table,
     normalize_observed_at, normalize_scope, now_secs, params, parse_days, project_scope, reindex,
-    retire, retire_status, semantic, sensitive_content_reason, source_status, tag_list,
-    undo_merges,
+    retire, retire_status, semantic, sensitive_content_reason, source_status, tag_is_clean,
+    tag_list, undo_merges,
 };
 use crate::metadata::{EXTERNAL_ORIGIN, META_TAGS_SQL};
 use crate::store_ops::{
@@ -933,7 +933,7 @@ fn parse_remember_item_inner<'a>(
     let session = field(m, "session", 200)?
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let tags = tag_list(&m["tags"])?;
+    let mut tags = tag_list(&m["tags"])?;
     if tags.contains(&"handoff") {
         anyhow::ensure!(kind == "session", "handoff requires kind session");
         if origin == "mcp" {
@@ -959,12 +959,27 @@ fn parse_remember_item_inner<'a>(
     } else {
         None
     };
-    let (text, secrets_redacted) = if scope != "personal" {
+    let (text, mut secrets_redacted) = if scope != "personal" {
         footnote_core::redact::redact_secrets(raw_text)
     } else {
         (Cow::Borrowed(raw_text), 0)
     };
     let mut anchors = anchor_list(&m["code"])?;
+    // Explicit anchors and tags are stored and shown like the text, so they get the same redaction.
+    if scope != "personal" {
+        for a in &mut anchors {
+            let (redacted, n) = footnote_core::redact::redact_secrets(a);
+            if n > 0 {
+                secrets_redacted += n;
+                *a = redacted.into_owned();
+            }
+        }
+        anchors.sort_unstable();
+        anchors.dedup();
+        let before = tags.len();
+        tags.retain(|t| tag_is_clean(t));
+        secrets_redacted += before - tags.len();
+    }
     for auto in extract_text_anchors(text.as_ref()) {
         if anchors.len() >= MAX_ANCHORS {
             break;
