@@ -1771,7 +1771,7 @@ fn untrusted_codex_input_typed(tool: &str, input: &TaintInput<'_>) -> Option<Str
 
 /// The untrusted source one transcript line shows a call to, if any.
 #[cfg(feature = "library")]
-fn untrusted_line_source(line: &[u8]) -> Option<String> {
+pub(super) fn untrusted_line_source(line: &[u8]) -> Option<String> {
     static NEEDLES: std::sync::LazyLock<[memchr::memmem::Finder<'static>; 7]> =
         std::sync::LazyLock::new(|| {
             [

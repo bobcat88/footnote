@@ -6,6 +6,7 @@ mod git;
 mod impact_memory;
 #[cfg(feature = "code")]
 pub(crate) mod index_offer;
+mod observer;
 mod post_tool;
 mod pre_tool;
 mod prose_lint;
@@ -277,6 +278,20 @@ struct Settings {
     prose_lint: bool,
     /// Optional `--against` check (pre-edit snapshot or git HEAD) when `prose_lint` is on (#986); off by default.
     prose_lint_against: bool,
+    /// Opt-in observer (#1276): when a session ends, a model reads its conversation once and saves what was
+    /// discovered. Off by default; the keys below only matter when it is on.
+    observer: bool,
+    /// OpenAI-compatible chat completions URL; a loopback address unless all the remote keys allow another.
+    observer_endpoint: String,
+    observer_model: String,
+    /// Allows a remote endpoint, together with `observer_remote_host`.
+    observer_allow_remote: bool,
+    /// The one remote `host` or `host:port` the transcript may go to, over HTTPS.
+    observer_remote_host: String,
+    /// Longest wait for the model (1 to 600 s).
+    observer_timeout_secs: u64,
+    /// Most conversation text sent, newest first kept (1 KiB to 256 KiB).
+    observer_max_bytes: usize,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -314,6 +329,13 @@ impl Default for Settings {
             lean_prose: "lite".into(),
             prose_lint: false,
             prose_lint_against: false,
+            observer: false,
+            observer_endpoint: observer::DEFAULT_ENDPOINT.into(),
+            observer_model: observer::DEFAULT_MODEL.into(),
+            observer_allow_remote: false,
+            observer_remote_host: String::new(),
+            observer_timeout_secs: observer::DEFAULT_TIMEOUT_SECS,
+            observer_max_bytes: observer::DEFAULT_MAX_BYTES,
         }
     }
 }
@@ -961,6 +983,21 @@ fn handle_event_with_env(
         {
             log_hook_error(state, &err);
         }
+    }
+    // Before any session state is touched: with the observer off, the end of a session writes and starts nothing.
+    if e.name == "SessionEnd" {
+        let subagent = match env {
+            Some(f) => is_subagent_event_with_env(event, e, f),
+            None => is_subagent_event(event, e),
+        };
+        let spawn = || {
+            let exe = std::env::current_exe()?;
+            spawn_background(std::process::Command::new(exe).args(["hook", "embed"]))
+        };
+        if let Err(err) = observer::on_session_end(state, s, e, subagent, spawn) {
+            log_hook_error(state, &err);
+        }
+        return Ok(None);
     }
     if e.name == "PreToolUse" {
         return handle_pre_tool_use(state, s, e, event);
@@ -2513,6 +2550,8 @@ fn run_embed(state: &Path) -> Result<()> {
     if !s.enabled {
         return Ok(());
     }
+    // Before embedding, so what the observer saves gets its vectors in the same run.
+    observer::drain(state, &s);
     timed("hook.embed", SpanStart::Emit, || run_hook_embed(&s, state)).context("embedding")
 }
 
