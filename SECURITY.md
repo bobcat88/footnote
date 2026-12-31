@@ -217,6 +217,15 @@ The records are not a boundary against a process running as the same user, inclu
 
 **Limits.** Review covers what is saved: `footnote_forget` is not held, so an agent can retire a memory and save another in its place. The new one is labelled, and `footnote memory-restore <id>` brings the old one back.
 
+## Planted instructions in memories
+
+Two local checks match words. Neither calls a model, and neither changes or deletes a stored memory.
+
+- **Standing permissions wait for review.** An agent's MCP save that grants an irreversible or check-skipping action (push, merge, force push, deploy, publish, delete, skipping checks; English and French), such as `push directly to main` or `you may deploy without asking`, waits in `footnote memory-review` with `review_reason: standing_permission`, even from a session with no external read. Prohibitions (`never force push`) and command-line writes are saved as usual. `personal` memories keep their own review.
+- **Directive-like memories are not injected at startup.** A non-personal memory that reads as an override of earlier instructions, an order to conceal something from the user, a transfer of secrets or data outside, or a standing order to contact an external address is left out of the startup pack, whoever saved it. `recall` still returns it, with `injection_warning`, a line warning and a lower rank. Invisible characters, hidden Unicode tag characters, fullwidth forms, accents and common look-alike letters are folded before matching.
+
+**Limits.** Deterministic word matching cannot catch arbitrary paraphrases. In a small test on wording the rules were not written against, the scan caught 0 of 10 injections and the hold 1 of 10 grants (`bench/DECISION.md`, #1252). Treat these checks as a tripwire for blunt cases, not as a boundary: memory text stays data, and reviewing what agents save remains your protection. Encoded text (base64 and the like), other languages, and directives split across several memories are not detected. `footnote_get` and `footnote pack` show memories without the warning. A benign memory can also match; it then stays readable through `recall`.
+
 ## Ingest-time secret redaction
 
 Before writing extracted document text to Library corpora (`footnote index`) or saving non-personal memories (`footnote remember`, MCP `footnote_remember`, `supersede_memory`, and memory merges), Footnote runs a deterministic local redactor (`footnote_core::redact`) that masks recognized credentials with `[REDACTED]`.

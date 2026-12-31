@@ -153,6 +153,7 @@ mod eval_harness;
 mod experiment;
 mod health;
 mod hot_index;
+mod injection;
 #[cfg(any(test, feature = "experimental-memory"))]
 pub mod intent;
 mod merge;
@@ -181,6 +182,7 @@ pub use health::*;
 pub use hot_index::{
     hot_index_bytes, hot_index_hits, hot_index_resident, set_hot_index_enabled, warm_hot_index,
 };
+pub use injection::grants_standing_permission;
 pub use merge::*;
 pub use metadata::*;
 pub use pack::*;

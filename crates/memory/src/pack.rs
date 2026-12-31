@@ -439,6 +439,10 @@ fn fill_pack_bucket(
             let kind = r.get_ref(1)?.as_str()?;
             let scope = r.get_ref(2)?.as_str()?;
             // Packs hold public memories only; masked before the budget so `chars` matches the output.
+            // An injected directive stays in recall, warned, but is never handed to a new session unasked (#1252).
+            if crate::injection::detect(text).is_some() {
+                continue;
+            }
             let text = crate::mask_text(text);
             let _ = acc.try_push(id, kind, text.chars().count(), || {
                 Ok(json!({"id": id, "kind": kind, "scope": scope, "observed_at": obs, "text": text}))
@@ -598,6 +602,12 @@ fn build_pack(
     } else {
         None
     };
+    let handoff = handoff.filter(|h| {
+        h["text"]
+            .as_str()
+            .and_then(crate::injection::detect)
+            .is_none()
+    });
     let selected_handoff = handoff.as_ref().and_then(|h| h["id"].as_i64());
     let mut acc = PackAccumulator::new(mode, max_chars, limit, selected_handoff);
     if let Some(mut v) = handoff {

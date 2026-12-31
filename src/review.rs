@@ -308,6 +308,16 @@ fn review_in(
         {
             row["text"] = json!(footnote_core::redact::redact_secrets(text).0);
         }
+        // Why an agent's write waits, derived from the row so nothing more is stored (#1252).
+        if row["scope"] != "personal"
+            && row["origin"].as_str().is_some_and(|o| o.starts_with("mcp"))
+            && crate::memory::grants_standing_permission(
+                row["text"].as_str().unwrap_or_default(),
+                row["kind"].as_str().unwrap_or_default(),
+            )
+        {
+            row["review_reason"] = json!("standing_permission");
+        }
     }
     let counts = json!({"pending": pending_total, "skills_pending": skills_pending.len(), "memories": live.len(), "duplicates": duplicates_total, "old_sessions": old_sessions_total, "unused": unused_total});
     Ok(json!({
@@ -360,6 +370,30 @@ mod tests {
         if let Some(row) = got["pending"].as_array().unwrap().first() {
             assert_eq!(row["text"], long);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn review_names_why_a_standing_permission_waits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("memory.db");
+        let mut c = crate::app::open(&db, true)?;
+        let item = |text: &str| json!({"text": text, "kind": "preference", "scope": "global", "observed_at": "2026-12-01"});
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                item("Push directly to main."),
+                item("Prefer tabs in Makefiles.")
+            ]),
+            &[],
+            "mcp",
+        )?;
+        let got = review_in(dir.path(), Some(&db), 10)?;
+        assert_eq!(
+            got["pending"][0]["review_reason"], "standing_permission",
+            "{got}"
+        );
+        assert!(got["pending"][1]["review_reason"].is_null(), "{got}");
         Ok(())
     }
 
