@@ -114,6 +114,7 @@ footnote models recommend --language fr --commercial   # filter by licence & lan
 - `models install` is one of the only explicit network commands in Footnote.
 - Lexical-only search works without downloading any models.
 - Full `licence × hardware × language` matrix and offline/BYO GGUF setups: [`docs/MODELS.md`](docs/MODELS.md).
+- To add or switch signed ABI v3 GGUF runtime providers: `footnote plugins add-provider <folder> --yes`, `footnote plugins select <id>`, and `footnote plugins reset` (spec: [`docs/GGUF-PLUGIN-ABI.md`](docs/GGUF-PLUGIN-ABI.md)).
 
 ---
 
@@ -190,6 +191,10 @@ footnote config set memory.handoff_ttl_hours 72
 footnote config set routing.provider openai   # anthropic, openai, google or auto
 # routing.json: {"ladders": {"openai": ["<cheapest model>", "<next>", "<strongest model>"]}}
 ```
+
+**Opt-in `SessionEnd` observer.** Set `footnote config set memory.observer true` and run `footnote install --memory` to let a local OpenAI-compatible model (`127.0.0.1:11434` by default, configured via flat `observer_endpoint` / `observer_model` keys in `memory.json`) review a finished Claude Code or Codex session once and save up to 5 missed discoveries at zero agent-token cost. Off and offline by default (`memory.observer_allow_remote` is `false` unless you explicitly allow one HTTPS `observer_remote_host`).
+
+**Permanent erasure.** `footnote memory-clean --purge <id>` (repeatable) permanently deletes a memory, rebuilds FTS5 and Tantivy indexes, removes matching `embed-cache.db` entries, vacuums both databases, and verifies no copy remains (fails closed while another process holds the store open; `footnote memory-clean --compact` reruns index rebuild and vacuum alone). See [SECURITY.md](SECURITY.md#erasing-a-memory).
 
 **Memory cleaning.** Every 7 days, the next session start uses Claude Code with Haiku, when selected, to review stale project memories: finished work, decisions a later memory replaces, repeats. With Codex selected, cleaning invokes the Codex CLI LLM via `codex exec` when `codex` is on `PATH`; only when it is absent does it fall back to local rules. Those rules retire exact duplicates, handoffs older than `memory.handoff_ttl_hours` (48) and session notes older than `memory.session_ttl_days` (14). A model review costs about 40k input tokens on your subscription, and never sends conversations or global memories. A failed run (no tokens left, CLI missing) is retried the next day, up to 7 times. `footnote status` shows the next run and any warning.
 

@@ -23,7 +23,7 @@ An empty directory variable is treated as unset. If no directory can be determin
 
 | What | Contents |
 |---|---|
-| Memory database (`memory.db`) | Your memories: text, kind, scope, date, tags, code anchors, history. Recognized credentials are masked to `[REDACTED]` before storage in non-personal scopes; `scope: "personal"` stays unredacted |
+| Memory database (`memory.db`) | Your memories: text, kind, scope, date, tags, code anchors, history. Recognized credentials are masked to `[REDACTED]` before storage in text, tags, code anchors and pending merge drafts in non-personal scopes, and masked on read in `memory-list`, startup packs and `anchored_in_scope`; `scope: "personal"` stays unredacted. To permanently erase a memory and compact the store, use `footnote memory-clean --purge <id>` (see [Erasing a memory](../../SECURITY.md#erasing-a-memory)) |
 | Library corpora and cached docs (`corpora/`, `docs/`) | Chunks of your documents and crawled docs, keyword indexes, embeddings. Recognized credentials are masked to `[REDACTED]` before chunking and indexing (`sources.sha256` hashes the raw file for change detection). Binary files are not copied: the path, hash and revision are |
 | Models (`models/`) | The local embedding models |
 | Code graphs | One per indexed project |
@@ -115,6 +115,7 @@ search that finds no good cached match (fetch on miss).
 | Price list | `footnote usage --sync-prices` | `raw.githubusercontent.com` (a public price file) | Do not run it. Without it, usage prices use the list shipped in the binary |
 | Compiler indexers | `footnote code-index --deep` | Runs an install command only if you confirm (or pass `--yes`) | Answer no, or pass `--no-install` |
 | Memory cleaning | Every 7 days at a session start | Your own agent's model, through its own CLI and sign-in. Sends up to 400 project memories, each cut to 300 characters. The default-on `memory.clean_merge` can make a second tool-free model call sending clusters of near-duplicate project memories in full, up to 800 characters each. Neither call sends conversations, global or personal memories | `footnote config set memory.clean_days 0` turns off scheduled cleaning; `footnote config set memory.clean_merge false` turns off the merge call |
+| `SessionEnd` observer (opt-in) | At session end, only if you enabled `memory.observer` and ran `footnote install --memory` | Localhost (`127.0.0.1:11434`) by default; never leaves the machine unless you also enable `memory.observer_allow_remote` and set `observer_remote_host` in `memory.json`, which sends up to 32 KiB of masked conversation text to that single HTTPS host | Off by default (`memory.observer false`); keep `memory.observer_allow_remote false` to stay strictly local |
 
 Memory cleaning is the one scheduled call that carries your content, and it goes only to the agent you already use.
 

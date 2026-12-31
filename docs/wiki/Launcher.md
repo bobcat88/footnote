@@ -31,7 +31,7 @@ The sidebar groups the screens by task.
 | | **Skills** | Review changes agents made to skills, with a line-by-line diff. |
 | Telemetry | **Usage** | See the tokens your agents used and their estimated cost. |
 | | **Activity** | See which memories reached your agents, and when. |
-| Setup | **Models** | See and switch the embedding models; turn the GPU add-on on or off. |
+| Setup | **Models** | See and switch the embedding models; turn the GPU add-on on or off; pick between installed GGUF runtime providers and view matched benchmark cards. |
 | | **Plugins** | See and manage optional engine add-ons, verified before use. |
 | | **Projects** | See the projects agents worked in; ignore or add one. |
 | | **Footnote Enterprise** | Configure Alias, sign-on and policies. |
@@ -57,5 +57,5 @@ To stop the automatic checks, turn off **Check for updates automatically** in Op
 ## What the launcher can change
 
 It can only run a short list of engine commands. Besides reading, it can switch a product on or off, switch skill
-rewriting, switch the GPU add-on, run the memory health check and change how long handoffs and session notes last (Memory screen), and approve or reject an agent's pending skill change after showing you its diff. The
+rewriting, switch the GPU add-on, select or reset the active GGUF runtime provider (Models screen), run the memory health check and change how long handoffs and session notes last (Memory screen), and approve or reject an agent's pending skill change after showing you its diff. The
 list is in [apps/launcher/README.md](../../apps/launcher/README.md).
