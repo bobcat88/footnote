@@ -1,10 +1,10 @@
 //! Dense scores from the resident matrices or the lexical shortlist, and their fusion with BM25.
-use super::cache::{Matrix, Verified};
+use super::cache::{Matrix, SigStore, Verified};
 #[cfg(target_arch = "x86_64")]
 use super::quant::has_avx512vnni;
 use super::quant::{
-    blob_i8, check_blob, dot_i8, dot_i8_scalar, dot_kernel, dot_query_vnni_kernel, quantize_query,
-    sum_i8_simd_prefix,
+    blob_i8, blob_norm_sq, check_blob, dot_i8, dot_i8_scalar, dot_kernel, dot_query_vnni_kernel,
+    quantize_into, quantize_query, sum_i8_simd_prefix,
 };
 use super::{PARALLEL_SCAN_MAX_THREADS, PARALLEL_SCAN_THRESHOLD};
 use anyhow::{Result, bail};
@@ -1695,6 +1695,76 @@ impl Dense {
             }
         }
         heap.into_sorted_vec().into_iter().map(|e| e.key).collect()
+    }
+}
+
+// ------------------------------------------------------------------ offline scoring
+/// An in-memory int8 corpus for offline measurement (`examples/embed_bench.rs`, #1270). It holds no scoring code of its own:
+/// rows are quantized, validated, scored and ranked by the functions a search uses.
+pub struct Int8Corpus {
+    matrix: Arc<Matrix>,
+    norm_sq: Vec<f64>,
+}
+impl Int8Corpus {
+    /// Quantize equal-width vectors; a row a search would refuse as a damaged vector is refused here too.
+    pub fn new(rows: &[impl AsRef<[f32]>]) -> Result<Self> {
+        let dim = rows.first().map_or(0, |r| r.as_ref().len());
+        let mut matrix = Matrix {
+            dim,
+            keys: Vec::with_capacity(rows.len()),
+            sigs: SigStore::with_capacity(rows.len()),
+            scale: Vec::with_capacity(rows.len()),
+            q: Vec::with_capacity(dim * rows.len()),
+        };
+        let mut norm_sq = Vec::with_capacity(rows.len());
+        let mut blob = Vec::with_capacity(4 + dim);
+        for (i, row) in rows.iter().enumerate() {
+            if dim == 0 || row.as_ref().len() != dim {
+                bail!("vector {i} has the wrong dimension");
+            }
+            blob.clear();
+            quantize_into(row.as_ref(), &mut blob);
+            let scale = check_blob(&blob)?;
+            norm_sq.push(blob_norm_sq(&blob, scale));
+            matrix.keys.push((0, i as i64));
+            matrix.sigs.push("");
+            matrix.scale.push(scale);
+            matrix.q.extend_from_slice(blob_i8(&blob));
+        }
+        if matrix.keys.is_empty() {
+            bail!("empty corpus");
+        }
+        Ok(Self {
+            matrix: Arc::new(matrix),
+            norm_sq,
+        })
+    }
+
+    /// The squared norm of each stored row, as `check_blob` measured it.
+    pub fn norm_sq(&self) -> &[f64] {
+        &self.norm_sq
+    }
+
+    /// The `n` best rows for `query` as `(row, int8 cosine)`, ties going to the lower row.
+    pub fn top(&self, query: &[f32], n: usize) -> Result<Vec<(usize, f64)>> {
+        if query.len() != self.matrix.dim {
+            bail!("query vector has the wrong dimension");
+        }
+        if query.iter().any(|x| !x.is_finite()) {
+            bail!("query vector is not finite");
+        }
+        let dense = Dense::scan_weighted(
+            std::slice::from_ref(&self.matrix),
+            &[query],
+            None,
+            |_, _| true,
+            &[1.0],
+        );
+        Ok(dense
+            .top(n)
+            .into_iter()
+            .filter_map(|key| dense.get(&key).map(|(_, cos, _)| (key.1 as usize, cos)))
+            .collect())
     }
 }
 
