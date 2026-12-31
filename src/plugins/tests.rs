@@ -2379,6 +2379,7 @@ fn commit_install_rolls_back_when_companion_record_hash_fails() {
             sha256: old_comp_sha.clone(),
             size_bytes: old_comp.len() as u64,
         }],
+        provider: None,
     };
     write_receipt(&state, &old_receipt).unwrap();
 
@@ -2485,6 +2486,7 @@ fn commit_install_rolls_back_when_record_install_fails_and_keeps_strays() {
             sha256: old_comp_sha.clone(),
             size_bytes: old_comp.len() as u64,
         }],
+        provider: None,
     };
     write_receipt(&state, &old_receipt).unwrap();
 
@@ -2672,6 +2674,7 @@ fn refresh_after_update_restarts_workers_for_allowed_multifile_and_backfills() {
         signature_key_id: None,
         manifest_verified: false,
         files: vec![],
+        provider: None,
     };
     write_receipt(&state, &old).unwrap();
 
@@ -2932,6 +2935,7 @@ fn plugins_read_only_override_allows_verify_without_writes_and_refuses_mutations
         signature_key_id: None,
         manifest_verified: true,
         files: vec![],
+        provider: None,
     };
     std::fs::write(
         pdir.join("installed.json"),
@@ -2964,3 +2968,5 @@ fn plugins_read_only_override_allows_verify_without_writes_and_refuses_mutations
         );
     }
 }
+
+mod providers;

@@ -140,6 +140,7 @@ mod tests {
                 sha256: "bbb".into(),
                 size_bytes: 5,
             }],
+            provider: None,
         };
         let mut only_time = base.clone();
         only_time.verified_at = 200;
