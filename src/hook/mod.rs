@@ -10,6 +10,7 @@ mod post_tool;
 mod pre_tool;
 mod prose_lint;
 mod shell;
+mod signal;
 mod untrusted;
 mod workspace;
 
@@ -76,6 +77,8 @@ const SAVE: &str = r#"Footnote memory: before you stop, save what is worth remem
 - tags: 1 to 5 short lowercase words for the stack, platform, component or state ("rust", "windows", "daemon", "bugfix", "resolved"), only when the conversation supports them; footnote_tag adds or removes tags on an existing memory.
 - Skip git-log style recaps, commit/PR summaries, file-change lists, what is already remembered or readable in code/git history, and temporary task state.
 Then tell the user in one short line what you saved (count and ids), or that nothing was worth keeping. Then stop."#;
+/// The short form of [`SAVE`] for a session that stated something lasting before the periodic save is due (#1273).
+const SIGNAL_SAVE: &str = r#"Footnote memory: the user stated a lasting decision, rule, correction or deferred requirement. If it is worth keeping and not already remembered, save it with footnote_remember (MCP server footnote-memory): one self-contained sentence (<= 450 characters), kind "preference" or "fact", scope "{project}" ("user" only if it holds in unrelated projects), observed_at "{today}". Then tell the user in one short line what you saved, or that nothing was worth keeping. Then stop."#;
 /// At this many memories waiting for review (#207), the session start reminds the user, so the queue is never missed.
 const REVIEW_AT: i64 = 5;
 
@@ -479,6 +482,10 @@ struct Session {
     /// Recorded at UserPromptSubmit when resuming after idle cache expiry: `(idle_minutes, tokens)` (#379).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_handoff_due: Option<(u64, u64)>,
+    /// A prompt stated something lasting and no save has followed yet (#1273): the session file's length at the
+    /// latest prompt, where a `footnote_remember` call is looked for. Never prompt text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_signal: Option<u64>,
     /// Antigravity `PreInvocation` fires before every model step in a turn: keep a short SHA-256 prefix of the active
     /// turn's prompt so tool-loop steps only count and recall once; cleared when the turn finishes. Hash only, never text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +519,11 @@ impl Session {
     fn mark_asked(&mut self) {
         self.asked_at = self.turns;
         self.asked_steps = self.steps;
+    }
+
+    /// Whether enough turns or work passed since the last request for the periodic save.
+    fn periodic_due(&self, s: &Settings) -> bool {
+        self.turns.saturating_sub(self.asked_at) >= s.every_turns || self.work_due(s.every_steps)
     }
 
     /// Whether the work since the last request reached `every_steps` tool calls.
@@ -1642,6 +1654,9 @@ fn handle_prompt_submit_with_model(
     if !same_turn {
         st.turns = st.turns.saturating_add(1);
         st.embed |= trimmed_prompt.to_lowercase().starts_with("/remember");
+        if !st.subagent && (st.save_signal.is_some() || signal::states_durable(&e.prompt)) {
+            st.save_signal = Some(fs::metadata(&e.transcript).map_or(0, |m| m.len()));
+        }
         let tail = (!e.transcript.is_empty())
             .then(|| read_transcript_tail_bytes(Path::new(&e.transcript)))
             .flatten()
@@ -2153,6 +2168,14 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         }
         return Ok(None);
     }
+    // `/remember` is the save itself, and so is a call the agent already made this turn.
+    if st.embed
+        || st
+            .save_signal
+            .is_some_and(|from| signal::remembered_since(&e.transcript, from))
+    {
+        st.save_signal = None;
+    }
     let mut out = None;
     let agy_non_normal =
         e.agy && !e.termination_reason.is_empty() && e.termination_reason != "NO_TOOL_CALL";
@@ -2385,17 +2408,22 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         }
     } else if !disposable_subagent
         && !high_context_defer
-        && (st.turns.saturating_sub(st.asked_at) >= s.every_turns || st.work_due(s.every_steps))
+        && (st.periodic_due(s) || st.save_signal.is_some())
     {
+        // Other requests above leave the signal pending; this one consumes it.
+        let periodic = st.periodic_due(s);
+        st.save_signal = None;
         st.mark_asked();
         let today = time::OffsetDateTime::now_local()?.date().to_string();
-        let reason = SAVE
+        let mut reason = if periodic { SAVE } else { SIGNAL_SAVE }
             .replace("{today}", &today)
-            .replace("{project}", project)
-            + &changed_hint(
+            .replace("{project}", project);
+        if periodic {
+            reason += &changed_hint(
                 &stop_git_status_for_repo(&e.cwd, repo).unwrap_or_default(),
                 &st.touched,
             );
+        }
         out = Some(stop_ask(e, reason));
     } else {
         st.turn_prompt_hash = None;

@@ -829,6 +829,7 @@ fn adopt_post_reset_session_fields(st: &mut Session, disk: &Session) {
     st.handoff_asked = disk.handoff_asked;
     st.diff_slice_shown = disk.diff_slice_shown;
     st.idle_handoff_due = disk.idle_handoff_due;
+    st.save_signal = disk.save_signal;
     st.turn_prompt_hash = disk.turn_prompt_hash.clone();
     st.turns = st.turns.max(disk.turns);
     st.steps = st.steps.max(disk.steps);
@@ -948,6 +949,7 @@ pub(super) fn save_session_ending_turn(
             }
             if observed_turns < disk.turns || observed_turn_epoch < disk.turn_epoch {
                 st.turn_prompt_hash = disk.turn_prompt_hash.clone();
+                st.save_signal = disk.save_signal;
                 st.turn_key = disk.turn_key.clone();
                 st.turn_emitted_bytes = disk.turn_emitted_bytes;
                 st.turn_epoch = disk.turn_epoch;
