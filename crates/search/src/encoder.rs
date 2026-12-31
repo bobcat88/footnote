@@ -2,8 +2,9 @@
 //!
 //! A model directory holds `manifest.json`, `model.onnx` and `tokenizer.json`. The model and tokenizer are hashed and checked against
 //! the manifest, then loaded from the very bytes that were hashed (no window to swap a file between check and load). Recipe: optional
-//! prefix, truncation at `max_length`, padding to the longest text of a batch of 8 in the given order, attention-mask mean pooling,
-//! L2 normalization. Queries run on a 2-thread session (one short text, low steady latency); documents on a second session with half
+//! prefix, truncation at `max_length`, padding to the longest text of a batch of 8, attention-mask mean pooling,
+//! L2 normalization. A batch takes the texts in the given order, except for passages of an order-invariant recipe, which are
+//! batched by similar length (#1267); vectors always come back in the given order. Queries run on a 2-thread session (one short text, low steady latency); documents on a second session with half
 //! the logical CPUs. Same graph and batches, so both give the same vectors.
 //! Each session holds its own copy of the weights, so it is made on first use (#517): a daemon that only answers queries never
 //! pays for the passage session, and a process that only embeds passages never pays for the query one.
@@ -36,7 +37,8 @@ pub const ORT_ASSET: &str = "libonnxruntime.so";
 
 const MAX_TEXT_BYTES: usize = 64_000;
 const MAX_TEXTS: usize = 10_000;
-/// Texts per inference call. The int8 model quantizes activations per batch, so this is part of the recipe: changing it changes vectors.
+/// Texts per inference call. A dynamic int8 model quantizes activations per batch, so this is part of its recipe: changing it,
+/// or which texts share a batch, changes its vectors.
 const ONNX_BATCH: usize = 8;
 
 /// Equal-width vectors in one buffer (`len() * dim()` values): one allocation per batch instead of one per text.
@@ -138,6 +140,8 @@ pub struct Encoder {
     m: ModelManifest,
     /// SHA-256 of `manifest.json`: the model identity stored next to every vector.
     pub model_sha256: String,
+    /// Batch passages by similar length ([`Self::set_length_bucketing`]).
+    length_bucketing: bool,
     backend: Backend,
 }
 #[allow(clippy::large_enum_variant)]
@@ -593,6 +597,7 @@ impl Encoder {
         crate::semantic::trim_allocator_heap();
         Ok(Self {
             model_sha256: footnote_core::hash(&manifest_bytes),
+            length_bucketing: m.batch_order_invariant(),
             backend: Backend::Onnx {
                 tokenizer: Box::new(tokenizer),
                 dir: model.to_path_buf(),
@@ -621,6 +626,7 @@ impl Encoder {
         let session = session.map_err(|_| anyhow!("model session thread panicked"))?;
         Ok(Self {
             model_sha256: footnote_core::hash(&manifest_bytes),
+            length_bucketing: m.batch_order_invariant(),
             backend: Backend::Onnx {
                 tokenizer: Box::new(tokenizer?),
                 dir: model.to_path_buf(),
@@ -647,6 +653,8 @@ impl Encoder {
         };
         Ok(Self {
             model_sha256: footnote_core::hash(manifest_bytes),
+            // llama.cpp decodes one text at a time: no padding to save.
+            length_bucketing: false,
             backend: Backend::Llama(Box::new(LlamaSlots {
                 model_dir: model.to_path_buf(),
                 file,
@@ -664,6 +672,13 @@ impl Encoder {
 
     pub fn dimension(&self) -> usize {
         self.m.dimension
+    }
+
+    /// Override whether ONNX passages are batched by similar length (on by default only when
+    /// [`ModelManifest::batch_order_invariant`]). Turning it on for a dynamically quantized model changes its vectors, so
+    /// only measurements and tests should; GGUF models ignore it.
+    pub fn set_length_bucketing(&mut self, on: bool) {
+        self.length_bucketing = on;
     }
 
     /// Which ONNX sessions `(query, bulk)` this encoder has allocated so far (`(false, false)` for GGUF).
@@ -728,6 +743,7 @@ impl Encoder {
                 texts,
                 prefix,
                 kind,
+                self.length_bucketing && kind == "passage",
             ),
             #[cfg(feature = "llama")]
             Backend::Llama(slots) => slots.encode(&self.m, texts, prefix, kind),
@@ -775,6 +791,42 @@ fn select_onnx_slot(
     }
 }
 
+/// The order texts are batched in: the given one, or with `bucket` longest first, so a batch pads to a length close to its
+/// own texts'. Byte length stands in for token length (no second tokenizer pass); the sort is stable, so runs agree.
+fn batch_order(texts: &[String], bucket: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    if bucket && texts.len() > ONNX_BATCH {
+        order.sort_by_key(|&i| std::cmp::Reverse(texts[i].len()));
+    }
+    order
+}
+
+/// Run `texts` through `run` in batches of [`ONNX_BATCH`] and put every row back at its text's position. `run` gets the
+/// indices of one batch, fills the buffer with one `DIM`-wide row per index, in that order, and returns how many texts it cut.
+fn encode_in_batches(
+    texts: &[String],
+    bucket: bool,
+    mut run: impl FnMut(&[usize], &mut Vec<f32>) -> Result<usize>,
+) -> Result<Encoded> {
+    let mut data = vec![0.0f32; texts.len() * DIM];
+    let mut rows = Vec::with_capacity(ONNX_BATCH * DIM);
+    let mut truncated = 0;
+    for part in batch_order(texts, bucket).chunks(ONNX_BATCH) {
+        rows.clear();
+        truncated += run(part, &mut rows)?;
+        if rows.len() != part.len() * DIM || rows.iter().any(|a| !a.is_finite()) {
+            bail!("invalid embedding output");
+        }
+        for (&i, row) in part.iter().zip(rows.as_chunks::<DIM>().0) {
+            data[i * DIM..][..DIM].copy_from_slice(row);
+        }
+    }
+    Ok(Encoded {
+        vectors: Vectors { data, dim: DIM },
+        truncated_at_limit: truncated,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_onnx(
     m: &ModelManifest,
@@ -786,6 +838,7 @@ fn encode_onnx(
     texts: &[String],
     prefix: &str,
     kind: &str,
+    bucket: bool,
 ) -> Result<Encoded> {
     // A warm resident session is not a licence: a `forbid` rule added after it loaded stops it at once (#722).
     #[cfg(feature = "ort-dynamic")]
@@ -807,29 +860,25 @@ fn encode_onnx(
     if use_bulk {
         *bulk_last_used = Some(std::time::Instant::now());
     }
-    let mut vectors = Vectors::with_capacity(DIM, texts.len());
-    let mut truncated = 0;
     let mut pooled = [0.0f64; DIM];
     let mut prefixed: Vec<String> = Vec::with_capacity(ONNX_BATCH);
     let mut lengths = Vec::with_capacity(ONNX_BATCH);
     let mut ids = Vec::new();
     let mut mask = Vec::new();
     let mut token_types = Vec::new();
-    for part in texts.chunks(ONNX_BATCH) {
-        let source = if prefix.is_empty() {
-            part
+    encode_in_batches(texts, bucket, |part, rows_out| {
+        let source: Vec<&str> = if prefix.is_empty() {
+            part.iter().map(|&i| texts[i].as_str()).collect()
         } else {
             prefixed.resize_with(part.len(), String::new);
-            for (dst, text) in prefixed.iter_mut().zip(part) {
+            for (dst, &i) in prefixed.iter_mut().zip(part) {
                 dst.clear();
                 dst.push_str(prefix);
-                dst.push_str(text);
+                dst.push_str(&texts[i]);
             }
-            &prefixed
+            prefixed.iter().map(String::as_str).collect()
         };
-        let tokens = tokenizer
-            .encode_batch(source.iter().map(String::as_str).collect(), true)
-            .map_err(err)?;
+        let tokens = tokenizer.encode_batch(source, true).map_err(err)?;
         let (rows, len) = (tokens.len(), tokens[0].get_ids().len());
         lengths.clear();
         ids.clear();
@@ -846,7 +895,7 @@ fn encode_onnx(
             lengths.push(length);
         }
         token_types.resize(rows * len, 0i64);
-        truncated += lengths
+        let truncated = lengths
             .iter()
             .filter(|&&n| n as usize >= m.max_length)
             .count();
@@ -893,18 +942,9 @@ fn encode_onnx(
             }
             pooled.iter_mut().for_each(|a| *a /= *n as f64);
             let norm = pooled.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-12);
-            let start = vectors.data.len();
-            vectors
-                .data
-                .extend(pooled.iter().map(|a| (a / norm) as f32));
-            if vectors.data[start..].iter().any(|a| !a.is_finite()) {
-                bail!("invalid embedding output");
-            }
+            rows_out.extend(pooled.iter().map(|a| (a / norm) as f32));
         }
-    }
-    Ok(Encoded {
-        vectors,
-        truncated_at_limit: truncated,
+        Ok(truncated)
     })
 }
 
@@ -1124,6 +1164,99 @@ mod tests {
         let borrowed = with_prefix("", &texts);
         assert!(matches!(borrowed, Cow::Borrowed(_)));
         assert_eq!(borrowed.as_ref(), texts.as_slice());
+    }
+
+    fn mixed_texts(n: usize) -> Vec<String> {
+        // Distinct, unsorted lengths with repeats: `i` is recoverable from the first word.
+        (0..n)
+            .map(|i| format!("{i} {}", "word ".repeat((i * 7) % 13)))
+            .collect()
+    }
+
+    /// A stand-in model: each row carries its text's index; texts longer than 40 bytes count as cut.
+    fn fake_encode(texts: &[String], bucket: bool) -> (Encoded, Vec<Vec<usize>>) {
+        let mut batches = Vec::new();
+        let encoded = encode_in_batches(texts, bucket, |part, rows| {
+            batches.push(part.to_vec());
+            for &i in part {
+                let id: f32 = texts[i].split(' ').next().unwrap().parse().unwrap();
+                rows.extend(std::iter::repeat_n(id, DIM));
+            }
+            Ok(part.iter().filter(|&&i| texts[i].len() > 40).count())
+        })
+        .unwrap();
+        (encoded, batches)
+    }
+
+    #[test]
+    fn batches_give_rows_and_cut_counts_in_caller_order() {
+        for n in [0, 1, ONNX_BATCH, ONNX_BATCH + 1, 3 * ONNX_BATCH + 3, 64] {
+            let texts = mixed_texts(n);
+            let cut = texts.iter().filter(|t| t.len() > 40).count();
+            for bucket in [false, true] {
+                let (encoded, batches) = fake_encode(&texts, bucket);
+                assert_eq!(encoded.vectors.len(), n, "{n} {bucket}");
+                assert_eq!(encoded.truncated_at_limit, cut, "{n} {bucket}");
+                for (i, row) in encoded.vectors.rows().enumerate() {
+                    assert_eq!(row, [i as f32; DIM], "{n} {bucket} row {i}");
+                }
+                assert_eq!(batches.len(), n.div_ceil(ONNX_BATCH));
+                assert!(batches.iter().all(|b| b.len() <= ONNX_BATCH));
+            }
+        }
+    }
+
+    #[test]
+    fn input_order_is_kept_unless_bucketing_which_is_by_length_and_repeatable() {
+        let texts = mixed_texts(3 * ONNX_BATCH + 3);
+        let given: Vec<usize> = (0..texts.len()).collect();
+        assert_eq!(fake_encode(&texts, false).1.concat(), given);
+
+        let order = batch_order(&texts, true);
+        assert_ne!(order, given);
+        assert_eq!(order, batch_order(&texts, true));
+        for pair in order.windows(2) {
+            let (a, b) = (texts[pair[0]].len(), texts[pair[1]].len());
+            assert!(a > b || (a == b && pair[0] < pair[1]), "{pair:?}");
+        }
+        // One batch pads to the same length whatever its order, so it is left alone.
+        assert_eq!(batch_order(&texts[..ONNX_BATCH], true), given[..ONNX_BATCH]);
+    }
+
+    #[test]
+    fn batches_reject_a_wrong_row_count_or_a_non_finite_value() {
+        for bad in [vec![0.0; DIM - 1], vec![f32::NAN; DIM]] {
+            let err = encode_in_batches(&["a".into()], true, |_, rows| {
+                rows.extend_from_slice(&bad);
+                Ok(0)
+            })
+            .err()
+            .unwrap();
+            assert_eq!(err.to_string(), "invalid embedding output");
+        }
+    }
+
+    #[test]
+    fn onnx_bucketing_follows_the_recipe_and_matches_input_order_when_invariant() {
+        let Some(fixture) = onnx_fixture() else {
+            return;
+        };
+        let mut enc = Encoder::load(&fixture).unwrap();
+        let invariant = enc.m.batch_order_invariant();
+        assert_eq!(enc.length_bucketing, invariant);
+        let texts = mixed_texts(3 * ONNX_BATCH + 3);
+        let first = enc.encode(&texts, "passage").unwrap();
+        let again = enc.encode(&texts, "passage").unwrap();
+        assert_eq!(first.vectors.data, again.vectors.data);
+        if invariant {
+            enc.set_length_bucketing(false);
+            let unsorted = enc.encode(&texts, "passage").unwrap();
+            assert_eq!(first.truncated_at_limit, unsorted.truncated_at_limit);
+            for (a, b) in first.vectors.rows().zip(unsorted.vectors.rows()) {
+                let cos: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+                assert!(cos >= 0.9999, "{cos}");
+            }
+        }
     }
 
     fn onnx_fixture() -> Option<PathBuf> {
