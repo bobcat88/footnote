@@ -218,6 +218,41 @@ fn locked_memories_receive_consistent_activation_in_pack_and_recall() {
 }
 
 #[test]
+fn locked_bonus_lifts_a_lexical_hit_by_one_position_at_most() {
+    let (_dir, mut c) = test_db();
+    // Longer texts rank lower in BM25.
+    let text = |i: usize| format!("Orchard gateway timeout{}.", " padding".repeat(i * 3));
+    let items: Vec<_> = (0..8)
+        .map(|i| {
+            serde_json::json!({"text": text(i), "kind": "preference", "scope": "alpha", "observed_at": "2026-11-20"})
+        })
+        .collect();
+    let ids = save_test(&mut c, serde_json::Value::Array(items));
+    let query = "orchard gateway timeout";
+    assert_eq!(recall_ids(&c, query), ids[..recall_ids(&c, query).len()]);
+
+    let last = ids[5];
+    super::retag(&mut c, last, &["locked".into()], &[], false).unwrap();
+    let got = recall_ids(&c, query);
+    assert_eq!(
+        got.iter().position(|&id| id == last),
+        Some(4),
+        "locked passes exactly one hit: {got:?}"
+    );
+    assert_eq!(got[0], ids[0], "a weak locked match must not take top-1");
+
+    // A larger configured weight does not get past the lexical cap.
+    let mut cfg = super::ActivationConfig::DEFAULT;
+    cfg.w_locked = 10.0;
+    cfg.alpha = 10.0;
+    let heavy = super::recall_with_config(&c, query, Some("alpha"), 10, &[], &[], cfg).unwrap();
+    assert_eq!(
+        heavy,
+        super::recall(&c, query, Some("alpha"), 10, &[], &[]).unwrap()
+    );
+}
+
+#[test]
 fn fix_memories_receive_diagnostic_prior_on_error_queries() {
     let (_dir, mut c) = test_db();
     let ids = save_test(

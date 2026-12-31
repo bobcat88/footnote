@@ -75,14 +75,23 @@ impl PprParams {
     }
 }
 
+/// What one lexical rank position is worth: a hit without a fusion score starts at `1.0 - rank * LEXICAL_RANK_STEP`.
+const LEXICAL_RANK_STEP: f64 = 0.02;
+/// Most that `locked` adds to a lexical ranking (#1274): enough to pass an otherwise equal hit one position above, never two.
+const LEXICAL_LOCKED_CAP: f64 = 1.5 * LEXICAL_RANK_STEP;
+/// Most that one shared feature passes on in a lexical ranking (#1274).
+const LEXICAL_ASSOC_CAP: f64 = 0.25;
+
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
 #[derive(Clone, Copy, Debug)]
 pub struct ActivationConfig {
     pub w_tag: f64,
     pub w_session: f64,
     pub w_fact: f64,
+    /// Bonus for `locked` memories. A lexical ranking caps it at 1.5 rank positions; fused hybrid scores take it whole.
     pub w_locked: f64,
     pub w_error_fix: f64,
+    /// Associative spread weight. A lexical ranking caps it at 0.25.
     pub alpha: f64,
     pub spread: Spread,
 }
@@ -1986,7 +1995,12 @@ fn with_ranked_recall<T>(
     finish: impl FnOnce(&RankedRecall<'_>, Option<PushStats>) -> Result<T>,
 ) -> Result<T> {
     let tables = side_tables(c)?;
-    let cfg = options.activation;
+    let mut cfg = options.activation;
+    // Rank-based scores are a few hundredths apart, unlike fused hybrid scores.
+    if found.hits.iter().all(|h| h.fusion_score.is_none()) {
+        cfg.w_locked = cfg.w_locked.min(LEXICAL_LOCKED_CAP);
+        cfg.alpha = cfg.alpha.min(LEXICAL_ASSOC_CAP);
+    }
     let t_ref_days = t_ref.and_then(parse_days);
     let query_lower = query.to_lowercase();
     let q_tok = query_tokens_from_lower(&query_lower);
@@ -2027,7 +2041,7 @@ fn with_ranked_recall<T>(
             continue;
         }
         let fusion_opt = hit.fusion_score;
-        let base_score = fusion_opt.unwrap_or(1.0 - (rank_idx as f64) * 0.02);
+        let base_score = fusion_opt.unwrap_or(1.0 - (rank_idx as f64) * LEXICAL_RANK_STEP);
         let fields = MemoryHitRef {
             id,
             kind: &meta.kind,
