@@ -22,6 +22,7 @@ pub(crate) mod quant;
 mod rabitq;
 mod rebuild;
 mod search;
+pub use self::fuse::Int8Corpus;
 pub(crate) use self::fuse::zscore_stats;
 pub(crate) use self::journal::ensure_embedding_journal;
 pub(crate) use self::pool::trim_allocator_heap;

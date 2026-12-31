@@ -46,6 +46,14 @@ pub(super) fn check_blob(blob: &[u8]) -> Result<f32> {
     if !scale.is_finite() || scale <= 0.0 {
         bail!("corrupt derived vector; rebuild embeddings");
     }
+    let norm_sq = blob_norm_sq(blob, scale);
+    if !(0.95 * 0.95..=1.05 * 1.05).contains(&norm_sq) {
+        bail!("corrupt derived vector; rebuild embeddings");
+    }
+    Ok(scale)
+}
+/// The squared norm [`check_blob`] bounds, for a blob of at least five bytes and its stored scale.
+pub(super) fn blob_norm_sq(blob: &[u8], scale: f32) -> f64 {
     let v = blob_i8(blob);
     let sum_sq: i64 = if v.len() <= 65_536 {
         dot_i8(v, v) as i64
@@ -53,11 +61,7 @@ pub(super) fn check_blob(blob: &[u8]) -> Result<f32> {
         v.iter().map(|&x| (x as i64) * (x as i64)).sum()
     };
     let s = scale as f64;
-    let norm_sq = (sum_sq as f64) * s * s;
-    if !(0.95 * 0.95..=1.05 * 1.05).contains(&norm_sq) {
-        bail!("corrupt derived vector; rebuild embeddings");
-    }
-    Ok(scale)
+    (sum_sq as f64) * s * s
 }
 /// [`check_blob`] for a vector that must have `expected_dim` components: the one check of a `[scale: f32 LE][dim x i8]` blob,
 /// shared by the stored vectors and the global embedding cache.
