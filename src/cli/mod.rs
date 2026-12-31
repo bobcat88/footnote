@@ -346,6 +346,13 @@ pub(crate) enum Action {
         /// Safely soft-archive memory `<ID>` (never physically deleted; reversible via `footnote memory-restore <ID>`).
         #[arg(long, value_name = "ID", conflicts_with_all = ["dry_run", "merge", "approve", "scheduled", "stale_anchors", "reanchor", "undo_reanchor", "supersede"])]
         archive: Option<i64>,
+        /// Permanently erase memory `<ID>` (repeatable; NOT reversible), then compact and verify its text is gone from the store's
+        /// files. Refuses while another process holds the store open: close agent sessions and stop daemons (`footnote gpu restart`) first.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["dry_run", "merge", "approve", "scheduled", "stale_anchors", "reanchor", "undo_reanchor", "supersede", "archive", "agent", "model", "root", "project", "code_db"])]
+        purge: Vec<i64>,
+        /// Rebuild the search indexes and vacuum the store and embedding cache, deleting no memory (`--purge` already does this).
+        #[arg(long, conflicts_with_all = ["dry_run", "merge", "approve", "scheduled", "stale_anchors", "reanchor", "undo_reanchor", "supersede", "archive", "agent", "model", "root", "project", "code_db"])]
+        compact: bool,
         /// claude or codex; kept for the scheduled runs.
         #[arg(long)]
         agent: Option<String>,

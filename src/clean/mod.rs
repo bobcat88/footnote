@@ -11,6 +11,7 @@
 //! scope and kind, the agent runs with no tools, and nothing changes when a run would retire or merge more than 15% of
 //! the live memories. Global and personal memories are never sent and never merged. Every retirement is a `forget` and
 //! every merge a supersession, so `footnote memory-restore <id>` brings them back (a merge comes back whole).
+//! The one exception is `--purge` (#1272, `purge.rs`): an explicit, irreversible erase that no automatic pass ever runs.
 //!
 //! An encrypted store (#1134) is never sent to an agent, scheduled or not: only the deterministic rules run. No merge
 //! proposal is written or applied for it, since the proposal file is plaintext, and the stale-anchor list, which quotes
@@ -69,6 +70,7 @@ mod anchors;
 mod db;
 pub(crate) mod gc;
 mod merge;
+mod purge;
 mod retire;
 mod schedule;
 #[cfg(test)]
@@ -130,6 +132,8 @@ pub struct Options<'a> {
     pub text: Option<&'a str>,
     pub anchors: &'a [String],
     pub archive: Option<i64>,
+    pub purge: &'a [i64],
+    pub compact: bool,
 }
 
 /// `footnote memory-clean` entry point (#437, #694, #86).
@@ -179,6 +183,13 @@ fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
         anyhow::ensure!(db.exists(), "no memory database at {}", db.display());
         let mut w = crate::app::open(&db, true)?;
         return footnote_memory::archive_memory(&mut w, id);
+    }
+    if !opts.purge.is_empty() || opts.compact {
+        anyhow::ensure!(db.exists(), "no memory database at {}", db.display());
+        let Some(_run_lock) = try_lock_clean_run(state)? else {
+            anyhow::bail!("memory cleaning is already running; try again when it ends");
+        };
+        return purge::run(state, &db, opts.purge);
     }
     if opts.stale_anchors {
         return run_stale_anchors(&db, state, opts.root, opts.project, opts.code_db, true);
@@ -283,6 +294,8 @@ mod option_tests {
             text: None,
             anchors: &[],
             archive: None,
+            purge: &[],
+            compact: false,
         }
     }
 

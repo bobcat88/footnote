@@ -252,6 +252,31 @@ Every `memory.clean_days` (7 by default; 0 turns it off), the next session start
 - **Every retirement can be undone.** `footnote memory-restore <id>` brings a memory back, and the run's report lists each id with its reason.
 - **Merging (`--merge`, and scheduled runs unless `memory.clean_merge` is off) sends clusters of near-duplicate project memories, each in full, in a second tool-free call.** The agent returns ids and replacement text; code accepts a group only when it holds two or more distinct ids that were sent, of one project scope and one kind. Global and personal memories are never sent and never merged, and the storage layer refuses them whatever the caller passes. The replacement text is stored as a memory, so it can only repeat what a source could already say; `--merge` shows every source beside its replacement, and only `--approve` applies a saved proposal, which re-checks each group against the database. A merge supersedes its sources and `footnote memory-restore <source id>` undoes it whole.
 
+## Erasing a memory
+
+`forget`, `memory-clean --archive`, merges and supersessions are reversible: the text stays on disk. To remove a secret for good,
+run `footnote memory-clean --purge <id>` (repeat `--purge` for more ids). It cannot be undone.
+
+What keeps memory text or data derived from it, and what a purge does with each file:
+
+| File | Holds | Purge |
+| --- | --- | --- |
+| `memory.db` | text, FTS5 terms, tags, anchors, links, vectors, queued save hints, freed pages | rows deleted, FTS5 rebuilt, `VACUUM` |
+| `memory.db-wal`, `memory.db-shm` | recent page images (text); a page index (no text) | `wal_checkpoint(TRUNCATE)`, result checked; removed on close |
+| `memory.db.tantivy/` (and `.tantivy.tmp-*`) | terms of indexed and deleted documents | removed and rebuilt from the database |
+| `embed-cache.db` (and `-wal`, `-shm`) | vectors keyed by a hash of the text; no text | the memory's entries deleted, `VACUUM`, checkpoint |
+| `memory-clean-merge.json`, `memory-clean.json` | replacement text and reasons quoting memories | merge proposal removed, quoted fields stripped |
+| `memory-hook/` | ids, digests, counts, outer error messages | unchanged; checked for the text |
+
+- It fails closed: nothing is deleted while a daemon or another process has the database or the cache open.
+- It then reads those files and fails if the purged text, or a long key-like token from it that no other memory uses, remains.
+  `memory-clean --compact` repeats the index rebuild and vacuum alone, for example after an interrupted purge.
+- Linked memories (merge, supersede) and memories quoting the text are listed as `related_memories`; a paraphrase is not found.
+- A cached vector saved under a scope that no memory uses any more (after `memory-rescope`) can remain; it holds no text.
+- Not covered: your backups, filesystem snapshots (btrfs, ZFS, Time Machine), blocks an SSD has not overwritten, swap, agent
+  transcripts, saved command output, and custom `--db` stores you do not name. Rotate a leaked credential in any case.
+- Encrypted stores are refused for now.
+
 ## Container security boundary (`Dockerfile`, `compose.yaml`)
 
 On Windows, read-only Git queries resolve `git.exe` from absolute `PATH` entries

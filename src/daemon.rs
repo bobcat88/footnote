@@ -935,7 +935,10 @@ fn check_startup_backfill(shared: &Shared, state: &Path) {
 
 /// Hold the corpus's daemon lock for the life of the process: `None` when another daemon holds it. The OS drops the lock
 /// when the process ends, however it ends.
-fn lock_single_instance(state: &Path, endpoint: &str) -> Result<Option<FileUnlockGuard>> {
+pub(crate) fn lock_single_instance(
+    state: &Path,
+    endpoint: &str,
+) -> Result<Option<FileUnlockGuard>> {
     crate::state::ensure_private_dir(state)?;
     let file = footnote_core::state::open_lock_file(&state.join(format!("{endpoint}.lock")))?;
     match file.try_lock() {
