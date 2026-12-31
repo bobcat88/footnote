@@ -44,6 +44,18 @@ pub(super) struct Manifest {
     pub(super) provider: Option<ProviderMeta>,
 }
 
+impl Manifest {
+    /// Whether `asset` is the only file the manifest lists for this plugin and platform.
+    pub(super) fn lists_only(&self, id: &str, platform: &str, asset: &str) -> bool {
+        let mut listed = self
+            .plugins
+            .iter()
+            .filter(|e| e.id == id && e.platform == platform)
+            .peekable();
+        listed.peek().is_some() && listed.all(|e| e.asset == asset)
+    }
+}
+
 /// Who a selectable GGUF runtime provider is. The manifest's signature covers it.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct ProviderMeta {

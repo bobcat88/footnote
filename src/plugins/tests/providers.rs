@@ -285,6 +285,152 @@ fn unsafe_ids_file_names_and_links_are_refused() {
     let _ = list(&f.state(), &spec, &f.ctx());
 }
 
+/// A package holding the runtime library alone.
+fn standalone(spec: &PluginSpec, id: &'static str) -> Package {
+    Package {
+        libraries: Some(vec![(
+            spec.asset_name,
+            format!("{} of {id}", spec.asset_name).into_bytes(),
+        )]),
+        ..package(id)
+    }
+}
+
+/// The runtime folder holds the library of `who` and no llama.cpp file, and the receipt verifies.
+fn assert_standalone_slot(f: &Fixture, spec: &PluginSpec, who: &str) {
+    assert_eq!(
+        std::fs::read(spec.binary_path(&f.state())).unwrap(),
+        format!("{} of {who}", spec.asset_name).into_bytes()
+    );
+    for name in spec.companions {
+        let path = spec.file_path(&f.state(), name);
+        assert!(!path.exists(), "{name} was left behind");
+        assert!(!footnote_core::plugin_verify::hash_sidecar_path(&path).exists());
+    }
+    let receipt = verify_readonly(&f.state(), spec, Some(f.policy())).unwrap();
+    assert_eq!(receipt.provider.as_deref(), Some(who));
+    assert!(receipt.files.is_empty());
+}
+
+#[test]
+fn a_standalone_provider_is_selected_listed_and_reset() {
+    let (f, spec) = (Fixture::new(), slot_spec());
+    install_default(&f, &spec);
+    add_package(&f, standalone(&spec, "solo")).unwrap();
+    add_package(&f, package("acme")).unwrap();
+
+    // A failed load changes nothing.
+    let refuses = |_: &[PathBuf], _: &str| -> Result<()> { anyhow::bail!("no") };
+    assert!(select(&f.state(), &spec, "solo", &f.ctx(), &refuses, idle).is_err());
+    assert_slot(&f, &spec, "default");
+
+    let probed = std::cell::RefCell::new(Vec::new());
+    let probe = |libs: &[PathBuf], _: &str| -> Result<()> {
+        probed.borrow_mut().extend_from_slice(libs);
+        Ok(())
+    };
+    select(&f.state(), &spec, "solo", &f.ctx(), &probe, idle).unwrap();
+    assert_eq!(
+        *probed.borrow(),
+        [f.state()
+            .join("plugins/gguf-providers/solo")
+            .join(spec.asset_name)]
+    );
+    assert_standalone_slot(&f, &spec, "solo");
+
+    let listed = list_in(&f.state(), std::slice::from_ref(&spec), &f.ctx());
+    let rows = listed["gguf_providers"]["providers"].as_array().unwrap();
+    let flags: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap(),
+                r["standalone"] == true,
+                r["standalone"].is_boolean(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            ("gguf-runtime", false, true),
+            ("acme", false, true),
+            ("solo", true, true)
+        ],
+        "{listed}"
+    );
+    assert_eq!(listed["plugins"][0]["verified"], true, "{listed}");
+
+    // To a full provider and back: the kept default survives both.
+    switch(&f, "acme").unwrap();
+    assert_slot(&f, &spec, "acme");
+    switch(&f, "solo").unwrap();
+    assert_standalone_slot(&f, &spec, "solo");
+    assert_eq!(
+        reset(&f.state(), &spec, &loads, idle).unwrap()["default_installed"],
+        true
+    );
+    assert_slot(&f, &spec, "default");
+}
+
+#[test]
+fn a_single_file_needs_a_provider_id_of_its_own() {
+    let (f, spec) = (Fixture::new(), slot_spec());
+    let err = add_package(&f, standalone(&spec, "gguf-runtime")).unwrap_err();
+    assert!(format!("{err:#}").contains("reserved"), "{err:#}");
+
+    let dir = write_package(&f, &f.pkcs8, &spec, standalone(&spec, "solo"));
+    let path = dir.join(MANIFEST_NAME);
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("provider");
+    let raw = manifest.to_string();
+    std::fs::write(&path, &raw).unwrap();
+    std::fs::write(
+        dir.join(format!("{MANIFEST_NAME}.sig")),
+        signed_as(&f, MANIFEST_NAME, raw.as_bytes()),
+    )
+    .unwrap();
+    let err = add(&f.state(), &spec, &dir, None, true, &f.ctx()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no `provider` block"),
+        "{err:#}"
+    );
+
+    // Some companions but not all is neither standalone nor complete.
+    let partial = [spec.asset_name, spec.companions[0]]
+        .map(|n| (n, n.as_bytes().to_vec()))
+        .to_vec();
+    assert!(
+        add_package(
+            &f,
+            Package {
+                libraries: Some(partial),
+                ..package("partial")
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn only_a_provider_receipt_may_record_the_library_alone() {
+    let (f, spec) = (Fixture::new(), slot_spec());
+    install_default(&f, &spec);
+    let mut receipt = read_receipt(&f.state(), spec.id).unwrap().unwrap();
+    receipt.files.clear();
+    for provider in [None, Some("gguf-runtime".to_string())] {
+        receipt.provider = provider;
+        write_receipt(&f.state(), &receipt).unwrap();
+        let err = verify_readonly(&f.state(), &spec, Some(f.policy())).unwrap_err();
+        assert!(format!("{err:#}").contains("this engine needs"), "{err:#}");
+    }
+    receipt.provider = Some("solo".to_string());
+    receipt.size_bytes += 1;
+    write_receipt(&f.state(), &receipt).unwrap();
+    let err = verify_readonly(&f.state(), &spec, Some(f.policy())).unwrap_err();
+    assert!(format!("{err:#}").contains("size mismatch"), "{err:#}");
+}
+
 /// A stand-in runtime compiled with the C compiler, to check the real ABI probe.
 #[cfg(unix)]
 #[test]

@@ -1,7 +1,7 @@
 //! Standalone C ABI conformance harness for any `libfootnote_gguf.{so,dll,dylib}` plugin (#1255).
 //!
 //! Dynamically loads a GGUF plugin shared library via OS loader APIs (no extra dependencies) and
-//! verifies the 11-symbol `footnote_gguf_*` C ABI contract documented in `docs/GGUF-PLUGIN-ABI.md`.
+//! verifies the `footnote_gguf_*` C ABI contract (and the optional symbols it exports) documented in `docs/GGUF-PLUGIN-ABI.md`.
 //!
 //! Usage:
 //!   cargo run --manifest-path crates/gguf-runtime/Cargo.toml --locked --example abi_conformance -- \
@@ -265,6 +265,7 @@ struct Plugin {
     engine_version: abi::EngineVersionFn,
     string_free: abi::StringFreeFn,
     init: abi::InitFn,
+    init_ex: Option<abi::InitExFn>,
     register_rocm: Option<abi::RegisterRocmFn>,
     devices: abi::DevicesFn,
     inspect: abi::InspectFn,
@@ -291,6 +292,10 @@ impl Plugin {
                     lib.symbol(abi::SYM_STRING_FREE)?,
                 ),
                 init: std::mem::transmute::<*const c_void, abi::InitFn>(lib.symbol(abi::SYM_INIT)?),
+                init_ex: lib
+                    .symbol(abi::SYM_INIT_EX)
+                    .ok()
+                    .map(|s| std::mem::transmute::<*const c_void, abi::InitExFn>(s)),
                 register_rocm: lib
                     .symbol(abi::SYM_REGISTER_ROCM)
                     .ok()
@@ -560,7 +565,70 @@ fn run() -> Result<bool> {
         Ok(format!("returned ERR (with and without err ptr): {msg}"))
     });
 
-    // 4. Init contract checks
+    let backend_dir_c = c_path(&backend_dir)?;
+    let vulkan_c = cfg.vulkan.as_deref().map(c_path).transpose()?;
+    let vulkan_ptr = vulkan_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+
+    // 4. Optional host handshake, rejections first: a refused call must not initialize anything.
+    let mut handshake_init_ok = false;
+    if let Some(init_ex) = plugin.init_ex {
+        // A fixed nonce: the harness checks the contract, not the entropy.
+        let nonce = [0x5a_u8; 32];
+        let engine = env!("CARGO_PKG_VERSION");
+        let valid = abi::FootnoteHostHandshake {
+            version: abi::HANDSHAKE_VERSION,
+            flags: 0,
+            host_id: abi::HANDSHAKE_HOST_ID.as_ptr(),
+            host_id_len: abi::HANDSHAKE_HOST_ID.len(),
+            host_version: engine.as_ptr(),
+            host_version_len: engine.len(),
+            nonce: nonce.as_ptr(),
+            nonce_len: nonce.len(),
+        };
+        let call = |handshake: &abi::FootnoteHostHandshake, err: *mut *mut c_char| {
+            // SAFETY: valid NUL-terminated paths, a handshake whose slices outlive the call, and `err` null or writable.
+            unsafe { init_ex(backend_dir_c.as_ptr(), vulkan_ptr, 0, handshake, err) }
+        };
+        for (name, bad) in [
+            (
+                "init_ex.wrong_version_rejected",
+                abi::FootnoteHostHandshake {
+                    version: abi::HANDSHAKE_VERSION + 1,
+                    ..valid
+                },
+            ),
+            (
+                "init_ex.short_nonce_rejected",
+                abi::FootnoteHostHandshake {
+                    nonce_len: abi::HANDSHAKE_MIN_NONCE_LEN - 1,
+                    ..valid
+                },
+            ),
+        ] {
+            report.check(name, || {
+                let mut err = std::ptr::null_mut();
+                let code = call(&bad, &mut err);
+                let msg = plugin.expect_err(code, err, name)?;
+                Ok(format!("returned ERR: {msg}"))
+            });
+        }
+        report.check("init_ex.valid_handshake", || {
+            let mut err = std::ptr::null_mut();
+            let code = call(&valid, &mut err);
+            if code != abi::OK {
+                let msg = plugin
+                    .take_string(err)
+                    .unwrap_or_else(|| "unknown init_ex error".to_string());
+                bail!("init_ex returned {code}: {msg}");
+            }
+            handshake_init_ok = true;
+            Ok("initialized cleanly".to_string())
+        });
+    } else {
+        report.skip("init_ex.*", "optional footnote_gguf_init_ex not exported");
+    }
+
+    // 5. Init contract checks
     report.check("init.null_backend_dir_rejected", || {
         let mut err = std::ptr::null_mut();
         // SAFETY: testing null `backend_dir` error handling.
@@ -576,11 +644,9 @@ fn run() -> Result<bool> {
         Ok(format!("returned ERR: {msg}"))
     });
 
-    let backend_dir_c = c_path(&backend_dir)?;
-    let vulkan_c = cfg.vulkan.as_deref().map(c_path).transpose()?;
-    let vulkan_ptr = vulkan_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-
     let mut init_ok = false;
+    // A runtime may refuse plain `init` and be initialized through the handshake only.
+    let mut handshake_only = false;
     report.check("init.valid_backend_dir", || {
         let mut err = std::ptr::null_mut();
         // SAFETY: valid NUL-terminated paths and out-pointer per ABI.
@@ -589,7 +655,10 @@ fn run() -> Result<bool> {
             let msg = plugin
                 .take_string(err)
                 .unwrap_or_else(|| "unknown init error".to_string());
-            bail!("init returned {code}: {msg}");
+            ensure!(handshake_init_ok, "init returned {code}: {msg}");
+            handshake_only = true;
+            init_ok = true;
+            return Ok(format!("refused in favor of init_ex: {msg}"));
         }
         init_ok = true;
         Ok("initialized cleanly".to_string())
@@ -604,20 +673,27 @@ fn run() -> Result<bool> {
         return Ok(report.failed == 0);
     }
 
-    report.check("init.idempotent_second_call", || {
-        let mut err = std::ptr::null_mut();
-        // SAFETY: valid NUL-terminated paths and out-pointer per ABI.
-        let code = unsafe { (plugin.init)(backend_dir_c.as_ptr(), vulkan_ptr, 0, &mut err) };
-        if code != abi::OK {
-            let msg = plugin
-                .take_string(err)
-                .unwrap_or_else(|| "unknown error".to_string());
-            bail!("second init returned {code}: {msg}");
-        }
-        Ok("second init call returned OK".to_string())
-    });
+    if handshake_only {
+        report.skip(
+            "init.idempotent_second_call",
+            "the runtime refuses plain init",
+        );
+    } else {
+        report.check("init.idempotent_second_call", || {
+            let mut err = std::ptr::null_mut();
+            // SAFETY: valid NUL-terminated paths and out-pointer per ABI.
+            let code = unsafe { (plugin.init)(backend_dir_c.as_ptr(), vulkan_ptr, 0, &mut err) };
+            if code != abi::OK {
+                let msg = plugin
+                    .take_string(err)
+                    .unwrap_or_else(|| "unknown error".to_string());
+                bail!("second init returned {code}: {msg}");
+            }
+            Ok("second init call returned OK".to_string())
+        });
+    }
 
-    // 5. Devices contract checks
+    // 6. Devices contract checks
     report.check("devices.null_out_rejected", || {
         let mut err = std::ptr::null_mut();
         // SAFETY: testing null `out` error handling.
@@ -644,7 +720,7 @@ fn run() -> Result<bool> {
         let arr = val
             .as_array()
             .context("devices output is not a JSON array")?;
-        ensure!(!arr.is_empty(), "devices returned an empty array");
+        // A CPU-only self-contained runtime legitimately returns `[]`.
         for (i, item) in arr.iter().enumerate() {
             ensure!(
                 item.get("index").and_then(|v| v.as_u64()).is_some(),
@@ -670,7 +746,7 @@ fn run() -> Result<bool> {
         Ok(format!("{} device(s) matching schema", arr.len()))
     });
 
-    // 6. Inspect error checks
+    // 7. Inspect error checks
     report.check("inspect.null_and_missing_paths_rejected", || {
         let mut out = std::ptr::null_mut();
         let mut err = std::ptr::null_mut();
@@ -703,7 +779,7 @@ fn run() -> Result<bool> {
         ))
     });
 
-    // 7. Load error checks (no model required)
+    // 8. Load error checks (no model required)
     report.check("load.invalid_arguments_rejected", || {
         let missing = CString::new("/nonexistent/footnote-abi-missing-model.gguf")?;
         let mean = CString::new("mean")?;

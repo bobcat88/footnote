@@ -286,7 +286,8 @@ const RESTART_HINT: &str =
 
 // --- Verify before load ------------------------------------------------------------------------------------------------------
 
-/// The verified runtime: its folder and its libraries, in load order (the CPU module last; ggml loads it itself).
+/// The verified runtime: its folder and its libraries, in load order (the CPU module last; ggml loads it itself). A
+/// standalone provider is its library alone, with an empty `cpu_module`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedRuntime {
     pub dir: PathBuf,
@@ -297,7 +298,8 @@ pub struct VerifiedRuntime {
 
 /// Check the receipt against this engine and every file against the receipt, without loading or writing anything: the company
 /// policy, plugin id, ABI, engine version, platform; exactly the runtime library, its three llama.cpp libraries and one CPU module
-/// this processor runs; each file's SHA-256; and no other library in the folder (ggml would load it as a backend).
+/// this processor runs (a standalone provider: the runtime library alone); each file's SHA-256; and no other library in the
+/// folder (ggml would load it as a backend).
 pub fn verify_runtime(state: &Path) -> Result<VerifiedRuntime> {
     verify_runtime_for(state, env!("CARGO_PKG_VERSION"), host_has)
 }
@@ -454,34 +456,43 @@ fn verify_runtime_cached(
         );
         recorded.push((name.to_string(), sha.to_string()));
     }
-    let deps = runtime_dependency_files();
-    let variants = cpu_variants();
-    let cpu: Vec<&str> = recorded
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .filter(|n| !deps.iter().any(|d| d == n) && *n != library)
-        .collect();
-    let [cpu_name] = cpu[..] else {
-        bail!(
-            "plugin {id} must hold exactly one CPU module, its receipt lists {}; reinstall it",
-            cpu.len()
-        );
-    };
-    let variant = variants
-        .iter()
-        .copied()
-        .find(|v| cpu_module_file(v) == cpu_name)
-        .with_context(|| format!("plugin {id} lists an unknown CPU module {cpu_name}"))?;
-    ensure!(
-        select_variant(&[variant], &has).is_some(),
-        "plugin {id} holds the {variant} CPU module, which this processor does not run; reinstall it (`footnote plugins remove {id}`, then install it again)"
-    );
-    for dep in &deps {
+    // A selected provider that records no other file is one self-contained library: it has no llama.cpp files to require.
+    let standalone = r["provider"]
+        .as_str()
+        .is_some_and(|p| !p.is_empty() && p != id)
+        && r["files"].as_array().is_some_and(Vec::is_empty);
+    let (deps, cpu_name) = if standalone {
+        (Vec::new(), String::new())
+    } else {
+        let deps = runtime_dependency_files();
+        let cpu: Vec<&str> = recorded
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .filter(|n| !deps.iter().any(|d| d == n) && *n != library)
+            .collect();
+        let [cpu_name] = cpu[..] else {
+            bail!(
+                "plugin {id} must hold exactly one CPU module, its receipt lists {}; reinstall it",
+                cpu.len()
+            );
+        };
+        let variant = cpu_variants()
+            .into_iter()
+            .find(|v| cpu_module_file(v) == cpu_name)
+            .with_context(|| format!("plugin {id} lists an unknown CPU module {cpu_name}"))?;
         ensure!(
-            recorded.iter().any(|(n, _)| n == dep),
-            "plugin {id} is missing {dep} in its receipt; reinstall it"
+            select_variant(&[variant], &has).is_some(),
+            "plugin {id} holds the {variant} CPU module, which this processor does not run; reinstall it (`footnote plugins remove {id}`, then install it again)"
         );
-    }
+        for dep in &deps {
+            ensure!(
+                recorded.iter().any(|(n, _)| n == dep),
+                "plugin {id} is missing {dep} in its receipt; reinstall it"
+            );
+        }
+        let cpu_name = cpu_name.to_string();
+        (deps, cpu_name)
+    };
 
     let dir = std::path::absolute(runtime_dir(state))?;
     footnote_core::no_links(&dir)?;
@@ -574,7 +585,7 @@ fn verify_runtime_cached(
     Ok(VerifiedRuntime {
         dir,
         load_order,
-        cpu_module: cpu_name.to_string(),
+        cpu_module: cpu_name,
         version: receipt.version,
     })
 }
@@ -585,6 +596,7 @@ fn verify_runtime_cached(
 struct Runtime {
     dir: PathBuf,
     init: abi::InitFn,
+    init_ex: Option<abi::InitExFn>,
     string_free: abi::StringFreeFn,
     devices: abi::DevicesFn,
     inspect: abi::InspectFn,
@@ -618,10 +630,7 @@ fn ensure_vulkan_initialized(
     {
         let dir = c_path(&rt.dir)?;
         let vk_c = c_path(&vk)?;
-        let mut err = std::ptr::null_mut();
-        // SAFETY: valid NUL-terminated paths and err out-pointer per the ABI.
-        let code = unsafe { (rt.init)(dir.as_ptr(), vk_c.as_ptr(), 0, &mut err) };
-        rt.check(code, err)?;
+        rt.initialize(&dir, Some(&vk_c))?;
         rt.vulkan_tried.store(true, Ordering::Release);
     }
     Ok(())
@@ -707,6 +716,9 @@ fn open(v: &VerifiedRuntime, allow_vulkan: bool) -> Result<Runtime> {
         );
         let init =
             std::mem::transmute::<*const c_void, abi::InitFn>(sys::symbol(lib, abi::SYM_INIT)?);
+        let init_ex = sys::symbol(lib, abi::SYM_INIT_EX)
+            .ok()
+            .map(|symbol| std::mem::transmute::<*const c_void, abi::InitExFn>(symbol));
         let vulkan = if allow_vulkan {
             crate::device::gpu_backend()
                 .map(|p| c_path(&p))
@@ -717,6 +729,7 @@ fn open(v: &VerifiedRuntime, allow_vulkan: bool) -> Result<Runtime> {
         let rt = Runtime {
             dir: v.dir.clone(),
             init,
+            init_ex,
             string_free: std::mem::transmute::<*const c_void, abi::StringFreeFn>(sys::symbol(
                 lib,
                 abi::SYM_STRING_FREE,
@@ -753,19 +766,21 @@ fn open(v: &VerifiedRuntime, allow_vulkan: bool) -> Result<Runtime> {
             #[cfg(all(windows, feature = "gpu-module"))]
             rocm: std::sync::OnceLock::new(),
         };
-        let dir = c_path(&v.dir)?;
-        let mut err = std::ptr::null_mut();
-        let code = init(
-            dir.as_ptr(),
-            vulkan.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-            0,
-            &mut err,
-        );
-        rt.check(code, err)?;
+        rt.initialize(&c_path(&v.dir)?, vulkan.as_deref())?;
         rt
     };
     loaded.commit();
     Ok(rt)
+}
+
+/// 32 bytes of OS entropy for one handshake.
+fn handshake_nonce() -> Result<[u8; 32]> {
+    let mut nonce = [0; 32];
+    let hex = footnote_core::state::random_hex(nonce.len())?;
+    for (byte, pair) in nonce.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+    }
+    Ok(nonce)
 }
 
 fn c_path(p: &Path) -> Result<CString> {
@@ -773,6 +788,32 @@ fn c_path(p: &Path) -> Result<CString> {
 }
 
 impl Runtime {
+    /// Initialize the runtime, with the host handshake when it exports `footnote_gguf_init_ex`.
+    fn initialize(&self, dir: &CStr, vulkan: Option<&CStr>) -> Result<()> {
+        let vulkan = vulkan.map_or(std::ptr::null(), CStr::as_ptr);
+        let mut err = std::ptr::null_mut();
+        let code = if let Some(init_ex) = self.init_ex {
+            let nonce = handshake_nonce()?;
+            let version = env!("CARGO_PKG_VERSION");
+            let handshake = abi::FootnoteHostHandshake {
+                version: abi::HANDSHAKE_VERSION,
+                flags: 0,
+                host_id: abi::HANDSHAKE_HOST_ID.as_ptr(),
+                host_id_len: abi::HANDSHAKE_HOST_ID.len(),
+                host_version: version.as_ptr(),
+                host_version_len: version.len(),
+                nonce: nonce.as_ptr(),
+                nonce_len: nonce.len(),
+            };
+            // SAFETY: NUL-terminated paths, a handshake whose slices outlive the call, and a valid err out-pointer.
+            unsafe { init_ex(dir.as_ptr(), vulkan, 0, &handshake, &mut err) }
+        } else {
+            // SAFETY: valid NUL-terminated paths and err out-pointer per the ABI.
+            unsafe { (self.init)(dir.as_ptr(), vulkan, 0, &mut err) }
+        };
+        self.check(code, err)
+    }
+
     /// `Ok` for `abi::OK`, otherwise the runtime's message (released here).
     fn check(&self, code: std::ffi::c_int, err: *mut c_char) -> Result<()> {
         if code == abi::OK {
@@ -1617,6 +1658,159 @@ mod tests {
         assert!(!is_shared_lib_name("installed.json", ".dylib", true));
     }
 
+    /// A runtime folder holding `library` and `companions`, with a receipt that records them all.
+    fn write_runtime(state: &Path, provider: Option<&str>, companions: &[String]) -> PathBuf {
+        let dir = runtime_dir(state);
+        std::fs::create_dir_all(&dir).unwrap();
+        let library = runtime_library_file();
+        std::fs::write(dir.join(&library), b"runtime library").unwrap();
+        let files: Vec<_> = companions
+            .iter()
+            .map(|name| {
+                std::fs::write(dir.join(name), name).unwrap();
+                serde_json::json!({"name": name, "sha256": footnote_core::hash(name.as_bytes()), "size_bytes": name.len()})
+            })
+            .collect();
+        let mut receipt = serde_json::json!({
+            "id": RUNTIME_PLUGIN_ID,
+            "platform": crate::device::current_platform(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "abi_version": RUNTIME_ABI_VERSION,
+            "sha256": footnote_core::hash(b"runtime library"),
+            "files": files,
+        });
+        if let Some(provider) = provider {
+            receipt["provider"] = provider.into();
+        }
+        std::fs::write(dir.join("installed.json"), receipt.to_string()).unwrap();
+        dir
+    }
+
+    fn verify_fresh(state: &Path) -> Result<VerifiedRuntime> {
+        verify_runtime_cached(
+            &Mutex::new(None),
+            state,
+            env!("CARGO_PKG_VERSION"),
+            host_has,
+        )
+    }
+
+    #[test]
+    fn a_standalone_provider_verifies_without_llama_cpp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = write_runtime(tmp.path(), Some("sinew"), &[]);
+        let verified = verify_fresh(tmp.path()).unwrap();
+        assert_eq!(
+            verified.load_order,
+            [verified.dir.join(runtime_library_file())]
+        );
+        assert_eq!(verified.cpu_module, "");
+
+        // A library the receipt does not record, and a changed library, are still refused.
+        let stray = dir.join(&runtime_dependency_files()[0]);
+        std::fs::write(&stray, b"stray").unwrap();
+        let err = verify_fresh(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("does not list"), "{err:#}");
+        std::fs::remove_file(stray).unwrap();
+        std::fs::write(dir.join(runtime_library_file()), b"tampered").unwrap();
+        let err = verify_fresh(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("verification failed"), "{err:#}");
+    }
+
+    #[test]
+    fn the_default_runtime_still_needs_every_llama_cpp_file() {
+        for provider in [None, Some(""), Some(RUNTIME_PLUGIN_ID)] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_runtime(tmp.path(), provider, &[]);
+            let err = verify_fresh(tmp.path()).unwrap_err();
+            assert!(
+                err.to_string().contains("CPU module"),
+                "{provider:?}: {err:#}"
+            );
+        }
+        // A provider that records some companions is not standalone.
+        let tmp = tempfile::tempdir().unwrap();
+        write_runtime(tmp.path(), Some("sinew"), &runtime_dependency_files()[..1]);
+        assert!(verify_fresh(tmp.path()).is_err());
+    }
+
+    /// A stand-in runtime compiled with the C compiler. `init` succeeds only when the runtime has no `init_ex`, and
+    /// `init_ex` only for the exact handshake, so opening it shows which one the engine called.
+    #[cfg(unix)]
+    #[test]
+    fn open_passes_the_handshake_to_init_ex_and_falls_back_to_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        let open_stub = |name: &str, init: i32, extra: &str| {
+            let source = dir.path().join(format!("{name}.c"));
+            let out = dir
+                .path()
+                .join(format!("{name}{}", std::env::consts::DLL_SUFFIX));
+            let stubs: String = [
+                "string_free",
+                "devices",
+                "inspect",
+                "load",
+                "embed_f32",
+                "rank_f32",
+                "free",
+            ]
+            .iter()
+            .map(|n| format!("void footnote_gguf_{n}(void) {{}}\n"))
+            .collect();
+            std::fs::write(
+                &source,
+                format!(
+                    "#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n\
+                     uint32_t footnote_gguf_abi_version(void) {{ return {RUNTIME_ABI_VERSION}; }}\n\
+                     const char *footnote_gguf_engine_version(void) {{ return \"{version}\"; }}\n\
+                     int footnote_gguf_init(const char *d, const char *v, int verbose, char **err) {{ return {init}; }}\n\
+                     {stubs}{extra}"
+                ),
+            )
+            .unwrap();
+            let status = std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", "-o"])
+                .arg(&out)
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            open(
+                &VerifiedRuntime {
+                    dir: dir.path().to_path_buf(),
+                    load_order: vec![out],
+                    cpu_module: String::new(),
+                    version: version.to_string(),
+                },
+                false,
+            )
+        };
+        let init_ex = format!(
+            "typedef struct {{ uint32_t version, flags; const uint8_t *host_id; size_t host_id_len; \
+             const uint8_t *host_version; size_t host_version_len; const uint8_t *nonce; size_t nonce_len; }} H;\n\
+             int footnote_gguf_init_ex(const char *d, const char *v, int verbose, const H *h, char **err) {{\n\
+             static const uint8_t zero[32];\n\
+             return !(d && !v && !verbose && h && h->version == 1 && h->flags == 0\n\
+             && h->host_id_len == 8 && !memcmp(h->host_id, \"footnote\", 8)\n\
+             && h->host_version_len == {} && !memcmp(h->host_version, \"{version}\", {})\n\
+             && h->nonce && h->nonce_len == 32 && memcmp(h->nonce, zero, 32)); }}\n",
+            version.len(),
+            version.len()
+        );
+        // `init` fails in this one: only a correct `init_ex` call opens it.
+        open_stub("with_init_ex", 1, &init_ex).unwrap();
+        open_stub("without_init_ex", 0, "").unwrap();
+        assert!(open_stub("init_fails", 1, "").is_err());
+    }
+
+    #[test]
+    fn every_handshake_has_its_own_nonce() {
+        let (a, b) = (handshake_nonce().unwrap(), handshake_nonce().unwrap());
+        assert!(a.len() >= abi::HANDSHAKE_MIN_NONCE_LEN);
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn runtime_initializes_vulkan_when_allowed_after_cpu_init() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1689,6 +1883,7 @@ mod tests {
         let rt = Runtime {
             dir: PathBuf::from("runtime"),
             init: mock_init,
+            init_ex: None,
             string_free: mock_string_free,
             devices: mock_devices,
             inspect: mock_inspect,
@@ -1708,6 +1903,30 @@ mod tests {
         ensure_vulkan_initialized(&rt, true, || Some(PathBuf::from("ggml-vulkan.dll"))).unwrap();
         assert!(SAW_VULKAN.load(Ordering::Acquire));
         assert!(rt.vulkan_tried.load(Ordering::Acquire));
+
+        // With `init_ex` exported, the late registration goes through it, not through `init`.
+        static SAW_INIT_EX: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn mock_init_ex(
+            _dir: *const c_char,
+            vulkan: *const c_char,
+            _verbose: std::ffi::c_int,
+            handshake: *const abi::FootnoteHostHandshake,
+            _err: *mut *mut c_char,
+        ) -> std::ffi::c_int {
+            // SAFETY: the engine passes a handshake that lives for the call.
+            let h = unsafe { &*handshake };
+            if !vulkan.is_null() && h.nonce_len >= abi::HANDSHAKE_MIN_NONCE_LEN {
+                SAW_INIT_EX.store(true, Ordering::Release);
+            }
+            abi::OK
+        }
+        let rt = Runtime {
+            init_ex: Some(mock_init_ex),
+            vulkan_tried: AtomicBool::new(false),
+            ..rt
+        };
+        ensure_vulkan_initialized(&rt, true, || Some(PathBuf::from("ggml-vulkan.dll"))).unwrap();
+        assert!(SAW_INIT_EX.load(Ordering::Acquire));
     }
 
     #[test]
