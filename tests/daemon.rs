@@ -1278,21 +1278,35 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
         "expected external caller impact line: {impact_val}"
     );
 
-    // 2. Edit repo, queue coalescing in-daemon sync, and verify updated symbol serves via pooled daemon reader.
-    fs::write(
-        repo.join("src/util.py"),
-        "def compute(x: int) -> int:\n    return x + 1\n\ndef refreshed_symbol() -> int:\n    return 42\n",
-    )
-    .unwrap();
+    // 2. External agent MCP sessions cannot invoke `footnote_code_sync_queue` even for a known root.
     let q_resp = rpc(&[serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
         "params":{"name":"footnote_code_sync_queue","arguments":{
             "root": repo.to_string_lossy()
         }}
     })]);
-    let q_val: Value =
-        serde_json::from_str(q_resp[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(q_val["queued"], true);
+    assert!(
+        q_resp[0]["result"]["isError"] == true,
+        "internal RPC must be rejected for agent MCP sessions: {:?}",
+        q_resp[0]
+    );
+    let q_txt = q_resp[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        q_txt.contains("internal RPC"),
+        "unexpected error for internal RPC: {q_txt}"
+    );
+
+    // 3. Edit repo, queue a background sync via the CLI, and verify updated symbol serves via pooled daemon reader.
+    fs::write(
+        repo.join("src/util.py"),
+        "def compute(x: int) -> int:\n    return x + 1\n\ndef refreshed_symbol() -> int:\n    return 42\n",
+    )
+    .unwrap();
+    bin(&state)
+        .env("FOOTNOTE_CODE_PARSER", "1")
+        .args(["code-sync", "--queued", "--root", repo.to_str().unwrap()])
+        .assert()
+        .success();
 
     let sync_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut synced = false;
