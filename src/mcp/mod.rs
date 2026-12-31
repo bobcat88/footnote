@@ -2247,6 +2247,15 @@ fn recall_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Va
     Ok(compact_unless_verbose(results, args))
 }
 
+/// Read-side mask for a memory stored before a redaction rule existed (#1277). Only for public memory chunks:
+/// `footnote_get` never reads a `personal` one.
+#[cfg(feature = "memory")]
+fn mask_memory_text(hit: &mut Value) {
+    if let Some(text) = hit["text"].as_str() {
+        hit["text"] = json!(footnote_core::redact::redact_secrets(text).0);
+    }
+}
+
 /// `footnote_get`: one id or a list of ids, as chunks or records; records the memories it shows (#511, #534).
 fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     let session_project = session_meta.project.as_deref();
@@ -2284,6 +2293,7 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
             let is_chunk = hit["resolved_kind"] == "chunk";
             #[cfg(feature = "memory")]
             if is_chunk {
+                mask_memory_text(&mut hit);
                 crate::memory::label_external(&c, std::slice::from_mut(&mut hit));
             }
             #[cfg(feature = "memory")]
@@ -2308,6 +2318,7 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
             let mut hit = chunk_by_id(&c, id)?;
             #[cfg(feature = "memory")]
             if is_mem {
+                mask_memory_text(&mut hit);
                 crate::memory::label_external(&c, std::slice::from_mut(&mut hit));
             }
             #[cfg(feature = "memory")]
@@ -4429,5 +4440,58 @@ mod batch_read_tests {
             err.contains("remote, unknown, or non-local drive paths are refused"),
             "{err}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "memory"))]
+mod masking_tests {
+    use super::*;
+
+    /// A row an older binary could have left: the credential is in the text and in a tag (#1277).
+    #[test]
+    fn get_masks_a_legacy_credential_and_leaves_clean_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("memory.db");
+        let mut c = crate::app::open(&db, true)?;
+        let clean = "Deploys read the token budget from src/a.rs.";
+        let saved = crate::memory::remember(
+            &mut c,
+            &json!([
+                {"text": "placeholder", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-01"},
+                {"text": clean, "kind": "fact", "scope": "alpha", "observed_at": "2026-12-01"}
+            ]),
+            &[],
+            "cli",
+        )?;
+        let id = saved["stored"][0]["id"].as_i64().unwrap();
+        let other = saved["stored"][1]["id"].as_i64().unwrap();
+        let key = format!("sk-{}", "a1b2c3d4".repeat(3));
+        c.execute(
+            "UPDATE chunks SET text=?1 WHERE id=?2",
+            rusqlite::params![format!("deploy with {key} today"), id],
+        )?;
+        c.execute(
+            "INSERT INTO memory_tags SELECT source_id,?1 FROM chunks WHERE id=?2",
+            rusqlite::params![key, id],
+        )?;
+        drop(c);
+        let shared = Shared::new_lazy_audit(&db, None, None);
+        let meta = SessionMeta {
+            project: Some("alpha".into()),
+            ..Default::default()
+        };
+        for args in [
+            json!({"id": id}),
+            json!({"id": id, "verbose": true}),
+            json!({"id": id, "kind": "record", "verbose": true}),
+            json!({"id": [id, other], "verbose": true}),
+        ] {
+            let got = dispatch(&shared, "footnote_get", &args, &meta)?.to_string();
+            assert!(!got.contains(&key), "{args}: {got}");
+            assert!(got.contains("deploy with "), "{args}: {got}");
+        }
+        let got = dispatch(&shared, "footnote_get", &json!({"id": other}), &meta)?;
+        assert!(got.to_string().contains(clean), "{got}");
+        Ok(())
     }
 }

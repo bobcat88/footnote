@@ -233,12 +233,15 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
     if !flags.anchors() {
         return Ok(vec![]);
     }
+    // The SQL returns public rows only, so these rows need no `scope` to be masked.
     let map_row = |r: &rusqlite::Row<'_>| {
-        Ok(json!({
+        let mut row = json!({
             "id": r.get::<_, i64>(0)?,
             "text": r.get::<_, String>(1)?,
             "observed_at": r.get::<_, String>(2)?,
-        }))
+        });
+        crate::mask_row(&mut row);
+        Ok(row)
     };
     if let [single] = anchors {
         let mut s = c.prepare_cached(&anchored_sql(true, flags.tags(), flags.handoff_context()))?;
@@ -418,6 +421,7 @@ pub fn anchored_in_scope_with_anchor(
                 let mut v = hydrated.into_entry(r.id, r.kind.into(), r.scope, r.observed_at, text);
                 v["match"] = json!("anchor");
                 v["matched_anchor"] = json!(r.anchor);
+                crate::mask_row(&mut v);
                 v
             })
             .collect());
@@ -479,6 +483,7 @@ pub fn anchored_in_scope_with_anchor(
             let mut v = hydrated.into_entry(id, kind, sc, date, text);
             v["match"] = json!("anchor");
             v["matched_anchor"] = json!(matched);
+            crate::mask_row(&mut v);
             v
         })
         .collect())
@@ -889,7 +894,7 @@ fn rank_anchor_candidates(
     Ok(ranked
         .into_iter()
         .map(|w| {
-            json!({
+            let mut row = json!({
                 "id": w.id,
                 "kind": w.kind,
                 "scope": w.scope,
@@ -899,7 +904,9 @@ fn rank_anchor_candidates(
                 "text": texts.get(&w.id).map_or("", String::as_str),
                 "match": "error_signature",
                 "matched_signatures": w.matched_sigs,
-            })
+            });
+            crate::mask_row(&mut row);
+            row
         })
         .collect())
 }
@@ -1015,6 +1022,7 @@ fn fts_fallback(
             let mut v = hydrated.into_entry(hit.id, hit.kind, hit.scope, hit.observed_at, hit.text);
             v["match"] = json!("error_signature");
             v["matched_signatures"] = json!(hit.overlap);
+            crate::mask_row(&mut v);
             v
         })
         .collect())
@@ -1098,13 +1106,9 @@ pub fn anchored_under(
     let mut q = c.prepare_cached(&anchored_under_rows_sql(&scope, root_filter, args.len()))?;
     let rows = q
         .query_map(rusqlite::params_from_iter(&args), |r| {
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "kind": r.get::<_, String>(1)?,
-                "scope": r.get::<_, String>(2)?,
-                "observed_at": r.get::<_, String>(3)?,
-                "text": r.get::<_, String>(4)?,
-            }))
+            let mut row = crate::pack::row(r)?;
+            crate::mask_row(&mut row);
+            Ok(row)
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok((n, rows))
