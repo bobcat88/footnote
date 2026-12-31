@@ -2070,6 +2070,35 @@ def publish_release(
         _publish_github_release(root, tag, assets, gh_notes_file, runner=runner, sleep_fn=sleep_fn)
 
 
+def run_post_release_hook(
+    hook: Path,
+    version: str,
+    out_dir: Path,
+    *,
+    dry_run: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Run an optional caller-supplied script after publishing a release.
+
+    Passes `FOOTNOTE_RELEASE_VERSION`, `FOOTNOTE_RELEASE_TAG`, and `FOOTNOTE_RELEASE_OUT_DIR`
+    in the hook environment so external plugin repos stay decoupled from Footnote.
+    """
+    hook_path = hook.expanduser().resolve()
+    if not hook_path.is_file():
+        raise ReleaseError(f"--post-release-hook file not found: {hook_path}")
+    cmd = [sys.executable, str(hook_path)] if hook_path.suffix == ".py" else [str(hook_path)]
+    if dry_run:
+        print(f"would run post-release hook: {' '.join(cmd)} (FOOTNOTE_RELEASE_TAG=v{version})")
+        return
+    env = dict(os.environ)
+    env["FOOTNOTE_RELEASE_VERSION"] = version
+    env["FOOTNOTE_RELEASE_TAG"] = f"v{version}"
+    env["FOOTNOTE_RELEASE_OUT_DIR"] = str(out_dir)
+    res = runner(cmd, env=env, check=False)
+    if res.returncode != 0:
+        raise ReleaseError(f"post-release hook failed (exit {res.returncode}): {hook_path}")
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -2116,6 +2145,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Kept for compatibility: Linux artifacts are built by default (see --no-linux)",
     )
     parser.add_argument("--skip-publish", action="store_true", help="Skip wiki, GitLab, and GitHub publishing")
+    parser.add_argument(
+        "--post-release-hook",
+        type=Path,
+        help="Optional local script to run after publishing (receives FOOTNOTE_RELEASE_VERSION, FOOTNOTE_RELEASE_TAG, FOOTNOTE_RELEASE_OUT_DIR)",
+    )
     parser.add_argument(
         "--out-dir",
         type=Path,
@@ -2200,10 +2234,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if refreshed:
                     print(f"refreshed installed local plugin(s) offline: {', '.join(refreshed)}")
 
+        if args.post_release_hook is not None and not args.post_release_hook.expanduser().is_file():
+            raise ReleaseError(f"--post-release-hook file not found: {args.post_release_hook}")
+
         if args.skip_publish:
             print("skipping publish (--skip-publish)")
         else:
             publish_release(ROOT, version, assets, notes, dry_run=args.dry_run)
+            if args.post_release_hook is not None:
+                run_post_release_hook(args.post_release_hook, version, out_dir, dry_run=args.dry_run)
 
         print(f"release_local: v{version} {'dry-run ' if args.dry_run else ''}complete")
         return 0

@@ -2431,6 +2431,43 @@ class TestGithubRetryDigest(unittest.TestCase):
         self.assertIn("POST /releases/7/assets?name=" + ghjob.SETUP, steps)
 
 
+class TestPostReleaseHook(unittest.TestCase):
+    def test_post_release_hook_passes_version_env_and_skips_in_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hook = Path(td) / "hook.py"
+            hook.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            seen: list[tuple[list[str], dict[str, str]]] = []
+
+            def fake_run(cmd, env=None, check=False):
+                seen.append((list(cmd), dict(env or {})))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            release_local.run_post_release_hook(hook, "0.49.0", Path(td), dry_run=True, runner=fake_run)
+            self.assertEqual(seen, [])
+
+            release_local.run_post_release_hook(hook, "0.49.0", Path(td), dry_run=False, runner=fake_run)
+            self.assertEqual(len(seen), 1)
+            cmd, env = seen[0]
+            self.assertEqual(cmd, [sys.executable, str(hook.resolve())])
+            self.assertEqual(env["FOOTNOTE_RELEASE_VERSION"], "0.49.0")
+            self.assertEqual(env["FOOTNOTE_RELEASE_TAG"], "v0.49.0")
+            self.assertEqual(env["FOOTNOTE_RELEASE_OUT_DIR"], td)
+
+    def test_post_release_hook_fails_when_missing_or_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(release_local.ReleaseError):
+                release_local.run_post_release_hook(Path(td) / "missing.py", "0.49.0", Path(td))
+            hook = Path(td) / "fail.py"
+            hook.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            with self.assertRaises(release_local.ReleaseError):
+                release_local.run_post_release_hook(
+                    hook,
+                    "0.49.0",
+                    Path(td),
+                    runner=lambda cmd, env=None, check=False: subprocess.CompletedProcess(cmd, 2),
+                )
+
+
 if __name__ == "__main__":
 
     unittest.main()

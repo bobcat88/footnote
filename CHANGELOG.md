@@ -14,17 +14,25 @@ section is also its GitHub release notes.
 - **Hard-erase memory compaction:** `footnote memory-clean --purge <id>` (repeatable) permanently deletes a memory, rebuilds SQLite FTS5 and Tantivy search indexes, clears matching `embed-cache.db` entries, vacuums both databases, and verifies with a zero-byte canary scan that no copy of the purged text remains; it fails closed while another process holds the store open. `footnote memory-clean --compact` reruns the index rebuild and vacuum alone (#1272, !913).
 - **Short-session explicit durable decision prompt:** the Memory hook prompts the agent to save when you state an explicit durable decision in a short session, while keeping the default periodic thresholds (`memory.every_turns: 10`, `memory.every_steps: 25`) unchanged (#1273, !907).
 - **Opt-in local `SessionEnd` observer:** setting `memory.observer` to `true` enables a default-off, local-only end-of-session observer (configured via flat keys in `memory.json`, with `memory.observer_allow_remote` off by default) that extracts up to 5 missed discoveries after a session ends at zero agent-token cost; run `footnote install --memory` after enabling to register the hook (#1276, !916).
+- **Newer memory updates rank first:** explicit replacements now outrank older notes in hybrid recall, lifting top-1 from 25/39 to 35/39 (#1275, !919).
+- **Standalone GGUF providers & host handshake:** single-file runtimes now load without llama.cpp companions and support optional `init_ex` (!925).
+- **Faster bulk embedding indexing:** length-bucketed batching speeds up FP32 `bekko-a8m` indexing by 1.87× with matching vectors (#1267, !921).
+- **Rust embedding benchmark CLI:** `embed_bench` scores, times, and leak-checks splits using production code, auditing 133K rows in ~1.3s (#1270, !922).
 
 ### Fixed
 
 - **Calibrated locked-memory boost in lexical recall:** bounded the locked-memory boost in lexical recall (cap `0.03`, association cap `0.25`), improving FR/EN lexical `nDCG@10` from `0.6371` to `0.7520` and cutting wrong locked top-1 results from `45/120` to `12/120` while keeping hybrid recall unchanged at `0.9146` (#1274, !911).
 - **Secret redaction in anchors, tags, merge drafts, and reads:** redacts recognized credentials in `code` anchors, `tags`, and pending merge drafts on write, and masks credentials on read in `memory-list`, startup packs, and `anchored_in_scope` while leaving `personal` scope untouched (#1277, !915).
+- **Legacy secret masking across all reads:** passwords and keys in older memories are now redacted in recall, `footnote_get`, anchors, and review (#1277, !920).
+- **Memory permission hold & injection warnings:** risky MCP permission grants wait for review and blunt injected directives stay out of startup packs (#1252, !923).
+- **Stable schema-count test:** eliminated a flaky race in `a_recall_reads_sqlite_master_at_most_once` (13/100 → 0/100 failures) (#1278, !919).
 - **Maintenance, CI, and helper receipt fixes:** resolved a Rust 1.101 `clippy::question_mark` warning in `crates/search/src/rerank.rs` (!905), isolated the skip-log test in `scripts/test_gate_scope.py` and updated the daemon internal RPC test in `tests/daemon.rs` (!910), and added the `provider` field to helper receipts in `scripts/install_local.py`, `.gitlab-ci.yml`, and `docs/gitlab-ci.hosted-backup.yml` (!914, !917).
 
 ### Documentation
 
 - **GGUF plugin C ABI v3 specification and conformance harness:** documented the GGUF runtime plugin C ABI v3 contract in `docs/GGUF-PLUGIN-ABI.md` alongside a runnable conformance harness in `crates/gguf-runtime/examples/abi_conformance.rs` (#1255, !909).
 - **Stopword removal benchmark decision:** recorded the pre-registered stopword benchmark results in `bench/DECISION.md` (Arm B failed; Arm A remains pending `LongMemEval-S`/`Alloprof`; shipped stopwords remain unchanged) (#1192, !912).
+- **Stage-0 exact-anchor benchmark decision:** recorded why the exact-anchor boost was dropped in `bench/DECISION.md` (failed 3/6 gates) (#1271, !924).
 
 ## [0.49.0] - 2026-12-29
 
