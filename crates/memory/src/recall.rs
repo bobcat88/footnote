@@ -14,6 +14,8 @@ use footnote_search::IdSet;
 
 use crate::hot_index::MemoryHotIndex;
 
+mod replacements;
+
 /// How recall spreads activation from its best direct hits to the memories they share an anchor, tag or session with (#381).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -1647,6 +1649,76 @@ fn select_top_candidates(
     }
 }
 
+/// `locked` and `binding` rules keep the slot their activation earned.
+fn is_rule_tag(tag: &str) -> bool {
+    matches!(tag, "locked" | "binding")
+}
+
+/// Among the first `window` ranked candidates, move an unlinked replacement right before the note it updates (#1275),
+/// with at least that note's activation. Only hits the query found itself take part.
+fn prefer_replacements(
+    query: &str,
+    scored: &mut Vec<ScoredRecallCandidate<'_>>,
+    window: usize,
+    hit_tags: &HashMap<i64, Vec<String>>,
+) {
+    let notes: Vec<replacements::Note<'_>> = scored
+        .iter()
+        .take(window)
+        .map(|cand| {
+            let text = match cand.kind {
+                RecallCandidateKind::Direct(hit) => Some(hit.text.as_str()),
+                RecallCandidateKind::Neighbor => None,
+            };
+            replacements::Note {
+                scope: &cand.meta.scope,
+                observed_at: &cand.meta.observed_at,
+                text: text.unwrap_or_default(),
+                fixed: text.is_none()
+                    || cand.links.supersedes.is_some()
+                    || !cand.links.superseded_by.is_empty()
+                    || hit_tags
+                        .get(&cand.id)
+                        .is_some_and(|tags| tags.iter().any(|t| is_rule_tag(t))),
+            }
+        })
+        .collect();
+    let Some(order) = replacements::replacement_order(query, &notes) else {
+        return;
+    };
+    let rest = scored.split_off(order.len());
+    let mut slots: Vec<_> = std::mem::take(scored).into_iter().map(Some).collect();
+    scored.extend(order.iter().filter_map(|&i| slots[i].take()));
+    for i in (1..scored.len()).rev() {
+        if order[i - 1] > order[i] {
+            scored[i - 1].activation = scored[i - 1].activation.max(scored[i].activation);
+        }
+    }
+    scored.extend(rest);
+}
+
+/// [`prefer_replacements`] for hydrated `memories`, after a reranker or its floor reordered them.
+fn prefer_replacement_entries(query: &str, memories: &mut Vec<Value>) {
+    let notes: Vec<replacements::Note<'_>> = memories
+        .iter()
+        .map(|m| replacements::Note {
+            scope: m["scope"].as_str().unwrap_or_default(),
+            observed_at: m["observed_at"].as_str().unwrap_or_default(),
+            text: m["text"].as_str().unwrap_or_default(),
+            fixed: !m["supersedes"].is_null()
+                || !m["superseded_by"].is_null()
+                || m["tags"]
+                    .as_array()
+                    .is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(is_rule_tag)),
+        })
+        .collect();
+    let Some(order) = replacements::replacement_order(query, &notes) else {
+        return;
+    };
+    let mut slots: Vec<_> = std::mem::take(memories).into_iter().map(Some).collect();
+    memories.extend(order.into_iter().filter_map(|i| slots[i].take()));
+}
+
 const PRUNE_NEIGHBORS_THRESHOLD: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -1965,6 +2037,7 @@ fn rank_recall_candidates(
             }
             if rerank_outcome.is_some() || min_rerank_logit.is_some() {
                 memories = order_corrections(c, memories)?;
+                prefer_replacement_entries(query, &mut memories);
             }
             memories.truncate(limit);
             let mut resp = ranked.response(memories);
@@ -2154,10 +2227,15 @@ fn with_ranked_recall<T>(
     if let Some(min) = options.min_score.map(f64::from) {
         scored.retain(|cand| cand.activation >= min);
     }
+    // An unlinked replacement is looked for below the limit too: at least as deep as every search fetches.
+    let window = limit.max(SHARED_FETCH_DEPTH);
     if scored.iter().any(|cand| cand.meta.supersedes.is_some()) {
         rank_with_corrections(&mut scored); // the loop below cuts to the limit
     } else {
-        select_top_candidates(&mut scored, limit, options.per_session);
+        select_top_candidates(&mut scored, window, options.per_session);
+    }
+    if limit > 0 {
+        prefer_replacements(query, &mut scored, window, &hit_tags);
     }
     let mut gate = SessionCap::new(options.per_session);
     let mut winners: Vec<ScoredRecallCandidate<'_>> = Vec::with_capacity(limit.min(scored.len()));
@@ -2395,28 +2473,36 @@ mod tests {
         )
         .unwrap();
         drop(w);
-        // A fresh connection, so nothing is cached for it yet: the first recall is the costly one.
-        let mut c = footnote_search::store::open(&path, false).unwrap();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let seen = reads.clone();
-        c.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(move |e: TraceEvent<'_>| {
-                if let TraceEvent::Stmt(_, sql) = e
-                    && sql.contains("sqlite_master")
-                {
-                    seen.fetch_add(1, Ordering::Relaxed);
-                }
-            }),
-        )
-        .unwrap();
+        // A fresh connection, so nothing is cached for it yet: the first recall is the costly one. The schema cache is
+        // shared by the process and emptied when full, so tests running beside this one can force a second read. Try
+        // again then: a recall that really reads twice does so every time.
         let tags = ["rust".to_string()];
-        let out = recall(&c, "rust parser crash", Some("alpha"), 5, &[], &tags).unwrap();
-        c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        let mut fewest = usize::MAX;
+        for _ in 0..50 {
+            let mut c = footnote_search::store::open(&path, false).unwrap();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let seen = reads.clone();
+            c.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |e: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = e
+                        && sql.contains("sqlite_master")
+                    {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            )
             .unwrap();
-        assert!(!out["memories"].as_array().unwrap().is_empty(), "{out}");
-        let reads = reads.load(Ordering::Relaxed);
-        assert!(reads <= 1, "{reads} sqlite_master reads in one recall");
+            let out = recall(&c, "rust parser crash", Some("alpha"), 5, &[], &tags).unwrap();
+            c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            assert!(!out["memories"].as_array().unwrap().is_empty(), "{out}");
+            fewest = fewest.min(reads.load(Ordering::Relaxed));
+            if fewest <= 1 {
+                break;
+            }
+        }
+        assert!(fewest <= 1, "{fewest} sqlite_master reads in one recall");
     }
 
     /// Rows that tie, neighbors past the prune threshold and origins, so slicing has every order to keep.
@@ -4373,6 +4459,360 @@ mod tests {
         )?;
         assert_eq!(above_floor["memories"][0]["id"], old);
         assert!(above_floor["memories"][0].get("superseded_by").is_none());
+        Ok(())
+    }
+
+    /// A saved note: text, day of observation, scope and tags.
+    type Saved<'a> = (&'a str, &'a str, &'a str, &'a [&'a str]);
+
+    fn saved(notes: &[Saved<'_>]) -> Result<(tempfile::TempDir, Connection, Vec<i64>)> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let items: Vec<Value> = notes
+            .iter()
+            .map(|&(text, observed_at, scope, tags)| {
+                let mut item = json!({
+                    "kind": "fact", "text": text, "scope": scope, "observed_at": observed_at
+                });
+                if !tags.is_empty() {
+                    item["tags"] = json!(tags);
+                }
+                item
+            })
+            .collect();
+        let report = crate::remember(&mut c, &json!(items), &[], "cli")?;
+        let ids = report["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        Ok((dir, c, ids))
+    }
+
+    /// The ids recall returns when retrieval found `hits` (id and fusion score), best first.
+    fn ranked(c: &Connection, query: &str, hits: &[(i64, f64)], limit: usize) -> Result<Vec<i64>> {
+        let (shared, _) = crate::metadata::candidate_pool_arc(c, Some("alpha"), &[])?;
+        let found = records::RecallCandidates {
+            mode: "hybrid",
+            dense_strategy: None,
+            with_vectors: hits.len(),
+            lexical_fallback: false,
+            hits: hits
+                .iter()
+                .map(|&(id, score)| {
+                    let text =
+                        c.query_row("SELECT text FROM chunks WHERE id=?1", [id], |r| r.get(0))?;
+                    Ok(records::RecallCandidate {
+                        id,
+                        text,
+                        fusion_score: Some(score),
+                        dense_cosine: None,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        };
+        let (out, _) = rank_recall_candidates(
+            c,
+            query,
+            "alpha",
+            limit,
+            &[],
+            RecallOptions::default(),
+            shared.ids.len(),
+            shared.memories,
+            shared.newest.as_deref(),
+            &found,
+            &shared.ids,
+            true,
+            PRUNE_NEIGHBORS_THRESHOLD,
+        )?;
+        Ok(out["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect())
+    }
+
+    /// Whether `new`, retrieved a full point below `old`, comes out ahead of it.
+    fn promoted(old: Saved<'_>, new: Saved<'_>, query: &str) -> Result<bool> {
+        let (_dir, c, ids) = saved(&[old, new])?;
+        let out = ranked(&c, query, &[(ids[0], 2.0), (ids[1], 1.0)], 2)?;
+        Ok(out.first() == Some(&ids[1]))
+    }
+
+    const OLD_PORT: Saved<'static> = (
+        "The Boreal staging database port is 5433.",
+        "2026-10-01",
+        "alpha",
+        &[],
+    );
+    const NEW_PORT: Saved<'static> = (
+        "The Boreal staging database port changed to 6543.",
+        "2026-12-01",
+        "alpha",
+        &[],
+    );
+    const PORT_QUERY: &str = "Which port does the Boreal staging database use?";
+
+    #[test]
+    fn unlinked_replacement_passes_a_large_score_gap_before_the_limit() -> Result<()> {
+        let (_dir, c, ids) = saved(&[
+            OLD_PORT,
+            (
+                "Alice parks the van behind the warehouse.",
+                "2026-11-01",
+                "alpha",
+                &[],
+            ),
+            NEW_PORT,
+        ])?;
+        let hits = [(ids[0], 2.0), (ids[1], 1.6), (ids[2], 1.0)];
+        assert_eq!(ranked(&c, PORT_QUERY, &hits, 1)?, [ids[2]]);
+        assert_eq!(ranked(&c, PORT_QUERY, &hits, 3)?, [ids[2], ids[0], ids[1]]);
+        let links: i64 = c.query_row(
+            "SELECT COUNT(*) FROM memories WHERE supersedes IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(links, 0, "ordering must not save a link");
+        Ok(())
+    }
+
+    #[test]
+    fn unlinked_replacement_is_recognised_in_french() -> Result<()> {
+        assert!(promoted(
+            (
+                "La réunion d'équipe Boreal a lieu le lundi matin.",
+                "2026-10-01",
+                "alpha",
+                &[]
+            ),
+            (
+                "La réunion d'équipe Boreal est désormais le jeudi matin.",
+                "2026-12-01",
+                "alpha",
+                &[]
+            ),
+            "Quand a lieu la réunion d'équipe Boreal ?",
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_query_about_the_past_keeps_the_retrieval_order() -> Result<()> {
+        for query in [
+            "What was the previous Boreal staging database port?",
+            "Which port did the Boreal staging database use before?",
+            "Boreal staging database port it used to have",
+            "Old Boreal staging database port",
+            "Quel était le port de la base staging Boreal ?",
+            "Port de la base Boreal staging database auparavant",
+            "Port Boreal staging database anciennement",
+            "Port Boreal staging database avant la migration",
+        ] {
+            assert!(!promoted(OLD_PORT, NEW_PORT, query)?, "{query}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unrelated_newer_note_is_not_a_replacement() -> Result<()> {
+        for text in [
+            // Shares only the project name.
+            "The Boreal team switched to Slack.",
+            // Shares the project and one word of the property.
+            "Nightly backups of the Boreal database moved to Backblaze.",
+            // Same subject, another property, which the query does not ask about.
+            "The Boreal staging database password now lives in the vault.",
+            // Same subject without any update wording.
+            "The Boreal staging database port is also open to the office.",
+        ] {
+            let new = (text, "2026-12-01", "alpha", [].as_slice());
+            assert!(!promoted(OLD_PORT, new, PORT_QUERY)?, "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_strictly_newer_day_replaces() -> Result<()> {
+        for day in ["2026-10-01", "2026-09-30"] {
+            let new = (NEW_PORT.0, day, "alpha", NEW_PORT.3);
+            assert!(!promoted(OLD_PORT, new, PORT_QUERY)?, "{day}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn locked_and_binding_rules_are_neither_moved_nor_passed() -> Result<()> {
+        for tag in ["locked", "binding"] {
+            let tags = [tag];
+            let old = (OLD_PORT.0, OLD_PORT.1, OLD_PORT.2, tags.as_slice());
+            assert!(!promoted(old, NEW_PORT, PORT_QUERY)?, "old {tag}");
+            // A tagged newer note may still outrank by activation, so it gets a gap no bonus closes.
+            let new = (NEW_PORT.0, NEW_PORT.1, NEW_PORT.2, tags.as_slice());
+            assert!(!promoted(OLD_PORT, new, PORT_QUERY)?, "new {tag}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replacement_never_crosses_scopes() -> Result<()> {
+        let old = (OLD_PORT.0, OLD_PORT.1, "global", OLD_PORT.3);
+        assert!(!promoted(old, NEW_PORT, PORT_QUERY)?);
+        let new = (NEW_PORT.0, NEW_PORT.1, "global", NEW_PORT.3);
+        assert!(!promoted(OLD_PORT, new, PORT_QUERY)?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_explicit_correction_chain_is_left_alone() -> Result<()> {
+        let (_dir, mut c, ids) = saved(&[OLD_PORT])?;
+        let old = ids[0];
+        let mut id_of = |item: Value| -> Result<i64> {
+            let report = crate::remember(&mut c, &json!([item]), &[], "cli")?;
+            Ok(report["stored"][0]["id"].as_i64().unwrap())
+        };
+        let new = id_of(
+            json!({"kind":"fact","scope":"alpha","observed_at":"2026-11-01",
+            "text":NEW_PORT.0,"supersedes":old}),
+        )?;
+        let later = id_of(
+            json!({"kind":"fact","scope":"alpha","observed_at":"2026-12-09",
+            "text":"The Boreal staging database port changed to 7000."}),
+        )?;
+        // Both ends of the explicit link live, as in a store written before restore cleared stale links.
+        c.execute(
+            "UPDATE sources SET status='indexed' WHERE id=(SELECT source_id FROM chunks WHERE id=?1)",
+            [old],
+        )?;
+        footnote_search::lexical::sync(&c)?;
+        let hits = [(old, 3.0), (new, 2.0), (later, 1.0)];
+        assert_eq!(ranked(&c, PORT_QUERY, &hits, 3)?, [new, old, later]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_newest_of_several_replacements_comes_first() -> Result<()> {
+        let (_dir, c, ids) = saved(&[
+            OLD_PORT,
+            (NEW_PORT.0, "2026-11-01", "alpha", &[]),
+            (
+                "The Boreal staging database port changed to 7000.",
+                "2026-12-01",
+                "alpha",
+                &[],
+            ),
+        ])?;
+        let hits = [(ids[0], 3.0), (ids[1], 2.0), (ids[2], 1.0)];
+        assert_eq!(ranked(&c, PORT_QUERY, &hits, 3)?, [ids[2], ids[1], ids[0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn reranked_entries_get_the_same_order_and_guards() {
+        let entry = |id: i64, day: &str, text: &str, tags: &[&str]| json!({"id": id, "scope": "alpha", "observed_at": day, "text": text, "tags": tags});
+        let ids = |query: &str, tags: &[&str]| {
+            let mut hits = vec![
+                entry(1, OLD_PORT.1, OLD_PORT.0, tags),
+                entry(2, NEW_PORT.1, NEW_PORT.0, &[]),
+            ];
+            prefer_replacement_entries(query, &mut hits);
+            hits.iter()
+                .filter_map(|h| h["id"].as_i64())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(PORT_QUERY, &[]), [2, 1]);
+        assert_eq!(ids(PORT_QUERY, &["locked"]), [1, 2]);
+        assert_eq!(ids("previous Boreal port", &[]), [1, 2]);
+    }
+
+    /// Ten synthetic update pairs (#1275): the outdated note is retrieved first, its unlinked replacement a point below.
+    #[test]
+    fn ten_update_pairs_prefer_the_replacement_and_keep_history() -> Result<()> {
+        let pairs = [
+            (
+                "Lumen builds run on Jenkins on the office server.",
+                "Lumen builds now run on GitHub Actions instead of Jenkins.",
+                "Where do the Lumen builds run?",
+                "Where did the Lumen builds run before?",
+            ),
+            (
+                "The Lumen staging database listens on port 5433.",
+                "The Lumen staging database port changed to 6543.",
+                "Which port does the Lumen staging database use?",
+                "What was the previous Lumen staging database port?",
+            ),
+            (
+                "Alice writes her code in Vim on the work laptop.",
+                "Alice switched to Helix for code on the work laptop.",
+                "Which editor does Alice code in?",
+                "Which editor did Alice use previously?",
+            ),
+            (
+                "Marc's work phone is a Pixel 6 with the team SIM.",
+                "Marc replaced the Pixel 6 work phone with an iPhone 16.",
+                "What is Marc's work phone?",
+                "What was Marc's old work phone?",
+            ),
+            (
+                "La réunion d'équipe Lumen a lieu le lundi matin à 9h.",
+                "La réunion d'équipe Lumen est désormais le jeudi matin à 10h.",
+                "Quand a lieu la réunion d'équipe Lumen ?",
+                "Quand avait lieu la réunion d'équipe Lumen auparavant ?",
+            ),
+            (
+                "Le site vitrine de Lumen est hébergé chez OVH.",
+                "Le site vitrine de Lumen est passé chez Scaleway, il n'est plus hébergé chez OVH.",
+                "Chez qui est hébergé le site vitrine de Lumen ?",
+                "Où était hébergé le site vitrine de Lumen avant ?",
+            ),
+            (
+                "The Lumen frontend installs its dependencies with npm.",
+                "The Lumen frontend now uses pnpm to install dependencies.",
+                "How does the Lumen frontend install dependencies?",
+                "What did the Lumen frontend use to install dependencies before?",
+            ),
+            (
+                "Sophie commande toujours un cappuccino au café du bureau.",
+                "Sophie a remplacé le cappuccino par un thé vert au café du bureau.",
+                "Que boit Sophie au café du bureau ?",
+                "Que commandait Sophie anciennement au café ?",
+            ),
+            (
+                "Nightly backups of the Lumen database are stored on the NAS.",
+                "Nightly backups of the Lumen database moved to Backblaze B2.",
+                "Where are the nightly Lumen database backups?",
+                "Where were Lumen database backups stored originally?",
+            ),
+            (
+                "Le service d'export de Lumen est écrit en Python.",
+                "Le service d'export de Lumen a été réécrit en Rust, il remplace la version Python.",
+                "Quel langage pour le service d'export de Lumen ?",
+                "Le service d'export de Lumen était écrit en quoi avant ?",
+            ),
+        ];
+        let notes: Vec<Saved<'_>> = pairs
+            .iter()
+            .flat_map(|&(old, new, ..)| {
+                [
+                    (old, "2026-10-01", "alpha", [].as_slice()),
+                    (new, "2026-12-01", "alpha", [].as_slice()),
+                ]
+            })
+            .collect();
+        let (_dir, c, ids) = saved(&notes)?;
+        let mut won = 0;
+        for (i, &(_, _, now, past)) in pairs.iter().enumerate() {
+            let (old, new) = (ids[2 * i], ids[2 * i + 1]);
+            // Every other pair's old note is a distractor behind the two.
+            let other = ids[(2 * i + 2) % ids.len()];
+            let hits = [(old, 2.0), (other, 1.5), (new, 1.0)];
+            won += usize::from(ranked(&c, now, &hits, 3)? == [new, old, other]);
+            assert_eq!(ranked(&c, past, &hits, 3)?, [old, other, new], "{past}");
+        }
+        assert_eq!(won, pairs.len());
         Ok(())
     }
 }
