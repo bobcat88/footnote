@@ -713,9 +713,7 @@ pub fn score_pairs(
                 },
                 #[cfg(feature = "llama")]
                 Backend::Gguf { model, on_gpu, .. } => {
-                    if let Err(e) = check_gguf_runtime_policy() {
-                        return Err(e);
-                    }
+                    check_gguf_runtime_policy()?;
                     match model.rank_many(query, docs) {
                         Ok((l, c)) => Ok((l, c, entry.device.clone())),
                         Err(e) if *on_gpu => Err(Some(e)),
