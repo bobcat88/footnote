@@ -206,7 +206,14 @@ fn review_in(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let old = (time::OffsetDateTime::now_utc().date() - time::Duration::days(OLD_DAYS)).to_string();
-    let short = |t: &str| t.chars().take(200).collect::<String>();
+    // Masked before the cut, which could otherwise leave part of a credential too short to detect (#1277).
+    let short = |t: &str| {
+        footnote_core::redact::redact_secrets(t)
+            .0
+            .chars()
+            .take(200)
+            .collect::<String>()
+    };
     let item = |id: i64, kind: &str, scope: &str, date: &str, text: &str| json!({"id": id, "kind": kind, "scope": scope, "observed_at": date, "text": short(text)});
 
     // Near-duplicates within one scope and kind: the older one is the candidate to forget (or to supersede by hand).
@@ -295,6 +302,13 @@ fn review_in(
     let mut pending = crate::memory::pending(&c)?;
     let pending_total = pending.len();
     pending.truncate(limit);
+    for row in &mut pending {
+        if row["scope"] != "personal"
+            && let Some(text) = row["text"].as_str()
+        {
+            row["text"] = json!(footnote_core::redact::redact_secrets(text).0);
+        }
+    }
     let counts = json!({"pending": pending_total, "skills_pending": skills_pending.len(), "memories": live.len(), "duplicates": duplicates_total, "old_sessions": old_sessions_total, "unused": unused_total});
     Ok(json!({
         "pending": pending, "skills_pending": skills_pending, "duplicates": duplicates, "old_sessions": old_sessions, "unused": unused, "counts": counts,
@@ -307,6 +321,47 @@ fn review_in(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    /// Pending rows and the near-duplicate list as an older binary could have left them (#1277).
+    #[test]
+    fn review_masks_legacy_credentials_and_leaves_clean_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("memory.db");
+        let mut c = crate::app::open(&db, true)?;
+        let key = format!("sk-{}", "a1b2c3d4".repeat(3));
+        // The credential straddles the 200-character cut of the list rows.
+        let long = format!("{}{key} today", "word ".repeat(37));
+        let clean = "Prefer tabs in every Makefile of the project.";
+        let item = |text: &str| json!({"text": text, "kind": "preference", "scope": "global", "observed_at": "2026-12-01"});
+        let saved = crate::memory::remember(
+            &mut c,
+            &json!([item("first placeholder"), item(clean)]),
+            &[],
+            "cli",
+        )?;
+        let id = saved["stored"][0]["id"].as_i64().unwrap();
+        c.execute(
+            "UPDATE chunks SET text=?1 WHERE id=?2",
+            rusqlite::params![long, id],
+        )?;
+
+        let live = review_in(dir.path(), Some(&db), 10)?.to_string();
+        assert!(!live.contains("sk-a1b2"), "{live}");
+
+        c.execute("UPDATE sources SET status='pending'", [])?;
+        let got = review_in(dir.path(), Some(&db), 10)?;
+        let pending = got["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 2, "{got}");
+        assert!(!got.to_string().contains("sk-a1b2"), "{got}");
+        assert_eq!(pending[1]["text"], clean);
+
+        c.execute("UPDATE memories SET scope='personal'", [])?;
+        let got = review_in(dir.path(), Some(&db), 10)?;
+        if let Some(row) = got["pending"].as_array().unwrap().first() {
+            assert_eq!(row["text"], long);
+        }
+        Ok(())
+    }
 
     // The brute-force scan this module used before #575: the reference the fast scan must match.
     fn words(text: &str) -> HashSet<String> {

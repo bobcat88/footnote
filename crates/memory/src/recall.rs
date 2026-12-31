@@ -1520,8 +1520,10 @@ fn recall_response(
     dense: DenseUsage,
     tags: &[String],
     pool: usize,
-    memories: Vec<Value>,
+    mut memories: Vec<Value>,
 ) -> Value {
+    // Masked last: ranking, reranking and replacement order all read the stored text.
+    memories.iter_mut().for_each(crate::mask_row);
     let mut out = json!({
         "kind": "memory_recall",
         "mode": mode,
