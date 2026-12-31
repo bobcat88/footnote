@@ -57,6 +57,8 @@ pub struct ModelManifest {
     pub pad_token: Option<String>,
     pub runtime: String,
     pub rerank_weight: Option<f64>,
+    /// The recipe label written at install; [`Self::batch_order_invariant`] reads it.
+    pub quantization: Option<String>,
     #[serde(flatten)]
     pub hints: ModelManifestHints,
 }
@@ -74,10 +76,19 @@ impl Default for ModelManifest {
             pad_token: None,
             runtime: "onnx".into(),
             rerank_weight: None,
+            quantization: None,
             hints: ModelManifestHints::default(),
         }
     }
 }
+
+/// `quantization` labels of recipes whose vector for a text does not depend on the other texts in its batch.
+const BATCH_ORDER_INVARIANT: [&str; 4] = [
+    "none (fp32)",
+    "none (fp16)",
+    "onnx-static-int8",
+    "onnx-weight-only",
+];
 
 /// Widest embedding a manifest may declare.
 pub const MAX_DIMENSION: usize = 4096;
@@ -90,6 +101,14 @@ impl ModelManifest {
     /// True when the manifest declares a cross-encoder reranker rather than an embedding model.
     pub fn is_reranker(&self) -> bool {
         self.kind == "reranker"
+    }
+
+    /// True only for a declared order-invariant recipe. Dynamic activation quantization (`onnx-dynamic-int8`) takes its
+    /// scales from the whole batch, so it, an unknown label and a missing one all say false: the texts keep their order.
+    pub fn batch_order_invariant(&self) -> bool {
+        self.quantization
+            .as_deref()
+            .is_some_and(|q| BATCH_ORDER_INVARIANT.contains(&q))
     }
 
     /// Validate the fixed recipe required by the ONNX encoder.
@@ -173,6 +192,27 @@ mod tests {
         assert_eq!(manifest.runtime, "onnx");
         assert_eq!(manifest.pad_token, None);
         assert!(manifest.validate_onnx().is_ok());
+    }
+
+    #[test]
+    fn only_declared_order_invariant_recipes_may_be_reordered() {
+        let mut manifest = onnx_manifest();
+        for (label, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("onnx-dynamic-int8"), false),
+            (Some("int8"), false),
+            (Some("Q8_0"), false),
+            (Some("none (fp32)"), true),
+            (Some("none (fp16)"), true),
+            (Some("onnx-static-int8"), true),
+            (Some("onnx-weight-only"), true),
+        ] {
+            manifest.quantization = label.map(str::to_string);
+            assert_eq!(manifest.batch_order_invariant(), expected, "{label:?}");
+        }
+        let null = ModelManifest::parse(r#"{"quantization":null}"#).unwrap();
+        assert!(!null.batch_order_invariant());
     }
 
     #[test]
