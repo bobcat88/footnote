@@ -31,7 +31,8 @@ def stamp_block() -> str:
 
 
 def run_bash(shell: str, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False, cwd=cwd, timeout=60)
+    env = {k: v for k, v in os.environ.items() if k != "FOOTNOTE_SKIP_LOG"}
+    return subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False, cwd=cwd, env=env, timeout=60)
 
 
 class TestGateScope(unittest.TestCase):
