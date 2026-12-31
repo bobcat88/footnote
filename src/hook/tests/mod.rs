@@ -17,6 +17,8 @@ mod impact_memory;
 #[cfg(feature = "code")]
 mod index_offer;
 
+mod observer;
+
 mod prose_lint;
 
 mod tool;

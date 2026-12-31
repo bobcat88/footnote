@@ -343,11 +343,30 @@ pub(super) static AGY_POST_MATCHER: std::sync::LazyLock<String> = std::sync::Laz
 });
 
 /// The same three events everywhere: pack at start, recall per prompt, and at Stop the request that makes the agent save
-/// its memories. Some agents also fire an end-of-session event (`codex exec` 0.180.0 runs `SessionEnd`), but no model
-/// turn follows it to save anything, so none is registered.
+/// its memories.
 #[cfg(feature = "memory")]
 pub(super) const MEMORY_EVENTS: [(&str, u64); 3] =
     [("SessionStart", 15), ("UserPromptSubmit", 10), ("Stop", 5)];
+/// The end-of-session event (Claude Code, and `codex exec` since 0.180.0). No model turn follows it, so it is
+/// registered only for the opt-in observer (`memory.observer`, #1276); uninstall removes it with the others.
+#[cfg(feature = "memory")]
+const OBSERVER_EVENTS: [(&str, u64); 1] = [("SessionEnd", 5)];
+
+/// Register [`OBSERVER_EVENTS`] when the observer is on in the settings of `state`; otherwise leave the file alone.
+#[cfg(feature = "memory")]
+fn add_observer_hook(
+    state: &Path,
+    path: &Path,
+    command: &str,
+    status: &'static str,
+    dry_run: bool,
+) -> Result<&'static str> {
+    if !footnote_core::config::policy_bool_switch(state, "memory.observer", false) {
+        return Ok(status);
+    }
+    let observer = add_hooks(path, &OBSERVER_EVENTS, command, dry_run)?;
+    Ok(either_registered(status, observer))
+}
 
 /// The /remember text is the save request itself: the agent writes its memories with the footnote_remember tool.
 /// Uninstall finds it by [`REMEMBER_PREFIX`], its first words.
@@ -639,7 +658,17 @@ pub(super) fn install_memory_agent(
     }
     let (hook_file, hooks) = (&agent.hooks.0, agent.hooks.1.as_path());
     match hook_file {
-        HookFile::Claude(m) | HookFile::Bridge(m) => add(
+        HookFile::Claude(m) => add(
+            label,
+            "hooks",
+            hooks,
+            add_claude_memory_hooks(hooks, ctx.command, m, dry_run).and_then(|status| {
+                let state = crate::state::state_dir()?;
+                add_observer_hook(&state, hooks, ctx.command, status, dry_run)
+            }),
+        )?,
+        // The DeepSeek bridge drops SessionEnd.
+        HookFile::Bridge(m) => add(
             label,
             "hooks",
             hooks,
@@ -2149,5 +2178,32 @@ mod coverage_tests {
             &state,
             &mut tiny_budget
         ));
+    }
+}
+
+#[cfg(all(test, feature = "memory"))]
+#[allow(clippy::unwrap_used)]
+mod observer_hook_tests {
+    use super::*;
+
+    #[test]
+    fn session_end_is_registered_only_with_the_observer_on_and_removed_by_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let path = tmp.path().join("settings.json");
+        let status = add_observer_hook(&state, &path, "footnote hook", "unchanged", false).unwrap();
+        assert_eq!(status, "unchanged");
+        assert!(!path.exists(), "off by default: the file is not touched");
+
+        std::fs::write(state.join("memory.json"), r#"{"observer":true}"#).unwrap();
+        let status = add_observer_hook(&state, &path, "footnote hook", "unchanged", false).unwrap();
+        assert_eq!(status, "registered");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("SessionEnd"), "{text}");
+
+        remove_memory_hooks(&path, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("SessionEnd"), "{text}");
     }
 }

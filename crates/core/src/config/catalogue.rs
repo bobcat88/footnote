@@ -330,6 +330,18 @@ fn build_catalogue() -> Vec<OptionSpec> {
             "Off by default; reconstructs pre-edit text in memory when available, or reads git HEAD once on full overwrites",
         ),
         bool_opt(
+            "memory.observer",
+            false,
+            "When a session ends, a model you run reads its conversation once and saves up to 5 discoveries the agent did not, through the same review rules as its own saves. After turning it on, run `footnote install --memory` to register the end-of-session hook (Claude Code, Codex)",
+            "Off by default. One local model call per session (default: an OpenAI-compatible server at 127.0.0.1:11434; set observer_endpoint and observer_model in memory.json); at most 32 KiB of conversation and 60 s by default. No agent tokens",
+        ),
+        bool_opt(
+            "memory.observer_allow_remote",
+            false,
+            "Lets the observer use a model on another machine: the HTTPS host named in observer_remote_host in memory.json, and no other",
+            "The session's conversation text then leaves this machine. Credentials it detects are masked, but other private content is sent",
+        ),
+        bool_opt(
             "usage.lean_log",
             true,
             "Measure Lean output savings and see rewrite rates and pass reasons by agent in footnote gain",
