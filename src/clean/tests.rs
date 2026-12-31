@@ -1945,3 +1945,26 @@ fn manual_merge_persists_cursor_across_runs_over_400_memories() {
         "expected distinct candidate windows: {first_candidates:?} vs {second_candidates:?}"
     );
 }
+
+#[test]
+fn a_saved_merge_proposal_holds_no_credential() {
+    let (dir, db, ids) = merge_fixture();
+    let key = format!("sk-{}", "a1b2c3d4".repeat(3));
+    let c = crate::app::open(&db, false).unwrap();
+    let pair = [ids[0], ids[1]];
+    let group = Group {
+        proposal: Proposal {
+            ids: pair.to_vec(),
+            text: format!("Deploy with {key} from src/deploy.rs."),
+            reason: format!("both quote {key}"),
+        },
+        plan: footnote_memory::plan_merge(&c, &pair).unwrap(),
+    };
+    save_proposal(dir.path(), &db, &[group], 3).unwrap();
+    let saved = std::fs::read_to_string(proposal_file(dir.path())).unwrap();
+    assert!(!saved.contains(&key), "{saved}");
+    assert!(
+        saved.contains("Deploy with ") && saved.contains(" from src/deploy.rs."),
+        "{saved}"
+    );
+}

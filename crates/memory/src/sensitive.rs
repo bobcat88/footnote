@@ -1,6 +1,39 @@
 //! Deterministic local detector for secrets and personal data in non-personal writes.
 
 use super::has_ascii_word;
+use serde_json::Value;
+use std::borrow::Cow;
+
+/// Credential spans in `text` replaced; clean text is borrowed. Callers skip `personal` memories.
+pub(crate) fn mask_text(text: &str) -> Cow<'_, str> {
+    footnote_core::redact::redact_secrets(text).0
+}
+
+/// Whether `tag` holds no credential. A tag cannot carry the placeholder, so a credential tag is dropped.
+pub(crate) fn tag_is_clean(tag: &str) -> bool {
+    footnote_core::redact::redact_secrets(tag).1 == 0
+}
+
+/// Drop credential tags from a public row on its way out.
+pub(crate) fn mask_tags(row: &mut Value) {
+    if let Some(tags) = row.get_mut("tags").and_then(Value::as_array_mut) {
+        tags.retain(|t| t.as_str().is_none_or(tag_is_clean));
+    }
+}
+
+/// Read-side mask for rows stored before a redaction rule existed: `text` and `tags` of every row
+/// except a `personal` one, which is stored and read as written.
+pub(crate) fn mask_row(row: &mut Value) {
+    if row["scope"] == "personal" {
+        return;
+    }
+    if let Some(Value::String(text)) = row.get_mut("text")
+        && let Cow::Owned(masked) = mask_text(text)
+    {
+        *text = masked;
+    }
+    mask_tags(row);
+}
 
 // Boundary rules, one per kind of scan:
 // - Keywords and labels (`authorization`, `account`, `cvv`, `ssn`, an IBAN's first letter): the byte
@@ -1594,3 +1627,7 @@ mod keyword_boundaries {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sensitive_tests.rs"]
+mod masking;

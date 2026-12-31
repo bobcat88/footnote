@@ -319,6 +319,7 @@ pub fn anchored_in_scope(
             .map(|(r, text)| {
                 let mut v = hydrated.into_entry(r.id, r.kind.into(), r.scope, r.observed_at, text);
                 v["match"] = json!("anchor");
+                crate::mask_row(&mut v);
                 v
             })
             .collect());
@@ -378,6 +379,7 @@ pub fn anchored_in_scope(
         .map(|(id, kind, sc, date, text)| {
             let mut v = hydrated.into_entry(id, kind, sc, date, text);
             v["match"] = json!("anchor");
+            crate::mask_row(&mut v);
             v
         })
         .collect())

@@ -371,7 +371,11 @@ pub(super) fn save_proposal(
     }
     let list: Vec<Value> = groups
         .iter()
-        .map(|g| json!({"ids": g.proposal.ids, "text": g.proposal.text, "reason": g.proposal.reason}))
+        .map(|g| {
+            // The model's text may quote a credential from an old memory; never leave it on disk.
+            let redact = |s| footnote_core::redact::redact_secrets(s).0;
+            json!({"ids": g.proposal.ids, "text": redact(&g.proposal.text), "reason": redact(&g.proposal.reason)})
+        })
         .collect();
     crate::atomic::write_bytes_atomic(
         &path,

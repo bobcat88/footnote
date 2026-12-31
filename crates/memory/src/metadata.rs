@@ -544,7 +544,9 @@ pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>>
     Ok(raw
         .into_iter()
         .map(|(id, kind, scope, observed_at, text)| {
-            hydrated.into_entry(id, kind, scope, observed_at, text)
+            let mut row = hydrated.into_entry(id, kind, scope, observed_at, text);
+            crate::mask_row(&mut row);
+            row
         })
         .collect())
 }
@@ -1667,11 +1669,15 @@ fn retag_inner(
         );
     }
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let source = if agent {
-        agent_memory_source(&tx, id, project)?
+    let (source, private) = if agent {
+        (agent_memory_source(&tx, id, project)?, false)
     } else {
-        memory_source(&tx, id, false)?.0
+        memory_source(&tx, id, false)?
     };
+    anyhow::ensure!(
+        private || add.iter().all(|t| crate::tag_is_clean(t)),
+        "a tag to add looks like a credential; nothing changed"
+    );
     // Probed once, before any table below is created.
     let has_hc = side_tables(&tx)?.handoff_context();
     if add.iter().any(|t| t == "handoff") {
