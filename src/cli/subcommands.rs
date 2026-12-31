@@ -412,8 +412,23 @@ pub(crate) enum PluginsAction {
         #[arg(long, requires = "from")]
         sig: Option<PathBuf>,
     },
-    /// Remove an installed plugin and its install record.
+    /// Remove an installed plugin and its install record, or an added GGUF runtime provider.
     Remove { name: String },
+    /// Add a signed GGUF runtime provider (ABI v3) from a local folder, without activating it.
+    AddProvider {
+        /// Folder with `plugins-manifest.json`, the runtime's files and their `.sig` files.
+        from: PathBuf,
+        /// Trust this Ed25519 publisher key (64 hex) for the package, instead of the Footnote release keys.
+        #[arg(long)]
+        publisher_key: Option<String>,
+        /// Consent to adding native code that runs once selected.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Make an added GGUF runtime provider the active one, after its signatures and ABI pass.
+    Select { id: String },
+    /// Go back to the default GGUF runtime (llama.cpp).
+    Reset,
     /// Check installed plugins against this engine (ABI, version) and their recorded SHA-256.
     Verify { name: Option<String> },
     /// Bring installed plugins to this engine's version; plugins that are not installed are left alone.

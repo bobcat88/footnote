@@ -41,6 +41,9 @@ pub struct Receipt {
     /// The plugin's other files (its companions) and their SHA-256 (#458). Receipts written before it read as none.
     #[serde(default)]
     pub files: Vec<ReceiptFile>,
+    /// The selected GGUF runtime provider (#1256); none for a plugin from the project's own release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// One companion file of an installed plugin.
@@ -150,6 +153,16 @@ impl Installed {
 
 /// Record `installed` as the receipt of `spec`.
 pub(super) fn record_install(state: &Path, spec: &PluginSpec, installed: &Installed) -> Result<()> {
+    record_provider_install(state, spec, installed, None)
+}
+
+/// [`record_install`] for the files of the GGUF runtime provider `provider`.
+pub(super) fn record_provider_install(
+    state: &Path,
+    spec: &PluginSpec,
+    installed: &Installed,
+    provider: Option<&str>,
+) -> Result<()> {
     let size_bytes = std::fs::metadata(&installed.path)?.len();
     let now = footnote_core::now_secs();
     write_receipt(
@@ -169,6 +182,7 @@ pub(super) fn record_install(state: &Path, spec: &PluginSpec, installed: &Instal
             signature_key_id: installed.signature_key_id.clone(),
             manifest_verified: installed.manifest_verified,
             files: installed.files.clone(),
+            provider: provider.map(str::to_string),
         },
     )
 }

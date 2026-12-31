@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 mod install;
+mod providers;
 mod receipt;
 mod spec;
 mod verify;
@@ -248,17 +249,81 @@ fn entry(state: &Path, spec: &PluginSpec, policy_file: Option<PathBuf>) -> Value
 }
 
 fn list_with(state: &Path, specs: &[PluginSpec], policy_file: Option<PathBuf>) -> Value {
-    json!({
+    let ctx = Ctx {
+        policy_file,
+        ..Ctx::runtime()
+    };
+    list_in(state, specs, &ctx)
+}
+
+fn list_in(state: &Path, specs: &[PluginSpec], ctx: &Ctx) -> Value {
+    let policy_file = ctx.policy_file.clone();
+    let mut out = json!({
         "platform": current_platform(),
         "engine_version": env!("CARGO_PKG_VERSION"),
         "abi_version": ABI_VERSION,
         "plugins": specs.iter().map(|s| entry(state, s, policy_file.clone())).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(spec) = specs.iter().find(|s| s.id == GGUF_SLOT) {
+        out["gguf_providers"] = providers::list(state, spec, ctx);
+    }
+    out
 }
 
 /// `footnote plugins list`: every plugin of this engine, installed or not, with its size, source, policy and state.
 pub fn list(state: &Path) -> Value {
     list_with(state, &catalog(), footnote_core::config::policy_path())
+}
+
+// --- GGUF runtime providers (#1256) -------------------------------------------------------------------------------------
+
+/// The plugin whose folder the selected provider fills; its id is the default provider's.
+const GGUF_SLOT: &str = "gguf-runtime";
+
+fn gguf_slot() -> Result<PluginSpec> {
+    catalog()
+        .into_iter()
+        .find(|s| s.id == GGUF_SLOT)
+        .context("this build has no GGUF runtime support (feature `llama`)")
+}
+
+/// `footnote plugins add-provider <folder>`.
+pub fn add_provider(
+    state: &Path,
+    from: &Path,
+    publisher_key: Option<&str>,
+    yes: bool,
+) -> Result<Value> {
+    providers::add(
+        state,
+        &gguf_slot()?,
+        from,
+        publisher_key,
+        yes,
+        &Ctx::runtime(),
+    )
+}
+
+/// `footnote plugins select <id>`.
+pub fn select_provider(state: &Path, id: &str) -> Result<Value> {
+    providers::select(
+        state,
+        &gguf_slot()?,
+        id,
+        &Ctx::runtime(),
+        &providers::probe_runtime,
+        crate::gpu::workers_running,
+    )
+}
+
+/// `footnote plugins reset`.
+pub fn reset_provider(state: &Path) -> Result<Value> {
+    providers::reset(
+        state,
+        &gguf_slot()?,
+        &providers::probe_runtime,
+        crate::gpu::workers_running,
+    )
 }
 
 /// Installed plugins for `footnote status`. `verified` here is the cheap check (receipt matches this engine and the file's
@@ -495,6 +560,9 @@ fn remove_spec(state: &Path, spec: &PluginSpec) -> Result<Value> {
 
 /// `footnote plugins remove <id>`.
 pub fn remove(state: &Path, id: &str) -> Result<Value> {
+    if providers::is_added(state, id) {
+        return providers::remove(state, &gguf_slot()?, id);
+    }
     remove_spec(state, &find(id)?)
 }
 

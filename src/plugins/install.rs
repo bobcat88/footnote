@@ -35,10 +35,32 @@ struct ReleaseFiles {
 
 /// `plugins-manifest.json` as `scripts/plugins_manifest.py` writes it.
 #[derive(Debug, Clone, Deserialize)]
-struct Manifest {
-    format: u32,
-    version: String,
+pub(super) struct Manifest {
+    pub(super) format: u32,
+    pub(super) version: String,
     plugins: Vec<ManifestEntry>,
+    /// Set in the package of a selectable GGUF runtime provider (#1256); releases have none.
+    #[serde(default)]
+    pub(super) provider: Option<ProviderMeta>,
+}
+
+/// Who a selectable GGUF runtime provider is. The manifest's signature covers it.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct ProviderMeta {
+    pub(super) id: String,
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) license_notice: Option<LicenseNotice>,
+    /// Benchmark receipt, shown as it is and never executed.
+    #[serde(default)]
+    pub(super) benchmark: Option<Value>,
+}
+
+/// A license notice file of a provider package.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct LicenseNotice {
+    pub(super) file: String,
+    pub(super) sha256: String,
 }
 
 /// Source from which a plugin release's files and manifest are fetched.
@@ -74,13 +96,13 @@ pub(super) struct ReleaseCache {
 
 /// One plugin file of a release.
 #[derive(Debug, Clone, Deserialize)]
-struct ManifestEntry {
+pub(super) struct ManifestEntry {
     id: String,
     platform: String,
     asset: String,
     version: String,
     abi_version: u32,
-    size: u64,
+    pub(super) size: u64,
     sha256: String,
 }
 
@@ -301,7 +323,7 @@ fn verified_manifest_cached(
 
 /// `spec`'s entry for release file `asset` in a verified manifest: there once, and in agreement with `spec` and with the signed
 /// checksum `expected`. A single-file plugin has one entry; a plugin with companions has one per file.
-fn manifest_entry(
+pub(super) fn manifest_entry(
     manifest: &Manifest,
     spec: &PluginSpec,
     asset: &str,
@@ -764,7 +786,7 @@ fn ensure_idle_for_swap(state: &Path, spec: &PluginSpec) -> Result<()> {
     ensure_idle_for_swap_with(state, spec, crate::gpu::workers_running)
 }
 
-fn ensure_idle_for_swap_with(
+pub(super) fn ensure_idle_for_swap_with(
     state: &Path,
     spec: &PluginSpec,
     mut workers_running: impl FnMut(&Path) -> bool,
@@ -966,7 +988,7 @@ pub(super) fn commit_install(
     }
 }
 
-fn receipt_file(name: &str, path: &Path, sha256: String) -> Result<ReceiptFile> {
+pub(super) fn receipt_file(name: &str, path: &Path, sha256: String) -> Result<ReceiptFile> {
     Ok(ReceiptFile {
         name: name.to_string(),
         sha256,
@@ -1033,7 +1055,7 @@ fn read_sig(path: &Path, named: bool) -> Result<Option<String>> {
 }
 
 /// Copy `from` into a new private file at `to`.
-fn copy_private(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn copy_private(from: &Path, to: &Path) -> Result<()> {
     let mut out = footnote_core::state::create_private_file_new(to)?;
     crate::update::copy_regular(from, &mut out, crate::update::MAX_COPY_BYTES)?;
     out.sync_all()?;
@@ -1041,16 +1063,16 @@ fn copy_private(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// One local file checked for an offline install: its source, SHA-256 and signing key.
-struct LocalFile {
-    name: &'static str,
-    from: PathBuf,
-    sha256: String,
-    key_id: Option<String>,
+pub(super) struct LocalFile {
+    pub(super) name: &'static str,
+    pub(super) from: PathBuf,
+    pub(super) sha256: String,
+    pub(super) key_id: Option<String>,
 }
 
 /// Check local file `from` as release file `name` of `spec`: a regular file, the pin (main file), and a valid signature (`sig`
 /// or `<file>.sig`). Only a main file whose SHA-256 is pinned in the engine may come without a signature.
-fn check_local(
+pub(super) fn check_local(
     spec: &PluginSpec,
     name: &'static str,
     from: &Path,

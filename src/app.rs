@@ -2237,6 +2237,13 @@ fn plugins_command(action: &Option<PluginsAction>) -> Result<Value> {
             Ok(out)
         }
         Some(PluginsAction::Remove { name }) => crate::plugins::remove(&state, name),
+        Some(PluginsAction::AddProvider {
+            from,
+            publisher_key,
+            yes,
+        }) => crate::plugins::add_provider(&state, from, publisher_key.as_deref(), *yes),
+        Some(PluginsAction::Select { id }) => crate::plugins::select_provider(&state, id),
+        Some(PluginsAction::Reset) => crate::plugins::reset_provider(&state),
         Some(PluginsAction::Verify { name }) => crate::plugins::verify(&state, name.as_deref()),
         Some(PluginsAction::Upgrade { yes }) => Ok(crate::plugins::upgrade_installed(&state, *yes)),
     }
