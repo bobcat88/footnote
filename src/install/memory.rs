@@ -343,7 +343,8 @@ pub(super) static AGY_POST_MATCHER: std::sync::LazyLock<String> = std::sync::Laz
 });
 
 /// The same three events everywhere: pack at start, recall per prompt, and at Stop the request that makes the agent save
-/// its memories (Codex and DeepSeek's bridge have no compaction or end-of-session event, and none is needed).
+/// its memories. Some agents also fire an end-of-session event (`codex exec` 0.180.0 runs `SessionEnd`), but no model
+/// turn follows it to save anything, so none is registered.
 #[cfg(feature = "memory")]
 pub(super) const MEMORY_EVENTS: [(&str, u64); 3] =
     [("SessionStart", 15), ("UserPromptSubmit", 10), ("Stop", 5)];

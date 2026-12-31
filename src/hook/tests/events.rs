@@ -499,3 +499,122 @@ fn fused_stop_scan_tracks_taint_skills_and_fix_capture_in_one_pass() {
         );
     }
 }
+
+#[test]
+fn a_stated_rule_in_a_short_session_is_asked_for_once() {
+    let (t, state, repo) = fixture();
+    let s = settings();
+    let transcript = t.path().join("transcript.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let event = |name: &str, prompt: &str| {
+        json!({
+            "hook_event_name": name,
+            "session_id": "ev-signal",
+            "cwd": repo.to_string_lossy(),
+            "prompt": prompt,
+            "transcript_path": transcript.to_string_lossy(),
+        })
+    };
+    let dir = state.join("memory-hook");
+    let path = session_path(&dir, "ev-signal");
+    let prompt = |text: &str| {
+        let mut st = load_session(&path);
+        let mut sync = Some(SharedDeliverySync::deferred("ev-signal"));
+        let ev = event("UserPromptSubmit", text);
+        with_ctx(&state, &s, &ev, &mut st, &mut sync, handle_prompt_submit).unwrap();
+        load_session(&path)
+    };
+    let stop = |st: &mut Session| {
+        let ev = event("Stop", "");
+        with_ctx(&state, &s, &ev, st, &mut None, handle_stop).unwrap()
+    };
+
+    let mut st = prompt("Rename the helper in lib.rs.");
+    assert_eq!(st.save_signal, None);
+    assert!(stop(&mut st).is_none());
+
+    let mut st = prompt("From now on, never push on Fridays.");
+    assert_eq!(st.save_signal, Some(0), "the signal is persisted");
+    let out = stop(&mut st).expect("save request");
+    assert_eq!(out["decision"], "block");
+    let reason = out["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Footnote memory: the user stated"),
+        "{reason}"
+    );
+    assert!(reason.contains("\"events-repo\""), "{reason}");
+    assert_eq!(st.save_signal, None);
+    assert!(stop(&mut st).is_none(), "one request per signal");
+
+    // Already saved during the turn.
+    let mut st = prompt("Remember that staging is read-only.");
+    fs::write(
+        &transcript,
+        "{\"name\":\"mcp__footnote-memory__footnote_remember\",\"input\":{}}\n",
+    )
+    .unwrap();
+    assert!(stop(&mut st).is_none());
+    assert_eq!(st.save_signal, None);
+
+    // `/remember` is the save itself.
+    let mut st = prompt("Decision: we keep SQLite.");
+    st.embed = true;
+    assert!(stop(&mut st).is_none());
+    assert_eq!(st.save_signal, None);
+}
+
+#[test]
+fn a_stated_rule_respects_the_stop_guards() {
+    let (t, state, repo) = fixture();
+    let s = settings();
+    let transcript = t.path().join("transcript.jsonl");
+    let event = json!({
+        "hook_event_name": "Stop",
+        "session_id": "ev-guard",
+        "cwd": repo.to_string_lossy(),
+        "transcript_path": transcript.to_string_lossy(),
+    });
+    let pending = || Session {
+        turns: 1,
+        save_signal: Some(0),
+        ..Default::default()
+    };
+    let run = |event: &Value, st: &mut Session| {
+        with_ctx(&state, &s, event, st, &mut None, handle_stop).unwrap()
+    };
+    let write_tokens = |tokens: u64| {
+        let row = json!({"type": "assistant", "message": {"usage": {"input_tokens": tokens}}});
+        fs::write(&transcript, format!("{row}\n")).unwrap();
+    };
+
+    write_tokens(1_000);
+    let mut st = Session {
+        subagent: true,
+        ..pending()
+    };
+    assert!(run(&event, &mut st).is_none(), "disposable subagent");
+
+    let mut continuing = event.clone();
+    continuing["stop_hook_active"] = json!(true);
+    let mut st = pending();
+    assert!(run(&continuing, &mut st).is_none(), "continuation");
+    assert_eq!(st.save_signal, Some(0));
+
+    write_tokens(85_000);
+    let mut st = pending();
+    assert!(run(&event, &mut st).is_none(), "high context defers");
+    assert_eq!(st.save_signal, Some(0));
+
+    write_tokens(150_000);
+    let mut st = pending();
+    let out = run(&event, &mut st).expect("handoff");
+    assert!(out["reason"].as_str().unwrap().contains("handoff"), "{out}");
+    assert_eq!(st.save_signal, Some(0), "the signal waits for a later Stop");
+
+    write_tokens(1_000);
+    let out = run(&event, &mut st).expect("deferred signal save");
+    assert!(
+        out["reason"].as_str().unwrap().contains("lasting decision"),
+        "{out}"
+    );
+}
