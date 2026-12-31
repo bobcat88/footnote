@@ -103,6 +103,21 @@ footnote gpu disable   # turns it off and removes the add-on
 
 You can also switch it in the launcher. The graphics card is shared with games and video while a Library is embedding.
 
+## Selectable GGUF runtime providers
+
+Footnote ships with `llama.cpp` as its default GGUF runtime, and also supports adding signed third-party or alternate
+GGUF runtime providers that implement the [GGUF plugin C ABI v3](../GGUF-PLUGIN-ABI.md):
+
+```bash
+footnote plugins add-provider <folder> --yes   # add a signed provider without activating it (optional --publisher-key <64-hex>)
+footnote plugins select <id>                   # verify signatures and ABI, then make it the active GGUF runtime
+footnote plugins reset                         # return to the default llama.cpp GGUF runtime
+footnote plugins remove <id>                   # remove an added provider
+footnote plugins list --json                   # inspect installed providers under gguf_providers
+```
+
+You can also switch providers and view matched benchmark comparisons on the Launcher's **Models** screen.
+
 ## Uninstall
 
 ```bash

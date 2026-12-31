@@ -39,6 +39,7 @@ Project names in this command are case insensitive. The `user` and `global` alia
 Footnote asks the agent to save at fixed moments, at the end of a turn and never twice in a row:
 
 - every 10 prompts (`memory.every_turns`) or every 25 finished tool calls (`memory.every_steps`), whichever comes first;
+- when you state an explicit durable decision in a short session (without changing the default 10-prompt / 25-step thresholds);
 - after a failed test passes following an edit, or after a `fix:` commit, to save a `fix` memory (Claude Code and Codex);
 - once when the session grows past 140,000 tokens of context (`memory.handoff_tokens`), to save a handoff tagged
   `handoff`;
@@ -47,6 +48,22 @@ Footnote asks the agent to save at fixed moments, at the end of a turn and never
 Which signals each agent supports differs: Claude Code and Codex run all of them, Antigravity runs the periodic save and
 handoffs, and Grok and DeepSeek Harness should be assumed to run the periodic save only. The detail is in
 [HOW-TO.md](../../HOW-TO.md#a-footnote-memory-persistent-cross-session-agent-memory).
+
+### Opt-in `SessionEnd` observer
+
+If you want a local model to review a finished session once and capture up to 5 discoveries the agent missed, turn on
+`memory.observer` (off by default, zero agent tokens, offline by default using a local OpenAI-compatible server at
+`127.0.0.1:11434`):
+
+```bash
+footnote config set memory.observer true
+footnote install --memory
+```
+
+Configure the endpoint and model with flat keys (`observer_endpoint`, `observer_model`) in `memory.json`. Remote hosts
+are blocked unless you also enable `memory.observer_allow_remote` and set `observer_remote_host` to one HTTPS host in
+`memory.json` (see [Privacy and data](Privacy-and-data.md)). Saved items pass through the same review rules as agent
+saves.
 
 ## How recall works in a session
 
@@ -161,6 +178,20 @@ footnote config set memory.clean_days 0      # turn the schedule off
 ```
 
 Every retirement and merge can be undone with `footnote memory-restore <id>`.
+
+### Permanent erasure
+
+`forget`, archiving, merges and supersessions keep the original text on disk so you can restore it. To permanently erase
+a memory (for example, after an accidental secret paste), close agent sessions and stop daemons first, then run:
+
+```bash
+footnote memory-clean --purge <id>           # irreversible; repeat --purge for multiple ids
+footnote memory-clean --compact              # rebuild search indexes and vacuum without deleting memories
+```
+
+`--purge` fails closed while another process holds the store open, deletes the memory from `memory.db`, rebuilds SQLite
+FTS5 and Tantivy indexes, removes matching entries from `embed-cache.db`, vacuums both databases, and verifies that no
+copy of the purged text remains in those files. Details and limits: [Erasing a memory](../../SECURITY.md#erasing-a-memory).
 
 ## Turning parts off
 

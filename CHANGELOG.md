@@ -5,6 +5,27 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## [Unreleased]
+
+### Added
+
+- **Selectable GGUF runtime providers:** add signed ABI v3 GGUF runtimes with `footnote plugins add-provider <folder> --yes` (optionally pinning a 64-hex Ed25519 `--publisher-key`), activate one with `footnote plugins select <id>`, return to the default `llama.cpp` runtime with `footnote plugins reset`, remove added providers with `footnote plugins remove <id>`, and inspect them under `gguf_providers` in `footnote plugins list --json` (#1256, !908).
+- **Launcher GGUF runtime picker:** the Models screen now lets you switch between installed GGUF runtime providers and shows a matched benchmark comparison card when benchmark receipts are available (#1257, !906).
+- **Hard-erase memory compaction:** `footnote memory-clean --purge <id>` (repeatable) permanently deletes a memory, rebuilds SQLite FTS5 and Tantivy search indexes, clears matching `embed-cache.db` entries, vacuums both databases, and verifies with a zero-byte canary scan that no copy of the purged text remains; it fails closed while another process holds the store open. `footnote memory-clean --compact` reruns the index rebuild and vacuum alone (#1272, !913).
+- **Short-session explicit durable decision prompt:** the Memory hook prompts the agent to save when you state an explicit durable decision in a short session, while keeping the default periodic thresholds (`memory.every_turns: 10`, `memory.every_steps: 25`) unchanged (#1273, !907).
+- **Opt-in local `SessionEnd` observer:** setting `memory.observer` to `true` enables a default-off, local-only end-of-session observer (configured via flat keys in `memory.json`, with `memory.observer_allow_remote` off by default) that extracts up to 5 missed discoveries after a session ends at zero agent-token cost; run `footnote install --memory` after enabling to register the hook (#1276, !916).
+
+### Fixed
+
+- **Calibrated locked-memory boost in lexical recall:** bounded the locked-memory boost in lexical recall (cap `0.03`, association cap `0.25`), improving FR/EN lexical `nDCG@10` from `0.6371` to `0.7520` and cutting wrong locked top-1 results from `45/120` to `12/120` while keeping hybrid recall unchanged at `0.9146` (#1274, !911).
+- **Secret redaction in anchors, tags, merge drafts, and reads:** redacts recognized credentials in `code` anchors, `tags`, and pending merge drafts on write, and masks credentials on read in `memory-list`, startup packs, and `anchored_in_scope` while leaving `personal` scope untouched (#1277, !915).
+- **Maintenance, CI, and helper receipt fixes:** resolved a Rust 1.101 `clippy::question_mark` warning in `crates/search/src/rerank.rs` (!905), isolated the skip-log test in `scripts/test_gate_scope.py` and updated the daemon internal RPC test in `tests/daemon.rs` (!910), and added the `provider` field to helper receipts in `scripts/install_local.py`, `.gitlab-ci.yml`, and `docs/gitlab-ci.hosted-backup.yml` (!914, !917).
+
+### Documentation
+
+- **GGUF plugin C ABI v3 specification and conformance harness:** documented the GGUF runtime plugin C ABI v3 contract in `docs/GGUF-PLUGIN-ABI.md` alongside a runnable conformance harness in `crates/gguf-runtime/examples/abi_conformance.rs` (#1255, !909).
+- **Stopword removal benchmark decision:** recorded the pre-registered stopword benchmark results in `bench/DECISION.md` (Arm B failed; Arm A remains pending `LongMemEval-S`/`Alloprof`; shipped stopwords remain unchanged) (#1192, !912).
+
 ## [0.49.0] - 2026-12-29
 
 ### Added
