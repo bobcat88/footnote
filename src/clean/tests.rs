@@ -635,6 +635,8 @@ fn invalid_agent_and_dry_run_do_not_persist_clean_settings() {
         text: None,
         anchors: &[],
         archive: None,
+        purge: &[],
+        compact: false,
     };
     assert!(run_with_options_in(dir.path(), &opts).is_err());
     assert_eq!(settings(), before);
@@ -1495,6 +1497,8 @@ fn an_encrypted_store_is_never_sent_to_an_agent_or_written_as_plaintext() {
                 text: None,
                 anchors: &[],
                 archive: None,
+                purge: &[],
+                compact: false,
             },
         )
         .unwrap();
@@ -1738,6 +1742,8 @@ fn approval_applies_only_to_selected_db_and_refuses_mismatch() {
             text: None,
             anchors: &[],
             archive: None,
+            purge: &[],
+            compact: false,
         },
     )
     .unwrap();

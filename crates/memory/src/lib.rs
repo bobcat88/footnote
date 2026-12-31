@@ -160,6 +160,7 @@ mod metadata;
 mod pack;
 #[cfg(any(test, feature = "experimental-memory"))]
 pub mod provenance;
+mod purge;
 mod recall;
 mod recurrence;
 #[cfg(any(test, feature = "experimental-memory"))]
@@ -183,6 +184,7 @@ pub use hot_index::{
 pub use merge::*;
 pub use metadata::*;
 pub use pack::*;
+pub use purge::*;
 pub use recall::*;
 pub use recurrence::*;
 pub use rescope::*;

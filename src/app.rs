@@ -1105,6 +1105,8 @@ fn run_memory(cli: &Cli) -> Result<Value> {
             text,
             anchor,
             archive,
+            purge,
+            compact,
             agent,
             model,
             scheduled,
@@ -1128,6 +1130,8 @@ fn run_memory(cli: &Cli) -> Result<Value> {
             text: text.as_deref(),
             anchors: anchor,
             archive: *archive,
+            purge,
+            compact: *compact,
         }),
         other => misrouted(other),
     }
