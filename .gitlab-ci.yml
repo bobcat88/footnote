@@ -540,7 +540,7 @@ installer:windows:
         id = 'gpu-vulkan'; name = 'Vulkan GPU acceleration'; platform = 'windows-x64'; version = $engineVersion
         abi_version = 1; sha256 = $gsha; size_bytes = (Get-Item $gpuModule).Length; source = 'ci-probe'
         path = (Resolve-Path probe\state\gpu\ggml-vulkan.dll).Path; installed_at = $now; verified_at = $now
-        signature_key_id = $null; manifest_verified = $false; files = @()
+        signature_key_id = $null; manifest_verified = $false; provider = $null; files = @()
       } | ConvertTo-Json -Compress | Set-Content -NoNewline -Encoding ascii probe\state\plugins\gpu-vulkan\installed.json
       # The GGUF runtime (#458) as `footnote plugins install gguf-runtime --yes` places it: the files the engine named, and a
       # receipt with each one's SHA-256.
@@ -553,7 +553,7 @@ installer:windows:
         id = 'gguf-runtime'; name = 'GGUF runtime (llama.cpp)'; platform = 'windows-x64'; version = $engineVersion
         abi_version = 3; sha256 = (Get-FileHash "$rtDir\$($ggufFiles[0])" -Algorithm SHA256).Hash.ToLower()
         size_bytes = (Get-Item "$rtDir\$($ggufFiles[0])").Length; source = 'ci-probe'; path = "$rtDir\$($ggufFiles[0])"
-        installed_at = $now; verified_at = $now; signature_key_id = $null; manifest_verified = $false; files = $companions
+        installed_at = $now; verified_at = $now; signature_key_id = $null; manifest_verified = $false; provider = $null; files = $companions
       } | ConvertTo-Json -Compress -Depth 4 | Set-Content -NoNewline -Encoding ascii "$rtDir\installed.json"
       $env:FOOTNOTE_STATE_DIR = (Resolve-Path probe\state).Path
       # The release engine verifies its own module and receipt against the SHA-256 pinned into it, and the runtime's files.
