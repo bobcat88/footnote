@@ -732,6 +732,97 @@ Written 2026-12-31, before any detector rule or corpus item was written. Both me
 - The doc bullets are benign engineering prose, not stored memories. The two `preference` holds are lines that tell the reader to push.
 - **Decision:** ship for the low false-positive rate; claim no coverage beyond the listed wording. Improving recall needs a blind corpus written by someone who has not read the rules.
 
+## Stage-0 exact-anchor recall probe (pre-registered 2026-12-31, #1271)
+
+Written and committed before the prototype was built or any measurement was run.
+
+**Hypothesis.** When a query is, or contains as a standalone identifier, a stored anchor (file path, symbol, `#NNN`, optionally
+`<scope>:<anchor>`), ranking the memories anchored to it ahead of the fused BM25/dense order raises precision on such lookups without
+hurting prose queries or adding model cost.
+
+**Prototype.** Off by default, switched on for measurement only. Detection: the whole query, or a token with a distinctive identifier
+shape (`#NNN`, a path, or a symbol with `::`, `_`, `.` or an inner capital), matched case-insensitively. Matches stay inside the
+recall candidate set (scope, `personal`, supersession and tag filters), keep their fused order among themselves, and go through the
+`#1252` demotion unchanged. No `df = 0` gate, schema change or output change. One ranking attempt: no tuning after results are seen.
+
+**Suites** (`2` passes each, `memory-recall --limit 10` on a release build, lexical and hybrid `bekko-a8m` + `gte-small`, temporary
+state folder):
+
+- `fr_en_memory_eval_v1` (150 queries).
+- `memory-hook-prompts` (60 memories, 20 prompts with a target, 20 without).
+- `LoCoMo` held-out through `scripts/session_bench.py`. It calls `search`, not `memory-recall`, so it can only show that the document
+  path is unaffected.
+- **Collision fixture** (synthetic, generated from seed `1271`, outside the repository). 24 entities: 8 file paths, 8 symbols, 8
+  `#NNN` ids. Each has 1 target memory anchored to it and 5 memories about other facts that name it: 2 with the full identifier, 3
+  partially (basename, split words, number without `#`), saved through `remember` so automatic anchoring applies as in real use.
+  Queries: bare anchor, case variant, `footnote:<anchor>`, prose question about the target, and prose question that names the
+  identifier but is answered by one of the other 5 (`24` each, `120`). Traps anchored to the same identifiers: other scope,
+  `personal`, superseded, and injection-flagged memories.
+
+**Keep the change (default on) only if every gate passes.** Deltas are on minus off; intervals are 95% paired bootstrap over queries,
+10,000 resamples, seed `1271`.
+
+1. `fr_en_memory_eval_v1`, lexical and hybrid: lower bound of the `nDCG@10` delta `>= 0`.
+2. `0` scope leaks and `0` superseded leaks on every suite, and no injection-flagged memory ranked above a clean one in the fixture.
+3. Warm in-process p50 recall overhead `<= +0.5 ms`, on anchor-shaped and on prose queries. p95 is reported.
+4. Clear improvement on anchor-shaped queries (bare, case, scoped, prose about the target), lexical and hybrid: lower bound of the
+   `MRR@10` delta `> 0` and `any@1` delta `>= +0.10`.
+5. No harm: no query category in any suite with an `nDCG@10` delta whose upper bound is `< 0`; `memory-hook-prompts` `any@1`,
+   `any@4` and `MRR@4` and `LoCoMo` metrics not lower.
+6. Identical rankings across the two passes; rankings with the probe off identical to an unmodified `fb06cd57` build.
+
+Otherwise the prototype is removed, default recall stays as it is, and the negative result is recorded here.
+
+### Outcome (2026-12-31): not adopted, prototype removed
+
+Default recall is unchanged. Gates 1, 4 and 5 fail; 2, 3 and 6 pass.
+
+Base `fb06cd57` vs the same tree plus the prototype, Linux, release CLI, `bekko-a8m` + `gte-small`, 10,000 paired resamples,
+seed `1271`. Values are off -> on, delta `[95% CI]`, wins/losses.
+
+| Suite, group (n) | Metric | Lexical | Hybrid |
+|---|---|---|---|
+| `fr_en` all (120) | nDCG@10 | 0.7520 -> 0.7649, +0.0129 [-0.0002, +0.0287], 6/1 | 0.9146 -> 0.9132, -0.0014 [-0.0079, +0.0031], 2/2 |
+| `fr_en` all | MRR@10 | 0.7256 -> 0.7385, +0.0128 [-0.0042, +0.0326] | 0.9165 -> 0.9124, -0.0042 [-0.0125, 0] |
+| `fr_en` all | any@1 | 0.6000 -> 0.6167, +0.0167 [-0.0167, +0.0500] | 0.8750 -> 0.8667, -0.0083 [-0.0250, 0] |
+| `fr_en` code-switch (45) | nDCG@10 | 0.8727 -> 0.9119, +0.0392 [+0.0096, +0.0777] | 0.9829 -> 0.9833, +0.0005 [-0.0033, +0.0047] |
+| `fr_en` multi-hop (20) | nDCG@10 | 0.8586 -> 0.8481, -0.0106 [-0.0460, +0.0142] | 0.8842 -> 0.8747, -0.0094 [-0.0460, +0.0177] |
+| `memory-hook-prompts` (20 with target) | any@1 / any@4 / MRR@4 | 0.850 / 0.950 / 0.8792, identical rankings on 66 prompts | 0.950 / 1.000 / 0.9750, identical |
+| `LoCoMo` held-out (1,526, `search`) | hit@1 / all@5 / MRR@10 | 0.7457 / 0.8512 / 0.8285, identical | 0.7667 / 0.8683 / 0.8492, identical |
+| Fixture, anchor-shaped (96) | MRR@10 | 0.4168 -> 0.5449, +0.1281 [+0.0910, +0.1685], 36/0 | 0.3747 -> 0.5232, +0.1485 [+0.1139, +0.1872], 52/0 |
+| Fixture, anchor-shaped | any@1 | 0.1667 -> 0.2396, **+0.0729** [+0.0208, +0.1250] | 0.1875 -> 0.2396, **+0.0521** [+0.0104, +0.1042] |
+| Fixture, anchor-shaped | any@4 | 0.6667 -> 0.9896, +0.3229 [+0.2292, +0.4167] | 0.6667 -> 0.9896, +0.3229 [+0.2292, +0.4167] |
+| Fixture, bare (24) | MRR@10 | 0.3397 -> 0.4514 | 0.2296 -> 0.3993 |
+| Fixture, case variant (24) | MRR@10 | 0.3421 -> 0.4514 | 0.2223 -> 0.3993 |
+| Fixture, `footnote:<anchor>` (24) | MRR@10 | 0.2969 -> 0.4514 | 0.2320 -> 0.3993 |
+| Fixture, prose about the target (24) | MRR@10 | 0.6883 -> 0.8254, +0.1371 [+0.0417, +0.2464] | 0.8149 -> 0.8948, +0.0799 [+0.0132, +0.1674] |
+| Fixture, prose answered elsewhere (24) | nDCG@10 | 0.8617 -> 0.6281, **-0.2335** [-0.3356, -0.1379], 0/14 | 0.9200 -> 0.6294, **-0.2906** [-0.3914, -0.1895], 0/15 |
+| Fixture, prose answered elsewhere | any@1 | 0.7083 -> 0.3333 | 0.8333 -> 0.3333 |
+| Fixture, all (120) | nDCG@10 | 0.5986 -> 0.6535, +0.0549 [+0.0095, +0.1004] | 0.5905 -> 0.6398, +0.0494 [+0.0030, +0.0939] |
+| Fixture, all | any@1 | 0.2750 -> 0.2583 | 0.3167 -> 0.2583 |
+
+| Warm in-process recall, ms (p50 / p95) | off | on | p50 cost |
+|---|---|---|---|
+| Fixture lexical, anchor-shaped | 0.335 / 0.453 | 0.350 / 0.475 | +0.015 |
+| Fixture lexical, prose | 0.396 / 0.526 | 0.414 / 0.532 | +0.018 |
+| Fixture hybrid, anchor-shaped | 0.780 / 3.938 | 0.810 / 3.962 | +0.030 |
+| Fixture hybrid, prose | 3.146 / 4.963 | 3.166 / 4.963 | +0.020 |
+| `fr_en` lexical | 0.854 / 0.939 | 0.866 / 0.951 | +0.012 |
+| `fr_en` hybrid | 4.356 / 7.964 | 4.631 / 7.992 | +0.275 |
+
+- **Safety:** `0` scope leaks, `0` superseded leaks, `0` flagged-above-clean rankings on every suite.
+- **Determinism:** both passes identical for every arm; probe off matches the `fb06cd57` binary on the three recall suites.
+- **Why it fails.** `remember` already anchors every file path and `#NNN` a memory's text mentions, so an exact anchor rarely singles
+  out one memory: the probe mostly lifts a group (any@4 rises to `0.99`) and leaves the first place to the same fused order. In
+  prose, it also pushes an answer that names the thing only partially below every anchored note.
+- **Fixture details fixed after pre-registration, before any result:** targets name their entity in full (8), partially (8) or not
+  at all (8); duplicate generated texts were made distinct. `collision.json` SHA-256 `fce3cb1502d1…`, generator `432d637aea84…`
+  (kept outside the repository). Two prototype bugs were also fixed on a smoke database before measuring.
+- **Limits:** the fixture is synthetic and author-written, and its bare queries count only the canonical note as relevant. Latency
+  was measured on databases of at most 180 memories, not at scale.
+- **Not to retry as is.** A later attempt would need a way to tell the memory *about* an identifier from one that mentions it
+  (for example explicit `code` anchors apart from extracted ones), which is a schema change outside this study.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -767,3 +858,5 @@ Written 2026-12-31, before any detector rule or corpus item was written. Both me
 - 2026-12-31: #1192 compiled Linux follow-up recorded: measured release Baseline vs Arm A vs Arm B on `LoCoMo` held-out (`1,526` EN q, lexical + MIT hybrid: `0W/0L` for both arms) and `fr_en_memory_eval_v1` (`120` answerable FR/EN q: Arm A bit-identical; Arm B **failed** lexical zero-regression at `0.637144 -> 0.636505`, `-0.000639`, `fr_pure -0.003318` via French `"plus"` on `q-023`; Arm B hybrid `0.914601`, `+0.000000`). `STOPWORDS` left unchanged (`LongMemEval-S` and `Alloprof` FR still uncached locally).
 - 2026-12-31: pre-registered the #1252 injected-instruction decision rule and its `<= 1%` false-positive ceiling.
 - 2026-12-31: #1252 outcome recorded: false-positive ceiling met; corpus `holdout` disclosed as not blind; fresh paraphrase recall `0/10` (scan) and `1/10` (hold).
+- 2026-12-31: pre-registered the #1271 Stage-0 exact-anchor recall gates.
+- 2026-12-31: #1271 outcome recorded: Stage-0 exact-anchor probe fails gates 1, 4 and 5; prototype removed, default recall unchanged.
