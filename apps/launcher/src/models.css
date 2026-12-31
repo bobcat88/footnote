@@ -33,6 +33,16 @@
 .lic-pop p { color: var(--mute); }
 .lic-pop .btn { justify-self: start; display: inline-flex; align-items: center; gap: 6px; }
 
+/* GGUF runtime picker (#1257) */
+.runtimes { display: grid; gap: 8px; }
+.runtimes h2 { font: 600 var(--t-ui) var(--f-title); }
+.runtime-wrap { overflow-wrap: anywhere; }
+.runtime-licence { align-self: flex-start; }
+.runtime-bench dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; margin: 4px 0 0; }
+.runtime-bench dt { font-size: var(--t-xs); color: var(--dim); }
+.runtime-bench dd { margin: 0; font-size: var(--t-s); font-variant-numeric: tabular-nums; }
+.runtimes .mc-foot { margin-top: auto; }
+
 @media (prefers-reduced-transparency: reduce) {
   .lic-pop { backdrop-filter: none !important; background: var(--panel) !important; }
 }

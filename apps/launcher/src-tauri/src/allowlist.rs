@@ -33,6 +33,17 @@ pub(crate) fn is_windows_special_path(s: &str) -> bool {
         && !matches!(b.get(2), Some(b'/' | b'\\'))
 }
 
+/// A GGUF runtime provider id (#1256), by the engine's rule: lowercase ASCII, digits, `-`, `_` and `.`, never an option,
+/// a dot-led name or `..`.
+fn provider_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with(['-', '.'])
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.'))
+}
+
 /// A `memory-list` page: 1..=200 rows and a bounded offset.
 fn memory_page(limit: &str, offset: &str) -> bool {
     limit.parse::<u16>().is_ok_and(|l| (1..=200).contains(&l)) && offset.parse::<u32>().is_ok()
@@ -232,6 +243,9 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         // Engine plugins (#388). `install <id>` and `upgrade` without `--yes` only return the offer and fetch nothing;
         // `--yes` is sent after the person confirmed that offer in the Plugins view.
         ["plugins", "list"] | ["plugins", "verify"] => true,
+        // GGUF runtime picker (#1257): sent after the person confirmed the switch; the engine checks signatures and ABI.
+        ["plugins", "reset"] => true,
+        ["plugins", "select", id] => provider_id(id),
         ["plugins", "upgrade"] | ["plugins", "upgrade", "--yes"] => true,
         ["plugins", "verify" | "remove", id] => plugin_name(id),
         ["plugins", "install", id] | ["plugins", "install", id, "--yes"] => plugin_name(id),
@@ -624,6 +638,8 @@ mod tests {
         "agent-ask footnote",
         "plugins install gpu-vulkan",
         "plugins install gpu-vulkan --yes",
+        "plugins select gguf-runtime",
+        "plugins reset",
         "gpu enable",
         "forget 12",
         "memory-restore 12",
@@ -711,6 +727,30 @@ mod tests {
             }
             assert!(!allowed(&[cmd.into(), "".into()]));
         }
+    }
+
+    #[test]
+    fn gguf_runtime_switching_takes_a_safe_id_only() {
+        for id in ["gguf-runtime", "acme", "acme_2.1"] {
+            assert!(ok(&format!("plugins select {id}")), "{id}");
+        }
+        for id in [
+            "../x", "a..b", ".x", "-x", "--yes", "ACME", "a/b", r"a\b", "a;b", "a|b", "a$(x)",
+            "a`x`", "a&b",
+        ] {
+            assert!(!ok(&format!("plugins select {id}")), "{id}");
+        }
+        for id in ["", "a b", "a\n"] {
+            assert!(!allowed(&["plugins".into(), "select".into(), id.into()]));
+        }
+        assert!(!allowed(&[
+            "plugins".into(),
+            "select".into(),
+            "a".repeat(129)
+        ]));
+        assert!(ok("plugins reset"));
+        assert!(!ok("plugins select") && !ok("plugins select acme --yes"));
+        assert!(!ok("plugins reset acme") && !ok("plugins add-provider D:/pkg"));
     }
 
     #[test]

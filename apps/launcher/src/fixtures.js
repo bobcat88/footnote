@@ -739,7 +739,17 @@ const pluginReads = (list, extra = {}) => ({
   "gpu restart": { stopped: 1, removed_pending_addon: true, resumed_docs: false, live_worker_blocks_restart: false },
   ...extra,
 });
-Object.assign(fixtures.ok, pluginReads(pluginList([pluginRow()])));
+// GGUF runtime providers (#1256): invented sample rows and numbers, for screenshots only.
+const ggufProviders = { active: "gguf-runtime", providers: [
+  { id: "gguf-runtime", name: "GGUF runtime (llama.cpp)", default: true, active: true, installed: true, license_notice: null, benchmark: null },
+  { id: "sample-rocm", name: "Sample ROCm runtime", default: false, active: false, installed: true, trust: "publisher",
+    publisher_key: "0f".repeat(32), license_notice: "C:/Users/sample/AppData/Local/footnote/plugins/gguf-providers/sample-rocm/LICENSE.txt",
+    benchmark: { hardware: "Sample GPU", os: "Linux", cold_load_ms: 900, warm_texts_per_second: 120, peak_rss_mib: 640, cosine_parity: 0.9999 } },
+] };
+Object.assign(fixtures.ok, pluginReads(pluginList([pluginRow()], { gguf_providers: ggufProviders }), {
+  "plugins select sample-rocm": { active: "sample-rocm", changed: true },
+  "plugins reset": { active: "gguf-runtime", changed: true, default_installed: true },
+}));
 Object.assign(fixtures.empty, pluginReads(pluginList([notInstalled()]), nothingInstalled));
 // Company policy (plugins.json): the GPU add-on is forbidden with a reason; the OCR plugin is pre-approved, so asking for it
 // installs it at once and the answer says so.

@@ -9,6 +9,7 @@ import {
   Sparkle,
 } from "lucide-react";
 import { cancelInstall, footnote, mb, num, openLicense, openReceipt, pollVisible } from "./data.js";
+import GgufRuntimes from "./GgufRuntimes.jsx";
 import ImportGguf from "./ImportGguf.jsx";
 import { modelCards } from "./models.js";
 import { Failed, PathPill, Scroll, Select, Tip, clip, toast, useRead } from "./ui.jsx";
@@ -48,7 +49,11 @@ function License({ license }) {
 
 export function Models({ refresh, memories, exec = footnote, cancelDownload = cancelInstall, poll = pollVisible }) {
   const [round, setRound] = useState(0);
-  const { data, error } = useRead(["models", "list"], round, exec);
+  const read = useRead(["models", "list"], round, exec);
+  const lastRead = useRef(null); // a reload keeps the screen (and the runtime picker's focus) in place
+  if (read.data) lastRead.current = read.data;
+  const data = read.data ?? lastRead.current;
+  const { error } = read;
   const [busy, setBusy] = useState(null); // { name, progress: {done, total}, error, cancelled }
   const [switching, setSwitching] = useState(null);
   const [switchNote, setSwitchNote] = useState(null);
@@ -256,6 +261,7 @@ export function Models({ refresh, memories, exec = footnote, cancelDownload = ca
           );
         })}
       </ul>
+      {llama && <GgufRuntimes round={round} exec={exec} onSwitched={() => { setRound((r) => r + 1); refresh?.(["status", "plugins"]); }} />}
       <div className="bar">
         <PathPill path={data.folder} keep={2} />
         <ImportGguf disabled={!ggufReady} done={imported} />
