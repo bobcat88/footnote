@@ -681,6 +681,29 @@ No arm can ship because all three required held-out datasets are absent from thi
   - **Arm B on `fr_en_memory_eval_v1.json` (exposure audit; compiled Arm B run skipped without editing `query_plan.rs`):** `46 / 150` queries (`37` answerable, `9` abstain) contain removed French/code-switch tokens: `'comment'` `43` queries (`0 / 130` exact memory matches; `mem-100` has `'commentaire'`, which stems to `'commentair'`), `'plus'` `2` queries (`q-011`, `q-023`; `7 / 130` memories, including `mem-090` `"plus lente"` and English `mem-049`), `'son'` `2` queries (`q-034`, `q-035`; `1 / 130` memory `mem-045` — unrelated GPU-toggle note, so removing `'son'` promotes a high-IDF false-match risk from `0.15` to `1.0`), `'re'` `1` query (`q-089` `"ré-encoder"` split on hyphen; `0 / 130` exact memory matches), `'ai'`/`'eu'`/`'ton'` `0` queries. `0` `agg_source` flips. Affected categories: `fr_en_code_switch` `14`, `fr_pure` `10`, `abstention_oov` `8`, `fr_cross_lingual_en_mem` `7`, `fr_en_multi_hop` `6`, `abstention_wrong_scope` `1`.
 - **Re-open requirement:** Fetch the pinned corpora in `bench/datasets.lock.json` (`locomo10`, `longmemeval_s`, `alloprof`) and run compiled release builds of Baseline, Arm A, and Arm B against all pre-registered held-out splits plus `fr_en_memory_eval_v1` (lexical + hybrid) before removing any stopword.
 
+### Follow-up compiled Linux measurement (recorded 2026-12-31): **Arm B FAILS on FR lexical; Arm A blocked on missing `LongMemEval-S` + `Alloprof`; `STOPWORDS` unchanged**
+
+Compiled release builds (`footnote 0.49.0`, `--no-default-features --features library,memory`, isolated temp state dirs, `100%` 2-pass determinism, 10,000-resample paired bootstrap `seed = 1192`) were measured on the two corpora available locally on Linux: `LoCoMo` held-out (`locomo10.json`, `n = 1,526` EN queries across 7 dialogs) and `fr_en_memory_eval_v1.json` (`n = 120` answerable FR/FR-EN queries, `150` safety). `LongMemEval-S` (`277.38 MB`) and `Alloprof` FR (`5.31 MB` parquet; `pyarrow` absent) remain uncached and unmeasured locally, so under the pre-registered decision rule `crates/search/src/lexical/query_plan.rs` stays unchanged (`225` entries).
+
+- **Compiled binary SHA-256:** Baseline `11206ba71039...`, Arm A (`-ai, -eu`) `a12c185db313...`, Arm B (`-ai, -comment, -eu, -plus, -re, -son, -ton`) `3c6358554b2f...`.
+
+| Suite / Slice (`n`, mode, metric) | Baseline | Arm A (`-ai, -eu`) vs Baseline | Arm B (`-7 words`) vs Baseline |
+|---|---:|---|---|
+| `LoCoMo` held-out EN (`1,526`, lex, Hit@1 / Hit@5 / All@5 / MRR@10) | `0.745740 / 0.935780 / 0.851245 / 0.828494` | `+0.000000 [+0.000000, +0.000000]` (`0W/0L`) | `+0.000000 [+0.000000, +0.000000]` (`0W/0L`) |
+| `LoCoMo` held-out EN (`1,526`, hyb MIT, Hit@1 / Hit@5 / All@5 / MRR@10) | `0.766710 / 0.956094 / 0.868283 / 0.849157` | `+0.000000 [+0.000000, +0.000000]` (`0W/0L`) | `+0.000000 [+0.000000, +0.000000]` (`0W/0L`) |
+| `fr_en_memory_eval_v1` ALL (`120`, lex, nDCG@10) | `0.637144` (`e3395539c421`) | `0.637144` (`+0.000000 [+0.000000, +0.000000]`, `0W/0L`, bit-identical) | **`0.636505`** (`-0.000639 [-0.002488, +0.000572]`, `1W/1L`, **`35014808c5ed`**, **FAIL**) |
+| `fr_en_memory_eval_v1` `fr_pure` (`30`, lex, nDCG@10) | `0.618167` | `0.618167` (`+0.000000`, `0W/0L`) | **`0.614850`** (`-0.003318 [-0.009953, +0.000000]`, `0W/1L`) |
+| `fr_en_memory_eval_v1` `fr_en_code_switch` (`45`, lex, nDCG@10) | `0.721743` | `0.721743` (`+0.000000`, `0W/0L`) | `0.722251` (`+0.000508 [+0.000000, +0.001525]`, `1W/0L`) |
+| `fr_en_memory_eval_v1` `fr_cross_lingual_en_mem` (`25`, lex, nDCG@10) | `0.375752` | `0.375752` (`+0.000000`, `0W/0L`) | `0.375752` (`+0.000000`, `0W/0L`) |
+| `fr_en_memory_eval_v1` `fr_en_multi_hop` (`20`, lex, nDCG@10) | `0.802002` | `0.802002` (`+0.000000`, `0W/0L`) | `0.802002` (`+0.000000`, `0W/0L`) |
+| `fr_en_memory_eval_v1` ALL (`120`, hyb MIT, nDCG@10) | `0.914601` (`44cabc2e3072`) | not re-run (`0 / 150` queries contain `ai`/`eu`; identical query plan) | `0.914601` (`+0.000000`, all 4 slices identical; tail hash `813e26702b8c`) |
+| `LongMemEval-S` held-out (`349`) & `Alloprof` FR held-out (`1,624`) | not cached locally | not measured | not measured |
+
+- **Key empirical findings:**
+  - **Arm B fails the pre-registered zero-regression gate on `fr_en_memory_eval_v1` lexical** (`nDCG@10` `0.637144 -> 0.636505`, `-0.000639`; `fr_pure` `0.618167 -> 0.614850`, `-0.003318`). The regression comes from `q-023` (`"Pourquoi les deux modèles concurrents plus légers e5 et minilm n'ont-ils pas remplacé la paire d'encodage par défaut ?"`, `0.8597 -> 0.7602`, `-0.0995`), where removing French `"plus"` from `STOPWORDS` promoted `"plus"` from `0.15` to `1.0`. `q-034` (`fr_en_code_switch`) gained `+0.0229` (`0.3333 -> 0.3562`). Safety stayed clean (`0 / 150` scope leaks, `0 / 150` superseded leaks).
+  - **LoCoMo held-out EN (`1,526` queries):** only `son` (`7` queries) appears among the seven candidate words (`0` hits for `ai`, `eu`, `comment`, `plus`, `re`, `ton`), and both Arm A and Arm B produced exact `0W / 0L` (`+0.000000`) in both lexical and MIT hybrid modes.
+  - **Arm A status:** zero regression across all measured suites (`LoCoMo` held-out lexical + hybrid, `fr_en_memory_eval_v1` lexical bit-identical), but remains **not adopted** until `LongMemEval-S` held-out and `Alloprof` FR held-out are measured locally against the pre-registered zero-regression rule.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -713,3 +736,4 @@ No arm can ship because all three required held-out datasets are absent from thi
 - 2026-12-27: pre-registered bounded second-hop retrieval gates after the dev failure anatomy and ablation (#1108).
 - 2026-12-28: #1108 outcome recorded (LIB-52): the second hop fails gate 1 on LoCoMo held-out with the MIT pair and no win comes from an added session; the prototype was dropped and only the harness and receipt are recorded (`docs/assets/second-hop-1108.json`).
 - 2026-12-28: #1192 pre-registered and outcome recorded: `STOPWORDS` (`225` entries) left unchanged in `crates/search/src/lexical/query_plan.rs` because `LoCoMo`, `LongMemEval-S`, and `Alloprof` are not cached locally; recorded local `fr_en_memory_eval_v1` lexical baseline (`0.6371`), `query_plan` unit tests, `"AI agent"` / Arm A / Arm B token audits (Arm A `0 / 150` queries affected; Arm B `46 / 150` queries affected including high-IDF `'son'` risk on `mem-045`).
+- 2026-12-31: #1192 compiled Linux follow-up recorded: measured release Baseline vs Arm A vs Arm B on `LoCoMo` held-out (`1,526` EN q, lexical + MIT hybrid: `0W/0L` for both arms) and `fr_en_memory_eval_v1` (`120` answerable FR/EN q: Arm A bit-identical; Arm B **failed** lexical zero-regression at `0.637144 -> 0.636505`, `-0.000639`, `fr_pure -0.003318` via French `"plus"` on `q-023`; Arm B hybrid `0.914601`, `+0.000000`). `STOPWORDS` left unchanged (`LongMemEval-S` and `Alloprof` FR still uncached locally).
