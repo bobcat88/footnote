@@ -53,7 +53,21 @@ pub(super) fn check_install(state: &Path, spec: &PluginSpec, receipt: &Receipt) 
     check_pinned(spec, &got)?;
     let mut recorded: Vec<&str> = receipt.files.iter().map(|f| f.name.as_str()).collect();
     recorded.sort_unstable();
-    let mut wanted: Vec<&str> = spec.companions.to_vec();
+    // A selected provider that records no other file is one self-contained library; the default always needs every file.
+    let standalone =
+        receipt.provider.as_deref().is_some_and(|p| p != id) && receipt.files.is_empty();
+    if standalone {
+        ensure!(
+            std::fs::symlink_metadata(&bin)?.len() == receipt.size_bytes,
+            "plugin {id} size mismatch: {} is not the size it was installed with; reinstall it",
+            bin.display()
+        );
+    }
+    let mut wanted: Vec<&str> = if standalone {
+        Vec::new()
+    } else {
+        spec.companions.to_vec()
+    };
     wanted.sort_unstable();
     ensure!(
         recorded == wanted,

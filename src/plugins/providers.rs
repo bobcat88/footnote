@@ -7,7 +7,9 @@
 //! restores.
 //!
 //! A package is a folder with a signed `plugins-manifest.json` (with a `provider` block), the runtime's files and a `.sig`
-//! beside each one. It is signed by a pinned release key, or by the publisher key the user names when adding it.
+//! beside each one. A standalone package lists the runtime library alone, with no llama.cpp companions; selecting it leaves
+//! only that library in the runtime folder. A package is signed by a pinned release key, or by the publisher key the user
+//! names when adding it.
 
 use anyhow::{Context, Result, bail, ensure};
 use footnote_core::config::PluginPolicyAction;
@@ -53,6 +55,12 @@ struct Record {
 struct Package {
     meta: ProviderMeta,
     files: Vec<LocalFile>,
+    /// The slot with the files this package fills: without companions when it is standalone.
+    slot: PluginSpec,
+}
+
+fn is_standalone(manifest: &Manifest, spec: &PluginSpec) -> bool {
+    manifest.lists_only(spec.id, spec.platform, spec.asset_name)
 }
 
 fn store_root(state: &Path) -> PathBuf {
@@ -129,10 +137,14 @@ fn check_package(dir: &Path, spec: &PluginSpec, ctx: &Ctx) -> Result<Package> {
         .clone()
         .with_context(|| format!("{MANIFEST_NAME} has no `provider` block"))?;
     safe_provider_id(spec, &meta.id)?;
+    let mut slot = spec.clone();
+    if is_standalone(&manifest, spec) {
+        slot.companions = &[];
+    }
     let mut files = Vec::new();
-    for name in spec.files() {
-        let file = check_local(spec, name, &dir.join(name), None, ctx)?;
-        let entry = manifest_entry(&manifest, spec, name, &file.sha256)?;
+    for name in slot.files() {
+        let file = check_local(&slot, name, &dir.join(name), None, ctx)?;
+        let entry = manifest_entry(&manifest, &slot, name, &file.sha256)?;
         ensure!(
             std::fs::metadata(&file.from)?.len() == entry.size,
             "{name} is not the size {MANIFEST_NAME} lists"
@@ -155,7 +167,7 @@ fn check_package(dir: &Path, spec: &PluginSpec, ctx: &Ctx) -> Result<Package> {
             notice.file
         );
     }
-    Ok(Package { meta, files })
+    Ok(Package { meta, files, slot })
 }
 
 fn read_record(dir: &Path) -> Result<Record> {
@@ -192,7 +204,7 @@ pub(super) fn add(
     }
     let ctx = trust(ctx, publisher_key);
     footnote_core::no_links(from)?;
-    let meta = check_package(from, spec, &ctx)?.meta;
+    let Package { meta, slot, .. } = check_package(from, spec, &ctx)?;
     let id = meta.id.as_str();
     ensure_provider_allowed(spec, id, &ctx)?;
     if !yes {
@@ -214,7 +226,7 @@ pub(super) fn add(
     let placed = (|| -> Result<()> {
         crate::state::ensure_private_dir(&staging)?;
         let mut names = vec![MANIFEST_NAME.to_string(), format!("{MANIFEST_NAME}.sig")];
-        for name in spec.files() {
+        for name in slot.files() {
             names.extend([name.to_string(), format!("{name}.sig")]);
         }
         names.extend(meta.license_notice.iter().map(|n| n.file.clone()));
@@ -481,7 +493,8 @@ pub(super) fn select(
         "the package in {} names another provider",
         dir.display()
     );
-    probe(&load_order(spec, &dir), &spec.version)
+    let slot = package.slot;
+    probe(&load_order(&slot, &dir), &spec.version)
         .with_context(|| format!("GGUF provider {id} was not activated"))?;
     stash_default(state, spec)?;
     let key_id = package.files.first().and_then(|f| f.key_id.clone());
@@ -490,9 +503,10 @@ pub(super) fn select(
         .into_iter()
         .map(|f| (f.name, f.from, f.sha256))
         .collect();
+    // The swap removes libraries outside `slot` only once it has succeeded, after the default was kept above.
     swap_in(
         state,
-        spec,
+        &slot,
         &files,
         Some(id),
         format!("provider:{id}"),
@@ -536,7 +550,7 @@ pub(super) fn list(state: &Path, spec: &PluginSpec, ctx: &Ctx) -> Value {
             .is_file();
     let mut rows = vec![json!({
         "id": spec.id, "name": spec.name, "default": true, "active": active.as_deref() == Some(spec.id),
-        "installed": default_installed, "license_notice": null, "benchmark": null,
+        "installed": default_installed, "standalone": false, "license_notice": null, "benchmark": null,
     })];
     let mut ids: Vec<String> = std::fs::read_dir(store_root(state))
         .into_iter()
@@ -552,13 +566,15 @@ pub(super) fn list(state: &Path, spec: &PluginSpec, ctx: &Ctx) -> Value {
         let read = read_record(&dir).and_then(|record| {
             let ctx = trust(ctx, record.publisher_key.as_deref());
             let manifest = read_manifest(&dir, spec, &ctx)?;
+            let standalone = is_standalone(&manifest, spec);
             let meta = manifest.provider.context("no `provider` block")?;
             ensure!(meta.id == id, "the package names another provider");
-            Ok((record, meta))
+            Ok((record, meta, standalone))
         });
         rows.push(match read {
-            Ok((record, meta)) => json!({
+            Ok((record, meta, standalone)) => json!({
                 "id": id, "name": meta.name, "default": false, "active": is_active, "installed": true,
+                "standalone": standalone,
                 "trust": trust_name(record.publisher_key.as_deref()),
                 "publisher_key": record.publisher_key,
                 "license_notice": meta.license_notice.map(|n| dir.join(n.file)),

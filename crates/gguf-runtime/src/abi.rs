@@ -13,6 +13,28 @@ use std::ffi::{c_char, c_int, c_void};
 /// The ABI this file describes.
 pub const ABI_VERSION: u32 = 3;
 
+/// `FootnoteHostHandshake::version` this host writes. The handshake is optional and additive: it does not change `ABI_VERSION`.
+pub const HANDSHAKE_VERSION: u32 = 1;
+/// `FootnoteHostHandshake::host_id` this host writes.
+pub const HANDSHAKE_HOST_ID: &str = "footnote";
+/// The shortest nonce a runtime accepts.
+pub const HANDSHAKE_MIN_NONCE_LEN: usize = 16;
+
+/// What the host says about itself to `footnote_gguf_init_ex`. The byte slices are not NUL-terminated, and are only valid
+/// for the duration of the call. It deters casual reuse of a runtime; it proves nothing about the caller.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FootnoteHostHandshake {
+    pub version: u32,
+    pub flags: u32,
+    pub host_id: *const u8,
+    pub host_id_len: usize,
+    pub host_version: *const u8,
+    pub host_version_len: usize,
+    pub nonce: *const u8,
+    pub nonce_len: usize,
+}
+
 pub const OK: c_int = 0;
 pub const ERR: c_int = 1;
 
@@ -36,6 +58,17 @@ pub type InitFn = unsafe extern "C" fn(
     backend_dir: *const c_char,
     vulkan: *const c_char,
     verbose: c_int,
+    err: *mut *mut c_char,
+) -> c_int;
+
+/// `footnote_gguf_init_ex(backend_dir, vulkan, verbose, handshake, err)`: optional. `footnote_gguf_init` with a host
+/// handshake; the host calls it instead whenever a runtime exports it.
+pub const SYM_INIT_EX: &[u8] = b"footnote_gguf_init_ex\0";
+pub type InitExFn = unsafe extern "C" fn(
+    backend_dir: *const c_char,
+    vulkan: *const c_char,
+    verbose: c_int,
+    handshake: *const FootnoteHostHandshake,
     err: *mut *mut c_char,
 ) -> c_int;
 

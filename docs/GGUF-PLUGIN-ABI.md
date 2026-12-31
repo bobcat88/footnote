@@ -15,11 +15,20 @@ The canonical Rust definitions for all constants, symbol names, and function poi
   - Linux: `libfootnote_gguf.so`
   - Windows: `footnote_gguf.dll`
   - macOS: `libfootnote_gguf.dylib`
-- **Reference dependency load order (`llama.cpp` backend):** When shipping dynamic `ggml`/`llama` dependencies beside the plugin, the engine loads them in dependency order before opening the plugin: `ggml-base`, `ggml`, `llama`, then `footnote_gguf`. Alternative backends that do not use `ggml` may omit those dependencies when tested standalone via the conformance harness.
+- **Reference dependency load order (`llama.cpp` backend):** When shipping dynamic `ggml`/`llama` dependencies beside the plugin, the engine loads them in dependency order before opening the plugin: `ggml-base`, `ggml`, `llama`, then `footnote_gguf`. Alternative backends that do not use `ggml` ship as standalone providers (below) with no dependency files.
 
-## 2. Exported Symbols (11 Total)
+### 1.1 Standalone single-file providers
 
-10 symbols are **required** on all platforms. 1 symbol (`footnote_gguf_register_rocm`) is an **optional** Windows ROCm extension.
+A GGUF runtime provider (`footnote plugins add-provider <folder>`, then `select <id>`) may be one self-contained library. Its package holds `libfootnote_gguf.so` (`footnote_gguf.dll` on Windows) and its `.sig`, a signed `plugins-manifest.json` with a `provider` block whose `plugins` entries list that file alone for the platform, the manifest's `.sig`, and the optional license notice.
+
+- A package without a `provider` block, or with the provider id `gguf-runtime`, is refused. A package that lists some but not all of the `llama.cpp` files is refused.
+- Selecting it keeps a copy of the installed default, places the one library in the runtime folder and removes the `llama.cpp` files there once the swap has succeeded. A failed swap leaves the previous files. `footnote plugins reset` restores the kept default.
+- Its receipt records the provider id and an empty `files` list. `footnote plugins verify` and the engine then require the library alone, with the same SHA-256, link, stray-library, policy, ABI, engine-version and platform checks. The default `gguf-runtime` still requires all its files.
+- `footnote plugins list` reports `"standalone": true` or `false` on each entry of `gguf_providers.providers`.
+
+## 2. Exported Symbols (12 Total)
+
+10 symbols are **required** on all platforms. 2 are **optional**: `footnote_gguf_register_rocm` (Windows ROCm) and `footnote_gguf_init_ex` (host handshake).
 
 | # | Symbol | Required | Signature (C) |
 |---|---|---|---|
@@ -34,10 +43,11 @@ The canonical Rust definitions for all constants, symbol names, and function poi
 | 9 | `footnote_gguf_embed_f32` | Yes | `int footnote_gguf_embed_f32(void *model, const uint8_t *const *texts, const size_t *lens, size_t n, float *vectors, uint8_t *cut, char **err);` |
 | 10 | `footnote_gguf_rank_f32` | Yes | `int footnote_gguf_rank_f32(void *model, const uint8_t *query, size_t query_len, const uint8_t *const *docs, const size_t *doc_lens, size_t n, float *scores, uint8_t *cut, char **err);` |
 | 11 | `footnote_gguf_free` | Yes | `void footnote_gguf_free(void *model);` |
+| 12 | `footnote_gguf_init_ex` | Optional | `int footnote_gguf_init_ex(const char *backend_dir, const char *vulkan, int verbose, const FootnoteHostHandshake *handshake, char **err);` |
 
 ## 3. Data Layouts & JSON Schemas
 
-The ABI passes **no `#[repr(C)]` structs** across the FFI boundary. Complex metadata is exchanged as UTF-8 JSON strings (`*mut c_char`), model instances are opaque handles (`*mut c_void`), and bulk tensors are flat caller-allocated primitive buffers.
+The only `#[repr(C)]` struct that crosses the FFI boundary is the optional `FootnoteHostHandshake` (§3.5). Complex metadata is exchanged as UTF-8 JSON strings (`*mut c_char`), model instances are opaque handles (`*mut c_void`), and bulk tensors are flat caller-allocated primitive buffers.
 
 ### 3.1 `footnote_gguf_devices` JSON Schema
 
@@ -102,6 +112,23 @@ On `OK`, `*out` is a NUL-terminated UTF-8 JSON object describing an embedding GG
   - `scores`: `float` buffer of length `n`. `scores[i]` receives the raw finite logit for `(query, docs[i])`.
   - `cut`: `uint8_t` buffer of length `n`. `cut[i]` is `1` if the `(query, docs[i])` pair was truncated to fit `max_len`, otherwise `0`.
 
+### 3.5 `FootnoteHostHandshake`
+
+```c
+typedef struct {
+    uint32_t version;          /* HANDSHAKE_VERSION = 1 */
+    uint32_t flags;            /* 0 */
+    const uint8_t *host_id;    /* "footnote", not NUL-terminated */
+    size_t host_id_len;
+    const uint8_t *host_version; /* engine version, not NUL-terminated */
+    size_t host_version_len;
+    const uint8_t *nonce;      /* random bytes from the OS */
+    size_t nonce_len;          /* at least HANDSHAKE_MIN_NONCE_LEN = 16; Footnote sends 32 */
+} FootnoteHostHandshake;
+```
+
+The struct and its byte slices are valid only for the duration of the call. The handshake deters casual reuse of a runtime; it does not authenticate the host.
+
 ## 4. Per-Symbol Behavioral Contract
 
 ### `footnote_gguf_abi_version`
@@ -122,13 +149,19 @@ On `OK`, `*out` is a NUL-terminated UTF-8 JSON object describing an embedding GG
 - `verbose`: `0` suppresses backend stderr logging; non-zero keeps logs enabled.
 - **Idempotency & late GPU registration:** Subsequent calls after a successful CPU-only `init` succeed (`OK`). If a subsequent call supplies a non-null `vulkan` path and Vulkan has not yet been attempted, the runtime attempts to register it once under the registry write lock.
 
+### `footnote_gguf_init_ex` (Optional)
+- When a runtime exports it, the host calls it **instead of** `footnote_gguf_init`, including for late Vulkan registration; otherwise the host calls `footnote_gguf_init`. It is additive and does not change `ABI_VERSION`. `footnote_gguf_init` must still be exported.
+- `backend_dir`, `vulkan`, `verbose`, idempotency and late GPU registration are as for `footnote_gguf_init`.
+- Returns `ERR`, initializing nothing, for a `handshake` whose `version` is not `1` or whose `nonce_len` is below `16`.
+- A runtime may refuse plain `footnote_gguf_init` with `ERR` and initialize only through this symbol.
+
 ### `footnote_gguf_register_rocm` (Optional)
 - Present only on builds that enable Windows ROCm support (`all(windows, feature = "rocm")`). Callers must resolve this symbol optionally.
 - Requires `footnote_gguf_init` to have succeeded first.
 - `module`: required NUL-terminated UTF-8 absolute path to `ggml-hip.dll`. The caller pre-verifies and preloads dependent DLLs before calling.
 
 ### `footnote_gguf_devices`
-- Requires `footnote_gguf_init` to have succeeded; calling before `init` returns `ERR`.
+- Requires `footnote_gguf_init` (or `_init_ex`) to have succeeded; calling before returns `ERR`.
 - Rejects `out == NULL` with `ERR`.
 - On `OK`, writes a newly allocated JSON array string to `*out` (owned by caller; free with `footnote_gguf_string_free`).
 
@@ -186,7 +219,7 @@ On `OK`, `*out` is a NUL-terminated UTF-8 JSON object describing an embedding GG
 | Operation | Thread-Safety Guarantee |
 |---|---|
 | `footnote_gguf_abi_version`, `footnote_gguf_engine_version`, `footnote_gguf_string_free` | Fully thread-safe. |
-| `footnote_gguf_init` | Thread-safe and idempotent. Serializes one-time backend initialization and late Vulkan registration. |
+| `footnote_gguf_init`, `footnote_gguf_init_ex` | Thread-safe and idempotent. Serializes one-time backend initialization and late Vulkan registration. |
 | `footnote_gguf_register_rocm` | Thread-safe. Acquires the backend registry write lock. |
 | `footnote_gguf_devices`, `footnote_gguf_inspect`, `footnote_gguf_load` | Thread-safe. Acquire the backend registry read lock so they may run concurrently with each other while never racing with late GPU registration. |
 | `footnote_gguf_embed_f32`, `footnote_gguf_rank_f32`, `footnote_gguf_free` | **Handle is `Send`, NOT `Sync`.** A given model handle may be moved across threads, but must only be accessed by **one thread at a time** (exclusive `&mut` semantics). Distinct model handles may execute concurrently on different threads. |
@@ -208,6 +241,8 @@ On `OK`, `*out` is a NUL-terminated UTF-8 JSON object describing an embedding GG
 ## 8. Conformance Test Harness
 
 `crates/gguf-runtime/examples/abi_conformance.rs` is a standalone conformance harness that dynamically loads any `libfootnote_gguf.{so,dll,dylib}` shared library and verifies the contract above, reporting `[PASS]`, `[FAIL]`, or `[SKIP]` per check.
+
+When the library exports `footnote_gguf_init_ex`, the harness also checks that a wrong handshake version and a short nonce are refused and that a valid handshake initializes.
 
 ### Running against the built reference runtime
 
