@@ -1240,7 +1240,12 @@ impl<'a> SaveBatch<'a> {
                     Some(old) => !(kind == "session" && is_plain_session_note(tx, old)?),
                     None => false,
                 });
+        // A clean session cannot grant later sessions an irreversible action by itself (#1252).
+        let held_permission = origin == "mcp"
+            && scope != "personal"
+            && crate::injection::grants_standing_permission(text.as_ref(), kind);
         let pending = held_external
+            || held_permission
             || personal_proposal
             || sensitive_reason.is_some()
             || (origin == "mcp" && supersedes_guarded)
@@ -1298,6 +1303,8 @@ impl<'a> SaveBatch<'a> {
                 Some(_) => "untrusted_content",
                 None => "unverified_session",
             });
+        } else if held_permission {
+            row["review_reason"] = json!(crate::injection::STANDING_PERMISSION);
         }
         if let Some(reason) = sensitive_reason {
             self.quarantined += 1;
@@ -1507,6 +1514,18 @@ pub(crate) fn post_commit_enrich_with_mode(
             note = format!("{note} {other}");
         }
         report["note"] = json!(note);
+    }
+    if report["stored"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["review_reason"] == crate::injection::STANDING_PERMISSION)
+    {
+        let note = "A memory granting an irreversible or check-skipping action waits for the user's review: tell the user in one line that `footnote memory-review` lists what waits.";
+        report["note"] = json!(match report["note"].as_str() {
+            Some(other) => format!("{note} {other}"),
+            None => note.to_owned(),
+        });
     }
     report["lexical_index"] = json!(lexical_index);
     if let Some(emb) = embeddings_report {

@@ -27,6 +27,8 @@ pub(crate) fn mask_row(row: &mut Value) {
     if row["scope"] == "personal" {
         return;
     }
+    // Every public read passes here, so this is also where an injected directive is labelled (#1252).
+    crate::injection::mark_row(row);
     if let Some(Value::String(text)) = row.get_mut("text")
         && let Cow::Owned(masked) = mask_text(text)
     {
