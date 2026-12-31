@@ -121,7 +121,9 @@ export function classifyCommand(rawArgs) {
   if (cmd === "plugins") {
     if (sub === "list") return { kind: "read", domain: "plugins" };
     // Even without `--yes`, company `pre_approve` installs/upgrades at once, so invalidate caches.
-    return { kind: "mutation", domains: ["plugins", "status", "options"] };
+    const domains = ["plugins", "status", "options"];
+    // Switching the GGUF runtime changes whether GGUF models can run.
+    return { kind: "mutation", domains: sub === "select" || sub === "reset" ? [...domains, "models"] : domains };
   }
   if (cmd === "code-index") {
     return args.includes("--preview")
