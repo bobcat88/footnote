@@ -699,14 +699,7 @@ impl Encoder {
                 bulk,
                 bulk_last_used,
                 ..
-            } => {
-                if bulk.is_some() && bulk_last_used.is_some_and(|t| t.elapsed() >= max_idle) {
-                    *bulk = None;
-                    *bulk_last_used = None;
-                    return true;
-                }
-                false
-            }
+            } => drop_idle_onnx_slot(bulk, bulk_last_used, max_idle),
             #[cfg(feature = "llama")]
             Backend::Llama(slots) => {
                 drop_idle_gpu_slot(&mut slots.gpu, &mut slots.gpu_last_used, max_idle)
@@ -748,6 +741,44 @@ impl Encoder {
             #[cfg(feature = "llama")]
             Backend::Llama(slots) => slots.encode(&self.m, texts, prefix, kind),
         }
+    }
+}
+
+/// Drop an idle `bulk` ONNX slot if unused for at least `max_idle`, clearing its timestamp.
+fn drop_idle_onnx_slot<S>(
+    bulk: &mut Option<S>,
+    bulk_last_used: &mut Option<std::time::Instant>,
+    max_idle: std::time::Duration,
+) -> bool {
+    if bulk.is_some() && bulk_last_used.is_some_and(|t| t.elapsed() >= max_idle) {
+        *bulk = None;
+        *bulk_last_used = None;
+        return true;
+    }
+    false
+}
+
+/// Refresh the bulk idle timer only for passage work, so query traffic reusing the loaded bulk
+/// session cannot pin it open past `max_idle` (#1284).
+fn refresh_bulk_last_used(
+    slot: OnnxSlotTarget,
+    kind: &str,
+    bulk_last_used: &mut Option<std::time::Instant>,
+) {
+    if slot == OnnxSlotTarget::Bulk && kind == "passage" {
+        *bulk_last_used = Some(std::time::Instant::now());
+    }
+}
+
+fn needs_token_types(inputs: &[(Input, String)]) -> bool {
+    inputs.iter().any(|(k, _)| matches!(k, Input::TokenTypes))
+}
+
+/// Fill `token_types` with zeros only when the session graph expects `token_type_ids` (#1284).
+fn fill_token_types(token_types: &mut Vec<i64>, needed: bool, rows: usize, len: usize) {
+    token_types.clear();
+    if needed {
+        token_types.resize(rows * len, 0i64);
     }
 }
 
@@ -802,42 +833,48 @@ fn batch_order(texts: &[String], bucket: bool) -> Vec<usize> {
 }
 
 /// Run `texts` through `run` in batches of [`ONNX_BATCH`] and put every row back at its text's position. `run` gets the
-/// indices of one batch, fills the buffer with one `DIM`-wide row per index, in that order, and returns how many texts it cut.
+/// indices of one batch, fills the buffer with one `dim`-wide row per index, in that order, and returns how many texts it cut.
 fn encode_in_batches(
     texts: &[String],
+    dim: usize,
     bucket: bool,
     mut run: impl FnMut(&[usize], &mut Vec<f32>) -> Result<usize>,
 ) -> Result<Encoded> {
-    let mut data = vec![0.0f32; texts.len() * DIM];
-    let mut rows = Vec::with_capacity(ONNX_BATCH * DIM);
+    if dim == 0 {
+        bail!("invalid embedding output");
+    }
+    let mut data = vec![0.0f32; texts.len() * dim];
+    let mut rows = Vec::with_capacity(ONNX_BATCH * dim);
     let mut truncated = 0;
     for part in batch_order(texts, bucket).chunks(ONNX_BATCH) {
         rows.clear();
         truncated += run(part, &mut rows)?;
-        if rows.len() != part.len() * DIM || rows.iter().any(|a| !a.is_finite()) {
+        if rows.len() != part.len() * dim || rows.iter().any(|a| !a.is_finite()) {
             bail!("invalid embedding output");
         }
-        for (&i, row) in part.iter().zip(rows.as_chunks::<DIM>().0) {
-            data[i * DIM..][..DIM].copy_from_slice(row);
+        for (&i, row) in part.iter().zip(rows.chunks_exact(dim)) {
+            data[i * dim..][..dim].copy_from_slice(row);
         }
     }
     Ok(Encoded {
-        vectors: Vectors { data, dim: DIM },
+        vectors: Vectors { data, dim },
         truncated_at_limit: truncated,
     })
 }
 
-/// Pool one sequence's `[len, DIM]` hidden states into a single L2-normalized `f32` vector in `f64` precision.
+/// Pool one sequence's `[len, dim]` hidden states into a single L2-normalized `f32` vector in `f64` precision.
 fn pool_onnx_row(
     pooling: OnnxPooling,
     seq_hidden: &[f32],
     mask: &[u32],
     active_len: i64,
-    pooled: &mut [f64; DIM],
+    pooled: &mut [f64],
     out: &mut Vec<f32>,
 ) -> Result<()> {
-    if seq_hidden.is_empty()
-        || mask.len().checked_mul(DIM) != Some(seq_hidden.len())
+    let dim = pooled.len();
+    if dim == 0
+        || seq_hidden.is_empty()
+        || mask.len().checked_mul(dim) != Some(seq_hidden.len())
         || active_len <= 0
     {
         bail!("invalid embedding output");
@@ -847,7 +884,7 @@ fn pool_onnx_row(
             pooled.fill(0.0);
             for (t, &m) in mask.iter().enumerate() {
                 if m != 0 {
-                    let row = &seq_hidden[t * DIM..][..DIM];
+                    let row = &seq_hidden[t * dim..][..dim];
                     pooled
                         .iter_mut()
                         .zip(row)
@@ -857,7 +894,7 @@ fn pool_onnx_row(
             pooled.iter_mut().for_each(|a| *a /= active_len as f64);
         }
         OnnxPooling::ClsL2 => {
-            let row = &seq_hidden[..DIM];
+            let row = &seq_hidden[..dim];
             pooled
                 .iter_mut()
                 .zip(row)
@@ -889,8 +926,8 @@ fn encode_onnx(
     // A warm resident session is not a licence: a `forbid` rule added after it loaded stops it at once (#722).
     #[cfg(feature = "ort-dynamic")]
     check_ort_policy_at(footnote_core::config::policy_path())?;
-    let use_bulk = select_onnx_slot(kind, texts.len(), query.is_some(), bulk.is_some())
-        == OnnxSlotTarget::Bulk;
+    let target = select_onnx_slot(kind, texts.len(), query.is_some(), bulk.is_some());
+    let use_bulk = target == OnnxSlotTarget::Bulk;
     let (slot, threads) = if use_bulk {
         (bulk, bulk_threads())
     } else {
@@ -903,16 +940,16 @@ fn encode_onnx(
         Some(session) => session,
         None => slot.insert(onnx_session(dir, m, threads)?),
     };
-    if use_bulk {
-        *bulk_last_used = Some(std::time::Instant::now());
-    }
-    let mut pooled = [0.0f64; DIM];
+    refresh_bulk_last_used(target, kind, bulk_last_used);
+    let dim = m.dimension;
+    let mut pooled = vec![0.0f64; dim];
     let mut prefixed: Vec<String> = Vec::with_capacity(ONNX_BATCH);
     let mut lengths = Vec::with_capacity(ONNX_BATCH);
     let mut ids = Vec::new();
     let mut mask = Vec::new();
     let mut token_types = Vec::new();
-    encode_in_batches(texts, bucket, |part, rows_out| {
+    let has_token_types = needs_token_types(inputs);
+    encode_in_batches(texts, dim, bucket, |part, rows_out| {
         let source: Vec<&str> = if prefix.is_empty() {
             part.iter().map(|&i| texts[i].as_str()).collect()
         } else {
@@ -943,7 +980,7 @@ fn encode_onnx(
             }
             lengths.push(length);
         }
-        token_types.resize(rows * len, 0i64);
+        fill_token_types(&mut token_types, has_token_types, rows, len);
         let truncated = lengths
             .iter()
             .filter(|&&n| n as usize >= m.max_length)
@@ -972,7 +1009,7 @@ fn encode_onnx(
         if shape.len() != 3
             || shape[0] as usize != rows
             || shape[1] as usize != len
-            || shape[2] as usize != DIM
+            || shape[2] as usize != dim
         {
             bail!("invalid embedding output");
         }
@@ -982,7 +1019,7 @@ fn encode_onnx(
             if mask.len() < len {
                 bail!("invalid embedding output");
             }
-            let seq_hidden = &hidden[r * len * DIM..(r + 1) * len * DIM];
+            let seq_hidden = &hidden[r * len * dim..(r + 1) * len * dim];
             pool_onnx_row(pooling, seq_hidden, &mask[..len], n, &mut pooled, rows_out)?;
         }
         Ok(truncated)
@@ -1307,7 +1344,7 @@ mod tests {
     /// A stand-in model: each row carries its text's index; texts longer than 40 bytes count as cut.
     fn fake_encode(texts: &[String], bucket: bool) -> (Encoded, Vec<Vec<usize>>) {
         let mut batches = Vec::new();
-        let encoded = encode_in_batches(texts, bucket, |part, rows| {
+        let encoded = encode_in_batches(texts, DIM, bucket, |part, rows| {
             batches.push(part.to_vec());
             for &i in part {
                 let id: f32 = texts[i].split(' ').next().unwrap().parse().unwrap();
@@ -1357,7 +1394,7 @@ mod tests {
     #[test]
     fn batches_reject_a_wrong_row_count_or_a_non_finite_value() {
         for bad in [vec![0.0; DIM - 1], vec![f32::NAN; DIM]] {
-            let err = encode_in_batches(&["a".into()], true, |_, rows| {
+            let err = encode_in_batches(&["a".into()], DIM, true, |_, rows| {
                 rows.extend_from_slice(&bad);
                 Ok(0)
             })
@@ -1595,6 +1632,90 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(post_load_err.contains("no ort"), "{post_load_err}");
+    }
+
+    #[test]
+    fn encode_in_batches_supports_manifest_dimension_and_rejects_zero() {
+        let texts = mixed_texts(ONNX_BATCH + 2);
+        for dim in [1, 768] {
+            let encoded = encode_in_batches(&texts, dim, true, |part, rows| {
+                for &i in part {
+                    let id: f32 = texts[i].split(' ').next().unwrap().parse().unwrap();
+                    rows.extend((0..dim).map(|j| id + j as f32 * 0.01));
+                }
+                Ok(0)
+            })
+            .unwrap();
+            assert_eq!(encoded.vectors.dim(), dim);
+            assert_eq!(encoded.vectors.len(), texts.len());
+            for (i, row) in encoded.vectors.rows().enumerate() {
+                assert_eq!(row.len(), dim);
+                assert_eq!(row[0], i as f32);
+                assert_eq!(row[dim - 1], i as f32 + (dim - 1) as f32 * 0.01);
+            }
+        }
+        let err = encode_in_batches(&["a".into()], 0, false, |_, _| Ok(0))
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "invalid embedding output");
+    }
+
+    #[test]
+    fn query_reusing_bulk_does_not_refresh_bulk_last_used() {
+        let mut bulk = Some(());
+        let stale = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        let mut bulk_last_used = Some(stale);
+
+        // Query reuses the loaded bulk session when query is None, preserving reuse semantics.
+        let target = select_onnx_slot("query", 1, false, bulk.is_some());
+        assert_eq!(target, OnnxSlotTarget::Bulk);
+        refresh_bulk_last_used(target, "query", &mut bulk_last_used);
+        assert_eq!(bulk_last_used, Some(stale));
+
+        // Because query traffic did not refresh the timer, drop_idle_bulk reclaims bulk.
+        assert!(drop_idle_onnx_slot(
+            &mut bulk,
+            &mut bulk_last_used,
+            std::time::Duration::from_secs(30),
+        ));
+        assert!(bulk.is_none());
+        assert!(bulk_last_used.is_none());
+
+        // Passage work on the bulk slot does refresh bulk_last_used and keeps bulk alive.
+        let mut active_bulk = Some(());
+        let mut active_last_used = Some(stale);
+        let passage_target = select_onnx_slot("passage", 4, false, active_bulk.is_some());
+        assert_eq!(passage_target, OnnxSlotTarget::Bulk);
+        refresh_bulk_last_used(passage_target, "passage", &mut active_last_used);
+        assert!(active_last_used.unwrap() > stale);
+        assert!(!drop_idle_onnx_slot(
+            &mut active_bulk,
+            &mut active_last_used,
+            std::time::Duration::from_secs(30),
+        ));
+        assert!(active_bulk.is_some());
+    }
+
+    #[test]
+    fn fill_token_types_skips_allocation_when_model_omits_token_type_ids() {
+        let without_types = vec![
+            (Input::Ids, "input_ids".into()),
+            (Input::Mask, "attention_mask".into()),
+        ];
+        assert!(!needs_token_types(&without_types));
+        let mut buf = Vec::new();
+        fill_token_types(&mut buf, needs_token_types(&without_types), 8, 128);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 0);
+
+        let with_types = vec![
+            (Input::Ids, "input_ids".into()),
+            (Input::Mask, "attention_mask".into()),
+            (Input::TokenTypes, "token_type_ids".into()),
+        ];
+        assert!(needs_token_types(&with_types));
+        fill_token_types(&mut buf, needs_token_types(&with_types), 2, 4);
+        assert_eq!(buf, vec![0i64; 8]);
     }
 
     #[test]

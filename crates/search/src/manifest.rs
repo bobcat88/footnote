@@ -135,14 +135,14 @@ impl ModelManifest {
         OnnxPooling::parse(&self.pooling)
     }
 
-    /// Validate the fixed recipe required by the ONNX encoder.
+    /// Validate the recipe required by the ONNX encoder.
     pub fn validate_onnx(&self) -> anyhow::Result<()> {
         if self.is_reranker() {
             anyhow::bail!("reranker model cannot be used as an embedding model");
         }
         if self.onnx_pooling().is_none()
             || !(1..=512).contains(&self.max_length)
-            || self.dimension != crate::encoder::DIM
+            || self.dimension_in_range().is_none()
         {
             anyhow::bail!("unsupported embedding recipe");
         }
@@ -242,8 +242,20 @@ mod tests {
     #[test]
     fn onnx_recipe_rejects_values_outside_its_fixed_requirements() {
         let mut manifest = onnx_manifest();
-        manifest.dimension += 1;
-        assert!(manifest.validate_onnx().is_err());
+        for (dim, expected_ok) in [
+            (0, false),
+            (384, true),
+            (768, true),
+            (MAX_DIMENSION, true),
+            (MAX_DIMENSION + 1, false),
+        ] {
+            manifest.dimension = dim;
+            assert_eq!(
+                manifest.validate_onnx().is_ok(),
+                expected_ok,
+                "dimension={dim}"
+            );
+        }
         manifest.dimension = crate::encoder::DIM;
         manifest.max_length = 0;
         assert!(manifest.validate_onnx().is_err());
