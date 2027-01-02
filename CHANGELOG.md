@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Added
 
+- **Manual Windows compile check on merge requests:** added a fast manual `check:windows` job (`cargo check --locked --workspace --all-targets` on `$WINDOWS_RUNNER`, `allow_failure: true`) to `.gitlab-ci.yml` and `docs/gitlab-ci.hosted-backup.yml` when Rust or Cargo files change so `#[cfg(windows)]` compile regressions can be caught before merging (#1289).
 - **Selectable GGUF runtime providers:** add signed ABI v3 GGUF runtimes with `footnote plugins add-provider <folder> --yes` (optionally pinning a 64-hex Ed25519 `--publisher-key`), activate one with `footnote plugins select <id>`, return to the default `llama.cpp` runtime with `footnote plugins reset`, remove added providers with `footnote plugins remove <id>`, and inspect them under `gguf_providers` in `footnote plugins list --json` (#1256, !908).
 - **Launcher GGUF runtime picker:** the Models screen now lets you switch between installed GGUF runtime providers and shows a matched benchmark comparison card when benchmark receipts are available (#1257, !906).
 - **Hard-erase memory compaction:** `footnote memory-clean --purge <id>` (repeatable) permanently deletes a memory, rebuilds SQLite FTS5 and Tantivy search indexes, clears matching `embed-cache.db` entries, vacuums both databases, and verifies with a zero-byte canary scan that no copy of the purged text remains; it fails closed while another process holds the store open. `footnote memory-clean --compact` reruns the index rebuild and vacuum alone (#1272, !913).

@@ -255,6 +255,33 @@ test:release-job:
     - apk add --no-cache python3 jq > /dev/null
     - python3 scripts/test_github_release_job.py
 
+# Fast Windows compile check on merge requests (#1289): catches #[cfg(windows)] visibility and API regressions (such as #1287)
+# without running the 3-hour Node/Vulkan/Inno installer job. Manual and allow_failure so an idle local-windows VM never blocks
+# Linux merge requests.
+check:windows:
+  stage: plan
+  extends: .windows
+  interruptible: true
+  timeout: 30m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - src/**/*
+        - crates/**/*
+        - tests/**/*
+        - Cargo.toml
+        - Cargo.lock
+        - .gitlab-ci.yml
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true
+  script:
+    - |
+      & cargo check --locked --workspace --all-targets
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
 # --- Release: plan ---------------------------------------------------------------------------------------------------------
 
 # Cheap gate before the long builds: the tag matches the manifests and CHANGELOG.md, and dist knows where the files will live.
