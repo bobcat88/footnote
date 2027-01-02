@@ -90,6 +90,25 @@ const BATCH_ORDER_INVARIANT: [&str; 4] = [
     "onnx-weight-only",
 ];
 
+/// Pooling recipe supported by the ONNX embedding encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnnxPooling {
+    /// Mean over non-padding tokens weighted by `attention_mask`, then L2-normalize (`"attention-mask-mean-l2"`).
+    AttentionMaskMeanL2,
+    /// First token (`CLS` / BOS at index 0), then L2-normalize (`"cls-l2"` or `"cls"`).
+    ClsL2,
+}
+
+impl OnnxPooling {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "attention-mask-mean-l2" => Some(Self::AttentionMaskMeanL2),
+            "cls-l2" | "cls" => Some(Self::ClsL2),
+            _ => None,
+        }
+    }
+}
+
 /// Widest embedding a manifest may declare.
 pub const MAX_DIMENSION: usize = 4096;
 
@@ -111,12 +130,17 @@ impl ModelManifest {
             .is_some_and(|q| BATCH_ORDER_INVARIANT.contains(&q))
     }
 
+    /// Parsed ONNX embedding pooling mode, if `self.pooling` names one.
+    pub fn onnx_pooling(&self) -> Option<OnnxPooling> {
+        OnnxPooling::parse(&self.pooling)
+    }
+
     /// Validate the fixed recipe required by the ONNX encoder.
     pub fn validate_onnx(&self) -> anyhow::Result<()> {
         if self.is_reranker() {
             anyhow::bail!("reranker model cannot be used as an embedding model");
         }
-        if self.pooling != "attention-mask-mean-l2"
+        if self.onnx_pooling().is_none()
             || !(1..=512).contains(&self.max_length)
             || self.dimension != crate::encoder::DIM
         {
@@ -223,6 +247,42 @@ mod tests {
         manifest.dimension = crate::encoder::DIM;
         manifest.max_length = 0;
         assert!(manifest.validate_onnx().is_err());
+        manifest.max_length = 513;
+        assert!(manifest.validate_onnx().is_err());
+        manifest.max_length = 512;
+        for bad in ["", "mean", "last", "rank", "CLS", "cls-mean"] {
+            manifest.pooling = bad.into();
+            assert_eq!(manifest.onnx_pooling(), None, "{bad:?}");
+            assert!(manifest.validate_onnx().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn onnx_cls_pooling_manifest_validates_and_keeps_rerankers_rejected() {
+        for (pooling, expected) in [
+            ("attention-mask-mean-l2", OnnxPooling::AttentionMaskMeanL2),
+            ("cls-l2", OnnxPooling::ClsL2),
+            ("cls", OnnxPooling::ClsL2),
+        ] {
+            let mut manifest = onnx_manifest();
+            manifest.pooling = pooling.into();
+            assert_eq!(manifest.onnx_pooling(), Some(expected), "{pooling}");
+            assert!(manifest.validate_onnx().is_ok(), "{pooling}");
+        }
+
+        let mut cls_fp32 = onnx_manifest();
+        cls_fp32.pooling = "cls-l2".into();
+        cls_fp32.quantization = Some("none (fp32)".into());
+        assert!(cls_fp32.batch_order_invariant());
+
+        cls_fp32.quantization = Some("onnx-dynamic-int8".into());
+        assert!(!cls_fp32.batch_order_invariant());
+
+        let mut cls_reranker = onnx_manifest();
+        cls_reranker.kind = "reranker".into();
+        cls_reranker.pooling = "cls".into();
+        assert!(cls_reranker.validate_onnx().is_err());
+        assert!(cls_reranker.validate_reranker().is_err());
     }
 
     #[test]

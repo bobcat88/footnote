@@ -2,7 +2,7 @@
 //!
 //! A model directory holds `manifest.json`, `model.onnx` and `tokenizer.json`. The model and tokenizer are hashed and checked against
 //! the manifest, then loaded from the very bytes that were hashed (no window to swap a file between check and load). Recipe: optional
-//! prefix, truncation at `max_length`, padding to the longest text of a batch of 8, attention-mask mean pooling,
+//! prefix, truncation at `max_length`, padding to the longest text of a batch of 8, attention-mask mean or CLS pooling,
 //! L2 normalization. A batch takes the texts in the given order, except for passages of an order-invariant recipe, which are
 //! batched by similar length (#1267); vectors always come back in the given order. Queries run on a 2-thread session (one short text, low steady latency); documents on a second session with half
 //! the logical CPUs. Same graph and batches, so both give the same vectors.
@@ -10,7 +10,7 @@
 //! pays for the passage session, and a process that only embeds passages never pays for the query one.
 //!
 //! A manifest with `"runtime": "llama.cpp"` holds `model.gguf` instead (llama.rs, builds with `--features llama` only).
-use crate::manifest::ModelManifest;
+use crate::manifest::{ModelManifest, OnnxPooling};
 use anyhow::{Context, Result, anyhow, bail};
 use ort::session::{Session, SessionInputValue};
 use ort::value::TensorRef;
@@ -827,6 +827,51 @@ fn encode_in_batches(
     })
 }
 
+/// Pool one sequence's `[len, DIM]` hidden states into a single L2-normalized `f32` vector in `f64` precision.
+fn pool_onnx_row(
+    pooling: OnnxPooling,
+    seq_hidden: &[f32],
+    mask: &[u32],
+    active_len: i64,
+    pooled: &mut [f64; DIM],
+    out: &mut Vec<f32>,
+) -> Result<()> {
+    if seq_hidden.is_empty()
+        || mask.len().checked_mul(DIM) != Some(seq_hidden.len())
+        || active_len <= 0
+    {
+        bail!("invalid embedding output");
+    }
+    match pooling {
+        OnnxPooling::AttentionMaskMeanL2 => {
+            pooled.fill(0.0);
+            for (t, &m) in mask.iter().enumerate() {
+                if m != 0 {
+                    let row = &seq_hidden[t * DIM..][..DIM];
+                    pooled
+                        .iter_mut()
+                        .zip(row)
+                        .for_each(|(a, &x)| *a += f64::from(x));
+                }
+            }
+            pooled.iter_mut().for_each(|a| *a /= active_len as f64);
+        }
+        OnnxPooling::ClsL2 => {
+            let row = &seq_hidden[..DIM];
+            pooled
+                .iter_mut()
+                .zip(row)
+                .for_each(|(a, &x)| *a = f64::from(x));
+        }
+    }
+    if pooled.iter().any(|a| !a.is_finite()) {
+        bail!("invalid embedding output");
+    }
+    let norm = pooled.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-12);
+    out.extend(pooled.iter().map(|a| (a / norm) as f32));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_onnx(
     m: &ModelManifest,
@@ -840,6 +885,7 @@ fn encode_onnx(
     kind: &str,
     bucket: bool,
 ) -> Result<Encoded> {
+    let pooling = m.onnx_pooling().context("unsupported embedding recipe")?;
     // A warm resident session is not a licence: a `forbid` rule added after it loaded stops it at once (#722).
     #[cfg(feature = "ort-dynamic")]
     check_ort_policy_at(footnote_core::config::policy_path())?;
@@ -879,6 +925,9 @@ fn encode_onnx(
             prefixed.iter().map(String::as_str).collect()
         };
         let tokens = tokenizer.encode_batch(source, true).map_err(err)?;
+        if tokens.is_empty() || tokens[0].get_ids().is_empty() {
+            bail!("invalid embedding output");
+        }
         let (rows, len) = (tokens.len(), tokens[0].get_ids().len());
         lengths.clear();
         ids.clear();
@@ -927,22 +976,14 @@ fn encode_onnx(
         {
             bail!("invalid embedding output");
         }
-        // Mean over real tokens, then L2, in f64 like the Python helper (numpy upcasts f32 * int64).
-        for (r, n) in lengths.iter().enumerate() {
+        // Pool and L2-normalize in f64 like the Python helper (numpy upcasts f32 * int64).
+        for (r, &n) in lengths.iter().enumerate() {
             let mask = tokens[r].get_attention_mask();
-            pooled.fill(0.0);
-            for (t, &m) in mask.iter().enumerate().take(len) {
-                if m != 0 {
-                    let row = &hidden[(r * len + t) * DIM..][..DIM];
-                    pooled
-                        .iter_mut()
-                        .zip(row)
-                        .for_each(|(a, &x)| *a += f64::from(x));
-                }
+            if mask.len() < len {
+                bail!("invalid embedding output");
             }
-            pooled.iter_mut().for_each(|a| *a /= *n as f64);
-            let norm = pooled.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-12);
-            rows_out.extend(pooled.iter().map(|a| (a / norm) as f32));
+            let seq_hidden = &hidden[r * len * DIM..(r + 1) * len * DIM];
+            pool_onnx_row(pooling, seq_hidden, &mask[..len], n, &mut pooled, rows_out)?;
         }
         Ok(truncated)
     })
@@ -951,6 +992,96 @@ fn encode_onnx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_onnx_row_cls_extracts_token_zero_and_differs_from_mean() {
+        let len = 3;
+        let mut hidden = vec![0.0f32; len * DIM];
+        // Token 0 (CLS): [3.0, 4.0, 0, ...] -> unit vector [0.6, 0.8, 0, ...]
+        hidden[0] = 3.0;
+        hidden[1] = 4.0;
+        // Token 1 (active): [0.0, 0.0, 10.0, ...]
+        hidden[DIM + 2] = 10.0;
+        // Token 2 (padded): huge values that neither mode should include in CLS or mean.
+        hidden[2 * DIM] = 999.0;
+        hidden[2 * DIM + 1] = -999.0;
+        let mask = [1u32, 1, 0];
+
+        let mut pooled = [0.0f64; DIM];
+        let mut cls_out = Vec::new();
+        pool_onnx_row(
+            OnnxPooling::ClsL2,
+            &hidden,
+            &mask,
+            2,
+            &mut pooled,
+            &mut cls_out,
+        )
+        .unwrap();
+        assert_eq!(cls_out.len(), DIM);
+        assert!((cls_out[0] - 0.6).abs() < 1e-6, "{}", cls_out[0]);
+        assert!((cls_out[1] - 0.8).abs() < 1e-6, "{}", cls_out[1]);
+        assert_eq!(cls_out[2], 0.0);
+        let cls_norm: f64 = cls_out.iter().map(|&v| f64::from(v).powi(2)).sum();
+        assert!((cls_norm - 1.0).abs() < 1e-6, "norm_sq={cls_norm}");
+
+        let mut mean_out = Vec::new();
+        pool_onnx_row(
+            OnnxPooling::AttentionMaskMeanL2,
+            &hidden,
+            &mask,
+            2,
+            &mut pooled,
+            &mut mean_out,
+        )
+        .unwrap();
+        assert_ne!(cls_out, mean_out);
+        assert!(
+            mean_out[2] > 0.8,
+            "mean should include token 1: {}",
+            mean_out[2]
+        );
+        let expected_mean_2 =
+            (5.0f64 / (1.5f64.powi(2) + 2.0f64.powi(2) + 5.0f64.powi(2)).sqrt()) as f32;
+        assert!((mean_out[2] - expected_mean_2).abs() < 1e-6);
+
+        // Zero vector in CLS pooling normalizes with max(1e-12) instead of dividing by zero.
+        let zeros = vec![0.0f32; len * DIM];
+        let mut zero_out = Vec::new();
+        pool_onnx_row(
+            OnnxPooling::ClsL2,
+            &zeros,
+            &mask,
+            2,
+            &mut pooled,
+            &mut zero_out,
+        )
+        .unwrap();
+        assert!(zero_out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn pool_onnx_row_rejects_zero_length_and_non_finite_values() {
+        let mut pooled = [0.0f64; DIM];
+        let mut out = Vec::new();
+
+        for pooling in [OnnxPooling::ClsL2, OnnxPooling::AttentionMaskMeanL2] {
+            assert!(pool_onnx_row(pooling, &[], &[], 0, &mut pooled, &mut out).is_err());
+            let valid = vec![1.0f32; DIM];
+            assert!(pool_onnx_row(pooling, &valid, &[0], 0, &mut pooled, &mut out).is_err());
+            assert!(pool_onnx_row(pooling, &valid, &[1, 1], 2, &mut pooled, &mut out).is_err());
+
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut hidden = vec![1.0f32; DIM];
+                hidden[0] = bad;
+                out.clear();
+                assert!(
+                    pool_onnx_row(pooling, &hidden, &[1], 1, &mut pooled, &mut out).is_err(),
+                    "expected error for {pooling:?} with {bad}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn verify_file_hash_streams_a_multi_chunk_file() {
