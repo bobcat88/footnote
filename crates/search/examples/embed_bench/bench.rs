@@ -1,11 +1,11 @@
 //! CPU latency and throughput of the shipped [`Encoder`]. The model folder is only read.
 //!
 //! Fixture: `{"queries":["..."],"docs":["..."]}`, cycled to the requested counts; a built-in synthetic one otherwise.
-//! Queries run on the encoder's own 2-thread query session; `--threads` pins the ONNX bulk session. A GGUF model
+//! Queries run on the encoder's own 2-thread query session; `--threads` pins the ONNX bulk thread budget and `--workers` pins the bulk worker session count. A GGUF model
 //! (`--features llama`) uses the runtime's default tuning, and reads its documents in input order in both bulk runs.
 use crate::{Args, emit};
 use anyhow::{Context, Result, bail};
-use footnote_search::encoder::{BULK_THREADS, Encoder, bulk_threads};
+use footnote_search::encoder::{BULK_THREADS, BULK_WORKERS, Encoder, bulk_threads, bulk_topology};
 use footnote_search::semantic::Int8Corpus;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,7 +19,9 @@ const BULK: usize = 64;
 
 #[derive(Deserialize)]
 pub struct Texts {
+    #[serde(alias = "short_queries")]
     queries: Vec<String>,
+    #[serde(alias = "docs_64")]
     docs: Vec<String>,
 }
 
@@ -101,6 +103,7 @@ pub fn measure(model: &Path, texts: &Texts, queries: usize, bulk_reps: usize) ->
     let corpus = Int8Corpus::new(&vectors)?;
     let norms = corpus.norm_sq();
     let onnx = model.join("model.onnx").is_file();
+    let (bulk_workers, bulk_threads_per_worker) = bulk_topology();
     Ok(json!({
         "model": model.file_name().map(|n| n.to_string_lossy()),
         "model_sha256": encoder.model_sha256,
@@ -110,6 +113,8 @@ pub fn measure(model: &Path, texts: &Texts, queries: usize, bulk_reps: usize) ->
         "load_ms": load_ms,
         "query_threads": if onnx { Some(2) } else { None },
         "bulk_threads": if onnx { Some(bulk_threads()) } else { None },
+        "bulk_workers": if onnx { Some(bulk_workers) } else { None },
+        "bulk_threads_per_worker": if onnx { Some(bulk_threads_per_worker) } else { None },
         "warmup_queries": WARMUP,
         "query_timings": raw.len(),
         "query_ms": {
@@ -132,7 +137,15 @@ pub fn measure(model: &Path, texts: &Texts, queries: usize, bulk_reps: usize) ->
 pub fn run(args: &[String]) -> Result<()> {
     let args = Args::parse(
         args,
-        &["model", "fixture", "queries", "threads", "bulk-reps", "out"],
+        &[
+            "model",
+            "fixture",
+            "queries",
+            "threads",
+            "workers",
+            "bulk-reps",
+            "out",
+        ],
     )?;
     let queries = args.num("queries", MIN_QUERIES)?;
     if queries < MIN_QUERIES {
@@ -140,6 +153,8 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let threads = args.num("threads", bulk_threads())?;
     BULK_THREADS.store(threads, Ordering::Relaxed);
+    let workers = args.num("workers", BULK_WORKERS.load(Ordering::Relaxed))?;
+    BULK_WORKERS.store(workers, Ordering::Relaxed);
     let texts = match args.get("fixture") {
         Some(p) => serde_json::from_slice(&std::fs::read(p)?).with_context(|| p.to_string())?,
         None => synthetic(),
@@ -156,6 +171,19 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texts_accepts_canonical_and_alias_json_keys() {
+        let canonical: Texts =
+            serde_json::from_str(r#"{"queries":["q1"],"docs":["d1","d2"]}"#).unwrap();
+        assert_eq!(canonical.queries, vec!["q1"]);
+        assert_eq!(canonical.docs, vec!["d1", "d2"]);
+
+        let aliased: Texts =
+            serde_json::from_str(r#"{"short_queries":["sq"],"docs_64":["doc"]}"#).unwrap();
+        assert_eq!(aliased.queries, vec!["sq"]);
+        assert_eq!(aliased.docs, vec!["doc"]);
+    }
 
     #[test]
     fn percentiles_are_nearest_rank() {
