@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plugins_manifest  # noqa: E402
+import release_local  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -142,6 +145,68 @@ class GgufRuntimeReleaseTest(unittest.TestCase):
         self.assertIn("cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml", job)
         self.assertIn('cp -L "$out"/backends/libggml-cpu-*.so gguf-linux/', job)
         self.assertIn("- gguf-linux/", job)
+
+    def test_check_sh_gguf_checks_creates_debug_build_deps(self) -> None:
+        check_sh = (ROOT / "scripts" / "check.sh").read_text(encoding="utf-8")
+        match = re.search(r"^gguf_checks\(\) \{\n.*?\n\}", check_sh, re.M | re.S)
+        self.assertIsNotNone(match, "no gguf_checks() in scripts/check.sh")
+        fn = match.group(0)
+        resolve = fn.find('target="${CARGO_TARGET_DIR:-crates/gguf-runtime/target}"')
+        mkdir = fn.find('mkdir -p "$target/debug/build/deps"')
+        clippy = fn.find("cargo clippy --locked --manifest-path crates/gguf-runtime/Cargo.toml")
+        self.assertNotEqual(resolve, -1, "gguf_checks must resolve target dir")
+        self.assertNotEqual(mkdir, -1, "gguf_checks must create $target/debug/build/deps")
+        self.assertNotEqual(clippy, -1, "gguf_checks must run cargo clippy on crates/gguf-runtime")
+        self.assertLess(resolve, mkdir, "target dir must be resolved before mkdir -p")
+        self.assertLess(mkdir, clippy, "debug/build/deps must be created before cargo clippy")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            build_dir = target / "debug" / "build"
+            build_dir.mkdir(parents=True)
+            real_lib = build_dir / "libllama.so.0"
+            real_lib.write_bytes(b"ok")
+            subdir = build_dir / "llama-cpp-sys-2-deadbeef"
+            subdir.mkdir()
+            symlinks_created = False
+            try:
+                os.symlink(build_dir / "missing.so", build_dir / "libggml-base.so")
+                os.symlink(build_dir / "missing.so", build_dir / "libllama.so")
+                os.symlink(real_lib, build_dir / "libllama.so.valid")
+                os.symlink(subdir / "missing.so", subdir / "libggml-sub.so")
+                symlinks_created = True
+            except OSError:
+                pass
+            harness = (
+                "set -euo pipefail\n"
+                'WINDOWS_CMAKE="/nonexistent/cmake"\n'
+                'gguf_dll_dir() { :; }\n'
+                'timed() { "$@"; }\n'
+                'cargo_retry() {\n'
+                '  test -d "$CARGO_TARGET_DIR/debug/build/deps" || { echo "MISSING_DEPS:$*"; exit 9; }\n'
+                '  echo "CALL:$*"\n'
+                '}\n'
+                + fn
+                + "\ngguf_checks\n"
+            )
+            env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+            result = subprocess.run(
+                [release_local.find_git_bash(), "-s"],
+                input=harness.encode("utf-8"),
+                env=env,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            out = result.stdout.decode("utf-8", errors="replace")
+            self.assertEqual(result.returncode, 0, f"stdout={out}\nstderr={result.stderr.decode('utf-8', errors='replace')}")
+            self.assertTrue((target / "debug" / "build" / "deps").is_dir())
+            self.assertIn("CALL:cargo clippy --locked --manifest-path crates/gguf-runtime/Cargo.toml", out)
+            if symlinks_created:
+                self.assertFalse(os.path.lexists(build_dir / "libggml-base.so"))
+                self.assertFalse(os.path.lexists(build_dir / "libllama.so"))
+                self.assertTrue(os.path.lexists(build_dir / "libllama.so.valid"))
+                self.assertTrue(os.path.lexists(subdir / "libggml-sub.so"))
 
     def test_every_runtime_file_is_signed_listed_and_published(self) -> None:
         sign = ci_job("sign:release")

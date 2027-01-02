@@ -22,6 +22,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- **GGUF runtime gate on fresh Linux worktrees:** `scripts/check.sh` now resolves `CARGO_TARGET_DIR` (defaulting to `crates/gguf-runtime/target`), creates `<target>/debug/build/deps`, and removes dangling top-level `libggml*.so*` / `libllama.so*` symlinks in `<target>/debug/build` before running `cargo clippy` and `cargo test` on `crates/gguf-runtime`, preventing `llama-cpp-sys-2` 0.1.161 from failing with `NotFound` or retrying into `AlreadyExists` (#1286).
 - **Dynamic ONNX embedding dimension and bulk idle drop isolation:** the ONNX encoder now accepts any manifest dimension in `1..=4096` instead of requiring 384, stops query traffic that reuses a loaded bulk session from pinning it open past `max_idle`, and skips allocating `token_type_ids` buffers for models that do not declare that input (#1284).
 - **Hardened int8 vector quantization:** rejected `NaN` values and subnormal scale underflows (`scale == 0.0`) in stored vector quantization and `Int8Corpus::new` so corrupt or masked vectors can no longer slip past validation (#1283).
 - **Calibrated locked-memory boost in lexical recall:** bounded the locked-memory boost in lexical recall (cap `0.03`, association cap `0.25`), improving FR/EN lexical `nDCG@10` from `0.6371` to `0.7520` and cutting wrong locked top-1 results from `45/120` to `12/120` while keeping hybrid recall unchanged at `0.9146` (#1274, !911).

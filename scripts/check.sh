@@ -442,14 +442,22 @@ gguf_dll_dir() {
 
 # Runs in side_cargo's subshell, so the exports stay here.
 gguf_checks() {
-  local target lib
+  local target lib link
   if [[ -z ${CMAKE:-} && -x $WINDOWS_CMAKE ]]; then
     export CMAKE="$WINDOWS_CMAKE"
   fi
+  target="${CARGO_TARGET_DIR:-crates/gguf-runtime/target}"
+  # llama-cpp-sys-2 0.1.161 hard-links shared libraries into `<target>/<profile>/build/deps`,
+  # which Cargo does not create on fresh builds (#1286), and leaves dangling symlinks if it fails.
+  mkdir -p "$target/debug/build/deps"
+  for link in "$target/debug/build"/libggml*.so* "$target/debug/build"/libllama.so*; do
+    if [[ -L $link && ! -e $link ]]; then
+      rm -f "$link"
+    fi
+  done
   cargo_retry cargo clippy --locked --manifest-path crates/gguf-runtime/Cargo.toml --all-targets -- -D warnings
   cargo_retry cargo test --locked --manifest-path crates/gguf-runtime/Cargo.toml --no-run
   # The test binary loads llama.cpp's shared libraries, which stay in llama-cpp-sys-2's build folder.
-  target="${CARGO_TARGET_DIR:-crates/gguf-runtime/target}"
   lib="$(gguf_dll_dir "$target")"
   if [[ -n $lib ]]; then
     export PATH="$lib:$PATH" LD_LIBRARY_PATH="$lib:${LD_LIBRARY_PATH:-}"
