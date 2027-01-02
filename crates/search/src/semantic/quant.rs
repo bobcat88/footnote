@@ -13,10 +13,18 @@ pub(super) fn quantize_into(v: &[f32], out: &mut Vec<u8>) {
 }
 
 fn quantize_values(v: &[impl Into<f64> + Copy], out: &mut Vec<u8>) {
-    let max = v.iter().fold(0f64, |m, &x| m.max(x.into().abs()));
-    // `f64::max` skips NaN, so an infinite or too large value is what can leave `max` or the scale non-finite.
+    let mut max = 0f64;
+    let mut has_non_finite = false;
+    for &x in v {
+        let val = x.into();
+        if !val.is_finite() {
+            has_non_finite = true;
+            break;
+        }
+        max = max.max(val.abs());
+    }
     let scale = (max / 127.0) as f32;
-    if max == 0.0 || !scale.is_finite() {
+    if has_non_finite || max == 0.0 || !scale.is_finite() || scale <= 0.0 {
         out.extend_from_slice(&1.0_f32.to_le_bytes());
         out.extend(std::iter::repeat_n(0u8, v.len()));
         return;
@@ -83,8 +91,9 @@ pub(super) fn quantize_query(q: &[f32]) -> (Vec<i8>, f32) {
 pub(super) fn quantize_query_values(q: &[impl Into<f64> + Copy]) -> (Vec<i8>, f32) {
     let max = q.iter().fold(0.0f64, |m, &x| m.max(x.into().abs()));
     // `f64::max` skips NaN, so an infinite or too large value is what can leave `max` or the scale non-finite.
+    // Subnormal `max` can also underflow `(max / 127.0) as f32` to `0.0` (#1283).
     let scale = (max / 127.0) as f32;
-    if max == 0.0 || !scale.is_finite() {
+    if max == 0.0 || !scale.is_finite() || scale <= 0.0 {
         return (vec![0i8; q.len()], 0.0);
     }
     let inv = 127.0 / max;
@@ -356,6 +365,7 @@ pub(super) unsafe fn dot_i8_vnni(a: &[i8], b: &[i8]) -> i32 {
         _mm256_slli_epi32, _mm256_sub_epi32, _mm256_xor_si256,
     };
 
+    debug_assert_eq!(a.len(), b.len());
     let len = a.len().min(b.len());
     let a_ptr = a.as_ptr();
     let b_ptr = b.as_ptr();
@@ -427,6 +437,7 @@ pub(super) unsafe fn dot_i8_vnni_with_sum(a: &[i8], b: &[i8], sum_b_simd: i32) -
         _mm256_xor_si256,
     };
 
+    debug_assert_eq!(a.len(), b.len());
     let len = a.len().min(b.len());
     let a_ptr = a.as_ptr();
     let b_ptr = b.as_ptr();
@@ -495,6 +506,7 @@ pub(super) unsafe fn dot_i8_avx512vnni(a: &[i8], b: &[i8]) -> i32 {
         _mm512_slli_epi32, _mm512_sub_epi32, _mm512_xor_si512,
     };
 
+    debug_assert_eq!(a.len(), b.len());
     let len = a.len().min(b.len());
     let a_ptr = a.as_ptr();
     let b_ptr = b.as_ptr();
@@ -590,6 +602,7 @@ pub(super) unsafe fn dot_i8_avx512vnni_with_sum(a: &[i8], b: &[i8], sum_b_simd: 
         _mm512_setzero_si512, _mm512_xor_si512,
     };
 
+    debug_assert_eq!(a.len(), b.len());
     let len = a.len().min(b.len());
     let a_ptr = a.as_ptr();
     let b_ptr = b.as_ptr();
@@ -861,11 +874,18 @@ mod tests {
             b.extend_from_slice(&[0u8; 3]);
             b
         };
-        for bad in [f64::INFINITY, f64::NEG_INFINITY, 1e41, 1e300] {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e41, 1e300] {
             assert_eq!(quantize(&[0.5, bad, -0.5]), expected, "{bad}");
         }
         assert_eq!(quantize(&[0.5_f32, f32::INFINITY, -0.5_f32]), expected);
+        assert_eq!(quantize(&[0.5_f32, f32::NAN, -0.5_f32]), expected);
         assert_eq!(quantize(&[0.0_f64, 0.0, 0.0]), expected);
+        // Subnormal positive max underflows `(max / 127.0) as f32` to 0.0; must emit the zeroed blob, not scale=0.0 with ±127 bytes (#1283).
+        assert_eq!(quantize(&[1e-45_f64, -1e-45, 0.0]), expected);
+        assert_eq!(
+            quantize_query_values(&[1e-45_f64, -1e-45, 0.0]),
+            (vec![0i8; 3], 0.0)
+        );
         let mut buf = Vec::new();
         quantize_into(&[f32::INFINITY, 1.0, -1.0], &mut buf);
         assert_eq!(buf, expected);
