@@ -12,13 +12,13 @@
 use crate::manifest::ModelManifest;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ort::session::{Session, SessionInputValue};
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokenizers::{
     EncodeInput, PaddingParams, Tokenizer, TruncationDirection, TruncationParams,
@@ -140,13 +140,7 @@ impl OnnxReranker {
         let cfg_bytes = if m.file_hash("config.json").is_some() {
             Some(read_verified_file(model_dir, m, "config.json")?)
         } else {
-            let cfg_path = model_dir.join("config.json");
-            if std::fs::symlink_metadata(&cfg_path).is_ok() {
-                footnote_core::no_links(&cfg_path)?;
-                Some(footnote_core::bounded_read(&cfg_path)?)
-            } else {
-                None
-            }
+            None
         };
         let cfg: OnnxConfig = cfg_bytes
             .as_deref()
@@ -257,18 +251,18 @@ impl OnnxReranker {
                 }
             }
 
-            let mut inputs: Vec<(Cow<str>, SessionInputValue)> =
+            let mut inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
                 Vec::with_capacity(self.input_names.len());
             for name in &self.input_names {
                 let data = match name.as_str() {
-                    "input_ids" => ids.clone(),
-                    "attention_mask" => mask.clone(),
-                    "token_type_ids" => type_ids.clone(),
+                    "input_ids" => ids.as_slice(),
+                    "attention_mask" => mask.as_slice(),
+                    "token_type_ids" => type_ids.as_slice(),
                     other => bail!("unexpected cross-encoder input tensor: {other}"),
                 };
                 inputs.push((
-                    name.clone().into(),
-                    Tensor::from_array(([rows, max_len], data))
+                    Cow::Borrowed(name.as_str()),
+                    TensorRef::from_array_view(([rows, max_len], data))
                         .map_err(|e| anyhow!("build ONNX tensor {name}: {e}"))?
                         .into(),
                 ));
@@ -381,19 +375,59 @@ fn reranker_gpu_enabled() -> bool {
     )
 }
 
-static RERANKERS: Mutex<Option<HashMap<PathBuf, CachedReranker>>> = Mutex::new(None);
+// Each reranker model has its own lock (#152, #1282): the outer map lock is held only for
+// slot lookup/drain, never across model load, inference, CPU recovery, or per-model drops.
+type RerankerSlot = Arc<Mutex<Option<CachedReranker>>>;
+static RERANKERS: OnceLock<Mutex<HashMap<PathBuf, RerankerSlot>>> = OnceLock::new();
 
-/// Drop every loaded reranker session and free its weights. Returns how many rerankers were unloaded.
+fn reranker_slots() -> &'static Mutex<HashMap<PathBuf, RerankerSlot>> {
+    RERANKERS.get_or_init(Default::default)
+}
+
+fn reranker_slot(map: &Mutex<HashMap<PathBuf, RerankerSlot>>, key: &Path) -> RerankerSlot {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key.to_path_buf()).or_default())
+}
+
+fn remove_empty_slot(map: &Mutex<HashMap<PathBuf, RerankerSlot>>, key: &Path, slot: &RerankerSlot) {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(current) = guard.get(key)
+        && Arc::ptr_eq(current, slot)
+        && Arc::strong_count(current) == 2
+    {
+        guard.remove(key);
+    }
+}
+
+fn unload_slots(map: &Mutex<HashMap<PathBuf, RerankerSlot>>) -> usize {
+    let slots: Vec<RerankerSlot> = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, slot)| slot).collect()
+    };
+    let mut unloaded = 0;
+    for slot in slots {
+        match slot.try_lock() {
+            Ok(mut guard) => {
+                if guard.take().is_some() {
+                    unloaded += 1;
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                if e.into_inner().take().is_some() {
+                    unloaded += 1;
+                }
+            }
+            // Detached from the map above; the active request will drop its weights when it ends.
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+    unloaded
+}
+
+/// Detach every loaded reranker session so idle ones drop immediately and in-flight ones drop
+/// when their request ends. Returns how many idle rerankers were unloaded immediately.
 pub fn unload() -> usize {
-    RERANKERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .map_or(0, |map| {
-            let n = map.len();
-            map.clear();
-            n
-        })
+    RERANKERS.get().map_or(0, unload_slots)
 }
 
 fn read_verified_file(model_dir: &Path, m: &ModelManifest, name: &str) -> Result<Vec<u8>> {
@@ -497,7 +531,10 @@ fn load_reranker(
             "cpu".into(),
         ),
         #[cfg(feature = "llama")]
-        "llama.cpp" => load_gguf_backend(canon_dir, m)?,
+        "llama.cpp" => {
+            check_gguf_runtime_policy()?;
+            load_gguf_backend(canon_dir, m)?
+        }
         #[cfg(not(feature = "llama"))]
         "llama.cpp" => {
             bail!(
@@ -531,52 +568,78 @@ fn validate_config(cfg: &RerankConfig) -> Result<()> {
 }
 
 /// Pure z-score blend ordering (`z(base) + weight * z(logits)`), highest first with deterministic
-/// tie-breaking by original candidate index.
+/// tie-breaking by original candidate index. Non-finite candidates are excluded from z-score
+/// statistics and ranked deterministically below finite candidates.
 pub fn z_blend_order(base_scores: &[f64], logits: &[f64], weight: f64) -> Vec<usize> {
     let n = base_scores.len();
     if n == 0 || logits.len() != n {
         return (0..n).collect();
     }
-    let (b_mean, b_sd) = crate::semantic::zscore_stats(n, || base_scores.iter().copied());
-    let (l_mean, l_sd) = crate::semantic::zscore_stats(n, || logits.iter().copied());
-    let combined: Vec<f64> = base_scores
+    let finite_count = base_scores
         .iter()
         .zip(logits.iter())
-        .map(|(&b, &l)| (b - b_mean) / b_sd + weight * (l - l_mean) / l_sd)
+        .filter(|(b, l)| b.is_finite() && l.is_finite())
+        .count();
+    let (b_mean, b_sd) = crate::semantic::zscore_stats(finite_count, || {
+        base_scores
+            .iter()
+            .zip(logits.iter())
+            .filter(|(b, l)| b.is_finite() && l.is_finite())
+            .map(|(&b, _)| b)
+    });
+    let (l_mean, l_sd) = crate::semantic::zscore_stats(finite_count, || {
+        base_scores
+            .iter()
+            .zip(logits.iter())
+            .filter(|(b, l)| b.is_finite() && l.is_finite())
+            .map(|(_, &l)| l)
+    });
+    let combined: Vec<Option<f64>> = base_scores
+        .iter()
+        .zip(logits.iter())
+        .map(|(&b, &l)| {
+            if !b.is_finite() || !l.is_finite() {
+                return None;
+            }
+            let score = (b - b_mean) / b_sd + weight * (l - l_mean) / l_sd;
+            score.is_finite().then_some(score)
+        })
         .collect();
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&a, &b| combined[b].total_cmp(&combined[a]).then(a.cmp(&b)));
+    order.sort_unstable_by(|&a, &b| match (combined[a], combined[b]) {
+        (Some(sa), Some(sb)) => sb.total_cmp(&sa).then(a.cmp(&b)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(&b),
+    });
     order
 }
 
 #[cfg(any(feature = "llama", test))]
 fn recover_entry_on_cpu<T, M, R>(
-    map: &mut HashMap<PathBuf, T>,
-    key: &Path,
+    slot: &mut Option<T>,
     extract: impl FnOnce(T) -> Result<M>,
     load_and_run: impl FnOnce(M) -> Result<(T, R)>,
 ) -> Result<R> {
-    let Some(removed) = map.remove(key) else {
+    let Some(removed) = slot.take() else {
         bail!("cached reranker missing during CPU recovery");
     };
     let meta = extract(removed)?;
     let (replacement, out) = load_and_run(meta)?;
-    map.insert(key.to_path_buf(), replacement);
+    *slot = Some(replacement);
     Ok(out)
 }
 
 #[cfg(feature = "llama")]
 fn recover_gguf_on_cpu(
-    map: &mut HashMap<PathBuf, CachedReranker>,
-    canon_dir: &Path,
+    slot: &mut Option<CachedReranker>,
     query: &str,
     docs: &[&str],
     gpu_err: anyhow::Error,
 ) -> Result<(Vec<f32>, Vec<u8>)> {
     eprintln!("footnote: reranker GPU run failed ({gpu_err:#}); falling back to CPU");
     recover_entry_on_cpu(
-        map,
-        canon_dir,
+        slot,
         |removed| {
             let CachedReranker {
                 manifest_sha,
@@ -667,86 +730,99 @@ pub fn score_pairs(
         .with_context(|| format!("{} is not UTF-8", manifest_path.display()))?;
     let manifest = ModelManifest::parse(manifest_text)?;
     manifest.validate_reranker()?;
+    #[cfg(feature = "llama")]
+    if manifest.runtime == "llama.cpp" {
+        check_gguf_runtime_policy()?;
+    }
 
-    let mut guard = RERANKERS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let warm = map.get(&canon_dir).is_some_and(|entry| {
-        warm_entry_is_reusable(
-            &entry.manifest_sha,
-            &manifest_sha,
-            entry.is_on_gpu(),
-            crate::device::gpu_disabled_by_setting,
-        )
-    });
-    let cold_load = if warm {
-        false
-    } else {
-        // Remove and drop any stale or GPU-disabled entry before loading its replacement so
-        // it cannot stay cached if reloading fails.
-        map.remove(&canon_dir);
-        let loaded = load_reranker(&canon_dir, manifest_sha, &manifest)?;
-        map.insert(canon_dir.clone(), loaded);
-        true
-    };
-    let (model_name, weight) = {
-        let entry = map
-            .get(&canon_dir)
-            .context("cached reranker missing after load")?;
-        (entry.model_name.clone(), cfg.weight.unwrap_or(entry.weight))
-    };
-
-    let t0 = Instant::now();
-    let (logits, cut, device) = if docs.is_empty() {
-        let entry = map
-            .get(&canon_dir)
-            .context("cached reranker missing after load")?;
-        (Vec::new(), Vec::new(), entry.device.clone())
-    } else {
-        let run: Result<(Vec<f32>, Vec<u8>, String), Option<anyhow::Error>> = {
-            let entry = map
-                .get_mut(&canon_dir)
+    let slot = reranker_slot(reranker_slots(), &canon_dir);
+    let result = (|| -> Result<(Vec<f32>, Vec<u8>, RerankOutcome)> {
+        let mut entry_slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let warm = entry_slot.as_ref().is_some_and(|entry| {
+            warm_entry_is_reusable(
+                &entry.manifest_sha,
+                &manifest_sha,
+                entry.is_on_gpu(),
+                crate::device::gpu_disabled_by_setting,
+            )
+        });
+        let cold_load = if warm {
+            false
+        } else {
+            // Drop any stale or GPU-disabled entry before loading its replacement so it cannot
+            // stay cached if reloading fails.
+            entry_slot.take();
+            let loaded = load_reranker(&canon_dir, manifest_sha, &manifest)?;
+            *entry_slot = Some(loaded);
+            true
+        };
+        let (model_name, weight) = {
+            let entry = entry_slot
+                .as_ref()
                 .context("cached reranker missing after load")?;
-            match &mut entry.backend {
-                Backend::Onnx(onnx) => match onnx.score_pairs(query, docs) {
-                    Ok((l, c)) => Ok((l, c, entry.device.clone())),
-                    Err(e) => return Err(e),
-                },
-                #[cfg(feature = "llama")]
-                Backend::Gguf { model, on_gpu, .. } => {
-                    check_gguf_runtime_policy()?;
-                    match model.rank_many(query, docs) {
+            (entry.model_name.clone(), cfg.weight.unwrap_or(entry.weight))
+        };
+
+        let t0 = Instant::now();
+        let (logits, cut, device) = if docs.is_empty() {
+            let entry = entry_slot
+                .as_ref()
+                .context("cached reranker missing after load")?;
+            (Vec::new(), Vec::new(), entry.device.clone())
+        } else {
+            let run: Result<(Vec<f32>, Vec<u8>, String), Option<anyhow::Error>> = {
+                let entry = entry_slot
+                    .as_mut()
+                    .context("cached reranker missing after load")?;
+                match &mut entry.backend {
+                    Backend::Onnx(onnx) => match onnx.score_pairs(query, docs) {
                         Ok((l, c)) => Ok((l, c, entry.device.clone())),
-                        Err(e) if *on_gpu => Err(Some(e)),
                         Err(e) => return Err(e),
+                    },
+                    #[cfg(feature = "llama")]
+                    Backend::Gguf { model, on_gpu, .. } => {
+                        check_gguf_runtime_policy()?;
+                        match model.rank_many(query, docs) {
+                            Ok((l, c)) => Ok((l, c, entry.device.clone())),
+                            Err(e) if *on_gpu => Err(Some(e)),
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
+            };
+            match run {
+                Ok(done) => done,
+                #[cfg(feature = "llama")]
+                Err(Some(e)) => {
+                    check_gguf_runtime_policy()?;
+                    let (l, c) = recover_gguf_on_cpu(&mut entry_slot, query, docs, e)?;
+                    (l, c, "cpu".into())
+                }
+                #[cfg(not(feature = "llama"))]
+                Err(Some(e)) => return Err(e),
+                Err(None) => unreachable!("non-recoverable errors returned early"),
             }
         };
-        match run {
-            Ok(done) => done,
-            #[cfg(feature = "llama")]
-            Err(Some(e)) => {
-                check_gguf_runtime_policy()?;
-                let (l, c) = recover_gguf_on_cpu(map, &canon_dir, query, docs, e)?;
-                (l, c, "cpu".into())
-            }
-            #[cfg(not(feature = "llama"))]
-            Err(Some(e)) => return Err(e),
-            Err(None) => unreachable!("non-recoverable errors returned early"),
+        let rerank_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let truncated = cut.iter().filter(|&&c| c != 0).count();
+        let outcome = RerankOutcome {
+            model: model_name,
+            device,
+            pool: docs.len(),
+            weight,
+            rerank_ms,
+            cold_load,
+            truncated,
+        };
+        Ok((logits, cut, outcome))
+    })();
+    if result.is_err() {
+        let is_empty = slot.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        if is_empty {
+            remove_empty_slot(reranker_slots(), &canon_dir, &slot);
         }
-    };
-    let rerank_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let truncated = cut.iter().filter(|&&c| c != 0).count();
-    let outcome = RerankOutcome {
-        model: model_name,
-        device,
-        pool: docs.len(),
-        weight,
-        rerank_ms,
-        cold_load,
-        truncated,
-    };
-    Ok((logits, cut, outcome))
+    }
+    result
 }
 
 /// Rerank up to `cfg.pool` leading elements of `hits` in place using z-score blending
@@ -972,7 +1048,6 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let key = PathBuf::from("reranker");
         let dropped = Arc::new(AtomicBool::new(false));
         struct Guard(Arc<AtomicBool>);
         impl Drop for Guard {
@@ -981,11 +1056,9 @@ mod tests {
             }
         }
 
-        let mut map = HashMap::new();
-        map.insert(key.clone(), ("gpu", Some(Guard(dropped.clone()))));
+        let mut slot = Some(("gpu", Some(Guard(dropped.clone()))));
         let err = recover_entry_on_cpu(
-            &mut map,
-            &key,
+            &mut slot,
             |(_dev, guard)| {
                 drop(guard);
                 Ok(())
@@ -1000,16 +1073,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("cpu load failed"));
-        assert!(
-            !map.contains_key(&key),
-            "broken GPU entry must not remain cached"
-        );
+        assert!(slot.is_none(), "broken GPU entry must not remain cached");
 
         let dropped_ok = Arc::new(AtomicBool::new(false));
-        map.insert(key.clone(), ("gpu", Some(Guard(dropped_ok.clone()))));
+        slot = Some(("gpu", Some(Guard(dropped_ok.clone()))));
         let out = recover_entry_on_cpu(
-            &mut map,
-            &key,
+            &mut slot,
             |(_dev, guard)| {
                 drop(guard);
                 Ok(())
@@ -1021,6 +1090,202 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, 42);
-        assert_eq!(map.get(&key).map(|(dev, _)| *dev), Some("cpu"));
+        assert_eq!(slot.as_ref().map(|(dev, _)| *dev), Some("cpu"));
+    }
+
+    #[test]
+    fn per_model_slots_do_not_block_other_models_or_unload() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let map: Arc<Mutex<HashMap<PathBuf, RerankerSlot>>> = Arc::new(Mutex::new(HashMap::new()));
+        let key_a = PathBuf::from("model-a");
+        let key_b = PathBuf::from("model-b");
+        let slot_a = reranker_slot(&map, &key_a);
+        let _guard_a = slot_a.lock().unwrap();
+
+        let map_worker = Arc::clone(&map);
+        let key_b_worker = key_b.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let slot_b = reranker_slot(&map_worker, &key_b_worker);
+            let _guard_b = slot_b.lock().unwrap();
+            drop(_guard_b);
+            let unloaded = unload_slots(&map_worker);
+            tx.send(unloaded).unwrap();
+        });
+
+        // Must complete without waiting for `slot_a` to be released.
+        let unloaded = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("model A lock must not block model B or unload");
+        worker.join().unwrap();
+        assert_eq!(unloaded, 0);
+        assert!(map.lock().unwrap().is_empty());
+
+        // `remove_empty_slot` removes only uncontested empty slots.
+        let solo = reranker_slot(&map, &key_a);
+        remove_empty_slot(&map, &key_a, &solo);
+        assert!(!map.lock().unwrap().contains_key(&key_a));
+
+        let shared = reranker_slot(&map, &key_b);
+        let _extra = Arc::clone(&shared);
+        remove_empty_slot(&map, &key_b, &shared);
+        assert!(map.lock().unwrap().contains_key(&key_b));
+    }
+
+    #[test]
+    fn z_blend_order_handles_non_finite_scores_without_poisoning_finite_candidates() {
+        // NaN in base_scores: candidate 0 must not poison candidates 1 and 2 (1 beats 2).
+        let order = z_blend_order(&[f64::NAN, 1.0, 2.0], &[10.0, 0.0, 1.0], 1.0);
+        assert_eq!(order, vec![2, 1, 0]);
+
+        // NaN in logits: candidate 1 must not poison candidates 0 and 2 (2 beats 0).
+        let order = z_blend_order(&[0.0, 99.0, 2.0], &[0.0, f64::NAN, 1.0], 1.0);
+        assert_eq!(order, vec![2, 0, 1]);
+
+        // +Inf in base_scores or logits: ranked deterministically below finite candidates.
+        let order = z_blend_order(&[f64::INFINITY, 1.0, 2.0], &[0.0, 0.0, 1.0], 1.0);
+        assert_eq!(order, vec![2, 1, 0]);
+        let order = z_blend_order(&[0.0, 1.0, 2.0], &[0.0, f64::INFINITY, 1.0], 1.0);
+        assert_eq!(order, vec![2, 0, 1]);
+
+        // -Inf in base_scores or logits: ranked deterministically below finite candidates.
+        let order = z_blend_order(&[f64::NEG_INFINITY, 1.0, 2.0], &[0.0, 0.0, 1.0], 1.0);
+        assert_eq!(order, vec![2, 1, 0]);
+        let order = z_blend_order(&[0.0, 1.0, 2.0], &[0.0, f64::NEG_INFINITY, 1.0], 1.0);
+        assert_eq!(order, vec![2, 0, 1]);
+
+        // Multiple non-finite entries keep original index order below all finite candidates.
+        let order = z_blend_order(
+            &[f64::NAN, 0.5, f64::INFINITY, 2.0, f64::NEG_INFINITY],
+            &[1.0, 0.5, 2.0, 2.0, 3.0],
+            1.0,
+        );
+        assert_eq!(order, vec![3, 1, 0, 2, 4]);
+
+        // All non-finite inputs preserve deterministic original index order.
+        let order = z_blend_order(
+            &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+            &[0.0, 1.0, 2.0],
+            1.0,
+        );
+        assert_eq!(order, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn unverified_config_json_is_ignored_and_verified_config_is_checked() {
+        let t = tempfile::tempdir().unwrap();
+        let model_bytes = b"fake-onnx";
+        let tok_bytes = b"not-a-valid-tokenizer";
+        std::fs::write(t.path().join("model.onnx"), model_bytes).unwrap();
+        std::fs::write(t.path().join("tokenizer.json"), tok_bytes).unwrap();
+        // Directory named `config.json` fails bounded_read if touched without manifest hash.
+        std::fs::create_dir(t.path().join("config.json")).unwrap();
+
+        let manifest = ModelManifest::parse(&format!(
+            r#"{{
+                "kind":"reranker",
+                "runtime":"onnx",
+                "pooling":"rank",
+                "max_length":128,
+                "dimension":1,
+                "files":{{
+                    "model.onnx":{{"sha256":"{}"}},
+                    "tokenizer.json":{{"sha256":"{}"}}
+                }}
+            }}"#,
+            footnote_core::hash(model_bytes),
+            footnote_core::hash(tok_bytes),
+        ))
+        .unwrap();
+        let err = OnnxReranker::load(t.path(), &manifest)
+            .err()
+            .expect("dummy tokenizer must fail after ignoring unverified config.json");
+        assert!(
+            format!("{err:#}").contains("load tokenizer"),
+            "expected unverified config.json to be skipped, got: {err:#}"
+        );
+
+        // When `config.json` IS listed in `manifest.files`, its hash must still be verified.
+        let t2 = tempfile::tempdir().unwrap();
+        std::fs::write(t2.path().join("model.onnx"), model_bytes).unwrap();
+        std::fs::write(t2.path().join("tokenizer.json"), tok_bytes).unwrap();
+        std::fs::write(t2.path().join("config.json"), b"{}").unwrap();
+        let manifest_with_bad_cfg = ModelManifest::parse(&format!(
+            r#"{{
+                "kind":"reranker",
+                "runtime":"onnx",
+                "pooling":"rank",
+                "max_length":128,
+                "dimension":1,
+                "files":{{
+                    "model.onnx":{{"sha256":"{}"}},
+                    "tokenizer.json":{{"sha256":"{}"}},
+                    "config.json":{{"sha256":"{}"}}
+                }}
+            }}"#,
+            footnote_core::hash(model_bytes),
+            footnote_core::hash(tok_bytes),
+            "0".repeat(64),
+        ))
+        .unwrap();
+        let err = OnnxReranker::load(t2.path(), &manifest_with_bad_cfg)
+            .err()
+            .expect("listed config.json with wrong hash must fail");
+        assert!(
+            format!("{err:#}").contains("reranker artifact hash mismatch: config.json"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[cfg(feature = "llama")]
+    #[test]
+    fn gguf_policy_checked_before_loading_weights() {
+        struct PolicyEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for PolicyEnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    // SAFETY: test-only env restore; no other test in this module reads FOOTNOTE_POLICY_FILE.
+                    Some(prev) => unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", prev) },
+                    // SAFETY: test-only env restore; no other test in this module reads FOOTNOTE_POLICY_FILE.
+                    None => unsafe { std::env::remove_var("FOOTNOTE_POLICY_FILE") },
+                }
+            }
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let policy_path = t.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            format!(
+                r#"{{"plugins":{{"{}":{{"action":"forbid","reason":"blocked by test"}}}}}}"#,
+                crate::llama::RUNTIME_PLUGIN_ID
+            ),
+        )
+        .unwrap();
+        let _guard = PolicyEnvGuard(std::env::var_os("FOOTNOTE_POLICY_FILE"));
+        // SAFETY: test-only env override; no other test in this module reads FOOTNOTE_POLICY_FILE.
+        unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy_path) };
+
+        let model_dir = t.path().join("gguf-reranker");
+        std::fs::create_dir(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join("manifest.json"),
+            r#"{"kind":"reranker","runtime":"llama.cpp","pooling":"rank","max_length":128,"dimension":1,"files":{}}"#,
+        )
+        .unwrap();
+
+        let cfg = RerankConfig {
+            model_dir,
+            pool: DEFAULT_POOL,
+            weight: None,
+        };
+        let err = score_pairs(&cfg, "q", &["d"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("is refused") && msg.contains("blocked by test"),
+            "expected pre-load policy refusal before inspecting model.gguf, got: {msg}"
+        );
     }
 }
