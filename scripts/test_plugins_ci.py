@@ -126,6 +126,16 @@ class PinnedGpuHashTest(unittest.TestCase):
             self.skipTest("PyYAML is not installed")
         jobs = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8"))
         self.assertIn("installer:windows", jobs)
+        self.assertIn("check:windows", jobs)
+
+    def test_windows_compile_check_mr_job(self) -> None:
+        job = ci_job("check:windows")
+        self.assertIn("extends: .windows", job)
+        self.assertIn("cargo check --locked --workspace --all-targets", job)
+        self.assertIn("when: manual", job)
+        self.assertIn("allow_failure: true", job)
+        for path in ("- src/**/*", "- crates/**/*", "- Cargo.toml"):
+            self.assertIn(path, job)
 
 
 class GgufRuntimeReleaseTest(unittest.TestCase):
