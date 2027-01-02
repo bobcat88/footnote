@@ -21,6 +21,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- **Hardened int8 vector quantization:** rejected `NaN` values and subnormal scale underflows (`scale == 0.0`) in stored vector quantization and `Int8Corpus::new` so corrupt or masked vectors can no longer slip past validation (#1283).
 - **Calibrated locked-memory boost in lexical recall:** bounded the locked-memory boost in lexical recall (cap `0.03`, association cap `0.25`), improving FR/EN lexical `nDCG@10` from `0.6371` to `0.7520` and cutting wrong locked top-1 results from `45/120` to `12/120` while keeping hybrid recall unchanged at `0.9146` (#1274, !911).
 - **Secret redaction in anchors, tags, merge drafts, and reads:** redacts recognized credentials in `code` anchors, `tags`, and pending merge drafts on write, and masks credentials on read in `memory-list`, startup packs, and `anchored_in_scope` while leaving `personal` scope untouched (#1277, !915).
 - **Legacy secret masking across all reads:** passwords and keys in older memories are now redacted in recall, `footnote_get`, anchors, and review (#1277, !920).

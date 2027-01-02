@@ -1722,6 +1722,9 @@ impl Int8Corpus {
             if dim == 0 || row.as_ref().len() != dim {
                 bail!("vector {i} has the wrong dimension");
             }
+            if row.as_ref().iter().any(|x| !x.is_finite()) {
+                bail!("vector {i} is not finite");
+            }
             blob.clear();
             quantize_into(row.as_ref(), &mut blob);
             let scale = check_blob(&blob)?;
@@ -3542,5 +3545,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn int8_corpus_rejects_non_finite_rows() {
+        let err = Int8Corpus::new(&[[1.0_f32, f32::NAN, 0.0, 0.0]])
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not finite"), "{err}");
     }
 }
