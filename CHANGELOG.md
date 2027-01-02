@@ -19,6 +19,7 @@ section is also its GitHub release notes.
 - **Faster bulk embedding indexing:** length-bucketed batching speeds up FP32 `bekko-a8m` indexing by 1.87× with matching vectors (#1267, !921).
 - **Rust embedding benchmark CLI:** `embed_bench` scores, times, and leak-checks splits using production code, auditing 133K rows in ~1.3s (#1270, !922).
 - **ONNX CLS pooling support:** ONNX embedding models can now use `"cls-l2"` or `"cls"` pooling alongside mean pooling, keeping existing vectors unchanged (#1261).
+- **Multi-worker CPU bulk ONNX embedding:** bulk passage encoding now shards chunks round-robin across lazily allocated CPU worker sessions via `BULK_WORKERS` (keeping a single session on hosts with `<= 12` logical CPUs) with bit-identical chunk output and full idle reclamation, and `embed_bench bench` adds `--workers` plus `short_queries`/`docs_64` fixture aliases (#1268).
 
 ### Fixed
 

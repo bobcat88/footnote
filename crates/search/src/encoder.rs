@@ -4,8 +4,7 @@
 //! the manifest, then loaded from the very bytes that were hashed (no window to swap a file between check and load). Recipe: optional
 //! prefix, truncation at `max_length`, padding to the longest text of a batch of 8, attention-mask mean or CLS pooling,
 //! L2 normalization. A batch takes the texts in the given order, except for passages of an order-invariant recipe, which are
-//! batched by similar length (#1267); vectors always come back in the given order. Queries run on a 2-thread session (one short text, low steady latency); documents on a second session with half
-//! the logical CPUs. Same graph and batches, so both give the same vectors.
+//! batched by similar length (#1267); vectors always come back in the given order. Queries run on a 2-thread session (one short text, low steady latency); documents run on one or more bulk sessions sharing the configured bulk thread budget (#1268). Same graph and batches, so both give the same vectors.
 //! Each session holds its own copy of the weights, so it is made on first use (#517): a daemon that only answers queries never
 //! pays for the passage session, and a process that only embeds passages never pays for the query one.
 //!
@@ -151,7 +150,7 @@ enum Backend {
         /// The model folder: a session is made from `model.onnx`, hashed again, when first needed.
         dir: PathBuf,
         query: Option<OnnxSession>,
-        bulk: Option<OnnxSession>,
+        bulk: Vec<OnnxSession>,
         bulk_last_used: Option<std::time::Instant>,
     },
     #[cfg(feature = "llama")]
@@ -246,6 +245,46 @@ pub fn bulk_threads() -> usize {
         0 => (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2),
         n => n,
     }
+}
+
+/// Worker sessions for bulk (passage) ONNX embedding; 0 chooses automatically from logical CPU count (#1268).
+pub static BULK_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const MAX_BULK_WORKERS: usize = 8;
+
+/// Compute `(workers, threads_per_worker)` for bulk ONNX embedding.
+///
+/// Auto mode (`configured_workers == 0`) keeps a single session on hosts with `<= 12` logical CPUs
+/// so solo-dev laptops pay zero extra session RSS, and shards across up to 2 workers on larger hosts
+/// (up to 4 when the bulk thread budget is `>= 24`), halving peak RSS vs 4 workers while capturing
+/// ~1.8x throughput. Explicit `BULK_WORKERS` scales up to 8.
+fn compute_bulk_topology(
+    configured_workers: usize,
+    total_bulk_threads: usize,
+    logical_cpus: usize,
+) -> (usize, usize) {
+    let total = total_bulk_threads.max(1);
+    if configured_workers == 0 {
+        if logical_cpus <= 12 {
+            (1, total)
+        } else {
+            let max_auto = if total >= 24 { 4 } else { 2 };
+            let workers = (total / 4).clamp(1, max_auto);
+            let threads_per_worker = (total / workers).max(2);
+            (workers, threads_per_worker)
+        }
+    } else {
+        let workers = configured_workers.clamp(1, total.min(MAX_BULK_WORKERS));
+        let threads_per_worker = (total / workers).max(1);
+        (workers, threads_per_worker)
+    }
+}
+
+/// Configured `(workers, threads_per_worker)` topology for bulk ONNX embedding (#1268).
+pub fn bulk_topology() -> (usize, usize) {
+    let configured = BULK_WORKERS.load(std::sync::atomic::Ordering::Relaxed);
+    let logical_cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    compute_bulk_topology(configured, bulk_threads(), logical_cpus)
 }
 
 #[cfg(feature = "llama")]
@@ -535,21 +574,17 @@ fn onnx_tokenizer(model: &Path, m: &ModelManifest) -> Result<Tokenizer> {
     Ok(tokenizer)
 }
 
-/// An ONNX session over `model.onnx`, loaded from the very bytes that were hashed (no window to swap the file).
-fn onnx_session(model: &Path, m: &ModelManifest, threads: usize) -> Result<OnnxSession> {
+/// Build an ONNX session from already-verified `model.onnx` bytes.
+fn onnx_session_from_bytes(bytes: &[u8], threads: usize) -> Result<OnnxSession> {
     let env = ort_env()?;
-    let bytes = verified_file(model, m, "model.onnx")?;
     let session = Session::builder(env)
         .map_err(err)?
         .with_intra_threads(threads)
         .map_err(err)?
         .with_inter_threads(1)
         .map_err(err)?
-        .commit_from_memory(&bytes)
+        .commit_from_memory(bytes)
         .map_err(err)?;
-    drop(bytes);
-    // Return freed ModelProto / graph-optimization heap buffers to the OS on glibc Linux (#403).
-    crate::semantic::trim_allocator_heap();
     let inputs = session
         .inputs()
         .iter()
@@ -564,6 +599,39 @@ fn onnx_session(model: &Path, m: &ModelManifest, threads: usize) -> Result<OnnxS
         })
         .collect::<Result<_>>()?;
     Ok(OnnxSession { session, inputs })
+}
+
+/// An ONNX session over `model.onnx`, loaded from the very bytes that were hashed (no window to swap the file).
+fn onnx_session(model: &Path, m: &ModelManifest, threads: usize) -> Result<OnnxSession> {
+    let bytes = verified_file(model, m, "model.onnx")?;
+    let session = onnx_session_from_bytes(&bytes, threads)?;
+    drop(bytes);
+    // Return freed ModelProto / graph-optimization heap buffers to the OS on glibc Linux (#403).
+    crate::semantic::trim_allocator_heap();
+    Ok(session)
+}
+
+/// Lazily allocate missing bulk worker sessions up to `target_workers`, verifying `model.onnx`
+/// SHA-256 once for the whole batch (#1268).
+fn ensure_bulk_sessions(
+    dir: &Path,
+    m: &ModelManifest,
+    bulk: &mut Vec<OnnxSession>,
+    target_workers: usize,
+    threads_per_worker: usize,
+) -> Result<()> {
+    if bulk.len() >= target_workers {
+        return Ok(());
+    }
+    let missing = target_workers - bulk.len();
+    let bytes = verified_file(dir, m, "model.onnx")?;
+    for _ in 0..missing {
+        bulk.push(onnx_session_from_bytes(&bytes, threads_per_worker)?);
+    }
+    drop(bytes);
+    // Return freed ModelProto / graph-optimization heap buffers to the OS on glibc Linux (#403).
+    crate::semantic::trim_allocator_heap();
+    Ok(())
 }
 
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
@@ -602,7 +670,7 @@ impl Encoder {
                 tokenizer: Box::new(tokenizer),
                 dir: model.to_path_buf(),
                 query: None,
-                bulk: None,
+                bulk: Vec::new(),
                 bulk_last_used: None,
             },
             m,
@@ -619,8 +687,9 @@ impl Encoder {
             return Self::load(model);
         }
         m.validate_onnx()?;
+        let (_, threads_per_worker) = bulk_topology();
         let (tokenizer, session) = std::thread::scope(|s| {
-            let session = s.spawn(|| onnx_session(model, &m, bulk_threads()));
+            let session = s.spawn(|| onnx_session(model, &m, threads_per_worker));
             (onnx_tokenizer(model, &m), session.join())
         });
         let session = session.map_err(|_| anyhow!("model session thread panicked"))?;
@@ -631,7 +700,7 @@ impl Encoder {
                 tokenizer: Box::new(tokenizer?),
                 dir: model.to_path_buf(),
                 query: None,
-                bulk: Some(session?),
+                bulk: vec![session?],
                 bulk_last_used: Some(std::time::Instant::now()),
             },
             m,
@@ -684,14 +753,14 @@ impl Encoder {
     /// Which ONNX sessions `(query, bulk)` this encoder has allocated so far (`(false, false)` for GGUF).
     pub fn loaded_sessions(&self) -> (bool, bool) {
         match &self.backend {
-            Backend::Onnx { query, bulk, .. } => (query.is_some(), bulk.is_some()),
+            Backend::Onnx { query, bulk, .. } => (query.is_some(), !bulk.is_empty()),
             #[cfg(feature = "llama")]
             Backend::Llama(_) => (false, false),
         }
     }
 
-    /// Drop idle bulk resources if unused for at least `max_idle`: the `bulk` ONNX session (keeping
-    /// `query` resident, #687) or an active GGUF GPU session (resetting `Slot::On` to
+    /// Drop idle bulk resources if unused for at least `max_idle`: all `bulk` ONNX sessions (keeping
+    /// `query` resident, #687, #1268) or an active GGUF GPU session (resetting `Slot::On` to
     /// `Slot::Untried`, never resetting `Slot::Off`, #817).
     pub fn drop_idle_bulk(&mut self, max_idle: std::time::Duration) -> bool {
         match &mut self.backend {
@@ -699,7 +768,13 @@ impl Encoder {
                 bulk,
                 bulk_last_used,
                 ..
-            } => drop_idle_onnx_slot(bulk, bulk_last_used, max_idle),
+            } => {
+                let dropped = drop_idle_onnx_slot(bulk, bulk_last_used, max_idle);
+                if dropped {
+                    crate::semantic::trim_allocator_heap();
+                }
+                dropped
+            }
             #[cfg(feature = "llama")]
             Backend::Llama(slots) => {
                 drop_idle_gpu_slot(&mut slots.gpu, &mut slots.gpu_last_used, max_idle)
@@ -744,14 +819,14 @@ impl Encoder {
     }
 }
 
-/// Drop an idle `bulk` ONNX slot if unused for at least `max_idle`, clearing its timestamp.
+/// Drop all idle `bulk` ONNX sessions if unused for at least `max_idle`, clearing the timestamp.
 fn drop_idle_onnx_slot<S>(
-    bulk: &mut Option<S>,
+    bulk: &mut Vec<S>,
     bulk_last_used: &mut Option<std::time::Instant>,
     max_idle: std::time::Duration,
 ) -> bool {
-    if bulk.is_some() && bulk_last_used.is_some_and(|t| t.elapsed() >= max_idle) {
-        *bulk = None;
+    if !bulk.is_empty() && bulk_last_used.is_some_and(|t| t.elapsed() >= max_idle) {
+        bulk.clear();
         *bulk_last_used = None;
         return true;
     }
@@ -909,13 +984,220 @@ fn pool_onnx_row(
     Ok(())
 }
 
+/// Run `texts` through `run` in [`ONNX_BATCH`]-sized chunks striped round-robin across `workers`,
+/// scattering every row back to its caller index. Single-worker or single-chunk inputs run inline
+/// with zero thread-spawn overhead (#1268).
+fn encode_in_batches_striped<W: Send>(
+    texts: &[String],
+    dim: usize,
+    bucket: bool,
+    workers: &mut [W],
+    run: impl Fn(&mut W, &[usize], &mut Vec<f32>) -> Result<usize> + Sync,
+) -> Result<Encoded> {
+    if dim == 0 {
+        bail!("invalid embedding output");
+    }
+    let order = batch_order(texts, bucket);
+    let chunks: Vec<&[usize]> = order.chunks(ONNX_BATCH).collect();
+    if workers.len() <= 1 || chunks.len() <= 1 {
+        let mut data = vec![0.0f32; texts.len() * dim];
+        let mut rows = Vec::with_capacity(ONNX_BATCH * dim);
+        let mut truncated = 0;
+        let worker = workers
+            .first_mut()
+            .context("no embedding worker session available")?;
+        for part in chunks {
+            rows.clear();
+            truncated += run(worker, part, &mut rows)?;
+            if rows.len() != part.len() * dim || rows.iter().any(|a| !a.is_finite()) {
+                bail!("invalid embedding output");
+            }
+            for (&i, row) in part.iter().zip(rows.chunks_exact(dim)) {
+                data[i * dim..][..dim].copy_from_slice(row);
+            }
+        }
+        return Ok(Encoded {
+            vectors: Vectors { data, dim },
+            truncated_at_limit: truncated,
+        });
+    }
+
+    type ChunkOutput<'a> = (&'a [usize], Vec<f32>, usize);
+    let active_workers = workers.len().min(chunks.len());
+    let chunks_ref = &chunks;
+    let run_ref = &run;
+    let worker_results: Vec<Result<Vec<ChunkOutput<'_>>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(active_workers);
+        for (worker_idx, worker) in workers.iter_mut().take(active_workers).enumerate() {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunks_ref.len().div_ceil(active_workers));
+                for &part in chunks_ref.iter().skip(worker_idx).step_by(active_workers) {
+                    let mut rows = Vec::with_capacity(part.len() * dim);
+                    let cut = run_ref(worker, part, &mut rows)?;
+                    if rows.len() != part.len() * dim || rows.iter().any(|a| !a.is_finite()) {
+                        bail!("invalid embedding output");
+                    }
+                    local.push((part, rows, cut));
+                }
+                Ok(local)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(anyhow!("embedding worker thread panicked")))
+            })
+            .collect()
+    });
+
+    let mut data = vec![0.0f32; texts.len() * dim];
+    let mut truncated = 0;
+    for result in worker_results {
+        for (part, rows, cut) in result? {
+            truncated += cut;
+            for (&i, row) in part.iter().zip(rows.chunks_exact(dim)) {
+                data[i * dim..][..dim].copy_from_slice(row);
+            }
+        }
+    }
+    Ok(Encoded {
+        vectors: Vectors { data, dim },
+        truncated_at_limit: truncated,
+    })
+}
+
+/// Reusable per-worker scratch buffers for [`run_onnx_chunk`].
+struct ChunkScratch {
+    pooled: Vec<f64>,
+    prefixed: Vec<String>,
+    lengths: Vec<i64>,
+    ids: Vec<i64>,
+    mask: Vec<i64>,
+    token_types: Vec<i64>,
+}
+
+impl ChunkScratch {
+    fn new(dim: usize) -> Self {
+        Self {
+            pooled: vec![0.0f64; dim],
+            prefixed: Vec::with_capacity(ONNX_BATCH),
+            lengths: Vec::with_capacity(ONNX_BATCH),
+            ids: Vec::new(),
+            mask: Vec::new(),
+            token_types: Vec::new(),
+        }
+    }
+}
+
+/// Run a single `ONNX_BATCH`-sized chunk on one ONNX session and append pooled unit vectors to `rows_out`.
+#[allow(clippy::too_many_arguments)]
+fn run_onnx_chunk(
+    m: &ModelManifest,
+    pooling: OnnxPooling,
+    tokenizer: &Tokenizer,
+    onnx: &mut OnnxSession,
+    has_token_types: bool,
+    texts: &[String],
+    prefix: &str,
+    part: &[usize],
+    scratch: &mut ChunkScratch,
+    rows_out: &mut Vec<f32>,
+) -> Result<usize> {
+    let dim = m.dimension;
+    let OnnxSession { session, inputs } = onnx;
+    let source: Vec<&str> = if prefix.is_empty() {
+        part.iter().map(|&i| texts[i].as_str()).collect()
+    } else {
+        scratch.prefixed.resize_with(part.len(), String::new);
+        for (dst, &i) in scratch.prefixed.iter_mut().zip(part) {
+            dst.clear();
+            dst.push_str(prefix);
+            dst.push_str(&texts[i]);
+        }
+        scratch.prefixed.iter().map(String::as_str).collect()
+    };
+    let tokens = tokenizer.encode_batch(source, true).map_err(err)?;
+    if tokens.is_empty() || tokens[0].get_ids().is_empty() {
+        bail!("invalid embedding output");
+    }
+    let (rows, len) = (tokens.len(), tokens[0].get_ids().len());
+    scratch.lengths.clear();
+    scratch.ids.clear();
+    scratch.mask.clear();
+    scratch.token_types.clear();
+    for token in &tokens {
+        scratch
+            .ids
+            .extend(token.get_ids().iter().map(|&x| i64::from(x)));
+        let mut length = 0i64;
+        for &value in token.get_attention_mask() {
+            let value = i64::from(value);
+            scratch.mask.push(value);
+            length += value;
+        }
+        scratch.lengths.push(length);
+    }
+    fill_token_types(&mut scratch.token_types, has_token_types, rows, len);
+    let truncated = scratch
+        .lengths
+        .iter()
+        .filter(|&&n| n as usize >= m.max_length)
+        .count();
+    // At most the three named inputs above can exist. A fixed array keeps the
+    // borrowed tensor views on the stack, with no per-chunk input allocation.
+    let input = |kind: &Input| -> Result<SessionInputValue<'_>> {
+        let data = match kind {
+            Input::Ids => scratch.ids.as_slice(),
+            Input::Mask => scratch.mask.as_slice(),
+            Input::TokenTypes => scratch.token_types.as_slice(),
+        };
+        Ok(TensorRef::from_array_view(([rows, len], data))
+            .map_err(err)?
+            .into())
+    };
+    let out = match inputs.as_slice() {
+        [] => session.run(&[] as &[SessionInputValue<'_>]),
+        [(a, _)] => session.run([input(a)?]),
+        [(a, _), (b, _)] => session.run([input(a)?, input(b)?]),
+        [(a, _), (b, _), (c, _)] => session.run([input(a)?, input(b)?, input(c)?]),
+        _ => bail!("too many ONNX model inputs"),
+    }
+    .map_err(err)?;
+    let (shape, hidden) = out[0].try_extract_tensor::<f32>().map_err(err)?;
+    if shape.len() != 3
+        || shape[0] as usize != rows
+        || shape[1] as usize != len
+        || shape[2] as usize != dim
+    {
+        bail!("invalid embedding output");
+    }
+    // Pool and L2-normalize in f64 like the Python helper (numpy upcasts f32 * int64).
+    for (r, &n) in scratch.lengths.iter().enumerate() {
+        let mask = tokens[r].get_attention_mask();
+        if mask.len() < len {
+            bail!("invalid embedding output");
+        }
+        let seq_hidden = &hidden[r * len * dim..(r + 1) * len * dim];
+        pool_onnx_row(
+            pooling,
+            seq_hidden,
+            &mask[..len],
+            n,
+            &mut scratch.pooled,
+            rows_out,
+        )?;
+    }
+    Ok(truncated)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_onnx(
     m: &ModelManifest,
     tokenizer: &Tokenizer,
     dir: &Path,
     query: &mut Option<OnnxSession>,
-    bulk: &mut Option<OnnxSession>,
+    bulk: &mut Vec<OnnxSession>,
     bulk_last_used: &mut Option<std::time::Instant>,
     texts: &[String],
     prefix: &str,
@@ -926,103 +1208,87 @@ fn encode_onnx(
     // A warm resident session is not a licence: a `forbid` rule added after it loaded stops it at once (#722).
     #[cfg(feature = "ort-dynamic")]
     check_ort_policy_at(footnote_core::config::policy_path())?;
-    let target = select_onnx_slot(kind, texts.len(), query.is_some(), bulk.is_some());
-    let use_bulk = target == OnnxSlotTarget::Bulk;
-    let (slot, threads) = if use_bulk {
-        (bulk, bulk_threads())
-    } else {
-        // Queries, and tiny passage batches (<= 2 texts) when only the query session is loaded,
-        // share the 2-thread query session so single-item writes in the resident daemon never
-        // allocate the 128 MB bulk session (#669).
-        (query, 2)
-    };
-    let OnnxSession { session, inputs } = match slot {
-        Some(session) => session,
-        None => slot.insert(onnx_session(dir, m, threads)?),
-    };
-    refresh_bulk_last_used(target, kind, bulk_last_used);
+    let target = select_onnx_slot(kind, texts.len(), query.is_some(), !bulk.is_empty());
     let dim = m.dimension;
-    let mut pooled = vec![0.0f64; dim];
-    let mut prefixed: Vec<String> = Vec::with_capacity(ONNX_BATCH);
-    let mut lengths = Vec::with_capacity(ONNX_BATCH);
-    let mut ids = Vec::new();
-    let mut mask = Vec::new();
-    let mut token_types = Vec::new();
-    let has_token_types = needs_token_types(inputs);
-    encode_in_batches(texts, dim, bucket, |part, rows_out| {
-        let source: Vec<&str> = if prefix.is_empty() {
-            part.iter().map(|&i| texts[i].as_str()).collect()
+    if target == OnnxSlotTarget::Bulk {
+        let (configured_workers, threads_per_worker) = bulk_topology();
+        let chunks_len = texts.len().div_ceil(ONNX_BATCH);
+        let target_workers = if kind == "passage" && texts.len() >= ONNX_BATCH * 2 {
+            configured_workers.min(chunks_len)
         } else {
-            prefixed.resize_with(part.len(), String::new);
-            for (dst, &i) in prefixed.iter_mut().zip(part) {
-                dst.clear();
-                dst.push_str(prefix);
-                dst.push_str(&texts[i]);
-            }
-            prefixed.iter().map(String::as_str).collect()
+            1
         };
-        let tokens = tokenizer.encode_batch(source, true).map_err(err)?;
-        if tokens.is_empty() || tokens[0].get_ids().is_empty() {
-            bail!("invalid embedding output");
+        ensure_bulk_sessions(dir, m, bulk, target_workers, threads_per_worker)?;
+        refresh_bulk_last_used(target, kind, bulk_last_used);
+        let active_workers = target_workers.min(bulk.len()).min(chunks_len);
+        if active_workers > 1 {
+            let mut workers: Vec<(&mut OnnxSession, ChunkScratch)> = bulk
+                .iter_mut()
+                .take(active_workers)
+                .map(|s| (s, ChunkScratch::new(dim)))
+                .collect();
+            return encode_in_batches_striped(
+                texts,
+                dim,
+                bucket,
+                &mut workers,
+                |w, part, rows_out| {
+                    let has_token_types = needs_token_types(&w.0.inputs);
+                    run_onnx_chunk(
+                        m,
+                        pooling,
+                        tokenizer,
+                        w.0,
+                        has_token_types,
+                        texts,
+                        prefix,
+                        part,
+                        &mut w.1,
+                        rows_out,
+                    )
+                },
+            );
         }
-        let (rows, len) = (tokens.len(), tokens[0].get_ids().len());
-        lengths.clear();
-        ids.clear();
-        mask.clear();
-        token_types.clear();
-        for token in &tokens {
-            ids.extend(token.get_ids().iter().map(|&x| i64::from(x)));
-            let mut length = 0i64;
-            for &value in token.get_attention_mask() {
-                let value = i64::from(value);
-                mask.push(value);
-                length += value;
-            }
-            lengths.push(length);
-        }
-        fill_token_types(&mut token_types, has_token_types, rows, len);
-        let truncated = lengths
-            .iter()
-            .filter(|&&n| n as usize >= m.max_length)
-            .count();
-        // At most the three named inputs above can exist. A fixed array keeps the
-        // borrowed tensor views on the stack, with no per-chunk input allocation.
-        let input = |kind: &Input| -> Result<SessionInputValue<'_>> {
-            let data = match kind {
-                Input::Ids => ids.as_slice(),
-                Input::Mask => mask.as_slice(),
-                Input::TokenTypes => token_types.as_slice(),
-            };
-            Ok(TensorRef::from_array_view(([rows, len], data))
-                .map_err(err)?
-                .into())
-        };
-        let out = match inputs.as_slice() {
-            [] => session.run(&[] as &[SessionInputValue<'_>]),
-            [(a, _)] => session.run([input(a)?]),
-            [(a, _), (b, _)] => session.run([input(a)?, input(b)?]),
-            [(a, _), (b, _), (c, _)] => session.run([input(a)?, input(b)?, input(c)?]),
-            _ => bail!("too many ONNX model inputs"),
-        }
-        .map_err(err)?;
-        let (shape, hidden) = out[0].try_extract_tensor::<f32>().map_err(err)?;
-        if shape.len() != 3
-            || shape[0] as usize != rows
-            || shape[1] as usize != len
-            || shape[2] as usize != dim
-        {
-            bail!("invalid embedding output");
-        }
-        // Pool and L2-normalize in f64 like the Python helper (numpy upcasts f32 * int64).
-        for (r, &n) in lengths.iter().enumerate() {
-            let mask = tokens[r].get_attention_mask();
-            if mask.len() < len {
-                bail!("invalid embedding output");
-            }
-            let seq_hidden = &hidden[r * len * dim..(r + 1) * len * dim];
-            pool_onnx_row(pooling, seq_hidden, &mask[..len], n, &mut pooled, rows_out)?;
-        }
-        Ok(truncated)
+        let session = &mut bulk[0];
+        let has_token_types = needs_token_types(&session.inputs);
+        let mut scratch = ChunkScratch::new(dim);
+        return encode_in_batches(texts, dim, bucket, |part, rows_out| {
+            run_onnx_chunk(
+                m,
+                pooling,
+                tokenizer,
+                session,
+                has_token_types,
+                texts,
+                prefix,
+                part,
+                &mut scratch,
+                rows_out,
+            )
+        });
+    }
+    // Queries, and tiny passage batches (<= 2 texts) when only the query session is loaded,
+    // share the 2-thread query session so single-item writes in the resident daemon never
+    // allocate the 128 MB bulk session (#669).
+    let session = match query {
+        Some(session) => session,
+        None => query.insert(onnx_session(dir, m, 2)?),
+    };
+    let has_token_types = needs_token_types(&session.inputs);
+    let mut scratch = ChunkScratch::new(dim);
+    encode_in_batches(texts, dim, bucket, |part, rows_out| {
+        run_onnx_chunk(
+            m,
+            pooling,
+            tokenizer,
+            session,
+            has_token_types,
+            texts,
+            prefix,
+            part,
+            &mut scratch,
+            rows_out,
+        )
     })
 }
 
@@ -1661,30 +1927,153 @@ mod tests {
     }
 
     #[test]
+    fn compute_bulk_topology_respects_host_size_and_caps() {
+        // Solo-dev laptops (<= 12 logical CPUs) stay single-session in auto mode.
+        assert_eq!(compute_bulk_topology(0, 1, 1), (1, 1));
+        assert_eq!(compute_bulk_topology(0, 0, 12), (1, 1));
+        assert_eq!(compute_bulk_topology(0, 4, 8), (1, 4));
+        assert_eq!(compute_bulk_topology(0, 6, 12), (1, 6));
+
+        // Large hosts (> 12 logical CPUs) shard into up to 2 workers (or 4 when total >= 24) with >= 2 threads each.
+        assert_eq!(compute_bulk_topology(0, 0, 16), (1, 2));
+        assert_eq!(compute_bulk_topology(0, 8, 16), (2, 4));
+        assert_eq!(compute_bulk_topology(0, 12, 24), (2, 6));
+        assert_eq!(compute_bulk_topology(0, 16, 24), (2, 8));
+        assert_eq!(compute_bulk_topology(0, 32, 64), (4, 8));
+
+        // Explicit worker count clamps to [1, min(total_bulk_threads.max(1), 8)].
+        assert_eq!(compute_bulk_topology(1, 12, 24), (1, 12));
+        assert_eq!(compute_bulk_topology(3, 12, 24), (3, 4));
+        assert_eq!(compute_bulk_topology(4, 12, 12), (4, 3));
+        assert_eq!(compute_bulk_topology(8, 12, 24), (8, 1));
+        assert_eq!(compute_bulk_topology(16, 12, 24), (8, 1));
+        assert_eq!(compute_bulk_topology(4, 2, 16), (2, 1));
+        assert_eq!(compute_bulk_topology(2, 0, 16), (1, 1));
+    }
+
+    #[test]
+    fn striped_batches_match_single_worker_bit_for_bit_and_reject_bad_output() {
+        for n in [1, ONNX_BATCH, ONNX_BATCH + 1, 3 * ONNX_BATCH + 5, 64] {
+            let texts = mixed_texts(n);
+            for bucket in [false, true] {
+                let (single, _) = fake_encode(&texts, bucket);
+                let mut workers = vec![0usize, 1, 2, 3];
+                let multi = encode_in_batches_striped(
+                    &texts,
+                    DIM,
+                    bucket,
+                    &mut workers,
+                    |_, part, rows| {
+                        for &i in part {
+                            let id: f32 = texts[i].split(' ').next().unwrap().parse().unwrap();
+                            rows.extend(std::iter::repeat_n(id, DIM));
+                        }
+                        Ok(part.iter().filter(|&&i| texts[i].len() > 40).count())
+                    },
+                )
+                .unwrap();
+                assert_eq!(multi.truncated_at_limit, single.truncated_at_limit);
+                assert_eq!(multi.vectors.dim(), single.vectors.dim());
+                assert_eq!(
+                    multi
+                        .vectors
+                        .data
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    single
+                        .vectors
+                        .data
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    "n={n} bucket={bucket}"
+                );
+            }
+        }
+
+        // Batch-sensitive stand-in (models dynamic int8 quantization): every chunk must contain the exact
+        // same texts in the exact same order as single-worker execution.
+        let texts = mixed_texts(3 * ONNX_BATCH + 3);
+        for bucket in [false, true] {
+            let batch_hash = |part: &[usize]| -> f32 {
+                part.iter().enumerate().fold(0.0f32, |acc, (pos, &idx)| {
+                    acc + (pos + 1) as f32 * idx as f32
+                })
+            };
+            let single = encode_in_batches(&texts, DIM, bucket, |part, rows| {
+                let h = batch_hash(part);
+                for &i in part {
+                    rows.extend(std::iter::repeat_n(i as f32 + h * 1e-3, DIM));
+                }
+                Ok(part.iter().filter(|&&i| texts[i].len() > 40).count())
+            })
+            .unwrap();
+            let mut workers = vec![0usize; 3];
+            let multi =
+                encode_in_batches_striped(&texts, DIM, bucket, &mut workers, |_, part, rows| {
+                    let h = batch_hash(part);
+                    for &i in part {
+                        rows.extend(std::iter::repeat_n(i as f32 + h * 1e-3, DIM));
+                    }
+                    Ok(part.iter().filter(|&&i| texts[i].len() > 40).count())
+                })
+                .unwrap();
+            assert_eq!(
+                multi
+                    .vectors
+                    .data
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                single
+                    .vectors
+                    .data
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "batch-sensitive bucket={bucket}"
+            );
+        }
+
+        // Reject bad row count and non-finite outputs on worker threads too.
+        let mut workers = vec![0usize; 2];
+        for bad in [vec![0.0; DIM - 1], vec![f32::NAN; DIM]] {
+            let err = encode_in_batches_striped(&texts, DIM, false, &mut workers, |_, _, rows| {
+                rows.extend_from_slice(&bad);
+                Ok(0)
+            })
+            .err()
+            .unwrap();
+            assert_eq!(err.to_string(), "invalid embedding output");
+        }
+    }
+
+    #[test]
     fn query_reusing_bulk_does_not_refresh_bulk_last_used() {
-        let mut bulk = Some(());
+        let mut bulk = vec![(), (), ()];
         let stale = std::time::Instant::now() - std::time::Duration::from_secs(60);
         let mut bulk_last_used = Some(stale);
 
         // Query reuses the loaded bulk session when query is None, preserving reuse semantics.
-        let target = select_onnx_slot("query", 1, false, bulk.is_some());
+        let target = select_onnx_slot("query", 1, false, !bulk.is_empty());
         assert_eq!(target, OnnxSlotTarget::Bulk);
         refresh_bulk_last_used(target, "query", &mut bulk_last_used);
         assert_eq!(bulk_last_used, Some(stale));
 
-        // Because query traffic did not refresh the timer, drop_idle_bulk reclaims bulk.
+        // Because query traffic did not refresh the timer, drop_idle_bulk reclaims all worker sessions.
         assert!(drop_idle_onnx_slot(
             &mut bulk,
             &mut bulk_last_used,
             std::time::Duration::from_secs(30),
         ));
-        assert!(bulk.is_none());
+        assert!(bulk.is_empty());
         assert!(bulk_last_used.is_none());
 
-        // Passage work on the bulk slot does refresh bulk_last_used and keeps bulk alive.
-        let mut active_bulk = Some(());
+        // Passage work on the bulk slot does refresh bulk_last_used and keeps all workers alive.
+        let mut active_bulk = vec![(), ()];
         let mut active_last_used = Some(stale);
-        let passage_target = select_onnx_slot("passage", 4, false, active_bulk.is_some());
+        let passage_target = select_onnx_slot("passage", 4, false, !active_bulk.is_empty());
         assert_eq!(passage_target, OnnxSlotTarget::Bulk);
         refresh_bulk_last_used(passage_target, "passage", &mut active_last_used);
         assert!(active_last_used.unwrap() > stale);
@@ -1693,7 +2082,7 @@ mod tests {
             &mut active_last_used,
             std::time::Duration::from_secs(30),
         ));
-        assert!(active_bulk.is_some());
+        assert_eq!(active_bulk.len(), 2);
     }
 
     #[test]
