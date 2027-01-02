@@ -1,19 +1,76 @@
 const motion = matchMedia("(prefers-reduced-motion: reduce)");
 
-const canvas = document.getElementById("stream");
-// The decorative canvas starts once the page has loaded and the browser is idle, so text, fonts and layout get the main thread first.
-if (canvas) {
-  // Home: the stream into the "1". Product pages (data-scene): their own scene around the lens.
-  const start = () =>
-    (canvas.dataset.scene
-      ? import("./scenes.js").then(m => m.initScene(canvas, motion))
-      : import("./stream.js").then(m => m.initStream(canvas, motion))
-    ).then(() => canvas.classList.add("on")).catch(() => {});
+const orbControllers = [];
+let heroOrb = null;
+
+const orbCanvases = [...document.querySelectorAll("#stream, canvas[data-orb]")];
+// Decorative canvases start once the page has loaded and the browser is idle, so text, fonts and layout get the main thread first.
+if (orbCanvases.length) {
+  const start = () => {
+    const needsStream = orbCanvases.some(c => !c.dataset.scene);
+    const needsScenes = orbCanvases.some(c => c.dataset.scene);
+    const pStream = needsStream ? import("./stream.js") : Promise.resolve(null);
+    const pScenes = needsScenes ? import("./scenes.js") : Promise.resolve(null);
+    Promise.all([pStream, pScenes]).then(([streamMod, scenesMod]) => {
+      for (const c of orbCanvases) {
+        if (c.dataset.scene && scenesMod) {
+          scenesMod.initScene(c, motion);
+        } else if (streamMod) {
+          const ctrl = streamMod.initStream(c, motion);
+          orbControllers.push(ctrl);
+          if (c.id === "stream") heroOrb = ctrl;
+        }
+        c.classList.add("on");
+      }
+    }).catch(() => {});
+  };
   const idle = () => ("requestIdleCallback" in window ? requestIdleCallback(start, { timeout: 1500 }) : setTimeout(start, 200));
   document.readyState === "complete" ? idle() : addEventListener("load", idle, { once: true });
 }
 
-// Reveal on scroll, staggered inside each group. Skipped under reduced motion, so nothing is ever hidden or delayed.
+// Highlight corresponding orb cluster when product tabs or product cards are activated.
+function selectOrbCluster(name) {
+  const streamEl = document.getElementById("stream");
+  if (streamEl) streamEl.dataset.cluster = name;
+  if (heroOrb) heroOrb.setCluster(name);
+  const note = document.getElementById("orb-caption");
+  const btns = [...document.querySelectorAll(".orb-tabs [role='tab']")];
+  const active = btns.find(b => b.dataset.cluster === name);
+  if (active && note && active.dataset.caption) note.textContent = active.dataset.caption;
+}
+
+document.querySelectorAll(".orb-tabs").forEach(list => {
+  const tabs = [...list.querySelectorAll('[role="tab"]')];
+  const pick = (idx, focusTab = false) => {
+    const i = ((idx % tabs.length) + tabs.length) % tabs.length;
+    list.dataset.active = String(i);
+    tabs.forEach((t, k) => {
+      const on = k === i;
+      t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
+    });
+    selectOrbCluster(tabs[i].dataset.cluster);
+    if (focusTab) tabs[i].focus();
+  };
+  tabs.forEach((tab, i) => {
+    tab.addEventListener("click", () => pick(i, false));
+    tab.addEventListener("pointerenter", () => { if (!motion.matches) pick(i, false); });
+    tab.addEventListener("keydown", e => {
+      if (e.key === "ArrowRight") { e.preventDefault(); pick(i + 1, true); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); pick(i - 1, true); }
+      else if (e.key === "Home") { e.preventDefault(); pick(0, true); }
+      else if (e.key === "End") { e.preventDefault(); pick(tabs.length - 1, true); }
+    });
+  });
+});
+
+document.querySelectorAll(".pcard[data-cluster]").forEach(card => {
+  const sync = () => selectOrbCluster(card.dataset.cluster);
+  card.addEventListener("pointerenter", sync);
+  card.addEventListener("focusin", sync);
+});
+
+// Subtle reveal transform on scroll; .rv stays opacity: 1 at rest per DESIGN.md.
 if (!motion.matches && "IntersectionObserver" in window) {
   const io = new IntersectionObserver(es => es.forEach(e => {
     if (e.isIntersecting) { e.target.classList.add("in"); io.unobserve(e.target); }
@@ -38,10 +95,10 @@ if (!motion.matches && "IntersectionObserver" in window) {
   document.querySelectorAll(".chart,.timeline,.flow-grid,.bento,.proof,.bars").forEach(el => el.classList.add("in"));
 }
 
-// Segmented tab switchers with keyboard navigation and elastic sliding indicator.
+// Segmented tab switchers with keyboard navigation and sliding indicator.
 document.querySelectorAll(".tabs-wrap").forEach(wrap => {
   const list = wrap.querySelector('[role="tablist"]');
-  if (!list) return;
+  if (!list || list.classList.contains("orb-tabs")) return;
   const tabs = [...list.querySelectorAll('[role="tab"]')];
   const panels = [...wrap.querySelectorAll('[role="tabpanel"]')];
   const select = (idx, focusTab = false) => {

@@ -32,6 +32,9 @@
 /lean
   Cache-Control: no-cache
 
+/benchmarks
+  Cache-Control: no-cache
+
 /*.md
   Content-Type: text/markdown; charset=utf-8
   Cache-Control: no-cache
