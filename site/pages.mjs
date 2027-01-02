@@ -28,4 +28,9 @@ export const pages = [
     description: "Footnote Lean compacts noisy shell output while keeping every failure line, guards large and repeated reads in Antigravity, enforces one shared hook + MCP turn budget, and measures prefix cost.",
     og: { title: "Footnote Lean: noise goes, failures stay", description: "Shell compaction, read guards, shared hook + MCP budget and prefix audit on your machine. Measured receipts included.", alt: "Footnote Lean: shell noise goes, every failure line stays.", card: ["Footnote Lean", "Noise goes. <em>Failures stay.</em>", "Less for your agent to read, every turn."] },
     line: "Shell output filter that keeps failure lines, Antigravity read/re-read guards, unified hook + MCP budget, prefix audit, opt-in Lean B rules & benchmarks." },
+  { slug: "benchmarks", path: "/benchmarks", name: "Footnote Benchmarks", mark: "ic-audit",
+    title: "Footnote Benchmarks · Public receipts and rejected experiments",
+    description: "Static, CSP-safe benchmark ledger for Footnote One: LongMemEval-S 500-question miss field, MEM-31 safety/leak grid, DOC-22 accuracy-vs-latency Pareto scatter, LIB-47/50/51 receipts, and rejected experiments.",
+    og: { title: "Footnote Benchmarks: every receipt, wins and misses", description: "LongMemEval-S 500q, MEM-31 0/150 leak grid, DOC-22 Pareto scatter, LIB-47/50/51 receipts, and the not-adopted ledger.", alt: "Footnote Benchmarks: verified December 2026 receipts and rejected experiments.", card: ["Footnote Benchmarks", "Every claim has <em>a receipt.</em>", "Wins, caveats, and what we did not adopt."] },
+    line: "Verified December 2026 receipts (LIB-47, LIB-50, LIB-51, DOC-22), LongMemEval-S 500q miss field, MEM-31 0/150 leak grid, and not-adopted ledger." },
 ];

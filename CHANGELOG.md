@@ -20,6 +20,7 @@ section is also its GitHub release notes.
 - **Rust embedding benchmark CLI:** `embed_bench` scores, times, and leak-checks splits using production code, auditing 133K rows in ~1.3s (#1270, !922).
 - **ONNX CLS pooling support:** ONNX embedding models can now use `"cls-l2"` or `"cls"` pooling alongside mean pooling, keeping existing vectors unchanged (#1261).
 - **Multi-worker CPU bulk ONNX embedding:** bulk passage encoding now shards chunks round-robin across lazily allocated CPU worker sessions via `BULK_WORKERS` (keeping a single session on hosts with `<= 12` logical CPUs) with bit-identical chunk output and full idle reclamation, and `embed_bench bench` adds `--workers` plus `short_queries`/`docs_64` fixture aliases (#1268).
+- **3D wireframe hero orb, `/benchmarks` SVG page, and December 2026 site receipts:** replaced the landing page particle wave and blurred glass circle with a zero-dependency procedural 3D wireframe focus orb linked to the `Library · Memory · Code · Lean` tabs (with a calmer `minimal` variant, offscreen pause, and reduced-motion still frame), kept `.rv` blocks visible at rest (`opacity: 1`), added a CSP-safe static `/benchmarks` page featuring the LongMemEval-S 500-question miss field, `MEM-31` `0/150` leak grid, `DOC-22` Pareto scatter, `LIB-51` reranker deltas, dashed `LIB-47`/`LIB-50`/`LIB-51`/`DOC-22` receipt rows, and the not-adopted ledger (`MEM-38`, `MEM-39`, `MEM-40`, `COD-13`), and refreshed landing page evidence to verified December 2026 numbers (#1279).
 
 ### Fixed
 

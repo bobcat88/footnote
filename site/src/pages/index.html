@@ -1,15 +1,26 @@
-  <div class="wrap rel">
-    <canvas id="stream" aria-hidden="true"></canvas>
-    <span class="focus glass" aria-hidden="true"></span>
+  <div class="hero-band">
+    <canvas id="stream" data-cluster="library" aria-hidden="true"></canvas>
+    <div class="wrap rel">
     <div class="hero">
       <div>
         <h1><span class="w">Your</span> <span class="w d1">agent</span> <span class="w d2">stops</span> <em><span class="w d3">starting</span> <span class="w d4">from</span> <span class="w d5">zero.</span></em></h1>
         <p class="sub">Local memory your coding agents can cite.</p>
         <p class="lead">Footnote One gives your coding agent a memory of your documents, your past work and your code. Every answer says where it came from: the file, the line, and whether the file changed since.</p>
-        <div class="cta"><a class="btn primary" href="#install">Install Footnote One</a><a class="btn" href="#products">See the products</a></div>
+        <div class="cta"><a class="btn primary" href="#install">Install Footnote One</a><a class="btn" href="/benchmarks">See benchmarks</a></div>
+        <div class="orb-controls">
+          <div class="seg-tabs cols4 orb-tabs" role="tablist" aria-label="Highlight product cluster in the focus orb" data-active="0">
+            <span class="seg-ind" aria-hidden="true"></span>
+            <button class="seg-btn" role="tab" type="button" id="otab-0" aria-selected="true" tabindex="0" data-cluster="library" data-caption="Library · DOC-22: 0.8926 nDCG@5 blind sealed (14.06 ms p50)">Library</button>
+            <button class="seg-btn" role="tab" type="button" id="otab-1" aria-selected="false" tabindex="-1" data-cluster="memory" data-caption="Memory · M1: 0.941 nDCG@10 (500 q) · MEM-31: 0 / 150 leaks">Memory</button>
+            <button class="seg-btn" role="tab" type="button" id="otab-2" aria-selected="false" tabindex="-1" data-cluster="code" data-caption="Code · COD-26: 9 / 9 graded projects >= 0.9035 recall">Code</button>
+            <button class="seg-btn" role="tab" type="button" id="otab-3" aria-selected="false" tabindex="-1" data-cluster="lean" data-caption="Lean · LEAN-C1: -93.5% pre-edit tokens · T8: 99 / 99 markers kept">Lean</button>
+          </div>
+          <p class="hint" id="orb-caption">Library · DOC-22: 0.8926 nDCG@5 blind sealed (14.06 ms p50)</p>
+        </div>
         <p class="hint">runs on your machine · no account · no telemetry</p>
       </div>
-      <p class="lensnote">your documents and decisions, <b>in focus</b></p>
+      <p class="lensnote">four local layers, <b>one focus orb</b></p>
+    </div>
     </div>
   </div>
 
@@ -19,7 +30,7 @@
       <p>Each one works on its own. They share one binary, one way of citing sources and one security model.</p>
     </div>
     <div class="cards">
-      <article class="pcard">
+      <article class="pcard" data-cluster="library">
         <div class="head"><h3><span class="lens glass" aria-hidden="true"><svg class="mk"><use href="#m-lib"/></svg></span><a class="stretch" href="/library"><span>Footnote</span> Library</a></h3><span class="tag on">available</span></div>
         <div class="snip" aria-hidden="true">
           <div class="sq"><span class="t">recall</span>cursor pagination</div>
@@ -29,7 +40,7 @@
         <p>Index local folders offline with <code>corpora index</code>, toggle web crawling off anytime, and search notes, Office docs, PDFs (200×+ faster natively) and library bundles with file, line and freshness.</p>
         <div class="meta"><span>Markdown · Office · PDF · library docs</span></div>
       </article>
-      <article class="pcard">
+      <article class="pcard" data-cluster="memory">
         <div class="head"><h3><span class="lens glass" aria-hidden="true"><svg class="mk"><use href="#m-mem"/></svg></span><a class="stretch" href="/memory"><span>Footnote</span> Memory</a></h3><span class="tag on">available</span></div>
         <div class="snip" aria-hidden="true">
           <div class="sq"><span class="t">session start</span>3 memories recalled</div>
@@ -39,7 +50,7 @@
         <p>Your agent saves preferences, decisions and fixes locally, recalled via 1-hop graph links, branch cues and failed-command fingerprints inside one shared hook + MCP turn budget.</p>
         <div class="meta"><span>footnote install --memory</span></div>
       </article>
-      <article class="pcard">
+      <article class="pcard" data-cluster="code">
         <div class="head"><h3><span class="lens glass" aria-hidden="true"><svg class="mk"><use href="#m-code"/></svg></span><a class="stretch" href="/code"><span>Footnote</span> Code</a></h3><span class="tag on">available</span></div>
         <div class="snip" aria-hidden="true">
           <div class="sq"><span class="t">code</span>index</div>
@@ -54,7 +65,7 @@
         <p>Inspect symbol bodies, callers, callees, git-diff blast radius and external inputs/outputs straight from the compiler's own index instead of scanning whole files.</p>
         <div class="meta"><span>footnote code-index .</span></div>
       </article>
-      <article class="pcard">
+      <article class="pcard" data-cluster="lean">
         <div class="head"><h3><span class="lens glass" aria-hidden="true"><svg class="mk"><use href="#m-lean"/></svg></span><a class="stretch" href="/lean"><span>Footnote</span> Lean</a></h3><span class="tag on">available</span></div>
         <div class="snip" aria-hidden="true">
           <div class="sq"><span class="t">audit-prefix</span>sent on every turn</div>
@@ -193,106 +204,104 @@ footnote models use bekko-a8m gte-small</code><button class="copy" type="button"
   </section>
 
   <section id="evidence" class="wrap">
-    <h2 class="label">How we know · verified receipts</h2>
+    <h2 class="label">How we know · verified December 2026 receipts</h2>
     <div class="proof">
       <div class="tabs-wrap">
         <div class="seg-tabs cols4 mint-tabs" role="tablist" aria-label="Benchmark category" data-active="0">
           <span class="seg-ind" aria-hidden="true"></span>
-          <button class="seg-btn" role="tab" type="button" id="ptab-0" aria-selected="true" aria-controls="ppanel-0" tabindex="0">Retrieval</button>
-          <button class="seg-btn" role="tab" type="button" id="ptab-1" aria-selected="false" aria-controls="ppanel-1" tabindex="-1">Engine Speed</button>
-          <button class="seg-btn" role="tab" type="button" id="ptab-2" aria-selected="false" aria-controls="ppanel-2" tabindex="-1">Memory</button>
-          <button class="seg-btn" role="tab" type="button" id="ptab-3" aria-selected="false" aria-controls="ppanel-3" tabindex="-1">Lean</button>
+          <button class="seg-btn" role="tab" type="button" id="ptab-0" aria-selected="true" aria-controls="ppanel-0" tabindex="0">Docs (DOC-22)</button>
+          <button class="seg-btn" role="tab" type="button" id="ptab-1" aria-selected="false" aria-controls="ppanel-1" tabindex="-1">Lex &amp; Chunks</button>
+          <button class="seg-btn" role="tab" type="button" id="ptab-2" aria-selected="false" aria-controls="ppanel-2" tabindex="-1">Rerank (LIB-51)</button>
+          <button class="seg-btn" role="tab" type="button" id="ptab-3" aria-selected="false" aria-controls="ppanel-3" tabindex="-1">Memory &amp; Lean</button>
         </div>
 
         <div class="tab-panels">
           <div role="tabpanel" id="ppanel-0" aria-labelledby="ptab-0">
-            <h3 class="sr">Library Retrieval Quality (L1, L2)</h3>
+            <h3 class="sr">Blind Sealed Docs Retrieval (DOC-22) and Library Post-#681 (L1)</h3>
             <div class="proof-grid">
               <div>
-                <div class="big">24 of 26</div>
-                <p>paired comparisons against mem0, Cognee and ICM where Footnote ranks higher (nDCG@10 across 5 corpora). The other two are ties.</p>
-                <p class="src">14 Nov 2026 baseline · 12/12 French comparisons re-verified 25 Nov 2026 · mem0 without LLM extraction, Cognee chunk index, ICM keyword-only</p>
+                <div class="big">0.8926</div>
+                <p>nDCG@5 on the blind sealed 60-query docs final (<code>uv</code>, <code>typer</code>, <code>ratatui</code>) at <b>14.06 ms</b> p50 — beating Footnote <code>v1</code> (0.8632), Grounded Docs 3.4.1 (0.8151 raw / 0.8298 grouped), and Context7 (0.7348 raw / 0.7479 grouped).</p>
+                <p class="src">DOC-22 (26 Nov 2026, ADR 0009, Grade C) · L1 post-#681 verified 2 Dec 2026 · warm CPU serve --mcp vs CLI npx (2,036.49 ms) &amp; HTTPS REST (888.92 ms)</p>
                 <div class="mini">
-                  <div><b>0.795</b><span>Syntec FR nDCG@10 (25 Nov)</span></div>
-                  <div><b>0.747</b><span>SciFact EN (BM25 ref: 0.665)</span></div>
-                  <div><b>52 ms</b><span>MCP query at 100k chunks (L3, speed)</span></div>
+                  <div><b>1.0000</b><span>Hit@3 blind sealed (DOC-22)</span></div>
+                  <div><b>0.488</b><span>FR+EN mix nDCG@10 (2 Dec, L1)</span></div>
+                  <div><b>0.746</b><span>SciFact EN (2 Dec, BM25: 0.665)</span></div>
                   <div><b>280 s vs 162 s</b><span>L5 tradeoff: slower CPU build</span></div>
                 </div>
               </div>
-              <div class="bars" role="img" aria-label="nDCG@10 on mixed French and English corpus (3,039 queries): Footnote 0.489, mem0 0.343, ICM 0.342, Cognee failed">
-                <div class="bar us"><span>Footnote</span><i class="p98"></i><span>0.489</span></div>
-                <div class="bar"><span>mem0</span><i class="p69"></i><span>0.343</span></div>
-                <div class="bar"><span>ICM</span><i class="p68"></i><span>0.342</span></div>
-                <div class="bar"><span>Cognee</span><span class="na">failed on mixed FR+EN corpus</span></div>
+              <div class="bars" role="img" aria-label="DOC-22 blind sealed 60-query nDCG@5: Footnote v2 hybrid 0.8926, Footnote v1 0.8632, Grounded Docs 3.4.1 raw 0.8151 (0.8298 grouped), Context7 REST raw 0.7348 (0.7479 grouped)">
+                <div class="bar us"><span>Footnote v2</span><i class="p89"></i><span>0.8926</span></div>
+                <div class="bar alt-ok"><span>Footnote v1</span><i class="p86"></i><span>0.8632</span></div>
+                <div class="bar"><span>Grounded Docs</span><i class="p82"></i><span>0.8151</span></div>
+                <div class="bar"><span>Context7 REST</span><i class="p73"></i><span>0.7348</span></div>
               </div>
             </div>
           </div>
 
           <div role="tabpanel" id="ppanel-1" aria-labelledby="ptab-1" hidden>
-            <h3 class="sr">Engine Extraction, SIMD &amp; Cache Speed (LIB-44, LIB-46, INF-26, INF-30, INF-32, INF-22)</h3>
+            <h3 class="sr">Zero-Model Lexical Precision and Dialogue Chunking (LIB-47, LIB-50)</h3>
             <div class="proof-grid">
               <div>
-                <div class="big">212×–282×</div>
-                <p>faster digital PDF extraction natively via <code>pdfium-render</code> (0.53–0.71 ms p50 vs 149–157 ms Python subprocess), with 0 Python spawns.</p>
-                <p class="src">24–25 Nov 2026 release receipts (INF-22, INF-26, INF-29, INF-30, INF-32, LIB-44, LIB-46) · single machine (Core Ultra 7 270K Plus)</p>
+                <div class="big">+4.32 pp</div>
+                <p>LoCoMo held-out MIT Hit@1 lift (<code>0.7189 → 0.7621</code>) from conservative named-speaker turn chunking (<code>LIB-50</code>), layered atop zero-model stopword downweighting &amp; path-only source aggregation (<code>LIB-47</code>).</p>
+                <p class="src">26 Dec 2026 receipts (LIB-47 #1065, LIB-50 #1099, Grade C) · paired 10,000-resample bootstrap · 0 / 150 leaks preserved</p>
                 <div class="mini">
-                  <div><b>0.02 ms</b><span>Native Rust Office docs (LIB-44)</span></div>
-                  <div><b>26.5k / s</b><span>Embed cache worktree rebuild (INF-32)</span></div>
-                  <div><b>16.4 ms</b><span>Windows hook prompt recall (INF-22)</span></div>
-                  <div><b>11.4 MB</b><span>Launcher process tray idle RAM, engine excluded (INF-29)</span></div>
+                  <div><b>+0.0567</b><span>Alloprof FR lex nDCG@10 (LIB-47)</span></div>
+                  <div><b>0 B (0%)</b><span>LIB-47 .tantivy delta (+0.20 ms p50)</span></div>
+                  <div><b>0.7805</b><span>LoCoMo jina-v5-nano H@1 (LIB-50)</span></div>
+                  <div><b>0 / 16,642</b><span>Non-dialogue LME-S false positives</span></div>
                 </div>
               </div>
-              <div class="bars" role="img" aria-label="Latency comparison before and after native optimization: digital PDF 153 ms Python down to 0.6 ms PDFium; Office 74 ms down to 0.02 ms; 250k scan 12.9 ms down to 4.95 ms; 50k scan 10.7 ms down to 3.21 ms">
-                <div class="bar"><span>PDF (Python)</span><i class="p100"></i><span>149–157 ms</span></div>
-                <div class="bar us"><span>PDF (PDFium)</span><i class="p1"></i><span>0.53–0.71 ms</span></div>
-                <div class="bar"><span>Scan 250k (1t)</span><i class="p84"></i><span>12.88 ms</span></div>
-                <div class="bar us"><span>Scan 250k (Par)</span><i class="p32"></i><span>4.95 ms</span></div>
-                <div class="bar"><span>Scan 50k (Scal)</span><i class="p70"></i><span>10.66 ms</span></div>
-                <div class="bar us"><span>Scan 50k (AVX2)</span><i class="p21"></i><span>3.21 ms</span></div>
+              <div class="bars" role="img" aria-label="LIB-47 and LIB-50 gains: LoCoMo held-out MIT Hit@1 0.7189 to 0.7621; LoCoMo lexical Hit@1 0.6874 to 0.7457 across both changes; Alloprof FR held-out lexical nDCG@10 0.3457 to 0.4024">
+                <div class="bar us"><span>LoCoMo MIT+50</span><i class="p76"></i><span>0.7621</span></div>
+                <div class="bar"><span>LoCoMo MIT</span><i class="p72"></i><span>0.7189</span></div>
+                <div class="bar us"><span>Alloprof lex+47</span><i class="p40"></i><span>0.4024</span></div>
+                <div class="bar"><span>Alloprof lex</span><i class="p35"></i><span>0.3457</span></div>
               </div>
             </div>
           </div>
 
           <div role="tabpanel" id="ppanel-2" aria-labelledby="ptab-2" hidden>
-            <h3 class="sr">Memory Recall Accuracy &amp; Bilingual Baseline (M1, MEM-25, MEM-28, MEM-31)</h3>
+            <h3 class="sr">Opt-in Local Cross-Encoder Reranking (LIB-51)</h3>
             <div class="proof-grid">
               <div>
-                <div class="big">0.941</div>
-                <p>LongMemEval-S session nDCG@10 (500 questions, 25 Nov post-#681), with <b>0.978 any@5</b> and <b>0.910 all@5</b> vs ICM keyword-only (0.875 nDCG@10).</p>
-                <p class="src">M1 (25 Nov 2026) · MEM-31 FR &amp; FR/EN eval (150 q, 25 Nov) · MEM-25 1-hop PPR · MEM-28 compact startup</p>
+                <div class="big">+6.23 pp</div>
+                <p>LoCoMo MIT Hit@1 gain (<code>0.7621 → 0.8244</code>) with opt-in <code>bge-reranker-v2-m3</code> (<code>Q8_0</code> GGUF, RX 6800 Vulkan, <code>pool = 10</code>). Default OFF costs <b>0.00 ms</b> and <b>0 B</b>.</p>
+                <p class="src">LIB-51 (26 Dec 2026, #1101, Grade C) · 5,898 queries across 8 sealed suites · bit-exact parity vs ec242599 when off</p>
                 <div class="mini">
-                  <div><b>0.9250</b><span>FR/EN hybrid any@5 (MEM-31)</span></div>
-                  <div><b>0 / 150</b><span>Scope &amp; superseded leaks (MEM-31)</span></div>
-                  <div><b>1.000</b><span>PPR multi-decision all@4 (MEM-25)</span></div>
-                  <div><b>810 B</b><span>Startup context pack (MEM-28)</span></div>
+                  <div><b>0.8303</b><span>LoCoMo jina-v5-nano H@1 (+4.98 pp)</span></div>
+                  <div><b>0.9453</b><span>fr_en_memory nDCG@10 (0/150 leaks)</span></div>
+                  <div><b>0.8594</b><span>Syntec FR test nDCG@10 (+0.0325*)</span></div>
+                  <div><b>−1.15 pp</b><span>mmarco LME-S caveat (90.4% trunc.)</span></div>
                 </div>
               </div>
-              <div class="bars" role="img" aria-label="Memory recall comparison: LongMemEval-S nDCG@10 Footnote 0.941 vs ICM keyword-only 0.875; FR/EN any@5 Hybrid 0.925 vs Lexical 0.750">
-                <div class="bar us"><span>LME Footnote</span><i class="p94"></i><span>0.941</span></div>
-                <div class="bar"><span>LME ICM (kw)</span><i class="p88"></i><span>0.875</span></div>
-                <div class="bar us"><span>FR/EN Hybrid</span><i class="p93"></i><span>0.925</span></div>
-                <div class="bar"><span>FR/EN Lexical</span><i class="p75"></i><span>0.750</span></div>
+              <div class="bars" role="img" aria-label="LIB-51 bge-reranker-v2-m3 scores versus base: LoCoMo MIT Hit@1 0.7621 to 0.8244; Syntec nDCG@10 0.8269 to 0.8594; SciFact 0.7454 to 0.7601; Alloprof 0.4779 to 0.5077">
+                <div class="bar us"><span>LoCoMo + bge</span><i class="p82"></i><span>0.8244</span></div>
+                <div class="bar"><span>LoCoMo base</span><i class="p76"></i><span>0.7621</span></div>
+                <div class="bar us"><span>Syntec + bge</span><i class="p86"></i><span>0.8594</span></div>
+                <div class="bar"><span>Syntec base</span><i class="p83"></i><span>0.8269</span></div>
               </div>
             </div>
           </div>
 
           <div role="tabpanel" id="ppanel-3" aria-labelledby="ptab-3" hidden>
-            <h3 class="sr">Lean Token &amp; Payload Reductions (LEAN-C1, HOOK-BUDGET, T8, MCP-61)</h3>
+            <h3 class="sr">Memory Recall Accuracy and Lean Token Reductions (M1, MEM-31, LEAN-C1, HOOK-BUDGET)</h3>
             <div class="proof-grid">
               <div>
-                <div class="big">−93.5 %</div>
-                <p>estimated pre-edit tokens on the paired 8-task multi-language suite using graph-first reads (28,109 down to 1,815 tokens, 8/8 exact parity).</p>
-                <p class="src">20 &amp; 25 Nov 2026 receipts (LEAN-C1 8-task fixture, HOOK-BUDGET 154k replay, T8 13 shell cases, MCP-61)</p>
+                <div class="big">0.941</div>
+                <p>LongMemEval-S session nDCG@10 (500 questions, post-#681) with <b>0.978 any@5</b> and <b>0.910 all@5</b> vs ICM keyword-only (0.875 nDCG@10), paired with <b>0 / 150</b> leaks (<code>MEM-31</code>) and <b>−93.5 %</b> pre-edit tokens (<code>LEAN-C1</code>).</p>
+                <p class="src">M1 (25 Nov 2026) · MEM-31 (0/150 held in Dec LIB-47/50/51) · LEAN-C1 (8-task suite) · HOOK-BUDGET (154k replay)</p>
                 <div class="mini">
+                  <div><b>0 / 150</b><span>Scope &amp; superseded leaks (MEM-31)</span></div>
+                  <div><b>−93.5 %</b><span>Pre-edit tokens (LEAN-C1, 8/8)</span></div>
+                  <div><b>−57.1 %</b><span>SessionStart bytes (HOOK-BUDGET)</span></div>
                   <div><b>99 of 99</b><span>Failure markers kept (T8, 100%)</span></div>
-                  <div><b>27 → 10</b><span>Turns before first edit (LEAN-C1)</span></div>
-                  <div><b>0 repeats</b><span>Hook ↔ MCP dedup (HOOK-BUDGET)</span></div>
-                  <div><b>3,881 B</b><span>10-tool MCP schema size (cap 4,000 B)</span></div>
                 </div>
               </div>
-              <div class="bars" role="img" aria-label="Byte reductions: pre-edit read bytes 112.4 KB down to 7.3 KB (-93.6%); SessionStart context 6,267 B down to 2,688 B (-57.1%); cargo test output -88.8% bytes saved">
-                <div class="bar"><span>Bare file read</span><i class="p100"></i><span>112.4 KB</span></div>
-                <div class="bar us"><span>Graph read</span><i class="p7"></i><span>7.3 KB</span></div>
+              <div class="bars" role="img" aria-label="Memory and Lean benchmarks: LongMemEval-S nDCG@10 Footnote 0.941 vs ICM keyword-only 0.875; SessionStart bytes 6,267 B down to 2,688 B">
+                <div class="bar us"><span>LME Footnote</span><i class="p94"></i><span>0.941</span></div>
+                <div class="bar"><span>LME ICM (kw)</span><i class="p88"></i><span>0.875</span></div>
                 <div class="bar"><span>Old Start hook</span><i class="p100"></i><span>6,267 B</span></div>
                 <div class="bar us"><span>TurnAllocator</span><i class="p43"></i><span>2,688 B</span></div>
               </div>
@@ -301,5 +310,5 @@ footnote models use bekko-a8m gte-small</code><button class="copy" type="button"
         </div>
       </div>
     </div>
-    <p class="tnote">Public test sets may overlap with data upstream models were trained on; competitor versions are dated snapshots. All tables, intervals and reproduction commands: <a href="/library#quality">Library results</a>, <a href="/memory#recall">Memory results</a>, <a href="/code#precision">Code precision</a>, <a href="/lean#numbers">Lean benchmarks</a>, <a href="https://gitlab.com/johanproust/footnote/-/blob/main/BENCHMARKS.md">BENCHMARKS.md on GitLab</a>.</p>
+    <p class="tnote">Full static SVG charts (LongMemEval-S 500q miss field, <code>MEM-31</code> 0/150 leak grid, <code>DOC-22</code> Pareto scatter, dashed receipt rows, and rejected experiments): <a href="/benchmarks">Benchmarks scorecard</a>, <a href="/library#quality">Library results</a>, <a href="/memory#recall">Memory results</a>, <a href="/code#precision">Code precision</a>, <a href="/lean#numbers">Lean benchmarks</a>, <a href="https://gitlab.com/johanproust/footnote/-/blob/main/BENCHMARKS.md">BENCHMARKS.md on GitLab</a>.</p>
   </section>

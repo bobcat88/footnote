@@ -13,11 +13,13 @@
       "/memory",
       "/code",
       "/lean",
+      "/benchmarks",
       "/index.md",
       "/library.md",
       "/memory.md",
       "/code.md",
       "/lean.md",
+      "/benchmarks.md",
       "/llms.txt",
       "/llms-full.txt"
     ]

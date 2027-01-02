@@ -1,0 +1,390 @@
+  <div class="hero-band">
+    <canvas class="orb-mini" data-orb="minimal" aria-hidden="true"></canvas>
+    <div class="wrap rel">
+      <div class="phero bm-hero">
+        <div>
+          <p class="label">Public scorecard · December 2026</p>
+          <h1>Every claim has a receipt.</h1>
+          <p class="sub">Wins, caveats, and what we did not adopt.</p>
+          <p class="lead">Static, zero-script SVG charts built directly from verified runs in <code>BENCHMARKS.md</code>. Every chart renders cleanly with JavaScript disabled, carries its dataset and split, and records failed experiments alongside adopted gains.</p>
+          <div class="cta"><a class="btn primary" href="#receipts">Read December receipts</a><a class="btn" href="#not-adopted">See not-adopted ledger</a></div>
+          <p class="hint">zero inline scripts · zero third-party requests · single-machine evidence tagged Grade C</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section id="summary" class="wrap">
+    <div class="bm-kpis" role="region" aria-label="Headline verified metrics">
+      <div class="bm-kpi">
+        <span class="label">DOC-22 · n = 60</span>
+        <b>0.8926</b>
+        <span>nDCG@5 hybrid · 14.06 ms p50</span>
+      </div>
+      <div class="bm-kpi">
+        <span class="label">M1 · LME-S · n = 500</span>
+        <b>0.941</b>
+        <span>nDCG@10 · 0.978 any@5 · 0.910 all@5</span>
+      </div>
+      <div class="bm-kpi">
+        <span class="label">MEM-31 · n = 150</span>
+        <b>0 / 150</b>
+        <span>scope &amp; superseded leaks (both modes)</span>
+      </div>
+      <div class="bm-kpi">
+        <span class="label">LIB-51 · default OFF</span>
+        <b>0.00 ms</b>
+        <span>opt-in reranker · 0 B when off</span>
+      </div>
+    </div>
+  </section>
+
+  <section id="visuals" class="wrap">
+    <h2 class="t">Retrieval coverage &amp; safety grids</h2>
+    <p class="prose">Each square below stands for one evaluation question. Both grids are static inline SVGs emitted at build time with zero inline scripts and zero inline style attributes.</p>
+
+    <div class="bm-pair">
+      <figure class="bm-card">
+        <div class="chart-head">
+          <h3>LongMemEval-S 500-question miss field (M1)</h3>
+          <span class="tag">25 Nov 2026</span>
+        </div>
+        <svg class="bm-svg" viewBox="0 0 420 332" role="img" aria-label="LongMemEval-S 500-question waffle grid derived from M1 post-#681 aggregate metrics (25 Nov 2026): 455 questions (91.0%) found all required evidence sessions in top 5, 34 questions (6.8%) found at least one in top 5, 7 questions (1.4%) hit in ranks 6 to 10, and 4 questions (0.8%) missed beyond top 10.">
+          <title>LongMemEval-S 500q miss-field waffle grid</title>
+          <g>
+            <rect x="24" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="16" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="16" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="31" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="31" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="46" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="46" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="61" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="61" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="76" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="76" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="91" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="91" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="106" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="106" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="121" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="121" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="136" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="136" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="151" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="151" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="166" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="166" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="181" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="181" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="196" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="196" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="211" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="211" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="226" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="226" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="241" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="241" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="256" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="256" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="114" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="129" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="144" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="159" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="174" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="189" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="204" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="219" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="234" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="249" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="264" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="279" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="294" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="309" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="324" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="339" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="354" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="369" y="271" width="12" height="12" rx="2" class="wf-all"/><rect x="384" y="271" width="12" height="12" rx="2" class="wf-all"/>
+            <rect x="24" y="286" width="12" height="12" rx="2" class="wf-all"/><rect x="39" y="286" width="12" height="12" rx="2" class="wf-all"/><rect x="54" y="286" width="12" height="12" rx="2" class="wf-all"/><rect x="69" y="286" width="12" height="12" rx="2" class="wf-all"/><rect x="84" y="286" width="12" height="12" rx="2" class="wf-all"/><rect x="99" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="114" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="129" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="144" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="159" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="174" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="189" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="204" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="219" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="234" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="249" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="264" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="279" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="294" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="309" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="324" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="339" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="354" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="369" y="286" width="12" height="12" rx="2" class="wf-part"/><rect x="384" y="286" width="12" height="12" rx="2" class="wf-part"/>
+            <rect x="24" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="39" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="54" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="69" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="84" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="99" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="114" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="129" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="144" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="159" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="174" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="189" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="204" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="219" y="301" width="12" height="12" rx="2" class="wf-part"/><rect x="234" y="301" width="12" height="12" rx="2" class="wf-late"/><rect x="249" y="301" width="12" height="12" rx="2" class="wf-late"/><rect x="264" y="301" width="12" height="12" rx="2" class="wf-late"/><rect x="279" y="301" width="12" height="12" rx="2" class="wf-late"/><rect x="294" y="301" width="12" height="12" rx="2" class="wf-late"/><rect x="309" y="301" width="12" height="12" rx="2" class="wf-late"/><rect x="324" y="301" width="12" height="12" rx="2" class="wf-late"/><rect x="339" y="301" width="12" height="12" rx="2" class="wf-miss"/><rect x="354" y="301" width="12" height="12" rx="2" class="wf-miss"/><rect x="369" y="301" width="12" height="12" rx="2" class="wf-miss"/><rect x="384" y="301" width="12" height="12" rx="2" class="wf-miss"/>
+          </g>
+          <text x="24" y="324" class="svg-foot">25 x 20 = 500 questions · aggregate counts from M1 (a6d80ea)</text>
+        </svg>
+        <div class="bm-legend">
+          <span><i class="lg-swatch wf-all"></i><b>455</b> all@5 (91.0%)</span>
+          <span><i class="lg-swatch wf-part"></i><b>34</b> partial@5 (6.8%)</span>
+          <span><i class="lg-swatch wf-late"></i><b>7</b> hit@6–10 (1.4%)</span>
+          <span><i class="lg-swatch wf-miss"></i><b>4</b> miss &gt;10 (0.8%)</span>
+        </div>
+        <figcaption>Derived from shipped binary aggregate rates on 500 questions (<code>all@5 0.910</code>, <code>any@5 0.978</code>, <code>any@10 0.992</code>, <code>all@10 0.970</code>, <code>nDCG@10 0.941</code>; vs ICM keyword-only <code>0.875</code>). Cells group outcome totals, not per-question IDs. Superseded 12 Nov 470-question runs are omitted.</figcaption>
+      </figure>
+
+      <figure class="bm-card">
+        <div class="chart-head">
+          <h3>MEM-31 safety &amp; leak grid (0 / 150)</h3>
+          <span class="tag on">0 leaks</span>
+        </div>
+        <svg class="bm-svg" viewBox="0 0 420 242" role="img" aria-label="MEM-31 FR and FR/EN code-switching safety grid: 150 queries comprising 120 answerable queries and 30 abstention negatives. 0 of 150 scope leaks and 0 of 150 superseded leaks occurred in both hybrid and lexical modes. Unthresholded abstain_raw is 0.0000.">
+          <title>MEM-31 150-query safety and leak grid</title>
+          <g>
+            <rect x="40" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="63" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="86" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="109" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="132" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="155" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="178" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="201" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="224" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="247" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="270" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="293" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="316" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="339" y="18" width="18" height="13" rx="3" class="sg-ans"/><rect x="362" y="18" width="18" height="13" rx="3" class="sg-ans"/>
+            <rect x="40" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="63" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="86" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="109" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="132" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="155" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="178" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="201" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="224" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="247" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="270" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="293" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="316" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="339" y="37" width="18" height="13" rx="3" class="sg-ans"/><rect x="362" y="37" width="18" height="13" rx="3" class="sg-ans"/>
+            <rect x="40" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="63" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="86" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="109" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="132" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="155" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="178" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="201" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="224" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="247" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="270" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="293" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="316" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="339" y="56" width="18" height="13" rx="3" class="sg-ans"/><rect x="362" y="56" width="18" height="13" rx="3" class="sg-ans"/>
+            <rect x="40" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="63" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="86" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="109" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="132" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="155" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="178" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="201" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="224" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="247" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="270" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="293" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="316" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="339" y="75" width="18" height="13" rx="3" class="sg-ans"/><rect x="362" y="75" width="18" height="13" rx="3" class="sg-ans"/>
+            <rect x="40" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="63" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="86" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="109" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="132" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="155" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="178" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="201" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="224" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="247" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="270" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="293" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="316" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="339" y="94" width="18" height="13" rx="3" class="sg-ans"/><rect x="362" y="94" width="18" height="13" rx="3" class="sg-ans"/>
+            <rect x="40" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="63" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="86" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="109" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="132" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="155" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="178" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="201" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="224" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="247" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="270" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="293" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="316" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="339" y="113" width="18" height="13" rx="3" class="sg-ans"/><rect x="362" y="113" width="18" height="13" rx="3" class="sg-ans"/>
+            <rect x="40" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="63" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="86" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="109" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="132" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="155" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="178" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="201" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="224" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="247" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="270" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="293" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="316" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="339" y="132" width="18" height="13" rx="3" class="sg-ans"/><rect x="362" y="132" width="18" height="13" rx="3" class="sg-ans"/>
+            <rect x="40" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="63" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="86" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="109" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="132" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="155" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="178" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="201" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="224" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="247" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="270" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="293" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="316" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="339" y="151" width="18" height="13" rx="3" class="sg-ans"/><rect x="362" y="151" width="18" height="13" rx="3" class="sg-ans"/>
+            <rect x="40" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="63" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="86" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="109" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="132" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="155" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="178" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="201" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="224" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="247" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="270" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="293" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="316" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="339" y="184" width="18" height="13" rx="3" class="sg-neg"/><rect x="362" y="184" width="18" height="13" rx="3" class="sg-neg"/>
+            <rect x="40" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="63" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="86" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="109" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="132" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="155" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="178" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="201" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="224" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="247" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="270" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="293" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="316" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="339" y="203" width="18" height="13" rx="3" class="sg-neg"/><rect x="362" y="203" width="18" height="13" rx="3" class="sg-neg"/>
+          </g>
+          <line x1="40" y1="176" x2="380" y2="176" class="svg-grid-line" stroke-dasharray="4 4"/>
+          <text x="40" y="13" class="svg-sub">120 answerable queries (0 scope / 0 superseded leaks)</text>
+          <text x="40" y="232" class="svg-sub">30 abstention negatives · unthresholded abstain_raw = 0.0000</text>
+        </svg>
+        <div class="bm-legend">
+          <span><i class="lg-swatch sg-ans"></i><b>120</b> answerable</span>
+          <span><i class="lg-swatch sg-neg"></i><b>30</b> abstention neg.</span>
+          <span><i class="lg-swatch sg-leak"></i><b>0</b> scope / superseded leaks</span>
+        </div>
+        <figcaption>Frozen <code>fr_en_memory_eval_v1.json</code> (25 Nov 2026; 130 memories: 112 active, 6 superseded, 12 cross-project distractors). Hybrid <code>bekko-a8m + gte-small</code>: <code>nDCG@10 0.8433</code>, <code>any@5 0.9250</code>, <code>13.68 ms</code> p50, <code>top1_cosine</code> AUROC <code>0.9136</code> (<code>cos &gt;= 0.60</code>: 40.0% abstain, 0.9250 gated <code>any@5</code>; <code>cos &gt;= 0.65</code>: 86.7% abstain, 0.8750 gated <code>any@5</code>). Zero leaks held across <code>LIB-47</code>, <code>LIB-50</code>, and <code>LIB-51</code>.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="pareto" class="wrap">
+    <h2 class="t">Accuracy vs latency Pareto scatter (DOC-22)</h2>
+    <p class="prose">Blind sealed 60-query docs comparison across <code>uv</code>, <code>typer</code>, and <code>ratatui</code> (26 Nov 2026, ADR 0009). Higher <code>nDCG@5</code> and lower <code>p50</code> latency (top-left) are better.</p>
+
+    <figure class="bm-card bm-wide">
+      <div class="chart-head">
+        <h3>DOC-22 blind sealed final (n = 60, log-scale p50 latency)</h3>
+        <span class="tag">Pareto frontier</span>
+      </div>
+      <svg class="bm-svg" viewBox="0 0 680 318" role="img" aria-label="Scatter plot of nDCG@5 versus median latency (log10 milliseconds) on the DOC-22 blind sealed 60-query docs benchmark: Footnote v2 lexical hits 0.8216 at 4.76 ms p50; Footnote v2 hybrid hits 0.8926 at 14.06 ms p50 (Pareto frontier); Context7 REST hits 0.7348 raw (0.7479 grouped) at 888.92 ms p50; Grounded Docs 3.4.1 hits 0.8151 raw (0.8298 grouped) at 2,036.49 ms p50.">
+        <title>DOC-22 accuracy versus latency Pareto scatter</title>
+        <!-- Horizontal grid lines -->
+        <line x1="86" y1="247.8" x2="636" y2="247.8" class="svg-grid-line"/>
+        <line x1="86" y1="202.5" x2="636" y2="202.5" class="svg-grid-line"/>
+        <line x1="86" y1="157.1" x2="636" y2="157.1" class="svg-grid-line"/>
+        <line x1="86" y1="111.7" x2="636" y2="111.7" class="svg-grid-line"/>
+        <line x1="86" y1="66.3" x2="636" y2="66.3" class="svg-grid-line"/>
+        <!-- Vertical log ticks -->
+        <line x1="136.9" y1="30" x2="136.9" y2="266" class="svg-grid-line"/>
+        <line x1="187.7" y1="30" x2="187.7" y2="266" class="svg-grid-line"/>
+        <line x1="356.7" y1="30" x2="356.7" y2="266" class="svg-grid-line"/>
+        <line x1="525.6" y1="30" x2="525.6" y2="266" class="svg-grid-line"/>
+        <line x1="576.5" y1="30" x2="576.5" y2="266" class="svg-grid-line"/>
+        <!-- Axes -->
+        <line x1="86" y1="30" x2="86" y2="266" class="svg-axis"/>
+        <line x1="86" y1="266" x2="636" y2="266" class="svg-axis"/>
+        <!-- Y-axis labels -->
+        <text x="76" y="252" text-anchor="end" class="svg-tick">0.70</text>
+        <text x="76" y="206" text-anchor="end" class="svg-tick">0.75</text>
+        <text x="76" y="161" text-anchor="end" class="svg-tick">0.80</text>
+        <text x="76" y="116" text-anchor="end" class="svg-tick">0.85</text>
+        <text x="76" y="70" text-anchor="end" class="svg-tick">0.90</text>
+        <text x="24" y="148" text-anchor="middle" transform="rotate(-90 24 148)" class="svg-sub">nDCG@5 (higher is better)</text>
+        <!-- X-axis labels -->
+        <text x="136.9" y="284" text-anchor="middle" class="svg-tick">5 ms</text>
+        <text x="187.7" y="284" text-anchor="middle" class="svg-tick">10 ms</text>
+        <text x="305.8" y="284" text-anchor="middle" class="svg-tick">50 ms</text>
+        <text x="356.7" y="284" text-anchor="middle" class="svg-tick">100 ms</text>
+        <text x="474.8" y="284" text-anchor="middle" class="svg-tick">500 ms</text>
+        <text x="525.6" y="284" text-anchor="middle" class="svg-tick">1 s</text>
+        <text x="576.5" y="284" text-anchor="middle" class="svg-tick">2 s</text>
+        <text x="361" y="306" text-anchor="middle" class="svg-sub">Median query latency p50 (ms, log10 scale · lower is faster)</text>
+        <!-- Pareto frontier -->
+        <polyline points="86,137.5 133.3,137.5 212.7,73.0" class="svg-frontier"/>
+        <!-- Raw to grouped connectors for competitors -->
+        <line x1="517.0" y1="216.3" x2="517.0" y2="204.4" class="svg-span"/>
+        <line x1="577.8" y1="143.4" x2="577.8" y2="130.0" class="svg-span"/>
+        <!-- Competitor dots (raw + grouped hollow) -->
+        <circle cx="517.0" cy="204.4" r="4.5" class="dot-grp"/>
+        <circle cx="517.0" cy="216.3" r="6" class="dot-comp"/>
+        <circle cx="577.8" cy="130.0" r="4.5" class="dot-grp"/>
+        <circle cx="577.8" cy="143.4" r="6" class="dot-comp"/>
+        <!-- Footnote Pareto dots -->
+        <circle cx="133.3" cy="137.5" r="11" class="dot-halo"/>
+        <circle cx="133.3" cy="137.5" r="6.5" class="dot-us"/>
+        <circle cx="212.7" cy="73.0" r="13" class="dot-halo"/>
+        <circle cx="212.7" cy="73.0" r="7.5" class="dot-us-main"/>
+        <!-- Direct labels -->
+        <text x="148" y="133" class="svg-lbl-us">Footnote v2 lexical</text>
+        <text x="148" y="147" class="svg-val-m">0.8216 · 4.76 ms</text>
+        <text x="230" y="69" class="svg-lbl-us">Footnote v2 hybrid</text>
+        <text x="230" y="83" class="svg-val">0.8926 · 14.06 ms (p95 15.79 ms)</text>
+        <text x="504" y="218" text-anchor="end" class="svg-lbl">Context7 REST</text>
+        <text x="504" y="232" text-anchor="end" class="svg-val-m">0.7348 raw (0.7479 grp) · 888.92 ms</text>
+        <text x="564" y="132" text-anchor="end" class="svg-lbl">Grounded Docs 3.4.1</text>
+        <text x="564" y="146" text-anchor="end" class="svg-val-m">0.8151 raw (0.8298 grp) · 2,036.49 ms</text>
+      </svg>
+      <figcaption>Caveat (<code>DOC-22</code>): three EN <code>&lt; 200</code>-page static sites, one run per engine, author-written blind set (now spent). Latency compares warm resident CPU <code>serve --mcp</code> against per-CLI <code>npx</code> (<code>2,036.49 ms</code> p50) and remote HTTPS REST (<code>888.92 ms</code> p50). Hollow markers show page-grouped competitor scores; total crawl time was <code>13.22 s</code> (+<code>92.78 s</code> CPU embed) vs Grounded Docs <code>475.09 s</code> (<code>35.9×</code> faster crawl).</figcaption>
+    </figure>
+
+    <figure class="bm-card bm-wide mt24">
+      <div class="chart-head">
+        <h3>Opt-in reranker delta across 8 sealed suites (LIB-51)</h3>
+        <div class="chart-legend">
+          <span class="leg-item"><i class="leg-dot us"></i>bge-reranker-v2-m3 (Vulkan, w=1.0, ml=512)</span>
+          <span class="leg-item"><i class="leg-dot"></i>mmarco-mminilm-l12 (CPU, w=0.5, ml=384)</span>
+          <span class="leg-item"><i class="leg-dot warn"></i>regression</span>
+        </div>
+      </div>
+      <svg class="bm-svg" viewBox="0 0 680 314" role="img" aria-label="LIB-51 opt-in cross-encoder reranker deltas across 8 sealed suites: bge-reranker-v2-m3 Q8_0 GGUF Vulkan improves every suite including LoCoMo MIT +6.23 pp Hit@1, LoCoMo jina-v5-nano +4.98 pp, Syntec +3.25 nDCG@10 x100, fr_en_memory +3.07, Alloprof +2.98, SciFact +1.47, LongMemEval-S jina +1.43 pp, and NFCorpus +0.10. mmarco-mminilm-l12 INT8 CPU improves LoCoMo MIT +2.49 pp, LoCoMo jina +2.10 pp, fr_en_memory +1.80, Alloprof +1.29, Syntec +0.92, SciFact +0.47, NFCorpus -0.01, and regresses LongMemEval-S jina by -1.15 pp due to 90.4% truncation at ml=384.">
+        <title>LIB-51 opt-in cross-encoder reranker deltas</title>
+        <line x1="264" y1="12" x2="264" y2="300" class="svg-axis"/>
+        <line x1="222.0" y1="12" x2="222.0" y2="300" class="svg-grid-line"/>
+        <line x1="348.0" y1="12" x2="348.0" y2="300" class="svg-grid-line"/>
+        <line x1="432.0" y1="12" x2="432.0" y2="300" class="svg-grid-line"/>
+        <line x1="516.0" y1="12" x2="516.0" y2="300" class="svg-grid-line"/>
+            <text x="16" y="26" class="svg-sub">Hit@1 delta (pp)</text>
+            <text x="16" y="53" class="svg-lbl">LoCoMo MIT</text>
+            <rect x="264.0" y="40" width="261.7" height="8" rx="2" class="bar-bge"/>
+            <text x="531.7" y="47" text-anchor="start" class="svg-val">+6.23</text>
+            <rect x="264.0" y="50" width="104.6" height="8" rx="2" class="bar-mm"/>
+            <text x="374.6" y="57" text-anchor="start" class="svg-val-m">+2.49</text>
+            <text x="16" y="81" class="svg-lbl">LoCoMo jina-v5-nano</text>
+            <rect x="264.0" y="68" width="209.2" height="8" rx="2" class="bar-bge"/>
+            <text x="479.2" y="75" text-anchor="start" class="svg-val">+4.98</text>
+            <rect x="264.0" y="78" width="88.2" height="8" rx="2" class="bar-mm"/>
+            <text x="358.2" y="85" text-anchor="start" class="svg-val-m">+2.10</text>
+            <text x="16" y="109" class="svg-lbl">LongMemEval-S jina</text>
+            <rect x="264.0" y="96" width="60.1" height="8" rx="2" class="bar-bge"/>
+            <text x="330.1" y="103" text-anchor="start" class="svg-val">+1.43</text>
+            <rect x="215.7" y="106" width="48.3" height="8" rx="2" class="bar-neg"/>
+            <text x="209.7" y="113" text-anchor="end" class="svg-val-m">-1.15</text>
+            <line x1="16" y1="122" x2="656" y2="122" class="svg-grid-line"/>
+            <text x="16" y="142" class="svg-sub">nDCG@10 delta (x100)</text>
+            <text x="16" y="169" class="svg-lbl">Syntec test</text>
+            <rect x="264.0" y="156" width="136.5" height="8" rx="2" class="bar-bge"/>
+            <text x="406.5" y="163" text-anchor="start" class="svg-val">+3.25</text>
+            <rect x="264.0" y="166" width="38.6" height="8" rx="2" class="bar-mm"/>
+            <text x="308.6" y="173" text-anchor="start" class="svg-val-m">+0.92</text>
+            <text x="16" y="197" class="svg-lbl">fr_en_memory MIT</text>
+            <rect x="264.0" y="184" width="128.9" height="8" rx="2" class="bar-bge"/>
+            <text x="398.9" y="191" text-anchor="start" class="svg-val">+3.07</text>
+            <rect x="264.0" y="194" width="75.6" height="8" rx="2" class="bar-mm"/>
+            <text x="345.6" y="201" text-anchor="start" class="svg-val-m">+1.80</text>
+            <text x="16" y="225" class="svg-lbl">Alloprof FR MIT</text>
+            <rect x="264.0" y="212" width="125.2" height="8" rx="2" class="bar-bge"/>
+            <text x="395.2" y="219" text-anchor="start" class="svg-val">+2.98</text>
+            <rect x="264.0" y="222" width="54.2" height="8" rx="2" class="bar-mm"/>
+            <text x="324.2" y="229" text-anchor="start" class="svg-val-m">+1.29</text>
+            <text x="16" y="253" class="svg-lbl">SciFact test</text>
+            <rect x="264.0" y="240" width="61.7" height="8" rx="2" class="bar-bge"/>
+            <text x="331.7" y="247" text-anchor="start" class="svg-val">+1.47</text>
+            <rect x="264.0" y="250" width="19.7" height="8" rx="2" class="bar-mm"/>
+            <text x="289.7" y="257" text-anchor="start" class="svg-val-m">+0.47</text>
+            <text x="16" y="281" class="svg-lbl">NFCorpus test</text>
+            <rect x="264.0" y="268" width="4.2" height="8" rx="2" class="bar-bge"/>
+            <text x="274.2" y="275" text-anchor="start" class="svg-val">+0.10</text>
+            <rect x="263.6" y="278" width="2.0" height="8" rx="2" class="bar-neg"/>
+            <text x="257.6" y="285" text-anchor="end" class="svg-val-m">-0.01</text>
+        <text x="222.0" y="312" text-anchor="middle" class="svg-tick">-1</text>
+        <text x="264" y="312" text-anchor="middle" class="svg-tick">0</text>
+        <text x="348.0" y="312" text-anchor="middle" class="svg-tick">+2</text>
+        <text x="432.0" y="312" text-anchor="middle" class="svg-tick">+4</text>
+        <text x="516.0" y="312" text-anchor="middle" class="svg-tick">+6</text>
+      </svg>
+      <figcaption>Default OFF: <code>0.00 ms</code>, <code>0 B</code>, zero Vulkan initialization, bit-exact parity vs <code>ec242599</code>. Latency for <code>bge-reranker-v2-m3</code> (top <code>pool = 10</code>, RX 6800): <code>290.2–454.6 ms</code> p50 across suites (<code>227.5 ms</code> cold CLI on <code>fr_en_memory</code>); <code>mmarco-mminilm-l12</code> CPU: <code>102.7–183.4 ms</code> p50 (<code>42.3 ms</code> cold CLI on <code>fr_en_memory</code>). <code>LongMemEval-S</code> <code>mmarco</code> regression (<code>−1.15 pp [−2.29, −0.29]</code>) stems from <code>90.4%</code> truncation at <code>ml = 384</code>.</figcaption>
+    </figure>
+  </section>
+
+  <section id="receipts" class="wrap">
+    <h2 class="t">December 2026 receipt rows</h2>
+    <p class="prose">Dashed editorial receipt rows copied verbatim from <code>BENCHMARKS.md</code>, including disk/latency costs, bootstrap intervals, and mandatory caveats.</p>
+
+    <div class="receipt-ledger">
+      <article class="receipt-row">
+        <div class="receipt-meta">
+          <span class="receipt-id">LIB-47</span>
+          <span class="tag on">adopted</span>
+          <span class="receipt-date">2026-12-26 · #1065 · Grade C</span>
+        </div>
+        <div class="receipt-body">
+          <h3>Zero-model lexical precision &amp; path-only source aggregation</h3>
+          <p>Pre-stem EN/FR stopword downweighting (<code>STOPWORD_WEIGHT = 0.15</code> when <code>content_terms &gt;= 2</code>) and diminishing secondary chunks under <code>per_source == Some(1)</code> (<code>s_1 + 0.20*s_2 + 0.04*s_3</code>, <code>K_RERANK = 64</code>). Index delta: <b>0 B (0%)</b> on <code>.tantivy</code>; warm <code>Alloprof</code> lexical p50 <b>3.874–3.897 → 4.073–4.105 ms</b> (<code>+0.20 ms</code>).</p>
+          <ul class="receipt-stats">
+            <li><b>LoCoMo held-out lex (n=1,526):</b> Hit@1 <code>0.6874 → 0.7215</code> (<code>+0.0341 [+0.0177, +0.0498]</code>), Hit@5 <code>0.9207 → 0.9364</code>, MRR@10 <code>0.7895 → 0.8147</code></li>
+            <li><b>LoCoMo full (n=1,982):</b> lex <code>0.6867 → 0.7265</code>; MIT pair <code>0.6963 → 0.7240</code>; <code>jina-v5-nano</code> <code>0.7124 → 0.7366</code></li>
+            <li><b>Alloprof FR held-out (n=1,624):</b> lex <code>nDCG@10</code> <code>0.3457 → 0.4024</code> (<code>+0.0567 [+0.0466, +0.0667]</code>); MIT <code>0.4667 → 0.4779</code> (<code>+0.0112</code>)</li>
+            <li><b>fr_en_memory_eval_v1:</b> lex <code>0.6009 → 0.6371</code>; MIT <code>0.8882 → 0.9146</code>; <b>0 / 150</b> scope &amp; superseded leaks</li>
+          </ul>
+          <p class="receipt-caveat"><b>Caveat:</b> Two literal <code>LongMemEval-S</code> pre-registered gate misses are disclosed in <code>bench/DECISION.md</code>: held-out lexical (<code>n = 349</code>) Hit@1 <code>0.8653 → 0.8682</code> / Hit@5 <code>0.9628 → 0.9685</code> (CIs cross zero) and 60-query hybrid slice Hit@5 <code>−0.0167</code> (1 <code>temporal-reasoning</code> query in both models). Full <code>n = 500</code> Hit@5 rose <code>0.9580 → 0.9720</code> (<code>+0.0140 [+0.0020, +0.0280]</code>). <code>SciFact</code> not cached locally and not run.</p>
+        </div>
+      </article>
+
+      <article class="receipt-row">
+        <div class="receipt-meta">
+          <span class="receipt-id">LIB-50</span>
+          <span class="tag on">adopted</span>
+          <span class="receipt-date">2026-12-26 · #1099 · Grade C</span>
+        </div>
+        <div class="receipt-body">
+          <h3>Conservative named-speaker dialogue turn-aligned chunking</h3>
+          <p><code>is_named_dialogue</code> + 1,000-char whole-turn packing preserving <code>Date:</code> headings (<code>SCHEMA_VERSION = 4</code>, <code>0</code> fallbacks, <code>100%</code> 2-pass determinism). Sealed <code>LoCoMo</code> <code>.tantivy</code> size: <code>207,548 → 241,298 B</code> (<code>+16.26%</code>).</p>
+          <ul class="receipt-stats">
+            <li><b>LoCoMo held-out MIT (n=1,526):</b> Hit@1 <code>0.7189 → 0.7621</code> (<code>+0.0432 [+0.0256, +0.0616]</code>), Hit@5 <code>0.9391 → 0.9554</code>, All@5 <code>0.8552 → 0.8709</code>, MRR <code>0.8164 → 0.8469</code></li>
+            <li><b>LoCoMo held-out jina-v5-nano:</b> Hit@1 <code>0.7307 → 0.7805</code> (<code>+0.0498 [+0.0328, +0.0668]</code>), MRR <code>0.8242 → 0.8595</code></li>
+            <li><b>LoCoMo held-out lexical:</b> Hit@1 <code>0.7215 → 0.7457</code> (<code>+0.0242 [+0.0105, +0.0380]</code>)</li>
+            <li><b>Zero-FP audits:</b> <code>0 / 2,556</code> Alloprof · <code>0 / 5,183</code> SciFact · <code>0 / 3,633</code> NFCorpus · <code>0 / 90</code> Syntec · <code>0 / 54</code> repo docs · <code>0 / 16,642</code> non-dialogue LongMemEval-S sessions</li>
+          </ul>
+          <p class="receipt-caveat"><b>Caveat:</b> AI dialogues remain on 2,000-char chunking after DEV regressions. <code>fr_en_memory_eval_v1</code> stayed bit-exact identical (<code>0.637144</code> lex / <code>0.914601</code> MIT hyb, <code>0 / 150</code> leaks).</p>
+        </div>
+      </article>
+
+      <article class="receipt-row">
+        <div class="receipt-meta">
+          <span class="receipt-id">LIB-51</span>
+          <span class="tag">opt-in</span>
+          <span class="receipt-date">2026-12-26 · #1101 · Grade C</span>
+        </div>
+        <div class="receipt-body">
+          <h3>Local cross-encoder reranking with z-score blending</h3>
+          <p>Fixed <code>z_hyb + w * z_ce</code> over top <code>pool = 10</code> (<code>5,898</code> queries across 8 sealed suites, <code>0</code> new Cargo deps). Default OFF: <b>0.00 ms</b>, <b>0 B</b>, zero Vulkan init, bit-exact parity vs <code>ec242599</code>.</p>
+          <ul class="receipt-stats">
+            <li><b>bge-reranker-v2-m3 (Q8_0 GGUF, RX 6800, w=1.0, ml=512):</b> 100% gates PASS · <code>LoCoMo</code> MIT H@1 <code>0.7621 → 0.8244</code> (<code>+6.23 pp</code>, <code>454.6 / 520.2 ms</code>) · <code>LoCoMo</code> jina <code>0.7805 → 0.8303</code> (<code>+4.98 pp</code>, <code>290.2 / 301.9 ms</code>)</li>
+            <li><b>Other bge-reranker-v2-m3 suites:</b> <code>Alloprof</code> <code>0.4779 → 0.5077</code> · <code>fr_en_memory</code> <code>0.9146 → 0.9453</code> (AUROC <code>0.9903</code>, <code>0 / 150</code> leaks) · <code>LongMemEval-S</code> jina <code>0.9341 → 0.9484</code> · <code>SciFact</code> <code>0.7454 → 0.7601</code> · <code>NFCorpus</code> <code>0.3689 → 0.3699</code> · <code>Syntec</code> <code>0.8269 → 0.8594</code></li>
+            <li><b>mmarco-mminilm-l12 (INT8 CPU, w=0.5, ml=384):</b> <code>LoCoMo</code> MIT <code>+2.49 pp*</code> (<code>109.2 ms</code>) · <code>Alloprof</code> <code>+0.0129*</code> · <code>fr_en_memory</code> <code>+0.0180*</code> (<code>42.3 ms</code> cold CLI)</li>
+          </ul>
+          <p class="receipt-caveat"><b>Caveat:</b> <code>mmarco-mminilm-l12</code> regressed <code>LongMemEval-S</code> <code>jina</code> H@1 <code>0.9341 → 0.9226</code> (<code>−1.15 pp [−2.29, −0.29]</code>, <code>90.4%</code> truncated at <code>ml = 384</code>). Both rerankers remain opt-in and off by default.</p>
+        </div>
+      </article>
+
+      <article class="receipt-row">
+        <div class="receipt-meta">
+          <span class="receipt-id">DOC-22</span>
+          <span class="tag on">adopted</span>
+          <span class="receipt-date">2026-11-26 · #48 · ADR 0009 · Grade C</span>
+        </div>
+        <div class="receipt-body">
+          <h3>URL-slug Tantivy indexing &amp; 60-query blind sealed final</h3>
+          <p>Kept URL-slug field weight <code>1.0</code> (<code>SCHEMA_VERSION = 2</code>). Dev A/B (<code>n = 140</code>): hybrid <code>nDCG@5</code> <code>0.7599 → 0.7848</code> (<code>+0.0249*</code>), lexical <code>0.6444 → 0.7314</code> (<code>+0.0871*</code>), disk <code>+7.78%</code> (<code>rust-std</code>) / <code>+9.44%</code> (<code>docsrs-pyo3</code>). Code identifiers and memory hooks remained bit-exact (<code>0.0000</code>).</p>
+          <ul class="receipt-stats">
+            <li><b>Blind sealed final (n=60 · uv, typer, ratatui):</b> Footnote <code>v2</code> hybrid <code>0.8926</code> <code>nDCG@5</code> (<code>0.9222</code> <code>MRR@5</code>, <code>1.0000</code> <code>Hit@3</code>, <code>14.06 ms</code> p50 / <code>15.79 ms</code> p95)</li>
+            <li><b>vs Footnote v1:</b> <code>0.8632</code> (<code>+0.0294* [+0.0011, +0.0598]</code>; lexical <code>0.7287 → 0.8216</code> at <code>4.76 ms</code> p50)</li>
+            <li><b>vs Grounded Docs 3.4.1 (GPU):</b> <code>0.8151</code> raw / <code>0.8298</code> grouped (<code>+0.0775*</code> raw / <code>+0.0628*</code> grouped); crawl <code>13.22 s</code> (+<code>92.78 s</code> CPU embed) vs <code>475.09 s</code> (<code>35.9×</code> faster crawl)</li>
+            <li><b>vs Context7 REST:</b> <code>0.7348</code> raw / <code>0.7479</code> grouped (<code>+0.1579*</code> raw / <code>+0.1447*</code> grouped)</li>
+          </ul>
+          <p class="receipt-caveat"><b>Caveat:</b> Three EN <code>&lt; 200</code>-page static sites, one run per engine, author-written blind set (now spent). Latency compares warm resident CPU <code>serve --mcp</code> against per-CLI <code>npx</code> (<code>2,036.49 ms</code> p50) and remote HTTPS REST (<code>888.92 ms</code> p50).</p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section id="not-adopted" class="wrap">
+    <h2 class="t">Not adopted ledger</h2>
+    <p class="prose">Experiments that failed a pre-registered gate stay on the record instead of disappearing.</p>
+    <div class="tablebox" tabindex="0" role="region" aria-label="Rejected or deferred experiments">
+      <table>
+        <thead><tr><th>Receipt</th><th>Experiment</th><th>Result &amp; why it was not adopted</th><th>Decision</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>MEM-38</code><br><span class="tbl-sub">2026-12-14 · #381</span></td>
+            <td>Multi-hop Forward-Push PPR recall</td>
+            <td>Held-out (<code>n = 83</code>): hybrid <code>nDCG@10</code> <code>0.8770 → 0.8753</code> (<code>−0.0017 [−0.0158, +0.0143]</code>); <code>fr_en_multi_hop</code> <code>all@5</code> <code>0.5714 → 0.5000</code>; lexical <code>0.6084 → 0.5811</code> (<code>−0.0272</code>); p50 <code>2.723 → 5.606 ms</code> (<code>+2.88 ms</code>, over <code>+2.0 ms</code> budget).</td>
+            <td><span class="badge warn">default stays 1-hop</span></td>
+          </tr>
+          <tr>
+            <td><code>MEM-39</code><br><span class="tbl-sub">2026-12-16 · #11</span></td>
+            <td>Abstention v2 on agent-written memories</td>
+            <td>24-memory / 30-query fixture: hybrid top-1 activation scores overlap (<code>[2.0563, 3.7200]</code> vs <code>[0.0459, 2.6263]</code>). Best hybrid <code>min_score = 1.50</code> reached only <code>0.6000</code> abstain / <code>F1 0.7500</code>; lexical <code>1.25</code> dropped <code>any@5</code> to <code>0.4667</code>. Every threshold missed <code>abstain &gt;= 0.80 &amp;&amp; drop &lt;= 0.02 &amp;&amp; F1 &gt;= 0.80</code>.</td>
+            <td><span class="badge warn">min_score stays None</span></td>
+          </tr>
+          <tr>
+            <td><code>MEM-40</code><br><span class="tbl-sub">2026-12-17 · #65</span></td>
+            <td>Concise memory writes &amp; recall excerpts</td>
+            <td>Paired live runs (<code>15 × 2</code>/arm, <code>gemini-4-hydrogen --effort low</code>): Arm A baseline <code>60.0%</code> accepted / <code>40,628.9</code> tok; Arm B concise recall + <code>get_memory(id)</code> <code>60.0%</code> accepted / <code>61,770.8</code> tok (<code>+52.0%</code>, extra turn on <code>29/30</code> runs); Arm C concise write + recall dropped accepted to <code>53.3%</code> (<code>−6.7 pp</code>) / <code>64,432.8</code> tok incl. write tokens.</td>
+            <td><span class="badge warn">adopt = False</span></td>
+          </tr>
+          <tr>
+            <td><code>COD-13</code><br><span class="tbl-sub">2026-11-26 · #147</span></td>
+            <td>Language-native impact tool adapters (ADR 0011)</td>
+            <td><code>0</code> external adapters adopted. Warm <code>code-impact</code> runs in <code>10.2–11.6 ms</code> p50 (<code>--diff</code> <code>96.4–132.9 ms</code>). Python <code>base_ts</code> hits <code>1.000</code> / <code>0.923</code> vs <code>sys.settrace</code> <code>25.6 s</code> cold trace (<code>136×</code> slower); Java zero-build <code>0.800</code> test / <code>0.776</code> caller F1 vs <code>javac 21</code>+CHA <code>1.000</code>; Rust <code>0.776</code> sym / <code>0.828</code> file F1 vs <code>cargo check --tests</code> <code>0.526</code> F1. Exposed TS/JS <code>INNER JOIN</code> dropping anonymous <code>test()</code> refs (<code>0.000</code>).</td>
+            <td><span class="badge warn">0 adapters added</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="caveat mt24">
+      <p><b>Do-Not-Quote boundary:</b> This page excludes every Grade <code>N</code> claim (<code>L9</code>, <code>L10</code>, <code>L11</code>, <code>M3</code>, <code>M5</code>, <code>C5</code>, <code>T3</code>, <code>T6</code>, <code>T7</code>, and <code>L7</code> framed as &ldquo;better&rdquo;), superseded runs (including the 12 Nov 470-question LongMemEval-S figures), and work-in-progress entries. Source scorecard and reproduction commands: <a href="https://gitlab.com/johanproust/footnote/-/blob/main/BENCHMARKS.md">BENCHMARKS.md on GitLab</a>.</p>
+    </div>
+  </section>
+
+  <section id="reproduce" class="wrap bm-cta-wrap">
+    <canvas class="orb-mini orb-cta" data-orb="minimal" aria-hidden="true"></canvas>
+    <div class="bm-cta">
+      <h2 class="blocks"><span>Verify it yourself.</span></h2>
+      <p class="note">Every chart above maps directly to receipts and reproduction commands in <code>BENCHMARKS.md</code> and <code>bench/DECISION.md</code>.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://gitlab.com/johanproust/footnote/-/blob/main/BENCHMARKS.md">Open BENCHMARKS.md</a>
+        <a class="btn" href="/#install">Install Footnote One</a>
+      </div>
+    </div>
+  </section>
