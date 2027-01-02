@@ -27,6 +27,7 @@ section is also its GitHub release notes.
 - **Memory permission hold & injection warnings:** risky MCP permission grants wait for review and blunt injected directives stay out of startup packs (#1252, !923).
 - **Stable schema-count test:** eliminated a flaky race in `a_recall_reads_sqlite_master_at_most_once` (13/100 → 0/100 failures) (#1278, !919).
 - **Maintenance, CI, and helper receipt fixes:** resolved a Rust 1.101 `clippy::question_mark` warning in `crates/search/src/rerank.rs` (!905), isolated the skip-log test in `scripts/test_gate_scope.py` and updated the daemon internal RPC test in `tests/daemon.rs` (!910), and added the `provider` field to helper receipts in `scripts/install_local.py`, `.gitlab-ci.yml`, and `docs/gitlab-ci.hosted-backup.yml` (!914, !917).
+- **Reranker hardening:** checks the GGUF runtime policy before loading weights, ignores unhashed `config.json` files while still verifying listed ones, excludes non-finite scores from `z_blend_order` stats so finite candidates stay properly ranked, replaces the global reranker mutex with per-model locks and non-blocking `unload()`, and passes borrowed ONNX tensor views without cloning input buffers (#1282).
 
 ### Documentation
 
