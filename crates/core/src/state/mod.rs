@@ -18,11 +18,11 @@ pub use lock::{
     retry_windows_sharing,
 };
 #[cfg(windows)]
+pub(crate) use win_acl::dir_needs_acl_restriction;
+#[cfg(windows)]
 use win_acl::{create_private_dir_win, restrict_to_current_user};
 #[cfg(windows)]
-pub use win_acl::{current_user_sid_string, process_user_sid_string};
-#[cfg(windows)]
-pub(crate) use win_acl::{dir_needs_acl_restriction, to_wide_os};
+pub use win_acl::{current_user_sid_string, process_user_sid_string, to_wide_os};
 
 /// Read-only state-shaped root override containing `plugins/` and `gpu/`.
 pub const ENV_RUNTIME_DIR: &str = "FOOTNOTE_RUNTIME_DIR";

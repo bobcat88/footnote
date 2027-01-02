@@ -25,7 +25,7 @@ impl Drop for OwnedLocalAlloc {
     }
 }
 
-pub(crate) fn to_wide_os(s: &std::ffi::OsStr) -> Result<Vec<u16>> {
+pub fn to_wide_os(s: &std::ffi::OsStr) -> Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     let mut wide: Vec<u16> = s.encode_wide().collect();
     if wide.contains(&0) {
