@@ -18,6 +18,7 @@ section is also its GitHub release notes.
 - **Standalone GGUF providers & host handshake:** single-file runtimes now load without llama.cpp companions and support optional `init_ex` (!925).
 - **Faster bulk embedding indexing:** length-bucketed batching speeds up FP32 `bekko-a8m` indexing by 1.87× with matching vectors (#1267, !921).
 - **Rust embedding benchmark CLI:** `embed_bench` scores, times, and leak-checks splits using production code, auditing 133K rows in ~1.3s (#1270, !922).
+- **ONNX CLS pooling support:** ONNX embedding models can now use `"cls-l2"` or `"cls"` pooling alongside mean pooling, keeping existing vectors unchanged (#1261).
 
 ### Fixed
 
